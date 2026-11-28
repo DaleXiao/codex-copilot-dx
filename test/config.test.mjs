@@ -4,7 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
-import { computeImageMcpCodexConfig, computeUpdatedCodexConfig, ensureCodexConfig } from "../src/config.mjs";
+import { computeImageMcpCodexConfig, computeUpdatedCodexConfig, ensureCodexConfig, initialCodexConfig } from "../src/config.mjs";
+
+test("fresh Codex startup config prefers the advertised GPT-6.2 Sol High", () => {
+  const model = { id: "gpt-6.2-sol", supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: ["high"] } } };
+  const make = row => parse(initialCodexConfig(2026, "127.0.0.1", { data: [row] }));
+  assert.equal(make(model).model, model.id);
+  assert.equal(make(model).model_reasoning_effort, "high");
+  assert.equal(make({ ...model, policy: { state: "disabled" } }).model, undefined);
+  assert.equal(make({ ...model, supported_endpoints: [] }).model, undefined);
+});
 
 test("computeUpdatedCodexConfig: updates stale Codex URLs without touching legacy Anthropic keys", () => {
   const before = `model = "gpt-5.5"

@@ -194,9 +194,16 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     const prelude = [];
     let preludeBytes = 0;
+    let writtenSequence = -1, terminalWritten = false;
     const keepalive = createSseKeepalive({ res, signal: options.signal,
       intervalMs: options.keepaliveIntervalMs,
       canWrite: () => !holdPrelude && !streamState.sawTerminal });
+    const writeFrames = frame => {
+      const written = writeOrDrain(res, frame, { signal: options.signal });
+      writtenSequence = streamState.lastSequence;
+      terminalWritten = streamState.sawTerminal;
+      return written;
+    };
     const flushPrelude = async () => {
       if (!preludeBytes) return true;
       writeHeaders();
@@ -204,14 +211,14 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       prelude.length = 0;
       preludeBytes = 0;
       keepalive.activity();
-      return writeOrDrain(res, body, { signal: options.signal });
+      return writeFrames(body);
     };
     const forwardFrame = async (frame) => {
       if (!frame) return true;
       if (!holdPrelude) {
         writeHeaders();
         keepalive.activity();
-        return writeOrDrain(res, frame, { signal: options.signal });
+        return writeFrames(frame);
       }
       prelude.push(frame);
       preludeBytes += frame.byteLength;
@@ -298,9 +305,13 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       markStreamFailure();
       logRequestFailure("Responses", error, options.abort);
       writeHeaders();
-      await endStreamWithError(res, error, options.abort, {
-        response: streamState.response, model: streamState.model, sequenceNumber: streamState.lastSequence + 1,
-      });
+      if (terminalWritten) {
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } else {
+        await endStreamWithError(res, error, options.abort, {
+          response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
+        });
+      }
       return { successful: false, compacted: false };
     } finally {
       keepalive.stop();

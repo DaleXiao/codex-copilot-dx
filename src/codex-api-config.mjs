@@ -6,6 +6,7 @@ import { accessSettingsPath, accessError } from "./access-settings.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
 import { atomicWriteFilePairSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
+import { hasInitialCodexModel, INITIAL_CODEX_EFFORT, INITIAL_CODEX_MODEL } from "./models.mjs";
 
 const ID = "ccdx_gateway";
 function retainsCodexSignIn(config, directory, env) {
@@ -69,7 +70,7 @@ function retireQualifiedCache(models, options) {
 
 // GitHub-only traffic retains the built-in OpenAI provider. Private API traffic
 // keeps its own provider and local key. Both routes share one ownership journal.
-export function configureCodexApi({ baseUrl, apiKey, model, native = false, nativeModels, restore = false, ...options } = {}) {
+export function configureCodexApi({ baseUrl, apiKey, model, native = false, nativeModels, nativeCatalogReady = true, restore = false, ...options } = {}) {
   if (!restore) {
     let url;try { url = new URL(baseUrl); } catch { throw accessError("ccdx_codex_config_invalid"); }
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.pathname !== "/v1" || url.username || url.password || url.search || url.hash
@@ -79,8 +80,11 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
   if (restore && !fs.existsSync(journal)) return { state: "unchanged" };
   fs.mkdirSync(path.dirname(journal), { recursive: true, mode: 0o700 });fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   return withFileLockSync(`${file}.ccdx.lock`, () => withFileLockSync(`${journal}.lock`, () => {
-    let content = "", owner = null;
-    try { content = readBoundedFileSync(file, { encoding: "utf8", maxBytes: 1024 * 1024 }); } catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409); }
+    let content = "", owner = null, newConfig = false;
+    try { content = readBoundedFileSync(file, { encoding: "utf8", maxBytes: 1024 * 1024 }); } catch (error) {
+      if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409);
+      newConfig = true;
+    }
     try { owner = JSON.parse(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: 16384 })); } catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409); }
     let config;try { config = parseCodexToml(content); } catch { throw accessError("ccdx_codex_config_invalid", 409); }
     validateOwner(owner);
@@ -101,10 +105,20 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
       if (!owner) return { state: "unchanged" };
       let root = replaceRoot(head, "model_provider", beforeProvider);
       if (owner.model !== undefined) root = replaceRoot(root, "model", owner.beforeModel);
+      if (owner.initialEffort === INITIAL_CODEX_EFFORT && config.model_reasoning_effort === INITIAL_CODEX_EFFORT)
+        root = replaceRoot(root, "model_reasoning_effort", null);
       if (Object.hasOwn(owner, "base")) root = replaceRoot(root, "openai_base_url", owner.beforeBase);
       next = root + (currentSection ? tail.replace(sectionPattern, beforeSection || "") : tail);
     } else {
       let root = head, section;
+      // The first native sync can create the config before the account catalog arrives.
+      const awaitingDefault = native && !model && !Object.hasOwn(config, "model") && !Object.hasOwn(config, "model_reasoning_effort")
+        && (newConfig && !owner || owner?.initialDefaultPending === true);
+      const initialDefault = awaitingDefault && nativeCatalogReady && hasInitialCodexModel(nativeModels);
+      if (initialDefault) {
+        model = INITIAL_CODEX_MODEL;
+        root = replaceRoot(root, "model_reasoning_effort", `model_reasoning_effort = "${INITIAL_CODEX_EFFORT}"\n`);
+      }
       if (model && !modelEdited) root = replaceRoot(root, "model", `model = ${JSON.stringify(model)}\n`);
       if (native) {
         root = replaceRoot(root, "model_provider", beforeProvider);
@@ -120,12 +134,14 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
         next = root + (currentSection ? tail.replace(sectionPattern, section) : tail + (tail && !tail.endsWith("\n") ? "\n" : "") + "\n" + section);
       }
       nextOwner = { version: 2, mode: native ? "openai" : "gateway", beforeProvider, beforeSection, section,
+        ...(awaitingDefault && !nativeCatalogReady ? { initialDefaultPending: true } : {}),
+        ...(initialDefault || owner?.initialEffort === INITIAL_CODEX_EFFORT ? { initialEffort: INITIAL_CODEX_EFFORT } : {}),
         ...(native || owner && Object.hasOwn(owner, "base") ? { beforeBase: owner && Object.hasOwn(owner, "beforeBase") ? owner.beforeBase : rootDeclaration(head, "openai_base_url")?.text || null,
           base: native ? `openai_base_url = ${JSON.stringify(baseUrl)}\n` : owner.base } : {}),
         ...(modelEdited || !model && owner?.model !== undefined ? { model: owner.model, beforeModel: owner.beforeModel }
           : model ? { model, beforeModel: owner && Object.hasOwn(owner, "beforeModel") ? owner.beforeModel : rootDeclaration(head, "model")?.text || null } : {}) };
     }
-    try { validateManagedConfigEdit(config, next, [["model"], ["model_provider"], ["model_providers", ID], ["openai_base_url"]]); }
+    try { validateManagedConfigEdit(config, next, [["model"], ["model_reasoning_effort"], ["model_provider"], ["model_providers", ID], ["openai_base_url"]]); }
     catch { throw accessError("ccdx_codex_config_invalid", 409); }
     const undoCache = native && !restore ? retireQualifiedCache(nativeModels, options) : () => {};
     try { if (next !== content || JSON.stringify(nextOwner) !== JSON.stringify(owner)) atomicWriteFilePairSync(file, next, journal, nextOwner ? JSON.stringify(nextOwner) + "\n" : null, { mode: 0o600 }); }

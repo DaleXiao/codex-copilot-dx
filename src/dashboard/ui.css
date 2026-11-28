@@ -777,6 +777,15 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 
 .tool-style { display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);white-space:nowrap; }
 .tool-style select { max-width:160px; }
+.tool-heading { flex-wrap:wrap;gap:8px 14px; }
+.tool-controls { display:flex;align-items:center;gap:8px; }
+#tool-disclosure { display:inline-flex;align-items:center;gap:8px;padding:4px 0;border:0;background:transparent;color:inherit;font:inherit;text-align:left; }
+#tool-disclosure > span:first-child { flex:none;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg); }
+#tool-disclosure[aria-expanded="true"] > span:first-child { transform:rotate(45deg) translateY(-2px); }
+.tool-style-help { position:relative;color:var(--muted); }
+.tool-style-help > summary { cursor:pointer;list-style:none;padding:4px; }
+.tool-style-help > summary::-webkit-details-marker { display:none; }
+.tool-style-help p { position:absolute;z-index:2;inset-inline-end:0;width:min(240px,65vw);margin:4px 0 0;padding:8px 10px;border:1px solid var(--border);background:var(--surface);font-size:12px; }
 .tool-stage { display:grid;grid-template-columns:minmax(0,2fr) minmax(180px,1fr);align-items:start;gap:18px; }
 .tool-visual,.tool-content { min-width:0; }
 .tool-orbit { width:100%;height:clamp(260px,29vw,360px);position:relative; }
@@ -784,6 +793,8 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .tool-stage[data-style="off"] { grid-template-columns:1fr;min-height:110px; }
 .tool-stage[data-style="off"] .tool-orbit { display:none; }
 .tool-stage[data-style="off"] .tool-narration { text-align:left; }
+.tool-orbit { position:relative; }
+#tool-scene-name { position:absolute;inset:auto 8px 3px;color:var(--muted);font-size:11px;pointer-events:none; }
 .tool-narration { margin:0;min-height:24px;text-align:center;color:var(--text);font-size:12px;line-height:1.7; }
 .tool-context { color:var(--muted);font-size:11px;line-height:1.6;margin:0 0 8px;overflow-wrap:anywhere; }
 .tool-entry { display:grid;grid-template-columns:12px minmax(0,1fr) minmax(0,max-content);gap:7px;align-items:center;min-height:34px;padding-block:4px;border-bottom:1px solid var(--border); }

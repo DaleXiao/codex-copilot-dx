@@ -162,9 +162,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     return true;
   }
 
-  async function configureCodexClient() {
+  async function configureCodexClient(initialModels) {
     if (serviceWorker?.preserving) return { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
-    return (await clientIntegrations()).configure();
+    return (await clientIntegrations()).configure({ initialModels });
   }
 
   if (CLI.command === "doctor") {
@@ -303,7 +303,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     });
 
     // Point Codex App at the adapter.
-    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled ? await configureCodexClient() : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled
+      ? await configureCodexClient(providerRuntime.selection().codex === "github" ? profileModels.codexRegistry.models : undefined)
+      : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
 
     // Optional native prediction setup must never prevent the core adapter from running.
     nativePrediction = await predictionSetup;

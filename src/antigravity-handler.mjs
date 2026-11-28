@@ -48,12 +48,17 @@ function groundedSearch(result,query){
 
 function geminiTerminalDetails(finish) {
   if (finish === "MAX_TOKENS") return { stopReason: "max_tokens", reason: "max_output_tokens" };
-  if (finish === "SAFETY" || finish === "RECITATION" || finish === "PROHIBITED_CONTENT") return { stopReason: "content_filter", reason: "content_filter" };
+  if (["content_filter", "SAFETY", "RECITATION", "PROHIBITED_CONTENT"].includes(finish)) return { stopReason: "content_filter", reason: "content_filter" };
   return finish === "STOP" ? { stopReason: "end_turn" } : undefined;
 }
 
 function geminiFinish(candidates) {
   return candidates.find(candidate => candidate.finishReason && candidate.finishReason !== "STOP")?.finishReason || candidates.find(candidate => candidate.finishReason)?.finishReason;
+}
+
+function geminiPromptBlocked(response) {
+  const reason = response?.promptFeedback?.blockReason;
+  return typeof reason === "string" && reason !== "" && reason !== "BLOCK_REASON_UNSPECIFIED" && reason !== "BLOCKED_REASON_UNSPECIFIED";
 }
 
 export function createAntigravityHandler({client,models=()=>[],selectedModels=()=>null,defaultModel=()=>null,enabled=()=>false,privacy,searchFn,imageFn,guardSource,sourceProfile,acquireRequest=async()=>()=>{},sourceAdmission,applicationEvidence,
@@ -197,7 +202,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           const candidates=response?.candidates||[];
           if(candidates.some(candidate=>candidate.content?.parts?.some(part=>part.functionCall||!part.thought&&typeof part.text==="string"&&part.text)))markFirstOutput("delta");
           if(response?.error){outcome="failed";markResponseErrorOrigin("upstream_event");sourceResponseFailed(upstream)}
-          else if(outcome!=="failed"&&candidates.some(candidate=>candidate.finishReason)){
+          else if(outcome!=="failed"&&geminiPromptBlocked(response)){
+            sourceResponseAccepted(upstream);finish="content_filter";outcome="incomplete";
+          }else if(outcome!=="failed"&&candidates.some(candidate=>candidate.finishReason)){
             sourceResponseAccepted(upstream);
             finish=geminiFinish(candidates);
             outcome=candidates.every(candidate=>candidate.finishReason==="STOP")?"completed":"incomplete";
@@ -290,7 +297,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           const reply=session.restoreValue(value),candidates=reply?.candidates||[];
           markToolActivity(reply,"gemini");
           if(candidates.some(candidate=>candidate.content?.parts?.some(part=>part.functionCall||!part.thought&&part.text)))markFirstOutput("delta");
-          if(candidates.some(candidate=>candidate.finishReason)){finish=geminiFinish(candidates);outcome=candidates.every(candidate=>candidate.finishReason==="STOP")?"completed":"incomplete";sourceResponseAccepted(upstream);}
+          if(geminiPromptBlocked(reply)){finish="content_filter";outcome="incomplete";sourceResponseAccepted(upstream);}
+          else if(candidates.some(candidate=>candidate.finishReason)){finish=geminiFinish(candidates);outcome=candidates.every(candidate=>candidate.finishReason==="STOP")?"completed":"incomplete";sourceResponseAccepted(upstream);}
           const wrapped=JSON.stringify(generationReply(reply));
           if(stream){if(!await writeOrDrain(res,"data: "+wrapped+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);}
           else {if(commitBinding)await confirmBinding();res.end(wrapped);}
@@ -312,7 +320,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             }finally{await cancelSourceReader(reader).catch(()=>{});releaseSourceReader(reader);}
           }else{
             const value=parseAntigravityJSON(await readBoundedResponseText(upstream,{maxBytes:MAX_REPLY,signal:abort.signal,label:"Gemini response"}));
-            if(value?.error||!Array.isArray(value?.candidates)||!value.candidates.some(candidate=>candidate.finishReason))throw httpError("Invalid Gemini response",502);
+            if(value?.error||!geminiPromptBlocked(value)&&(!Array.isArray(value?.candidates)||!value.candidates.some(candidate=>candidate.finishReason)))throw httpError("Invalid Gemini response",502);
             res.writeHead(200,safeUpstreamResponseHeaders(upstream.headers,{contentType:"application/json"}));
             await emit(value);
           }

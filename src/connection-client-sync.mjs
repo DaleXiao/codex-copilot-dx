@@ -55,7 +55,10 @@ export function createConnectionClientSync({ options, corePort, configureCodex, 
             ? {
                 baseUrl: `http://127.0.0.1:${corePort}/v1`,
                 native,
-                ...(native ? { nativeModels: compiledCodex.models } : {}),
+                ...(native ? {
+                  nativeModels: compiledCodex.models,
+                  nativeCatalogReady: Boolean(getSource("github")?.registry?.models?.data?.length),
+                } : {}),
                 ...(!native ? { apiKey: identities().codex } : {}),
                 ...(explicit || !native
                   ? {

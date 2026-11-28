@@ -18,6 +18,20 @@ function fixture(t,state="running"){
   const runtime=createAntigravityRuntime(options);t.after(()=>{runtime.close();fs.rmSync(home,{recursive:true,force:true})});return {runtime,options,calls,file,home};
 }
 
+test("first Copilot enablement prefers Carbon High and re-enable honors explicit clearing", async t => {
+  const f = fixture(t);
+  const enable = { action: "enable", accept_background_copilot: true };
+  const high = "ccdx-copilot-gemini-4-carbon-high";
+  assert.equal((await f.runtime.action(enable)).default_model, high);
+  await f.runtime.action({ action: "models", models: [high], default_model: null });
+  await f.runtime.action({ action: "disable" });
+  assert.equal((await f.runtime.action(enable)).default_model, null);
+  const other = fixture(t);
+  const noHigh = createAntigravityRuntime({ ...other.options, models: () => ({ data: [] }) });
+  t.after(() => noHigh.close());
+  assert.equal((await noHigh.action(enable)).default_model, null);
+});
+
 test("the standalone Antigravity gateway serves the Gemini protocol over authenticated loopback TLS",async t=>{
   const f=fixture(t,"stopped");
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
@@ -152,7 +166,8 @@ test("enable is explicit, edits only CCDX settings, and never restarts a running
   const f=fixture(t);assert.equal(f.runtime.snapshot().configured,false);
   await assert.rejects(f.runtime.action({action:"enable"},"http://127.0.0.1:2026"),/accept/);
   const state=await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");assert.equal(state.enabled,true);assert.equal(state.models.length,3);assert.equal(state.models_reload_required,null,"Client directory state is unknown until native discovery");
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)),{future:"keep",terminal_color_theme:"pink",gemini_antigravity_enabled:true});
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)),{future:"keep",terminal_color_theme:"pink",gemini_antigravity_enabled:true,
+    gemini_antigravity_default_model:"ccdx-copilot-gemini-4-carbon-high"});
   const open=await f.runtime.action({action:"open"},"http://127.0.0.1:2026");assert.equal(open.last_operation.status,"needs_app_relaunch");assert.equal(f.calls.length,0);
   assert.equal(fs.existsSync(path.join(f.home,".gemini")),false);
 });

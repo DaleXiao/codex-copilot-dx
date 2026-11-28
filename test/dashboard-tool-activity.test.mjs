@@ -40,13 +40,38 @@ const tool = state => ({ id: "tool-one", application: "claude_app", provider: "a
 
 test("motion defaults and removed preferences migrate while valid choices remain", () => {
   for (const saved of [undefined, "orbit", "weave", "busy", "speed", "halo", "grid", "invalid"]) assert.equal(fixture(saved).el("tool-style").value, "production");
-  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
+  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "random", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
   const f = fixture();f.api.update(data([], [tool("waiting")]), { live: true });
   for (const style of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"]) {
     f.style(style);const before = f.draws;f.advance(50);assert.ok(f.draws > before);assert.equal(f.saved, style);
     assert.equal(f.el("tool-state").textContent, "tool_waiting:1");
   }
   f.style("off");assert.equal(f.frames.size, 0);assert.equal(f.el("tool-state").textContent, "tool_waiting:1");
+});
+test("random visits each style during a long round and off collapses while keeping calls accessible", () => {
+  const f = fixture("random");
+  f.api.update(data([request()]), { live: true });
+  const visited = new Set([f.el("tool-stage").dataset.style]);
+  for (let index = 1; index < 8; index++) {
+    f.advance(1800);
+    visited.add(f.el("tool-stage").dataset.style);
+  }
+  assert.deepEqual([...visited].sort(), ["arm", "assembly", "clock", "gantry", "production", "rotary", "sorter", "warehouse"]);
+  f.api.update(data(), { live: true });
+  assert.equal(f.frames.size, 0);
+  f.api.update(data([request()]), { live: true });
+  f.motion.matches = true;f.listeners.get("motion")();
+  const still = f.el("tool-stage").dataset.style;
+  f.advance(3600);
+  assert.equal(f.el("tool-stage").dataset.style, still);
+  f.style("off");
+  assert.equal(f.el("tool-activity-content").hidden, true);
+  assert.equal(f.el("tool-disclosure")["aria-expanded"], "false");
+  f.el("tool-disclosure").listeners.get("click")();
+  assert.equal(f.el("tool-activity-content").hidden, false);
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.el("tool-state").textContent, "tool_processing:1");
+  assert.equal(fixture("off").el("tool-activity-content").hidden, true);
 });
 test("the arm renderer loads only on selection and a late load cannot animate a disabled style", () => {
   const f = fixture("production", { deferLoad: true });

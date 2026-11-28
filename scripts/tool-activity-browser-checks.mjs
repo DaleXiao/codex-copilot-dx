@@ -15,7 +15,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
   const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
   assert.equal(await page.locator("#tool-style").inputValue(), "production");
-  assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "off"]);
+  assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
   const tracker = codex.begin("responses", { requestId: "tool-browser", application: "codex_app" });
   const complete = metrics.begin("responses");tracker.setProvider("github");tracker.setModel("tool-model");tracker.observeSession("d".repeat(64));
   tracker.upstreamStarted();tracker.firstOutput();tracker.observeToolOutput({ output: ["read_file", "search_files", "run_command"].map((name, i) => ({ type: "function_call", call_id: `tool-${i}`, name })) }, "responses");
@@ -87,6 +87,17 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     console.log(JSON.stringify({tool_performance:performanceReceipt,elapsed_ms:Date.now()-benchmarkStarted,backend_states:codex.snapshot().tool_activity.items.map(row=>({state:row.state,expires_in_ms:row.expires_in_ms})),connection:await page.locator("#connection").textContent()}));
     assert.ok(pairs.every(pair=>pair.production.frames>0), "Visible active style must actually animate throughout the performance sample");
   }
+  // Keep the existing paired performance workload ahead of the new modes.
+  await page.selectOption("#tool-style", "random");
+  const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
+  await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);
+  assert.equal(await page.locator("#tool-style").inputValue(), "random");
+  await page.selectOption("#tool-style", "off");
+  assert.equal(await page.locator("#tool-disclosure").getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator("#tool-activity-content").isVisible(), false);
+  await page.locator("#tool-disclosure").click();
+  assert.equal(await page.locator("#tool-state").isVisible(), true);
+  assert.equal(await page.locator("#tool-canvas").isVisible(), false);
   await page.selectOption("#tool-style", "assembly");
   await page.emulateMedia({ reducedMotion: "reduce" });await page.waitForTimeout(80);
   const reduced = await page.evaluate(() => window.__toolFrameCount);await page.waitForTimeout(120);
@@ -125,7 +136,10 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     await page.selectOption("#tool-style", style);const before = await page.evaluate(() => window.__toolFrameCount);await page.waitForTimeout(100);
     assert.ok(await page.evaluate(() => window.__toolFrameCount) > before);
   }
-  await page.selectOption("#tool-style", "off");assert.equal(await page.locator("#tool-state").isVisible(), true);
+  await page.selectOption("#tool-style", "off");
+  assert.equal(await page.locator("#tool-state").isVisible(), false);
+  await page.locator("#tool-disclosure").click();
+  assert.equal(await page.locator("#tool-state").isVisible(), true);
   const disabled = await page.evaluate(() => window.__toolFrameCount);await page.waitForTimeout(100);assert.equal(await page.evaluate(() => window.__toolFrameCount), disabled);
   agent.terminal("cancelled");agent.finish({ aborted: true });await page.waitForFunction(() => document.querySelector('#tool-state').textContent === '状态待更新');
   for (const style of styles) {

@@ -1,23 +1,47 @@
 (() => {
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
-  const styles = new Set(["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
+  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
+  const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
+  const randomIntervalMs = 1800;
+  const disclosure = el("tool-disclosure"), content = el("tool-activity-content");
   const pending = state => ["preparing", "waiting"].includes(state);
   const phrase = (key, values = {}) => globalThis.ccdxLanguage.format(key, values);
   const text = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
   const state = { scene: "idle", style: "production" };
   const dashboardScript = document.currentScript.src;
   const renderers = new Map();
-  const rendererName = () => ["arm", "warehouse"].includes(state.style) ? state.style : "machines";
+  let order = [], styleIndex = 0;
+  const currentStyle = () => state.style === "random" ? order[styleIndex] : state.style;
+  const rendererName = () => { const style = currentStyle();return style === "arm" || style === "warehouse" ? style : "machines"; };
   const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", machines: "ccdxToolMachines" };
-  try { const saved = localStorage.getItem(storageKey);if (styles.has(saved)) state.style = saved; } catch {}
+  try { const saved = localStorage.getItem(storageKey);if (choices.has(saved)) state.style = saved; } catch {}
+  function shuffleStyles() {
+    order = [...styles];styleIndex = 0;
+    for (let index = order.length - 1; index > 0; index--) {
+      const next = Math.floor(Math.random() * (index + 1));
+      [order[index], order[next]] = [order[next], order[index]];
+    }
+  }
+  if (state.style === "random") shuffleStyles();
+  function expand(open) {
+    disclosure.setAttribute("aria-expanded", String(open));content.hidden = !open;
+  }
+  expand(state.style !== "off");
   const motion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)") || { matches: false, addEventListener() {} };
   let records = [], fresh = false, supported = false, visible = true, raf = 0, last = 0, start = performance.now(), expiry = null;
   let drawnTime = null;
   let visibleToolRows = new Map();
   let signature = "", box = { width: 0, height: 0 }, color = "", surface = "", omitted = 0, requests = [], requestDeadline = 0;
   const animating = () => ["calling", "parallel", "waiting", "processing", "responding"].includes(state.scene);
-  const shown = () => document.visibilityState === "visible" && !root.closest("[hidden]") && visible;
+  const shown = () => !content.hidden && document.visibilityState === "visible" && !root.closest("[hidden]") && visible;
+  function projectStyle() {
+    const style = currentStyle();
+    el("tool-stage").dataset.style = style;
+    const label = el("tool-scene-name");
+    label.hidden = state.style !== "random";
+    if (!label.hidden) text("tool-scene-name", `tool_style_${style}`);
+  }
   function measure() {
     box = canvas.getBoundingClientRect();
     const theme = getComputedStyle(document.documentElement);
@@ -32,12 +56,17 @@
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w;canvas.height = h; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, w, h);
     if (animating() && !motion.matches) drawnTime = (now - start) / 1000;
-    drawMachine(state.style, { time: motion.matches ? 0 : drawnTime ?? 0, width, height, dpr, ink: color, surface });
+    drawMachine(currentStyle(), { time: motion.matches ? 0 : drawnTime ?? 0, width, height, dpr, ink: color, surface });
   }
 
   function animate(now) {
     raf = 0;
     if (!shown() || motion.matches || state.style === "off" || !animating()) return;
+    if (state.style === "random" && styleIndex < order.length - 1 && now - start >= randomIntervalMs) {
+      styleIndex++;start = now;drawnTime = null;
+      projectStyle();loadMachine();refreshAnimation();
+      return;
+    }
     if (now - last >= 1000 / 30) { last = now;draw(now); }
     raf = requestAnimationFrame(animate);
   }
@@ -57,7 +86,7 @@
   }
   function loadMachine() {
     const name = rendererName();
-    if (!ctx || state.style === "off" || renderers.has(name)) return;
+    if (!ctx || content.hidden || state.style === "off" || renderers.has(name)) return;
     renderers.set(name, null);
     const asset = new URL(dashboardScript);
     asset.pathname = "/tool-activity-" + name + ".js";
@@ -84,7 +113,6 @@
   const sourceName = id => id === "github" ? "GitHub Copilot" : id === "m365" ? "Microsoft 365" : id === "google" ? "Google" : globalThis.ccdxConnectionNames?.[id] || phrase("flow_source_unknown");
   function render(force = false) {
     if (root.closest("[hidden]")) { signature = "";refreshAnimation();return; }
-    loadMachine();
     const time = performance.now();
     if (requestDeadline && time >= requestDeadline) { requests = [];requestDeadline = 0;fresh = false; }
     for (const row of records) if (row.until <= time && pending(row.state)) { row.state = "unknown";row.until = time + 300000; }
@@ -103,7 +131,11 @@
       : agents.length ? responding ? "responding" : "processing"
       : rows.some(row => row.state === "returned") && !rows.some(row => ["failed", "cancelled", "unknown"].includes(row.state)) ? "returned" : "idle";
     const wasAnimating = animating();state.scene = scene;
-    if (animating() && !wasAnimating) { start = performance.now();drawnTime = null; }
+    if (animating() && !wasAnimating) {
+      if (state.style === "random") shuffleStyles();
+      start = time;drawnTime = null;
+    }
+    projectStyle();loadMachine();
     const key = !supported || !fresh ? "flow_status_unknown" : active.length ? preparing ? active.length > 1 ? "tool_preparing_many" : "tool_preparing" : "tool_waiting"
       : agents.length ? agents.length > 1 ? "tool_requests_many" : responding ? "tool_responding" : "tool_processing"
       : rows.some(row => row.state === "failed") ? "tool_failed" : rows.some(row => row.state === "cancelled") ? "tool_cancelled"
@@ -111,7 +143,7 @@
     const count = active.length || agents.length;
     text("tool-state", key, { count });
     canvas.setAttribute("aria-label", phrase(key, { count }));
-    el("tool-style").value = state.style;el("tool-stage").dataset.style = state.style;
+    el("tool-style").value = state.style;
     el("tool-cursor").hidden = !count || state.style === "off" || !fresh;
     const displayed = active.length ? rows : agents.length ? agents : rows;
     const groups = new Map(displayed.map(row => [`${row.application}:${row.provider}:${row.model}`, row]));
@@ -158,8 +190,14 @@
     else if (wasAnimating !== animating()) refreshAnimation();
   }
   el("tool-details").addEventListener("toggle", () => { if (el("tool-details").open) render(true); });
+  disclosure.addEventListener("click", () => {
+    expand(content.hidden);render(true);refreshAnimation();
+  });
   el("tool-style").addEventListener("change", () => {
-    const next = el("tool-style").value;if (!styles.has(next)) return;state.style = next;
+    const next = el("tool-style").value;if (!choices.has(next)) return;
+    state.style = next;expand(next !== "off");
+    if (next === "random") shuffleStyles();
+    start = performance.now();drawnTime = null;
     try { localStorage.setItem(storageKey, next); } catch {}render(true);
   });
   document.addEventListener("visibilitychange", () => { if (shown()) render();refreshAnimation(); });

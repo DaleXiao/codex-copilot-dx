@@ -25,6 +25,7 @@ import {parseTimerMs} from "./runtime-config.mjs";
 import {antigravityCopilotModels,antigravityGroupingClient,groupAntigravityModels,planAntigravityGatewayMenu,ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX} from "./antigravity-models.mjs";
 
 const execute=promisify(execFile),key="gemini_antigravity_enabled",modelKey="gemini_antigravity_models",defaultKey="gemini_antigravity_default_model";
+const initialDefaultModel=ANTIGRAVITY_MODEL_PREFIX+"gemini-4-carbon-high";
 const timeoutKey="gemini_antigravity_copilot_timeout_seconds";
 const nativeSourceKey="gemini_antigravity_native_source";
 const launchModeKey="gemini_antigravity_launch_mode";
@@ -257,7 +258,14 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       if(operation==="enable"&&input.accept_background_copilot!==true)throw httpError("Antigravity background requests use GitHub Copilot; accept this scope before enabling",400);
       if(operation==="enable")readClientGatewayKeys(options);
       const file=userSettingsPath(options);fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
-      withFileLockSync(file+".lock",()=>{const saved=readUserSettings({...options,strict:true});atomicWriteFileIfChangedSync(file,JSON.stringify({...saved,[key]:operation==="enable"},null,2)+"\n",{mode:0o600})});
+      withFileLockSync(file+".lock",()=>{
+        const saved=readUserSettings({...options,strict:true});
+        if(operation==="enable"&&![key,modelKey,defaultKey].some(name=>Object.hasOwn(saved,name))
+          &&readAccessSettings(options).providers.github&&antigravityCopilotModels(models()).some(model=>model.id===initialDefaultModel))
+          saved[defaultKey]=initialDefaultModel;
+        saved[key]=operation==="enable";
+        atomicWriteFileIfChangedSync(file,JSON.stringify(saved,null,2)+"\n",{mode:0o600});
+      });
       lastOperation=null;
     }
     if(applicationControl){

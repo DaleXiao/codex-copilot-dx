@@ -81,6 +81,8 @@ The Claude App can retain its native reasoning controls when the installed archi
 
 ## Antigravity in Gemini App
 
+On first enablement, CCDX selects Carbon High if the GitHub catalog lists that level and GitHub access is enabled. Existing Antigravity selections take precedence.
+
 The **Antigravity** page and `ccdx app antigravity status|models|enable|disable|open`
 manage the macOS Antigravity App or Gemini App and the native Windows App launch path described below. Enable requires acceptance of this data
 scope: Antigravity main answers follow the selected Google or Copilot model;
@@ -168,7 +170,7 @@ Each protocol observer retains at most 64 series of 64 request points and 16 com
 
 ## Observed tool calls
 
-**Requests → Tool and agent activity** offers Production line, Gear clock, Assembly line, Dual-lane sorter, Gantry transfer, Indexing table, Articulated robot arm and Warehouse pallet robots. Warehouse robots follow right-angle aisles and reserved intersection slots. Production line is the default for new browsers and replaces unsupported preferences. Saved styles with the same name use the new drawings. Choose Off to keep status text without drawing. The setting is per browser. The display follows observed request and tool activity. Motion stops on completion, failure, cancellation, stale evidence, hidden views or reduced-motion settings. The pictures show activity and do not measure progress. Expand Call details for the full list. Recent requests show total time next to the timestamp, with details below each request.
+**Requests → Tool and agent activity** offers Production line, Gear clock, Assembly line, Dual-lane sorter, Gantry transfer, Indexing table, Articulated robot arm and Warehouse pallet robots. Warehouse robots follow right-angle aisles and reserved intersection slots. Production line is the default for new browsers and replaces unsupported preferences. Saved styles with the same name use the new drawings. Choose **Random** to shuffle the eight styles at the start of observed activity and switch every 1.8 seconds. **No animation** collapses the panel by default. You can reopen it to see call status. The setting is per browser. The display follows observed request and tool activity. Motion stops on completion, failure, cancellation, stale evidence, hidden views or reduced-motion settings. The pictures show activity and do not measure progress. Expand Call details for the full list. Recent requests show total time next to the timestamp, with details below each request.
 
 On the Antigravity page, the top **Refresh** reads local setup and activity. **Refresh models** fetches the upstream catalog. Returning to the page retains unsaved selections and the last focused model control while status refreshes.
 
@@ -177,6 +179,8 @@ Calls are correlated using their IDs and the existing app/profile/session scope.
 The service retains at most 128 metadata observations per protocol observer, shows at most 32, and captures at most 32 calls per request. Finished observations remain for 15 seconds. It keeps safe tool names and local display IDs in memory, not arguments, outputs or raw conversation/call IDs. Input correlation checks a bounded recent suffix rather than scanning a transcript. It adds no provider calls, tokenization, activity connections or polling. `ccdx requests tools --format json` and the TUI Requests menu expose the same tool observations; `--active` selects preparing/waiting calls. `ccdx requests --active` reads active model requests. The motion choice is a browser preference. Restarting clears these diagnostic observations.
 
 ## Sources and client access
+
+A fresh Codex configuration prefers GPT-6.2 Sol High when the selected GitHub catalog supports High. Existing Codex configuration keeps its saved model and reasoning effort.
 
 When Claude App encrypts a CCDX-owned gateway key, synchronization keeps the encrypted value and can still update owned model fields. The expected local key must match CCDX's ownership record; foreign profiles, addresses, rotated keys and user edits are not adopted. The sync result can report that the key was kept encrypted without claiming verified access. No system keystore decryption or extra permission is used.
 

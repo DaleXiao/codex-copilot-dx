@@ -1,6 +1,8 @@
-# CCDX 1.5.4
+# CCDX 1.5.5
 
-- Restore missing Antigravity tool IDs for verified signed Copilot continuations.
-- Report ambiguous tool results without sending them to a model source.
+- Prefer GPT-6.2 Sol High for new Codex setup and Carbon High on first Antigravity enablement when the model catalog supports them.
+- Choose Random to cycle through existing tool activity animations or No animation to collapse the panel.
+- Repair late Responses tool arguments and keep generated failure events in sequence.
+- Display Gemini prompt blocks as filtered responses.
 
-Unverified: a naturally ID-less signed turn on a real Google account and gateway mode on a physical Windows device.
+Unverified: fresh Codex and Antigravity desktop profiles with live accounts, and gateway mode on a physical Windows device.

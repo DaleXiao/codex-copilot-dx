@@ -1,6 +1,8 @@
 export const CODEX_AUTO_REVIEW_MODEL = "codex-auto-review";
 export const DEFAULT_CODEX_AUTO_REVIEW_MODEL = "gpt-6.1-sol";
 export const CODEX_GPT6_MODEL = "gpt-6-astra";
+export const INITIAL_CODEX_MODEL = "gpt-6.2-sol";
+export const INITIAL_CODEX_EFFORT = "high";
 export const AUTO_REVIEW_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max", "minimal", "none"];
 
 export function autoReviewReasoningEfforts(model) {
@@ -54,6 +56,13 @@ export function resolveCopilotPriorityTierModel(model, serviceTier, models) {
 function copilotModelData(models) {
   const data = Array.isArray(models) ? models : models?.data;
   return Array.isArray(data) ? data : [];
+}
+
+export function hasInitialCodexModel(catalog) {
+  return copilotModelData(catalog).some(model => (model?.public_id ?? model?.id) === INITIAL_CODEX_MODEL
+    && model.model_picker_enabled !== false && (!model.policy?.state || model.policy.state === "enabled")
+    && hasOpenAIEndpoint(model) && (model.capability ? model.capability.values.reasoning !== false
+      && model.capability.values.reasoning_efforts?.includes(INITIAL_CODEX_EFFORT) : autoReviewReasoningEfforts(model).includes(INITIAL_CODEX_EFFORT)));
 }
 
 export function modelContextWindowTokens(models, id) {

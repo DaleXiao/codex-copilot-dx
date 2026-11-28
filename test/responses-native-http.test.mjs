@@ -23,6 +23,51 @@ function responsesSse(...events) {
   });
 }
 
+test("native Responses repairs parallel empty tool completions from late deltas or the final snapshot", async () => {
+  const first = { id: "fc_first", call_id: "call_first", type: "function_call", name: "lookup", arguments: "" };
+  const second = { id: "fc_second", call_id: "call_second", type: "function_call", name: "lookup", arguments: "" };
+  const full = ['{"key":1}', '{"key":2}'];
+  const events = [
+    { type: "response.output_item.added", output_index: 0, item: first },
+    { type: "response.output_item.added", output_index: 1, item: second },
+    { type: "response.function_call_arguments.done", output_index: 0, item_id: first.id, arguments: "" },
+    { type: "response.output_item.done", output_index: 0, item: first },
+    { type: "response.output_item.done", output_index: 1, item: second },
+    { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: full[0] },
+    { type: "response.completed", response: { id: "resp_late_args", status: "completed", output: [first, second]
+      .map((item, index) => ({ ...item, arguments: index ? full[index] : "" })) } },
+  ].map((event, sequence_number) => ({ ...event, sequence_number }));
+  const reply = await invokeAdapter({ responsesFn: async () => responsesSse(...events) }, {
+    body: { model: "gpt-5.6-sol", stream: true, input: "tool completion fixture" },
+  });
+  assert.equal(reply.status, 200);
+  const wire = reply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  assert.deepEqual(wire.map(event => event.type), [
+    "response.output_item.added", "response.output_item.added", "response.function_call_arguments.delta",
+    "response.function_call_arguments.done", "response.output_item.done", "response.output_item.done", "response.completed",
+  ]);
+  assert.equal(wire[3].arguments, full[0]);
+  assert.deepEqual(wire.slice(4, 6).map(event => event.item.arguments), full);
+  assert.deepEqual(wire.at(-1).response.output.map(item => item.arguments), full);
+  assert.ok(wire.every((event, index) => index === 0 || event.sequence_number > wire[index - 1].sequence_number));
+});
+
+test("a synthesized failure follows the highest valid downstream sequence even after a regressing chunk", async () => {
+  for (const upstreamError of [false, true]) {
+    const reply = await invokeAdapter({ responsesFn: async () => responsesSse(
+      { type: "response.created", sequence_number: 1, response: { id: "resp_sequence" } },
+      { type: "response.output_text.delta", sequence_number: 19, delta: "first" },
+      { type: "response.output_text.delta", sequence_number: 3, delta: "second" },
+      ...(upstreamError ? [{ type: "error", sequence_number: 4, code: "fixture" }] : []),
+    ) }, { body: { model: "gpt-5.6-sol", stream: true, input: "sequence fixture" } });
+    const events = reply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(reply.status, 200);
+    assert.equal(events.at(-1).type, "response.failed");
+    assert.equal(events.at(-1).sequence_number, 20);
+    assert.equal(events.filter(event => event.type === "response.failed").length, 1);
+  }
+});
+
 test("all native terminal outcomes survive late duplicate events and transport errors", async () => {
   for (const outcome of ["completed", "incomplete", "failed"]) {
     for (const late of ["event", "transport"]) {

@@ -65,13 +65,13 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
       catch (error) { warning(error.message);return null; }
     },
     retireImages,
-    async configure() {
+    async configure({ initialModels } = {}) {
       try {
         const { retirePredictionIntegration } = await import("./prediction-retirement.mjs");
         retirePredictionIntegration();
       } catch { /* Legacy cleanup is optional; never interrupt or clutter core startup. */ }
       try {
-        const result = ensureCodexConfig(port, { host, ...(configLog ? { log: configLog } : {}) });
+        const result = ensureCodexConfig(port, { host, initialModels, ...(configLog ? { log: configLog } : {}) });
         codexSetup = { setup: result.coreSetup, checked_at: new Date().toISOString() };
       } catch (error) { codexSetup = { setup: "configuration_unavailable", checked_at: new Date().toISOString() };throw error; }
       retireImages();

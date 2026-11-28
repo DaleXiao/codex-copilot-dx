@@ -17,6 +17,45 @@ function fixture(t, before = '') {
   return { options, file, journal, read: () => parse(fs.readFileSync(file, 'utf8')) };
 }
 
+test("the first native configuration sets high only for a catalog-supported GPT-6.2 Sol", t => {
+  for (const [fresh, supportsHigh] of [[true, true], [true, false], [false, true]]) {
+    const f = fixture(t, 'model = "user-choice"\nmodel_reasoning_effort = "low"\n');
+    if (fresh) fs.unlinkSync(f.file);
+    const nativeModels = [{ public_id: "gpt-6.2-sol", supported_endpoints: ["/responses"],
+      capability: { values: { reasoning_efforts: supportsHigh ? ["high"] : ["low"] } } }];
+    const options = { ...f.options, model: undefined, nativeModels };
+    configureCodexApi(options);
+    const initialized = fresh && supportsHigh;
+    assert.equal(f.read().model, initialized ? "gpt-6.2-sol" : fresh ? undefined : "user-choice");
+    assert.equal(f.read().model_reasoning_effort, initialized ? "high" : fresh ? undefined : "low");
+    if (initialized) {
+      fs.writeFileSync(f.file, fs.readFileSync(f.file, "utf8").replace('"high"', '"medium"'));
+      configureCodexApi(options);
+      assert.equal(f.read().model_reasoning_effort, "medium");
+      configureCodexApi({ ...options, restore: true });
+      assert.equal(f.read().model, undefined);
+      assert.equal(f.read().model_reasoning_effort, "medium");
+    }
+  }
+});
+
+test("the first connection sync can wait for the account catalog once", t => {
+  for (const chooseManually of [false, true]) {
+    const f = fixture(t);
+    fs.unlinkSync(f.file);
+    const options = { ...f.options, model: undefined };
+    configureCodexApi({ ...options, nativeCatalogReady: false });
+    assert.equal(f.read().model, undefined);
+    if (chooseManually) fs.appendFileSync(f.file, '\nmodel = "user-choice"\n');
+    const nativeModels = [{ public_id: "gpt-6.2-sol", supported_endpoints: ["/responses"],
+      capability: { values: { reasoning_efforts: ["high"] } } }];
+    configureCodexApi({ ...options, nativeModels });
+    assert.equal(f.read().model, chooseManually ? "user-choice" : "gpt-6.2-sol");
+    assert.equal(f.read().model_reasoning_effort, chooseManually ? undefined : "high");
+    assert.equal(JSON.parse(fs.readFileSync(f.journal)).initialDefaultPending, undefined);
+  }
+});
+
 test('native takeover owns the base URL, retains OpenAI identity and restores exact root declarations', t => {
   const before = '# unchanged\n"model" = "original"\nopenai_base_url = "https://previous.test/v1" # restore this\n[features]\ncontext_management = true\n';
   const f = fixture(t, before);

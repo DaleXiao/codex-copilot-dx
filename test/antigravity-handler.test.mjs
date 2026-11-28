@@ -245,6 +245,29 @@ async function bounded(promise){
   let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("fixture did not settle")),1500)})])}finally{clearTimeout(timer)}
 }
 
+test("prompt-only Gemini blocks survive native JSON and SSE as a content filter result", async () => {
+  const blocked = { promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "fixture" } };
+  for (const stream of [false, true]) {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const tracker = metrics.begin("antigravity", { application: "gemini_app" });
+    const f = fixture({ resolveNativeModel: () => ({ source: "api_fixture", model: "gemini-fixture", transport: { client: {
+      async gemini(_body, options) {
+        options.onUpstreamStart();
+        return stream ? new Response(`data: ${JSON.stringify(blocked)}\n\n`, { headers: { "content-type": "text/event-stream" } }) : Response.json(blocked);
+      },
+    } } }) });
+    const result = await runWithRequestContext({ streamPerformance: tracker }, () =>
+      invoke(f.handler, body("ccdx-gemini-fixture"), stream ? {} : { url: "/antigravity/v1internal:generateContent" }).done);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200);
+    const envelope = JSON.parse(stream ? result.text.split("\n")[0].slice(6) : result.text);
+    assert.deepEqual(envelope.response.promptFeedback, blocked.promptFeedback);
+    const observation = metrics.snapshot().recent_requests.at(-1);
+    assert.equal(observation.outcome, "incomplete");
+    assert.equal(observation.stop_reason, "content_filter");
+  }
+});
+
 test("Copilot Antigravity preserves retry guidance and correlation without exposing the source body or retrying",async()=>{
   let calls=0;const evidence=[],gate=createRequestAdmission({maxBytes:4096});
   const f=fixture({acquireRequest:gate,client:{chatCompletions:async()=>{

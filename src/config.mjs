@@ -7,6 +7,7 @@ import { codexTomlStatements, configValue, parseCodexToml, validateManagedConfig
 import { codexPaths } from "./codex-paths.mjs";
 import { codexBaseUrlManaged } from "./codex-api-config.mjs";
 import { withFileLockSync } from "./lock.mjs";
+import { hasInitialCodexModel, INITIAL_CODEX_EFFORT, INITIAL_CODEX_MODEL } from "./models.mjs";
 
 const MODEL_CONTEXT_WINDOW = 1_000_000;
 const MODEL_AUTO_COMPACT_TOKEN_LIMIT = 900_000;
@@ -212,10 +213,13 @@ export function computeUpdatedCodexConfig(
   return { content: updated, changed };
 }
 
-export function initialCodexConfig(adapterPort, adapterHost) {
+export function initialCodexConfig(adapterPort, adapterHost, initialModels) {
   const baseUrl = `${adapterBaseUrl(adapterHost, adapterPort)}/v1`;
+  const initial = hasInitialCodexModel(initialModels)
+    ? `model = "${INITIAL_CODEX_MODEL}"\nmodel_reasoning_effort = "${INITIAL_CODEX_EFFORT}"\n`
+    : "";
   const base = `openai_base_url = "${baseUrl}"
-model_context_window = ${MODEL_CONTEXT_WINDOW}
+${initial}model_context_window = ${MODEL_CONTEXT_WINDOW}
 model_auto_compact_token_limit = ${MODEL_AUTO_COMPACT_TOKEN_LIMIT}
 
 [shell_environment_policy]
@@ -260,6 +264,7 @@ function ensureCodexConfigUnlocked(adapterPort = 2026, {
   filePath,
   host = "127.0.0.1",
   log = console.log,
+  initialModels,
   ...options
 } = {}) {
   const baseUrl = `${adapterBaseUrl(host, adapterPort)}/v1`;
@@ -276,7 +281,7 @@ function ensureCodexConfigUnlocked(adapterPort = 2026, {
   // Commit essential configuration independently. Image-only parse/edit/write
   // failures must not roll it back or close an otherwise usable GPT adapter.
   const core = content === undefined
-    ? { content: initialCodexConfig(adapterPort, host), changed: true }
+    ? { content: initialCodexConfig(adapterPort, host, initialModels), changed: true }
     : computeUpdatedCodexConfig(content, adapterPort, host, { preserveBaseUrl: codexBaseUrlManaged({ ...options, filePath }) });
   if (!core.changed) {
     log(status("ok", parseCodexToml(core.content).openai_base_url === baseUrl ? `Codex already points to ${baseUrl}` : "Codex configuration unchanged; existing base URL preserved"));

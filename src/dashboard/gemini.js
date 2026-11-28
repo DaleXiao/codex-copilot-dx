@@ -8,7 +8,10 @@
   const controls=['gemini-enabled','gemini-open','gemini-refresh','gemini-save','gemini-cancel','gemini-use-app-default'];
   const selected=()=>state?.models.filter(model=>model.selected!==false).map(model=>model.id)||[];
   const savedDefault=()=>state?.default_model??null;
-  const currentDefault=()=>defaultDraft===undefined?savedDefault():defaultDraft;
+  const currentDefault=()=>{
+    const preferred=defaultDraft===undefined?savedDefault():defaultDraft;
+    return draft===null||draft.includes(preferred)?preferred:null;
+  };
   const modelsDirty=()=>currentDefault()!==savedDefault()||draft!==null&&JSON.stringify([...draft].sort())!==JSON.stringify(selected().sort());
   const savedTimeout=()=>String(state?.copilot_timeout_seconds??'');
   const timeoutDirty=()=>timeoutDraft!==undefined&&timeoutDraft!==savedTimeout();
@@ -92,7 +95,7 @@
           const saved=ids.filter(id=>selected().includes(id)),checked=input.checked;
           const values=checked&&saved.length?saved:ids,next=new Set(draft||selected());
           for(const id of values)if(checked)next.add(id);else next.delete(id);
-          draft=[...next];if(!checked&&values.includes(currentDefault()))defaultDraft=null;
+          draft=[...next];
           notice=null;clear('gemini-note');render();
         });
         label.append(input,document.createTextNode(model.name));name.append(label);row.append(name);
@@ -164,7 +167,8 @@
   el('gemini-enabled').addEventListener('change',event=>void load(event.target.checked?'enable':'disable'));
   el('gemini-model-form').addEventListener('submit',event=>{
     event.preventDefault();if(!dirty())return;
-    void load('models',{...(modelsDirty()?{models:draft||selected(),...(defaultDraft!==undefined?{default_model:defaultDraft}:{})}:{}),
+    const preferred=currentDefault();
+    void load('models',{...(modelsDirty()?{models:draft||selected(),...(preferred!==savedDefault()?{default_model:preferred}:{})}:{}),
       ...(timeoutDirty()?{copilot_timeout_seconds:timeoutDraft===''?null:Number(timeoutDraft)}:{}),
       ...(nativeDirty()?{native_source:nativeDraft}:{})});
   });

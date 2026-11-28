@@ -1208,7 +1208,7 @@ try {
         await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
         assert.equal(await page.locator("#gemini-reopen").isVisible(),false);
         const selectedRoutes=["ccdx-copilot-gemini-4-carbon-high",...['low','medium','high'].map(level=>'ccdx-copilot-gemini-4-argon-'+level)];
-        const subset=await page.request.post(`http://127.0.0.1:${server.address().port}/_ccdx/ui/gemini`,{headers:{'X-CCDX-Dashboard':'1',Origin:`http://127.0.0.1:${server.address().port}`},data:{action:'models',models:selectedRoutes}});assert.equal(subset.status(),200);
+        const subset=await page.request.post(`http://127.0.0.1:${server.address().port}/_ccdx/ui/gemini`,{headers:{'X-CCDX-Dashboard':'1',Origin:`http://127.0.0.1:${server.address().port}`},data:{action:'models',models:selectedRoutes,default_model:selectedRoutes[0]}});assert.equal(subset.status(),200);
         await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
         assert.equal(await modelBoxes.first().isChecked(),true,"A saved effort subset is a selected model");
         const timeoutSetting = page.locator("#gemini-copilot-timeout");
@@ -1229,7 +1229,13 @@ try {
         await timeoutSetting.fill("");await page.locator("#gemini-save").click();
         await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
         assert.equal(await timeoutSetting.inputValue(), "");
-        await modelBoxes.first().uncheck();await modelBoxes.first().check();assert.equal(await page.locator("#gemini-save").isDisabled(),true,"Off/on restores the saved subset without expanding it");
+        const carbonDefault=page.locator("#gemini-models tr").filter({hasText:"Gemini 4 Carbon"}).locator("td:last-child button");
+        assert.equal(await carbonDefault.getAttribute("aria-pressed"),"true");
+        await modelBoxes.first().uncheck();
+        assert.equal(await carbonDefault.getAttribute("aria-pressed"),"false");
+        await modelBoxes.first().check();
+        assert.equal(await carbonDefault.getAttribute("aria-pressed"),"true");
+        assert.equal(await page.locator("#gemini-save").isDisabled(),true,"Off/on restores the saved subset and default");
         await modelBoxes.first().uncheck();
         await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
         assert.equal(await modelBoxes.first().isChecked(),false,"Refresh keeps the model draft");

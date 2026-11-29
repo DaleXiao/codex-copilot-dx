@@ -73,6 +73,20 @@ function contentValue(parts) {
   return parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
 }
 
+function reservedToolResultIds(contents, messageIndex, partIndex, name) {
+  const reserved = new Set();
+  for (; messageIndex < contents.length; messageIndex++, partIndex = 0) {
+    const parts = contents[messageIndex]?.parts;
+    if (!Array.isArray(parts)) break;
+    for (; partIndex < parts.length; partIndex++) {
+      const result = parts[partIndex]?.functionResponse;
+      if (!result) return reserved;
+      if (result.name === name && typeof result.id === "string" && result.id) reserved.add(result.id);
+    }
+  }
+  return reserved;
+}
+
 export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
@@ -163,9 +177,14 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
         flush();const response = part.functionResponse;
         if (!object(response) || typeof response.name !== "string" || !object(response.response)) throw invalid("Invalid Gemini function response");
         const queue = queues.get(response.name) || [];
-        if (recoveredPending && !response.id && queue.length > 1 && queue.some(id => recoveredPending.has(id)))
-          throw invalid("Ambiguous Gemini tool results without call IDs", 400, "ccdx_antigravity_ambiguous_tool_result");
-        const id = response.id || queue[0];
+        let id = response.id || queue[0];
+        if (recoveredPending && !response.id && queue.length > 1 && queue.some(id => recoveredPending.has(id))) {
+          // Explicit IDs in this result group reserve their calls even when the client sends them later.
+          const reserved = reservedToolResultIds(request.contents, i, j + 1, response.name);
+          const remaining = queue.filter(candidate => !reserved.has(candidate));
+          if (remaining.length !== 1) throw invalid("Ambiguous Gemini tool results without call IDs", 400, "ccdx_antigravity_ambiguous_tool_result");
+          id = remaining[0];
+        }
         if (!id || pending.get(id) !== response.name) throw invalid("Gemini function response has no matching call");
         pending.delete(id);recoveredPending?.delete(id);const at = queue.indexOf(id);if (at >= 0) queue.splice(at, 1);
         messages.push({ role: "tool", tool_call_id: id, content: JSON.stringify(response.response) });

@@ -171,7 +171,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     const listener=gateway;
     if(wire.method!=="countTokens")res.once("finish",()=>{if(res.statusCode>=200&&res.statusCode<300)listener.observe?.("inference");});
-    return handler(req,res,wire);
+    return handler(req,res,{...wire,launch:listener});
   }
   function snapshot(){
     const config=settings(),sourceEnabled=readAccessSettings(options).providers.github,activity=handler.snapshot(config);

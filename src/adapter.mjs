@@ -354,7 +354,8 @@ export function createAdapterHandler(options = {}) {
 
     if (req.method === "GET" && pathname === "/v1/models") {
       const { serveAdapterModels } = await import("./adapter-models-route.mjs");
-      return serveAdapterModels(req, res, { target, codexModelRegistry, codexModelCatalog, listModelsFn, upstreamTimeoutMs,
+      return serveAdapterModels(req, res, { target, currentTarget: options.providerRuntime && (() => options.providerRuntime.current(req)),
+        codexModelRegistry, codexModelCatalog, listModelsFn, upstreamTimeoutMs,
         managedBindings: options.providerRuntime?.hasModelBindings?.(), cachedModelsTimeoutMs: options.cachedModelsTimeoutMs });
     }
 

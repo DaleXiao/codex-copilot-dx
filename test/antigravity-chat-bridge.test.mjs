@@ -171,6 +171,28 @@ test("a signed tool pair without IDs recovers the original IDs in the outbound c
   assert.deepEqual(request,before);
 });
 
+test("signed same-name results reserve later explicit IDs before pairing a missing one",()=>{
+  const cache=createAntigravityOpaqueReasoning();
+  const scope=["fixture-account","fixture-model","fixture-conversation"];
+  const issued=["issued-one","issued-two"].map((id,index)=>({id,name:"lookup",args:{index}}));
+  cache.remember(scope,issued);
+  const request={contents:[
+    {role:"model",parts:issued.map(({name,args},index)=>({functionCall:{name,args},...(index===0?{thoughtSignature:"fixture-signature"}:{})}))},
+    {role:"user",parts:[{functionResponse:{name:"lookup",response:{value:"second"}}}]},
+    {role:"user",parts:[{functionResponse:{id:"issued-one",name:"lookup",response:{value:"first"}}}]},
+  ]};
+  const options={model:"fixture-model",
+    acceptSignedToolTurn:parts=>cache.recoverToolTurn(scope,parts.map(part=>part.functionCall))};
+  const before=structuredClone(request);
+  const {chat}=antigravityToChat(request,options);
+  assert.deepEqual(chat.messages.filter(message=>message.role==="tool").map(message=>
+    [message.tool_call_id,JSON.parse(message.content).value]),[["issued-two","second"],["issued-one","first"]]);
+  assert.deepEqual(request,before);
+
+  delete request.contents[2].parts[0].functionResponse.id;
+  assert.throws(()=>antigravityToChat(request,options),{code:"ccdx_antigravity_ambiguous_tool_result"});
+});
+
 test("stream emits text promptly and reconstructs split tool arguments without losing integers", async () => {
   const { originalNames } = antigravityToChat({ contents: [{ role: "user", parts: [{ text: "hi" }] }], tools: [{ functionDeclarations: [declaration] }] }, { model: "fixture" });
   const events = [

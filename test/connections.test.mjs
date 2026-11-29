@@ -100,6 +100,27 @@ function runtime(t, overrides = {}) {
     } }) }), ...overrides });
   t.after(() => result.close());return { home, env: overrides.env || { CCDX_M365: "0" }, runtime: result, calls, catalogCalls, stored, configured };
 }
+
+test("Codex offers only available models and shows a retired saved model as unavailable", async t => {
+  const old = { id: "gpt-5.6-terra", supported_endpoints: ["/responses"] };
+  const current = { ...old, id: "gpt-6.1-terra" };
+  const restricted = { ...old, id: "gpt-restricted", policy: { state: "disabled" } };
+  const hidden = { ...old, id: "gpt-hidden", model_picker_enabled: false };
+  const githubRegistry = { models: { data: [old, current] } };
+  const s = runtime(t, { githubRegistry });
+  await s.runtime.manageConnections({ operation: "client", id: "codex", enabled: true, allowed: ["github"],
+    deployments: [{ source: "github", model: old.id }], default_model: old.id });
+
+  githubRegistry.models = { data: [current, restricted, hidden] };
+  const plan = s.runtime.connections().clients.find(client => client.id === "codex").model_plan;
+  assert.deepEqual(plan.available.map(model => model.id), [current.id]);
+  assert.deepEqual(plan.unavailable.map(({ id, reason }) => [id, reason]), [[old.id, "model_missing"]]);
+  assert.equal(plan.default_unavailable, true);
+
+  const fresh = runtime(t, { githubRegistry }).runtime.connections().clients.find(client => client.id === "codex").model_plan;
+  assert.deepEqual(fresh.available.map(model => model.id), [current.id]);
+  assert.deepEqual(fresh.unavailable, []);
+});
 async function save(r, options = {}) {
   const { id, enabled, secret_ref, ...config } = structuredClone(apiConfig);
   const state = await r.manageConnections({ operation: "save_api", config, allowed: ["codex", "claude_app", "claude_code"], key: "synthetic-key-only", ...options });

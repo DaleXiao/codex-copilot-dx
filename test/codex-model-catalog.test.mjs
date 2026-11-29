@@ -328,7 +328,7 @@ test("Codex catalog loader rejects relative binary paths", async () => {
   assert.equal(await relative.load(), null);
 });
 
-test("dual model response exposes eligible GPT-6 without changing other models or Copilot data", () => {
+test("dual model response exposes eligible GPT-6 and preserves available native models and Copilot data", () => {
   const copilotModels = {
     object: "list",
     data: [copilotGpt6(), { id: "gpt-5.6-sol", supported_endpoints: ["/responses"] }],
@@ -354,6 +354,22 @@ test("dual model response exposes eligible GPT-6 without changing other models o
   assert.deepEqual(response.models[1].supported_reasoning_levels, bundledGpt6.supported_reasoning_levels);
   assert.equal(response.models[1].supported_reasoning_levels.at(-1).effort, "ultra");
   assert.deepEqual(response.models[1].unknown_capability, { future: true });
+});
+
+test("native picker visibility follows catalog availability for Terra and other bundled models", () => {
+  const slugs = ["gpt-5.6-terra", "gpt-6.1-terra", "gpt-restricted", "gpt-hidden", "gpt-unroutable"];
+  const codexCatalog = { models: slugs.map(slug => ({ slug, visibility: "list", metadata: { keep: true } })) };
+  const copilotModels = { data: [
+    copilotModel("gpt-6.1-terra"),
+    copilotGpt6({ id: "gpt-restricted", policy: { state: "disabled" } }),
+    copilotGpt6({ id: "gpt-hidden", model_picker_enabled: false }),
+    copilotGpt6({ id: "gpt-unroutable", supported_endpoints: ["/embeddings"] }),
+  ] };
+  const response = buildCodexModelResponse({ copilotModels, codexCatalog });
+  assert.deepEqual(response.models.filter(model => model.visibility === "list").map(model => model.slug), ["gpt-6.1-terra"]);
+  assert.deepEqual(response.models[0], { ...codexCatalog.models[0], visibility: "hide" });
+  assert.deepEqual(response.data, copilotModels.data);
+  assert.ok(codexCatalog.models.every(model => model.visibility === "list"));
 });
 
 test("dual model response advertises GPT-6 Fast only with an exact eligible fast model", () => {
@@ -449,7 +465,7 @@ test("eligible GPT-6.1 Sol uses the installed Sol schema without inventing Fast 
   const next = response.models.find((model) => model.slug === "gpt-6.1-sol");
 
   assert.deepEqual(codexCatalog, original);
-  assert.deepEqual(response.models[0], codexCatalog.models[0]);
+  assert.deepEqual(response.models[0], { ...codexCatalog.models[0], visibility: "hide" });
   assert.equal(next.display_name, "GPT-6.1-Sol");
   assert.equal(next.default_reasoning_level, "low");
   assert.equal(next.priority, 1);
@@ -534,7 +550,7 @@ test("GPT-6 remains hidden unless the Copilot entry is unambiguously eligible", 
     const models = buildCodexModelResponse({ copilotModels: payload, codexCatalog: {
       models: [bundledCatalog.models[0], { ...bundledGpt6, visibility: "list" }],
     } }).models;
-    assert.deepEqual(models[0], bundledCatalog.models[0]);
+    assert.deepEqual(models[0], { ...bundledCatalog.models[0], visibility: "hide" });
     assert.equal(models[1].visibility, "hide");
   }
 

@@ -130,7 +130,7 @@ export function createCopilotClientRuntime({
       maxBytes: MAX_UPSTREAM_MODEL_CATALOG_BYTES,
       label: "Copilot model catalog",
     });
-    if (response.ok) {
+    if (response.ok && !signal.aborted) {
       try {
         const parsed = JSON.parse(body), models = normalizeModelList(parsed);
         cacheModelEndpoints(models);
@@ -160,9 +160,15 @@ export function createCopilotClientRuntime({
     return waitForSingleflight(flight, signal);
   }
 
-  function resetModelListSingleflightForTests() {
+  function cancelModelListFlights() {
     for (const flight of modelListFlights.values()) flight.controller.abort();
     modelListFlights.clear();
+  }
+
+  function invalidateCredentials() {
+    tokenSession.invalidateCredentials();
+    cancelModelListFlights();
+    modelEndpointCache.clear();
   }
 
   async function responses(reqBody, {
@@ -245,7 +251,7 @@ export function createCopilotClientRuntime({
   function resetForTests() {
     tokenSession.resetForTests();
     resetModelEndpointCacheForTests();
-    resetModelListSingleflightForTests();
+    cancelModelListFlights();
   }
 
   return Object.freeze({
@@ -258,11 +264,11 @@ export function createCopilotClientRuntime({
     runtimeStatus,
     getCopilotToken: tokenSession.getToken,
     reuseVerifiedAuth: tokenSession.reuseVerifiedAuth,
-    invalidateCredentials: tokenSession.invalidateCredentials,
+    invalidateCredentials,
     resetTokenForTests: tokenSession.resetForTests,
     chatCompletions,
     listModels,
-    resetModelListSingleflightForTests,
+    resetModelListSingleflightForTests: cancelModelListFlights,
     responses,
     responsesCompact,
     images,

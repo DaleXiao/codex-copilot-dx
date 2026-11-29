@@ -43,17 +43,17 @@
 
       <main id="main-content" tabindex="-1">
         <section class="intro">
-          <h1><span id="page-title" data-i18n="overview">Overview</span></h1>
+          <div class="application-identity" id="application-identity"><h1><span id="page-title" data-i18n="overview">Overview</span></h1></div>
           <p id="page-settings-note" class="hint" role="status"></p>
           <div id="application-launch" hidden>
-            <button type="button" id="application-open"><span aria-hidden="true">↗</span><span id="application-open-label" data-i18n="application_open">Open app</span></button>
-            <details id="application-launch-options" hidden>
-              <summary data-i18n="antigravity_launch_options">Open with</summary>
-              <div class="section-actions">
-                <button type="button" id="antigravity-open-google" data-i18n="antigravity_google_mode">Google sign-in</button>
-                <button type="button" id="antigravity-open-gateway" data-i18n="antigravity_gateway_mode">CCDX gateway</button>
-              </div>
-            </details>
+            <div class="application-launch-buttons">
+              <button type="button" id="application-open"><span aria-hidden="true">↗</span><span id="application-open-label" data-i18n="application_open">Open app</span></button>
+              <button type="button" id="application-launch-options" aria-label="Launch mode" data-i18n-label="antigravity_launch_options" aria-haspopup="menu" aria-expanded="false" aria-controls="antigravity-launch-menu" hidden><span aria-hidden="true">⌄</span></button>
+            </div>
+            <div id="antigravity-launch-menu" role="menu" aria-labelledby="application-launch-options" hidden>
+              <button type="button" id="antigravity-open-google" role="menuitemradio" aria-checked="false" tabindex="-1"><span data-i18n="antigravity_google_mode">Google sign-in</span><span class="launch-check" aria-hidden="true">✓</span></button>
+              <button type="button" id="antigravity-open-gateway" role="menuitemradio" aria-checked="false" tabindex="-1"><span data-i18n="antigravity_gateway_mode">CCDX gateway</span><span class="launch-check" aria-hidden="true">✓</span></button>
+            </div>
             <span id="application-state" class="hint" role="status" aria-live="polite"></span>
           </div>
           <div id="preferences-status" class="preferences-status" role="status" aria-live="polite" hidden></div>

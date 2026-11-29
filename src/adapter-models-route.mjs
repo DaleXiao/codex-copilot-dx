@@ -27,6 +27,7 @@ async function sendModelList(res, models, {
   statusCode = 200,
   restrictToUpstream = false,
   providerCatalog,
+  beforeSend = () => true,
 } = {}) {
   let body = rawBody || JSON.stringify(models);
   if (clientVersion && typeof providerCatalog === "function") {
@@ -40,7 +41,7 @@ async function sendModelList(res, models, {
       response = buildCodexModelResponse({ copilotModels: models, codexCatalog, restrictToUpstream });
     } catch {}
     if (!response) {
-      if (res.destroyed || res.writableEnded) return false;
+      if (res.destroyed || res.writableEnded || !beforeSend()) return false;
       res.writeHead(503, {
         "Content-Type": "application/json",
         "Retry-After": "5",
@@ -57,7 +58,7 @@ async function sendModelList(res, models, {
     }
     body = JSON.stringify(response);
   }
-  if (res.destroyed || res.writableEnded) return false;
+  if (res.destroyed || res.writableEnded || !beforeSend()) return false;
   res.writeHead(statusCode, { "Content-Type": "application/json", ...headers });
   res.end(body);
   return true;
@@ -72,15 +73,37 @@ async function sendLastKnownGoodModels(res, modelRegistry, options = {}) {
   return true;
 }
 
-export function serveAdapterModels(req, res, { target, codexModelRegistry, codexModelCatalog, managedBindings,
+export function serveAdapterModels(req, res, { target, currentTarget, codexModelRegistry, codexModelCatalog, managedBindings,
   listModelsFn, upstreamTimeoutMs, cachedModelsTimeoutMs } = {}) {
   const clientVersion = modelClientVersion(req.url);
   const selectedRegistry = target?.registry || codexModelRegistry;
   const selectedListModels = target && (target.id !== "github" || managedBindings) ? target.client.listModels : listModelsFn;
-  const modelOptions = { codexModelCatalog, clientVersion, providerCatalog: target?.codexCatalog, restrictToUpstream: Boolean(target && target.id !== "github") };
   const abort = createRequestAbort(req, res);
+  const profile = target?.profileId?.();
+  const generation = selectedRegistry?.generation;
+  const previousModels = selectedRegistry?.models;
   const currentRead = selectedRegistry && {};
   if (currentRead) inFlightCatalogs.set(selectedRegistry, currentRead);
+  function isCurrent() {
+    if (selectedRegistry?.generation !== generation) return false;
+    if (!currentTarget) return true;
+    try {
+      const current = currentTarget();
+      return current?.id === target?.id && current?.profileId?.() === profile
+        && (target?.catalogScope ? current.catalogScope === target.catalogScope : current?.registry === target?.registry);
+    } catch { return false; }
+  }
+  function guard() {
+    if (isCurrent()) return true;
+    const message = "Model source or catalog changed during discovery. Refresh the model list.";
+    const code = "ccdx_model_catalog_superseded";
+    sendJsonError(res, Object.assign(httpError(message, 409), {
+      code, jsonBody: { error: { message, type: "server_error", code } },
+    }));
+    return false;
+  }
+  const modelOptions = { codexModelCatalog, clientVersion, providerCatalog: target?.codexCatalog,
+    restrictToUpstream: Boolean(target && target.id !== "github"), beforeSend: guard };
   // Keep live discovery and explicit auth failures authoritative, but do
   // not make a usable cached picker wait the full inference timeout.
   const modelTimeoutMs = isValidModelList(selectedRegistry?.models)
@@ -90,6 +113,7 @@ export function serveAdapterModels(req, res, { target, codexModelRegistry, codex
   selectedListModels({ signal: abort.signal })
     .then(async ({ status, body }) => {
       abort.clearTimeout();
+      if (!guard()) return;
       if (status >= 200 && status < 300) {
         let models;
         try {
@@ -97,13 +121,16 @@ export function serveAdapterModels(req, res, { target, codexModelRegistry, codex
           if (models !== parsed) body = JSON.stringify(models);
         } catch {}
         if (isValidModelList(models)) {
-          if (currentRead && inFlightCatalogs.get(selectedRegistry) === currentRead && !abort.signal.aborted) {
-            selectedRegistry.models = models;
-          }
           await sendModelList(res, models, {
             ...modelOptions,
             rawBody: body,
             statusCode: status,
+            beforeSend() {
+              if (!guard()) return false;
+              if (currentRead && inFlightCatalogs.get(selectedRegistry) === currentRead
+                && selectedRegistry.models === previousModels && !abort.signal.aborted) selectedRegistry.models = models;
+              return true;
+            },
           });
           return;
         }
@@ -118,6 +145,7 @@ export function serveAdapterModels(req, res, { target, codexModelRegistry, codex
     })
     .catch(async (e) => {
       logRequestFailure("Models", e, abort);
+      if (!guard()) return;
       if (await sendLastKnownGoodModels(res, selectedRegistry, modelOptions)) return;
       if (!res.destroyed && !res.writableEnded) {
         if (!res.headersSent) res.writeHead(e?.statusCode || 502);

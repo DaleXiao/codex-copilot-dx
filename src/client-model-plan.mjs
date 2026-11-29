@@ -19,8 +19,10 @@ export function clientModelExclusion({ client, binding, sourceId, sourceEnabled,
 export function sourceModels(source, client) {
   if (!source) return [];
   const models = source.models?.(client === "codex" ? "gpt" : "claude") || source.registry?.models?.data || [];
-  return models.filter(model => !isImageModel(model) && model.supported_endpoints?.some(endpoint => endpoints[client].includes(endpoint)
-    || client === "codex" && source.id === "github" && ["/chat/completions", "/v1/chat/completions"].includes(endpoint)))
+  return models.filter(model => Array.isArray(model?.supported_endpoints) && !isImageModel(model)
+    && model.model_picker_enabled !== false && (!model.policy?.state || model.policy.state === "enabled")
+    && model.supported_endpoints.some(endpoint => endpoints[client].includes(endpoint)
+      || client === "codex" && source.id === "github" && ["/chat/completions", "/v1/chat/completions"].includes(endpoint)))
     .map(model => model.protocol_capabilities ? { ...model, capability: model.protocol_capabilities[client === "codex" ? "responses" : "messages"] } : model);
 }
 
@@ -34,7 +36,7 @@ export function compileClientModels({ client, binding, source, enabled, names = 
     const provider = source(item.source);
     if (!catalogs.has(provider)) catalogs.set(provider, new Map(sourceModels(provider, client).map(model => [model.id, model])));
     const model = catalogs.get(provider).get(item.model);
-    if (!model || model.policy?.state && model.policy.state !== "enabled" || model.model_picker_enabled === false) continue;
+    if (!model) continue;
     const label = modelDisplayName(model), sourceName = names[item.source] || provider.name || ({ github: "GitHub Copilot", m365: "Microsoft 365" })[item.source] || item.source;
     const key = JSON.stringify([label, sourceName]);
     available.push({ item, provider, model, label, sourceName, key, route: deploymentModelId(item.source, model.id) });counts.set(model.id, (counts.get(model.id) || 0) + 1);

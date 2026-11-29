@@ -135,11 +135,11 @@ If CCDX returns an internal model identifier error, reopen the app from CCDX and
 
 If a Copilot conversation reports a Gemini thought signature, continue the affected history with its original Gemini model or start a new Copilot conversation. CCDX can continue a signed tool replay when it still has a matching record of the complete call group it sent for the same account, model and conversation. The error includes the message and part numbers without including their content.
 
-When Antigravity omits tool IDs, CCDX can recover the original IDs if there is one exact call group for that account, model and conversation. Parallel results with the same tool name require an unambiguous match. If the record expired or the result is ambiguous, start a new conversation to resume work.
+When Antigravity omits tool IDs, CCDX can recover them from an exact call group for the same account, model and conversation. In standalone gateway mode, CCDX delivers a batch with repeated tool names one call at a time and verifies each result before forwarding the original batch once. Verified completed batches can still be used by later requests in that launch. If a continuation is interrupted after submission, CCDX refuses a duplicate submission. If the gateway cannot verify the result, start a new conversation.
 
 ### Standalone App without a Google sign-in
 
-Select a Copilot model and its effort, or a custom Gemini source, in CCDX. In the standalone Antigravity App, sign out of Google and quit the App. On the CCDX Antigravity page, choose **CCDX gateway** under **Open with**. CCDX remembers the choice for the next launch. To switch, choose **Google sign-in**. The main button focuses a running App. Reopening asks for confirmation and may interrupt work. When the desktop sign-in state is unavailable, CCDX lets you choose the mode.
+Select a Copilot model and its effort, or a custom Gemini source, in CCDX. In the standalone Antigravity App, sign out of Google and quit the App. On the CCDX Antigravity page, choose **CCDX gateway** from the arrow beside **Open app**. CCDX remembers the successful choice. To switch, choose **Google sign-in** from the same menu. The main button focuses a running App. Changing the mode while the App is running asks for confirmation before reopening.
 
 From a terminal, use:
 
@@ -147,7 +147,7 @@ From a terminal, use:
 ccdx app antigravity gateway-open
 ```
 
-On macOS and Windows, the gateway launches the verified standalone App in its official Enterprise Gateway mode. The newer native picker reads model names and groups reasoning levels. CCDX keeps the default model and whole groups within the picker limit, and the WebUI reports omitted entries. Older builds can still use the explicit ID list. Check the response and its provider in **Requests**. In app status JSON, `enterprise_gateway_running` reports a listening gateway, `activity.gateway_generation` counts authenticated generation requests, and `catalog_reload` reports the two modes separately. [Google gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
+On macOS and Windows, the gateway launches the verified standalone App in its official Enterprise Gateway mode. The newer native picker reads model names and groups reasoning levels. CCDX keeps the default model and whole groups within the picker limit, and the WebUI reports omitted entries. Older builds can still use the explicit ID list. Check the response and its provider in **Requests**. In `ccdx app antigravity status --format json`, `enterprise_gateway_running` reports a listening gateway and `catalog_reload` reports each mode. Under `activity`, `gateway_generation` counts authenticated requests, `gateway_tool_batches` counts serial batches issued, `gateway_tool_steps` counts locally served steps, and `gateway_tool_idless_batches` counts submitted batches with every result ID missing. [Google gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
 
 The App authenticates to a loopback HTTPS listener with a key scoped to that launch. CCDX uses its existing credentials for the selected model source. Google Cloud seat usage applies in the Google sign-in mode. Existing administrator gateways take precedence and CCDX reports a route conflict. To return to ordinary Google sign-in, quit the App, run `ccdx app antigravity open --standalone` and sign in. The Gemini App on macOS continues to use its regular Google sign-in.
 

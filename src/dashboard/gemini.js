@@ -159,7 +159,7 @@
       if(!controller.signal.aborted){
         if(reading?.controller===controller)reading=null;
         busy=false;pendingAction=null;render();
-        window.dispatchEvent(new CustomEvent('ccdx-gemini-state',{detail:{application:state?.application,needsCatalogReload:(state?.enabled===true&&state.source_enabled!==false||Boolean(state?.native_source))&&state.models_reload_required===true&&state.default_model_unavailable!==true}}));
+        window.dispatchEvent(new CustomEvent('ccdx-gemini-state',{detail:{application:state?.application,launchPreference:state?.launch_preference,needsCatalogReload:(state?.enabled===true&&state.source_enabled!==false||Boolean(state?.native_source))&&state.models_reload_required===true&&state.default_model_unavailable!==true}}));
       }
     }
   }

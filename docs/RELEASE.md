@@ -1,8 +1,7 @@
-# CCDX 1.5.5
+# CCDX 1.5.6
 
-- Prefer GPT-6.2 Sol High for new Codex setup and Carbon High on first Antigravity enablement when the model catalog supports them.
-- Choose Random to cycle through existing tool activity animations or No animation to collapse the panel.
-- Repair late Responses tool arguments and keep generated failure events in sequence.
-- Display Gemini prompt blocks as filtered responses.
+- Use the split launch button on the Antigravity page to choose Google sign-in or the CCDX gateway.
+- Hide unavailable Codex models from the picker and discard discovery results from an account that has changed.
+- Continue same-name Antigravity tool calls when the standalone gateway receives results without IDs. Long conversations can reuse earlier calls, and an interrupted stream does not repeat a submitted batch.
 
-Unverified: fresh Codex and Antigravity desktop profiles with live accounts, and gateway mode on a physical Windows device.
+Unverified: the exact release with a live account on the affected Mac and gateway mode on a physical Windows device.

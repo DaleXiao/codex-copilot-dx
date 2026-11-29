@@ -3,6 +3,40 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { invokeAdapter } from "../test-support/adapter.mjs";
 
+test("a superseded account cannot publish to the model registry or answer an older Codex discovery", async () => {
+  for (const phase of ["upstream", "native catalog"]) {
+    const old = { data: [{ id: "gpt-old", supported_endpoints: ["/responses"] }] };
+    const fresh = { data: [{ id: "gpt-new", supported_endpoints: ["/responses"] }] };
+    const registry = {}, reached = Promise.withResolvers(), release = Promise.withResolvers();
+    let profile = "old";
+    const target = { id: "github", registry, profileId: () => profile };
+    const options = {
+      modelRegistry: registry,
+      providerRuntime: { current: () => target },
+      async listModelsFn() {
+        const models = profile === "old" ? old : fresh;
+        if (phase === "upstream" && models === old) { reached.resolve();await release.promise; }
+        return { status: 200, body: JSON.stringify(models) };
+      },
+      codexModelCatalog: { async load() {
+        if (phase === "native catalog" && profile === "old") { reached.resolve();await release.promise; }
+        return { models: [] };
+      } },
+    };
+    const previous = invokeAdapter(options, { method: "GET", url: "/v1/models?client_version=0.1.0" });
+    await reached.promise;
+    profile = "new";
+    const current = await invokeAdapter(options, { method: "GET", url: "/v1/models" });
+    release.resolve();
+    const obsolete = await previous;
+    assert.equal(current.status, 200);
+    assert.deepEqual(registry.models, fresh);
+    assert.equal(obsolete.status, 409);
+    assert.equal(JSON.parse(obsolete.text).error.code, "ccdx_model_catalog_superseded");
+    assert.doesNotMatch(obsolete.text, /gpt-old/);
+  }
+});
+
 function jsonRequest(body, contentEncoding, headers = {}) {
   const req = Readable.from([body]);
   req.headers = { ...headers };
@@ -81,7 +115,7 @@ test("cached model discovery has a short deadline without changing uncached or a
   assert.equal(uncached.status, 200);
 });
 
-test("HTTP models route adds the complete Codex catalog only for versioned Codex clients", async () => {
+test("HTTP models route adds the Codex catalog with availability only for versioned Codex clients", async () => {
   const live = { object: "list", data: [{
     id: "gpt-6-astra",
     vendor: "OpenAI",
@@ -122,7 +156,7 @@ test("HTTP models route adds the complete Codex catalog only for versioned Codex
   const body = JSON.parse(codex.text);
   assert.deepEqual(loads, [{ clientVersion: "0.153.1" }]);
   assert.deepEqual(body.data, live.data);
-  assert.deepEqual(body.models[0], bundled.models[0]);
+  assert.deepEqual(body.models[0], { ...bundled.models[0], visibility: "hide" });
   assert.deepEqual(body.models[1], {
     slug: "gpt-6-astra",
     visibility: "list",
@@ -132,7 +166,7 @@ test("HTTP models route adds the complete Codex catalog only for versioned Codex
   });
 });
 
-test("versioned Codex model discovery includes eligible GPT-6.1 Sol without dropping bundled models", async () => {
+test("versioned Codex discovery keeps bundled metadata while hiding unavailable models", async () => {
   const live = { data: [{
     id: "gpt-6.1-sol", vendor: "OpenAI", policy: { state: "enabled" },
     model_picker_enabled: true, supported_endpoints: ["/responses"],
@@ -151,7 +185,7 @@ test("versioned Codex model discovery includes eligible GPT-6.1 Sol without drop
   assert.equal(response.status, 200);
   const body = JSON.parse(response.text);
   assert.deepEqual(body.data, live.data);
-  assert.deepEqual(body.models[0], bundled.models[0]);
+  assert.deepEqual(body.models[0], { ...bundled.models[0], visibility: "hide" });
   assert.deepEqual(body.models.find(({ slug }) => slug === "gpt-6.1-sol")?.supported_reasoning_levels,
     [{ effort: "low" }, { effort: "medium" }]);
 });

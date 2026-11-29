@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CODEX_GPT6_MODEL } from "./models.mjs";
+import { sourceModels } from "./client-model-plan.mjs";
 
 // GPT-6 Sol/Luna compatibility metadata comes from OpenAI Codex's public models
 // catalog at commit 0a2eb4696c26ac33204bcd255721ab30220a4774. GPT-6.1 Sol
@@ -159,13 +160,18 @@ export function buildCodexModelResponse({ copilotModels, codexCatalog, restrictT
   if (!copilotModelData(copilotModels) || !codexCatalogIsValid(codexCatalog)) return null;
 
   const bundledSlugs = new Set(codexCatalog.models.map(({ slug }) => slug));
+  const available = restrictToUpstream ? null : new Set(
+    sourceModels({ id: "github", registry: { models: copilotModels } }, "codex").map(model => String(model.id || "").trim()),
+  );
   const models = codexCatalog.models.map((model) => {
     if (restrictToUpstream) {
       return isEligibleCopilotGpt6(copilotModels, model.slug)
         ? { ...catalogModelForCopilot(model, copilotModels, { filterReasoning: true }), upgrade: null }
         : { ...model, visibility: "hide", upgrade: null };
     }
-    if (!MANAGED_GPT6_MODELS.has(model.slug)) return model;
+    if (!MANAGED_GPT6_MODELS.has(model.slug)) {
+      return available.has(model.slug) || model.visibility === "hide" ? model : { ...model, visibility: "hide" };
+    }
     if (!isEligibleCopilotGpt6(copilotModels, model.slug)) return { ...model, visibility: "hide" };
     return catalogModelForCopilot(model, copilotModels, { filterReasoning: model.slug === "gpt-6.1-sol" });
   });

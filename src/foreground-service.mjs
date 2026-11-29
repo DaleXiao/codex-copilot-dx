@@ -295,7 +295,12 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       terminalActivity: terminalConsole,
       handoffState: serviceWorker?.takeState(), isDraining: () => serviceWorker?.draining === true,
       dashboardOptions: { serviceControl, clientVersions, host: ADAPTER_HOST, port: ADAPTER_PORT,
-        credentialsChanged: () => { defaultCopilotClient.invalidateCredentials();profileRuntime = createProfileRuntime({ codexClient: defaultCopilotClient }); },
+        credentialsChanged: () => {
+          defaultCopilotClient.invalidateCredentials();
+          const next = createProfileRuntime({ codexClient: defaultCopilotClient });
+          if (next.codexCredentialFingerprint !== profileRuntime.codexCredentialFingerprint) profileModels.invalidateCatalog();
+          profileRuntime = next;
+        },
         applyAnimation: theme => terminalConsole.apply({ theme }) },
       nativePredictionPac: () => clientIntegration?.pacUrl() || null,
       fixPrediction: async () => (await import("./prediction-control.mjs")).controlPrediction("repair", { integration: await clientIntegrations() }),

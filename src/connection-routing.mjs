@@ -64,6 +64,7 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
         if (codexRequiresKey()) requireCodexKey(req);
         return {
           id: "connections",
+          catalogScope: compiled,
           registry: { models: { data: compiled.models.map(model => ({ ...model, id: model.public_id })) } },
           client: {
             listModels: async () => ({

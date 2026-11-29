@@ -24,7 +24,10 @@ export async function runWebCommand({ host = "127.0.0.1", port = 2026, env = pro
   const serviceControl = createServiceControl({ home, env, providerRuntime: providers });
   const server = await startAdapter(port, host, { providerRuntime: providers, codexModelRegistry: models.codexRegistry,
     dashboardOptions: { home, env, host, port, serviceControl, credentialsChanged: () => {
-      defaultCopilotClient.invalidateCredentials();profile = createProfileRuntime({ home, codexClient: defaultCopilotClient });
+      defaultCopilotClient.invalidateCredentials();
+      const next = createProfileRuntime({ home, codexClient: defaultCopilotClient });
+      if (next.codexCredentialFingerprint !== profile.codexCredentialFingerprint) models.invalidateCatalog();
+      profile = next;
     } } });
   let closing = false;
   const stop = () => { if (closing) return;closing = true;void closeHttpServer(server).catch(() => { server.closeAllConnections();server.close(); }); };

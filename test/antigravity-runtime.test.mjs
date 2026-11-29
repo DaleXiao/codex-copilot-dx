@@ -39,17 +39,22 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   const alias="ccdx-copilot-gemini-4-carbon-high";
   let gateway;
   const runtime=createAntigravityRuntime({...f.options,
+    readToken:()=>"fixture-github-token",
     client:{chatCompletions:async(body,options)=>{
       calls.push(body);options.onUpstreamStart();
       if(body.messages.at(-1)?.content==="parallel fixture"){
         const slices=[
           {choices:[{delta:{tool_calls:[{index:0,id:"tool-one",function:{name:"lookup",arguments:'{"key":'}},{index:1,id:"tool-two",function:{name:"lookup",arguments:'{"key":'}}]}}]},
-          {choices:[{delta:{tool_calls:[{index:1,function:{arguments:"2}"}},{index:0,function:{arguments:"1}"}}]},finish_reason:"tool_calls"}]},
+          {choices:[{delta:{reasoning_opaque:"fixture-batch-opaque",tool_calls:[{index:1,function:{arguments:"2}"}},{index:0,function:{arguments:"1}"}}]},finish_reason:"tool_calls"}]},
         ];
         return new Response(slices.map(row=>"data: "+JSON.stringify(row)+"\n\n").join("")+"data: [DONE]\n\n");
       }
       if(body.messages.at(-1)?.content==="partial fixture"){
         return new Response('data: {"choices":[{"delta":{"content":"partial text"}}]}\n\ndata: {"error":{"code":"unavailable"}}\n\n');
+      }
+      if(body.messages.at(-1)?.role==="tool"&&JSON.parse(body.messages.at(-1).content).value==="fixture cut"){
+        assert.equal(options.retryOptions.retries,0);
+        return new Response('data: {"choices":[{"delta":{"content":"accepted partial continuation"}}]}\n\n');
       }
       return options.signal&&!body.stream
         ?Response.json({choices:[{message:{content:"copilot reply"},finish_reason:"stop"}]})
@@ -106,15 +111,67 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(gateway.observation().scope,"inference");
   assert.ok(calls.every(body=>body.model==="gemini-4-carbon"&&body.reasoning_effort==="high"));
   assert.ok(calls.every(body=>!JSON.stringify(body).includes(key)));
-  const parallel=await request("/v1beta/models/"+alias+":streamGenerateContent?alt=sse",{value:{
+  const toolRoute="/v1beta/models/"+alias+":streamGenerateContent?alt=sse";
+  const batchRequest={
+    sessionId:"fixture-gateway-batch",
     contents:[{role:"user",parts:[{text:"parallel fixture"}]}],
     tools:[{functionDeclarations:[{name:"lookup",parameters:{type:"object",properties:{key:{type:"integer"}}}}]}],
-  }});
-  const observedCalls=parallel.text.split("\n").filter(line=>line.startsWith("data: ")).flatMap(line=>
+  };
+  const readCalls=reply=>reply.text.split("\n").filter(line=>line.startsWith("data: ")).flatMap(line=>
     JSON.parse(line.slice(6)).candidates?.flatMap(candidate=>candidate.content?.parts||[])||[]).flatMap(part=>part.functionCall?[part.functionCall]:[]);
-  assert.equal(observedCalls.length,2);
-  assert.notEqual(observedCalls[0].id,observedCalls[1].id);
-  assert.deepEqual(observedCalls.map(call=>[call.name,call.args.key]).sort(),[["lookup",1],["lookup",2]]);
+  const beforeBatch=calls.length;
+  const parallel=await request(toolRoute,{value:batchRequest});
+  assert.equal(parallel.status,200);
+  const [first,extra]=readCalls(parallel);
+  assert.equal(extra,undefined);assert.equal(first.id,"tool-one");assert.equal(first.args.key,1);
+  const withoutIds=({name,args},value)=>[
+    {role:"model",parts:[{functionCall:{name,args},thoughtSignature:"fixture-signature"}]},
+    {role:"user",parts:[{functionResponse:{name,response:{value}}}]},
+  ];
+  const firstResult={...batchRequest,contents:[...batchRequest.contents,...withoutIds(first,"first result")]};
+  const intermediate=await request(toolRoute,{value:firstResult});
+  assert.equal(intermediate.status,200);
+  const [second,extraSecond]=readCalls(intermediate);
+  assert.equal(extraSecond,undefined);assert.equal(second.id,"tool-two");assert.equal(second.args.key,2);
+  assert.deepEqual(readCalls(await request(toolRoute,{value:firstResult})),[second]);
+  const unrelated=await request(toolRoute,{value:{...firstResult,sessionId:"different-session"}});
+  assert.equal(unrelated.status,400);
+  assert.equal(calls.length,beforeBatch+1);
+
+  const completedBatch={...firstResult,contents:[...firstResult.contents,...withoutIds(second,"second result")]};
+  const competing=await Promise.all([request(toolRoute,{value:completedBatch}),request(toolRoute,{value:completedBatch})]);
+  assert.deepEqual(competing.map(result=>result.status).sort((a,b)=>a-b),[200,409]);
+  const finished=competing.find(result=>result.status===200);
+  assert.equal(finished.status,200);assert.match(finished.text,/copilot stream/);
+  const forwarded=calls.at(-1).messages;
+  const emitted=forwarded.find(message=>message.tool_calls);
+  assert.deepEqual(emitted.tool_calls.map(call=>call.id),["tool-one","tool-two"]);
+  assert.equal(emitted.reasoning_opaque,"fixture-batch-opaque");
+  assert.deepEqual(forwarded.filter(message=>message.role==="tool").map(message=>
+    [message.tool_call_id,JSON.parse(message.content).value]),[["tool-one","first result"],["tool-two","second result"]]);
+  assert.equal((await request(toolRoute,{value:completedBatch})).status,409);
+  assert.equal((await request(toolRoute,{value:firstResult})).status,409);
+  assert.equal(calls.length,beforeBatch+2);
+  assert.equal(runtime.snapshot().activity.gateway_tool_batches,1);
+  assert.equal(runtime.snapshot().activity.gateway_tool_steps,2);
+  assert.equal(runtime.snapshot().activity.gateway_tool_idless_batches,1);
+  const cutBatch={...batchRequest,sessionId:"cut-batch"};
+  const [cutFirst]=readCalls(await request(toolRoute,{value:cutBatch}));
+  const cutStep={...cutBatch,contents:[...cutBatch.contents,...withoutIds(cutFirst,"first")]};
+  const [cutSecond]=readCalls(await request(toolRoute,{value:cutStep}));
+  const cutFinal={...cutStep,contents:[...cutStep.contents,...withoutIds(cutSecond,"fixture cut")]};
+  const beforeCut=calls.length;
+  const cutResult=await request(toolRoute,{value:cutFinal});
+  assert.equal(cutResult.status,200);
+  assert.match(cutResult.text,/accepted partial continuation/);
+  assert.match(cutResult.text,/"error"/);
+  assert.doesNotMatch(cutResult.text,/"finishReason":"STOP"/);
+  assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
+  assert.equal(calls.length,beforeCut+1);
+  assert.equal(runtime.snapshot().activity.gateway_tool_idless_batches,2);
+  const unscoped=await request(toolRoute,{value:{contents:batchRequest.contents,tools:batchRequest.tools}});
+  assert.match(unscoped.text,/stable conversation identifier/);
+  assert.deepEqual(readCalls(unscoped),[]);
   const partial=await request("/v1beta/models/"+alias+":streamGenerateContent?alt=sse",{value:{
     contents:[{role:"user",parts:[{text:"partial fixture"}]}],
   }});
@@ -140,7 +197,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(runtime.snapshot().catalog_reload.gateway,true);
   assert.equal(runtime.snapshot().catalog_reload.google,null);
   assert.equal((await request("/v1beta/models/"+alias+":generateContent",{value:input})).status,503);
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,beforeBatch+6);
   runtime.close();
   assert.equal(fs.existsSync(certificate),false);
   assert.equal(runtime.snapshot().enterprise_gateway_running,false);

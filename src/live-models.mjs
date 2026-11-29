@@ -66,8 +66,7 @@ export function selectableCopilotModels(payload) {
 
 export function publicCopilotModelCatalog(payload) {
   const data=uniqueModelEntries(Array.isArray(payload)?payload:payload.data);
-  const codex=new Set(sourceModels({id:"github",registry:{models:{data}}},"codex")
-    .filter(model=>model.model_picker_enabled!==false&&(!model.policy?.state||model.policy.state==="enabled")).map(model=>model.id));
+  const codex=new Set(sourceModels({id:"github",registry:{models:{data}}},"codex").map(model=>model.id));
   const antigravity=new Set(antigravityCopilotModels({data}).map(model=>model.model));
   return publicModelCatalog(data,{
     selectable:model=>codex.has(model.id)||antigravity.has(model.id)||imageModelCatalog([model]).length>0,

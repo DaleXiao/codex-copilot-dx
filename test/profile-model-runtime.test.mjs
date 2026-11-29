@@ -64,7 +64,7 @@ test("Codex model runtime initializes from the live catalog and persists it", as
 
   const initialized = await runtime.initialize();
 
-  assert.deepEqual(Object.keys(runtime).sort(), ["codexRegistry", "initialize", "refreshAll", "refreshCodex"]);
+  assert.deepEqual(Object.keys(runtime).sort(), ["codexRegistry", "initialize", "invalidateCatalog", "refreshAll", "refreshCodex"]);
   assert.equal(calls, 1);
   assert.equal(runtime.codexRegistry.source, "live");
   assert.deepEqual(initialized.codex.models, models);
@@ -74,6 +74,24 @@ test("Codex model runtime initializes from the live catalog and persists it", as
     profile: "codex",
     credentialFingerprint: CREDENTIAL_FINGERPRINT,
   }), models);
+});
+
+test("credential invalidation retires an active catalog flight and leaves the new account's catalog intact", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-runtime-switch-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const old = deferred(), models = catalog("gpt-new");
+  let fingerprint = "old";
+  const client = clientWithList(() => fingerprint === "old" ? old.promise : modelResult(models));
+  const runtime = createProfileModelRuntime({ codexClient: client, codexCredentialFingerprint: () => fingerprint, home, log: () => {} });
+  const obsolete = runtime.refreshCodex();
+  fingerprint = "new";
+  runtime.invalidateCatalog();
+  assert.equal(runtime.codexRegistry.models, undefined);
+  assert.deepEqual(await runtime.refreshCodex({ strict: true }), models);
+  old.resolve(modelResult(catalog("gpt-old")));
+  await obsolete;
+  assert.deepEqual(client.endpointCatalogs, [models]);
+  assert.deepEqual(runtime.codexRegistry.models, models);
 });
 
 test("Codex model runtime uses a fresh cache without a network refresh", async () => {

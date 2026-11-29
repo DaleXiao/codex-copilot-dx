@@ -208,10 +208,20 @@ export function createProfileModelRuntime({
     return { codex: await refreshCodex() };
   }
 
+  function invalidateCatalog() {
+    refreshFlight = null;
+    codexRegistry.generation = ++refreshGeneration;
+    Object.assign(codexRegistry, {
+      models: undefined, source: "built-in", cacheState: "none", cacheSavedAtMs: null,
+      refreshInFlight: false, lastError: null, lastErrorAtMs: null,
+    });
+  }
+
   return {
     codexRegistry,
     initialize,
     refreshAll,
     refreshCodex,
+    invalidateCatalog,
   };
 }

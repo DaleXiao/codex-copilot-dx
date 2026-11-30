@@ -26,7 +26,7 @@ function fixture(saved, { deferLoad = false } = {}) {
     setTimeout(fn, ms) { timers.set(++sequence, { fn, at: now + ms });return sequence; }, clearTimeout: id => timers.delete(id),
     ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} },
     IntersectionObserver: class { constructor(fn) { intersection = fn; } observe() {} },
-    ccdxToolMachines: () => () => {}, ccdxToolArm: () => () => {}, ccdxToolWarehouse: () => () => {},
+    ccdxToolMachines: () => () => {}, ccdxToolArm: () => () => {}, ccdxToolWarehouse: () => () => {}, ccdxToolLoader: () => () => {},
     ccdxLanguage: { format: (key, values = {}) => key === "model_action_label" ? dashboardLanguage.format(key, values) : `${key}:${values.count ?? ""}`, set: (target, key, values) => { target.textContent = context.ccdxLanguage.format(key, values); } } };
   runInNewContext(script, context);
   return { api: context.ccdxToolActivity, el, motion, document, frames, listeners, downloads, get draws() { return draws; }, get saved() { return saved; },
@@ -40,9 +40,9 @@ const tool = state => ({ id: "tool-one", application: "claude_app", provider: "a
 
 test("motion defaults and removed preferences migrate while valid choices remain", () => {
   for (const saved of [undefined, "orbit", "weave", "busy", "speed", "halo", "grid", "invalid"]) assert.equal(fixture(saved).el("tool-style").value, "production");
-  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "random", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
+  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "random", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
   const f = fixture();f.api.update(data([], [tool("waiting")]), { live: true });
-  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"]) {
+  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader"]) {
     f.style(style);const before = f.draws;f.advance(50);assert.ok(f.draws > before);assert.equal(f.saved, style);
     assert.equal(f.el("tool-state").textContent, "tool_waiting:1");
   }
@@ -52,11 +52,11 @@ test("random visits each style during a long round and off collapses while keepi
   const f = fixture("random");
   f.api.update(data([request()]), { live: true });
   const visited = new Set([f.el("tool-stage").dataset.style]);
-  for (let index = 1; index < 8; index++) {
+  for (let index = 1; index < 9; index++) {
     f.advance(1800);
     visited.add(f.el("tool-stage").dataset.style);
   }
-  assert.deepEqual([...visited].sort(), ["arm", "assembly", "clock", "gantry", "production", "rotary", "sorter", "warehouse"]);
+  assert.deepEqual([...visited].sort(), ["arm", "assembly", "clock", "gantry", "loader", "production", "rotary", "sorter", "warehouse"]);
   f.api.update(data(), { live: true });
   assert.equal(f.frames.size, 0);
   f.api.update(data([request()]), { live: true });
@@ -73,19 +73,21 @@ test("random visits each style during a long round and off collapses while keepi
   assert.equal(f.el("tool-state").textContent, "tool_processing:1");
   assert.equal(fixture("off").el("tool-activity-content").hidden, true);
 });
-test("the arm renderer loads only on selection and a late load cannot animate a disabled style", () => {
-  const f = fixture("production", { deferLoad: true });
-  f.api.update(data([request()]), { live: true });
-  assert.deepEqual(f.downloads.map(item => item.src), ["http://127.0.0.1/tool-activity-machines.js?v=fixture"]);
-  f.style("arm");
-  assert.equal(f.downloads[1].src, "http://127.0.0.1/tool-activity-arm.js?v=fixture");
-  f.style("off");
-  for (const script of f.downloads) script.listeners.get("load")();
-  assert.equal(f.frames.size, 0);
-  f.style("arm");
-  assert.equal(f.downloads.length, 2);
-  assert.ok(f.frames.size);
-  assert.equal(f.saved, "arm");
+test("dedicated renderers load only on selection and a late load cannot animate a disabled style", () => {
+  for (const style of ["arm", "loader"]) {
+    const f = fixture("production", { deferLoad: true });
+    f.api.update(data([request()]), { live: true });
+    assert.deepEqual(f.downloads.map(item => item.src), ["http://127.0.0.1/tool-activity-machines.js?v=fixture"]);
+    f.style(style);
+    assert.equal(f.downloads[1].src, `http://127.0.0.1/tool-activity-${style}.js?v=fixture`);
+    f.style("off");
+    for (const script of f.downloads) script.listeners.get("load")();
+    assert.equal(f.frames.size, 0);
+    f.style(style);
+    assert.equal(f.downloads.length, 2);
+    assert.ok(f.frames.size);
+    assert.equal(f.saved, style);
+  }
 });
 test("agent activity follows real request phases and stops on terminal, diagnostic or disconnected evidence", () => {
   const f = fixture();f.api.update(data([request()]), { live: true });assert.equal(f.el("tool-state").textContent, "tool_processing:1");assert.ok(f.frames.size);
@@ -107,7 +109,7 @@ test("pending calls take precedence and actual returned results hand back to an 
 });
 test("hidden, offscreen and reduced motion pause every style without changing its state text", () => {
   const f = fixture();f.api.update(data([request()]), { live: true });
-  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"]) {
+  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader"]) {
     f.style(style);f.motion.matches = true;f.listeners.get("motion")();assert.equal(f.frames.size, 0);
     f.motion.matches = false;f.listeners.get("motion")();assert.ok(f.frames.size);
     f.intersect(false);assert.equal(f.frames.size, 0);f.intersect(true);assert.ok(f.frames.size);

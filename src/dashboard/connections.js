@@ -206,6 +206,8 @@
     closeModelDetail();
     const detail = el("connection-model-detail");detail.hidden = false;detail.replaceChildren();
     const row = node("tr", undefined, "connection-detail-row"), cell = node("td");
+    row.setAttribute("role", "row");
+    cell.setAttribute("role", "cell");
     cell.colSpan = modelRow.children.length;
     cell.append(detail);row.append(cell);modelRow.after(row);
     trigger.setAttribute("aria-expanded", "true");
@@ -290,7 +292,8 @@
     closeModelDetail();
     const body = el("connection-models");body.replaceChildren();
     for (const model of models) {
-      const tr = node("tr"), name = node("td"), apis = node("td"), actions = node("td"), group = node("div", undefined, "connection-checks");
+      const tr = node("tr"), name = node("td"), apis = node("td"), actions = node("td"), group = node("div", undefined, "connection-checks connection-model-protocols");
+      tr.setAttribute("role", "row");
       tr.dataset.model = model.id;
       const selection = check("selected-model", model.id, selectedModels.has(model.id), model.id);
       selection.firstChild.addEventListener("change", e => { if (e.target.checked) selectedModels.add(model.id);else selectedModels.delete(model.id); });name.append(selection);
@@ -306,6 +309,13 @@
       }
       const capability = resolved(model);
       const context = node("td", count(capability.context_window)), reasoning = node("td", reasoningText(capability)), search = node("td", searchText(capability));
+      for (const [cell, key] of [[context, "cap_context"], [reasoning, "cap_reasoning"], [search, "cap_search"]]) {
+        const label = node("span", undefined, "connection-model-cell-label");
+        label.setAttribute("aria-hidden", "true");
+        words(label, key);
+        cell.prepend(label);
+      }
+      for (const cell of [name, apis, context, reasoning, search, actions]) cell.setAttribute("role", "cell");
       const details = button("cap_details", () => modelDetail(model, tr, details));
       details.dataset.modelDetails = "";
       details.setAttribute("aria-expanded", "false");

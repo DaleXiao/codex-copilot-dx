@@ -196,6 +196,10 @@ test("dashboard assets serve on loopback without initializing image tools or aff
   const warehouse = await invoke(handler, { url: "/tool-activity-warehouse.js", ...request });
   assert.equal(warehouse.statusCode, 200);
   assert.match(warehouse.body, /globalThis\.ccdxToolWarehouse\s*=/);
+  assert.doesNotMatch(dashboard.body, /globalThis\.ccdxToolLoader\s*=/);
+  const loader = await invoke(handler, { url: "/tool-activity-loader.js", ...request });
+  assert.equal(loader.statusCode, 200);
+  assert.match(loader.body, /globalThis\.ccdxToolLoader\s*=/);
   const head = await invoke(handler, { method: "HEAD", url: "/", ...request });
   assert.equal(head.statusCode, 200);
   assert.equal(head.body, "");
@@ -207,7 +211,7 @@ test("dashboard assets serve on loopback without initializing image tools or aff
 
 test("dashboard and local status reject LAN clients and hostile Host headers", async () => {
   const handler = createAdapterHandler();
-  for (const url of ["/", "/ui.css", "/theme.js", "/language.js", "/refresh.js", "/status.js", "/usage.js", "/ui.js", "/tool-activity-arm.js"]) {
+  for (const url of ["/", "/ui.css", "/theme.js", "/language.js", "/refresh.js", "/status.js", "/usage.js", "/ui.js", "/tool-activity-arm.js", "/tool-activity-loader.js"]) {
     const lan = await invoke(handler, { url, remoteAddress: "10.0.0.5", headers: { host: "127.0.0.1:2026" } });
     const rebinding = await invoke(handler, { url, headers: { host: "dashboard.example:2026" } });
     assert.equal(lan.statusCode, 403);

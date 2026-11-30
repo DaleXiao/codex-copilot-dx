@@ -229,10 +229,12 @@ try {
         page.setDefaultTimeout(15000);
         const errors = [];
         const machineLoads = [];
+        const loaderLoads = [];
         const connectionLoads = [];
         page.on("request", request => {
           const url = new URL(request.url());
           if (url.pathname === "/tool-activity-machines.js") machineLoads.push(url);
+          if (url.pathname === "/tool-activity-loader.js") loaderLoads.push(url);
           if (url.pathname === "/connections.js") connectionLoads.push(url);
         });
         page.on("pageerror", error => { errors.push(error.message);console.error("Page error:", error.stack || error.message); });
@@ -701,6 +703,18 @@ try {
         await page.waitForFunction(() => typeof globalThis.ccdxToolMachines === "function");
         assert.equal(machineLoads.length, 1);
         assert.equal(machineLoads[0].searchParams.get("v"), await page.locator('script[src^="/dashboard.js"]').evaluate(node => new URL(node.src).searchParams.get("v")));
+        assert.equal(loaderLoads.length, 0, "The loader is not requested with the default style");
+        const toolSize = () => page.evaluate(() => ["#tool-canvas", ".tool-content"].map(selector => {
+          const {width,height}=document.querySelector(selector).getBoundingClientRect();
+          return {width,height};
+        }));
+        const defaultToolSize=await toolSize();
+        await page.locator("#tool-style").selectOption("loader");
+        await page.waitForFunction(() => typeof globalThis.ccdxToolLoader === "function" && document.getElementById("tool-stage").dataset.style==="loader");
+        assert.equal(loaderLoads.length, 1);
+        assert.equal(loaderLoads[0].searchParams.get("v"), machineLoads[0].searchParams.get("v"));
+        assert.deepEqual(await toolSize(),defaultToolSize,"Wheel loader keeps the canvas and activity column dimensions");
+        await page.locator("#tool-style").selectOption("production");
         flowRequests = concurrentFlow().slice(0, 1);await refreshStatus();
         assert.equal(await page.locator("#flow-state .state-progress .state-icon circle").count(), 1, "Active requests use circled ellipsis");
         const singlePaths = await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")));

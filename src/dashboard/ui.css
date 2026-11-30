@@ -651,13 +651,29 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 /* Model capability and application binding controls share the existing palette. */
 .client-segments { margin-bottom: 18px; }
 .client-segments button[aria-pressed="true"], .binding-table button[aria-pressed="true"] { color: var(--page); background: var(--accent); border-color: var(--accent); }
-#connection-model-detail { margin: 0; padding: 18px 0; }
+#connection-model-detail { margin: 0; padding: 18px 0; contain:inline-size; }
 .connection-detail-row > td { white-space: normal; }
 #connection-model-detail h3 { overflow-wrap: anywhere; }
 #connection-model-detail .connection-fields { margin-bottom: 18px; }
-#connection-models td:last-child { min-width: 130px; }
 #connection-models td:last-child button { margin: 3px; }
 #connection-models td:first-child label, .binding-table td:first-child label { display: inline-flex; gap: 8px; align-items: center; min-height: 44px; }
+.connection-model-table-wrap { container-type:inline-size; }
+.connection-model-table th:is(:nth-child(2),:nth-child(3),:nth-child(5),:last-child) { width:1%; }
+.connection-model-table th:last-child, #connection-models tr:not(.connection-detail-row) > td:last-child { white-space:nowrap; }
+#connection-models .connection-model-protocols { display:grid;grid-template-columns:repeat(4,max-content);gap:4px 11px; }
+.connection-model-cell-label { display:none; }
+@container (max-width:745px) {
+  .connection-model-table, #connection-models { display:block; }
+  .connection-model-table thead { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap; }
+  #connection-models tr { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px 10px;padding-block:12px;border-bottom:1px solid var(--border); }
+  #connection-models td { display:block;min-width:0;padding:0;border:0; }
+  #connection-models td:nth-child(-n+2), #connection-models td:last-child { grid-column:1/-1; }
+  #connection-models .connection-model-protocols { display:flex;flex-wrap:wrap; }
+  .connection-model-cell-label { display:block;color:var(--muted);font-size:11px; }
+}
+@container (max-width:355px) {
+  #connection-models .connection-model-protocols { display:grid;grid-template-columns:repeat(2,max-content); }
+}
 .binding-table input { accent-color: var(--accent); flex: none; }
 .binding-table td { white-space: normal; overflow-wrap: anywhere; }
 .binding-table td:first-child { min-width: 180px; }

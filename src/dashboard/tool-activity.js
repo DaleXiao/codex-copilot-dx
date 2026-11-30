@@ -1,7 +1,7 @@
 (() => {
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
-  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
+  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader"];
   const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
   const randomIntervalMs = 1800;
   const disclosure = el("tool-disclosure"), content = el("tool-activity-content");
@@ -13,8 +13,8 @@
   const renderers = new Map();
   let order = [], styleIndex = 0;
   const currentStyle = () => state.style === "random" ? order[styleIndex] : state.style;
-  const rendererName = () => { const style = currentStyle();return style === "arm" || style === "warehouse" ? style : "machines"; };
-  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", machines: "ccdxToolMachines" };
+  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", machines: "ccdxToolMachines" };
+  const rendererName = () => { const style = currentStyle();return Object.hasOwn(rendererFactories, style) ? style : "machines"; };
   try { const saved = localStorage.getItem(storageKey);if (choices.has(saved)) state.style = saved; } catch {}
   function shuffleStyles() {
     order = [...styles];styleIndex = 0;

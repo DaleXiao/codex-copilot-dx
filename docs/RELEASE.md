@@ -1,6 +1,6 @@
-# CCDX 1.5.8
+# CCDX 1.5.9
 
-- Continue Antigravity Copilot conversations when the app splits replies or moves or omits Gemini thought signatures. Native Gemini keeps the original signature and part layout.
-- Match tool results to the original issued calls across history changes and restarts. Retrying with a different signature layout preserves the existing submission state.
+- Keep the API checkboxes in one row when the custom model catalog has room. Narrow screens group each model with its settings and actions.
+- Choose **Wheel loader** in tool activity to see the loader fill queued trucks. The animation uses the existing canvas size and keeps the activity list in place.
 
-Unverified: the exact release with a live account on the affected Mac and gateway mode on a physical Windows device.
+Unverified: animation performance on a physical Windows device.

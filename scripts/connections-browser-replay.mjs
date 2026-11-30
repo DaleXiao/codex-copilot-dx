@@ -136,6 +136,11 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         assert.equal(await page.locator('#connection-models input[name="selected-model"]:checked').count(), 2, "Checking an API selects its model");
         assert.equal(await page.locator("#connection-model-id").inputValue(), "", "Catalog selection does not require typing an ID");
         const modelRow = page.locator("#connection-models > tr:not(.connection-detail-row)").filter({ hasText: "claude-replay" });
+        const protocolLines = await modelRow.locator(".connection-model-protocols").evaluate(group =>
+          new Set([...group.children].map(label => Math.round(label.getBoundingClientRect().top))).size);
+        assert.equal(protocolLines, width > 745 ? 1 : 2, "Interfaces share a row when the model editor has room");
+        assert.equal(await page.locator(".connection-model-table-wrap").evaluate(node => node.scrollWidth <= node.clientWidth + 1), true,
+          "The model catalog fits without horizontal scrolling");
         await modelRow.locator("button").first().scrollIntoViewIfNeeded();
         const modelColumnsBefore = await modelRow.locator("td").evaluateAll(cells => cells.map(cell => ({ x: cell.getBoundingClientRect().x, width: cell.getBoundingClientRect().width })));
         const beforeDetails = await page.evaluate(() => ({ x: scrollX, table: document.getElementById("connection-models").closest(".table-wrap").scrollLeft }));
@@ -154,6 +159,17 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         assert.equal(await page.locator('#connection-model-detail > details').getAttribute('open'), null);
         await page.locator('#connection-model-detail > details > summary').click();await page.locator('#connection-model-detail select[data-capability="tools"]').selectOption("false");
         await page.locator('#connection-model-detail > details > button').click();
+
+        const manualModel = "manual-" + "long-catalog-identifier-".repeat(4) + "fixture";
+        await page.locator("#connection-manual-model > summary").click();
+        await page.locator("#connection-model-id").fill(manualModel);
+        await page.locator("#connection-model-add").click();
+        const manualRow = page.locator("#connection-models > tr").filter({ hasText: manualModel });
+        await manualRow.waitFor({ state: "visible" });
+        assert.equal(await page.locator(".connection-model-table-wrap").evaluate(node => node.scrollWidth <= node.clientWidth + 1), true,
+          "A long manually entered model ID fits the catalog");
+        await manualRow.locator("button").last().click();
+        assert.equal(await manualRow.count(), 0);
 
         assert.equal(await page.locator('#connection-models tr').first().locator('input[value="chat"]').isDisabled(), true);
         if (options.get("--output")) { fs.mkdirSync(options.get("--output"), { recursive: true });await page.locator("#connection-editor").screenshot({ path: path.join(options.get("--output"), `${engine}-${palette}-${mode}-model-selection.png`) }); }

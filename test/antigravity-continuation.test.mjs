@@ -68,6 +68,7 @@ test("old signed output and tool receipts survive many turns and a reopened stor
     contents.push(user("round " + turn));
     const context = engine.prepare(scope, owner, { contents }, turn === 0 ? identity.aliases : []);
     const returned = turn ? [{ role: "tool", tool_call_id: "call-" + (turn - 1), content: "{}" }] : [];
+    if (turn) assert.equal(context.prove(contents.at(-3).parts).tools, true);
     context.begin({ messages: returned });
     const call = { id: "call-" + turn, name: "lookup", args: { turn } };
     const text = antigravityTextProof();
@@ -90,6 +91,11 @@ test("old signed output and tool receipts survive many turns and a reopened stor
   assert.equal(context.attachReasoning(chat).messages[0].reasoning_opaque, "private-fixture-reasoning-0");
   assert.throws(() => context.begin({ messages: [{ role: "tool", tool_call_id: "call-0", content: "{}" }] }),
     { code: "ccdx_antigravity_continuation_already_sent" });
+  const foreign = storage.conversation(owner, "another-model", ["session:app"]);
+  const withoutSignature = { contents: [{ role: "model", parts: [{ functionCall: { id: "call-0", name: "lookup", args: { turn: 0 } } }] }, user("fixture")] };
+  assert.throws(() => engine.prepare(foreign.scope, owner, withoutSignature, foreign.aliases)
+    .begin({ messages: [{ role: "tool", tool_call_id: "call-0", content: "{}" }] }),
+    { code: "ccdx_antigravity_continuation_tool_origin" });
   const files = fs.readdirSync(options.home, { recursive: true }).filter(file => /continuation.sqlite(?:-wal)?$/.test(file));
   assert.ok(files.length);
   for (const file of files) assert.equal(fs.readFileSync(path.join(options.home, file)).includes("private-fixture-reasoning-0"), false);

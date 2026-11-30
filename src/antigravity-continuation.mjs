@@ -110,7 +110,7 @@ export function createAntigravityContinuation(store) {
       if (rewrites.length) value = { ...request, contents: project(contents) };
     }
 
-    const reasoning = new Map(), inspected = new WeakMap();
+    const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set();
     let finished = false, holdsToolResults = false;
     function prove(parts) {
       if (inspected.has(parts)) return inspected.get(parts);
@@ -127,8 +127,10 @@ export function createAntigravityContinuation(store) {
         const proof = exact?.value || (matchDurableToolTurn(waitingProof, calls) ? waitingProof : null)
           || payload?.value?.ref && db.get("tools", payload.value.ref)?.value;
         const tools = matchDurableToolTurn(proof, calls);
-        if (tools && proof.value)
-          reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
+        if (tools) {
+          for (const call of proof.issued) verifiedCalls.add(call.id);
+          if (proof.value) reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
+        }
         return { textVerified, tools };
       });
       inspected.set(parts, match);
@@ -151,7 +153,8 @@ export function createAntigravityContinuation(store) {
         const submitted = [];
         for (let position = chat.messages.length - 1; position >= 0 && chat.messages[position].role === "tool"; position--) {
           const message = chat.messages[position];
-          submitted.push({ id: index("submitted-call", message.tool_call_id), digest: index("tool-result", canonical(parseAntigravityJSON(message.content))) });
+          submitted.push({ id: index("submitted-call", message.tool_call_id), verified: verifiedCalls.has(message.tool_call_id),
+            digest: index("tool-result", canonical(parseAntigravityJSON(message.content))) });
         }
         let idless = false;
         store.change(scope, owner, db => {
@@ -160,6 +163,8 @@ export function createAntigravityContinuation(store) {
           const latest = db.list("attempt", blockers).at(-1);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) throw unresolved(latest?.id);
           for (const result of submitted) {
+            if (!result.verified)
+              throw continuationError("tool_origin", "CCDX could not verify that this tool was issued by the selected Antigravity conversation.");
             const prior = db.get("submitted", result.id);
             if (prior) {
               if (prior.value.digest === result.digest) throw replay();

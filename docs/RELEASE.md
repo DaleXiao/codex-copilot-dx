@@ -1,7 +1,6 @@
-# CCDX 1.5.7
+# CCDX 1.5.8
 
-- Keep Antigravity Copilot continuation records across restarts. Earlier tool calls stay available while the conversation is retained.
-- Use **Continue from confirmed progress** after an interrupted Antigravity turn. Send a new message in the original conversation. The first recovery turn runs without tools.
-- Keep the Codex startup switch next to its label and restart note. Remove the routine connected label from the Antigravity heading and center the launch menu arrow.
+- Continue Antigravity Copilot conversations when the app splits replies or moves or omits Gemini thought signatures. Native Gemini keeps the original signature and part layout.
+- Match tool results to the original issued calls across history changes and restarts. Retrying with a different signature layout preserves the existing submission state.
 
 Unverified: the exact release with a live account on the affected Mac and gateway mode on a physical Windows device.

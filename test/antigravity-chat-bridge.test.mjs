@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, parseAntigravityJSON } from "../src/antigravity-chat-bridge.mjs";
 import { createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
+import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
 
 test("chunked Chat content projects thinking and visible text in order", async () => {
   const content = [{ type: "thinking", thinking: [{ type: "text", text: "fixture thought" }] },
@@ -169,6 +170,64 @@ test("a signed tool pair without IDs recovers the original IDs in the outbound c
   assert.equal(chat.messages[2].tool_call_id,issued.id);
   assert.doesNotMatch(JSON.stringify(chat),/fixture-signature/);
   assert.deepEqual(request,before);
+});
+
+test("authenticated adjacent model fragments restore one complete tool group",()=>{
+  const cache=createAntigravityOpaqueReasoning(), scope=["account","model","conversation"];
+  const calls=[
+    {id:"issued-one",name:"lookup",args:{index:1,thoughtSignature:"business argument"}},
+    {id:"issued-two",name:"inspect",args:{index:2}},
+  ];
+  cache.remember(scope,calls);
+  const contents=[
+    {role:"user",parts:[{text:"fixture"}]},
+    {role:"model",parts:[{functionCall:{name:"lookup",args:calls[0].args},thoughtSignature:"fixture"}]},
+    {role:"model",parts:[{functionCall:{name:"inspect",args:{index:2}}}]},
+    {role:"user",parts:calls.map(({name})=>({functionResponse:{name,response:{ok:true}}}))},
+  ];
+  const options={model:"fixture-chat", verifyGatewayTools:parts=>cache.recoverToolTurn(scope,parts.flatMap(part=>part.functionCall?[part.functionCall]:[]))};
+  const convert=history=>antigravityToChat({contents:copilotGatewayHistory(history).contents},options).chat;
+  const chat=convert(contents);
+  assert.equal(chat.messages.filter(message=>message.role==="assistant").length,1);
+  assert.deepEqual(chat.messages[1].tool_calls.map(call=>call.id),["issued-one","issued-two"]);
+  assert.equal(JSON.parse(chat.messages[1].tool_calls[0].function.arguments).thoughtSignature,"business argument");
+  assert.deepEqual(chat.messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["issued-one","issued-two"]);
+  const separated=[...contents.slice(0,2),{role:"user",parts:[{text:"another turn"}]},...contents.slice(2)];
+  assert.throws(()=>convert(separated),{code:"ccdx_antigravity_continuation_tool_origin"});
+  const moved=[contents[0],{role:"model",parts:[{thought_signature:"other"},...contents.slice(1,3).flatMap(item=>item.parts)]},contents[3]];
+  assert.deepEqual(convert(moved),chat);
+});
+
+test("Copilot text history is equivalent across fragment and signature placement variants",()=>{
+  const thought={text:"private channel",thought:true}, left={text:"Exact "}, right={text:"spaces\nand order."};
+  const model=(...parts)=>({role:"model",parts});
+  const user=text=>({role:"user",parts:[{text}]});
+  const original=[model(thought,left,right)];
+  const variants=[
+    original,
+    [model({...thought,thoughtSignature:"on thought"},left),model(right)],
+    [model({thought_signature:"before"}),model(thought),model(left),model({...right,thoughtSignature:"at end"})],
+    [model(thought,left,{text:"",thought:true,thought_signature:"in between"}),model(right),model({thoughtSignature:"alone"})],
+    [model(thought,{text:left.text+right.text})],
+  ];
+  const convert=parts=>antigravityToChat({contents:copilotGatewayHistory([user("question"),...parts,user("continue")]).contents},{model:"fixture"}).chat;
+  for(const parts of variants)assert.deepEqual(convert(parts),convert(original));
+  assert.equal(convert(original).messages[1].content,"Exact spaces\nand order.");
+  assert.equal(convert(original).messages[1].reasoning_content,"private channel");
+  assert.throws(()=>copilotGatewayHistory([model({...left,thoughtSignature:{}})]),{code:"ccdx_antigravity_signature_shape"});
+});
+
+test("gateway tool results use explicit IDs regardless of order and refuse ambiguous missing IDs",()=>{
+  const contents=[
+    {role:"model",parts:["a","b"].map(id=>({functionCall:{id,name:"lookup",args:{}}}))},
+    {role:"user",parts:["b","a"].map(id=>({functionResponse:{id,name:"lookup",response:{value:id}}}))},
+  ];
+  const options={model:"fixture-chat", verifyGatewayTools:()=>true};
+  const {chat}=antigravityToChat({contents},options);
+  assert.deepEqual(chat.messages.filter(message=>message.role==="tool").map(message=>
+    [message.tool_call_id,JSON.parse(message.content).value]),[["b","b"],["a","a"]]);
+  for(const part of contents[1].parts)delete part.functionResponse.id;
+  assert.throws(()=>antigravityToChat({contents},options),{code:"ccdx_antigravity_ambiguous_tool_result"});
 });
 
 test("signed same-name results reserve later explicit IDs before pairing a missing one",()=>{

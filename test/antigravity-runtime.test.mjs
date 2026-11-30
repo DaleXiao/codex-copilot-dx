@@ -170,6 +170,11 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.match(cutResult.text,/"error"/);
   assert.doesNotMatch(cutResult.text,/"finishReason":"STOP"/);
   assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
+  const repackagedCut={...cutFinal,contents:cutFinal.contents.flatMap(item=>item.parts.some(part=>part.functionCall)
+    ? [{role:"model",parts:[{thought_signature:"moved"}]},{...item,parts:item.parts.map(part=>({functionCall:part.functionCall}))}]
+    :[item])};
+  const repackagedRetries=await Promise.all([request(toolRoute,{value:repackagedCut}),request(toolRoute,{value:cutFinal})]);
+  assert.deepEqual(repackagedRetries.map(reply=>reply.status),[409,409]);
   assert.equal(calls.length,beforeCut+1);
   assert.equal(runtime.snapshot().activity.gateway_tool_idless_batches,2);
   const unscoped=await request(toolRoute,{value:{contents:batchRequest.contents,tools:batchRequest.tools}});
@@ -190,6 +195,13 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   ]};
   assert.equal((await request("/v1beta/models/"+custom+":generateContent",{value:followup})).status,200);
   assert.deepEqual(native.at(-1).request,followup);
+  const untouchedNative={contents:[...input.contents,
+    {role:"model",parts:[{text:"native fragment",thoughtSignature:"Y29waWxvdA=="}]},
+    {role:"model",parts:[{text:"",thought_signature:"Z2VtaW5p"}]},
+    {role:"user",parts:[{text:"continue"}]},
+  ]};
+  assert.equal((await request("/v1beta/models/"+custom+":generateContent",{value:untouchedNative})).status,200);
+  assert.deepEqual(native.at(-1).request,untouchedNative);
   const malformed=await request("/v1beta/models/"+custom+":generateContent",{value:{contents:[{role:"user",parts:[{text:"malformed fixture"}]}]}});
   const malformedReply=JSON.parse(malformed.text);
   assert.equal(malformedReply.candidates?.[0]?.finishReason,"MALFORMED_FUNCTION_CALL");
@@ -225,12 +237,17 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   altered.contents[2].parts[0].functionResponse.response.value="changed result";
   assert.equal((await request(toolRoute,{value:altered})).status,409);
   assert.equal((await request(toolRoute,{value:{...oldChat,sessionId:"different-on-reopen"}})).status,400);
+  const compacted={...oldChat,contents:[{role:"user",parts:[{text:"compacted history"}]},
+    ...completedBatch.contents.slice(1),{role:"user",parts:[{text:"use the earlier results"}]}]};
+  const compactedReply=await request(toolRoute,{value:compacted});
+  assert.equal(compactedReply.status,200,compactedReply.text);
+  assert.deepEqual(calls.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one","tool-two"]);
   const pendingResult={...pendingRequest,contents:[...pendingRequest.contents,...withoutIds(pendingCall,"first result")]};
   const pendingStep=await request(toolRoute,{value:pendingResult});
   assert.equal(pendingStep.status,200,pendingStep.text);
   const [unresolvedCall]=readCalls(pendingStep);
   assert.ok(unresolvedCall);
-  assert.equal(calls.length,beforeReopen+1);
+  assert.equal(calls.length,beforeReopen+2);
 
   const unknown=runtime.snapshot().recoveries.find(row=>row.state==="upstream");
   assert.ok(unknown);
@@ -271,6 +288,26 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(calls.at(-1).tools,undefined);
   assert.deepEqual(calls.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one"]);
   assert.equal((await request(toolRoute,{value:pendingResult})).status,409);
+
+  const detachedSignature={sessionId:"detached-signature",contents:[{role:"user",parts:[{text:"fresh gateway chat"}]}]};
+  assert.equal((await request(toolRoute,{value:detachedSignature})).status,200);
+  const detachedFollowup={...detachedSignature,contents:[...detachedSignature.contents,
+    {role:"model",parts:[{text:"copilot stream"}]},
+    {role:"model",parts:[{text:"",thoughtSignature:"app-detached-metadata"}]},
+    {role:"user",parts:[{text:"continue"}]},
+  ]};
+  const detached=await request(toolRoute,{value:detachedFollowup});
+  assert.equal(detached.status,200,detached.text);
+  assert.equal(calls.at(-1).messages.find(message=>message.role==="assistant").content,"copilot stream");
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)),/app-detached-metadata/);
+  const originalChat=calls.at(-1), beforeDetachedRejections=calls.length;
+  const noSignature={...detachedFollowup,contents:detachedFollowup.contents.filter((_,index)=>index!==2)};
+  assert.equal((await request(toolRoute,{value:noSignature})).status,409);
+  assert.equal(calls.length,beforeDetachedRejections);
+  const plainWithoutReceipt=await request(toolRoute,{value:{...noSignature,sessionId:undefined,contents:noSignature.contents.map((item,index)=>index===1
+    ?{role:"model",parts:[{text:"copilot ",thought_signature:"unrecorded"},{text:"stream"}]}:item)}});
+  assert.equal(plainWithoutReceipt.status,200,plainWithoutReceipt.text);
+  assert.deepEqual(calls.at(-1),originalChat);
   runtime.close();
   assert.equal(runtime.snapshot().enterprise_gateway_running,false);
 });

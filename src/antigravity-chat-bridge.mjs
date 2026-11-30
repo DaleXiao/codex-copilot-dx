@@ -87,7 +87,7 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyAssistantTurn } = {}) {
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyGatewayTools } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -132,11 +132,11 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     const item = request.contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
     if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
     let content = [], calls = [], reasoning = "";
-    const proof = role === "assistant" && verifyAssistantTurn
-      && item.parts.some(part => part?.functionCall || part?.thoughtSignature || part?.thought_signature)
-      ? verifyAssistantTurn(item.parts) : null;
-    const trustedToolTurn = proof?.tools || (role === "assistant" && acceptSignedToolTurn
-      && hasSignedFunction(item.parts) ? acceptSignedToolTurn(item.parts) : null);
+    const toolHistory = role === "assistant" && verifyGatewayTools && item.parts.some(part => part?.functionCall);
+    const trustedToolTurn = toolHistory ? verifyGatewayTools(item.parts) : role === "assistant" && acceptSignedToolTurn
+      && hasSignedFunction(item.parts) ? acceptSignedToolTurn(item.parts) : null;
+    if (toolHistory && !trustedToolTurn)
+      throw invalid(`Message ${i + 1}. CCDX could not verify the issued tools in this Antigravity conversation.`, 400, "ccdx_antigravity_continuation_tool_origin");
     const recovered = trustedToolTurn && trustedToolTurn !== true ? trustedToolTurn : null;
     const flush = () => {
       if (!content.length && !calls.length && !reasoning) return;
@@ -159,9 +159,9 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
           && (part.thoughtSignature === undefined || part.thought_signature === undefined || part.thoughtSignature === part.thought_signature);
         const emptySignaturePart = valid && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
           || key === "text" && part.text === "" || key === "thought" && typeof part.thought === "boolean")
-          && (proof?.textVerified || trustedToolTurn);
+          && trustedToolTurn;
         if (emptySignaturePart) continue;
-        if (!valid || !(part.functionCall ? trustedToolTurn : typeof part.text === "string" && proof?.textVerified))
+        if (!valid || !part.functionCall || !trustedToolTurn)
           throw unsupportedPart(part, i, j);
       }
       const textPart = typeof part.text === "string", inline = part.inlineData || part.inline_data;
@@ -178,7 +178,7 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
         if (role !== "assistant" || !object(part.functionCall) || !object(part.functionCall.args)) throw invalid("Invalid Gemini function call");
         const call = part.functionCall, alias = modelToolName(call.name), id = call.id || recovered?.get(call) || "call_" + createHash("sha256").update(`${i}\0${j}\0${call.name}`).digest("hex").slice(0, 24);
         if (typeof id !== "string" || !id || pending.has(id)) throw invalid("Invalid Gemini function call ID");
-        if (recovered) (recoveredPending ||= new Set()).add(id);
+        if (recovered || verifyGatewayTools) (recoveredPending ||= new Set()).add(id);
         pending.set(id, call.name);const queue = queues.get(call.name) || [];queue.push(id);queues.set(call.name, queue);
         calls.push({ id, type: "function", function: { name: alias, arguments: JSON.stringify(call.args) } });
       } else if (part.functionResponse) {

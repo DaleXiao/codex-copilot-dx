@@ -118,6 +118,16 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const id = scopeId(scope);
     return {
       get(kind, record) { return read(find(id, kind, record)); },
+      getMany(kind, records) {
+        const keys = [...new Set(records)], matches = new Map();
+        for (let i = 0; i < keys.length; i += 80) {
+          const batch = keys.slice(i, i + 80);
+          const rows = db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND id IN (${batch.map(() => "?").join(",")})`)
+            .all(id, kind, ...batch);
+          for (const row of rows) matches.set(row.id, read(row));
+        }
+        return matches;
+      },
       list(kind, states) {
         const rows = states
           ? db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND state IN (${states.map(() => "?").join(",")}) ORDER BY rowid`).all(id, kind, ...states)

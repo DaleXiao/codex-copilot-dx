@@ -12,7 +12,8 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       }
     });
   });
-  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
+  const baselineStyles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
+  const styles = [...baselineStyles, "loader"];
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
   assert.equal(await page.locator("#tool-style").inputValue(), "production");
   assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
@@ -26,7 +27,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
   const before = await page.evaluate(() => window.__toolFrameCount);await page.waitForTimeout(120);
   assert.ok(await page.evaluate(() => window.__toolFrameCount) > before, "Waiting activity animates without new model events");
   const subscriptionRequests = await page.evaluate(() => performance.getEntriesByType("resource").filter(row => row.name.includes("/_ccdx/activity")).length);
-  for (const style of styles) {
+  for (const style of baselineStyles) {
     await page.selectOption("#tool-style", style);
     if (style === "warehouse") {
       await page.waitForFunction(() => typeof globalThis.ccdxToolWarehouse === "function");
@@ -88,6 +89,10 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     assert.ok(pairs.every(pair=>pair.production.frames>0), "Visible active style must actually animate throughout the performance sample");
   }
   // Keep the existing paired performance workload ahead of the new modes.
+  await page.selectOption("#tool-style", "loader");
+  await page.waitForFunction(() => typeof globalThis.ccdxToolLoader === "function" &&
+    document.getElementById("tool-stage").dataset.style === "loader");
+  assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
   await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);

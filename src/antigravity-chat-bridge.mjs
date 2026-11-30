@@ -87,7 +87,7 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn } = {}) {
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyAssistantTurn } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -132,9 +132,11 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     const item = request.contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
     if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
     let content = [], calls = [], reasoning = "";
-    const trustedToolTurn = role === "assistant" && acceptSignedToolTurn
-      && hasSignedFunction(item.parts)
-      ? acceptSignedToolTurn(item.parts) : null;
+    const proof = role === "assistant" && verifyAssistantTurn
+      && item.parts.some(part => part?.functionCall || part?.thoughtSignature || part?.thought_signature)
+      ? verifyAssistantTurn(item.parts) : null;
+    const trustedToolTurn = proof?.tools || (role === "assistant" && acceptSignedToolTurn
+      && hasSignedFunction(item.parts) ? acceptSignedToolTurn(item.parts) : null);
     const recovered = trustedToolTurn && trustedToolTurn !== true ? trustedToolTurn : null;
     const flush = () => {
       if (!content.length && !calls.length && !reasoning) return;
@@ -152,15 +154,21 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
       const signatureField = part.thoughtSignature !== undefined ? "thoughtSignature"
         : part.thought_signature !== undefined ? "thought_signature" : null;
       if (signatureField) {
-        if (role !== "assistant" || !part.functionCall || typeof part[signatureField] !== "string" || !part[signatureField]
-          || part[signatureField].length > MAX_OPAQUE_LENGTH
-          || !trustedToolTurn) throw unsupportedPart(part, i, j);
+        const valid = role === "assistant" && typeof part[signatureField] === "string" && part[signatureField]
+          && part[signatureField].length <= MAX_OPAQUE_LENGTH
+          && (part.thoughtSignature === undefined || part.thought_signature === undefined || part.thoughtSignature === part.thought_signature);
+        const emptySignaturePart = valid && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
+          || key === "text" && part.text === "" || key === "thought" && typeof part.thought === "boolean")
+          && (proof?.textVerified || trustedToolTurn);
+        if (emptySignaturePart) continue;
+        if (!valid || !(part.functionCall ? trustedToolTurn : typeof part.text === "string" && proof?.textVerified))
+          throw unsupportedPart(part, i, j);
       }
       const textPart = typeof part.text === "string", inline = part.inlineData || part.inline_data;
       const count = Number(textPart) + Number(Boolean(inline)) + Number(Boolean(part.functionCall)) + Number(Boolean(part.functionResponse));
       if (count !== 1) throw unsupportedPart(part, i, j);
       for (const key of fields) {
-        if (!chatPartFields.has(key) && key !== signatureField) throw unsupportedPart(part, i, j);
+        if (!chatPartFields.has(key) && key !== "thoughtSignature" && key !== "thought_signature") throw unsupportedPart(part, i, j);
       }
       if (textPart) {
         if (part.thought) { if (role !== "assistant") throw invalid("Invalid Gemini thought");reasoning += part.text; }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
+import { antigravityHistoryDigests } from "./antigravity-continuation.mjs";
 
 const MAX_PENDING_BATCHES = 24;
 const MAX_BATCH_BYTES = 64 * 1024;
@@ -30,12 +31,14 @@ function acceptResults(record, proofs) {
   proofs.forEach((proof, index) => { record.results[index] = proof; });
 }
 
+export function gatewayConversationIds(request) {
+  const valid = value => typeof value === "string" && value.trim() && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
+  const label = [request?.labels?.root_cascade_id, request?.labels?.cascade_id].find(valid);
+  return [["cascade", label], ["session", request?.sessionId]].filter(([, value]) => valid(value)).map(([type, value]) => type + ":" + value);
+}
+
 export function gatewayConversationId(request) {
-  const label = request?.labels?.root_cascade_id || request?.labels?.cascade_id;
-  for (const [type, value] of [["cascade", label], ["session", request?.sessionId]]) {
-    if (typeof value === "string" && value.trim() && value.length <= 160) return type + ":" + value;
-  }
-  return null;
+  return gatewayConversationIds(request)[0] || null;
 }
 
 export function hasRepeatedToolName(calls) {
@@ -44,64 +47,76 @@ export function hasRepeatedToolName(calls) {
 
 export function gatewayToolBatchAnchor(request) {
   const start = request.contents.length;
-  return { start, prefix: digest(request.contents) };
+  return { start, prefix: antigravityHistoryDigests(request.contents, [start]).get(start) };
 }
 
-function matchingPrefixes(contents, records) {
-  const starts = [...new Set(records.map(record => record.start))].filter(start => start <= contents.length).sort((a, b) => a - b);
-  const prefixes = new Map(), hash = createHash("sha256").update("[");
-  let index = 0;
-  for (const start of starts) {
-    while (index < start) {
-      if (index) hash.update(",");
-      hash.update(canonical(contents[index++]) ?? "null");
-    }
-    prefixes.set(start, hash.copy().update("]").digest("hex"));
-  }
-  return prefixes;
-}
-
-export function createAntigravityToolBatches() {
+export function createAntigravityToolBatches(continuation) {
   const launches = new WeakMap();
+  const retired = new WeakSet();
 
-  function stage(launch, scope, anchor, calls, opaque) {
+  function replaceLaunch(previous, next) {
+    retired.add(previous);
+    const state = launches.get(previous);
+    launches.delete(previous);
+    if (!state) return;
+    // Keep only records for submitted batches. Pending tool delivery belongs to the old listener.
+    const history = (state.history || []).concat(state.records.filter(record => !record.calls));
+    let remaining = MAX_LAUNCH_BYTES;
+    let start = history.length;
+    while (start && history[start - 1].proofBytes <= remaining) remaining -= history[--start].proofBytes;
+    if (start < history.length) launches.set(next, { records: [], bytes: 0, pending: 0, history: history.slice(start) });
+  }
+
+  function stage(launch, scope, anchor, calls, opaque, durable) {
     if (!launch || !scope || !anchor) throw conflict("Antigravity did not provide a stable conversation identifier for this tool batch");
+    if (retired.has(launch)) throw conflict("Antigravity gateway was replaced before tool delivery");
     const bytes = Buffer.byteLength(canonical(calls));
     if (bytes > MAX_BATCH_BYTES) throw conflict("Antigravity tool batch exceeds its continuation limit", "capacity");
     let state = launches.get(launch);
     if (!state) launches.set(launch, state = { records: [], bytes: 0, pending: 0 });
-    const { records } = state;
+    const records = durable ? durable.records.list("batch", ["pending", "submitted"]).map(row => row.value) : state.records;
     const { start, prefix } = anchor;
-    if (records.some(record => record.scope === scope && record.start === start && record.prefix === prefix))
+    const sameStep = record => record.scope === scope && record.start === start && record.prefix === prefix;
+    if (records.some(sameStep) || state.history?.some(sameStep))
       throw conflict("Antigravity already has a tool batch at this step");
-    if (state.pending >= MAX_PENDING_BATCHES) throw conflict("Antigravity has too many unfinished tool batches", "capacity");
+    if ((durable ? records.filter(record => record.calls).length : state.pending) >= MAX_PENDING_BATCHES)
+      throw conflict("Antigravity has too many unfinished tool batches", "capacity");
     const ids = callIds(calls);
     const reasoning = typeof opaque?.value === "string" && opaque.value.length <= MAX_OPAQUE_LENGTH
       && Array.isArray(opaque.ids) && opaque.ids.length === calls.length
       && new Set(opaque.ids).size === calls.length && calls.every(call => opaque.ids.includes(call.id)) ? opaque.value : null;
     const members = calls.map(({ id, name, args }) => ({ id, name, argumentsDigest: digest(args) }));
-    // Reserve room for result digests before delivering any tools. A launch
-    // retains its verified history until it ends, even across a history rewrite.
+    // Reserve room for result digests before delivering any tools.
     const proofBytes = Buffer.byteLength(canonical([scope, anchor, members, ids])) + calls.length * 64
       + Buffer.byteLength(reasoning || "") + 128;
-    if (state.bytes + proofBytes + bytes > MAX_LAUNCH_BYTES)
+    if (!durable && state.bytes + proofBytes + bytes > MAX_LAUNCH_BYTES)
       throw conflict("Antigravity launch has reached its tool history limit", "capacity");
-    records.push({ scope, start, prefix, members, ids, reasoning, calls, bytes, issued: 1, results: [] });
-    state.pending++;
-    state.bytes += proofBytes + bytes;
+    const record = { scope, start, prefix, members, ids, reasoning, calls, bytes, proofBytes, issued: 1, results: [], at: Date.now() };
+    if (durable) durable.records.put("batch", durable.id, "pending", { ...record, key: durable.id });
+    else {
+      records.push(record);
+      state.pending++;
+      state.bytes += proofBytes + bytes;
+    }
     return calls[0];
   }
 
-  function resume(launch, scope, request) {
+  function resume(launch, scope, request, owner, recovering) {
     if (!launch || !scope) return { request };
     const state = launches.get(launch);
-    if (!state) return { request };
-    const records = state.records.filter(record => record.scope === scope);
+    const durable = Boolean(continuation && owner);
+    if (!durable && !state) return { request };
+    const sameScope = record => record.scope === scope;
+    const current = durable ? continuation.view(scope, owner, db => db.list("batch", ["pending", "submitted"]).flatMap(row => {
+      if (row.id !== recovering?.id) return [row.value];
+      return recovering.keep ? [{ ...row.value, calls: null, members: row.value.members.slice(0, recovering.keep), reasoning: null }] : [];
+    })) : state.records.filter(sameScope);
+    const records = !durable && state.history ? state.history.filter(sameScope).concat(current) : current;
     if (!records.length) return { request };
     const { contents } = request;
     if (!Array.isArray(contents)) return { request };
     const patches = [], reasoningTurns = new Map(), verified = new WeakSet();
-    const prefixes = matchingPrefixes(contents, records);
+    const prefixes = antigravityHistoryDigests(contents, records.map(record => record.start));
     let finalBatch;
     for (const record of records) {
       const { start, calls, members } = record;
@@ -111,17 +126,30 @@ export function createAntigravityToolBatches() {
       }
       const end = start + 2 * members.length;
       if (!calls && contents.length <= end) throw alreadySubmitted();
-      if (contents.length === start) return { call: calls[0] };
+      if (contents.length === start) {
+        if (durable) throw alreadySubmitted();
+        return { call: calls[0] };
+      }
       const callParts = [], resultParts = [], proofs = [];
       let allResultIdsMissing = true;
       let firstModel;
       for (const [index, { id, name, argumentsDigest }] of members.entries()) {
         const offset = start + 2 * index, model = contents[offset], reply = contents[offset + 1];
-        if (!model && contents.length === offset) return { call: calls[index], claim() {
-          if (!record.calls) throw alreadySubmitted();
-          acceptResults(record, proofs);
-          record.issued = Math.max(record.issued, index + 1);
-        } };
+        if (!model && contents.length === offset) {
+          if (durable && index < record.issued) throw alreadySubmitted();
+          return { call: calls[index], claim() {
+            if (durable) return continuation.change(scope, owner, db => {
+              const next = db.get("batch", record.key);
+              if (next?.state !== "pending" || db.get("attempt", record.key)?.state !== "tool_wait" || next.value.issued !== index) throw alreadySubmitted();
+              acceptResults(next.value, proofs);
+              next.value.issued = index + 1;
+              db.put("batch", record.key, "pending", next.value);
+            });
+            if (!record.calls || launches.get(launch) !== state) throw alreadySubmitted();
+            acceptResults(record, proofs);
+            record.issued = Math.max(record.issued, index + 1);
+          } };
+        }
         if (index >= record.issued || model?.role !== "model" || !Array.isArray(model.parts)
           || !["user", "model"].includes(reply?.role) || !Array.isArray(reply.parts) || reply.parts.length !== 1)
           throw conflict("Antigravity tool results do not match the issued step");
@@ -163,9 +191,17 @@ export function createAntigravityToolBatches() {
         });
         return { ...body, messages };
       } } : {}),
-      ...(finalBatch ? { claim() {
+      ...(finalBatch ? { claim(db) {
         const { record, proofs, allResultIdsMissing } = finalBatch;
-        if (!record.calls) throw alreadySubmitted();
+        if (durable) {
+          const next = db.get("batch", record.key);
+          if (next?.state !== "pending") throw alreadySubmitted();
+          acceptResults(next.value, proofs);
+          next.value.calls = null;
+          db.put("batch", record.key, "submitted", next.value);
+          return allResultIdsMissing;
+        }
+        if (!record.calls || launches.get(launch) !== state) throw alreadySubmitted();
         acceptResults(record, proofs);
         record.calls = null;
         state.bytes -= record.bytes;
@@ -175,5 +211,5 @@ export function createAntigravityToolBatches() {
     };
   }
 
-  return { stage, resume };
+  return { stage, resume, replaceLaunch };
 }

@@ -1,7 +1,7 @@
-# CCDX 1.5.6
+# CCDX 1.5.7
 
-- Use the split launch button on the Antigravity page to choose Google sign-in or the CCDX gateway.
-- Hide unavailable Codex models from the picker and discard discovery results from an account that has changed.
-- Continue same-name Antigravity tool calls when the standalone gateway receives results without IDs. Long conversations can reuse earlier calls, and an interrupted stream does not repeat a submitted batch.
+- Keep Antigravity Copilot continuation records across restarts. Earlier tool calls stay available while the conversation is retained.
+- Use **Continue from confirmed progress** after an interrupted Antigravity turn. Send a new message in the original conversation. The first recovery turn runs without tools.
+- Keep the Codex startup switch next to its label and restart note. Remove the routine connected label from the Antigravity heading and center the launch menu arrow.
 
 Unverified: the exact release with a live account on the affected Mac and gateway mode on a physical Windows device.

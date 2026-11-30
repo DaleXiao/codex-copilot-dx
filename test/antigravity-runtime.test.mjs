@@ -37,8 +37,8 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const calls=[], native=[], source="api_configured", model="publisher/gemini-fixture";
   const alias="ccdx-copilot-gemini-4-carbon-high";
-  let gateway;
-  const runtime=createAntigravityRuntime({...f.options,
+  let gateway, appVersion="2.35.2";
+  const runtimeOptions={...f.options,
     readToken:()=>"fixture-github-token",
     client:{chatCompletions:async(body,options)=>{
       calls.push(body);options.onUpstreamStart();
@@ -60,7 +60,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
         ?Response.json({choices:[{message:{content:"copilot reply"},finish_reason:"stop"}]})
         :new Response('data: {"choices":[{"delta":{"content":"copilot stream"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
     }},
-    applicationControl:{snapshot:()=>({}),check:async()=>{},openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:"2.35.2"});return{status:"opened"}}},
+    applicationControl:{snapshot:()=>({}),check:async()=>{},openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:appVersion});return{status:"opened"}}},
     nativeSources:()=>[{id:source,name:"Configured",models:[{id:model}]}],
     getSource:id=>id===source?{client:{gemini:async(body,{countTokens,onUpstreamStart})=>{
       native.push(body);onUpstreamStart();
@@ -70,7 +70,8 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
       return Response.json(countTokens?{totalTokens:42}:{candidates:[{content:{role:"model",parts:[{text:"custom reply"}]},finishReason:"STOP"}]});
     }}}:null,
     googleFetch:()=>assert.fail("standalone gateway must never call Google"),
-  });
+  };
+  let runtime=createAntigravityRuntime(runtimeOptions);
   t.after(()=>runtime.close());
   await runtime.action({action:"models",native_source:source});
   const opened=await runtime.action({action:"gateway-open"});
@@ -83,10 +84,10 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(JSON.stringify(opened).includes(key),false);
   assert.equal(JSON.stringify(opened).includes(certificate),false);
   assert.match(fs.readFileSync(certificate,"utf8"),/^-----BEGIN CERTIFICATE-----/);
-  const ca=fs.readFileSync(certificate);
-  const request=(route,{value,authorization="Bearer "+key,headers={}}={})=>new Promise((resolve,reject)=>{
-    const req=httpsRequest(new URL(route,url),{ca,agent:false,method:value===undefined?"GET":"POST",
-      headers:{authorization,...(value===undefined?{}:{"content-type":"application/json"}),...headers}},reply=>{
+  const request=(route,{value,authorization,headers={}}={})=>new Promise((resolve,reject)=>{
+    const active=gateway.environment;
+    const req=httpsRequest(new URL(route,active.AGY_LLM_GATEWAY_URL),{ca:fs.readFileSync(active.AGY_LLM_GATEWAY_CA_CERT),agent:false,method:value===undefined?"GET":"POST",
+      headers:{authorization:authorization??"Bearer "+active.AGY_LLM_GATEWAY_API_KEY,...(value===undefined?{}:{"content-type":"application/json"}),...headers}},reply=>{
       let text="";reply.setEncoding("utf8");reply.on("data",data=>{text+=data});
       reply.on("end",()=>resolve({status:reply.statusCode,text}));
     });req.on("error",reject);req.end(value===undefined?undefined:JSON.stringify(value));
@@ -133,7 +134,9 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(intermediate.status,200);
   const [second,extraSecond]=readCalls(intermediate);
   assert.equal(extraSecond,undefined);assert.equal(second.id,"tool-two");assert.equal(second.args.key,2);
-  assert.deepEqual(readCalls(await request(toolRoute,{value:firstResult})),[second]);
+  const duplicateStep=await request(toolRoute,{value:firstResult});
+  assert.equal(duplicateStep.status,409);
+  assert.deepEqual(readCalls(duplicateStep),[]);
   const unrelated=await request(toolRoute,{value:{...firstResult,sessionId:"different-session"}});
   assert.equal(unrelated.status,400);
   assert.equal(calls.length,beforeBatch+1);
@@ -153,7 +156,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal((await request(toolRoute,{value:firstResult})).status,409);
   assert.equal(calls.length,beforeBatch+2);
   assert.equal(runtime.snapshot().activity.gateway_tool_batches,1);
-  assert.equal(runtime.snapshot().activity.gateway_tool_steps,2);
+  assert.equal(runtime.snapshot().activity.gateway_tool_steps,1);
   assert.equal(runtime.snapshot().activity.gateway_tool_idless_batches,1);
   const cutBatch={...batchRequest,sessionId:"cut-batch"};
   const [cutFirst]=readCalls(await request(toolRoute,{value:cutBatch}));
@@ -198,8 +201,77 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(runtime.snapshot().catalog_reload.google,null);
   assert.equal((await request("/v1beta/models/"+alias+":generateContent",{value:input})).status,503);
   assert.equal(calls.length,beforeBatch+6);
-  runtime.close();
+  await runtime.action({action:"models",models:[alias]});
+  const pendingRequest={...batchRequest,sessionId:"pending-on-reopen"};
+  const [pendingCall]=readCalls(await request(toolRoute,{value:pendingRequest}));
+  const beforeReopen=calls.length;
+  appVersion="2.36.0";
+  assert.equal((await runtime.action({action:"gateway-open"})).last_operation.status,"opened");
+  const replacement=gateway.environment;
+  assert.notEqual(replacement.AGY_LLM_GATEWAY_URL,url);
   assert.equal(fs.existsSync(certificate),false);
+  assert.equal((await request(toolRoute,{value:completedBatch,authorization:"Bearer "+key})).status,403);
+  const oldChat={...completedBatch,contents:[...completedBatch.contents,
+    {role:"model",parts:[{text:"copilot stream"}]},{role:"user",parts:[{text:"continue after reopening"}]},
+  ]};
+  const reopened=await request(toolRoute,{value:oldChat});
+  assert.equal(reopened.status,200,reopened.text);
+  assert.equal(calls.length,beforeReopen+1);
+  assert.deepEqual(calls.at(-1).messages.find(message=>message.tool_calls).tool_calls.map(call=>call.id),["tool-one","tool-two"]);
+  assert.equal(calls.at(-1).messages.find(message=>message.tool_calls).reasoning_opaque,"fixture-batch-opaque");
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)),/thoughtSignature|fixture-signature/);
+  assert.equal((await request(toolRoute,{value:completedBatch})).status,409);
+  const altered=structuredClone(oldChat);
+  altered.contents[2].parts[0].functionResponse.response.value="changed result";
+  assert.equal((await request(toolRoute,{value:altered})).status,409);
+  assert.equal((await request(toolRoute,{value:{...oldChat,sessionId:"different-on-reopen"}})).status,400);
+  const pendingResult={...pendingRequest,contents:[...pendingRequest.contents,...withoutIds(pendingCall,"first result")]};
+  const pendingStep=await request(toolRoute,{value:pendingResult});
+  assert.equal(pendingStep.status,200,pendingStep.text);
+  const [unresolvedCall]=readCalls(pendingStep);
+  assert.ok(unresolvedCall);
+  assert.equal(calls.length,beforeReopen+1);
+
+  const unknown=runtime.snapshot().recoveries.find(row=>row.state==="upstream");
+  assert.ok(unknown);
+  const recoveringInput={...cutFinal,contents:[...cutFinal.contents,
+    {role:"model",parts:[{text:"accepted partial continuation",thoughtSignature:"unsigned-data"}]},
+    {role:"user",parts:[{text:"continue safely"}]},
+  ]};
+  assert.equal((await request(toolRoute,{value:recoveringInput})).status,409);
+  runtime.close();
+  assert.equal(fs.existsSync(replacement.AGY_LLM_GATEWAY_CA_CERT),false);
+  runtime=createAntigravityRuntime(runtimeOptions);
+  assert.equal((await runtime.action({action:"gateway-open"})).last_operation.status,"opened");
+  assert.equal(runtime.snapshot().recoveries.some(row=>row.id===unknown.id),true);
+  await runtime.action({action:"recover",confirmed:true,recovery_id:unknown.id});
+  assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
+  const recovered=await request(toolRoute,{value:recoveringInput});
+  assert.equal(recovered.status,200,recovered.text);
+  assert.match(recovered.text,/copilot stream/);
+  const recoveredChat=calls.at(-1);
+  assert.equal(recoveredChat.tools,undefined);
+  assert.deepEqual(recoveredChat.messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one","tool-two"]);
+  assert.doesNotMatch(JSON.stringify(recoveredChat),/accepted partial continuation|unsigned-data/);
+  const afterRecovery={...recoveringInput,contents:[...recoveringInput.contents,
+    {role:"model",parts:[{text:"copilot ",thoughtSignature:"app-meta"},{text:"stream"}]},
+    {role:"user",parts:[{text:"follow up"}]},
+  ]};
+  const further=await request(toolRoute,{value:afterRecovery});
+  assert.equal(further.status,200,further.text);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)),/app-meta|accepted partial continuation|unsigned-data/);
+  const pendingRecovery=runtime.snapshot().recoveries.find(row=>row.state==="tool");
+  assert.ok(pendingRecovery);
+  await runtime.action({action:"recover",confirmed:true,recovery_id:pendingRecovery.id});
+  const checkpoint={...pendingResult,contents:[...pendingResult.contents,withoutIds(unresolvedCall,"unknown")[0],
+    {role:"user",parts:[{text:"check the tool situation"}]},
+  ]};
+  const checkpointReply=await request(toolRoute,{value:checkpoint});
+  assert.equal(checkpointReply.status,200,checkpointReply.text);
+  assert.equal(calls.at(-1).tools,undefined);
+  assert.deepEqual(calls.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one"]);
+  assert.equal((await request(toolRoute,{value:pendingResult})).status,409);
+  runtime.close();
   assert.equal(runtime.snapshot().enterprise_gateway_running,false);
 });
 

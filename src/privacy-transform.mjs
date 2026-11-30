@@ -76,7 +76,7 @@ function requestTexts(body, protocol) {
     descriptions(request.tools);
     for (const part of request.systemInstruction?.parts || []) if (typeof part?.text === "string") add(part, "text", part.text);
     for (const content of request.contents || []) for (const part of content.parts || []) {
-      if (part?.thoughtSignature || part?.thought) continue;
+      if (part?.thoughtSignature || part?.thought_signature || part?.thought) continue;
       if (typeof part?.text === "string") add(part, "text", part.text);
       if (part?.functionCall?.args) leaves(part.functionCall.args, add, true);
       if (part?.functionResponse?.response) leaves(part.functionResponse.response, add, true);
@@ -219,7 +219,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     if (typeof value === "string") return restoreText(value);
     if (Array.isArray(value)) return value.map(item => restoreValue(item, inToolData));
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-    if (!inToolData && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought))) return value;
+    if (!inToolData && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, !inToolData && kept.has(key) ? item
       : !inToolData && key === "arguments" && typeof item === "string" && item ? restoreArguments(item)
         : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || protocol === "gemini" && key === "args")]));

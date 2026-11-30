@@ -1,0 +1,201 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { createHmac, randomBytes } from "node:crypto";
+import { accessSettingsPath } from "./access-settings.mjs";
+import { atomicWriteFileSync } from "./atomic-file.mjs";
+import { readBoundedFileSync } from "./bounded-file.mjs";
+import { withFileLockSync } from "./lock.mjs";
+import { sealContextCompaction, openContextCompaction } from "./context-compaction-seal.mjs";
+import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
+import { httpError } from "./http-errors.mjs";
+
+const require = createRequire(import.meta.url);
+const MAX_BYTES = 128 * 1024 * 1024;
+const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+const DAY = 24 * 60 * 60 * 1000;
+
+export function continuationError(reason, message, status = 409) {
+  return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
+}
+
+const unavailable = () => continuationError("storage", "Antigravity continuation records could not be accessed.", 503);
+const isContinuationError = error => error?.code?.startsWith("ccdx_antigravity_continuation_");
+
+export function createAntigravityContinuationStore(options, { now = Date.now, maxBytes = MAX_BYTES } = {}) {
+  const directory = path.dirname(accessSettingsPath(options));
+  const file = path.join(directory, "antigravity-continuation.sqlite");
+  const keyFile = path.join(directory, "antigravity-continuation.key");
+  let db, key, closed = false, prunedAt = null;
+
+  function open() {
+    if (closed) throw unavailable();
+    if (db) return;
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const secret = withFileLockSync(keyFile + ".lock", () => {
+      try {
+        const value = readBoundedFileSync(keyFile, { encoding: "utf8", maxBytes: 64 });
+        if (!fs.existsSync(file)) throw unavailable();
+        return value;
+      }
+      catch (error) {
+        if (error.code !== "ENOENT") throw unavailable();
+        if (!fs.existsSync(file)) fs.closeSync(fs.openSync(file, "wx", 0o600));
+        else if (fs.statSync(file).size !== 0 || fs.existsSync(file + "-wal")) throw unavailable();
+        const value = randomBytes(32).toString("hex");
+        atomicWriteFileSync(keyFile, value, { mode: 0o600, preserveMode: false });
+        return value;
+      }
+    });
+    if (!/^[0-9a-f]{64}$/.test(secret)) throw unavailable();
+    const { DatabaseSync } = require("node:sqlite");
+    const handle = new DatabaseSync(file);
+    try {
+      if (process.platform !== "win32") fs.chmodSync(file, 0o600);
+      handle.exec(`
+        PRAGMA busy_timeout = 500;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        PRAGMA foreign_keys = ON;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS scopes (
+          id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS scopes_owner ON scopes(owner);
+        CREATE TABLE IF NOT EXISTS aliases (
+          id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+          conversation TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS records (
+          scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL,
+          PRIMARY KEY(scope, kind, id)
+        );
+        CREATE INDEX IF NOT EXISTS records_state ON records(kind, state, scope);
+        CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL);
+        INSERT OR IGNORE INTO storage VALUES (1, 0);
+        CREATE TRIGGER IF NOT EXISTS record_insert AFTER INSERT ON records BEGIN
+          UPDATE storage SET bytes = bytes + length(new.body) + 256 WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS record_update AFTER UPDATE OF body ON records BEGIN
+          UPDATE storage SET bytes = bytes + length(new.body) - length(old.body) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS record_delete AFTER DELETE ON records BEGIN
+          UPDATE storage SET bytes = bytes - length(old.body) - 256 WHERE id = 1;
+        END;
+        COMMIT;
+      `);
+    } catch (error) { handle.close();throw error; }
+    key = secret;
+    db = handle;
+  }
+
+  const guarded = fn => {
+    try { open();return fn(); }
+    catch (error) { throw isContinuationError(error) || Number.isInteger(error?.statusCode) ? error : unavailable(); }
+  };
+  const hash = (label, value) => createHmac("sha256", key).update(label).update("\0").update(value).digest("hex");
+  const read = row => row && { id: row.id, state: row.state, value: parseAntigravityJSON(openContextCompaction(row.body, {
+    key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, row.state]), maxBytes: MAX_RECORD_BYTES,
+  })) };
+  const ownerId = owner => hash("owner", owner);
+  const scopeId = scope => hash("scope", scope);
+  const find = (scope, kind, id) => db.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?").get(scope, kind, id);
+
+  function transaction(fn) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function scoped(scope, owner) {
+    const id = scopeId(scope);
+    return {
+      get(kind, record) { return read(find(id, kind, record)); },
+      list(kind, states) {
+        const rows = states
+          ? db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND state IN (${states.map(() => "?").join(",")}) ORDER BY rowid`).all(id, kind, ...states)
+          : db.prepare("SELECT * FROM records WHERE scope=? AND kind=? ORDER BY rowid").all(id, kind);
+        return rows.map(read);
+      },
+      put(kind, record, state, value) {
+        const body = sealContextCompaction(JSON.stringify(value), {
+          key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES,
+        });
+        const time = now();
+        db.prepare(`INSERT INTO scopes VALUES (?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET accessed=excluded.accessed WHERE scopes.accessed <= excluded.accessed-?`)
+          .run(id, ownerId(owner), time, DAY);
+        db.prepare(`INSERT INTO records VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(scope,kind,id) DO UPDATE SET state=excluded.state, body=excluded.body`).run(id, kind, record, state, body);
+        if (db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
+          throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
+      },
+      bindAliases(keys) {
+        for (const alias of keys) {
+          db.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)").run(alias, id, scope);
+          if (db.prepare("SELECT scope FROM aliases WHERE id=?").get(alias)?.scope !== id)
+            throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
+        }
+      },
+    };
+  }
+
+  function prune() {
+    const time = now();
+    if (prunedAt !== null && time - prunedAt < DAY) return;
+    db.prepare(`DELETE FROM scopes WHERE accessed < ? AND NOT EXISTS (
+      SELECT 1 FROM records WHERE scope=scopes.id AND (
+        (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
+      ))`).run(time - 91 * DAY);
+    prunedAt = time;
+  }
+
+  return {
+    fingerprint(label, value) { return guarded(() => hash(label, value)); },
+    conversation(owner, model, ids) {
+      return guarded(() => {
+        const keys = ids.map(id => hash("conversation-alias", JSON.stringify([owner, model, id])));
+        const known = keys.map(key => db.prepare("SELECT conversation FROM aliases WHERE id=?").get(key)?.conversation).filter(Boolean);
+        if (new Set(known).size > 1)
+          throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
+        return { scope: known[0] || hash("conversation", keys[0]), aliases: known.length ? [] : keys };
+      });
+    },
+    view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },
+    change(scope, owner, fn) {
+      return guarded(() => {
+        prune();
+        return transaction(() => fn(scoped(scope, owner)));
+      });
+    },
+    recoveryRows(owner) {
+      if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      return guarded(() => db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+        WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+        ORDER BY records.rowid DESC LIMIT 20`).all(ownerId(owner)).map(row => ({
+          record: read(row), scope: row.scope, kind: row.kind,
+        })));
+    },
+    arm(owner, ticket) {
+      return guarded(() => transaction(() => {
+        const row = db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+          WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`).get(ownerId(owner), ticket);
+        if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
+        const record = read(row), state = "recovery";
+        const value = { ...record.value };
+        const body = sealContextCompaction(JSON.stringify(value), {
+          key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,
+        });
+        db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
+      }));
+    },
+    close() { closed = true;db?.close();db = undefined;key = undefined; },
+  };
+}

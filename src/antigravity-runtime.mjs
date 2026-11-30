@@ -5,6 +5,7 @@ import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {createHash} from "node:crypto";
 import {createAntigravityHandler} from "./antigravity-handler.mjs";
+import {createAntigravityContinuationStore} from "./antigravity-continuation-store.mjs";
 import {createAntigravityImages} from "./antigravity-images.mjs";
 import {createCopilotWeb} from "./copilot-web.mjs";
 import {hasManagedAntigravityGateway,inspectGeminiApp,planGeminiAppLaunch} from "./gemini-app.mjs";
@@ -13,7 +14,7 @@ import {readUserSettings,userSettingsPath} from "./user-settings.mjs";
 import {readAccessSettings} from "./access-settings.mjs";
 import {readClientGatewayKeys} from "./client-gateway-keys.mjs";
 import {createConversationSourceGuard} from "./conversation-source-guard.mjs";
-import {readSavedGithubToken} from "./auth-credentials.mjs";
+import {readSavedGithubToken,readGithubTokenMetadata} from "./auth-credentials.mjs";
 import {githubTokenFingerprint} from "./github-identity.mjs";
 import {atomicWriteFileIfChangedSync} from "./atomic-file.mjs";
 import {withFileLockSync} from "./lock.mjs";
@@ -38,6 +39,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   exec=execute,launchWindows=launchWindowsAntigravity,searchFn,imageFn,guardSource,googleFetch,acquireRequest,applicationControl,readToken=()=>readSavedGithubToken(home),
   upstreamTimeoutMs=180000,copilotTimeoutMs,nativeSources=()=>[],getSource=()=>null,handleGatewayRequest,startGateway=startAntigravityGateway,...timeouts}={}) {
   const options={home,env},guard=createConversationSourceGuard(options);
+  const continuationStore=createAntigravityContinuationStore(options);
   const web=searchFn?null:createCopilotWeb({client,readToken});
   let app={status:"unknown"},route=null,lastOperation=null,gateway,gatewayRevision,gatewayDiscoversCatalog=false;
   const bindings=createAntigravityBindings(options,guard);
@@ -83,7 +85,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const {menu}=gatewayCatalog(settings(),discovery?32:Infinity);
     if(!menu.length)throw httpError("Select an available Copilot or custom Gemini model before opening the gateway",409);
     const listener=await startGateway({handle:handleGatewayRequest||handle,models:discovery?undefined:menu.map(row=>row.id)});
-    gateway?.close();
+    if(gateway){
+      handler.replaceGatewayLaunch(gateway,listener);
+      gateway.close();
+    }
     gateway=listener;
     gatewayDiscoversCatalog=discovery;
     gatewayRevision=discovery?null:catalogRevision(menu);
@@ -101,6 +106,12 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   }
   const profileFor=source=>source==="github"?"codex:"+githubTokenFingerprint(readToken()||"")
     :source==="google"?"google:gemini-native":getSource(source)?.profileId("gemini");
+  function continuationOwner(){
+    const token=readToken();
+    if(!token)return null;
+    const identity=readGithubTokenMetadata(home,token);
+    return identity?.id?"github-account:"+identity.id:"github-credential:"+githubTokenFingerprint(token);
+  }
   const sourceGuard=guardSource||(async(body,source,signal)=>{
     const labels=body.request?.labels||{},id=labels.root_cascade_id||labels.cascade_id;
     if(typeof id!=="string"||!id||id.length>160)throw httpError("Antigravity request has no stable conversation identifier",400);
@@ -111,7 +122,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   });
   const handler=createAntigravityHandler({client,models:available,selectedModels:(saved=settings())=>saved.selected_models,
     defaultModel:(saved=settings())=>saved.default_model,enabled:(saved=settings())=>saved.configured||saved.native_source!==null,
-    requestSettings:settings,privacy,searchFn:searchFn||web.search,
+    requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationOwner,
     groupCapable(userAgent){
       const advertised=typeof userAgent==="string"?/\bantigravity\/hub\/(\d+(?:\.\d+){2,3})(?=\s|$|[;)])/i.exec(userAgent)?.[1]:null;
       return antigravityGroupingClient(advertised??applicationControl?.snapshot().antigravity?.version??app.version);
@@ -190,7 +201,9 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const gatewayReload=gatewayMenu?(gatewayRevision===null?null:gatewayRevision!==catalogRevision(gatewayMenu.menu)):false;
     const reload=current?.launch_mode==="gateway"||(!current?.launch_mode&&gatewayActive)?gatewayReload:googleReload;
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
-    return {source:"gemini_antigravity",...config,native_sources:sources.map(({id,name})=>({id,name})),copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
+    let recoveries=[],continuationUnavailable=false;
+    if(gatewayActive&&sourceEnabled&&config.enabled)try{recoveries=handler.continuation.recoveryRows(continuationOwner());}catch{continuationUnavailable=true;}
+    return {source:"gemini_antigravity",...config,recoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
       source_enabled:sourceEnabled,default_model_unavailable:defaultUnavailable,models_reload_required:reload,app:visibleApp,application:current||null,route_observed:activity.observed,
       enterprise_gateway_running:gatewayActive,gateway_models_omitted:gatewayMenu?.omitted||0,catalog_reload:{google:googleReload,gateway:gatewayReload},
       model_source:["Google",...(config.enabled&&sourceEnabled?["GitHub Copilot"]:[]),...(selectedNative?[selectedNative.name]:[])].join(" + "),background_source:"GitHub Copilot",ordinary_chat_source:"Google (unchanged)",
@@ -198,11 +211,20 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       models:listed,model_groups:groups,activity,last_operation:lastOperation};
   }
   async function action(input={},baseUrl){
-    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","native_source","launch_mode","confirmed","expected_pid","expected_started"].includes(name)))throw httpError("Invalid Gemini operation",400);
+    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","native_source","launch_mode","confirmed","expected_pid","expected_started","recovery_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
     const operation=input.action||"status";
     const timeout=input.copilot_timeout_seconds;
     const nativeSource=input.native_source;
-    if(!["status","summary","refresh","models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart"].includes(operation))throw httpError("Unknown Gemini operation",400);
+    if(!["status","summary","refresh","models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover"].includes(operation))throw httpError("Unknown Gemini operation",400);
+    if(input.recovery_id!==undefined&&operation!=="recover")throw httpError("Recovery requires the recover operation",400);
+    if(operation==="recover"){
+      if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Confirm the Antigravity recovery",400);
+      const owner=continuationOwner();
+      if(!owner||!gateway?.active()||!settings().enabled||!readAccessSettings(options).providers.github)throw httpError("Antigravity gateway recovery is unavailable",409);
+      handler.continuation.arm(owner,input.recovery_id);
+      lastOperation={action:operation,status:"recovery_ready"};
+      return snapshot();
+    }
     if((input.models!==undefined||input.default_model!==undefined)&&operation!=="models")throw httpError("Models require the models operation",400);
     if(nativeSource!==undefined&&(operation!=="models"||nativeSource!==null&&!nativeSources().some(source=>source.id===nativeSource)))throw httpError("Choose an available Gemini source",400);
     if(timeout!==undefined){
@@ -292,5 +314,5 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     return snapshot();
   }
-  return {handle,snapshot,action,close(){gateway?.close();web?.close()}};
+  return {handle,snapshot,action,close(){gateway?.close();continuationStore.close();web?.close()}};
 }

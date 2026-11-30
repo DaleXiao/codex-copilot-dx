@@ -29,9 +29,7 @@
       if (!antigravity) showMenu(false);
       intro.classList.toggle("has-application-launch", Boolean(id));
       intro.classList.toggle("antigravity-launch-header", antigravity);
-      const statusParent = antigravity ? el("application-identity") : launch;
-      if (status.parentElement !== statusParent) statusParent.append(status);
-      status.dataset.running = String(state?.status === "running");
+      status.hidden = antigravity && !note && state?.status === "running" && state.connection === "observed" && !needsReload(state);
       el("application-reopen-confirm").hidden = !confirmation || confirmation.id !== id;
       el("application-reopen-apply").disabled = pending || isBusy();
       if (!id) return;

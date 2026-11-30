@@ -6,7 +6,9 @@ import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-h
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
 import {antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,chatReasoningTokens,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
-import {createAntigravityToolBatches,gatewayConversationId,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
+import {createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
+import {createAntigravityContinuation,antigravityTextProof} from "./antigravity-continuation.mjs";
+import {continuationError} from "./antigravity-continuation-store.mjs";
 import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,mergeAntigravityModels} from "./antigravity-models.mjs";
 import {createPrivacyTextFragments} from "./privacy-stream.mjs";
 import {createGoogleResponseObserver,googleUsageEvent} from "./antigravity-usage.mjs";
@@ -65,18 +67,19 @@ function geminiPromptBlocked(response) {
 export function createAntigravityHandler({client,models=()=>[],selectedModels=()=>null,defaultModel=()=>null,enabled=()=>false,privacy,searchFn,imageFn,guardSource,sourceProfile,acquireRequest=async()=>()=>{},sourceAdmission,applicationEvidence,
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,
-  requestSettings,groupCapable=()=>false,generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
+  requestSettings,continuationStore,continuationOwner,groupCapable=()=>false,generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
   const acquireControl=createRequestAdmission({maxBytes:4*CONTROL_BODY_BYTES,maxQueued:8});
   const opaqueReasoning=createAntigravityOpaqueReasoning();
-  const toolBatches=createAntigravityToolBatches();
+  const toolBatches=createAntigravityToolBatches(continuationStore);
+  const continuation=continuationStore&&createAntigravityContinuation(continuationStore);
   let active=0,observed=false,catalogModels=null,catalogDefaultSupported=null,catalogDefaultModel=null;
   let catalogRequest = 0, catalogPublished = 0;
   const nativeWindows=new Map();
   let catalogGroupCount=null, groupedDefaults=new Map();
   const counts={total:0,google:0,copilot:0,search:0,images:0,failed:0,generation:0,catalog:0,google_generation:0,copilot_generation:0,custom_generation:0,gateway_generation:0,gateway_tool_batches:0,gateway_tool_steps:0,gateway_tool_idless_batches:0};
   const handler=async(req,res,gateway)=>{
-    const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,release=()=>{},releaseControl,session,body,request,converted,finish,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
+    const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,release=()=>{},releaseControl,session,body,request,converted,finish,continued,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
     const releaseInput=()=>{
       body=null;request=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -390,19 +393,24 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
       if(!target)throw httpError(bound?"The conversation model is unavailable for Antigravity":"No eligible Copilot model is available for Antigravity background tasks",503);
       const stream=method==="streamGenerateContent";usageModel=target.model;usageMode=stream?"sse":"json";usageProvider="github";
-      const gatewaySession=gateway?.launch&&gatewayConversationId(request);
+      const gatewayIds=gateway?.launch&&gatewayConversationIds(request);
+      const gatewaySession=gatewayIds?.[0];
       const gatewayProfile=gatewaySession&&sourceProfile?.("github");
-      const batchScope=gatewayProfile&&gatewayProfile!=="codex:"?JSON.stringify([gatewayProfile,target.id,gatewaySession]):null;
-      const batchAnchor=batchScope&&request.tools?.length?gatewayToolBatchAnchor(request):null;
-      const startToolBatch=(calls,opaque)=>{
-        const first=toolBatches.stage(gateway.launch,batchScope,batchAnchor,calls,opaque);
+      const owner=gatewayProfile&&(continuation?continuationOwner?.():gatewayProfile);
+      const identity=owner&&continuationStore?.conversation(owner,target.id,gatewayIds);
+      const batchScope=identity?.scope||(owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null);
+      continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases);
+      if(continued){request=continued.request;continued.request=null;}
+      const batchAnchor=batchScope&&request.tools?.length?(continued?.anchor||gatewayToolBatchAnchor(request)):null;
+      const startToolBatch=(calls,opaque,records,id)=>{
+        const first=toolBatches.stage(gateway.launch,batchScope,batchAnchor,calls,opaque,records&&{records,id});
         counts.gateway_tool_batches++;
         return first;
       };
-      let batch=toolBatches.resume(gateway?.launch,batchScope,request);
+      let batch=toolBatches.resume(gateway?.launch,batchScope,request,continued&&owner,continued?.recovering);
       if(batch.call){
         const currentProfile=hasConversation?await guardSource?.(body,"github",abort.signal):sourceProfile?.("github");
-        if(currentProfile!==gatewayProfile)throw httpError("The Copilot account changed during Antigravity continuation",409);
+        if(currentProfile!==gatewayProfile||continued&&continuationOwner?.()!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
         abort.signal.throwIfAborted();batch.claim?.();releaseInput();counts.gateway_tool_steps++;
         const content={candidates:[{index:0,content:{role:"model",parts:[{functionCall:batch.call}]}}]};
         markToolActivity(content,"gemini");markFirstOutput("delta");
@@ -421,19 +429,29 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const {verifies,attachReasoning,claim}=batch;
       batch=null;
       const conversation=gatewaySession||request.labels?.root_cascade_id||request.labels?.cascade_id;
-      const canIdentifyToolTurn=body.requestType==="agent"&&typeof conversation==="string"&&conversation.length>0&&conversation.length<=160;
+      const canIdentifyToolTurn=body.requestType==="agent"&&typeof conversation==="string"&&conversation.length>0&&(gatewaySession||conversation.length<=160);
       let proofProfile;
-      const acceptSignedToolTurn=canIdentifyToolTurn&&sourceProfile&&(verifies||opaqueReasoning.hasToolTurns())?parts=>{
+      const acceptSignedToolTurn=canIdentifyToolTurn&&sourceProfile&&(verifies||!continued&&opaqueReasoning.hasToolTurns())?parts=>{
         if(verifies?.(parts))return true;
+        if(continued)return null;
         proofProfile??=sourceProfile("github");
         return proofProfile&&opaqueReasoning.recoverToolTurn([proofProfile,target.model,conversation],
           parts.flatMap(part=>part?.functionCall?[part.functionCall]:[]));
       }:undefined;
-      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],stream,acceptSignedToolTurn});
+      try{
+        converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
+          stream,acceptSignedToolTurn,verifyAssistantTurn:continued?.prove});
+      }catch(error){
+        if(!gateway||error.code!=="ccdx_antigravity_thought_signature")throw error;
+        throw continuationError("evidence", "CCDX could not verify the origin of signed Antigravity history. Use the original Gemini connection or continue in a new Copilot conversation.",400);
+      }
+      if(continued?.recovering)converted.chat.messages.unshift({
+        role:"system",content:"Continue from the confirmed history. The previous attempt was interrupted and an unresolved tool may already have run. Do not assume its result or repeat its action. Explain what to verify before another tool is used.",
+      });
       const profile=body.requestType==="agent"&&(!gateway||hasConversation)||compactBinding?.source==="github"
         ?await guardSource?.(body,"github",abort.signal):undefined;
       const verifiedProfile=profile||(gatewaySession&&sourceProfile?.("github"));
-      if(proofProfile&&proofProfile!==verifiedProfile||batchScope&&gatewayProfile!==verifiedProfile)
+      if(proofProfile&&proofProfile!==verifiedProfile||batchScope&&gatewayProfile!==verifiedProfile||continued&&continuationOwner?.()!==owner)
         throw httpError("The Copilot account changed during Antigravity continuation",409);
       if(body.requestType==="agent"&&(!gateway||hasConversation))commitBinding=prepareConversationBinding(
         body.model===target.id?body:{...body,model:target.id},"github",profile,startedAt);
@@ -442,7 +460,16 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const onOpaque=scope?(value,ids)=>{opaque={value,ids};}:undefined;
       const chatCompletions=(input,options)=>{
         const restored=attachReasoning?.(input)??input;
-        return client.chatCompletions(scope?opaqueReasoning.attach(scope,restored):restored,options);
+        return client.chatCompletions(continued?continued.attachReasoning(restored):scope?opaqueReasoning.attach(scope,restored):restored,options);
+      };
+      const textProof=continued&&antigravityTextProof();
+      const finishContinuation=(calls,opaque,serial)=>{
+        if(gateway&&continuation&&!batchScope&&calls.length)
+          throw continuationError("conversation_missing", "Antigravity did not provide a stable conversation identifier for this tool batch.");
+        if(!continued?.finish)return serial?startToolBatch(calls,opaque):undefined;
+        abort.signal.throwIfAborted();
+        if(sourceProfile?.("github")!==gatewayProfile||continuationOwner?.()!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
+        return continued.finish(textProof.finish(),calls,opaque,serial?(db,id)=>startToolBatch(calls,opaque,db,id):undefined);
       };
       const reasoningEffort=converted.chat.reasoning_effort;
       markResponseModel(target.model);markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
@@ -459,7 +486,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }};
       phase="upstream";
       abort.signal.throwIfAborted();
-      if(claim?.())counts.gateway_tool_idless_batches++;
+      if(continued?.begin&&continuationOwner?.()!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
+      if(continued?.begin?continued.begin(converted.chat,claim):claim?.())counts.gateway_tool_idless_batches++;
       const upstream=compacting&&compaction?await compaction.run({body:session.body,protocol:"chat",scope:JSON.stringify(["gemini","github",compactionProfile()]),source:"github",client:"gemini",
         inputLimit:target.maxTokens,outputAllowance:session.body.max_completion_tokens||session.body.max_tokens||0,native:chatCompletions,options:callOptions,
         summarize:compactionSummarizer(session.body,"chat",client.chatCompletions,{requireChatDone:true}),onActivity:()=>abort.setTimeout(streamIdleTimeoutMs,"compaction_idle_timeout")}):await chatCompletions(session.body,callOptions);
@@ -470,7 +498,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const status=upstream.status,headers=upstreamRejectionHeaders(status,upstream.headers);
         markResponseErrorOrigin("upstream_http");await cancelSourceResponse(upstream).catch(()=>{});
         abort.signal.throwIfAborted();counts.failed++;outcome="failed";markResponseTerminal(outcome,{origin:"upstream_http"});
-        sendUpstreamError(res,{status,headers},JSON.stringify({error:"Copilot generation was refused (HTTP "+status+")"}));return;
+        if([400,401,403,404,409,422,429].includes(status))continued?.rejected?.();
+        const code=continued?.recoveryCode?.();
+        sendUpstreamError(res,{status,headers},JSON.stringify({error:"Copilot generation was refused (HTTP "+status+")"+(code?". CCDX recovery "+code:"")}));return;
       }
       abort.setTimeout(stream?streamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
       if(!stream){
@@ -483,15 +513,16 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const calls=parts.flatMap(part=>part.functionCall?[part.functionCall]:[]);
         const opaque=choice.finish_reason==="tool_calls"&&calls.length&&Array.isArray(choice.message.tool_calls)
           ?{value:choice.message.reasoning_opaque,ids:choice.message.tool_calls.map(call=>call.id)}:undefined;
-        if(gateway&&hasRepeatedToolName(calls)){
-          const first=startToolBatch(calls,opaque);
+        for(const part of parts)textProof?.add(part);
+        const first=finishContinuation(calls,opaque,gateway&&hasRepeatedToolName(calls));
+        if(first){
           restored.candidates[0].content.parts=parts.filter(part=>!part.functionCall||part.functionCall===first);
         }
         outcome=result.candidates[0].finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(result.candidates[0].finishReason));
         markToolActivity(restored,"gemini");
         const response=JSON.stringify(generationReply(restored));
         if(commitBinding)await confirmBinding();
-        if(scope&&opaque&&!abort.signal.aborted)opaqueReasoning.remember(scope,calls,opaque);
+        if(!continued&&scope&&opaque&&!abort.signal.aborted)opaqueReasoning.remember(scope,calls,opaque);
         res.writeHead(200,{"Content-Type":"application/json"});res.end(response);return;
       }
       if (!upstream.body) {
@@ -502,7 +533,10 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const text=session.count?createPrivacyTextFragments(session):{push:value=>value,finish:()=>""};
       res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-cache"});
       phase="upstream_event";
-      const emit=chunk=>writeOrDrain(res,"data: "+JSON.stringify(gateway?chunk.response:chunk)+"\n\n",{signal:abort.signal});
+      const emit=chunk=>{
+        for(const part of chunk.response?.candidates?.[0]?.content?.parts||[])textProof?.add(part);
+        return writeOrDrain(res,"data: "+JSON.stringify(gateway?chunk.response:chunk)+"\n\n",{signal:abort.signal});
+      };
       const gatewayToolChunks=[];
       let gatewayTerminal;
       for await(const chunk of chatStreamToAntigravity(upstream,converted.originalNames,{onChunk:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
@@ -527,6 +561,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(candidate?.finishReason){
           const tail=text.finish();if(tail)await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:tail}]}}]}});
           if(gatewayToolChunks.length){gatewayTerminal=chunk;continue}
+          finishContinuation([],undefined,false);
           outcome=candidate.finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
         }
         if(candidate?.finishReason&&commitBinding)await confirmBinding();
@@ -534,20 +569,19 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!await emit(chunk))throw httpError("Antigravity client disconnected",499);
       }
       if(gatewayTerminal){
-        if(hasRepeatedToolName(emittedCalls)){
-          startToolBatch(emittedCalls,opaque);
-          gatewayToolChunks.length=1;
-        }
+        const serial=hasRepeatedToolName(emittedCalls);
+        finishContinuation(emittedCalls,opaque,serial);
+        if(serial)gatewayToolChunks.length=1;
         const terminal=gatewayTerminal.response.candidates[0].finishReason;
         outcome=terminal==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(terminal));
-        if(scope&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
+        if(!continued&&scope&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
         if(commitBinding)await confirmBinding();
         markFirstOutput("delta");
         for(const chunk of [...gatewayToolChunks,gatewayTerminal]){
           markToolActivity(chunk,"gemini");
           if(!await emit(chunk))throw httpError("Antigravity client disconnected",499);
         }
-      }else if(scope&&emittedCalls&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
+      }else if(!continued&&scope&&emittedCalls&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
       res.end();
     }catch(error){
       if(abort.reason)error=Object.assign(httpError(error.message,abortErrorStatusCode(abort.reason)),{code:abort.reason});
@@ -562,9 +596,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(res.headersSent&&outcome==="failed")currentRequestContext()?.onHttpError?.({
         code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:origin==="upstream_event"||Boolean(abort.reason),
       });
+      const recoveryCode=continued?.recoveryCode?.();
+      if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode;
       if(res.headersSent&&!res.writableEnded&&!res.destroyed){res.end("data: "+JSON.stringify({error:{code:error.statusCode||502,message:error.message}})+"\n\n");}
       else sendJsonError(res,error,error.statusCode||502);
     }finally{
+      try{continued?.end?.()}catch{/* A durable sent marker still prevents another dispatch. */}
       releaseInput();releaseControl?.();session?.release();abort.cleanup();active--;
       if(usageEvent){
         const u=usageEvent.usage,record=buildResponsesUsageRecord({surface:"antigravity",mode:usageMode,model:usageModel,
@@ -580,6 +617,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
     }
   };
+  handler.replaceGatewayLaunch=toolBatches.replaceLaunch;
+  handler.continuation=continuation;
   handler.snapshot=(config)=>{
     const queue=acquireControl.diagnostics();
     return {enabled:enabled(config),observed,catalog_models:catalogModels,catalog_group_count:catalogGroupCount,

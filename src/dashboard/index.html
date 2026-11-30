@@ -48,7 +48,7 @@
           <div id="application-launch" hidden>
             <div class="application-launch-buttons">
               <button type="button" id="application-open"><span aria-hidden="true">↗</span><span id="application-open-label" data-i18n="application_open">Open app</span></button>
-              <button type="button" id="application-launch-options" aria-label="Launch mode" data-i18n-label="antigravity_launch_options" aria-haspopup="menu" aria-expanded="false" aria-controls="antigravity-launch-menu" hidden><span aria-hidden="true">⌄</span></button>
+              <button type="button" id="application-launch-options" aria-label="Launch mode" data-i18n-label="antigravity_launch_options" aria-haspopup="menu" aria-expanded="false" aria-controls="antigravity-launch-menu" hidden><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
             </div>
             <div id="antigravity-launch-menu" role="menu" aria-labelledby="application-launch-options" hidden>
               <button type="button" id="antigravity-open-google" role="menuitemradio" aria-checked="false" tabindex="-1"><span data-i18n="antigravity_google_mode">Google sign-in</span><span class="launch-check" aria-hidden="true">✓</span></button>
@@ -77,7 +77,7 @@
         <section class="panel dashboard-section"><h2 data-i18n="this_run_usage">THIS RUN</h2><p id="runtime-usage" class="table-note"></p><p class="table-note"><span data-i18n="approx_cache_hit_rate">Approx. cache hit rate</span>: <strong id="runtime-cache-hit" data-i18n-title="runtime_cache_hit_basis" title="Reused / input tokens from records with valid counts for both. ~ Partial coverage. — No valid input basis.">—</strong></p><p class="hint" data-i18n="updated_from_returned_usage_not_a_live_bill_pending_usage_is_not">Counts returned usage only. Pending usage is not included. This is not a live bill.</p></section>
         </div>
         <div data-view="codex" hidden>
-          <div class="setting-row" id="codex-auto-launch-row"><label for="codex-auto-launch" data-i18n="codex_auto_launch">Open Codex when CCDX starts</label><input id="codex-auto-launch" type="checkbox" role="switch"><span id="codex-auto-launch-note" class="hint" data-i18n="next_ccdx_start">Next CCDX start.</span></div>
+          <div class="setting-row" id="codex-auto-launch-row"><label for="codex-auto-launch"><span data-i18n="codex_auto_launch">Open Codex when CCDX starts</span><input id="codex-auto-launch" type="checkbox" role="switch" aria-describedby="codex-auto-launch-note"></label><span id="codex-auto-launch-note" class="hint" data-i18n="next_ccdx_start" role="status">Next CCDX start.</span></div>
 <div id="codex-model-management">  <section class="connection-access" id="connection-clients">
     <div id="connection-client-list"></div>
     <details id="connection-disabled-clients" class="connection-disabled" hidden><summary data-i18n="api_disabled_clients">Disabled clients</summary><div id="connection-disabled-client-list"></div></details>
@@ -189,6 +189,16 @@
         </div>
         <div data-view="gemini" hidden>
           <section class="connection-access"><div class="connection-row"><label for="gemini-enabled" data-i18n="gemini_access_title">Copilot access</label><label class="switch-hit"><input id="gemini-enabled" type="checkbox" role="switch" data-i18n-label="gemini_access_title" aria-label="Copilot access" disabled></label></div></section>
+          <section id="gemini-recovery" class="connection-access" aria-labelledby="gemini-recovery-title" hidden>
+            <h2 id="gemini-recovery-title" data-i18n="gemini_recovery_title">Interrupted conversations</h2>
+            <div id="gemini-recovery-list"></div>
+            <p id="gemini-recovery-note" class="hint" role="status" hidden></p>
+            <div id="gemini-recovery-confirm" class="section-actions" hidden>
+              <span data-i18n="gemini_recovery_confirm">An unresolved tool may already have run. The first recovery turn runs without tools.</span>
+              <button id="gemini-recovery-apply" type="button" data-i18n="gemini_recovery_continue">Continue from confirmed progress</button>
+              <button id="gemini-recovery-cancel" type="button" data-i18n="cancel">Cancel</button>
+            </div>
+          </section>
           <section class="panel dashboard-section">
             <div class="panel-heading"><h2 data-i18n="cap_visible_model">Available models</h2><div class="section-actions"><span id="gemini-draft-state" role="status" hidden></span><button id="gemini-refresh" type="button" data-i18n="refresh_models">Refresh models</button></div></div>
             <form id="gemini-model-form">

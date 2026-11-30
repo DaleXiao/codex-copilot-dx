@@ -61,6 +61,33 @@ function matchWithoutIds(calls, fingerprints, issued) {
   return recovered;
 }
 
+export function durableToolTurn(calls, opaque) {
+  if (!calls.length || calls.length > 256 || calls.some(call => typeof call.id !== "string" || !call.id || call.id.length > 256)) return null;
+  const issued = [];
+  const fingerprint = toolTurnFingerprint(calls, issued);
+  if (!fingerprint) return null;
+  const ids = issued.map(call => call.id);
+  const value = typeof opaque?.value === "string" && opaque.value.length <= MAX_OPAQUE_LENGTH
+    && Array.isArray(opaque.ids) && opaque.ids.length === ids.length && [...opaque.ids].sort().every((id, i) => id === ids[i])
+    ? opaque.value : null;
+  return { fingerprint, issued, value };
+}
+
+export function matchDurableToolTurn(proof, calls) {
+  if (!proof || calls.length !== proof.issued.length) return null;
+  if (calls.every(call => !missingId(call.id))) return toolTurnFingerprint(calls) === proof.fingerprint || null;
+  const fingerprints = calls.map(payloadFingerprint);
+  return fingerprints.every(Boolean) ? matchWithoutIds(calls, fingerprints, proof.issued) : null;
+}
+
+export function durableToolKeys(calls) {
+  const fingerprints = calls.map(payloadFingerprint);
+  return {
+    ids: calls.every(call => typeof call.id === "string" && call.id) ? JSON.stringify(calls.map(call => call.id).sort()) : null,
+    payload: fingerprints.every(Boolean) ? JSON.stringify(fingerprints.sort()) : null,
+  };
+}
+
 export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
   const entries = new Map();
   let bytes = 0;

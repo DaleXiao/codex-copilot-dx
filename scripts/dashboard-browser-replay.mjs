@@ -406,6 +406,17 @@ try {
         assert.equal(await page.locator("#runtime-cache-hit").innerText(), "20.0%");
         assert.equal(await page.locator('[data-view]:visible').count(), 1);
         await nav("codex");
+        const startup=await page.locator("#codex-auto-launch-row").evaluate(row=>{
+          const label=row.querySelector("label"), toggle=row.querySelector("input"), hint=row.querySelector(".hint");
+          const labelBox=label.firstElementChild.getBoundingClientRect(), toggleBox=toggle.getBoundingClientRect(), hintBox=hint.getBoundingClientRect();
+          return { gap:toggleBox.left-labelBox.right, noteGap:hintBox.left-toggleBox.right,
+            wrapped:hintBox.top>=label.getBoundingClientRect().bottom, hintSize:parseFloat(getComputedStyle(hint).fontSize),
+            labelSize:parseFloat(getComputedStyle(label).fontSize), description:toggle.getAttribute("aria-describedby") };
+        });
+        assert.ok(startup.gap>=0&&startup.gap<18,"Codex startup label stays close to its switch");
+        assert.ok(startup.wrapped||startup.noteGap>=0&&startup.noteGap<18,"Codex startup note stays with its switch");
+        assert.ok(startup.hintSize<startup.labelSize);
+        assert.equal(startup.description,"codex-auto-launch-note");
         await page.locator("#codex-performance > summary").click();
         assert.match(await page.locator("#ttft").innerText(), /1250\.0 ms/);
         assert.match(await page.locator("#tpot").innerText(), /123\.4 token\/s/);
@@ -1317,8 +1328,17 @@ try {
           };
           await page.route(match,routeLaunch);
           const toggle=page.locator("#application-launch-options"), menu=page.locator("#antigravity-launch-menu");
-          const title=await page.locator("#page-title").boundingBox(), state=await page.locator("#application-state").boundingBox();
-          assert.ok(Math.abs((title.y+title.height/2)-(state.y+state.height/2))<8,"Antigravity's status aligns with its title");
+          assert.equal(await page.locator("#application-launch > #application-state").count(),1,"Antigravity's status stays with the launch controls");
+          const button=await toggle.boundingBox(), arrow=await toggle.locator("svg").boundingBox();
+          assert.ok(Math.abs((button.y+button.height/2)-(arrow.y+arrow.height/2))<1,"The launch arrow is vertically centered");
+          await page.evaluate(()=>window.dispatchEvent(new CustomEvent("ccdx-gemini-state",{detail:{
+            application:{status:"running",connection:"observed",inspection:Number.MAX_SAFE_INTEGER},
+          }})));
+          assert.equal(await page.locator("#application-state").isVisible(),false,"Antigravity omits the routine connected status");
+          await page.evaluate(()=>window.dispatchEvent(new CustomEvent("ccdx-gemini-state",{detail:{
+            application:{status:"stopped",inspection:Number.MAX_SAFE_INTEGER},
+          }})));
+          assert.equal(await page.locator("#application-state").isVisible(),true,"Actionable application state remains visible");
           await toggle.press("ArrowDown");
           await menu.waitFor({state:"visible"});
           await page.keyboard.press("Escape");

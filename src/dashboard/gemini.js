@@ -3,6 +3,7 @@
   let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,nativeDraft,notice=null,pendingAction=null;
   let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false,savedModels=false;
   let reading, renderedSources, renderedCatalog, modelRows=[], lastFieldFocus;
+  let recoveryChoice=null, recoveryKey;
   const words=(id,key)=>language.set(el(id),key);
   const clear=id=>{el(id).removeAttribute('data-i18n');el(id).removeAttribute('data-i18n-args');el(id).textContent='';el(id).title=''};
   const controls=['gemini-enabled','gemini-open','gemini-refresh','gemini-save','gemini-cancel','gemini-use-app-default'];
@@ -34,9 +35,37 @@
     }
     return [...groups.values()];
   };
+  function renderRecovery(){
+    const rows=state.recoveries||[], unavailable=state.continuation_unavailable===true;
+    el('gemini-recovery').hidden=!rows.length&&!unavailable;
+    const ready=rows.some(row=>row.state==='ready'), note=el('gemini-recovery-note');
+    note.hidden=!ready&&!unavailable;
+    if(!note.hidden)words('gemini-recovery-note',unavailable?'gemini_recovery_storage':'gemini_recovery_ready');
+    const key=JSON.stringify([rows,document.documentElement.lang,busy,sharedPending,recoveryChoice]);
+    if(key!==recoveryKey){
+      recoveryKey=key;
+      el('gemini-recovery-list').replaceChildren(...rows.map(row=>{
+        const line=document.createElement('div'), label=document.createElement('span');
+        line.className='connection-row';
+        const status=language.format(row.state==='ready'?'gemini_recovery_ready':row.state==='tool'?'gemini_recovery_tool':'gemini_recovery_upstream');
+        label.textContent=[status,row.id.slice(0,8),new Date(row.at).toLocaleString(document.documentElement.lang)].join(' · ');
+        line.append(label);
+        if(row.state!=='ready'){
+          const button=document.createElement('button');button.type='button';
+          language.set(button,'gemini_recovery_continue');button.disabled=busy||sharedPending;
+          button.addEventListener('click',()=>{recoveryChoice=row.id;renderRecovery();el('gemini-recovery-apply').focus()});
+          line.append(button);
+        }
+        return line;
+      }));
+    }
+    el('gemini-recovery-confirm').hidden=!rows.some(row=>row.id===recoveryChoice&&row.state!=='ready');
+    el('gemini-recovery-apply').disabled=busy||sharedPending;
+  }
   function render(){
     for(const id of controls)el(id).disabled=busy||sharedPending||!state;
     if(!state)return;
+    renderRecovery();
     if(sharedApplication&&(sharedApplication.inspection||0)>=(state.application?.inspection||0))state.app={...state.app,status:sharedApplication.status,version:sharedApplication.version||state.app.version};
     if(!busy)el('gemini-enabled').checked=state.enabled;
     const timeout=el('gemini-copilot-timeout'),limit=state.copilot_timeout;
@@ -165,6 +194,14 @@
   }
   globalThis.ccdxAntigravity={get state(){return state},get pending(){return busy},refreshStatus:()=>load('summary'),setEnabled:enabled=>load(enabled?'enable':'disable',{},false)};
   el('gemini-enabled').addEventListener('change',event=>void load(event.target.checked?'enable':'disable'));
+  el('gemini-recovery-apply').addEventListener('click',()=>{
+    if(recoveryChoice)void load('recover',{recovery_id:recoveryChoice,confirmed:true});
+  });
+  el('gemini-recovery-cancel').addEventListener('click',()=>{
+    const id=recoveryChoice;recoveryChoice=null;renderRecovery();
+    const index=(state?.recoveries||[]).findIndex(row=>row.id===id);
+    el('gemini-recovery-list').children[index]?.querySelector('button')?.focus();
+  });
   el('gemini-model-form').addEventListener('submit',event=>{
     event.preventDefault();if(!dirty())return;
     const preferred=currentDefault();

@@ -1237,8 +1237,12 @@ try {
         }
         assert.equal(await page.locator('[data-route="gemini"] span').innerText(),"Antigravity");
         const geminiReadsBeforeEntry = geminiConfigurationReads;
+        const geminiEntry = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/gemini") && response.request().method() === "GET");
         await page.locator('[data-route="gemini"]').click();
-        await page.waitForFunction(()=>!document.getElementById("gemini-enabled").disabled);
+        const entryResponse = await geminiEntry;
+        assert.ok(entryResponse.ok());
+        assert.equal(await entryResponse.finished(), null);
+        await page.waitForFunction(()=>globalThis.ccdxAntigravity?.state?.application?.configuration==="configured"&&!document.getElementById("gemini-enabled").disabled);
         await page.locator('#application-launch').waitFor({ state: 'visible' });
         assert.equal(geminiConfigurationReads - geminiReadsBeforeEntry, 1, "Antigravity reads application configuration once on entry");
         const appHeader = await page.locator('.intro').evaluate(header => {

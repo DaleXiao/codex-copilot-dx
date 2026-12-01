@@ -362,7 +362,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
           await page.locator("#application-open").click();await page.waitForFunction(() => document.getElementById("application-state").textContent === "应用已打开，等待它发出首个请求。");
           assert.equal(appCalls.filter(([id, action]) => id === "claude_app" && action === "open").length, 1);
           await page.locator('[data-claude-client="claude_code"]').click();assert.equal(await page.locator("#application-launch").isVisible(), false);
-          const inspected = page.waitForResponse(response => response.url().includes("settings?application=antigravity"));
+          const inspected = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/gemini") && response.request().method() === "GET");
           await page.locator('[data-route="gemini"]').click();await inspected;await page.waitForFunction(() => document.getElementById("application-open-label").textContent === "切换到应用");
           appRevisions.antigravity = "updated";await page.locator("#refresh").click();
           await page.waitForFunction(() => document.getElementById("application-open-label").textContent === "重新打开");

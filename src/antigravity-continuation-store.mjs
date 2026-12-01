@@ -211,12 +211,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           record: read(row), scope: row.scope, kind: row.kind,
         })));
     },
-    arm(owner, ticket) {
+    arm(owner, ticket, validate) {
       return guarded(() => transaction(() => {
         const row = db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
           WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`).get(ownerId(owner), ticket);
         if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
         const record = read(row), state = "recovery";
+        validate?.(record);
         const value = { ...record.value };
         const body = sealContextCompaction(JSON.stringify(value), {
           key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,

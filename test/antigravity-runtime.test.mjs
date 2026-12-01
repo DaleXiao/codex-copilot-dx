@@ -6,6 +6,7 @@ import path from "node:path";
 import {request as httpsRequest} from "node:https";
 import {Readable} from "node:stream";
 import {createAntigravityRuntime} from "../src/antigravity-runtime.mjs";
+import {mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {userSettingsPath} from "../src/user-settings.mjs";
 import {invokeAdapter,invokeAdapterRequest} from "../test-support/adapter.mjs";
 import {parseManagedCommand} from "../src/cli-command-spec.mjs";
@@ -255,13 +256,12 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
     {role:"model",parts:[{text:"accepted partial continuation",thoughtSignature:"unsigned-data"}]},
     {role:"user",parts:[{text:"continue safely"}]},
   ]};
-  assert.equal((await request(toolRoute,{value:recoveringInput})).status,409);
+  assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
   runtime.close();
   assert.equal(fs.existsSync(replacement.AGY_LLM_GATEWAY_CA_CERT),false);
   runtime=createAntigravityRuntime(runtimeOptions);
   assert.equal((await runtime.action({action:"gateway-open"})).last_operation.status,"opened");
   assert.equal(runtime.snapshot().recoveries.some(row=>row.id===unknown.id),true);
-  await runtime.action({action:"recover",confirmed:true,recovery_id:unknown.id});
   assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
   const recovered=await request(toolRoute,{value:recoveringInput});
   assert.equal(recovered.status,200,recovered.text);
@@ -410,17 +410,122 @@ test("Gemini CLI uses the same management API without selecting the Codex client
   const result=await runManagementCommand(command,{request:async input=>{calls.push(input);return {source:"gemini_antigravity",enabled:false}},output:{isTTY:false,write(){}}});
   assert.equal(JSON.parse(result).source,"gemini_antigravity");assert.deepEqual(calls,[{path:"gemini"}]);
 });
-test("switching an existing Copilot conversation to Google is rejected before Google receives history",async t=>{
+test("switching a Copilot conversation to Google explains how to continue on its original model",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   let googleCalls=0,copilotCalls=0;
-  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{chatCompletions:async()=>{copilotCalls++;return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')}},
+  const models={data:["hydrogen","neon"].map(name=>({...catalog.data[0],id:"gemini-4-"+name,name:"Gemini 4 "+name[0].toUpperCase()+name.slice(1)}))};
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models},codexClient:{chatCompletions:async()=>{copilotCalls++;return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')}},
     antigravityOptions:{googleFetch:async()=>{googleCalls++;return Response.json({})}}};
-  const request={requestType:"agent",model:"ccdx-copilot-gemini-4-carbon-high",request:{labels:{root_cascade_id:"fixture-root"},contents:[{role:"user",parts:[{text:"private fixture"}]}]}};
-  assert.equal((await invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",headers:{host:"127.0.0.1:2026"},body:request})).status,200);
-  request.model="gemini-4-argon";
-  assert.equal((await invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",headers:{host:"127.0.0.1:2026"},body:request})).status,409);
+  const original="ccdx-copilot-gemini-4-hydrogen-medium";
+  const request={requestType:"agent",model:original,request:{labels:{root_cascade_id:"fixture-root"},contents:[{role:"user",parts:[{text:"private fixture"}]}]}};
+  const send=body=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",headers:{host:"127.0.0.1:2026"},body});
+  const first=await send(request);
+  assert.equal(first.status,200);
+  assert.match(first.text,/"finishReason":"STOP"/);
+  const switched={...request,model:"gemini-4-neon-high"};
+  const rejected=await send(switched);
+  assert.equal(rejected.status,409);
+  const {error}=JSON.parse(rejected.text);
+  assert.equal(error.code,"ccdx_conversation_source_changed");
+  assert.match(error.message,/Gemini 4 Hydrogen.*Copilot.*Medium/);
+  assert.match(error.message,/Select that Copilot model in the original Antigravity conversation/);
+  assert.doesNotMatch(error.message,/fixture-root|private fixture/);
   assert.equal(copilotCalls,1);assert.equal(googleCalls,0);
+  const saved=fs.readFileSync(f.file,"utf8");
+  fs.writeFileSync(f.file,JSON.stringify({...JSON.parse(saved),gemini_antigravity_models:["ccdx-copilot-gemini-4-neon-high"]}));
+  const hidden=await send(switched);
+  assert.equal(hidden.status,409);
+  assert.match(JSON.parse(hidden.text).error.message,/CCDX WebUI → Antigravity.*click Sync settings/);
+  fs.writeFileSync(f.file,saved);
+  const resumed=await send({...request,request:{...request.request,contents:[...request.request.contents,
+    {role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"continue here"}]}]}});
+  assert.equal(resumed.status,200,resumed.text);
+  assert.match(resumed.text,/"finishReason":"STOP"/);
+  assert.equal(copilotCalls,2);assert.equal(googleCalls,0);
+  assert.equal((await send({...switched,request:{...switched.request,labels:{root_cascade_id:"new-native-conversation"}}})).status,200);
+  assert.equal(googleCalls,1);
   const stored=fs.readFileSync(path.join(path.dirname(f.file),"conversation-sources.json"),"utf8");assert.doesNotMatch(stored,/private fixture|fixture-root/);
+});
+
+test("saving model choices leaves the App catalog unchanged until sync and keeps its model enums across restart",async t=>{
+  const f=fixture(t);
+  const models=["gemini-3.8-flash","gemini-4-hydrogen","gemini-4-neon"].map(id=>({...catalog.data[0],id}));
+  let upstreamModels=models;
+  const native={models:{"gemini-4-neon-high":{model:"NATIVE_NEON",displayName:"Google Neon"}},defaultAgentModelId:"gemini-4-neon-high"};
+  const options={...f.options,models:()=>({data:upstreamModels}),googleFetch:async()=>Response.json(native)};
+  let runtime=createAntigravityRuntime(options);
+  t.after(()=>runtime.close());
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  const flash="ccdx-copilot-gemini-3.8-flash-low",hydrogen="ccdx-copilot-gemini-4-hydrogen-medium",neon="ccdx-copilot-gemini-4-neon-high";
+  const hydrogenGroup="ccdx-copilot-gemini-4-hydrogen";
+  const selected=[flash,"ccdx-copilot-gemini-3.8-flash-medium",hydrogen,hydrogenGroup+"-high",neon];
+  const trimmed=selected.slice(2);
+  const readCatalog=async()=>{
+    const req=Readable.from(["{}"]);
+    Object.assign(req,{method:"POST",url:"/antigravity/v1internal:fetchAvailableModels",headers:{host:"127.0.0.1:2026",
+      "content-type":"application/json","user-agent":"antigravity/hub/2.37.0"},socket:{remoteAddress:"127.0.0.1"}});
+    const response=await invokeAdapterRequest({},req,runtime.handle);
+    assert.equal(response.status,200,response.text);
+    return JSON.parse(response.text);
+  };
+  await runtime.action({action:"models",models:selected,default_model:neon});
+  const initial=await readCatalog();
+  assert.equal(initial.defaultAgentModelId,neon);
+  const saved=await runtime.action({action:"save-models",models:trimmed,default_model:hydrogen});
+  assert.deepEqual(saved.selected_models,selected);
+  assert.equal(saved.default_model,neon);
+  assert.equal(saved.pending_catalog.default_model,hydrogen);
+  assert.deepEqual(await readCatalog(),initial);
+  runtime.close();
+  runtime=createAntigravityRuntime(options);
+  assert.deepEqual(runtime.snapshot().pending_catalog.selected_models,trimmed);
+  upstreamModels=models.filter(row=>row.id!=="gemini-4-hydrogen");
+  await assert.rejects(runtime.action({action:"sync-models"}),/no longer available/);
+  assert.deepEqual(runtime.snapshot().selected_models,selected);
+  upstreamModels=[...models].reverse();
+  const active=await runtime.action({action:"sync-models"});
+  assert.equal(active.pending_catalog,null);
+  assert.deepEqual(active.selected_models,trimmed);
+  const synced=await readCatalog();
+  assert.equal(synced.defaultAgentModelId,hydrogen);
+  assert.equal(Object.hasOwn(synced.models,flash),false);
+  assert.equal(synced.models[hydrogen].model,initial.models[hydrogen].model);
+  assert.equal(synced.models[hydrogenGroup].model,initial.models[hydrogenGroup].model);
+  assert.equal(synced.models[neon].model,initial.models[neon].model);
+  assert.deepEqual(synced.models["gemini-4-neon-high"],native.models["gemini-4-neon-high"]);
+  await runtime.action({action:"save-models",models:selected});
+  await runtime.action({action:"sync-models"});
+  assert.equal((await readCatalog()).models[flash].model,initial.models[flash].model);
+});
+
+test("the first sync after upgrading reserves the previous picker's numbers before an App catalog read",async t=>{
+  const f=fixture(t);
+  const models={data:[{...catalog.data[0],id:"gemini-3.8-flash"},{...catalog.data[0],id:"gemini-4-neon"}]};
+  const flash="ccdx-copilot-gemini-3.8-flash-low",neon="ccdx-copilot-gemini-4-neon-high";
+  const native={models:{"gemini-4-neon-high":{model:"NATIVE_NEON"}}};
+  const old=mergeAntigravityModels(native,models,[flash,neon],null,[],true);
+  await f.runtime.action({action:"enable",accept_background_copilot:true});
+  const saved=JSON.parse(fs.readFileSync(f.file,"utf8"));
+  delete saved.gemini_antigravity_default_model;
+  saved.gemini_antigravity_models=[flash,neon];
+  fs.writeFileSync(f.file,JSON.stringify(saved));
+  const options={...f.options,models:()=>models,googleFetch:async()=>Response.json(native)};
+  const beforeRead=createAntigravityRuntime(options);
+  await beforeRead.action({action:"save-models",models:[neon]});
+  await beforeRead.action({action:"sync-models"});
+  beforeRead.close();
+  const reopened=createAntigravityRuntime(options);
+  t.after(()=>reopened.close());
+  const req=Readable.from(["{}"]);
+  Object.assign(req,{method:"POST",url:"/antigravity/v1internal:fetchAvailableModels",
+    headers:{host:"127.0.0.1:2026","content-type":"application/json","user-agent":"antigravity/hub/2.37.0"},
+    socket:{remoteAddress:"127.0.0.1"}});
+  const result=await invokeAdapterRequest({},req,reopened.handle);
+  assert.equal(result.status,200,result.text);
+  const appeared=JSON.parse(result.text);
+  assert.equal(appeared.models[neon].model,old.models[neon].model);
+  assert.equal(Object.hasOwn(appeared.models,flash),false);
+  assert.deepEqual(appeared.models["gemini-4-neon-high"],native.models["gemini-4-neon-high"]);
 });
 
 test("the Antigravity Copilot timeout override does not change native Google waits", async t => {

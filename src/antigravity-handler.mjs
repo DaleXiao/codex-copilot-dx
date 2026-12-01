@@ -70,7 +70,8 @@ function geminiPromptBlocked(response) {
 export function createAntigravityHandler({client,models=()=>[],selectedModels=()=>null,defaultModel=()=>null,enabled=()=>false,privacy,searchFn,imageFn,guardSource,sourceProfile,acquireRequest=async()=>()=>{},sourceAdmission,applicationEvidence,
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,
-  requestSettings,continuationStore,continuationOwner,groupCapable=()=>false,generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
+  requestSettings,continuationStore,continuationOwner,groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
+  generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
   const acquireControl=createRequestAdmission({maxBytes:4*CONTROL_BODY_BYTES,maxQueued:8});
   const opaqueReasoning=createAntigravityOpaqueReasoning();
@@ -180,9 +181,16 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!upstream.ok)markResponseErrorOrigin("upstream_http");
         if(method==="fetchAvailableModels"&&upstream.ok){
           const value=JSON.parse(await readBoundedResponseText(upstream,{maxBytes:8*1024*1024,signal:abort.signal,label:"Google model catalog"}));
-          const latest=requestSettings?.();
-          if(!enabled(latest))throw httpError("Antigravity integration is disabled",503);
-          const merged=mergeAntigravityModels(value,models(latest),selectedModels(latest),defaultModel(latest),nativeModels(latest),groupCapable(req.headers["user-agent"]));
+          const merged=await withCatalogIdentifiers(identifiers=>{
+            const latest=requestSettings?.();
+            if(!enabled(latest))throw httpError("Antigravity integration is disabled",503);
+            const grouped=groupCapable(req.headers["user-agent"]);
+            const merge=saved=>mergeAntigravityModels(value,models(saved),selectedModels(saved),defaultModel(saved),nativeModels(saved),grouped,identifiers);
+            // A user can sync before an already running App reads its first
+            // catalog from the upgraded service. Reserve its previous choices first.
+            if(!identifiers.size&&latest?.catalog_seed)merge({...latest,...latest.catalog_seed});
+            return merge(latest);
+          },abort.signal);
           counts.catalog++;
           if(catalogSequence>catalogPublished){
             catalogPublished=catalogSequence;
@@ -465,7 +473,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(continued?.recovering)converted.chat.messages.unshift({
         role:"system",content:continued.recovering.toolMayHaveRun===false
           ?"Continue from the confirmed history and answer the user's new message."
-          :"Continue from the confirmed history. The previous attempt was interrupted and an unresolved tool may already have run. Do not assume its result or repeat its action. Explain what to verify before another tool is used.",
+          :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action.",
       });
       const profile=body.requestType==="agent"&&(!gateway||hasConversation)||compactBinding?.source==="github"
         ?await guardSource?.(body,"github",abort.signal):undefined;
@@ -613,7 +621,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:origin==="upstream_event"||Boolean(abort.reason),
       });
       const recoveryCode=continued?.recoveryCode?.()||(recoverableToolErrors.has(error.code)?continued?.waitingRecoveryCode:null);
-      if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode;
+      if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode+": open CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress, then send a new message in the original conversation.";
       if(res.headersSent&&!res.writableEnded&&!res.destroyed){res.end("data: "+JSON.stringify({error:{code:error.statusCode||502,message:error.message}})+"\n\n");}
       else sendJsonError(res,error,error.statusCode||502);
     }finally{

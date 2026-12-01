@@ -435,6 +435,7 @@ const dashboardRefresh = globalThis.ccdxRefresh.createController({
         if (!variant) throw new Error("reading_provider_catalog");
         const data = await readDashboard(`/_ccdx/ui/models/live?provider=${encodeURIComponent(variant)}`, { signal, source: ["live", "catalog", "configured"] });
         if (!Array.isArray(data.models) || data.models.some(model => !model || typeof model.id !== "string" || !Array.isArray(model.endpoints))) throw new Error("Invalid model snapshot");
+        if (variant === "github" && !signal.aborted) window.dispatchEvent(new CustomEvent("ccdx:github-catalog-refreshed"));
         return { ...data, provider: variant };
       },
       project: data => [data.provider, data.models, data.selectable, data.advertised, data.upstream_host],

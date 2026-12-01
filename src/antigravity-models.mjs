@@ -110,18 +110,21 @@ export function groupedAntigravityRoutes(id, group, models) {
   return {aliases,defaultAlias:aliases.get(group.defaultThinkingSuffix?.replace(/^-/,""))};
 }
 
-export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=null,defaultModel=null,nativeModels=[],groupCapable=false) {
+export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=null,defaultModel=null,nativeModels=[],groupCapable=false,identifiers=new Map()) {
   if(!googleCatalog?.models||typeof googleCatalog.models!=="object"||Array.isArray(googleCatalog.models))throw new Error("Unrecognized Google model catalog");
   const entries=[...antigravityCopilotModels(copilotCatalog).filter(model=>selection===null||selection.includes(model.id)),...nativeModels],models={...googleCatalog.models};
   if(!entries.length)return googleCatalog;
-  const used=new Set(Object.values(models).map(model=>model?.model));let next=500;
-  const modelId=()=>{
+  const nativeIds=new Set(Object.values(models).map(model=>model?.model));
+  const used=new Set([...nativeIds,...identifiers.values()]);let next=500;
+  const modelId=id=>{
+    const reserved=identifiers.get(id);
+    if(reserved)return nativeIds.has(reserved)?null:reserved;
     while(next<600&&used.has("MODEL_PLACEHOLDER_M"+next))next++;
     if(next>=600)return null;
-    const model="MODEL_PLACEHOLDER_M"+next++;used.add(model);return model;
+    const model="MODEL_PLACEHOLDER_M"+next++;used.add(model);identifiers.set(id,model);return model;
   };
   for(const entry of entries){
-    const model=modelId();
+    const model=modelId(entry.id);
     if(!model||Object.hasOwn(models,entry.id))throw new Error("Antigravity model catalog has no free client identifiers");
     models[entry.id]={displayName:entry.displayName,model,maxTokens:entry.maxTokens,maxOutputTokens:entry.maxOutputTokens,
       supportsImages:entry.supportsImages,supportsThinking:Boolean(entry.effort),apiProvider:"API_PROVIDER_GOOGLE_GEMINI"};
@@ -142,7 +145,7 @@ export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=nu
       const chosen=rows.find(row=>row.id===defaultModel)||rows.find(row=>row.effort==="medium")||rows[0];
       const displayName=models[chosen.id].displayName.split(" · Copilot")[0]+" · Copilot";
       // Retain the former parent's enum for sessions that selected it in 1.4.25.
-      const model=modelId();
+      const model=modelId(parent);
       if(model)models[parent]={...models[chosen.id],model,displayName};
       groupedModels[parent]={displayName,defaultThinkingSuffix:chosen.effort,supportedThinkingLevels:rows.map(row=>({
         thinkingSuffix:row.effort,thinkingDisplayName:row.effort==="xhigh"?"XHigh":row.effort[0].toUpperCase()+row.effort.slice(1),

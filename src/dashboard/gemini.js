@@ -1,14 +1,17 @@
 (() => {
   const el=id=>document.getElementById(id),language=globalThis.ccdxLanguage;
   let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,nativeDraft,notice=null,pendingAction=null;
-  let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false,savedModels=false;
+  let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false;
   let reading, renderedSources, renderedCatalog, modelRows=[], lastFieldFocus;
-  let recoveryChoice=null, recoveryKey;
+  let recoveryKey;
   const words=(id,key)=>language.set(el(id),key);
   const clear=id=>{el(id).removeAttribute('data-i18n');el(id).removeAttribute('data-i18n-args');el(id).textContent='';el(id).title=''};
-  const controls=['gemini-enabled','gemini-open','gemini-refresh','gemini-save','gemini-cancel','gemini-use-app-default'];
-  const selected=()=>state?.models.filter(model=>model.selected!==false).map(model=>model.id)||[];
-  const savedDefault=()=>state?.default_model??null;
+  const controls=['gemini-enabled','gemini-open','gemini-save','gemini-cancel','gemini-sync','gemini-use-app-default'];
+  const savedCatalog=()=>state?.pending_catalog||state;
+  const selected=()=>state?.models.filter(model=>state.pending_catalog
+    ? state.pending_catalog.selected_models===null||state.pending_catalog.selected_models.includes(model.id) : model.selected!==false).map(model=>model.id)||[];
+  const savedDefault=()=>savedCatalog()?.default_model??null;
+  const savedNative=()=>savedCatalog()?.native_source??null;
   const currentDefault=()=>{
     const preferred=defaultDraft===undefined?savedDefault():defaultDraft;
     return draft===null||draft.includes(preferred)?preferred:null;
@@ -16,13 +19,14 @@
   const modelsDirty=()=>currentDefault()!==savedDefault()||draft!==null&&JSON.stringify([...draft].sort())!==JSON.stringify(selected().sort());
   const savedTimeout=()=>String(state?.copilot_timeout_seconds??'');
   const timeoutDirty=()=>timeoutDraft!==undefined&&timeoutDraft!==savedTimeout();
-  const nativeDirty=()=>nativeDraft!==undefined&&nativeDraft!==(state?.native_source??null);
+  const nativeDirty=()=>nativeDraft!==undefined&&nativeDraft!==savedNative();
   const dirty=()=>modelsDirty()||timeoutDirty()||nativeDirty();
   const syncSaveControls=()=>{
     el('gemini-save').disabled=busy||sharedPending||!dirty();
     el('gemini-cancel').disabled=busy||sharedPending||!dirty();
-    el('gemini-draft-state').hidden=dirty()||!showSaved||savedModels&&state.app.status==='running'&&(state.models_reload_required===true||sharedApplication?.needs_reload===true);
-    if(!el('gemini-draft-state').hidden)words('gemini-draft-state','cap_saved');
+    el('gemini-sync').disabled=busy||sharedPending||dirty()||!state.pending_catalog;
+    el('gemini-draft-state').hidden=dirty()||!state.pending_catalog&&!showSaved;
+    if(!el('gemini-draft-state').hidden)words('gemini-draft-state',state.pending_catalog?'gemini_sync_pending':'cap_saved');
   };
   const count=value=>!value?'—':value>=1000000?`${Number((value/1000000).toFixed(2))}M`:value>=1000?`${Number((value/1000).toFixed(1))}K`:String(value);
   const groupedModels=()=>{
@@ -39,9 +43,9 @@
     const rows=state.recoveries||[], unavailable=state.continuation_unavailable===true;
     el('gemini-recovery').hidden=!rows.length&&!unavailable;
     const ready=rows.some(row=>row.state==='ready'), note=el('gemini-recovery-note');
-    note.hidden=!ready&&!unavailable;
-    if(!note.hidden)words('gemini-recovery-note',unavailable?'gemini_recovery_storage':'gemini_recovery_ready');
-    const key=JSON.stringify([rows,document.documentElement.lang,busy,sharedPending,recoveryChoice]);
+    note.hidden=!rows.length&&!unavailable;
+    if(!note.hidden)words('gemini-recovery-note',unavailable?'gemini_recovery_storage':ready?'gemini_recovery_ready':'gemini_recovery_help');
+    const key=JSON.stringify([rows,document.documentElement.lang,busy,sharedPending]);
     if(key!==recoveryKey){
       recoveryKey=key;
       el('gemini-recovery-list').replaceChildren(...rows.map(row=>{
@@ -53,14 +57,15 @@
         if(row.state!=='ready'){
           const button=document.createElement('button');button.type='button';
           language.set(button,'gemini_recovery_continue');button.disabled=busy||sharedPending;
-          button.addEventListener('click',()=>{recoveryChoice=row.id;renderRecovery();el('gemini-recovery-apply').focus()});
+          button.addEventListener('click',async()=>{
+            const updated=await load('recover',{recovery_id:row.id,confirmed:true});
+            if(location.hash==='#gemini'&&updated?.recoveries?.some(entry=>entry.id===row.id&&entry.state==='ready'))note.focus();
+          });
           line.append(button);
         }
         return line;
       }));
     }
-    el('gemini-recovery-confirm').hidden=!rows.some(row=>row.id===recoveryChoice&&row.state!=='ready');
-    el('gemini-recovery-apply').disabled=busy||sharedPending;
   }
   function render(){
     for(const id of controls)el(id).disabled=busy||sharedPending||!state;
@@ -77,20 +82,21 @@
       timeout.placeholder=language.format('gemini_timeout_default',{seconds:limit.default_ms/1000});
     }
     const native=el('gemini-native-source'), sources=state.native_sources||[];
-    el('gemini-native-source-field').hidden=!sources.length&&!state.native_source;
+    el('gemini-native-source-field').hidden=!sources.length&&!savedNative();
     native.disabled=busy||sharedPending;
     const options=[{id:'',name:language.format('gemini_native_source_none')},...sources];
-    if(state.native_source&&!sources.some(source=>source.id===state.native_source))options.push({id:state.native_source,name:language.format('unknown'),disabled:true});
+    if(savedNative()&&!sources.some(source=>source.id===savedNative()))options.push({id:savedNative(),name:language.format('unknown'),disabled:true});
     const sourcesKey=JSON.stringify(options);
     if(sourcesKey!==renderedSources){
       native.replaceChildren(...options.map(source=>{const option=document.createElement('option');option.value=source.id;option.textContent=source.name;option.disabled=source.disabled===true;return option}));
       renderedSources=sourcesKey;
     }
-    native.value=nativeDraft===undefined?state.native_source??'':nativeDraft??'';
+    native.value=nativeDraft===undefined?savedNative()??'':nativeDraft??'';
     syncSaveControls();
-    words('gemini-save',busy&&pendingAction==='models'?'api_saving':'api_save');if(busy&&pendingAction==='models')el('gemini-save').setAttribute('aria-busy','true');else el('gemini-save').removeAttribute('aria-busy');
+    const saving=busy&&(pendingAction==='models'||pendingAction==='save-models');
+    words('gemini-save',saving?'api_saving':'api_save');if(saving)el('gemini-save').setAttribute('aria-busy','true');else el('gemini-save').removeAttribute('aria-busy');
     el('gemini-use-app-default').hidden=currentDefault()===null;
-    el('gemini-default-note').hidden=!state.default_model_unavailable||currentDefault()!==savedDefault();
+    el('gemini-default-note').hidden=!!state.pending_catalog||!state.default_model_unavailable||currentDefault()!==savedDefault();
     if(!el('gemini-default-note').hidden)words('gemini-default-note','gemini_default_unavailable');
     const omitted=state.gateway_models_omitted||0;
     el('gemini-gateway-limit').hidden=!omitted;
@@ -174,16 +180,16 @@
       const response=await fetch('/_ccdx/ui/gemini'+(action==='summary'?'?scope=summary':''),{method:write?'POST':'GET',headers:{'X-CCDX-Dashboard':'1',...(write?{'Content-Type':'application/json'}:{})},cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)]),...(write?{body:JSON.stringify({action,...(action==='enable'?{accept_background_copilot:true}:{}),...extra})}:{})});
       const value=await response.json();if(!response.ok)throw Error(value.error||'Antigravity setup failed');
       if(controller.signal.aborted)return;
-      state=value;if(action==='models'){
-        draft=null;defaultDraft=undefined;timeoutDraft=undefined;nativeDraft=undefined;showSaved=true;savedModels=extra.models!==undefined||extra.native_source!==undefined;clearTimeout(savedTimer);savedTimer=setTimeout(()=>{showSaved=false;render()},2200);
+      state=value;if(action==='models'||action==='save-models'){
+        draft=null;defaultDraft=undefined;timeoutDraft=undefined;nativeDraft=undefined;showSaved=true;clearTimeout(savedTimer);savedTimer=setTimeout(()=>{showSaved=false;render()},2200);
       }
       globalThis.ccdxGeminiStatus=state;
       if(action&&action!=='summary'){
-        const status=state.last_operation?.status;notice=action==='models'?null:status==='needs_app_relaunch'?'gemini_reopen':status==='opened'?'gemini_opened':status==='route_conflict'?'gemini_conflict':null;
+        const status=state.last_operation?.status;notice=action==='sync-models'?'gemini_sync_done':status==='needs_app_relaunch'?'gemini_reopen':status==='opened'?'gemini_opened':status==='route_conflict'?'gemini_conflict':null;
         clear('gemini-note');
       }
       return state;
-    }catch(error){if(!controller.signal.aborted){if(!report)throw error;notice='gemini_operation_failed';words('gemini-note',notice);el('gemini-note').title=error.message;}}
+    }catch(error){if(!controller.signal.aborted){if(!report)throw error;notice=action==='recover'?'gemini_recovery_failed':action==='sync-models'?'gemini_sync_failed':'gemini_operation_failed';words('gemini-note',notice);el('gemini-note').title=error.message;}}
     finally{
       if(!controller.signal.aborted){
         if(reading?.controller===controller)reading=null;
@@ -194,28 +200,21 @@
   }
   globalThis.ccdxAntigravity={get state(){return state},get pending(){return busy},refreshStatus:()=>load('summary'),setEnabled:enabled=>load(enabled?'enable':'disable',{},false)};
   el('gemini-enabled').addEventListener('change',event=>void load(event.target.checked?'enable':'disable'));
-  el('gemini-recovery-apply').addEventListener('click',()=>{
-    if(recoveryChoice)void load('recover',{recovery_id:recoveryChoice,confirmed:true});
-  });
-  el('gemini-recovery-cancel').addEventListener('click',()=>{
-    const id=recoveryChoice;recoveryChoice=null;renderRecovery();
-    const index=(state?.recoveries||[]).findIndex(row=>row.id===id);
-    el('gemini-recovery-list').children[index]?.querySelector('button')?.focus();
-  });
   el('gemini-model-form').addEventListener('submit',event=>{
     event.preventDefault();if(!dirty())return;
     const preferred=currentDefault();
-    void load('models',{...(modelsDirty()?{models:draft||selected(),...(preferred!==savedDefault()?{default_model:preferred}:{})}:{}),
+    void load(modelsDirty()||nativeDirty()?'save-models':'models',{...(modelsDirty()?{models:draft||selected(),...(preferred!==savedDefault()?{default_model:preferred}:{})}:{}),
       ...(timeoutDirty()?{copilot_timeout_seconds:timeoutDraft===''?null:Number(timeoutDraft)}:{}),
       ...(nativeDirty()?{native_source:nativeDraft}:{})});
   });
+  el('gemini-sync').addEventListener('click',()=>{if(!dirty()&&state?.pending_catalog)void load('sync-models')});
   el('gemini-copilot-timeout').addEventListener('input',event=>{timeoutDraft=event.target.value;notice=null;clear('gemini-note');syncSaveControls()});
   el('gemini-native-source').addEventListener('change',event=>{nativeDraft=event.target.value||null;notice=null;clear('gemini-note');syncSaveControls()});
   el('gemini-cancel').addEventListener('click',()=>{draft=null;defaultDraft=undefined;timeoutDraft=undefined;nativeDraft=undefined;notice=null;clear('gemini-note');render()});
   el('gemini-use-app-default').addEventListener('click',()=>{defaultDraft=null;render();el('gemini-save').focus();});
   el('gemini-open').addEventListener('click',()=>{if(globalThis.ccdxApplicationControls)globalThis.ccdxApplicationControls.open('antigravity');else void load('open')});
   window.addEventListener('ccdx:application-state',event=>{if(event.detail?.id==='antigravity'){sharedApplication=event.detail.application;sharedPending=event.detail.pending;render()}});
-  el('gemini-refresh').addEventListener('click',()=>void load('refresh'));
+  window.addEventListener('ccdx:github-catalog-refreshed',()=>void load('summary'));
   el('refresh').addEventListener('click',()=>{if(['#gemini','#models'].includes(location.hash))void load(location.hash==='#models'?'summary':undefined)});
   el('gemini-model-form').addEventListener('focusin',event=>{lastFieldFocus=event.target});
   window.addEventListener('hashchange',()=>{

@@ -192,20 +192,15 @@
           <section id="gemini-recovery" class="connection-access" aria-labelledby="gemini-recovery-title" hidden>
             <h2 id="gemini-recovery-title" data-i18n="gemini_recovery_title">Interrupted conversations</h2>
             <div id="gemini-recovery-list"></div>
-            <p id="gemini-recovery-note" class="hint" role="status" hidden></p>
-            <div id="gemini-recovery-confirm" class="section-actions" hidden>
-              <span data-i18n="gemini_recovery_confirm">An unresolved tool may already have run. The first recovery turn runs without tools.</span>
-              <button id="gemini-recovery-apply" type="button" data-i18n="gemini_recovery_continue">Continue from confirmed progress</button>
-              <button id="gemini-recovery-cancel" type="button" data-i18n="cancel">Cancel</button>
-            </div>
+            <p id="gemini-recovery-note" class="hint" role="status" tabindex="-1" hidden></p>
           </section>
           <section class="panel dashboard-section">
-            <div class="panel-heading"><h2 data-i18n="cap_visible_model">Available models</h2><div class="section-actions"><span id="gemini-draft-state" role="status" hidden></span><button id="gemini-refresh" type="button" data-i18n="refresh_models">Refresh models</button></div></div>
+            <div class="panel-heading"><h2 data-i18n="cap_visible_model">Available models</h2><span id="gemini-draft-state" role="status" hidden></span></div>
             <form id="gemini-model-form">
               <div class="table-wrap"><table class="binding-table column-table"><thead><tr><th data-i18n="model">Model</th><th data-width="balanced" data-i18n="source">Source</th><th data-width="compact" data-i18n="cap_context">Context</th><th data-i18n="cap_reasoning">Reasoning</th><th data-width="compact" data-i18n="gemini_new_chat_default">New chat default</th></tr></thead><tbody id="gemini-models"></tbody></table></div>
               <div class="section-actions"><label><span data-i18n="gemini_copilot_timeout">Copilot response-header timeout (s)</span> <input id="gemini-copilot-timeout" data-i18n-placeholder="limit_default" placeholder="Use default" type="number" min="1" max="600" step="1" inputmode="numeric" disabled></label><span id="gemini-timeout-lock" class="hint" data-i18n="controlled_by_environment" hidden>Set at startup</span>
                 <label id="gemini-native-source-field" hidden><span data-i18n="gemini_native_source">Custom Gemini source</span> <select id="gemini-native-source" disabled></select></label></div>
-              <div class="section-actions"><button id="gemini-save" type="submit" data-i18n="api_save" disabled>Save</button><button id="gemini-cancel" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button><button id="gemini-use-app-default" type="button" data-i18n="gemini_use_app_default" hidden>Use app default</button></div>
+              <div class="section-actions"><button id="gemini-save" type="submit" data-i18n="api_save" disabled>Save</button><button id="gemini-sync" type="button" data-i18n="gemini_sync_settings" disabled>Sync settings</button><button id="gemini-cancel" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button><button id="gemini-use-app-default" type="button" data-i18n="gemini_use_app_default" hidden>Use app default</button></div>
             </form>
             <p id="gemini-default-note" class="hint" role="status" hidden></p>
             <p id="gemini-gateway-limit" class="hint" role="status" hidden></p>

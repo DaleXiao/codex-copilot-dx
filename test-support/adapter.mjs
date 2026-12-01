@@ -23,6 +23,7 @@ export async function invokeAdapterRequest(options, req, sharedHandler) {
     res.headersSent = true;
     return res;
   };
+  res.flushHeaders = () => { res.headersSent = true; };
   res.write = (chunk) => {
     chunks.push(Buffer.from(chunk));
     return true;

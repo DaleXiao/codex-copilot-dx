@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
-import { antigravityHistoryDigests, isAntigravityUserText } from "./antigravity-continuation.mjs";
+import { antigravityHistoryDigests, isAntigravityUserInput } from "./antigravity-continuation.mjs";
 
 const MAX_PENDING_BATCHES = 24;
 const MAX_BATCH_BYTES = 64 * 1024;
@@ -148,7 +148,7 @@ export function createAntigravityToolBatches(continuation) {
     if (!records.length) return { request };
     const { contents } = request;
     if (!Array.isArray(contents)) return { request };
-    const newMessage = durable && allowInterruption && !recovering && isAntigravityUserText(contents.at(-1))
+    const newMessage = durable && allowInterruption && !recovering && isAntigravityUserInput(contents.at(-1))
       ? contents.length - 1 : -1;
     const patches = [], reasoningTurns = new Map(), verified = new WeakSet();
     const prefixes = antigravityHistoryDigests(contents, records.map(record => record.start));

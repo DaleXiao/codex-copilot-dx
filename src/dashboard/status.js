@@ -153,6 +153,8 @@
         const seconds = retryAfterSeconds(failure);
         const code = failure.code || "";
         const continuationIssue = code === "ccdx_antigravity_continuation_outcome_unknown" ? "issue_antigravity_outcome_unknown"
+          : code === "ccdx_antigravity_continuation_history_unverified" ? "issue_antigravity_history_unverified"
+          : failure.route === "antigravity" && code === "ccdx_conversation_source_changed" ? "issue_antigravity_source_changed"
           : /^ccdx_antigravity_(?:tool_batch_(?:conflict|issued_step|issued_call|advanced|history_changed|ambiguous|result_changed|delivery_changed)|continuation_tool_result_conflict|ambiguous_tool_result|incomplete_tool_turn)$/.test(code)
             ? "issue_antigravity_tool_conflict"
             : code === "ccdx_antigravity_continuation_tool_origin" || code === "ccdx_antigravity_thought_signature"

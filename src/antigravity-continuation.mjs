@@ -10,12 +10,29 @@ const canonical = value => JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item) && !JSON.isRawJSON(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 const blockers = ["sent", "unknown", "recovery", "tool_wait"];
-const replay = () => continuationError("already_sent", "This Antigravity request was already submitted. Check continuation recovery in CCDX before retrying.");
-const unresolved = id => continuationError("outcome_unknown", "Antigravity has an unfinished turn. In CCDX choose Continue from confirmed progress"
-  + (id ? " (" + id.slice(0, 8) + ")" : "") + ", then send a new message here.");
-export const isAntigravityUserText = item => item?.role === "user" && Array.isArray(item.parts) && item.parts.length
-  && item.parts.every(part => typeof part?.text === "string" && Object.keys(part).length === 1)
-  && item.parts.some(part => part.text.trim());
+const replay = () => continuationError("already_sent", "CCDX already received this request. Send a new message in the original Antigravity conversation to continue.");
+const unresolved = id => continuationError("outcome_unknown", "CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
+  + (id ? " and choose Continue from confirmed progress for recovery code " + id.slice(0, 8) : "")
+  + ". Then send a new message in the original conversation.");
+const newMessageRequired = () => continuationError("outcome_unknown", "The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.");
+const stillRunning = () => continuationError("outcome_unknown", "The previous turn is still running. Wait for it to finish or stop it in Antigravity, then send a new message.");
+const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
+const turnChanged = () => continuationError("outcome_unknown", "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
+const imageInput = part => {
+  const image = part?.inlineData ?? part?.inline_data;
+  return typeof image?.data === "string" && Boolean(image.data);
+};
+export const isAntigravityUserInput = item => item?.role === "user" && Array.isArray(item.parts) && item.parts.length
+  && item.parts.every(part => part && Object.keys(part).length === 1 && (typeof part.text === "string" || imageInput(part)))
+  && item.parts.some(part => typeof part.text === "string" ? part.text.trim() : imageInput(part));
+
+function dispatchIsAlive(record) {
+  const pid = record?.value?.workerPid;
+  if (record?.state !== "sent" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0);return true; }
+  catch (error) { return error.code !== "ESRCH"; }
+}
 
 // 1.5.7's digest is still used to read old checkpoint and batch positions.
 export function antigravityHistoryDigests(contents, lengths) {
@@ -84,11 +101,16 @@ export function createAntigravityContinuation(store) {
       };
     });
     if (existing) {
-      if (existing.state === "sent" || existing.state === "unknown" || existing.state === "recovery") throw unresolved(existing.id);
+      if (existing.state === "unknown" || existing.state === "recovery") throw newMessageRequired();
+      if (existing.state === "sent") throw dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired();
       throw replay();
     }
+    const running = dispatchIsAlive(waiting);
+    const canRecover = allowInterruption && (waiting?.state === "unknown"
+      || waiting?.state === "sent" && running !== true && !active.has(waiting.id));
+    const manualRecovery = waiting?.state === "recovery";
     const locations = rewrites.map(cut => cut.through);
-    if (waiting?.state === "recovery" || waiting?.state === "tool_wait") locations.push(waiting.value.checkpoint);
+    if (manualRecovery || canRecover || waiting?.state === "tool_wait") locations.push(waiting.value.checkpoint);
     const canonicalPrefixes = antigravityHistoryDigests(contents, locations);
     const legacyPrefixes = antigravityHistoryDigests(raw, [
       ...rewrites.filter(cut => !cut.canonical).map(cut => cut.through),
@@ -114,7 +136,8 @@ export function createAntigravityContinuation(store) {
       toolConfig: { functionCallingConfig: { mode: "NONE" } } });
     const through = contents.length - 1;
     const boundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
-    const userInterrupted = boundary !== undefined && through >= boundary && isAntigravityUserText(contents[through]);
+    const newUserInput = Boolean(waiting && isAntigravityUserInput(contents[through]));
+    const userInterrupted = boundary !== undefined && through >= boundary && newUserInput;
     const recoveryCut = from => ({ from, through, fingerprint: historyDigest(contents, through), canonical: true });
     let recovering, value = { ...request, contents };
     let parallelProof, parallelParts;
@@ -134,17 +157,17 @@ export function createAntigravityContinuation(store) {
         parallelParts = value.contents.at(-3).parts;
       }
     }
-    if (waiting?.state === "recovery") {
-      if (!userInterrupted) throw unresolved(waiting.id);
+    if (manualRecovery || canRecover) {
+      if (!userInterrupted) throw newUserInput && boundary === undefined ? historyUnverified() : newMessageRequired();
       if (!recovering) {
         const known = batch?.results.length || 0;
         const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
         const cut = recoveryCut(boundary + keep * 2);
-        recovering = { id: waiting.id, cut, keep };
+        recovering = { id: waiting.id, cut, keep, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
         value = recoveryRequest(cut);
       }
     } else {
-      if (waiting && waiting.state !== "tool_wait") throw unresolved(waiting.id);
+      if (waiting && waiting.state !== "tool_wait") throw running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id);
       if (!recovering && rewrites.length) value.contents = project();
     }
 
@@ -197,7 +220,7 @@ export function createAntigravityContinuation(store) {
         if (!interruptionHistory || decision.id !== waiting.id) throw unresolved(waiting?.id);
         const history = interruptionHistory.contents;
         const from = history.indexOf(fromItem), through = history.length - 1;
-        if (from < 0 || from > through || !isAntigravityUserText(history[through])) throw unresolved(waiting.id);
+        if (from < 0 || from > through || !isAntigravityUserInput(history[through])) throw unresolved(waiting.id);
         const cut = { from, through, fingerprint: historyDigest(history, through), canonical: true };
         this.recovering = recovering = { ...decision, cut };
         return interruptionHistory.recoveryRequest(cut);
@@ -234,7 +257,9 @@ export function createAntigravityContinuation(store) {
           const previous = priorAttempt(db);
           if (previous) throw replay();
           const latest = db.list("attempt", blockers).at(-1);
-          if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) throw unresolved(latest?.id);
+          if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
+            throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
+          }
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
           for (const [call, result] of results) {
             const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
@@ -270,7 +295,7 @@ export function createAntigravityContinuation(store) {
             }
           }
           idless = claim?.(db) === true;
-          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now() });
+          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now(), workerPid: process.pid });
           db.bindAliases(aliases);
           for (const result of submitted) db.put("submitted", result.id, "sent", { digest: result.digest });
         });
@@ -284,7 +309,7 @@ export function createAntigravityContinuation(store) {
         let issued = calls;
         const next = store.change(scope, owner, db => {
           const attempt = db.get("attempt", id);
-          if (attempt?.state !== "sent") throw unresolved();
+          if (attempt?.state !== "sent") throw turnChanged();
           let issuedOpaque = opaque;
           if (calls.length) {
             const indices = calls.map(call => index("issued-call", call.id));
@@ -340,13 +365,13 @@ export function createAntigravityContinuation(store) {
   return {
     prepare,
     recoveryRows(owner) {
-      return store.recoveryRows(owner).filter(({ record, kind }) => kind === "attempt" && !active.has(record.id)).map(({ record }) => ({
+      return store.recoveryRows(owner).filter(({ record, kind }) => kind === "attempt" && !active.has(record.id) && dispatchIsAlive(record) !== true).map(({ record }) => ({
         id: record.id, at: record.value.at, state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",
       }));
     },
     arm(owner, id) {
-      if (active.has(id)) throw unresolved(id);
-      store.arm(owner, id);
+      if (active.has(id)) throw stillRunning();
+      store.arm(owner, id, record => { if (dispatchIsAlive(record) === true) throw stillRunning(); });
     },
   };
 }

@@ -1,7 +1,7 @@
-# CCDX 1.5.10
+# CCDX 1.5.11
 
-- Continue an Antigravity gateway conversation from confirmed results when a new message interrupts an unfinished tool batch. Recovery safeguards keep old tools from being dispatched again.
-- Send stream headers as soon as the source accepts a streaming request, including when the first reply comes after a long wait. Preserve distinct tool calls when the source reuses an ID.
-- Recover interrupted Codex connection settings on the next sync while preserving edits made outside CCDX.
+- Send a new message in the same Antigravity conversation after a canceled or interrupted reply. CCDX resumes from confirmed history and runs the first recovery reply without tools.
+- Recovery shows the next action. When a conversation uses another source, the error names the original model if CCDX can verify it.
+- Save model choices on the Antigravity page, then use **Sync settings** to apply them. Model identifiers stay stable when other models are removed. Refresh the upstream catalog from **Model sources**.
 
-Unverified: the affected Mac's Antigravity App session.
+Unverified: the affected Mac's original Antigravity and Gemini App conversations.

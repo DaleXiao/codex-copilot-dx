@@ -139,8 +139,7 @@ const geminiBase=()=>({data:["gemini-4-carbon","gemini-4-argon"].map((id,index)=
 const geminiRegistry={models:geminiBase()};let geminiExpand=false,geminiRefreshFailure=false,geminiRefreshes=0;
 const handler = createAdapterHandler({ env:{},
   codexModelRegistry:geminiRegistry,
-  antigravityOptions:{refreshModels:async()=>{geminiRefreshes++;if(geminiRefreshFailure)throw Error("Synthetic catalog unavailable");if(geminiExpand)geminiRegistry.models={data:[...geminiBase().data,{id:"gemini-4-hydrogen",name:"Gemini 4 Hydrogen",supported_endpoints:["/chat/completions"],capabilities:{supports:{reasoning_effort:["low","medium","high","xhigh"]},limits:{max_context_window_tokens:1048576}}}]};},
-    googleFetch:async()=>Response.json({models:{native:{model:"NATIVE"}},defaultAgentModelId:"native"}),inspect:async()=>({status:geminiAppState,version:"synthetic",pids:[],app:"/Applications/Gemini.app"})},
+  antigravityOptions:{googleFetch:async()=>Response.json({models:{native:{model:"NATIVE"}},defaultAgentModelId:"native"}),inspect:async()=>({status:geminiAppState,version:"synthetic",pids:[],app:"/Applications/Gemini.app"})},
   dashboardOptions: { home, env: {}, serviceControl, accountTools, localTools,
   updateStatusFn: async () => { updateReads++;return { source: "release_status", status: updateState,
     current: { version: "1.2.3", published_at: "2026-10-19T02:36:27Z" }, latest: { version: latestVersion, published_at: "2026-10-19T10:00:00Z" },
@@ -160,7 +159,14 @@ const handler = createAdapterHandler({ env:{},
       { id: "gpt-second", vendor: "OpenAI", endpoints: ["responses"], clients: ["codex"], reasoning_efforts: ["low"], auto_review_efforts: ["low"], selectable: true },
     ] };
   },
-  liveModelsFn: async () => { models++; return { models: [{ id: "gpt-6.1-sol", vendor: "OpenAI", endpoints: ["responses"], clients: ["codex"], auto_review_efforts: ["low", "high"], preview: false }], advertised: 1, upstreamHost: "synthetic.local" }; },
+  liveModelsFn: async () => {
+    models++;geminiRefreshes++;
+    if (geminiRefreshFailure) throw Error("Synthetic catalog unavailable");
+    if (geminiExpand) geminiRegistry.models = { data: [...geminiBase().data, {
+      id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", supported_endpoints: ["/chat/completions"],
+      capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh"] }, limits: { max_context_window_tokens: 1048576 } },
+    }] };
+    return { models: [{ id: "gpt-6.1-sol", vendor: "OpenAI", endpoints: ["responses"], clients: ["codex"], auto_review_efforts: ["low", "high"], preview: false }], advertised: 1, upstreamHost: "synthetic.local" }; },
   authStatusFn: () => ({ profiles: { codex: { configured: true, valid: true, login: "synthetic_user" } } }),
   usageSummaryFn: async options => { summaries++; const selected = records.filter(record => (!options?.provider || record.provider === options.provider) && (!options?.recordFilter || options.recordFilter(record)));
     for (const record of selected) options?.onRecord?.(record, summarizeUsage([record])); return summarizeUsage(selected, { provider: options?.provider }); },
@@ -1223,6 +1229,22 @@ try {
         if(!await page.locator("#gemini-enabled").isChecked())await page.locator("#gemini-enabled").check();
         await page.waitForFunction(()=>document.querySelectorAll('#gemini-models tr').length===2&&document.querySelectorAll('#gemini-models input').length===2&&!document.getElementById("gemini-enabled").disabled);
         phase = "antigravity";
+        assert.equal(await page.locator("#gemini-refresh").count(), 0, "Application page uses the shared catalog refresh");
+        const refreshAntigravityStatus = async () => {
+          await page.evaluate(() => { window.geminiBeforeRefresh = globalThis.ccdxAntigravity.state; });
+          const status = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/gemini") && response.request().method() === "GET");
+          await page.locator("#refresh").click();
+          assert.ok((await status).ok());
+          await page.waitForFunction(() => globalThis.ccdxAntigravity.state !== window.geminiBeforeRefresh && !document.getElementById("gemini-enabled").disabled);
+        };
+        const syncSavedModels = async () => {
+          await page.waitForFunction(()=>!document.getElementById("gemini-sync").disabled);
+          const sync = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/gemini")
+            && response.request().method()==="POST" && response.request().postDataJSON()?.action==="sync-models");
+          await page.locator("#gemini-sync").click();
+          assert.ok((await sync).ok());
+          await page.waitForFunction(()=>document.getElementById("gemini-sync").disabled && !globalThis.ccdxAntigravity.pending);
+        };
         const modelBoxes=page.locator("#gemini-models td:first-child input");
         assert.equal(await page.locator("#gemini-models td:nth-child(4) input").count(),0,"Reasoning is capability text, as on Codex and Claude");
         for(const text of await page.locator("#gemini-models td:nth-child(4)").allTextContents())assert.equal(text,"low / medium / high");
@@ -1230,11 +1252,11 @@ try {
         const initialCatalog=await page.request.post(`http://127.0.0.1:${server.address().port}/antigravity/v1internal:fetchAvailableModels`,{data:{}});
         assert.equal(initialCatalog.status(),200);
         assert.equal(Object.keys((await initialCatalog.json()).models).filter(id=>id.startsWith("ccdx-copilot-")).length,6,"Each case starts with the native client's full model list loaded");
-        await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await refreshAntigravityStatus();
         assert.equal(await page.locator("#gemini-reopen").isVisible(),false);
         const selectedRoutes=["ccdx-copilot-gemini-4-carbon-high",...['low','medium','high'].map(level=>'ccdx-copilot-gemini-4-argon-'+level)];
         const subset=await page.request.post(`http://127.0.0.1:${server.address().port}/_ccdx/ui/gemini`,{headers:{'X-CCDX-Dashboard':'1',Origin:`http://127.0.0.1:${server.address().port}`},data:{action:'models',models:selectedRoutes,default_model:selectedRoutes[0]}});assert.equal(subset.status(),200);
-        await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await refreshAntigravityStatus();
         assert.equal(await modelBoxes.first().isChecked(),true,"A saved effort subset is a selected model");
         const timeoutSetting = page.locator("#gemini-copilot-timeout");
         assert.equal(await timeoutSetting.inputValue(), "");
@@ -1249,10 +1271,10 @@ try {
         await page.waitForFunction(()=>!document.getElementById("gemini-copilot-timeout").disabled);
         await timeoutSetting.fill("240");await page.locator("#gemini-cancel").click();
         assert.equal(await timeoutSetting.inputValue(), "180");
-        await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await refreshAntigravityStatus();
         assert.equal(await timeoutSetting.inputValue(), "180");
         await timeoutSetting.fill("");await page.locator("#gemini-save").click();
-        await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await page.waitForFunction(()=>!document.getElementById("gemini-enabled").disabled);
         assert.equal(await timeoutSetting.inputValue(), "");
         const carbonDefault=page.locator("#gemini-models tr").filter({hasText:"Gemini 4 Carbon"}).locator("td:last-child button");
         assert.equal(await carbonDefault.getAttribute("aria-pressed"),"true");
@@ -1262,16 +1284,18 @@ try {
         assert.equal(await carbonDefault.getAttribute("aria-pressed"),"true");
         assert.equal(await page.locator("#gemini-save").isDisabled(),true,"Off/on restores the saved subset and default");
         await modelBoxes.first().uncheck();
-        await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await refreshAntigravityStatus();
         assert.equal(await modelBoxes.first().isChecked(),false,"Refresh keeps the model draft");
         geminiAppState="running";await page.locator("#gemini-enabled").uncheck();await page.waitForFunction(()=>!document.getElementById("gemini-enabled").disabled);
         assert.equal(await page.locator('#gemini-reopen').isVisible(),false);assert.equal(await page.locator('#gemini-open').isVisible(),false,"The shared application header owns the launch action");
         assert.equal(await modelBoxes.count(),2,"Pausing retains both model choices");assert.equal(await modelBoxes.first().isChecked(),false,"Pausing keeps the model draft");
         await page.locator("#gemini-enabled").check();await page.waitForFunction(()=>!document.getElementById("gemini-enabled").disabled);
         geminiAppState="stopped";await page.locator("#gemini-save").click();
-        await page.waitForFunction(()=>document.getElementById("gemini-save").disabled&&!document.getElementById("gemini-refresh").disabled);
-        await page.locator("#gemini-refresh").click();
-        await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await page.waitForFunction(()=>!document.getElementById("gemini-sync").disabled);
+        const beforeSync=await page.request.post(`http://127.0.0.1:${server.address().port}/antigravity/v1internal:fetchAvailableModels`,{data:{}});
+        assert.ok((await beforeSync.json()).models[selectedRoutes[0]],"A saved deselection leaves the running App catalog unchanged");
+        await syncSavedModels();
+        await refreshAntigravityStatus();
         assert.equal(await modelBoxes.first().isChecked(),false);
         await modelBoxes.first().check();await page.locator("#gemini-cancel").click();
         assert.equal(await modelBoxes.first().isChecked(),false);
@@ -1280,14 +1304,14 @@ try {
         await page.locator("#language-toggle").click();await page.waitForFunction(expected=>document.querySelector('#gemini-models td[data-label]')?.dataset.label===expected,alternate);
         assert.equal(await page.locator('#gemini-models [undefined]').count(),0);await page.locator("#language-toggle").click();
         const catalogResponse=await page.request.post(`http://127.0.0.1:${server.address().port}/antigravity/v1internal:fetchAvailableModels`,{data:{}});assert.equal(catalogResponse.status(),200);
-        await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await refreshAntigravityStatus();
         assert.equal(await page.locator("#gemini-reopen").isVisible(),false,"Native catalog discovery acknowledges the saved model selection");
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,"Antigravity fits the existing responsive layout");
         if(output){await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(output,`${engine}-${palette}-${theme}-${width}-antigravity.png`),fullPage:true});}
         await modelBoxes.first().check();await page.locator("#gemini-save").click();
-        await page.waitForFunction(()=>!document.getElementById("gemini-refresh").disabled);
+        await syncSavedModels();
         if(language==="zh"&&theme==="dark"&&width===1280){
-          const before=geminiRefreshes;geminiExpand=true;
+          const before=geminiRefreshes;
           await modelBoxes.first().uncheck();
           await page.evaluate(()=>{
             window.geminiDraftNode=document.querySelector("#gemini-models input");
@@ -1303,12 +1327,34 @@ try {
           assert.equal(geminiRefreshes,before,"The top refresh only reads local Antigravity status");
           assert.ok(await page.evaluate(()=>document.querySelector("#gemini-models input")===window.geminiDraftNode));
           assert.equal(await modelBoxes.first().isChecked(),false,"The draft survives leaving the page and refreshing");
-          await page.locator("#gemini-refresh").click();await page.waitForFunction(()=>document.querySelectorAll('#gemini-models input').length===3&&!document.getElementById('gemini-refresh').disabled);
-          assert.equal(geminiRefreshes,before+1);assert.equal(await modelBoxes.first().isChecked(),false,"A real upstream refresh keeps the unsaved model draft");
+          const selectGithubCatalog = async () => {
+            await nav("models");
+            await page.locator("#model-provider-github").click();
+            await page.evaluate(async () => { await dashboardRefresh.state("models").pending; });
+            await page.waitForFunction(() => !document.getElementById("refresh-models").disabled);
+          };
+          const githubRead = response => response.url().includes("/_ccdx/ui/models/live?provider=github");
+          await selectGithubCatalog();
+          geminiExpand=true;
+          const beforeExpanded=geminiRefreshes;
+          const catalogRead=page.waitForResponse(githubRead);
+          const synced=page.waitForResponse(response=>response.url().endsWith("/_ccdx/ui/gemini?scope=summary")&&response.request().method()==="GET");
+          await page.locator("#refresh-models").click();
+          assert.ok((await catalogRead).ok());
+          assert.equal((await (await synced).json()).models.some(model=>model.id.includes("hydrogen")),true);
+          await nav("gemini");
+          await page.waitForFunction(()=>document.querySelectorAll('#gemini-models input').length===3&&!document.getElementById('gemini-enabled').disabled);
+          assert.equal(geminiRefreshes,beforeExpanded+1);assert.equal(await modelBoxes.first().isChecked(),false,"A shared upstream refresh keeps the unsaved model draft");
           const hydrogen=page.locator('#gemini-models tr').filter({hasText:'Gemini 4 Hydrogen'});assert.equal(await hydrogen.locator('td').nth(3).textContent(),'low / medium / high / xhigh');
-          geminiRefreshFailure=true;await page.locator('#gemini-refresh').click();await page.waitForFunction(()=>!document.getElementById('gemini-refresh').disabled);
+          await selectGithubCatalog();
+          geminiRefreshFailure=true;
+          const failedCatalog=page.waitForResponse(githubRead);
+          await page.locator("#refresh-models").click();
+          assert.ok(!(await failedCatalog).ok());
+          await nav("gemini");
+          await page.waitForFunction(()=>!document.getElementById('gemini-enabled').disabled);
           assert.equal(await hydrogen.count(),1);assert.equal(await modelBoxes.first().isChecked(),false,"A failed upstream refresh retains the list and draft");
-          geminiRefreshFailure=false;await page.locator('#gemini-cancel').click();await hydrogen.locator('input').check();await page.locator('#gemini-save').click();await page.waitForFunction(()=>document.getElementById('gemini-save').disabled&&!document.getElementById('gemini-refresh').disabled);
+          geminiRefreshFailure=false;await page.locator('#gemini-cancel').click();await hydrogen.locator('input').check();await page.locator('#gemini-save').click();await syncSavedModels();
           const reply=await page.request.post(`http://127.0.0.1:${server.address().port}/antigravity/v1internal:fetchAvailableModels`,{data:{}}),native=await reply.json();
           assert.ok(native.models['ccdx-copilot-gemini-4-hydrogen-xhigh']);assert.equal(native.models.native.model,'NATIVE');
           await page.setViewportSize({width:320,height:900});assert.equal(await page.locator('#gemini-model-form').evaluate(node=>node.scrollWidth>node.clientWidth),false);await page.setViewportSize({width,height:900});
@@ -1316,19 +1362,40 @@ try {
           const reset=await page.request.post(`http://127.0.0.1:${server.address().port}/_ccdx/ui/gemini`,{headers:{'X-CCDX-Dashboard':'1',Origin:`http://127.0.0.1:${server.address().port}`},data:{action:'models',models:['carbon','argon'].flatMap(name=>['low','medium','high'].map(level=>'ccdx-copilot-gemini-4-'+name+'-'+level))}});assert.equal(reset.status(),200);
         }
         if(language==="zh"&&theme==="dark"&&width===1280){
-          await page.locator('#gemini-refresh').click();
-          await page.waitForFunction(()=>document.querySelectorAll('#gemini-models tr').length===2&&!document.getElementById('gemini-refresh').disabled);
+          await refreshAntigravityStatus();
+          await page.waitForFunction(()=>document.querySelectorAll('#gemini-models tr').length===2&&!document.getElementById('gemini-enabled').disabled);
+          const recoveryId = "a".repeat(64), recoveryUrl = "**/_ccdx/ui/gemini";
+          const interrupted = { id: recoveryId, at: Date.now(), state: "tool" };
+          await page.route(recoveryUrl, async route => {
+            const op = route.request();
+            if (op.method() === "GET") {
+              const status = await route.fetch();
+              return route.fulfill({ json: { ...await status.json(), recoveries: [interrupted] } });
+            }
+            if (op.postDataJSON()?.action !== "recover") return route.continue();
+            assert.deepEqual(op.postDataJSON(), { action: "recover", recovery_id: recoveryId, confirmed: true });
+            return route.fulfill({ json: { ...await page.evaluate(() => globalThis.ccdxAntigravity.state), recoveries: [{ ...interrupted, state: "ready" }] } });
+          });
+          await refreshAntigravityStatus();
+          assert.match(await page.locator("#gemini-recovery-list").innerText(),/缺少工具结果.*aaaaaaaa/);
+          assert.match(await page.locator("#gemini-recovery-note").innerText(),/回到原会话发一条新消息/);
+          await page.locator("#gemini-recovery-list button").click();
+          await page.waitForFunction(()=>document.activeElement?.id==="gemini-recovery-note");
+          assert.match(await page.locator("#gemini-recovery-note").innerText(),/回到 Antigravity 原会话/);
+          assert.equal(await page.locator("#gemini-recovery-list button").count(),0,"Recovery needs one action");
+          await page.unroute(recoveryUrl);
+          await refreshAntigravityStatus();
         }
         const argonDefault=page.locator('#gemini-models tr').filter({hasText:'Gemini 4 Argon'}).locator('td:last-child button');
         await argonDefault.click();assert.equal(await argonDefault.getAttribute('aria-pressed'),'true');
         await page.locator('#gemini-cancel').click();assert.equal(await argonDefault.getAttribute('aria-pressed'),'false');
         await argonDefault.click();await page.locator('#gemini-save').click();
-        await page.waitForFunction(()=>document.getElementById('gemini-save').disabled&&!document.getElementById('gemini-refresh').disabled);
+        await syncSavedModels();
         assert.equal(await page.locator('#gemini-reopen').isVisible(),false,"The model form does not add a second reopen instruction");
         const nativeCatalog=()=>page.request.post(`http://127.0.0.1:${server.address().port}/antigravity/v1internal:fetchAvailableModels`,{data:{}});
         assert.equal((await (await nativeCatalog()).json()).defaultAgentModelId,'ccdx-copilot-gemini-4-argon-medium');
         await page.locator('#gemini-use-app-default').click();await page.locator('#gemini-save').click();
-        await page.waitForFunction(()=>document.getElementById('gemini-save').disabled&&!document.getElementById('gemini-refresh').disabled);
+        await syncSavedModels();
         assert.equal((await (await nativeCatalog()).json()).defaultAgentModelId,'native');
         if(language==="zh"&&theme==="dark"&&width===1280){
           const launches=[];

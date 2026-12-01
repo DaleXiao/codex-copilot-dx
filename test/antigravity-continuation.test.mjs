@@ -47,15 +47,45 @@ test("committed pre-dispatch state survives abrupt process exit and fences late 
   assert.equal(interrupted.state, "upstream");
   assert.deepEqual(engine.recoveryRows("other-owner"), []);
   assert.throws(() => engine.arm("other-owner", interrupted.id), { code: "ccdx_antigravity_continuation_recovery_expired" });
-  assert.throws(() => engine.prepare(scope, owner, request), { code: "ccdx_antigravity_continuation_outcome_unknown" });
-  engine.arm(owner, interrupted.id);
-  assert.throws(() => engine.prepare(scope, owner, request), { code: "ccdx_antigravity_continuation_outcome_unknown" });
-  const fresh = engine.prepare(scope, owner, { contents: [...request.contents, user("continue safely")] });
+  assert.throws(() => engine.prepare(scope, owner, request), /Send a new message/);
+  const fresh = engine.prepare(scope, owner, { contents: [...request.contents, user("continue safely")] }, [], true);
+  const concurrent = engine.prepare(scope, owner, { contents: [...request.contents, user("a competing continuation")] }, [], true);
   assert.equal(fresh.request.toolConfig.functionCallingConfig.mode, "NONE");
   fresh.begin({ messages: [] });
+  assert.throws(() => concurrent.begin({ messages: [] }), { code: "ccdx_antigravity_continuation_outcome_unknown" });
   const peer = createAntigravityContinuation(storage);
-  peer.arm(owner, fresh.id);
-  assert.throws(() => fresh.finish([]), { code: "ccdx_antigravity_continuation_outcome_unknown" });
+  assert.deepEqual(peer.recoveryRows(owner), []);
+  assert.throws(() => peer.arm(owner, fresh.id), /still running/);
+  assert.throws(() => peer.prepare(scope, owner, { contents: [...request.contents, user("new input during stream")] }, [], true), /still running/);
+  fresh.finish([]);
+  fresh.end();
+  assert.throws(() => engine.prepare(scope, owner, request), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
+test("an interrupted turn resumes only from a new supported message and an exact checkpoint", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const engine = createAntigravityContinuation(open());
+  const initial = user("initial");
+  const previous = engine.prepare(scope, owner, { contents: [initial] });
+  previous.begin({ messages: [] });
+  previous.end();
+  assert.throws(() => engine.prepare(scope, owner, { contents: [initial] }, [], true), /Send a new message/);
+  assert.throws(() => engine.prepare(scope, owner, { contents: [user("unmatched history"), user("continue")] }, [], true),
+    { code: "ccdx_antigravity_continuation_history_unverified" });
+  const toolResult = { role: "user", parts: [{ functionResponse: { name: "unknown", response: {} } }] };
+  assert.throws(() => engine.prepare(scope, owner, { contents: [initial, toolResult] }, [], true),
+    { code: "ccdx_antigravity_continuation_outcome_unknown" });
+  const image = { role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "Zg==" } }] };
+  const context = engine.prepare(scope, owner, { contents: [initial,
+    { role: "model", parts: [{ text: "unfinished reply", thoughtSignature: "metadata" }] }, image] }, [], true);
+  assert.deepEqual(context.request.contents, [initial, image]);
+  assert.equal(context.request.toolConfig.functionCallingConfig.mode, "NONE");
+  const { chat } = antigravityToChat(context.request, { model: "fixture-chat" });
+  assert.equal(chat.messages.at(-1).content[0].type, "image_url");
+  context.begin(chat);
+  context.finish([]);
+  context.end();
+  assert.deepEqual(engine.recoveryRows(owner), []);
 });
 
 test("1.5.7 submitted and interrupted attempts retain authority after signature repartition", t => {
@@ -71,8 +101,8 @@ test("1.5.7 submitted and interrupted attempts retain authority after signature 
   assert.throws(() => engine.prepare(scope, owner, { contents: repackaged }), { code: "ccdx_antigravity_continuation_already_sent" });
   storage.change(scope, owner, db => db.put("attempt", id, "unknown", record));
   assert.throws(() => engine.prepare(scope, owner, { contents: repackaged }), { code: "ccdx_antigravity_continuation_outcome_unknown" });
-  engine.arm(owner, id);
-  const recovery = engine.prepare(scope, owner, { contents: [...repackaged, model({ text: "unconfirmed" }), user("continue safely")] });
+  storage.change(scope, owner, db => db.put("attempt", id, "sent", record));
+  const recovery = engine.prepare(scope, owner, { contents: [...repackaged, model({ text: "unconfirmed" }), user("continue safely")] }, [], true);
   assert.equal(recovery.request.toolConfig.functionCallingConfig.mode, "NONE");
   assert.deepEqual(recovery.request.contents, [user("initial"), model({ text: "previous answer" }), user("follow up"), user("continue safely")]);
   recovery.begin({ messages: [] });

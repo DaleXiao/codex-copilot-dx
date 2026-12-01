@@ -54,6 +54,11 @@
     }
     async function check(fresh = false) {
       const id = route();if (!id || pending) return;
+      if (id === "antigravity") {
+        // The Antigravity view publishes this same application snapshot.
+        // Its lazy entry starts the read if the view has not opened yet.
+        return globalThis.ccdxAntigravity?.checkApplication?.();
+      }
       const version = ++sequence;
       try {
         const response = await fetch(`/_ccdx/ui/settings?application=${id}${fresh ? "&fresh=1" : ""}`, { cache: "no-store", headers: { "X-CCDX-Dashboard": "1" }, signal: AbortSignal.timeout(15000) });

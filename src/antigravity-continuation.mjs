@@ -18,6 +18,8 @@ const newMessageRequired = () => continuationError("outcome_unknown", "The previ
 const stillRunning = () => continuationError("outcome_unknown", "The previous turn is still running. Wait for it to finish or stop it in Antigravity, then send a new message.");
 const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
 const turnChanged = () => continuationError("outcome_unknown", "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
+const headerTimeout = () => continuationError("header_timeout", "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
+const headerBusy = () => Object.assign(continuationError("header_busy", "This Antigravity request is still waiting for the source response.", 503), { retryAfterMs: 1000 });
 const imageInput = part => {
   const image = part?.inlineData ?? part?.inline_data;
   return typeof image?.data === "string" && Boolean(image.data);
@@ -79,7 +81,7 @@ export function createAntigravityContinuation(store) {
     return row?.state === "verified" ? row.value : null;
   };
 
-  function prepare(scope, owner, request, aliases = [], allowInterruption = false) {
+  function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
     const { contents, boundaries } = copilotGatewayHistory(raw);
@@ -88,12 +90,16 @@ export function createAntigravityContinuation(store) {
     const rawLegacy = raw.length !== contents.length || raw.some((item, i) => item?.role !== contents[i]?.role)
       ? ticket(scope, historyDigest(raw)) : null;
     const attemptKeys = rawLegacy ? [id, legacy, rawLegacy] : [id, legacy];
+    const retryUnsent = row => dispatchIdentity && row?.value.dispatchIdentity === dispatchIdentity
+      && row.value.beforeDispatch && row.value.replayAllowed && attemptKeys.includes(row.id) && !active.has(row.id)
+      && (row.state === "unknown" || row.state === "sent" && dispatchIsAlive(row) === false);
+    const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = db => {
       const attempts = db.getMany("attempt", attemptKeys);
-      return attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected");
+      return attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
     };
     const { existing, waiting, rewrites, batch } = store.view(scope, owner, db => {
-      const waiting = db.list("attempt", blockers).at(-1);
+      const waiting = waitingAttempt(db);
       return {
         existing: priorAttempt(db), waiting,
         rewrites: db.list("rewrite").map(row => row.value),
@@ -101,6 +107,8 @@ export function createAntigravityContinuation(store) {
       };
     });
     if (existing) {
+      if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent"))
+        throw active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout();
       if (existing.state === "unknown" || existing.state === "recovery") throw newMessageRequired();
       if (existing.state === "sent") throw dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired();
       throw replay();
@@ -256,7 +264,7 @@ export function createAntigravityContinuation(store) {
         store.change(scope, owner, db => {
           const previous = priorAttempt(db);
           if (previous) throw replay();
-          const latest = db.list("attempt", blockers).at(-1);
+          const latest = waitingAttempt(db);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
             throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
           }
@@ -295,13 +303,29 @@ export function createAntigravityContinuation(store) {
             }
           }
           idless = claim?.(db) === true;
-          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now(), workerPid: process.pid });
+          const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
+          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now(), workerPid: process.pid,
+            ...(dispatchIdentity ? { awaitingHeaders: true, beforeDispatch: true, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
           db.bindAliases(aliases);
           for (const result of submitted) db.put("submitted", result.id, "sent", { digest: result.digest });
         });
         holdsToolResults = submitted.length > 0;
         active.add(id);
         return idless;
+      },
+      dispatched() {
+        store.change(scope, owner, db => {
+          const current = db.get("attempt", id);
+          if (current?.state !== "sent") throw turnChanged();
+          db.put("attempt", id, "sent", { ...current.value, beforeDispatch: false });
+        });
+      },
+      headersReceived() {
+        store.change(scope, owner, db => {
+          const current = db.get("attempt", id);
+          if (current?.state !== "sent") throw turnChanged();
+          if (current.value.awaitingHeaders) db.put("attempt", id, "sent", { ...current.value, awaitingHeaders: false });
+        });
       },
       finish(calls, opaque, stage) {
         if (calls.length > 256 || calls.some(call => typeof call.id !== "string" || !call.id || call.id.length > 256))

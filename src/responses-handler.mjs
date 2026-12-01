@@ -84,7 +84,7 @@ function adaptiveResponsesCompaction(options, state) {
     let summarize;
     const result = await options.compaction.run({ body: value, protocol: "responses", scope: state.context.scope, key: state.context.key, source: state.provider.id, client: "codex",
       nativeKind: state.kind, inputLimit: limits.max_input_tokens || limits.context_window, outputAllowance: value.max_output_tokens || 0,
-      native: state.kind === "inline" && !carriesResponses ? undefined : state.native, options: callOptions,
+      native: !carriesResponses && (state.kind === "inline" || state.provider.configuredModels === true) ? undefined : state.native, options: callOptions,
       summarize(text, summaryOptions) {
         if (!summarize) {
           const route = state.provider.route({ model: value.model, input: [], reasoning: value.reasoning }, { requestedModel: value.model, upstreamModel: value.model, forceResponses: state.forceResponses,

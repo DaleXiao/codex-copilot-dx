@@ -488,16 +488,16 @@ const dashboardRefresh = globalThis.ccdxRefresh.createController({
       variant: () => {
         const mode = (element("usage-analytics").open || Boolean(usageView.selectedDate)) ? "analytics" : "summary";
         const provider = element("usage-provider")?.value || "";
-        return JSON.stringify({ mode, provider, model: element("analytics-model").value || "", days: element("analytics-range").value || "all", date: usageView.selectedDate, purpose: element("usage-purpose")?.value || "" });
+        return JSON.stringify({ mode, provider, model: element("analytics-model").value || "", days: element("analytics-range").value || "all", date: usageView.selectedDate, end: usageView.selectedEndDate, purpose: element("usage-purpose")?.value || "" });
       },
       load: async ({ variant, signal }) => {
-        const { mode, provider, model, days, date, purpose } = JSON.parse(variant), query = new URLSearchParams();
+        const { mode, provider, model, days, date, end, purpose } = JSON.parse(variant), query = new URLSearchParams();
         if (mode === "analytics") { query.set("analytics", "1");query.set("time_zone", Intl.DateTimeFormat().resolvedOptions().timeZone); }
         if (provider) query.set("provider", provider);
         if (purpose) query.set("purpose", purpose);
         if (model) query.set("model", model);
         if (date?.startsWith("<")) query.set("to", new Date(Date.parse(date.slice(1)) - 86400000).toISOString().slice(0, 10));
-        else if (date) { query.set("from", date);query.set("to", date); }
+        else if (date) { query.set("from", date);query.set("to", end || date); }
         else if (days !== "all") query.set("days", days);
         if (date || days !== "all") query.set("time_zone", Intl.DateTimeFormat().resolvedOptions().timeZone);
         const data = await readDashboard(`/_ccdx/ui/usage${query.size ? `?${query}` : ""}`, { signal, source: "local_usage_log" });
@@ -609,6 +609,13 @@ for (const id of ["analytics-model", "analytics-range"]) element(id).addEventLis
   dashboardRefresh.invalidate("usage");void dashboardRefresh.refresh("usage", { force: true });
 });
 element("clear-usage-day").addEventListener("click", () => selectUsageDay(""));
+element("usage-range-form")?.addEventListener("submit", event => {
+  event.preventDefault();
+  const start = element("usage-range-from"), end = element("usage-range-to");
+  if (!start.value || !end.value) return;
+  const [from, to] = [start.value, end.value].sort();
+  selectUsageDay(from, { end: to });
+});
 element("usage-provider")?.addEventListener("change", () => { selectUsageDay("", { refresh: false });element("analytics-model").value = "";dashboardRefresh.invalidate("usage");dashboardRefresh.refresh("usage", { force: true }); });
 element("refresh-models").addEventListener("click", loadModels);
 element("refresh-usage").addEventListener("click", loadUsage);

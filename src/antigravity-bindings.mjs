@@ -70,14 +70,16 @@ export function createAntigravityBindings(options,guard){
         }finally{pending--;}
       };
     },
-    async resolve(body){
+    async resolve(body,compatibleProfiles=[]){
       const key=conversationKey(body);if(!key)return null;
       const id=body.request.labels.root_cascade_id||body.request.labels.cascade_id;
       const owner=await guard.owner("gemini",id,compactionSalt);
       if(!owner)return null;
       conversationRoutes ||= await readRoutes();
       const entry=conversationRoutes[key];
-      return {owner,pinned:entry?.owner===owner?entry.model:null};
+      const compatible=entry&&compatibleProfiles.map(hashProfile);
+      const match=entry?.owner===owner||compatible&&compatible.includes(owner)&&compatible.includes(entry.owner);
+      return {owner,pinned:match?entry.model:null};
     },
   };
 }

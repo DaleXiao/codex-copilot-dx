@@ -19,8 +19,22 @@ import {
   usageLoggingStats,
   usageCacheHitRate,
 } from "../src/usage.mjs";
+import { normalizeChatUsage, normalizeMessagesUsage, normalizeResponsesUsage } from "../src/usage-normalization.mjs";
 
 const usageWriterFixture = fileURLToPath(new URL("./fixtures/usage-writer.mjs", import.meta.url));
+
+test("usage keeps unknown counts absent, retains zero and normalizes cache exactly once", () => {
+  const cached = {prompt_tokens:7,completion_tokens:2,total_tokens:12,prompt_tokens_details:{cached_tokens:3}};
+  assert.deepEqual(normalizeChatUsage(cached),{input_tokens:10,cached_input_tokens:3,output_tokens:2,total_tokens:12});
+  assert.deepEqual(normalizeChatUsage({...cached,total_tokens:9}),{input_tokens:7,cached_input_tokens:3,output_tokens:2,total_tokens:9});
+  assert.equal(normalizeChatUsage(cached,{cacheIncluded:true}).input_tokens,7);
+  assert.equal(normalizeChatUsage({prompt_tokens:-1,completion_tokens:NaN}),undefined);
+  assert.deepEqual(normalizeResponsesUsage({input_tokens:0,input_tokens_details:{cached_tokens:0}}),{input_tokens:0,cached_input_tokens:0});
+  assert.deepEqual(normalizeMessagesUsage({input_tokens:7,cache_read_input_tokens:3,cache_creation_input_tokens:2,output_tokens:0}),{
+    usage:{input_tokens:12,cached_input_tokens:3,cache_write_input_tokens:2,output_tokens:0,total_tokens:12},
+    anthropic_usage:{input_tokens:7,cache_read_input_tokens:3,cache_creation_input_tokens:2,output_tokens:0},
+  });
+});
 
 test("usage queues bound queued and in-flight bytes/records, report drops, and recover", async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-usage-bound-"));

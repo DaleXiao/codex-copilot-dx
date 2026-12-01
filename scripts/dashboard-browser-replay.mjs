@@ -76,6 +76,7 @@ const clientVersions = { snapshot: () => ({ antigravity:[{name:"Gemini.app",vers
 let m365Preference = { model: "gpt-source", auto_review_model: "gpt-source", auto_review_effort: "low" };
 let manualUpdates = 0;const imageActions = [], codexActions = [];let imageApp = { status: "stopped" }, codexPending = false;
 let geminiAppState="stopped";
+let geminiConfigurationReads=0;
 const serviceControl = createServiceControl({ home, env: {}, clientVersions,
   applicationControlFactory: values => createApplicationControl({ ...values, platform: "darwin",
     inspect: async () => ({ apps: {
@@ -83,7 +84,10 @@ const serviceControl = createServiceControl({ home, env: {}, clientVersions,
       claude_app: { status: "stopped", app: "/Applications/Claude.app" },
       antigravity: { status: geminiAppState, version: "synthetic", app: "/Applications/Gemini.app" },
     }, processes: [] }),
-    configuration: () => ({ state: "configured", revision: "synthetic" }), connections: async () => [],
+    configuration: id => {
+      if (id === "antigravity") geminiConfigurationReads++;
+      return { state: "configured", revision: "synthetic" };
+    }, connections: async () => [],
     control: async () => { throw Error("Native application control is forbidden"); },
     exec: async () => { throw Error("Native application launch is forbidden"); },
     inspectGemini: async () => { throw Error("Native application inspection is forbidden"); },
@@ -942,6 +946,22 @@ try {
         assert.equal(summaries, readsBeforeView + 1, "A selected day updates the shared usage query; chart and language switches remain local");
         await page.locator("#clear-usage-day").click();
         await page.waitForFunction(()=>!document.getElementById("refresh-usage").disabled);
+        const rangeDays = await page.locator('.calendar-day:not([data-level="0"]):not(:disabled)').evaluateAll(days => days.map(day => day.dataset.date).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)));
+        const [from, to] = rangeDays.slice(-2);
+        assert.ok(from < to);
+        await page.locator("#usage-range-form").evaluate(form => { form.closest("details").open = true; });
+        await page.locator("#usage-range-from").fill(from);
+        await page.locator("#usage-range-to").fill(to);
+        const rangeResult = page.waitForResponse(response => {
+          const query = new URL(response.url()).searchParams;
+          return query.get("from") === from && query.get("to") === to && query.has("time_zone");
+        });
+        await page.locator("#usage-range-form button").click();
+        assert.ok((await rangeResult).ok());
+        await page.locator("#usage-range-details li").first().waitFor();
+        assert.match(await page.locator("#usage-state").innerText(), new RegExp(`${from}.*${to}`));
+        await page.locator("#clear-usage-day").click();
+        await page.waitForFunction(()=>!document.getElementById("refresh-usage").disabled);
         if (output && language === "zh") { await page.clock.fastForward(700);await page.locator("#usage-analytics").screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-${width}-curves.png`) }); }
         await page.locator("#analytics-range").selectOption("90");
         await page.waitForFunction(()=>!document.getElementById("refresh-usage").disabled&&document.querySelectorAll(".calendar-day").length===90);
@@ -1216,9 +1236,11 @@ try {
           assert.equal(manualUpdates, beforeUpdate + 1);
         }
         assert.equal(await page.locator('[data-route="gemini"] span').innerText(),"Antigravity");
+        const geminiReadsBeforeEntry = geminiConfigurationReads;
         await page.locator('[data-route="gemini"]').click();
         await page.waitForFunction(()=>!document.getElementById("gemini-enabled").disabled);
         await page.locator('#application-launch').waitFor({ state: 'visible' });
+        assert.equal(geminiConfigurationReads - geminiReadsBeforeEntry, 1, "Antigravity reads application configuration once on entry");
         const appHeader = await page.locator('.intro').evaluate(header => {
           const box = header.getBoundingClientRect(), title = header.querySelector('h1').getBoundingClientRect(), launch = header.querySelector('#application-launch').getBoundingClientRect();
           return { mode: getComputedStyle(header).display, wrap: getComputedStyle(header).flexWrap,
@@ -1366,11 +1388,16 @@ try {
           await page.waitForFunction(()=>document.querySelectorAll('#gemini-models tr').length===2&&!document.getElementById('gemini-enabled').disabled);
           const recoveryId = "a".repeat(64), recoveryUrl = "**/_ccdx/ui/gemini";
           const interrupted = { id: recoveryId, at: Date.now(), state: "tool" };
+          const modelSwitch = { id: "b".repeat(32), fromLabel: "Carbon High", toLabel: "Hydrogen High", approved: false };
           await page.route(recoveryUrl, async route => {
             const op = route.request();
             if (op.method() === "GET") {
               const status = await route.fetch();
-              return route.fulfill({ json: { ...await status.json(), recoveries: [interrupted] } });
+              return route.fulfill({ json: { ...await status.json(), recoveries: [interrupted], model_switches: [modelSwitch] } });
+            }
+            if (op.postDataJSON()?.action === "confirm-model-switch") {
+              assert.deepEqual(op.postDataJSON(), { action: "confirm-model-switch", model_switch_id: modelSwitch.id });
+              return route.fulfill({ json: { ...await page.evaluate(() => globalThis.ccdxAntigravity.state), model_switches: [{ ...modelSwitch, approved: true }] } });
             }
             if (op.postDataJSON()?.action !== "recover") return route.continue();
             assert.deepEqual(op.postDataJSON(), { action: "recover", recovery_id: recoveryId, confirmed: true });
@@ -1383,6 +1410,10 @@ try {
           await page.waitForFunction(()=>document.activeElement?.id==="gemini-recovery-note");
           assert.match(await page.locator("#gemini-recovery-note").innerText(),/回到 Antigravity 原会话/);
           assert.equal(await page.locator("#gemini-recovery-list button").count(),0,"Recovery needs one action");
+          assert.match(await page.locator("#gemini-model-switch-list").innerText(),/Carbon High.*Hydrogen High.*bbbbbbbb/);
+          await page.getByRole("button", { name: "切换到 Hydrogen High", exact: true }).click();
+          await page.waitForFunction(()=>document.getElementById("gemini-model-switch-list").textContent.includes("已批准 Hydrogen High"));
+          assert.equal(await page.locator("#gemini-model-switch-list button").count(),0);
           await page.unroute(recoveryUrl);
           await refreshAntigravityStatus();
         }

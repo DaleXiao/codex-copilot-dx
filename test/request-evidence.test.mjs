@@ -7,8 +7,77 @@ import {createProviderRuntime} from '../src/provider-runtime.mjs';
 import {readClientGatewayKeys} from '../src/client-gateway-keys.mjs';
 import {createConversationSourceGuard} from '../src/conversation-source-guard.mjs';
 import {runWithRequestContext,observeRequestedModel} from '../src/request-context.mjs';
+import {hostedCodexAttribution} from '../src/request-application.mjs';
+import {createApiProvider} from '../src/providers/api.mjs';
 
 process.env.CCDX_DISABLE_USAGE='1';
+
+test('a configured Chat source preserves non-stream tools, usage and diagnostic host attribution', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-custom-chat-'));
+  const env = {CCDX_M365:'0'};
+  const upstream = [];
+  const runtime = createProviderRuntime({
+    home, env, githubRegistry: {models:{data:[]}},
+    secretStore: {set:async()=>{},get:async()=> 'synthetic-key',close(){}},
+    inspectDesktop: async () => false,
+    createApi: options => createApiProvider({
+      ...options,
+      networkFactory: async () => ({
+        close() {},
+        async fetch(url, request) {
+          if (url.endsWith('/models')) return Response.json({data:[{id:'chat-fixture',supported_endpoints:['/v1/chat/completions']}]});
+          assert.ok(url.endsWith('/chat/completions'));
+          upstream.push(JSON.parse(request.body));
+          if (upstream.length > 1) return Response.json({error:{message:'unavailable'}},{status:503});
+          return Response.json({
+            model:'chat-fixture',
+            choices:[{message:{tool_calls:[{id:'call_fixture',type:'function',function:{name:'lookup',arguments:'{}'}}]},finish_reason:'tool_calls'}],
+            usage:{prompt_tokens:7,completion_tokens:2,total_tokens:12,prompt_tokens_details:{cached_tokens:3},
+              completion_tokens_details:{reasoning_tokens:0}},
+          });
+        },
+      }),
+    }),
+  });
+  const handler = createAdapterHandler({providerRuntime:runtime});
+  const server = http.createServer(handler);
+  t.after(async () => {
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home,{recursive:true,force:true});
+  });
+  const saved = await runtime.manageConnections({operation:'save_api',config:{
+    name:'Custom Chat',base_url:'https://example.test/v1',endpoints:{chat:'https://example.test/v1/chat/completions'},
+    auth_header:'bearer',models:[{id:'chat-fixture',protocols:['chat']}],
+  },key:'synthetic-key',allowed:['codex']});
+  const source = saved.providers.find(provider => !provider.builtin).id;
+  await runtime.manageConnections({operation:'client',id:'codex',enabled:true,allowed:[source],source,deployments:[{source,model:'chat-fixture'}]});
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  const markers = {'x-codex-window-id':'synthetic-window','x-codex-turn-metadata':'synthetic-metadata'};
+  const client = readClientGatewayKeys({home,env}).codex;
+  const send = originator => fetch(`http://127.0.0.1:${server.address().port}/v1/responses`,{
+    method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${client}`,originator,...markers},
+    body:JSON.stringify({model:'chat-fixture',input:'fixture',tools:[{type:'function',name:'lookup',parameters:{type:'object',properties:{}}}],stream:false}),
+  });
+  const response = await send('T3 Code');
+  assert.equal(response.status,200);
+  const data = await response.json();
+  assert.equal(upstream[0].stream,false);
+  assert.equal(upstream[0].stream_options,undefined);
+  assert.equal(data.output.find(item => item.type === 'function_call')?.call_id,'call_fixture');
+  assert.deepEqual(data.usage,{input_tokens:10,output_tokens:2,total_tokens:12,input_tokens_details:{cached_tokens:3},output_tokens_details:{reasoning_tokens:0}});
+  const row = handler.snapshot().stream_performance.recent_requests.at(-1);
+  assert.equal(row.request_host,'t3_code');
+  assert.equal(row.execution_engine,'codex');
+  assert.doesNotMatch(JSON.stringify(row),/synthetic-window|synthetic-metadata/);
+  assert.deepEqual(hostedCodexAttribution({'user-agent':'Claude Code/2.1.0',...markers}),{request_host:'claude_code',execution_engine:'codex'});
+  assert.equal(hostedCodexAttribution({originator:'Claude Code','x-codex-window-id':markers['x-codex-window-id']}),undefined);
+  const unavailable = await send('Claude Code');
+  assert.equal(unavailable.status,503);
+  await unavailable.text();
+});
 test('model resolution failures retain their requested model and app without any upstream call',async t=>{
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'ccdx-request-evidence-')),env={CCDX_M365:'0'};
  const registry={models:{data:[{id:'gpt-visible',supported_endpoints:['/responses']}]}};let calls=0;

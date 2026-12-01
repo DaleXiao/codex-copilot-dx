@@ -16,7 +16,7 @@ export function createConversationSourceGuard(options = {}) {
       || Object.entries(owners).some(([key, owner]) => !/^[a-f0-9]{64}$/.test(key) || !/^[a-f0-9]{64}$/.test(owner))) throw accessError("ccdx_conversation_state_invalid", 409);
     return owners;
   };
-  const guard = (client, profile, body, headers = {}, salt, transfer, signal) => {
+  const guard = (client, profile, body, headers = {}, salt, transfer, signal, previousProfile) => {
     signal?.throwIfAborted();
     const hash = value => createHmac("sha256", salt).update(value).digest("hex");
     const items = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
@@ -33,6 +33,8 @@ export function createConversationSourceGuard(options = {}) {
     const agent = headers["x-claude-code-agent-id"];
     const child = identified && ["claude_app", "claude_code"].includes(client) && typeof agent === "string" && /^[\w-]{1,128}$/.test(agent) ? `\0agent\0${agent}` : "";
     const key = hash(client + "\0" + input + child), owner = hash(profile);
+    // Callers can migrate a former profile only after verifying the same identity.
+    const previous = previousProfile ? hash(previousProfile) : null;
     const prepare = previousOwner => transfer?.prepare({ key, owner, previousOwner, profile, body, signal,
       knownOwners: transfer.profiles?.map(hash) || [] });
     if (!transfer && cache?.[key] === owner) return;
@@ -42,14 +44,14 @@ export function createConversationSourceGuard(options = {}) {
         prepared = await prepare(cache[key]);
         if (prepared?.handled || cache[key] === owner) return prepared;
         prepared?.release();
-        if (identified || hasHistory) throw accessError("ccdx_conversation_source_changed", 409);
+        if (cache[key] !== previous && (identified || hasHistory)) throw accessError("ccdx_conversation_source_changed", 409);
       }
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       try { return await withFileLock(`${file}.lock`, async () => {
         const owners = await loadOwners();
         prepared = await prepare(owners[key]);
         if (prepared?.handled) { cache = owners;return prepared; }
-        if (owners[key] && owners[key] !== owner && (identified || hasHistory)) throw accessError("ccdx_conversation_source_changed", 409);
+        if (owners[key] && owners[key] !== owner && owners[key] !== previous && (identified || hasHistory)) throw accessError("ccdx_conversation_source_changed", 409);
         if (owners[key] !== owner) {
           owners[key] = owner;while (Object.keys(owners).length > 1024) delete owners[Object.keys(owners)[0]];
           await atomicWriteFile(file, JSON.stringify(owners) + "\n", { mode: 0o600 });

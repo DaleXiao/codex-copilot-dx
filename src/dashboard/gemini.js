@@ -3,7 +3,7 @@
   let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,nativeDraft,notice=null,pendingAction=null;
   let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false;
   let reading, renderedSources, renderedCatalog, modelRows=[], lastFieldFocus;
-  let recoveryKey;
+  let recoveryKey,switchKey;
   const words=(id,key)=>language.set(el(id),key);
   const clear=id=>{el(id).removeAttribute('data-i18n');el(id).removeAttribute('data-i18n-args');el(id).textContent='';el(id).title=''};
   const controls=['gemini-enabled','gemini-open','gemini-save','gemini-cancel','gemini-sync','gemini-use-app-default'];
@@ -67,10 +67,32 @@
       }));
     }
   }
+  function renderModelSwitches(){
+    const rows=state.model_switches||[];
+    el('gemini-model-switches').hidden=!rows.length;
+    const key=JSON.stringify([rows,document.documentElement.lang,busy,sharedPending]);
+    if(key===switchKey)return;
+    switchKey=key;
+    el('gemini-model-switch-list').replaceChildren(...rows.map(row=>{
+      const line=document.createElement('div'), label=document.createElement('span');
+      line.className='connection-row';
+      label.textContent=language.format(row.approved?'gemini_switch_ready':'gemini_switch_models',
+        {from:row.fromLabel,to:row.toLabel,code:row.id.slice(0,8)});
+      line.append(label);
+      if(!row.approved){
+        const button=document.createElement('button');button.type='button';button.disabled=busy||sharedPending;
+        button.textContent=language.format('gemini_switch_confirm',{model:row.toLabel});
+        button.addEventListener('click',()=>void load('confirm-model-switch',{model_switch_id:row.id}));
+        line.append(button);
+      }
+      return line;
+    }));
+  }
   function render(){
     for(const id of controls)el(id).disabled=busy||sharedPending||!state;
     if(!state)return;
     renderRecovery();
+    renderModelSwitches();
     if(sharedApplication&&(sharedApplication.inspection||0)>=(state.application?.inspection||0))state.app={...state.app,status:sharedApplication.status,version:sharedApplication.version||state.app.version};
     if(!busy)el('gemini-enabled').checked=state.enabled;
     const timeout=el('gemini-copilot-timeout'),limit=state.copilot_timeout;
@@ -98,9 +120,10 @@
     el('gemini-use-app-default').hidden=currentDefault()===null;
     el('gemini-default-note').hidden=!!state.pending_catalog||!state.default_model_unavailable||currentDefault()!==savedDefault();
     if(!el('gemini-default-note').hidden)words('gemini-default-note','gemini_default_unavailable');
-    const omitted=state.gateway_models_omitted||0;
+    const gatewayMode=state.application?.launch_mode==='gateway'||(!state.application?.launch_mode&&state.enterprise_gateway_running);
+    const omitted=(gatewayMode?state.gateway_models_omitted:state.google_models_omitted)||0;
     el('gemini-gateway-limit').hidden=!omitted;
-    if(omitted)el('gemini-gateway-limit').textContent=language.format('gemini_gateway_limit',{count:omitted});
+    if(omitted)el('gemini-gateway-limit').textContent=language.format(gatewayMode?'gemini_gateway_limit':'gemini_catalog_omitted',{count:omitted});
     const fallback=!globalThis.ccdxApplicationControls;
     const sourceDisabled=state.enabled&&state.source_enabled===false;
     el('gemini-route-state').hidden=!sourceDisabled;
@@ -198,7 +221,7 @@
       }
     }
   }
-  globalThis.ccdxAntigravity={get state(){return state},get pending(){return busy},refreshStatus:()=>load('summary'),setEnabled:enabled=>load(enabled?'enable':'disable',{},false)};
+  globalThis.ccdxAntigravity={get state(){return state},get pending(){return busy},refreshStatus:()=>load('summary'),checkApplication:()=>load(),setEnabled:enabled=>load(enabled?'enable':'disable',{},false)};
   el('gemini-enabled').addEventListener('change',event=>void load(event.target.checked?'enable':'disable'));
   el('gemini-model-form').addEventListener('submit',event=>{
     event.preventDefault();if(!dirty())return;

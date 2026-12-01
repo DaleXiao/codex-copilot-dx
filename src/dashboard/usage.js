@@ -30,6 +30,7 @@
     let usageData = null;
     let analyticsSignature, calendarSignature;
     let selectedUsageDate = "";
+    let selectedUsageEnd = "";
     let previousRange = "all";
     let dailySignature, dailySelection, chartVisible = false, motionPending = false;
     let motionTargets = [];
@@ -138,6 +139,7 @@
         }
       } else { emptyTable("usage-body", 8, usageData.filters ? "usage_empty_selection" : "no_usage_records"); }
       element("clear-usage-day").hidden = !selectedUsageDate;
+      renderRangeDetails();
       renderUsageState();
       text("usage-note", "records_records_shown_of_models_models_shown_day", {
         records: number(total.requests), shown: number(rows.length), models: number(day ? rows.length : usageData.model_count),
@@ -159,7 +161,7 @@
         }
       }
       if (selectedUsageDate.startsWith("<")) text("usage-state", "usage_earlier_before", { date: selectedUsageDate.slice(1) });
-      else text("usage-state", selectedUsageDate || "local_log");
+      else text("usage-state", selectedUsageEnd ? `${selectedUsageDate} – ${selectedUsageEnd}` : selectedUsageDate || "local_log");
     }
     
     function analyticsPoint(day, model) {
@@ -167,15 +169,31 @@
       return model ? day.models.find((row) => row.model === model) || { requests: 0, input_tokens: 0, output_tokens: 0 } : day;
     }
     
-    function selectUsageDay(date, { refresh = true } = {}) {
+    function renderRangeDetails() {
+      const details=element("usage-range-details");
+      if(!details)return;
+      const effective=selectedUsageEnd&&usageData?.filters?.from===selectedUsageDate&&usageData.filters.to===selectedUsageEnd;
+      const filtered=effective?usageData.rows.slice(0,8):[];
+      details.hidden=filtered.length===0;
+      details.replaceChildren(...filtered.map(row=>{
+        const entry=document.createElement("li");
+        entry.textContent=phrase("usage_range_model_detail",{model:modelLabel(row.model),records:number(row.requests),tokens:number(row.total_tokens)});
+        return entry;
+      }));
+    }
+
+    function selectUsageDay(date, { refresh = true, end = "" } = {}) {
       const select = element("analytics-range");
       const hadDate = Boolean(selectedUsageDate);
       if (date && !selectedUsageDate) previousRange = select.value;
       selectedUsageDate = date;
+      selectedUsageEnd = end;
+      if(element("usage-range-from"))element("usage-range-from").value=date&&!date.startsWith("<")?date:"";
+      if(element("usage-range-to"))element("usage-range-to").value=end||(date&&!date.startsWith("<")?date:"");
       for (const option of [...select.children]) if (option.value === "date") option.remove();
       if (date) {
         const option = document.createElement("option");option.value = "date";
-        if (date.startsWith("<")) localize(option, "usage_earlier_before", { date: date.slice(1) });else option.textContent = date;
+        if (date.startsWith("<")) localize(option, "usage_earlier_before", { date: date.slice(1) });else option.textContent = end ? `${date} – ${end}` : date;
         select.append(option);select.value = "date";
       } else if (hadDate) select.value = previousRange;
       renderUsageTable();
@@ -188,7 +206,7 @@
       button.type = "button";
       button.disabled = !day.available;
       button.dataset.date = day.date === "earlier" ? "<" + day.before : day.date;
-      button.setAttribute("aria-pressed", String(day.date === selectedUsageDate));
+      button.setAttribute("aria-pressed", String(selectedUsageEnd ? day.date >= selectedUsageDate && day.date <= selectedUsageEnd : day.date === selectedUsageDate));
       const description = !day.available ? phrase("no_retained_history")
         : phrase("calls_recorded_calls_input_input_output_output_cached_cached_inc", {
         calls: number(point.requests), input: number(point.input_tokens), output: number(point.output_tokens), cached: number(point.cache_read_tokens), partial: point.tokens_partial ? phrase("partial_token_counts") : "",
@@ -202,7 +220,7 @@
       const analytics = usageData?.analytics;
       if (!analytics) return;
       const model = element("analytics-model").value;
-      const commonSignature = JSON.stringify([analytics, model, element("analytics-range").value, element("analytics-metric").value, selectedUsageDate]);
+      const commonSignature = JSON.stringify([analytics, model, element("analytics-range").value, element("analytics-metric").value, selectedUsageDate, selectedUsageEnd]);
       const signature = `${commonSignature}:${element("analytics-view").value}`;
       if (signature === analyticsSignature) return;
       analyticsSignature = signature;
@@ -301,7 +319,7 @@
       if (usageData.analytics) updateAnalyticsModels();
       renderUsageTable();
     }
-    return { applyUsage, renderUsageState, renderAnalytics, renderUsageTable, selectUsageDay, usageValues, setChartVisible, revealChart, stopMotion, refreshModelLabels, get data() { return usageData; }, get selectedDate() { return selectedUsageDate; } };
+    return { applyUsage, renderUsageState, renderAnalytics, renderUsageTable, selectUsageDay, usageValues, setChartVisible, revealChart, stopMotion, refreshModelLabels, get data() { return usageData; }, get selectedDate() { return selectedUsageDate; }, get selectedEndDate() { return selectedUsageEnd; } };
   }
   globalThis.ccdxDashboardUsage = { create, curvePath };
 })();

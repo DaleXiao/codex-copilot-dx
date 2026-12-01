@@ -137,6 +137,8 @@ If CCDX returns an internal model identifier error, reopen the app from CCDX and
 
 When a conversation switches between GitHub Copilot and Google Gemini, CCDX protects its existing history. Reselect the original source and model in the same Antigravity conversation to continue. Start a new conversation if you want to use the other source.
 
+A renewed Copilot credential can continue an existing Antigravity conversation when CCDX verifies the same GitHub account. Conversation routing uses that account identity. Signed reasoning and tool evidence retain their existing verification rules.
+
 The standalone gateway converts Gemini history to the Copilot Chat format before checking continuation. Splitting or merging the model's reply, or moving or omitting its Gemini thought signature, preserves the same text and continuation. Native Gemini keeps its signature values with their original parts. Copilot tool history still requires the issued call records for the same account, model and conversation. If a tool result cannot be matched, use **Continue from confirmed progress** when available. A previous version's lost tool records cannot be reconstructed.
 
 After canceling a turn or losing the stream, send a new message in the original Antigravity conversation. If CCDX can match its confirmed history, it keeps confirmed results and continues with tools disabled for the first reply. Retrying the interrupted request is blocked to prevent duplicate work. If the error shows a recovery code, open **CCDX WebUI → Antigravity → Interrupted conversations**, select **Continue from confirmed progress** for that code, then send a new message in the original conversation. If CCDX cannot match the history, start a new conversation.
@@ -150,6 +152,14 @@ If the source reuses a tool ID, the gateway gives each new call a distinct ID an
 Select a Copilot model and its effort, or a custom Gemini source, in CCDX. In the standalone Antigravity App, sign out of Google and quit the App. On the CCDX Antigravity page, choose **CCDX gateway** from the arrow beside **Open app**. CCDX remembers the successful choice. To switch, choose **Google sign-in** from the same menu. The main button focuses a running App. Changing the mode while the App is running asks for confirmation before reopening.
 
 After changing available models, the new-chat default, or the custom Gemini source in the WebUI, click **Save**, then **Sync settings**. The App continues to receive the previous catalog until you sync. Use the App header to reopen it if CCDX reports that its picker still needs to reload.
+
+If the Google catalog has no free stable identifiers for some CCDX-added models, the dashboard shows how many are missing from the picker. Google models and CCDX models with valid identifiers remain available.
+
+If an existing Gemini conversation still shows a model selected from an older CCDX catalog after an upgrade, reselect the model in that conversation. The WebUI default applies to new conversations. For an existing Copilot conversation, a request for the same model family without an explicit reasoning level keeps the last confirmed level. If that level is unavailable, choose an available level in the conversation.
+
+If the native Gemini App asks for a different Copilot model in an existing conversation, the error shows the original and requested models. To keep the original model, select it in Antigravity and send a new message. To switch, approve the named model in **CCDX WebUI → Antigravity → Model switches**, then send a new message in the original conversation. The request still has to pass verification of its conversation and tool history.
+
+In standalone gateway mode, if the App disconnects while CCDX is waiting for upstream response headers, an identical retry can take over the original request within a short reconnection window. CCDX retains the original upstream deadline and response status, including 429 and `Retry-After`. A new message can interrupt the detached request. If CCDX can no longer resume it and cannot verify that it stayed local, the error directs you to send a new message from confirmed progress.
 
 From a terminal, use:
 
@@ -201,6 +211,8 @@ Upgrades retain saved account bindings, source IDs, key references, model choice
 Sources own accounts, API addresses, keys and model capabilities. The model directory lists protocol-compatible apps; local grants and exclusion details separately show whether an app may currently use a model. Apps own visible models and defaults. Allowing an app to use a source does not select all its models. Selecting no models pauses managed Codex/Claude conversation routing. Antigravity’s Copilot switch also controls its background requests. Settings owns service preferences and appearance, not model routing. An unchanged graph save keeps the file bytes and modification time; explicit sync, refresh and credential actions still run. Existing v1 configuration is backed up byte-for-byte before its first v2 write; reads do not migrate files.
 
 In the Web UI, **Model sources → Add API** saves the source and immediately reads its catalog. A failed read keeps the saved source and editor. Select supported models and their declared interfaces before assigning them to apps. Table details expand downward without shifting their controls or redistributing columns, including request metadata and check results. API-editor capability details open below their model row; manual overrides are separate from reported metadata.
+
+Codex prefers native Responses when the selected API model declares both interfaces. A model that declares only Chat Completions uses the Responses bridge for text and supported function tools, including non-streaming requests.
 
 Manual APIs require HTTPS. Codex requires Responses; Claude requires Messages. CCDX does not invent an interface, token-count result, reasoning level or web-search capability absent from the source declaration. Returned maker/name metadata is displayed separately from the source name. Model IDs are not used to guess a maker.
 
@@ -302,7 +314,7 @@ Native records use source `google`; Copilot records use `github`. Google output 
 
 Requests and usage share the CCDX request ID; an upstream response ID is separate. Request details show the original model when it differs from the actual model, and distinguish reported, partial, missing and unreadable usage metadata. Requests waiting for body parsing show “Model pending” and “Source pending”; queue, input processing, upstream wait and response delivery have separate states. The CLI exposes the same retained metadata with `ccdx requests show ID --format json`; `ccdx requests --app antigravity` filters the native integration.
 
-Usage source, model, purpose and time controls apply to the entire token-usage page: totals, model rows and charts. Selecting a day narrows that shared query; Clear date restores the previous period. Chart type, language and theme changes remain local. All retained history remains available; date charts keep at most 365 daily points and combine earlier valid records into an Earlier records bucket. Invalid/future timestamps remain in all-history totals but are excluded from date charts and bounded date filters, with the exclusion count shown. Model choices are bounded to 100 and preserve other available choices while a filter is active.
+Usage source, model, purpose and time controls apply to the entire token-usage page. Select a day or an inclusive date range in the calendar to filter totals, model rows and charts in the displayed time zone. **Clear date** restores the previous period. Chart type, language and theme changes stay local. Date charts keep at most 365 daily points and combine earlier valid records into an Earlier records bucket. Invalid or future timestamps remain in all-history totals. Date filters exclude them and show the exclusion count. The model selector keeps up to 100 choices.
 
 CLI and TUI subcommands share the same source/model/calendar semantics:
 

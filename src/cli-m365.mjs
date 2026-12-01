@@ -13,7 +13,7 @@ import { m365AccountMessage } from "./providers/m365-accounts.mjs";
 import { m365CatalogDiagnostic, m365CatalogMessage } from "./providers/m365-catalog-diagnostic.mjs";
 import { m365NetworkDiagnostic, m365NetworkMessage } from "./providers/m365-network-diagnostic.mjs";
 import fs from "node:fs";
-import { accessSettingsPath, readAccessSettings } from "./access-settings.mjs";
+import { accessSettingsPath, readAccessSettings, supportsClientProtocols } from "./access-settings.mjs";
 
 function codexSelection(options) {
   const settings = readProviderSettings(options), access = fs.existsSync(accessSettingsPath(options)) ? readAccessSettings(options) : null;
@@ -83,7 +83,7 @@ export async function runProviderAutoReviewCommand(options = {}) {
     const api = selected.access.apis.find(api => api.id === selected.provider && api.enabled);
     if (!api) throw new Error("The selected API is disabled. Review Settings in the WebUI.");
     const state = await providerControl(options);if (state.codex_provider !== selected.provider) throw new Error("Saved and active sources differ. Restart CCDX before changing review settings.");
-    const preference = selected.client, models = api.models.filter(model => model.protocols.includes("responses"));
+    const preference = selected.client, models = api.models.filter(model => supportsClientProtocols(model.protocols, "codex"));
     return runAutoReviewModelCommand({ ...options, env: { ...(options.env || process.env), CCDX_AUTO_REVIEW_MODEL: "" }, followClientLabel: "follow client (no override)",
       loadCatalog: async () => ({ modelIds: models.map(model => model.id), source: api.name, reasoningEfforts: Object.fromEntries(models.map(model => [model.id, model.reasoning_efforts || []])) }),
       getPreference: () => ({ model: preference.auto_review_model || preference.model, source: api.name, reasoningEffort: preference.auto_review_effort ?? null }),

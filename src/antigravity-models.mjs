@@ -6,6 +6,10 @@ export const ANTIGRAVITY_NATIVE_PREFIX = "ccdx-gemini-";
 const geminiModel = /^gemini-[a-z0-9][a-z0-9._-]{0,100}$/;
 const knownEfforts = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 
+export function isAntigravityGroupVariant(group, alias) {
+  return typeof alias === "string" && alias.startsWith(group + "-") && knownEfforts.has(alias.slice(group.length + 1));
+}
+
 export function antigravityCopilotModels(catalog) {
   const data=Array.isArray(catalog)?catalog:catalog?.data;
   return uniqueModelEntries(Array.isArray(data)?data:[]).filter(model=>geminiModel.test(model?.id)
@@ -110,7 +114,7 @@ export function groupedAntigravityRoutes(id, group, models) {
   return {aliases,defaultAlias:aliases.get(group.defaultThinkingSuffix?.replace(/^-/,""))};
 }
 
-export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=null,defaultModel=null,nativeModels=[],groupCapable=false,identifiers=new Map()) {
+export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=null,defaultModel=null,nativeModels=[],groupCapable=false,identifiers=new Map(),omitted=[]) {
   if(!googleCatalog?.models||typeof googleCatalog.models!=="object"||Array.isArray(googleCatalog.models))throw new Error("Unrecognized Google model catalog");
   const entries=[...antigravityCopilotModels(copilotCatalog).filter(model=>selection===null||selection.includes(model.id)),...nativeModels],models={...googleCatalog.models};
   if(!entries.length)return googleCatalog;
@@ -123,22 +127,25 @@ export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=nu
     if(next>=600)return null;
     const model="MODEL_PLACEHOLDER_M"+next++;used.add(model);identifiers.set(id,model);return model;
   };
+  const admitted=[];
   for(const entry of entries){
-    const model=modelId(entry.id);
-    if(!model||Object.hasOwn(models,entry.id))throw new Error("Antigravity model catalog has no free client identifiers");
+    const model=Object.hasOwn(models,entry.id)?null:modelId(entry.id);
+    if(!model){omitted.push(entry.id);continue;}
+    admitted.push(entry);
     models[entry.id]={displayName:entry.displayName,model,maxTokens:entry.maxTokens,maxOutputTokens:entry.maxOutputTokens,
       supportsImages:entry.supportsImages,supportsThinking:Boolean(entry.effort),apiProvider:"API_PROVIDER_GOOGLE_GEMINI"};
   }
+  if(!admitted.length)return googleCatalog;
   const sorts=googleCatalog.agentModelSorts?.length?structuredClone(googleCatalog.agentModelSorts):[{displayName:"Recommended",groups:[]}];
   // Gemini App reads only the first group in the Recommended sort.
   const sort=sorts.find(item=>item.displayName?.toLowerCase()==="recommended")||sorts[0];
   sort.groups??=[];sort.groups[0]??={modelIds:[]};
   // The language server builds the picker options from the sort. The picker
   // needs every selectable variant here to build and deduplicate its submenu.
-  sort.groups[0].modelIds=[...(sort.groups[0].modelIds||[]),...entries.map(entry=>entry.id)];
+  sort.groups[0].modelIds=[...(sort.groups[0].modelIds||[]),...admitted.map(entry=>entry.id)];
   let groupedModels;
   if(groupCapable||nativeGrouping(googleCatalog)){
-    const copilot=entries.filter(row=>row.id.startsWith(ANTIGRAVITY_MODEL_PREFIX));
+    const copilot=admitted.filter(row=>row.id.startsWith(ANTIGRAVITY_MODEL_PREFIX));
     groupedModels={...googleCatalog.groupedModels};
     for(const {id:parent,rows} of copilotPickerGroups(copilot,copilotCatalog)){
       if(Object.hasOwn(models,parent)||Object.hasOwn(groupedModels,parent))continue;
@@ -153,5 +160,5 @@ export function mergeAntigravityModels(googleCatalog,copilotCatalog,selection=nu
     }
   }
   return {...googleCatalog,models,agentModelSorts:sorts,...(groupedModels?{groupedModels}:{}),
-    ...(hasAntigravityAgentDefault(googleCatalog)&&entries.some(entry=>entry.id===defaultModel)?{defaultAgentModelId:defaultModel}:{})};
+    ...(hasAntigravityAgentDefault(googleCatalog)&&admitted.some(entry=>entry.id===defaultModel)?{defaultAgentModelId:defaultModel}:{})};
 }

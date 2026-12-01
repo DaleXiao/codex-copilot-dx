@@ -33,8 +33,7 @@ function jsonPayload(value, assertActive) {
 }
 
 function chatRequest(responsesBody, stream, reasoningEfforts, cacheSupport) {
-  const chatReq = responsesToChat(responsesBody, { reasoningEfforts, cacheSupport });
-  chatReq.stream = Boolean(stream);
+  const chatReq = responsesToChat(responsesBody, { reasoningEfforts, cacheSupport, stream: Boolean(stream) });
   delete chatReq.max_tokens;
   return stream ? withChatStreamUsage(chatReq) : chatReq;
 }

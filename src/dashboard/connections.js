@@ -70,9 +70,10 @@
     finally{busy=false;list();}
   });
   el("source-access-cancel").addEventListener("click",()=>{accessDrafts.delete(selectedProvider);accessResults.delete(selectedProvider);renderAccess()});
-  const compatible = (provider, id) => provider.protocols.includes(id === "codex" ? "responses" : "messages");
+  const supportsClient = (protocols, id) => id === "codex" ? protocols.includes("responses") || protocols.includes("chat") : protocols.includes("messages");
+  const compatible = (provider, id) => supportsClient(provider.protocols, id);
   const selectableSource = (provider, id) => compatible(provider, id)
-    && (provider.builtin || provider.models?.some(model => model.protocols.includes(id === "codex" ? "responses" : "messages")));
+    && (provider.builtin || provider.models?.some(model => supportsClient(model.protocols, id)));
   const message = (key, values) => words(el("connection-note"), key, values);
   function button(key, action) { const item = node("button");item.type = "button";words(item, key);item.addEventListener("click", action);return item; }
   function check(name, value, checked, text) { const label = node("label"), input = node("input");input.type = "checkbox";input.name = name;input.value = value;input.checked = checked;label.append(input, node("span", text));return label; }

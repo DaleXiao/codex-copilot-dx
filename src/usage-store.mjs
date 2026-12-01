@@ -1,3 +1,4 @@
+import { normalizeMessagesUsage, normalizeResponsesUsage } from "./usage-normalization.mjs";
 import { isProviderId } from "./provider-metadata.mjs";
 import fs from "node:fs";
 import { createAbortAwareSingleflight } from "./bounded-result-cache.mjs";
@@ -74,23 +75,6 @@ function hasPositiveTokenValue(usage) {
   return Object.entries(usage || {}).some(([k, v]) => k.endsWith("_tokens") && Number.isFinite(v) && v > 0);
 }
 
-function normalizeResponsesUsage(usage) {
-  if (!usage || typeof usage !== "object") return undefined;
-  const count = value => Number.isFinite(value) && value >= 0 ? value : undefined;
-  const cachedInput = numberOrUndefined(usage.cached_input_tokens ?? usage.input_tokens_details?.cached_tokens);
-  const out = compactObject({
-    input_tokens: count(usage.input_tokens),
-    cached_input_tokens: cachedInput >= 0 ? cachedInput : undefined,
-    output_tokens: count(usage.output_tokens),
-    reasoning_output_tokens: count(usage.reasoning_output_tokens ?? usage.output_tokens_details?.reasoning_tokens),
-    total_tokens: count(usage.total_tokens),
-  });
-  if (out.total_tokens === undefined && out.input_tokens !== undefined && out.output_tokens !== undefined) {
-    out.total_tokens = out.input_tokens + out.output_tokens;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
 function normalizeCopilotUsage(copilotUsage) {
   if (!copilotUsage || typeof copilotUsage !== "object") return undefined;
   const out = {};
@@ -124,6 +108,7 @@ export function buildResponsesUsageRecord({ surface = "responses", mode, model, 
   if (!usage && !copilotUsage) return null;
   return compactObject({
     ts: new Date().toISOString(),
+    ...currentRequestContext()?.attribution,
     surface,
     mode,
     model: responseObj?.model || model,
@@ -135,18 +120,10 @@ export function buildResponsesUsageRecord({ surface = "responses", mode, model, 
 }
 
 export function buildMessagesUsageRecord({ model, responseId, usage, mode, client = "claude", provider = "m365" } = {}) {
-  if (!usage || typeof usage !== "object") return null;
-  const count = key => Number.isFinite(usage[key]) && usage[key] >= 0 ? usage[key] : undefined;
-  const uncached = count("input_tokens"), read = count("cache_read_input_tokens"), written = count("cache_creation_input_tokens");
-  const input = uncached === undefined ? undefined : uncached + (read || 0) + (written || 0);
-  const output = count("output_tokens");
-  if (input === undefined && output === undefined) return null;
+  const normalized = normalizeMessagesUsage(usage);
+  if (!normalized) return null;
   return compactObject({ ts: new Date().toISOString(), provider, surface: "messages", client, mode, model, response_id: responseId,
-    usage: compactObject({ input_tokens: input, output_tokens: output, cached_input_tokens: read,
-      cache_write_input_tokens: written, total_tokens: input !== undefined && output !== undefined ? input + output : undefined,
-      reasoning_output_tokens: numberOrUndefined(usage.output_tokens_details?.thinking_tokens) }),
-    anthropic_usage: compactObject({ input_tokens: uncached, cache_read_input_tokens: read,
-      cache_creation_input_tokens: written, output_tokens: output }) });
+    ...normalized });
 }
 
 function takePendingWrites(filePath, maxBytes) {

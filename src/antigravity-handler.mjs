@@ -4,13 +4,16 @@ import {buildResponsesUsageRecord,recordUsage} from "./usage-store.mjs";
 import {createRequestAbort,abortErrorStatusCode,readJsonBody,readBoundedResponseText,writeOrDrain,httpError,sendJsonError,sendUpstreamError} from "./http-transport.mjs";
 import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-headers.mjs";
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
-import {antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,chatReasoningTokens,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
 import {createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
 import {createAntigravityContinuation} from "./antigravity-continuation.mjs";
+import {antigravityReconnectKey, antigravityReconnectBusy, createAntigravityHeaderReconnect} from "./antigravity-header-reconnect.mjs";
+import {createSseKeepalive} from "./sse-keepalive.mjs";
 import {copilotGatewayHistory} from "./antigravity-history.mjs";
 import {continuationError} from "./antigravity-continuation-store.mjs";
-import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,mergeAntigravityModels} from "./antigravity-models.mjs";
+import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,isAntigravityGroupVariant,mergeAntigravityModels} from "./antigravity-models.mjs";
 import {createPrivacyTextFragments} from "./privacy-stream.mjs";
 import {createGoogleResponseObserver,googleUsageEvent} from "./antigravity-usage.mjs";
 import {currentRequestContext,observeRequestedModel} from "./request-context.mjs";
@@ -69,7 +72,9 @@ function geminiPromptBlocked(response) {
 
 export function createAntigravityHandler({client,models=()=>[],selectedModels=()=>null,defaultModel=()=>null,enabled=()=>false,privacy,searchFn,imageFn,guardSource,sourceProfile,acquireRequest=async()=>()=>{},sourceAdmission,applicationEvidence,
   nativeModels=()=>[],resolveNativeModel=()=>null,
-  compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,
+  compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
+  checkCopilotModelSwitch=()=>null,
+  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
   generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
@@ -77,13 +82,18 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   const opaqueReasoning=createAntigravityOpaqueReasoning();
   const toolBatches=createAntigravityToolBatches(continuationStore);
   const continuation=continuationStore&&createAntigravityContinuation(continuationStore);
+  const reconnect=createAntigravityHeaderReconnect();
   let active=0,observed=false,catalogModels=null,catalogDefaultSupported=null,catalogDefaultModel=null;
+  let catalogOmitted=[];
   let catalogRequest = 0, catalogPublished = 0;
   const nativeWindows=new Map();
   let catalogGroupCount=null, groupedDefaults=new Map();
   const counts={total:0,google:0,copilot:0,search:0,images:0,failed:0,generation:0,catalog:0,google_generation:0,copilot_generation:0,custom_generation:0,gateway_generation:0,gateway_tool_batches:0,gateway_tool_steps:0,gateway_tool_idless_batches:0};
   const handler=async(req,res,gateway)=>{
-    const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,release=()=>{},releaseControl,session,body,request,converted,finish,continued,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
+    const physicalResponse=res;
+    const handoff=gateway&&continuation?reconnect.channel(res):null;
+    if(handoff)res=handoff.response;
+    const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,releaseModelSwitch,release=()=>{},releaseControl,session,body,request,converted,finish,continued,keepalive,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
     const releaseInput=()=>{
       body=null;request=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -181,19 +191,21 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!upstream.ok)markResponseErrorOrigin("upstream_http");
         if(method==="fetchAvailableModels"&&upstream.ok){
           const value=JSON.parse(await readBoundedResponseText(upstream,{maxBytes:8*1024*1024,signal:abort.signal,label:"Google model catalog"}));
+          const omitted=[];
           const merged=await withCatalogIdentifiers(identifiers=>{
             const latest=requestSettings?.();
             if(!enabled(latest))throw httpError("Antigravity integration is disabled",503);
             const grouped=groupCapable(req.headers["user-agent"]);
-            const merge=saved=>mergeAntigravityModels(value,models(saved),selectedModels(saved),defaultModel(saved),nativeModels(saved),grouped,identifiers);
+            const merge=(saved,unavailable)=>mergeAntigravityModels(value,models(saved),selectedModels(saved),defaultModel(saved),nativeModels(saved),grouped,identifiers,unavailable);
             // A user can sync before an already running App reads its first
             // catalog from the upgraded service. Reserve its previous choices first.
             if(!identifiers.size&&latest?.catalog_seed)merge({...latest,...latest.catalog_seed});
-            return merge(latest);
+            return merge(latest,omitted);
           },abort.signal);
           counts.catalog++;
           if(catalogSequence>catalogPublished){
             catalogPublished=catalogSequence;
+            catalogOmitted=omitted;
             nativeWindows.clear();for(const[id,entry]of Object.entries(value.models||{}).slice(0,256))if(Number.isSafeInteger(entry?.maxTokens)&&entry.maxTokens>0){nativeWindows.set(id,entry.maxTokens);if(typeof entry.model==="string")nativeWindows.set(entry.model,entry.maxTokens)}
             const defaults=new Map();
             for(const [id,group] of Object.entries(merged.groupedModels||{})){
@@ -350,7 +362,14 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       let selectedId=body.model;
       if(!direct&&body.model.startsWith(ANTIGRAVITY_MODEL_PREFIX)){
         const effort=body.request?.generationConfig?.thinkingConfig?.thinkingLevel;
-        if(effort===undefined)selectedId=groupedDefaults.get(body.model)??selectedId;
+        if(effort===undefined){
+          const previous=!gateway&&hasConversation&&body.requestType==="agent"?await resolveCopilotConversationModel(body):null;
+          if(isAntigravityGroupVariant(body.model,previous)){
+            if(!copilotModels.some(row=>row.id===previous)||(selection!==null&&!selection.includes(previous)))
+              throw httpError("This conversation's previous Copilot reasoning level is unavailable. Select an available reasoning level in the original Antigravity conversation.",503);
+            selectedId=previous;
+          }else selectedId=groupedDefaults.get(body.model)??selectedId;
+        }
         else {
           const group=copilotPickerGroups(copilotModels,copilotCatalog).find(group=>group.id===body.model);
           if(group){
@@ -403,6 +422,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }
       }
       if(!target)throw httpError(bound?"The conversation model is unavailable for Antigravity":"No eligible Copilot model is available for Antigravity background tasks",503);
+      const modelSwitch=!gateway&&hasConversation&&body.requestType==="agent"&&!compacting
+        ?await checkCopilotModelSwitch(body,target,config,abort.signal):null;
       const stream=method==="streamGenerateContent";usageModel=target.model;usageMode=stream?"sse":"json";usageProvider="github";
       const gatewayIds=gateway?.launch&&gatewayConversationIds(request);
       const gatewaySession=gatewayIds?.[0];
@@ -411,7 +432,19 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const identity=owner&&continuationStore?.conversation(owner,target.id,gatewayIds);
       const batchScope=identity?.scope||(owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null);
       const allowInterruption = body.requestType==="agent"&&!compacting;
-      continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption);
+      const reconnectKey=handoff&&stream&&allowInterruption&&batchScope
+        ?antigravityReconnectKey(owner,gatewayProfile,batchScope,target.id,request):null;
+      const waitingResponse=reconnectKey&&reconnect.find(gateway.launch,reconnectKey);
+      if(waitingResponse){
+        const attached=waitingResponse.reconnect(physicalResponse);
+        if(!attached)throw antigravityReconnectBusy();
+        abort.clearTimeout();releaseInput();
+        await attached;
+        return;
+      }
+      const superseded=reconnectKey&&reconnect.retireDetached(gateway.launch,batchScope);
+      if(superseded){await superseded;abort.signal.throwIfAborted();}
+      continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey);
       if(continued){request=continued.request;continued.request=null;}
       else if(gateway&&Array.isArray(request.contents))request={...request,contents:copilotGatewayHistory(request.contents).contents};
       let batch=toolBatches.resume(gateway?.launch,batchScope,request,continued&&owner,continued?.recovering,continued?.legacyHistory,
@@ -514,12 +547,27 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       phase="upstream";
       abort.signal.throwIfAborted();
       if(continued?.begin&&continuationOwner?.()!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
+      if(reconnectKey&&!handoff.start(gateway.launch,reconnectKey,batchScope))throw antigravityReconnectBusy();
       if(continued?.begin?continued.begin(converted.chat,claim):claim?.())counts.gateway_tool_idless_batches++;
+      releaseModelSwitch=modelSwitch?.();
+      if(reconnectKey)continued?.dispatched?.();
       const upstream=compacting&&compaction?await compaction.run({body:session.body,protocol:"chat",scope:JSON.stringify(["gemini","github",compactionProfile()]),source:"github",client:"gemini",
         inputLimit:target.maxTokens,outputAllowance:session.body.max_completion_tokens||session.body.max_tokens||0,native:chatCompletions,options:callOptions,
         summarize:compactionSummarizer(session.body,"chat",client.chatCompletions,{requireChatDone:true}),onActivity:()=>abort.setTimeout(streamIdleTimeoutMs,"compaction_idle_timeout")}):await chatCompletions(session.body,callOptions);
       releaseInput();
       markUpstreamHeaders(upstream.status);
+      if(reconnectKey&&!await handoff.deliver(abort.signal)){
+        await cancelSourceResponse(upstream).catch(()=>{});
+        throw httpError("The Antigravity reconnection window ended",499);
+      }
+      if(reconnectKey&&(sourceProfile?.("github")!==gatewayProfile||continuationOwner?.()!==owner)){
+        await cancelSourceResponse(upstream).catch(()=>{});
+        throw httpError("The Copilot account changed during Antigravity continuation",409);
+      }
+      if(reconnectKey)try{continued?.headersReceived?.();}catch(error){
+        await cancelSourceResponse(upstream).catch(()=>{});
+        throw error;
+      }
       applicationEvidence?.accept(req,"antigravity","inference");
       if(!upstream.ok){
         const status=upstream.status,headers=upstreamRejectionHeaders(status,upstream.headers);
@@ -559,8 +607,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const text=session.count?createPrivacyTextFragments(session):{push:value=>value,finish:()=>""};
       res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-cache"});
       res.flushHeaders();
+      keepalive=createSseKeepalive({res,signal:abort.signal,intervalMs:keepaliveIntervalMs,frame:"\n\n"});
       phase="upstream_event";
-      const emit=chunk=>writeOrDrain(res,"data: "+JSON.stringify(gateway?chunk.response:chunk)+"\n\n",{signal:abort.signal});
+      const emit=chunk=>{
+        keepalive.activity();
+        return writeOrDrain(res,"data: "+JSON.stringify(gateway?chunk.response:chunk)+"\n\n",{signal:abort.signal});
+      };
       const gatewayToolChunks=[];
       let gatewayTerminal;
       for await(const chunk of chatStreamToAntigravity(upstream,converted.originalNames,{onChunk:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
@@ -608,6 +660,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }else if(!continued&&scope&&emittedCalls&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
       res.end();
     }catch(error){
+      keepalive?.stop();
+      if(handoff)await handoff.deliver(abort.signal);
       if(abort.reason)error=Object.assign(httpError(error.message,abortErrorStatusCode(abort.reason)),{code:abort.reason});
       else if(phase==="admission")error=Object.assign(httpError(error.message,error.statusCode||503),{code:"ccdx_request_admission_unavailable"});
       if(!res.headersSent&&typeof error.code==="string"&&error.code.startsWith("ccdx_compaction_"))res.setHeader("x-should-retry","false");
@@ -626,11 +680,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       else sendJsonError(res,error,error.statusCode||502);
     }finally{
       try{continued?.end?.()}catch{/* A durable sent marker still prevents another dispatch. */}
-      releaseInput();releaseControl?.();session?.release();abort.cleanup();active--;
+      keepalive?.stop();
+      releaseModelSwitch?.(outcome==="completed");
+      releaseInput();releaseControl?.();session?.release();abort.cleanup();handoff?.close();active--;
       if(usageEvent){
-        const u=usageEvent.usage,record=buildResponsesUsageRecord({surface:"antigravity",mode:usageMode,model:usageModel,
-          response:{id:usageEvent.id,model:usageEvent.model||usageModel,usage:u?{input_tokens:u.prompt_tokens,output_tokens:u.completion_tokens,
-            total_tokens:u.total_tokens,input_tokens_details:u.prompt_tokens_details,reasoning_output_tokens:chatReasoningTokens(u)}:undefined},
+        const record=buildResponsesUsageRecord({surface:"antigravity",mode:usageMode,model:usageModel,
+          response:{id:usageEvent.id,model:usageEvent.model||usageModel,usage:normalizeChatUsage(usageEvent.usage,{cacheIncluded:usageProvider!=="github"})},
           event:{copilot_usage:usageEvent.copilot_usage}});
         if(record){
           markRequestObservation({input_tokens:record.usage?.input_tokens,cached_input_tokens:record.usage?.cached_input_tokens});
@@ -645,7 +700,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   handler.continuation=continuation;
   handler.snapshot=(config)=>{
     const queue=acquireControl.diagnostics();
-    return {enabled:enabled(config),observed,catalog_models:catalogModels,catalog_group_count:catalogGroupCount,
+    return {enabled:enabled(config),observed,catalog_models:catalogModels,catalog_omitted:catalogOmitted,catalog_group_count:catalogGroupCount,
       catalog_default_supported:catalogDefaultSupported,catalog_default_model:catalogDefaultModel,active,...counts,
       short_control_queue:{active:queue.activeRequests,waiting:queue.queued,queued_total:queue.queuedTotal,rejected:queue.rejected,timed_out:queue.timedOut,wait_ms_max:queue.waitMsMax}};
   };

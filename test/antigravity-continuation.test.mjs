@@ -25,6 +25,20 @@ function fixture(t) {
   } };
 }
 
+test("pre-header recovery permits only one proven undispatched retry and reports a terminal timeout otherwise", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const engine = createAntigravityContinuation(open());
+  const request = { contents: [user("fixture")] };
+  const first = engine.prepare(scope,owner,request,[],true,"dispatch-key");
+  first.begin({messages:[]});
+  first.end();
+  assert.throws(()=>engine.prepare(scope,owner,request,[],true,"changed-key"),{statusCode:504});
+  const retry=engine.prepare(scope,owner,request,[],true,"dispatch-key");
+  retry.begin({messages:[]});
+  retry.end();
+  assert.throws(()=>engine.prepare(scope,owner,request,[],true,"dispatch-key"),{statusCode:504});
+});
+
 test("committed pre-dispatch state survives abrupt process exit and fences late output", t => {
   const { options, open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   const moduleUrl = new URL("../src/antigravity-continuation-store.mjs", import.meta.url).href;

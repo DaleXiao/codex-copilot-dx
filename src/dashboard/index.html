@@ -189,6 +189,11 @@
         </div>
         <div data-view="gemini" hidden>
           <section class="connection-access"><div class="connection-row"><label for="gemini-enabled" data-i18n="gemini_access_title">Copilot access</label><label class="switch-hit"><input id="gemini-enabled" type="checkbox" role="switch" data-i18n-label="gemini_access_title" aria-label="Copilot access" disabled></label></div></section>
+          <section id="gemini-model-switches" class="connection-access" aria-labelledby="gemini-model-switch-title" hidden>
+            <h2 id="gemini-model-switch-title" data-i18n="gemini_switch_title">Model switches</h2>
+            <p class="hint" data-i18n="gemini_switch_help">Choose the previous model in the original conversation to keep it. To switch, approve the new model here and send a new message in that conversation.</p>
+            <div id="gemini-model-switch-list"></div>
+          </section>
           <section id="gemini-recovery" class="connection-access" aria-labelledby="gemini-recovery-title" hidden>
             <h2 id="gemini-recovery-title" data-i18n="gemini_recovery_title">Interrupted conversations</h2>
             <div id="gemini-recovery-list"></div>
@@ -382,6 +387,14 @@
             <summary data-i18n="usage_analytics">USAGE TRENDS</summary>
             <p id="analytics-note" class="table-note" role="status" data-i18n="open_to_read_retained_usage_history">Loading usage trends…</p>
             <p id="analytics-updated" class="refresh-time"></p>
+            <details class="tool-details"><summary data-i18n="usage_range_details">Date range and details</summary>
+              <form id="usage-range-form" class="section-actions">
+                <label><span data-i18n="usage_range_start">Start date</span> <input type="date" id="usage-range-from" required></label>
+                <label><span data-i18n="usage_range_end">End date</span> <input type="date" id="usage-range-to" required></label>
+                <button type="submit" data-i18n="usage_range_apply">Apply date range</button>
+              </form>
+              <ul id="usage-range-details" hidden></ul>
+            </details>
             <div class="chart-heading"><h3 data-i18n="daily_tokens">USAGE BY DATE</h3><div class="analytics-controls">
               <label><span data-i18n="chart_view">Chart view</span> <select id="analytics-view"><option value="bars" selected data-i18n="bar_chart">Bar chart</option><option value="line" data-i18n="line_chart">Line chart</option></select></label></div></div>
             <p id="daily-empty" class="hint" hidden data-i18n="usage_period_empty">No retained usage in this period.</p>

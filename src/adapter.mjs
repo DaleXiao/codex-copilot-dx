@@ -10,7 +10,7 @@ import {
   runtimeStatusPayload,
 } from "./observability.mjs";
 import { createRequestId, runWithRequestContext, currentRequestContext, requestPurpose } from "./request-context.mjs";
-import { requestApplication } from "./request-application.mjs";
+import { hostedCodexAttribution, requestApplication } from "./request-application.mjs";
 import { createStreamPerformanceMetrics } from "./stream-performance.mjs";
 import { createLocalPrivacy } from "./local-privacy.mjs";
 import { status } from "./status.mjs";
@@ -402,7 +402,9 @@ export function createAdapterHandler(options = {}) {
       && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname));
     const complete = trackRequest ? requestMetrics.begin(routeName) : () => {};
     const purpose = requestPurpose(req.headers["x-ccdx-purpose"]);
-    const streamPerformance = trackRequest && !isDiscoveryRequest(req.method, pathname) ? streamPerformanceMetrics.begin(routeName, { requestId, purpose, application: requestApplication(req.headers, routeName === "antigravity" ? "gemini_app" : "api") }) : null;
+    const attribution = routeName === "responses" || routeName === "responses_compact" ? hostedCodexAttribution(req.headers) : undefined;
+    const streamPerformance = trackRequest && !isDiscoveryRequest(req.method, pathname) ? streamPerformanceMetrics.begin(routeName, { requestId, purpose,
+      application: attribution?.execution_engine || requestApplication(req.headers, routeName === "antigravity" ? "gemini_app" : "api"), attribution }) : null;
     let finishTerminalActivity = () => {};
     if (trackRequest && !isDiscoveryRequest(req.method, pathname) && ["responses", "responses_compact", "messages", "images", "image_mcp", "search", "antigravity"].includes(routeName)) {
       try {
@@ -469,6 +471,7 @@ export function createAdapterHandler(options = {}) {
     try {
       context = {
         requestId,
+        attribution,
         purpose,
         pathname,
         route: routeName,

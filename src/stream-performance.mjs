@@ -227,7 +227,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
 
   return {
     subscribe: changes.subscribe,
-    begin(routeName, { requestId, application, purpose } = {}) {
+    begin(routeName, { requestId, application, purpose, attribution } = {}) {
       const route = routes[routeName];
       if (!route) return null;
       const requestStartedAt = now();
@@ -267,6 +267,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
         provider: provider || currentRequestContext()?.provider, model: model === "other" ? currentRequestContext()?.requestedModel || model : model }));
       const elapsed = (time) => time === null ? null : Number(Math.max(0, time - requestStartedAt).toFixed(1));
       if (activeRequests.size < MAX_ACTIVE_REQUESTS) activeRequests.set(activeId, () => ({
+        ...attribution,
         request_id: safeRequestId, session_id: session ? session.slice(0, 16) : null, application: client, purpose: purposeLabel, route: routeName, provider, model, phase,
         started_at: at, elapsed_ms: elapsed(now()), first_output_ms: elapsed(firstOutputAt),
         upstream_attempts: attempts, terminal_outcome: terminalOutcome,
@@ -436,6 +437,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             finished: finishedAt, request_id: safeRequestId, outcome, context, cached_input_tokens: cachedInput });
           // Only scalar, allowlisted metadata survives the request; never retain payloads.
           recentRequests.push({
+            ...attribution,
             request_id: safeRequestId, ...(session ? { session_id: session.slice(0, 16) } : {}), application: client,
             at, route: routeName, purpose: purposeLabel, model, outcome, origin, phase,
             ...(["ccdx_model_not_selected", "ccdx_client_source_disabled"].includes(rejectionReason) ? { rejection_reason: rejectionReason } : {}),

@@ -5,6 +5,7 @@ import { webStreamLines } from "./stream.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { normalizeCallLessToolOutputs } from "./responses-tool-output.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
+import { chatUsageForResponses } from "./usage-normalization.mjs";
 import {
   abortErrorStatusCode,
   isAbortLikeError,
@@ -89,7 +90,7 @@ function emptyReasoningItem(item) {
 
 const isEmptyUser = message => message.role === "user" && (message.content === "" || Array.isArray(message.content) && message.content.length === 0);
 
-export function responsesToChat(body, { reasoningEfforts, cacheSupport } = {}) {
+export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream = true } = {}) {
   const messages = [];
   let emptyUserPlaceholder = false;
   if (body.instructions) messages.push({ role: "system", content: body.instructions });
@@ -204,7 +205,7 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport } = {}) {
   // A media placeholder can be empty after Codex compaction. Preserve lone
   // empty input for provider validation, and keep images and cache markers.
   const omitPlaceholders = emptyUserPlaceholder && messages.some(message => message.role === "user" && message.content !== null && !isEmptyUser(message));
-  const chatReq = { model: body.model, messages: omitPlaceholders ? messages.filter(message => !isEmptyUser(message)) : messages, stream: true };
+  const chatReq = { model: body.model, messages: omitPlaceholders ? messages.filter(message => !isEmptyUser(message)) : messages, stream };
   for (const k of ["temperature", "top_p", "stop", "presence_penalty", "frequency_penalty"]) {
     if (body[k] !== undefined) chatReq[k] = body[k];
   }
@@ -331,7 +332,7 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
   if (msg?.tool_calls) for (const tc of msg.tool_calls) output.push(toolAdapter
     ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name: tc.function?.name, arguments: tc.function?.arguments }, terminal.status)
     : { type: "function_call", id: tc.id, call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments, status: terminal.status });
-  return { id, object: "response", ...terminal, model: chatResp.model || model, output, usage: chatResp.usage ? { input_tokens: chatResp.usage.prompt_tokens || 0, output_tokens: chatResp.usage.completion_tokens || 0, total_tokens: chatResp.usage.total_tokens || 0 } : undefined };
+  return { id, object: "response", ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 
 export async function forwardToChat(chatReq, emitEvent, onDone, onError, options = {}) {
@@ -407,7 +408,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
   let messageItem = null;
   let reasoningItem = null;
   let nextOutputIndex = 0;
-  let usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  let usage, reportedChatUsage;
   const toolCalls = new Map();
   const toolArgumentGuard = new ToolArgumentDeltaGuard();
   const downstreamClosed = Symbol("downstream-closed");
@@ -570,14 +571,13 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       if (upstreamError) throw upstreamError;
       if (parsed.model) actualModel = parsed.model;
       if (parsed.usage) {
-        usage = {
-          input_tokens: parsed.usage.prompt_tokens || 0,
-          output_tokens: parsed.usage.completion_tokens || 0,
-          total_tokens: parsed.usage.total_tokens || 0,
+        reportedChatUsage = {
+          ...reportedChatUsage, ...parsed.usage,
+          prompt_tokens_details: { ...reportedChatUsage?.prompt_tokens_details, ...parsed.usage.prompt_tokens_details },
+          completion_tokens_details: { ...reportedChatUsage?.completion_tokens_details, ...parsed.usage.completion_tokens_details },
         };
-        const cached = parsed.usage.prompt_tokens_details?.cached_tokens;
-        if (cached) usage.input_tokens_details = { cached_tokens: cached };
-        markOutputTokens(usage.output_tokens);
+        usage = chatUsageForResponses(reportedChatUsage);
+        markOutputTokens(usage?.output_tokens);
       }
       const choice = parsed.choices?.[0];
       if (choice?.finish_reason) finishReason = choice.finish_reason;

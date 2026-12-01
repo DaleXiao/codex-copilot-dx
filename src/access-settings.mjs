@@ -11,6 +11,8 @@ import { validCapabilities } from "./model-capabilities.mjs";
 export const CLIENT_IDS = Object.freeze(["codex", "claude_app", "claude_code"]);
 export const CLIENT_NAMES = Object.freeze({ codex: "Codex App", claude_app: "Claude App", claude_code: "Claude Code" });
 const APIS = ["messages", "responses", "chat", "gemini"];
+export const supportsClientProtocols = (protocols, client) => client === "codex"
+  ? protocols.includes("responses") || protocols.includes("chat") : protocols.includes("messages");
 const messages = {
   ccdx_codex_catalog_cache_unavailable: "Codex model cache could not be refreshed safely. Close Codex App and try again; existing files were kept.",
   ccdx_client_source_disabled: "CCDX access is paused. Enable the app and source, then select a model in the WebUI.",
@@ -80,7 +82,7 @@ export function prepareSourceAccess(input, next) {
     input.allowed.some(
       id =>
         (input.id === "github" && id !== "codex") ||
-        (api && !api.endpoints[id === "codex" ? "responses" : "messages"])
+        (api && !supportsClientProtocols(Object.keys(api.endpoints), id))
     )
   )
     throw accessError("ccdx_api_protocol_required");
@@ -146,7 +148,7 @@ export function checkedAccessSettings(value) {
       || client.auto_review_effort !== undefined && client.auto_review_effort !== null && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(client.auto_review_effort)) throw accessError("ccdx_connections_invalid");
     for (const source of client.allowed) {
       const apis = source === "github" ? ["responses"] : source === "m365" ? ["messages", "responses"] : Object.keys(value.apis.find(api => api.id === source).endpoints);
-      if (!apis.includes(id === "codex" ? "responses" : "messages")) throw accessError("ccdx_api_protocol_required");
+      if (!supportsClientProtocols(apis, id)) throw accessError("ccdx_api_protocol_required");
     }
   }
   if (value.version === 1) {

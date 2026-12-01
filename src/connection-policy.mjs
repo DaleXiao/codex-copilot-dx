@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { checkedApi, checkedAccessSettings, accessError, CLIENT_IDS } from "./access-settings.mjs";
+import { checkedApi, checkedAccessSettings, accessError, CLIENT_IDS, supportsClientProtocols } from "./access-settings.mjs";
 import { checkedApiKey } from "./api-secrets.mjs";
 import { imageModelSelection } from "./image-models.mjs";
 import { compileClientModels, sourceModels } from "./client-model-plan.mjs";
@@ -90,7 +90,7 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
               !config.models.some(
                 model =>
                   model.id === item.model &&
-                  model.protocols.includes(id === "codex" ? "responses" : "messages")
+                  supportsClientProtocols(model.protocols, id)
               ))
         )
       )
@@ -100,17 +100,17 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
         c.source === config.id &&
         c.enabled &&
         !Array.isArray(c.deployments) &&
-        (!config.models.some(model => model.protocols.includes(id === "codex" ? "responses" : "messages")) ||
+        (!config.models.some(model => supportsClientProtocols(model.protocols, id)) ||
           (id === "codex" &&
             [c.model, c.auto_review_model]
               .filter(Boolean)
               .some(
                 value =>
-                  !config.models.some(model => model.id === value && model.protocols.includes("responses"))
+                  !config.models.some(model => model.id === value && supportsClientProtocols(model.protocols, id))
               )))
       )
         throw accessError("ccdx_api_model_unavailable");
-      if (input.allowed.includes(id) && !config.endpoints[id === "codex" ? "responses" : "messages"])
+      if (input.allowed.includes(id) && !supportsClientProtocols(Object.keys(config.endpoints), id))
         throw accessError("ccdx_api_protocol_required");
       c.allowed = [
         ...new Set([

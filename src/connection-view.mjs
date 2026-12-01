@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { imageModelCatalog, imageModelSelection } from "./image-models.mjs";
-import { CLIENT_IDS, CLIENT_NAMES } from "./access-settings.mjs";
+import { CLIENT_IDS, CLIENT_NAMES, supportsClientProtocols } from "./access-settings.mjs";
 import { publicModelCatalog } from "./provider-metadata.mjs";
 import { sourceModels, clientModelExclusion } from "./client-model-plan.mjs";
 import { deploymentModelId, resolveModelCapabilities, deploymentRevision } from "./model-capabilities.mjs";
@@ -13,7 +13,7 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
     if (!summaries.has(api))
       summaries.set(api, {
         model_count: api.models.length,
-        codex_model_count: api.models.filter(model => model.protocols.includes("responses")).length,
+        codex_model_count: api.models.filter(model => supportsClientProtocols(model.protocols, "codex")).length,
         protocols: Object.keys(api.endpoints),
       });
     return summaries.get(api);
@@ -295,7 +295,7 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
             id =>
               binding(id).enabled &&
               binding(id).allowed.includes(item.id) &&
-              (id === "codex" ? item.protocols.includes("responses") : item.protocols.includes("messages"))
+              supportsClientProtocols(item.protocols, id)
           ).map(id => ({
             id,
             name: CLIENT_NAMES[id],

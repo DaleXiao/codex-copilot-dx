@@ -3,6 +3,7 @@ import { deploymentModelId, resolveModelCapabilities } from "./model-capabilitie
 import { claudeModelEntries } from "./claude-models.mjs";
 import { claudeDeploymentId, claudeRouteAliases } from "./clients/claude-models.mjs";
 import { modelDisplayName } from "./model-display.mjs";
+import { supportsClientProtocols } from "./access-settings.mjs";
 
 const endpoints = { codex: ["/responses", "/v1/responses"], claude_app: ["/v1/messages"], claude_code: ["/v1/messages"] };
 export function clientModelExclusion({ client, binding, sourceId, sourceEnabled, model, selected }) {
@@ -12,8 +13,8 @@ export function clientModelExclusion({ client, binding, sourceId, sourceEnabled,
   if (!model) return "model_missing";
   if (["restricted", "hidden"].includes(model.state)) return "source_restricted";
   if (model.kind === "image") return client === "codex" && sourceId === "github" && model.endpoints.includes("images") ? selected ? null : "model_not_selected" : "protocol_unsupported";
-  const protocol = client === "codex" ? "responses" : "messages";
-  if (!model.endpoints.includes(protocol) && !(client === "codex" && sourceId === "github" && model.endpoints.includes("chat"))) return "protocol_unsupported";
+  const compatible = supportsClientProtocols(model.endpoints, client);
+  if (!compatible || client === "codex" && sourceId === "m365" && !model.endpoints.includes("responses")) return "protocol_unsupported";
   return selected ? null : "model_not_selected";
 }
 export function sourceModels(source, client) {
@@ -22,8 +23,9 @@ export function sourceModels(source, client) {
   return models.filter(model => Array.isArray(model?.supported_endpoints) && !isImageModel(model)
     && model.model_picker_enabled !== false && (!model.policy?.state || model.policy.state === "enabled")
     && model.supported_endpoints.some(endpoint => endpoints[client].includes(endpoint)
-      || client === "codex" && source.id === "github" && ["/chat/completions", "/v1/chat/completions"].includes(endpoint)))
-    .map(model => model.protocol_capabilities ? { ...model, capability: model.protocol_capabilities[client === "codex" ? "responses" : "messages"] } : model);
+      || client === "codex" && (source.id === "github" || source.configuredModels === true) && ["/chat/completions", "/v1/chat/completions"].includes(endpoint)))
+    .map(model => model.protocol_capabilities ? { ...model, capability: client === "codex"
+      ? model.protocol_capabilities.responses || model.protocol_capabilities.chat : model.protocol_capabilities.messages } : model);
 }
 
 export function compileClientModels({ client, binding, source, enabled, names = {}, desktopEffortAliases = false }) {

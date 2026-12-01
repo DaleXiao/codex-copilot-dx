@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { sourceTransport } from "../source-transport.mjs";
 import { SOURCE_HTTP_CLIENT, sourceResponseFeedback, cancelSourceResponse } from "../source-response.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
-import { accessError } from "../access-settings.mjs";
+import { accessError, supportsClientProtocols } from "../access-settings.mjs";
 import { publicModelCatalog } from "../provider-metadata.mjs";
 import { uniqueModelEntries } from "../model-catalog.mjs";
 import { claudeModelEntries } from "../claude-models.mjs";
@@ -29,6 +29,7 @@ import { createProviderCooldown, confirmedNetworkFailure } from "../provider-coo
 import { SOURCE_LIMIT_EVIDENCE, sourceLimitFeedback } from "../source-admission.mjs";
 import { upstreamRetryAfter } from "../upstream-headers.mjs";
 import { createClaudeHealthProbes } from "./claude-health-probes.mjs";
+import { responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 
 const paths = { messages: "/v1/messages", responses: "/v1/responses", chat: "/v1/chat/completions", gemini: "/v1beta/models:generateContent" };
 const geminiModelId = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,139}$/.test(id) && !id.includes("..");
@@ -47,7 +48,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   const profiles = Object.fromEntries(Object.keys(paths).map(protocol => [protocol, `api:${config.id}:${createHash("sha256").update(JSON.stringify({
     endpoint: config.endpoints[protocol] ? new URL(config.endpoints[protocol]).href : null, key: config.secret_ref || fingerprint, auth: protocol === "messages" ? config.auth_header : protocol === "gemini" ? "x-goog-api-key" : "bearer",
   })).digest("hex").slice(0, 24)}`]));
-  const profile = profiles.responses;
+  const profile = config.endpoints.responses ? profiles.responses : config.endpoints.chat ? profiles.chat : profiles.responses;
   const admissionAccount = `api:${config.id}:${config.secret_ref || fingerprint}`;
   const admissionRevision = createHash("sha256").update(JSON.stringify(profiles)).digest("hex");
   const modelsUrl = config.base_url.replace(/\/+$/, "") + "/models", geminiModelsUrl = config.endpoints.gemini && new URL(config.endpoints.gemini).href;
@@ -60,7 +61,8 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   const initialization = createAbortAwareSingleflight(), lifetime = new AbortController();
   const healthProbes = createClaudeHealthProbes();
   const retiring = new Set();
-  const registry = { models: { data: catalog.filter(model => model.supported_endpoints.includes(paths.responses)) }, source: "configured", generation };
+  const codexProtocol = model => model?.protocol_capabilities.responses ? "responses" : model?.protocol_capabilities.chat ? "chat" : null;
+  const registry = { models: { data: catalog.filter(codexProtocol) }, source: "configured", generation };
   const getNetwork = async signal => {
     if (closed) throw accessError("ccdx_api_closed", 503);
     if (network && (network.healthy?.() ?? true)) return network;
@@ -263,22 +265,29 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   };
   return {
     id: config.id, name: config.name, client, registry, configuredModels: true, defaultReviewEffort: null,
-    admissionAccount, admissionRevision, profileId: (protocol = "responses") => profiles[protocol] || profile,
-    models: family => catalog.filter(model => model.supported_endpoints.includes(family === "claude" ? paths.messages : family === "gemini" ? paths.gemini : paths.responses))
-      .map(model => ({ ...model, ...modelDisplay(model.id), capability: model.protocol_capabilities[family === "claude" ? "messages" : family === "gemini" ? "gemini" : "responses"] })),
+    admissionAccount, admissionRevision, profileId: protocol => profiles[protocol] || profile,
+    models: family => catalog.flatMap(model => {
+      const protocol = family === "claude" ? "messages" : family === "gemini" ? "gemini" : codexProtocol(model);
+      const capability = model.protocol_capabilities[protocol];
+      return capability ? [{ ...model, ...modelDisplay(model.id), capability }] : [];
+    }),
     catalog: () => catalog,
     health: () => Object.fromEntries(Object.entries(cooldowns).filter(([protocol]) => config.endpoints[protocol]).map(([protocol, cooldown]) => [protocol, cooldown.snapshot()])),
     publicCatalog(allowed = []) { return { source: "configured", checkedAt: config.checked_at || null, upstreamHost: new URL(config.base_url).hostname,
       advertised: catalog.length, models: publicModelCatalog(catalog.map(model => ({ ...model, ...modelDisplay(model.id) })), { maker: model => model.publisher || model.vendor || null,
-        selectable: model => allowed.some(id => model.supported_endpoints.includes(id === "codex" ? paths.responses : paths.messages)),
-        clients: model => allowed.filter(id => model.supported_endpoints.includes(id === "codex" ? paths.responses : paths.messages)) }).map(model => ({ ...model,
-          capability: catalog.find(entry => entry.id === model.id)?.capability, auto_review_efforts: [...(catalog.find(entry => entry.id === model.id)?.protocol_capabilities.responses?.values.reasoning_efforts || [])] })) }; },
+        selectable: model => allowed.some(id => supportsClientProtocols(Object.keys(model.protocol_capabilities), id)),
+        clients: model => allowed.filter(id => supportsClientProtocols(Object.keys(model.protocol_capabilities), id)) }).map(model => {
+          const entry = catalog.find(entry => entry.id === model.id);
+          return { ...model, capability: entry?.capability,
+            auto_review_efforts: [...(entry?.protocol_capabilities[codexProtocol(entry)]?.values.reasoning_efforts || [])] };
+        }) }; },
     async discover({ signal } = {}) {
       const gemini = geminiModelsUrl ? await discoverGemini({ signal }) : [];
       if (geminiModelsUrl && !config.endpoints.responses && !config.endpoints.messages && !config.endpoints.chat) return gemini;
       const models = [], cursors = new Set(), checked_at = new Date().toISOString();let url = modelsUrl, bytes = 0;
+      const catalogProtocol = config.endpoints.responses ? "responses" : config.endpoints.chat ? "chat" : "messages";
       for (let page = 0; page < 25; page++) {
-      const response = await request(url, undefined, { signal }, config.endpoints.responses ? "responses" : "messages");
+      const response = await request(url, undefined, { signal }, catalogProtocol);
       if (!response.ok) {
         await response.body?.cancel();const error = accessError(`ccdx_api_catalog_http_${response.status}`, response.status === 401 || response.status === 403 ? response.status : 502);
         const retry = response.headers.get("retry-after"), delay = /^\d{1,8}$/.test(retry || "") ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
@@ -313,8 +322,18 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       }
       throw accessError("ccdx_api_catalog_limit", 502);
     },
-    selectModel(_body, { upstreamModel }) { selected(upstreamModel, "responses");return { upstreamModel, forceResponses: true }; },
-    route(_body, { upstreamModel, surface }) { return createRoutePlan({ disposition: "relay", origin: config.id, profile, protocol: "openai-responses", model: upstreamModel, surface }); },
+    selectModel(_body, { upstreamModel }) {
+      const protocol = codexProtocol(catalog.find(model => model.id === upstreamModel));
+      if (!protocol) throw accessError("ccdx_api_model_unavailable");
+      return { upstreamModel, forceResponses: protocol === "responses" };
+    },
+    route(body, { upstreamModel, surface, forceResponses }) {
+      const chat = codexProtocol(catalog.find(model => model.id === upstreamModel)) === "chat";
+      if (chat && !forceResponses && surface === "responses" && (responsesBodyUsesCustomTools(body) || body?.tool_choice?.type === "allowed_tools"))
+        throw accessError("ccdx_custom_tools_require_responses");
+      const protocol = chat && !forceResponses && surface === "responses" ? "openai-chat-completions" : "openai-responses";
+      return createRoutePlan({ disposition: "relay", origin: config.id, profile: profiles[chat ? "chat" : "responses"], protocol, model: upstreamModel, surface });
+    },
     applyRequestPolicies() {},
     compatibility: { hasRetry: () => false, selectRetry: async () => null,
       async openResponse(context, upstream, options) {

@@ -248,6 +248,66 @@ function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateConten
   const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
 
+test("a disconnected pre-header gateway attempt gives its single upstream response to the retry",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-reconnect-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  for(const status of [200,429]){
+    let calls=0;
+    const started=Promise.withResolvers(), source=Promise.withResolvers();
+    const f=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+      client:{async chatCompletions(_body,options){
+        calls++;options.onUpstreamStart();started.resolve(options.signal);
+        return source.promise;
+      }}});
+    const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+    const input={sessionId:"reconnect-"+status,labels:{last_step_index:"10"},contents:[{role:"user",parts:[{text:"fixture"}]}]};
+    const old=invoke(f.handler,input,{gateway});
+    const signal=await bounded(started.promise);
+    assert.equal(old.res.headersSent,false);
+    old.res.destroyed=true;old.res.emit("close");
+    assert.equal(signal.aborted,false);
+    const retry=invoke(f.handler,{...input,requestId:"another-network-attempt",labels:{last_step_index:"14"}},{gateway});
+    for(let i=0;i<5;i++)await new Promise(setImmediate);
+    assert.equal(calls,1);
+    source.resolve(status===200?sse("same result"):new Response(null,{status,headers:{"Retry-After":"198"}}));
+    const result=await bounded(retry.done);
+    assert.equal(result.status,status,result.text);
+    if(status===200)assert.match(result.text,/same result/);
+    else assert.equal(result.res.headers["Retry-After"],"198");
+    await bounded(old.done);
+    assert.equal(calls,1);
+  }
+});
+
+test("a new gateway message retires a detached pre-header request and recovers the conversation",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-reconnect-cancel-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const started=Promise.withResolvers();
+  const calls=[];
+  const f=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(body,options){
+      calls.push(body);
+      options.onUpstreamStart();
+      if(calls.length>1)return sse("recovered");
+      started.resolve();
+      return new Promise((_,reject)=>options.signal.addEventListener("abort",()=>reject(options.signal.reason),{once:true}));
+    }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const input={sessionId:"cancel-then-new",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const old=invoke(f.handler,input,{gateway});
+  await bounded(started.promise);
+  old.res.destroyed=true;old.res.emit("close");
+  const next=invoke(f.handler,{...input,contents:[...input.contents,{role:"user",parts:[{text:"new message"}]}]},{gateway});
+  const result=await bounded(next.done);
+  assert.equal(result.status,200,result.text);
+  assert.match(result.text,/recovered/);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].tools,undefined);
+  await bounded(old.done);
+});
+
 test("standalone gateway safely accepts a new message during a serial tool batch", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-antigravity-interrupt-"));
   let store = createAntigravityContinuationStore({ home, env: {} });
@@ -1048,13 +1108,20 @@ test("Copilot sends downstream SSE headers before waiting over a minute for the 
   assert.match((await call.done).text, /"finishReason":"STOP"/);
 });
 
-test("upstream rate rejection keeps HTTP status and Retry-After before SSE headers", async () => {
+test("upstream rate rejection stays an HTTP 429 even after a long wait for headers", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dispatched=Promise.withResolvers(), source=Promise.withResolvers();
   const f = fixture({ client: { async chatCompletions() {
-    return new Response(null, { status: 429, headers: { "Retry-After": "198" } });
+    dispatched.resolve();
+    return source.promise;
   } } });
   const call = invoke(f.handler, body());
   let flushed = false;
   call.res.once("headers-flushed", () => { flushed = true; });
+  await bounded(dispatched.promise);
+  t.mock.timers.tick(61_000);
+  assert.equal(call.res.headersSent,false);
+  source.resolve(new Response(null, { status: 429, headers: { "Retry-After": "198" } }));
   const result = await call.done;
   assert.equal(flushed, false);
   assert.equal(result.status, 429);

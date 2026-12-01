@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createSseKeepalive } from "../src/sse-keepalive.mjs";
 
-function fixture() {
+function fixture(frame) {
   let time = 0;
   let pending;
   let delay;
@@ -10,10 +10,19 @@ function fixture() {
   const res = { headersSent: true, write: value => { writes.push(value); return true; } };
   const abort = new AbortController();
   const clock = { now: () => time, setTimer: (cb, ms) => { pending = cb; delay = ms; return 1; }, clearTimer: () => { pending = null; } };
-  const keepalive = createSseKeepalive({ res, signal: abort.signal, intervalMs: 100, ...clock });
+  const keepalive = createSseKeepalive({ res, signal: abort.signal, intervalMs: 100, frame, ...clock });
   return { res, abort, keepalive, writes, get delay() { return delay; }, get pending() { return pending; },
     advance(ms) { time += ms; const callback = pending; pending = null; callback?.(); } };
 }
+
+test("Gemini can send an empty SSE event between complete result events", () => {
+  const f = fixture("\n\n");
+  f.advance(100);
+  assert.deepEqual(f.writes, ["\n\n"]);
+  f.keepalive.stop();
+  f.advance(100);
+  assert.equal(f.writes.length, 1);
+});
 
 test("SSE heartbeat is idle-only, complete, bounded and stopped on finish/abort", () => {
   const f = fixture();

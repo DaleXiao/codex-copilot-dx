@@ -35,6 +35,27 @@ test("models without efforts keep a plain alias and native Google entries remain
   assert.ok(entry);assert.equal(entry.supportsThinking,false);assert.deepEqual(merged.models.google,native.models.google);assert.deepEqual(native,before);
   assert.equal(antigravityCopilotModels([model("gemini-4-carbon",["low"] )])[0].id,"ccdx-copilot-gemini-4-carbon-low");
 });
+test("reserved identifier limits only hide affected aliases and keep the Google catalog",()=>{
+  const carbon="ccdx-copilot-gemini-4-carbon-high",neon="ccdx-copilot-gemini-4-neon-high";
+  const identifiers=new Map(Array.from({length:100},(_,i)=>[
+    i===5?carbon:`ccdx-copilot-gemini-retired-${i}`,`MODEL_PLACEHOLDER_M${500+i}`,
+  ]));
+  const catalog=[model("gemini-4-carbon",["high"]),model("gemini-4-neon",["high"])];
+  const native={models:{google:{model:"NATIVE"}},defaultAgentModelId:"google"};
+  const omissions=[];
+  const merged=mergeAntigravityModels(native,catalog,null,neon,[],false,identifiers,omissions);
+  assert.deepEqual(merged.models.google,native.models.google);
+  assert.equal(merged.models[carbon].model,"MODEL_PLACEHOLDER_M505");
+  assert.equal(Object.hasOwn(merged.models,neon),false);
+  assert.deepEqual(omissions,[neon]);
+  assert.equal(merged.defaultAgentModelId,"google");
+
+  const collision={models:{google:{model:"MODEL_PLACEHOLDER_M505"}}};
+  const hidden=[];
+  assert.deepEqual(mergeAntigravityModels(collision,catalog,null,null,[],false,identifiers,hidden),collision);
+  assert.deepEqual(hidden,[carbon,neon]);
+  assert.equal(identifiers.get(carbon),"MODEL_PLACEHOLDER_M505");
+});
 test("native menu groups retain selected variant ids and the preferred default effort",()=>{
   const base="ccdx-copilot-gemini-4-hydrogen",preferred=base+"-xhigh";
   for(const hasNativeGroup of [false,true]){

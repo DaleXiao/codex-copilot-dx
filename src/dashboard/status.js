@@ -473,6 +473,8 @@
         for (const [key, value] of [["request_id", request.request_id || "—"], ["http_status", number(request.http_status)], ["attempts", number(request.upstream_attempts)], ["model_outcome", globalThis.ccdxLanguage?.format(outcome.toLowerCase()) || outcome],
           ["time", Number.isFinite(at) ? time(at, { date: true }) : "—"],
           ["client", request.application ? phrase(`flow_app_${request.application}`) : phrase("unknown")],
+          ...(request.request_host ? [["request_host", request.request_host === "t3_code" ? "T3 Code" : "Claude Code"]] : []),
+          ...(request.execution_engine ? [["execution_engine", phrase(`flow_app_${request.execution_engine}`)]] : []),
           ...(Number.isFinite(request.timings_ms?.finished) ? [["request_total_time", requestTime(request.timings_ms.finished)]] : []),
           ["source", String(sourceLabel(request.provider) || "—")], ["input_tokens", number(context.input_tokens)],
           ...(Number.isSafeInteger(queue?.wait_ms) && queue.wait_ms > 0 ? [["body_queue_wait", phrase("body_queue_detail", {

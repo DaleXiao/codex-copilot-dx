@@ -151,7 +151,13 @@
         const timeline = failure.timeline;
         const attempt = (failure.attempt_timings || timeline?.attempts)?.at(-1);
         const seconds = retryAfterSeconds(failure);
-        const cause = failure.route === "messages_count_tokens" && [404, 405, 501].includes(failure.http_status) ? "issue_count_unavailable"
+        const code = failure.code || "";
+        const continuationIssue = code === "ccdx_antigravity_continuation_outcome_unknown" ? "issue_antigravity_outcome_unknown"
+          : /^ccdx_antigravity_(?:tool_batch_(?:conflict|issued_step|issued_call|advanced|history_changed|ambiguous|result_changed|delivery_changed)|continuation_tool_result_conflict|ambiguous_tool_result|incomplete_tool_turn)$/.test(code)
+            ? "issue_antigravity_tool_conflict"
+            : code === "ccdx_antigravity_continuation_tool_origin" || code === "ccdx_antigravity_thought_signature"
+              ? "issue_antigravity_tool_origin" : null;
+        const cause = continuationIssue || (failure.route === "messages_count_tokens" && [404, 405, 501].includes(failure.http_status) ? "issue_count_unavailable"
           : ["credit_balance_exhausted", "insufficient_quota", "quota_exceeded"].includes(failure.upstream_code) ? "issue_source_quota"
             : ["rate_limit_exceeded", "rate_limit_error"].includes(failure.upstream_code) ? "issue_source_rate"
               : ["context_length_exceeded", "context_window_exceeded"].includes(failure.upstream_code) ? "issue_context_limit"
@@ -159,10 +165,10 @@
           : ["rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "http_429"].includes(failure.code) ? "issue_source_limit"
             : /^m365_catalog_http_/.test(failure.code || "") ? "issue_catalog_unavailable"
               : failure.reason === "ccdx_model_not_selected" ? "issue_model_not_selected"
-                : failure.http_status === 429 && failure.origin === "upstream_http" ? "issue_source_rate"
+                : failure.http_status === 429 && (failure.origin === "upstream_http" || code === "ccdx_source_limited") ? "issue_source_rate"
                   : failure.http_status === 504 && failure.code === "upstream_timeout"
                     ? Number.isFinite(attempt?.body_sent_ms) && attempt.headers_ms === null ? "issue_after_send_timeout" : "issue_upstream_timeout"
-                  : failure.http_status === 401 || failure.http_status === 403 ? "issue_access_denied" : "issue_request_failed";
+                  : failure.http_status === 401 || failure.http_status === 403 ? "issue_access_denied" : "issue_request_failed");
         const at = failure.at ? time(failure.at, { date: true }) : phrase("unknown_time");
         const app = failure.application || timeline?.application;
         const row = tableRow([at, "", notModelRequest ? "" : failure.model || "", ""]);

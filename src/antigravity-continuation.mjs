@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
-import { durableToolKeys, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
+import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { copilotGatewayHistory } from "./antigravity-history.mjs";
+import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./antigravity-tool-ids.mjs";
+import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 
 const canonical = value => JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item) && !JSON.isRawJSON(item)
@@ -11,7 +13,7 @@ const blockers = ["sent", "unknown", "recovery", "tool_wait"];
 const replay = () => continuationError("already_sent", "This Antigravity request was already submitted. Check continuation recovery in CCDX before retrying.");
 const unresolved = id => continuationError("outcome_unknown", "Antigravity has an unfinished turn. In CCDX choose Continue from confirmed progress"
   + (id ? " (" + id.slice(0, 8) + ")" : "") + ", then send a new message here.");
-const newMessage = item => item?.role === "user" && item.parts?.length
+export const isAntigravityUserText = item => item?.role === "user" && Array.isArray(item.parts) && item.parts.length
   && item.parts.every(part => typeof part?.text === "string" && Object.keys(part).length === 1)
   && item.parts.some(part => part.text.trim());
 
@@ -54,8 +56,13 @@ export function createAntigravityContinuation(store) {
   const active = new Set();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
   const index = (name, value) => store.fingerprint(name, value);
+  const toolKey = ids => index("call-ids", JSON.stringify([...ids].sort()));
+  const readToolProof = (db, key) => {
+    const row = db.get("tools", key);
+    return row?.state === "verified" ? row.value : null;
+  };
 
-  function prepare(scope, owner, request, aliases = []) {
+  function prepare(scope, owner, request, aliases = [], allowInterruption = false) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
     const { contents, boundaries } = copilotGatewayHistory(raw);
@@ -88,7 +95,7 @@ export function createAntigravityContinuation(store) {
       ...(waiting && !waiting.value.canonical ? [waiting.value.checkpoint] : []),
     ]);
     function positions(from, through, proof) {
-      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through };
+      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through, parallel: proof.parallel };
       if (!proof.canonical && legacyPrefixes.get(through) === proof.fingerprint)
         return { from: boundaries[from], through: boundaries[through] };
       return null;
@@ -98,45 +105,82 @@ export function createAntigravityContinuation(store) {
       if (extra) cuts.push(extra);
       if (!cuts.length) return contents;
       const projected = contents.slice();
-      for (const cut of cuts.reverse()) projected.splice(cut.from, cut.through - cut.from);
+      for (const cut of cuts.reverse()) {
+        projected.splice(cut.from, cut.through - cut.from, ...projectParallelToolResults(contents, cut.from, cut.parallel));
+      }
       return projected;
     };
+    const recoveryRequest = cut => ({ ...request, contents: project(cut), tools: [],
+      toolConfig: { functionCallingConfig: { mode: "NONE" } } });
+    const through = contents.length - 1;
+    const boundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
+    const userInterrupted = boundary !== undefined && through >= boundary && isAntigravityUserText(contents[through]);
+    const recoveryCut = from => ({ from, through, fingerprint: historyDigest(contents, through), canonical: true });
     let recovering, value = { ...request, contents };
+    let parallelProof, parallelParts;
+    const parallel = userInterrupted && (waiting?.state === "recovery" || waiting?.state === "tool_wait" && allowInterruption)
+      && waiting.value.ids?.length && store.view(scope, owner, db => {
+        if (db.get("batch", waiting.id)) return null;
+        return inspectParallelInterruption(contents, boundary, through, readToolProof(db, toolKey(waiting.value.ids)),
+          { allowComplete: waiting.state === "recovery" });
+      });
+    if (parallel) {
+      const cut = recoveryCut(boundary);
+      if (parallel.plan) cut.parallel = parallel.plan;
+      recovering = { id: waiting.id, cut, keep: 0 };
+      value = recoveryRequest(cut);
+      if (parallel.proof) {
+        parallelProof = parallel.proof;
+        parallelParts = value.contents.at(-3).parts;
+      }
+    }
     if (waiting?.state === "recovery") {
-      const boundary = positions(0, waiting.value.checkpoint, waiting.value)?.through;
-      if (boundary === undefined || contents.length <= boundary || !newMessage(contents.at(-1))) throw unresolved(waiting.id);
-      const known = batch?.results.length || 0;
-      const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
-      const from = boundary + keep * 2, through = contents.length - 1;
-      const cut = { from, through, fingerprint: historyDigest(contents, through), canonical: true };
-      recovering = { id: waiting.id, cut, keep };
-      value = { ...request, contents: project(cut), tools: [],
-        toolConfig: { functionCallingConfig: { mode: "NONE" } } };
+      if (!userInterrupted) throw unresolved(waiting.id);
+      if (!recovering) {
+        const known = batch?.results.length || 0;
+        const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
+        const cut = recoveryCut(boundary + keep * 2);
+        recovering = { id: waiting.id, cut, keep };
+        value = recoveryRequest(cut);
+      }
     } else {
       if (waiting && waiting.state !== "tool_wait") throw unresolved(waiting.id);
-      if (rewrites.length) value.contents = project();
+      if (!recovering && rewrites.length) value.contents = project();
     }
 
-    const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set();
-    const waitingParts = waiting?.state === "tool_wait" && contents[positions(0, waiting.value.checkpoint, waiting.value)?.through]?.parts;
+    let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
+    const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
+    const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
     let finished = false, holdsToolResults = false;
     function verifyTools(parts, verifiedBatch = false) {
       if (inspected.has(parts)) return inspected.get(parts);
       const calls = parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
       const match = store.view(scope, owner, db => {
         if (!calls.length) return null;
-        const keys = durableToolKeys(calls);
-        const exact = keys.ids && db.get("tools", index("call-ids", keys.ids));
-        const explicit = keys.ids ? [] : calls.filter(call => typeof call.id === "string" && call.id).map(call => index("issued-call", call.id));
-        const refs = new Set([...db.getMany("issued", explicit).values()].map(row => row.value.ref).filter(Boolean));
-        const indexed = refs.size === 1 && db.get("tools", refs.values().next().value)?.value;
-        const waitingProof = !keys.ids && parts === waitingParts && db.get("tools", index("call-ids", JSON.stringify([...waiting.value.ids].sort())))?.value;
-        const payload = !exact && !keys.ids && keys.payload && db.get("tool-index", index("call-payload", keys.payload));
-        const proof = exact?.value || indexed || (matchDurableToolTurn(waitingProof, calls) ? waitingProof : null)
-          || payload?.value?.ref && db.get("tools", payload.value.ref)?.value;
+        const ids = durableToolIds(calls);
+        let proof;
+        if (parts === parallelParts) proof = parallelProof;
+        else if (ids) proof = readToolProof(db, index("call-ids", ids));
+        else {
+          const explicit = calls.filter(call => typeof call.id === "string" && call.id).map(call => index("issued-call", call.id));
+          const refs = new Set([...db.getMany("issued", explicit).values()].map(row => row.value.ref).filter(Boolean));
+          if (refs.size === 1) proof = readToolProof(db, refs.values().next().value);
+          if (!proof && parts === waitingParts) {
+            const waitingProof = readToolProof(db, toolKey(waiting.value.ids));
+            if (matchDurableToolTurn(waitingProof, calls)) proof = waitingProof;
+          }
+          if (!proof) {
+            const payloads = durableToolPayloads(calls);
+            const ref = payloads && db.get("tool-index", index("call-payload", payloads))?.value?.ref;
+            if (ref) proof = readToolProof(db, ref);
+          }
+        }
         const tools = matchDurableToolTurn(proof, calls);
         if (tools) {
-          for (const call of proof.issued) verifiedCalls.add(call.id);
+          for (const call of proof.issued) {
+            verifiedCalls.add(call.id);
+            if (call.sourceId) sourceIds.set(call.id, call.sourceId);
+          }
           if (proof.value) reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
         }
         if (!tools && verifiedBatch) for (const call of calls) verifiedCalls.add(call.id);
@@ -149,50 +193,77 @@ export function createAntigravityContinuation(store) {
     return {
       id, request: value, recovering, verifyTools, legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
       anchor: { start: value.contents.length, prefix: value.contents === contents ? digest : historyDigest(value.contents), canonical: true },
+      interruptSerialBatch({ fromItem, ...decision }) {
+        if (!interruptionHistory || decision.id !== waiting.id) throw unresolved(waiting?.id);
+        const history = interruptionHistory.contents;
+        const from = history.indexOf(fromItem), through = history.length - 1;
+        if (from < 0 || from > through || !isAntigravityUserText(history[through])) throw unresolved(waiting.id);
+        const cut = { from, through, fingerprint: historyDigest(history, through), canonical: true };
+        this.recovering = recovering = { ...decision, cut };
+        return interruptionHistory.recoveryRequest(cut);
+      },
+      releaseHistory() {
+        interruptionHistory = this.legacyHistory = null;
+      },
       recoveryCode() { return !finished && active.has(id) ? id.slice(0, 8) : null; },
+      waitingRecoveryCode: waiting?.state === "tool_wait" && boundary !== undefined ? waiting.id.slice(0, 8) : null,
       attachReasoning(chat) {
-        if (!reasoning.size) return chat;
-        return { ...chat, messages: chat.messages.map(message => {
+        if (!reasoning.size && !sourceIds.size) return chat;
+        const messages = reasoning.size ? chat.messages.map(message => {
           if (message.role !== "assistant" || !message.tool_calls?.length || message.reasoning_opaque) return message;
           const value = reasoning.get(JSON.stringify(message.tool_calls.map(call => call.id).sort()));
           return value ? { ...message, reasoning_opaque: value } : message;
-        }) };
+        }) : chat.messages;
+        return { ...chat, messages: restoreAntigravityToolIds(messages, sourceIds) };
       },
       begin(chat, claim) {
-        const submitted = [];
-        for (let position = chat.messages.length - 1; position >= 0 && chat.messages[position].role === "tool"; position--) {
+        const results = new Map(), waitingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
+        let trailing = true;
+        for (let position = chat.messages.length - 1; position >= 0; position--) {
           const message = chat.messages[position];
-          submitted.push({ id: index("submitted-call", message.tool_call_id), verified: verifiedCalls.has(message.tool_call_id),
-            digest: index("tool-result", canonical(parseAntigravityJSON(message.content))) });
+          if (message.role !== "tool") { trailing = false;continue; }
+          const call = message.tool_call_id;
+          if (!verifiedCalls.has(call))
+            throw continuationError("tool_origin", "CCDX could not verify that this tool was issued by the selected Antigravity conversation.");
+          if (results.has(call))
+            throw continuationError("tool_result_conflict", "Antigravity reported the same tool result more than once in its history.");
+          results.set(call, { id: index("submitted-call", call), content: message.content, trailing });
         }
-        let idless = false;
+        let idless = false, submitted = [];
         store.change(scope, owner, db => {
           const previous = priorAttempt(db);
           if (previous) throw replay();
           const latest = db.list("attempt", blockers).at(-1);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) throw unresolved(latest?.id);
-          const previousResults = db.getMany("submitted", submitted.map(result => result.id));
-          for (const result of submitted) {
-            if (!result.verified)
-              throw continuationError("tool_origin", "CCDX could not verify that this tool was issued by the selected Antigravity conversation.");
-            const prior = previousResults.get(result.id);
+          const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
+          for (const [call, result] of results) {
+            const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
+            if (!prior && !fresh) continue;
+            const digest = index("tool-result", canonical(parseAntigravityJSON(result.content)));
             if (prior) {
-              if (prior.value.digest === result.digest) throw replay();
-              throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
-            }
+              if (prior.value.digest !== digest)
+                throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
+              if (result.trailing) throw replay();
+            } else submitted.push({ id: result.id, digest });
           }
-          if (latest?.state === "tool_wait") {
-            const ids = new Set(chat.messages.filter(message => message.role === "tool").map(message => message.tool_call_id));
-            if (!latest.value.ids.every(call => ids.has(call))) throw unresolved(latest.id);
-          }
+          if (!recovering && ![...waitingIds].every(call => results.has(call))) throw unresolved(latest?.id);
           if (latest) {
             db.put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
             if (recovering) {
+              if (latest.value.ids?.some(id => !results.has(id))) {
+                const key = toolKey(latest.value.ids);
+                if (readToolProof(db, key)) db.put("tools", key, "abandoned", {});
+              }
+              if (parallelProof) db.put("tools", toolKey(parallelProof.issued.map(call => call.id)), "verified", parallelProof);
               const batch = db.get("batch", latest.id);
+              if (recovering.commitProofs && batch?.state !== "pending") throw unresolved(latest.id);
               if (batch?.state === "pending") {
                 const retained = recovering.keep;
+                // Fence a concurrent tool delivery in the same transaction that retires the batch.
+                recovering.commitProofs?.(batch.value);
                 db.put("batch", latest.id, retained ? "submitted" : "abandoned", {
-                  ...batch.value, calls: null, members: batch.value.members.slice(0, retained), reasoning: null,
+                  ...batch.value, calls: null, members: batch.value.members.slice(0, retained),
+                  reasoning: retained === batch.value.members.length ? batch.value.reasoning : null,
                 });
               }
               if (recovering.cut.through > recovering.cut.from) db.put("rewrite", id, "verified", recovering.cut);
@@ -208,31 +279,43 @@ export function createAntigravityContinuation(store) {
         return idless;
       },
       finish(calls, opaque, stage) {
-        const proof = calls.length ? durableToolTurn(calls, opaque) : null;
-        if (calls.length && !proof) throw continuationError("evidence", "Antigravity could not record the complete outbound tool call.");
+        if (calls.length > 256 || calls.some(call => typeof call.id !== "string" || !call.id || call.id.length > 256))
+          throw continuationError("evidence", "Antigravity could not record the complete outbound tool call.");
+        let issued = calls;
         const next = store.change(scope, owner, db => {
           const attempt = db.get("attempt", id);
           if (attempt?.state !== "sent") throw unresolved();
-          const keys = calls.length ? durableToolKeys(calls) : null;
-          if (proof) {
-            const key = index("call-ids", keys.ids), old = db.get("tools", key);
-            if (old) throw continuationError("tool_already_issued", "The model reused an Antigravity tool call that was already issued.");
+          let issuedOpaque = opaque;
+          if (calls.length) {
+            const indices = calls.map(call => index("issued-call", call.id));
+            const recorded = db.getMany("issued", indices);
+            const taken = recorded.size ? calls.filter((_, n) => recorded.has(indices[n])).map(call => call.id) : [];
+            const normalized = distinguishAntigravityToolIds(calls, taken, opaque);
+            issued = normalized.calls;
+            issuedOpaque = normalized.opaque;
+            const proof = durableToolTurn(issued, issuedOpaque);
+            if (!proof) throw continuationError("evidence", "Antigravity could not record the complete outbound tool call.");
+            for (const member of proof.issued) {
+              if (normalized.sourceIds?.has(member.id)) member.sourceId = normalized.sourceIds.get(member.id);
+            }
+            const key = index("call-ids", JSON.stringify(proof.issued.map(call => call.id)));
             const issuedKeys = proof.issued.map(call => index("issued-call", call.id));
-            if (db.getMany("issued", issuedKeys).size)
+            if (normalized.sourceIds && db.getMany("issued", [...normalized.sourceIds.keys()].map(alias => index("issued-call", alias))).size)
               throw continuationError("tool_already_issued", "The model reused an Antigravity tool call ID.");
             for (const issued of issuedKeys) {
               db.put("issued", issued, "verified", { ref: key });
             }
             db.put("tools", key, "verified", proof);
-            const payload = index("call-payload", keys.payload);
+            const payload = index("call-payload", JSON.stringify(proof.issued.map(call => call.payload).sort()));
             const previous = db.get("tool-index", payload);
             db.put("tool-index", payload, "verified", { ref: previous && previous.value.ref !== key ? null : key });
           }
-          const next = stage?.(db, id);
+          const next = stage?.(db, id, issued, issuedOpaque);
           db.put("attempt", id, calls.length ? "tool_wait" : "complete",
-            { ...attempt.value, ...(calls.length ? { ids: calls.map(call => call.id) } : {}) });
+            { ...attempt.value, ...(calls.length ? { ids: issued.map(call => call.id) } : {}) });
           return next;
         });
+        if (issued !== calls) issued.forEach((call, n) => { if (call !== calls[n]) calls[n].id = call.id; });
         finished = true;
         return next;
       },

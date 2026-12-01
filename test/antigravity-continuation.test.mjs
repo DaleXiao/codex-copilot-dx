@@ -168,3 +168,109 @@ test("a completed serial batch can be restored after 26 batches, compaction, and
   assert.throws(() => convert(changed,batches.resume({},scope,changed.request,owner)),
     { code:"ccdx_antigravity_continuation_tool_origin" });
 });
+
+test("a new message cannot retire a serial batch if another request just delivered its next call", t => {
+  const { open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope", launch = {};
+  const storage = open(), engine = createAntigravityContinuation(storage), batches = createAntigravityToolBatches(storage);
+  const start = user("start");
+  const calls = ["a","b"].map((id, index) => ({ id, name: "lookup", args: { index } }));
+  const first = engine.prepare(scope, owner, { contents: [start] });
+  first.begin({ messages: [] });
+  first.finish(calls, undefined, (db, id) => batches.stage(launch, scope, first.anchor, calls, undefined, { records:db, id }));
+  first.end();
+
+  const recorded = [start, { role: "model", parts: [{ functionCall: calls[0] }] },
+    { role: "user", parts: [{ functionResponse: { name: "lookup", response: {} } }] }];
+  const request = { contents: [...recorded, user("new request")] };
+  const interruption = engine.prepare(scope, owner, request);
+  const decision = batches.resume(launch, scope, interruption.request, owner, undefined, interruption.legacyHistory, true).interruption;
+  interruption.interruptSerialBatch(decision);
+  const next = batches.resume(launch, scope, { contents: recorded }, owner);
+  assert.equal(next.call.id, "b");
+  next.claim();
+  assert.throws(() => interruption.begin({ messages: [] }), { code: "ccdx_antigravity_tool_batch_delivery_changed" });
+  assert.equal(engine.recoveryRows(owner)[0].id, first.id);
+
+  const fresh = engine.prepare(scope, owner, request);
+  const retry = batches.resume(launch, scope, fresh.request, owner, undefined, fresh.legacyHistory, true).interruption;
+  assert.equal(retry.toolMayHaveRun, true);
+  fresh.interruptSerialBatch(retry);
+  fresh.begin({ messages: [] });
+  fresh.finish([]);
+  fresh.end();
+  assert.deepEqual(engine.recoveryRows(owner), []);
+});
+
+test("parallel tool interruption and historical result receipts remain safe after reopening", t => {
+  const { open } = fixture(t), owner = "fixture-owner";
+  let storage = open(), engine = createAntigravityContinuation(storage);
+  const start = user("start");
+  const calls = ["a","b"].map((id, index) => ({ id, name: "lookup_" + id, args: { index } }));
+  const issued = { role: "model", parts: calls.map(functionCall => ({ functionCall })) };
+  const prepare = (scope, contents) => engine.prepare(scope, owner, { contents }, [], true);
+  const convert = context => antigravityToChat(context.request, {
+    model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+  }).chat;
+  for (const scope of ["interrupt", "partial", "complete"]) {
+    const first = prepare(scope, [start]);
+    first.begin(convert(first));
+    first.finish(calls);
+    first.end();
+  }
+  storage.close();
+  storage = open();
+  engine = createAntigravityContinuation(storage);
+
+  const forged = structuredClone(issued);
+  forged.parts[0].functionCall.args.index = 3;
+  assert.throws(() => convert(prepare("interrupt", [start, forged, user("new message")])),
+    { code: "ccdx_antigravity_continuation_tool_origin" });
+
+  const interrupted = prepare("interrupt", [start, issued, user("new message")]);
+  assert.deepEqual(interrupted.request.contents, [start, user("new message")]);
+  assert.equal(interrupted.request.toolConfig.functionCallingConfig.mode, "NONE");
+  interrupted.begin(convert(interrupted));
+  interrupted.finish([]);
+  interrupted.end();
+  assert.throws(() => prepare("interrupt", [start, issued, user("new message")]),
+    { code: "ccdx_antigravity_continuation_already_sent" });
+
+  const results = { role: "user", parts: calls.map(({ id, name }) => ({ functionResponse: { id, name, response: { ok: true } } })) };
+  const partialResult = { role: "user", parts: [{ functionResponse: { name: calls[0].name, response: { ok: true } } }] };
+  const partialHistory = [start, issued, partialResult, user("interrupt with one result")];
+  const partial = prepare("partial", partialHistory);
+  assert.equal(partial.request.toolConfig.functionCallingConfig.mode, "NONE");
+  const partialChat = convert(partial);
+  assert.deepEqual(partialChat.messages.filter(message => message.role === "tool").map(message => message.tool_call_id), [calls[0].id]);
+  partial.begin(partialChat);
+  partial.finish([]);
+  partial.end();
+
+  const complete = prepare("complete", [start, issued, results, user("use the results")]);
+  complete.begin(convert(complete));
+  complete.finish([]);
+  complete.end();
+  storage.close();
+  storage = open();
+  engine = createAntigravityContinuation(storage);
+
+  const after = [{ role: "model", parts: [{ text: "done" }] }, user("continue")];
+  const late = [...partialHistory.slice(0, 2), results, partialHistory.at(-1), ...after];
+  assert.throws(() => convert(prepare("partial", late)), { code: "ccdx_antigravity_continuation_tool_origin" });
+  const nextPartial = prepare("partial", [...partialHistory, ...after]);
+  const nextPartialChat = convert(nextPartial);
+  assert.deepEqual(nextPartialChat.messages.filter(message => message.role === "tool").map(message => message.tool_call_id), [calls[0].id]);
+  nextPartial.begin(nextPartialChat);
+  nextPartial.finish([]);
+  nextPartial.end();
+
+  const prior = [start, issued, results, user("use the results"), { role: "model", parts: [{ text: "done" }] }];
+  const changed = structuredClone(prior);
+  changed[2].parts[0].functionResponse.response.ok = false;
+  const tampered = prepare("complete", [...changed, user("continue")]);
+  assert.throws(() => tampered.begin(convert(tampered)), { code: "ccdx_antigravity_continuation_tool_result_conflict" });
+  const next = prepare("complete", [...prior, user("continue")]);
+  next.begin(convert(next));
+  next.finish([]);
+  next.end();
+});

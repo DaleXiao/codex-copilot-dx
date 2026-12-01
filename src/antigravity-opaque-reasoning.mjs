@@ -80,12 +80,12 @@ export function matchDurableToolTurn(proof, calls) {
   return fingerprints.every(Boolean) ? matchWithoutIds(calls, fingerprints, proof.issued) : null;
 }
 
-export function durableToolKeys(calls) {
+export const durableToolIds = calls => calls.every(call => typeof call.id === "string" && call.id)
+  ? JSON.stringify(calls.map(call => call.id).sort()) : null;
+
+export function durableToolPayloads(calls) {
   const fingerprints = calls.map(payloadFingerprint);
-  return {
-    ids: calls.every(call => typeof call.id === "string" && call.id) ? JSON.stringify(calls.map(call => call.id).sort()) : null,
-    payload: fingerprints.every(Boolean) ? JSON.stringify(fingerprints.sort()) : null,
-  };
+  return fingerprints.every(Boolean) ? JSON.stringify(fingerprints.sort()) : null;
 }
 
 export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
@@ -108,13 +108,15 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
   };
   return {
     hasToolTurns: () => entries.size > 0,
-    attach(scope, body) {
+    attach(scope, body, approvesIds) {
       if (!entries.size) return body;
       const time = now();
       let messages;
       for (const [index, message] of body.messages.entries()) {
         if (message.role !== "assistant" || Object.hasOwn(message, "reasoning_opaque") || !message.tool_calls?.length) continue;
-        const key = keyFor(scope, message.tool_calls.map(call => call.id));
+        const ids = message.tool_calls.map(call => call.id);
+        if (!approvesIds(ids)) continue;
+        const key = keyFor(scope, ids);
         const entry = entries.get(key);
         if (!entry?.value) continue;
         if (entry.expires <= time) { remove(key);continue; }

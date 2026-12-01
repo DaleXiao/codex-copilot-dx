@@ -26,7 +26,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, closed = false, prunedAt = null;
+  let db, key, findRecord, closed = false, prunedAt = null;
+  const recordQueries = new Map();
+  const recentProofs = new Map();
 
   function open() {
     if (closed) throw unavailable();
@@ -85,6 +87,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         END;
         COMMIT;
       `);
+      findRecord = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?");
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -95,12 +98,23 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     catch (error) { throw isContinuationError(error) || Number.isInteger(error?.statusCode) ? error : unavailable(); }
   };
   const hash = (label, value) => createHmac("sha256", key).update(label).update("\0").update(value).digest("hex");
-  const read = row => row && { id: row.id, state: row.state, value: parseAntigravityJSON(openContextCompaction(row.body, {
-    key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, row.state]), maxBytes: MAX_RECORD_BYTES,
-  })) };
+  function read(row) {
+    if (!row) return row;
+    const binding = JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, row.state]);
+    // SQLite still supplies the current row on every check. Only small proof
+    // records with identical authenticated ciphertext can reuse a decode.
+    const cacheable = (row.kind === "tools" || row.kind === "submitted") && row.body.length <= 2048;
+    const cached = cacheable ? recentProofs.get(binding) : undefined;
+    if (cached?.body === row.body) return { id: row.id, state: row.state, value: cached.value };
+    const value = parseAntigravityJSON(openContextCompaction(row.body, { key, scope: binding, maxBytes: MAX_RECORD_BYTES }));
+    if (cacheable) {
+      if (recentProofs.size >= 512) recentProofs.delete(recentProofs.keys().next().value);
+      recentProofs.set(binding, { body: row.body, value });
+    }
+    return { id: row.id, state: row.state, value };
+  }
   const ownerId = owner => hash("owner", owner);
   const scopeId = scope => hash("scope", scope);
-  const find = (scope, kind, id) => db.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?").get(scope, kind, id);
 
   function transaction(fn) {
     db.exec("BEGIN IMMEDIATE");
@@ -117,13 +131,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   function scoped(scope, owner) {
     const id = scopeId(scope);
     return {
-      get(kind, record) { return read(find(id, kind, record)); },
+      get(kind, record) { return read(findRecord.get(id, kind, record)); },
       getMany(kind, records) {
         const keys = [...new Set(records)], matches = new Map();
         for (let i = 0; i < keys.length; i += 80) {
           const batch = keys.slice(i, i + 80);
-          const rows = db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND id IN (${batch.map(() => "?").join(",")})`)
-            .all(id, kind, ...batch);
+          let query = recordQueries.get(batch.length);
+          if (!query) {
+            query = db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND id IN (${batch.map(() => "?").join(",")})`);
+            recordQueries.set(batch.length, query);
+          }
+          const rows = query.all(id, kind, ...batch);
           for (const row of rows) matches.set(row.id, read(row));
         }
         return matches;
@@ -206,6 +224,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
       }));
     },
-    close() { closed = true;db?.close();db = undefined;key = undefined; },
+    close() { closed = true;db?.close();db = undefined;key = undefined;findRecord = undefined;recordQueries.clear();recentProofs.clear(); },
   };
 }

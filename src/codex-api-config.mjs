@@ -4,9 +4,10 @@ import { codexTomlStatements, parseCodexToml, validateManagedConfigEdit } from "
 import { codexPaths } from "./codex-paths.mjs";
 import { accessSettingsPath, accessError } from "./access-settings.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
-import { atomicWriteFilePairSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { hasInitialCodexModel, INITIAL_CODEX_EFFORT, INITIAL_CODEX_MODEL } from "./models.mjs";
+import { CODEX_OWNER_LIMIT, CODEX_ROUTE_CONFIG_FIELDS, commitCodexConfigTransaction, hasCodexConfigTransaction,
+  recoverCodexConfigTransaction } from "./codex-config-transaction.mjs";
 
 const ID = "ccdx_gateway";
 function retainsCodexSignIn(config, directory, env) {
@@ -29,8 +30,9 @@ function validateOwner(owner) {
 export function codexBaseUrlManaged(options = {}) {
   if (options.filePath && path.resolve(options.filePath) !== codexPaths(options).config) return false;
   const journal = path.join(path.dirname(accessSettingsPath(options)), "codex-gateway-owner.json");
+  if (hasCodexConfigTransaction(journal)) return true;
   try {
-    const owner = JSON.parse(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: 16384 }));validateOwner(owner);
+    const owner = JSON.parse(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT }));validateOwner(owner);
     return owner?.version === 2 && Object.hasOwn(owner, "base");
   } catch (error) { if (error.code === "ENOENT") return false;throw accessError("ccdx_codex_config_invalid", 409); }
 }
@@ -77,15 +79,19 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
       || !native && !/^[a-f0-9]{64}$/.test(apiKey)) throw accessError("ccdx_codex_config_invalid");
   }
   const file = codexPaths(options).config, journal = path.join(path.dirname(accessSettingsPath(options)), "codex-gateway-owner.json");
-  if (restore && !fs.existsSync(journal)) return { state: "unchanged" };
+  const interrupted = hasCodexConfigTransaction(journal);
+  if (restore && !interrupted && !fs.existsSync(journal)) return { state: "unchanged" };
+  const lockOptions = interrupted ? { staleMs: 1000, timeoutMs: 1500 } : undefined;
   fs.mkdirSync(path.dirname(journal), { recursive: true, mode: 0o700 });fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   return withFileLockSync(`${file}.ccdx.lock`, () => withFileLockSync(`${journal}.lock`, () => {
-    let content = "", owner = null, newConfig = false;
+    if (!recoverCodexConfigTransaction(file, journal)) return { state: "preserved" };
+    let content = "", owner = null, ownerText = null, newConfig = false;
     try { content = readBoundedFileSync(file, { encoding: "utf8", maxBytes: 1024 * 1024 }); } catch (error) {
       if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409);
       newConfig = true;
     }
-    try { owner = JSON.parse(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: 16384 })); } catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409); }
+    try { ownerText = readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT });owner = JSON.parse(ownerText); }
+    catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409); }
     let config;try { config = parseCodexToml(content); } catch { throw accessError("ccdx_codex_config_invalid", 409); }
     validateOwner(owner);
     const table = codexTomlStatements(content).find(item => item.kind === "table"), firstTable = table ? content.lastIndexOf("\n", table.start - 1) + 1 : -1;
@@ -141,11 +147,16 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
         ...(modelEdited || !model && owner?.model !== undefined ? { model: owner.model, beforeModel: owner.beforeModel }
           : model ? { model, beforeModel: owner && Object.hasOwn(owner, "beforeModel") ? owner.beforeModel : rootDeclaration(head, "model")?.text || null } : {}) };
     }
-    try { validateManagedConfigEdit(config, next, [["model"], ["model_reasoning_effort"], ["model_provider"], ["model_providers", ID], ["openai_base_url"]]); }
+    try { validateManagedConfigEdit(config, next, CODEX_ROUTE_CONFIG_FIELDS); }
     catch { throw accessError("ccdx_codex_config_invalid", 409); }
     const undoCache = native && !restore ? retireQualifiedCache(nativeModels, options) : () => {};
-    try { if (next !== content || JSON.stringify(nextOwner) !== JSON.stringify(owner)) atomicWriteFilePairSync(file, next, journal, nextOwner ? JSON.stringify(nextOwner) + "\n" : null, { mode: 0o600 }); }
+    try {
+      if ((next !== content || JSON.stringify(nextOwner) !== JSON.stringify(owner))
+        && !commitCodexConfigTransaction(file, journal, newConfig ? null : content, next, ownerText, nextOwner ? JSON.stringify(nextOwner) + "\n" : null)) {
+        undoCache();return { state: "preserved" };
+      }
+    }
     catch (error) { undoCache();throw error; }
     return { state: modelEdited ? "preserved" : "configured", changed: next !== content };
-  }));
+  }, lockOptions), lockOptions);
 }

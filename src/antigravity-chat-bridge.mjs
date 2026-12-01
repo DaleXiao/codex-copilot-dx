@@ -14,8 +14,6 @@ const schemaChildren = new Set(["items", "additionalProperties", "not", "if", "t
 const schemaMaps = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
 const schemaLists = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 const chatPartFields = new Set(["text", "thought", "inlineData", "inline_data", "functionCall", "functionResponse"]);
-const signedFunctionPart = part => part?.functionCall && (part.thoughtSignature || part.thought_signature);
-const hasSignedFunction = parts => parts.length === 1 ? signedFunctionPart(parts[0]) : parts.some(signedFunctionPart);
 
 function invalid(message, statusCode = 400, code = "ccdx_antigravity_protocol") {
   return Object.assign(new Error(message), { code, statusCode });
@@ -132,10 +130,10 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     const item = request.contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
     if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
     let content = [], calls = [], reasoning = "";
-    const toolHistory = role === "assistant" && verifyGatewayTools && item.parts.some(part => part?.functionCall);
-    const trustedToolTurn = toolHistory ? verifyGatewayTools(item.parts) : role === "assistant" && acceptSignedToolTurn
-      && hasSignedFunction(item.parts) ? acceptSignedToolTurn(item.parts) : null;
-    if (toolHistory && !trustedToolTurn)
+    const toolHistory = role === "assistant" && (verifyGatewayTools || acceptSignedToolTurn)
+      && item.parts.some(part => part?.functionCall);
+    const trustedToolTurn = toolHistory ? (verifyGatewayTools || acceptSignedToolTurn)(item.parts) : null;
+    if (toolHistory && verifyGatewayTools && !trustedToolTurn)
       throw invalid(`Message ${i + 1}. CCDX could not verify the issued tools in this Antigravity conversation.`, 400, "ccdx_antigravity_continuation_tool_origin");
     const recovered = trustedToolTurn && trustedToolTurn !== true ? trustedToolTurn : null;
     const flush = () => {
@@ -200,7 +198,7 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     }
     flush();
   }
-  if (pending.size) throw invalid("Gemini function call has no matching response");
+  if (pending.size) throw invalid("Gemini function call has no matching response", 400, "ccdx_antigravity_incomplete_tool_turn");
   const generation = request.generationConfig || {};
   if (!object(generation)) throw invalid("Invalid Gemini generation configuration");
   const supported = new Set(["maxOutputTokens", "temperature", "topP", "stopSequences", "thinkingConfig", "candidateCount"]);

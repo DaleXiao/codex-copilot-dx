@@ -1,6 +1,7 @@
-# CCDX 1.5.9
+# CCDX 1.5.10
 
-- Keep the API checkboxes in one row when the custom model catalog has room. Narrow screens group each model with its settings and actions.
-- Choose **Wheel loader** in tool activity to see the loader fill queued trucks. The animation uses the existing canvas size and keeps the activity list in place.
+- Continue an Antigravity gateway conversation from confirmed results when a new message interrupts an unfinished tool batch. Recovery safeguards keep old tools from being dispatched again.
+- Send stream headers as soon as the source accepts a streaming request, including when the first reply comes after a long wait. Preserve distinct tool calls when the source reuses an ID.
+- Recover interrupted Codex connection settings on the next sync while preserving edits made outside CCDX.
 
-Unverified: animation performance on a physical Windows device.
+Unverified: the affected Mac's Antigravity App session.

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { parse } from 'smol-toml';
 import { ensureCodexConfig } from "../src/config.mjs";
 import { configureCodexApi } from '../src/codex-api-config.mjs';
@@ -16,6 +17,50 @@ function fixture(t, before = '') {
   const options = { home, env, native: true, baseUrl: 'http://127.0.0.1:2026/v1', model: 'gpt-replay' };
   return { options, file, journal, read: () => parse(fs.readFileSync(file, 'utf8')) };
 }
+
+test('a process exit between Codex config and ownership writes recovers without overwriting user edits', t => {
+  for (const scenario of ['activate', 'restore', 'edit-model']) {
+    const restore = scenario === 'restore';
+    const original = 'openai_base_url = "https://original.test/v1"\n';
+    const f = fixture(t, original);
+    if (restore) configureCodexApi(f.options);
+    const moduleUrl = new URL('../src/codex-api-config.mjs', import.meta.url).href;
+    const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+      import fs from 'node:fs';
+      import { configureCodexApi } from ${JSON.stringify(moduleUrl)};
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (to === ${JSON.stringify(f.file)}) {
+          if (process.platform === 'win32') process.exit(19);
+          process.kill(process.pid, 'SIGKILL');
+        }
+      };
+      configureCodexApi(${JSON.stringify({ ...f.options, restore })});
+    `], { encoding: 'utf8' });
+    assert.ok(child.status === 19 || child.signal === 'SIGKILL', child.stderr);
+    const pending = f.journal + '.pending';
+    assert.equal(fs.existsSync(pending), true);
+    assert.equal(fs.existsSync(f.journal), restore);
+    assert.equal(f.read().openai_base_url, restore ? 'https://original.test/v1' : f.options.baseUrl);
+
+    fs.appendFileSync(f.file, '\n[projects."/edited-after-crash"]\ntrust_level = "trusted"\n');
+    if (scenario === 'edit-model') {
+      fs.writeFileSync(f.file, fs.readFileSync(f.file, 'utf8').replace('"gpt-replay"', '"user-choice"'));
+    }
+    const edited = fs.readFileSync(f.file, 'utf8');
+    const result = configureCodexApi({ ...f.options, restore });
+    assert.equal(result.state, restore ? 'unchanged' : scenario === 'edit-model' ? 'preserved' : 'configured');
+    assert.equal(fs.readFileSync(f.file, 'utf8'), edited);
+    assert.equal(fs.existsSync(pending), false);
+    assert.equal(fs.existsSync(f.journal), !restore);
+    if (scenario === 'activate') {
+      configureCodexApi({ ...f.options, restore: true });
+      assert.equal(f.read().openai_base_url, 'https://original.test/v1');
+      assert.equal(f.read().projects['/edited-after-crash'].trust_level, 'trusted');
+    }
+  }
+});
 
 test("the first native configuration sets high only for a catalog-supported GPT-6.2 Sol", t => {
   for (const [fresh, supportsHigh] of [[true, true], [true, false], [false, true]]) {

@@ -24,6 +24,11 @@ function syncDirectory(directory) {
   }
 }
 
+export function durableUnlinkSync(filePath) {
+  fs.unlinkSync(filePath);
+  syncDirectory(path.dirname(filePath));
+}
+
 export function atomicWriteFileSync(filePath, data, {
   mode = 0o600,
   preserveMode = true,

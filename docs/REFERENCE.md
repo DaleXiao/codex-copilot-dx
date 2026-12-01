@@ -54,6 +54,8 @@ For installation and first use, start with the [README](../README.md). This refe
 
 Client IDs are `codex`, `claude-app` and `claude-code`. Source IDs are listed by `source list`. Read-only management commands support `--format table|plain|json`. They do not start an app or a gateway. Native image/suggestion status also reads local setup when the gateway is stopped; JSON includes the saved configuration flag and the same public details. Management operations need the running service; use `ccdx web` to start it without launching a client.
 
+If Codex connection settings are interrupted during a write, the next sync checks the installed settings and reconciles CCDX's ownership record. Manual edits to the configuration stay in place.
+
 The Codex, Claude App and Antigravity pages have a primary **Open app** action. A running App is focused, not launched again. **Reopen** requires confirmation and requests a normal exit; refusal, a changed process or multiple matching Apps stops the operation. Current desktop control covers macOS Codex, Claude App and Gemini/Antigravity, plus registered Codex and Claude installations and known Antigravity App payloads on Windows. Claude Code remains a terminal client.
 
 **Open Codex when CCDX starts** is off by default. It takes effect on the next service start. `CCDX_AUTO_LAUNCH` explicitly overrides the saved preference; `0` disables and `1` enables it. `ccdx config set codex_auto_launch true --yes` also enables it. Explicit image preparation and opening remain available with automatic opening disabled.
@@ -137,7 +139,9 @@ The standalone gateway converts Gemini history to the Copilot Chat format before
 
 After an interrupted Copilot turn, open **Antigravity → Interrupted conversations** in the WebUI. Match the recovery code shown in the request error, select **Continue from confirmed progress**, and send a new message in the original App conversation. CCDX keeps confirmed results and excludes the unfinished tail from the first recovery request, which runs without tools. If a tool might have edited a file or changed an external service, verify the result before attempting that action again. If the App only offers Retry, use a new conversation with a summary of the verified progress.
 
-When Antigravity omits tool IDs, CCDX can recover them from an exact call group for the same account, model and conversation. In standalone gateway mode, CCDX delivers a batch with repeated tool names one call at a time and verifies each result before forwarding the original batch once. Verified completed batches can still be used by later requests in that launch. If a continuation is interrupted after submission, CCDX refuses a duplicate submission. If the gateway cannot verify the result, start a new conversation.
+When Antigravity omits tool IDs, CCDX can recover them from an exact call group for the same account, model and conversation. In standalone gateway mode, CCDX delivers a batch with repeated tool names one call at a time and verifies each result before forwarding the original batch once. A new text message can interrupt an unfinished serial or parallel batch. CCDX retains matched results and answers the new message with tools disabled for that reply. If an outstanding call may already have run, verify its effects before asking the App to take that action again. CCDX rejects changed recorded results and results from retired calls. For incomplete or ambiguous results, use the recovery code shown in the request error when available.
+
+If the source reuses a tool ID, the gateway gives each new call a distinct ID and saves the mapping with the verified call. For streaming responses the gateway sends headers as soon as the source accepts the stream. Request details show the time to upstream headers and the time to model output separately.
 
 ### Standalone App without a Google sign-in
 

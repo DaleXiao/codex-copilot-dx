@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {Readable} from "node:stream";
 import {EventEmitter} from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {createAntigravityHandler} from "../src/antigravity-handler.mjs";
+import {createAntigravityContinuationStore} from "../src/antigravity-continuation-store.mjs";
 import {antigravityCopilotModels,mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {summarizeUsage} from "../src/usage-store.mjs";
 import {runWithRequestContext} from "../src/request-context.mjs";
@@ -185,9 +189,11 @@ test("Copilot tool reasoning returns to its own account, model and complete tool
     };
     assert.equal(await replay(), mode === "truncated" ? undefined : "fixture-sealed");
     assert.equal(await replay({signed:true,rejected:mode==="truncated"}), mode === "truncated" ? undefined : "fixture-sealed");
+    if (mode !== "truncated") assert.equal(await replay({omitCallIds:true}), "fixture-sealed");
     assert.equal(await replay({signed:true,omitCallIds:true,rejected:mode==="truncated"}),mode==="truncated"?undefined:"fixture-sealed");
     await replay({signed:true,omitCallIds:true,omitResultIds:true,rejected:true,ambiguous:mode!=="truncated"});
     await replay({signed:true,rejected:true,changed:true});
+    assert.equal(await replay({changed:true}), undefined);
     await replay({signed:true,rejected:true,tools:calls.slice(0,1)});
     await replay({signed:true,rejected:true,conversation:"different-conversation"});
     await replay({signed:true,rejected:true,model:"ccdx-copilot-gemini-4-argon-high"});
@@ -233,17 +239,163 @@ function fixture(options={}){
     client:{chatCompletions:async(value,options)=>{copilot.push({value,options});return sse()}},...options});
   return {handler,google,copilot,records};
 }
-function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateContent?alt=sse",raw,headers={},onWrite,input,method="POST"}={}){
+function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateContent?alt=sse",raw,headers={},onWrite,input,method="POST",gateway}={}){
   const req=input||Readable.from([Buffer.from(raw??JSON.stringify(value))]);req.method=method;req.url=url;req.headers={host:"127.0.0.1:2026","content-type":"application/json",authorization:"Bearer GOOGLE_FIXTURE",...headers};req.socket={remoteAddress:"127.0.0.1"};
   const res=new EventEmitter(),chunks=[];Object.assign(res,{destroyed:false,writableEnded:false,headersSent:false,statusCode:200,headers:{},
     writeHead(status,headers){this.statusCode=status;this.headers=headers;this.headersSent=true;return this},
+    flushHeaders(){assert.equal(this.headersSent,true);this.emit("headers-flushed")},
     write(value){chunks.push(Buffer.from(value));onWrite?.(value);return true},end(value){if(value)this.write(value);this.writableEnded=true;this.emit("finish")}});
-  const done=handler(req,res).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
+  const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
+
+test("standalone gateway safely accepts a new message during a serial tool batch", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-antigravity-interrupt-"));
+  let store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const calls = ["a", "b"].map((id, index) => ({ index, id, type: "function",
+    function: { name: "lookup", arguments: JSON.stringify({ index }) } }));
+  const message = text => ({ role: "user", parts: [{ text }] });
+  const call = index => ({ role: "model", parts: [{ functionCall: { name: "lookup", args: { index }, id: calls[index].id } }] });
+  const result = index => ({ role: "user", parts: [{ functionResponse: { name: "lookup", response: { index } } }] });
+  const upstream = [];
+  const open = () => fixture({ continuationStore: store, continuationOwner: () => "fixture-owner",
+    sourceProfile: () => "fixture-profile",
+    client: { async chatCompletions(value) {
+      upstream.push(value);
+      if (["start", "unexpected-tool-reply"].includes(value.messages.at(-1)?.content)) return new Response("data: "+JSON.stringify({
+        choices: [{ delta: { tool_calls: calls }, finish_reason: "tool_calls" }],
+      })+"\n\ndata: [DONE]\n\n");
+      return sse();
+    } },
+  }).handler;
+  for (const [scenario, tail, keep, advance] of [
+    ["empty-tail", [], [], false],
+    ["missing-result", [call(0)], [], false],
+    ["unissued-step", [call(0), result(0)], ["a"], false],
+    ["finished-batch", [call(0), result(0), call(1), result(1)], ["a", "b"], true],
+  ]) {
+    let handler = open();
+    let launch = {};
+    const request = contents => invoke(handler, {
+      sessionId: scenario, contents, tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+    }, { gateway: { model: alias, launch, method: "streamGenerateContent" } }).done;
+    const start = message("start");
+    const first = await request([start]);
+    assert.equal(first.status, 200, first.text);
+    assert.match(first.text, /"id":"a"/);
+    assert.doesNotMatch(first.text, /"id":"b"/);
+    if (advance) {
+      const step = await request([start, call(0), result(0)]);
+      assert.equal(step.status, 200, step.text);
+      assert.match(step.text, /"id":"b"/);
+      const changed = result(0);
+      changed.parts[0].functionResponse.response.index = 9;
+      assert.equal((await request([start, call(0), changed, message("new request")])).status, 409);
+    } else {
+      const before = upstream.length;
+      const forged = await request([start, call(0), result(0), call(1), result(1)]);
+      assert.equal(forged.status, 409);
+      assert.match(forged.text, /CCDX recovery [a-f0-9]{8}/);
+      assert.equal(upstream.length, before);
+    }
+
+    store.close();
+    store = createAntigravityContinuationStore({ home, env: {} });
+    handler = open();
+    launch = {};
+    const resume = [start, ...tail, message("new request")];
+    const before = upstream.length;
+    const interrupted = await request(resume);
+    assert.equal(interrupted.status, 200, interrupted.text);
+    assert.equal(upstream.length, before + 1);
+    assert.equal(upstream.at(-1).tools, undefined);
+    assert.equal(upstream.at(-1).messages.at(-1).content, "new request");
+    assert.deepEqual(upstream.at(-1).messages.filter(item => item.role === "tool").map(item => item.tool_call_id), keep);
+    assert.equal((await request(resume)).status, 409);
+    assert.equal(upstream.length, before + 1);
+    const later = await request([...resume, { role: "model", parts: [{ text: "ok", thoughtSignature: "app-metadata" }] },
+      message("continue")]);
+    assert.equal(later.status, 200, later.text);
+    assert.equal(upstream.length, before + 2);
+    assert.equal(upstream.at(-1).tools.length, 1);
+    assert.deepEqual(upstream.at(-1).messages.filter(item => item.role === "tool").map(item => item.tool_call_id), keep);
+  }
+
+  const handler = open(), gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const request = contents => invoke(handler, { sessionId: "unexpected-recovery-output", contents,
+    tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+  }, { gateway }).done;
+  assert.equal((await request([message("start")])).status, 200);
+  const intercepted = await request([message("start"), call(0), message("unexpected-tool-reply")]);
+  assert.match(intercepted.text, /Invalid upstream Chat function call/);
+  assert.doesNotMatch(intercepted.text, /functionCall|finishReason/);
+});
 
 async function bounded(promise){
   let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("fixture did not settle")),1500)})])}finally{clearTimeout(timer)}
 }
+
+test("reused upstream tool IDs stay distinct across batches, streaming modes and restart", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-antigravity-tool-ids-"));
+  const stores = [];
+  t.after(() => { for (const store of stores) store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const user = text => ({ role: "user", parts: [{ text }] });
+  const model = call => ({ role: "model", parts: [{ functionCall: call }] });
+  const result = call => ({ role: "user", parts: [{ functionResponse: { name: call.name, id: call.id, response: call.args } }] });
+  for (const stream of [false, true]) {
+    const opens = [], history = [];
+    const open = () => {
+      const continuationStore = createAntigravityContinuationStore({ home, env: {} });
+      stores.push(continuationStore);
+      const handler = fixture({ continuationStore, continuationOwner: () => "owner", sourceProfile: () => "profile",
+        client: { async chatCompletions(value) {
+          opens.push(value);
+          const text = value.messages.at(-1)?.content;
+          const n = text === "request one call" ? 1 : text === "request two calls" ? 2 : 0;
+          const tool_calls = Array.from({ length: n }, (_value, index) => ({ index, id: "fc_0", type: "function",
+            function: { name: "lookup", arguments: JSON.stringify({ index, n }) } }));
+          const reply = n ? { tool_calls, reasoning_opaque: "opaque-for-" + n } : { content: "ok" };
+          const choice = { [stream ? "delta" : "message"]: reply, finish_reason: n ? "tool_calls" : "stop" };
+          return stream ? new Response("data: " + JSON.stringify({ choices: [choice] }) + "\n\ndata: [DONE]\n\n")
+            : Response.json({ choices: [choice] });
+        } },
+      }).handler;
+      const gateway = { model: alias, launch: {}, method: stream ? "streamGenerateContent" : "generateContent" };
+      return async () => {
+        const reply = await invoke(handler, { sessionId: "tool-ids-" + stream, contents: history,
+          tools: [{ functionDeclarations: [{ name: "lookup" }] }] }, { gateway }).done;
+        assert.equal(reply.status, 200, reply.text);
+        const chunks = stream ? reply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)))
+          : [JSON.parse(reply.text)];
+        return chunks.flatMap(chunk => chunk.candidates[0].content?.parts ?? []);
+      };
+    };
+    let send = open();
+    history.push(user("request one call"));
+    const [{ functionCall: first }] = await send();
+    assert.equal(first.id, "fc_0");
+    history.push(model(first), result(first));
+    assert.deepEqual(await send(), [{ text: "ok" }]);
+    history.push({ role: "model", parts: [{ text: "ok" }] }, user("request two calls"));
+    const [{ functionCall: a }] = await send();
+    assert.notEqual(a.id, first.id);
+    history.push(model(a), result(a));
+    const [{ functionCall: b }] = await send();
+    assert.equal(opens.length, 3);
+    assert.notEqual(b.id, first.id);
+    assert.notEqual(b.id, a.id);
+    stores.at(-1).close();
+    send = open();
+    history.push(model(b), result(b));
+    assert.deepEqual(await send(), [{ text: "ok" }]);
+    const { messages } = opens.at(-1), toolTurn = messages.find(message => message.tool_calls?.length === 2);
+    assert.equal(toolTurn.reasoning_opaque, "opaque-for-2");
+    assert.deepEqual(toolTurn.tool_calls.map(call => call.id), ["fc_0", b.id]);
+    assert.deepEqual(messages.filter(message => message.role === "tool").map(message => message.tool_call_id), ["fc_0", "fc_0", b.id]);
+    await assert.rejects(send, /409/);
+    assert.equal(opens.length, 4);
+  }
+});
 
 test("prompt-only Gemini blocks survive native JSON and SSE as a content filter result", async () => {
   const blocked = { promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "fixture" } };
@@ -875,6 +1027,38 @@ test("equal saved and default response-header budgets both switch to stream idle
     controller.close();
     assert.match((await call.done).text,/"finishReason":"STOP"/);
   }
+});
+
+test("Copilot sends downstream SSE headers before waiting over a minute for the first data event", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let upstream, released = false;
+  const f = fixture({ streamIdleTimeoutMs: 120_000, client: { async chatCompletions(_body, options) {
+    options.onUpstreamStart();
+    return new Response(new ReadableStream({ start(controller) { upstream = controller; } }), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  } } });
+  const call = invoke(f.handler, body(), { onWrite: () => { released = true; } });
+  await bounded(new Promise(resolve => call.res.once("headers-flushed", resolve)));
+  assert.equal(call.res.headers["Content-Type"], "text/event-stream");
+  t.mock.timers.tick(61_000);
+  assert.equal(released, false);
+  upstream.enqueue(Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+  upstream.close();
+  assert.match((await call.done).text, /"finishReason":"STOP"/);
+});
+
+test("upstream rate rejection keeps HTTP status and Retry-After before SSE headers", async () => {
+  const f = fixture({ client: { async chatCompletions() {
+    return new Response(null, { status: 429, headers: { "Retry-After": "198" } });
+  } } });
+  const call = invoke(f.handler, body());
+  let flushed = false;
+  call.res.once("headers-flushed", () => { flushed = true; });
+  const result = await call.done;
+  assert.equal(flushed, false);
+  assert.equal(result.status, 429);
+  assert.equal(Object.entries(result.res.headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1], "198");
 });
 
 test("an unbound background task can use an eligible model when Carbon is absent",async()=>{

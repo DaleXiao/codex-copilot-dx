@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
-import { antigravityHistoryDigests } from "./antigravity-continuation.mjs";
+import { antigravityHistoryDigests, isAntigravityUserText } from "./antigravity-continuation.mjs";
 
 const MAX_PENDING_BATCHES = 24;
 const MAX_BATCH_BYTES = 64 * 1024;
@@ -23,7 +23,7 @@ const callIds = calls => JSON.stringify(calls.map(call => call.id));
 
 function checkResultProof(record, index, proof) {
   if (record.results[index] !== undefined && record.results[index] !== proof)
-    throw conflict("Antigravity changed a tool result that it already submitted");
+    throw conflict("Antigravity changed a tool result that it already submitted", "result_changed");
 }
 
 function acceptResults(record, proofs) {
@@ -31,16 +31,34 @@ function acceptResults(record, proofs) {
   proofs.forEach((proof, index) => { record.results[index] = proof; });
 }
 
-function serialPair(contents, offset, member, subsequent) {
-  const model = contents[offset], reply = contents[offset + 1];
-  if (model?.role !== "model" || !Array.isArray(model.parts) || subsequent && model.parts.length !== 1
-    || !["user", "model"].includes(reply?.role) || !Array.isArray(reply.parts) || reply.parts.length !== 1) return null;
+function serialCall(model, member, subsequent) {
+  if (model?.role !== "model" || !Array.isArray(model.parts) || subsequent && model.parts.length !== 1) return null;
   const reported = model.parts.filter(part => part?.functionCall);
-  const call = reported[0]?.functionCall, result = reply.parts[0]?.functionResponse;
-  if (reported.length !== 1 || call.name !== member.name || hasId(call.id) && call.id !== member.id
-    || !structured(call.args) || digest(call.args) !== member.argumentsDigest
-    || !structured(result?.response) || result.name !== member.name || hasId(result.id) && result.id !== member.id) return null;
-  return { model, callPart: reported[0], resultPart: reply.parts[0], proof: digest(result.response) };
+  if (reported.length !== 1) return null;
+  const call = reported[0].functionCall;
+  return call.name === member.name && (!hasId(call.id) || call.id === member.id)
+    && structured(call.args) && digest(call.args) === member.argumentsDigest ? reported[0] : null;
+}
+
+function serialPair(contents, offset, member, subsequent) {
+  const reply = contents[offset + 1];
+  if (!["user", "model"].includes(reply?.role) || !Array.isArray(reply.parts) || reply.parts.length !== 1) return null;
+  const resultPart = reply.parts[0], result = resultPart?.functionResponse;
+  if (!structured(result?.response) || result.name !== member.name || hasId(result.id) && result.id !== member.id) return null;
+  const callPart = serialCall(contents[offset], member, subsequent);
+  return callPart && { callPart, resultPart, proof: digest(result.response) };
+}
+
+function interruptedBatch(record, fromItem, proofs) {
+  const { issued } = record;
+  return {
+    interruption: { id: record.key, fromItem, keep: proofs.length, proofs, toolMayHaveRun: issued > proofs.length,
+      commitProofs(current) {
+        if (current.issued !== issued) throw conflict("Antigravity tool delivery changed during recovery. Send the new message again.", "delivery_changed");
+        acceptResults(current, proofs);
+      },
+    },
+  };
 }
 
 export function gatewayConversationIds(request) {
@@ -114,7 +132,7 @@ export function createAntigravityToolBatches(continuation) {
     return calls[0];
   }
 
-  function resume(launch, scope, request, owner, recovering, legacy) {
+  function resume(launch, scope, request, owner, recovering, legacy, allowInterruption = false) {
     if (!launch || !scope) return { request };
     const state = launches.get(launch);
     const durable = Boolean(continuation && owner);
@@ -122,12 +140,16 @@ export function createAntigravityToolBatches(continuation) {
     const sameScope = record => record.scope === scope;
     const current = durable ? continuation.view(scope, owner, db => db.list("batch", ["pending", "submitted"]).flatMap(row => {
       if (row.id !== recovering?.id) return [row.value];
-      return recovering.keep ? [{ ...row.value, calls: null, members: row.value.members.slice(0, recovering.keep), reasoning: null }] : [];
+      return recovering.keep ? [{ ...row.value, calls: null, members: row.value.members.slice(0, recovering.keep),
+        results: recovering.proofs ?? row.value.results,
+        reasoning: recovering.keep === row.value.members.length ? row.value.reasoning : null }] : [];
     })) : state.records.filter(sameScope);
     const records = !durable && state.history ? state.history.filter(sameScope).concat(current) : current;
     if (!records.length) return { request };
     const { contents } = request;
     if (!Array.isArray(contents)) return { request };
+    const newMessage = durable && allowInterruption && !recovering && isAntigravityUserText(contents.at(-1))
+      ? contents.length - 1 : -1;
     const patches = [], reasoningTurns = new Map(), verified = new WeakSet();
     const prefixes = antigravityHistoryDigests(contents, records.map(record => record.start));
     const legacyPrefixes = legacy && antigravityHistoryDigests(legacy.contents, records.filter(record => !record.canonical).map(record => record.start));
@@ -166,7 +188,7 @@ export function createAntigravityToolBatches(continuation) {
       const start = anchored.get(record) ?? (!calls ? locateSubmitted(record) : undefined);
       if (start === undefined) {
         if (!calls) continue;
-        throw conflict("Antigravity changed the history of a pending tool batch");
+        throw conflict("Antigravity changed the history of a pending tool batch", "history_changed");
       }
       const end = start + 2 * members.length;
       for (let position = start; position < end; position++) {
@@ -184,6 +206,10 @@ export function createAntigravityToolBatches(continuation) {
       for (const [index, member] of members.entries()) {
         const { id, name } = member;
         const offset = start + 2 * index, model = contents[offset];
+        // A new user message can interrupt delivery. Every preceding pair has already been checked.
+        if (calls && (newMessage === offset
+          || newMessage === offset + 1 && index < record.issued && serialCall(model, member, index > 0)))
+          return interruptedBatch(record, model, proofs);
         if (!model && contents.length === offset) {
           if (durable && index < record.issued) throw alreadySubmitted();
           return { call: calls[index], claim() {
@@ -200,9 +226,9 @@ export function createAntigravityToolBatches(continuation) {
           } };
         }
         if (index >= record.issued)
-          throw conflict("Antigravity tool results do not match the issued step");
+          throw conflict("Antigravity tool results do not match the issued step", "issued_step");
         const pair = serialPair(contents, offset, member, index > 0);
-        if (!pair) throw conflict("Antigravity tool results do not match the issued call");
+        if (!pair) throw conflict("Antigravity tool results do not match the issued call", "issued_call");
         const { callPart, resultPart, proof } = pair;
         const result = resultPart.functionResponse;
         allResultIdsMissing &&= !hasId(result.id);
@@ -214,12 +240,13 @@ export function createAntigravityToolBatches(continuation) {
         callParts.push(part);
         resultParts.push({ ...resultPart, functionResponse: { ...result, id } });
       }
+      if (calls && newMessage === end) return interruptedBatch(record, contents[end], proofs);
       patches.push({ start, count: end - start, replacement: [
         { role: "model", parts: [...firstModel, ...callParts] }, { role: "user", parts: resultParts },
       ] });
       if (record.reasoning) reasoningTurns.set(record.ids, record.reasoning);
       if (contents.length === end) finalBatch = { record, proofs, allResultIdsMissing };
-      else if (calls) throw conflict("Antigravity advanced before the tool batch was submitted");
+      else if (calls) throw conflict("Antigravity advanced before the tool batch was submitted", "advanced");
     }
     if (!patches.length) return { request };
     const restored = contents.slice();

@@ -66,5 +66,28 @@ export function createConversationSourceGuard(options = {}) {
     const key = createHmac("sha256", salt).update(client + "\0session\0" + session).digest("hex");
     if (cache?.[key]) return cache[key];cache = await loadOwners();return cache[key] || null;
   };
+  guard.antigravity = async (profile, identifiers, salt, signal, previousProfile) => {
+    signal?.throwIfAborted();
+    const hash = value => createHmac("sha256", salt).update(value).digest("hex");
+    const keys = [...new Set(identifiers.map(id => id.startsWith("cascade:")
+      ? hash("gemini\0session\0" + id.slice("cascade:".length))
+      : hash("gemini\0gateway\0" + id)))];
+    if (!keys.length) return;
+    const owner = hash(profile), previous = previousProfile ? hash(previousProfile) : null;
+    if (keys.every(key => cache?.[key] === owner)) return;
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await withFileLock(`${file}.lock`, async () => {
+      signal?.throwIfAborted();
+      const owners = await loadOwners();
+      if (keys.some(key => owners[key] && owners[key] !== owner && owners[key] !== previous))
+        throw accessError("ccdx_conversation_source_changed", 409);
+      if (keys.some(key => owners[key] !== owner)) {
+        for (const key of keys) { delete owners[key];owners[key] = owner; }
+        while (Object.keys(owners).length > 1024) delete owners[Object.keys(owners)[0]];
+        await atomicWriteFile(file, JSON.stringify(owners) + "\n", { mode: 0o600 });
+      }
+      cache = owners;
+    }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
+  };
   return guard;
 }

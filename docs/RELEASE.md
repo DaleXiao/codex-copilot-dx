@@ -1,8 +1,8 @@
-# CCDX 1.5.13
+# CCDX 1.5.14
 
-- Antigravity can retry a request that stayed in the local queue. A retry with changed settings preserves the original request, and an upstream 429 keeps its original retry deadline.
-- Antigravity request details show upstream body activity and delivery to the App separately. Slow and failed requests stay available for inspection beyond the recent list.
-- Codex keeps parallel tool results together around image resize notices and honors explicit hosted search support for the selected custom model.
-- Date range usage details show an expandable total for other models.
+- Antigravity can reattach to a live request after a late reconnect or App reopen. When recovering a long conversation, it can reuse verified results from earlier tool calls, including when Antigravity splits those calls across messages.
+- Copilot generation honors existing proxy rules. Antigravity retries a connection failure automatically when transport evidence proves the request stayed local.
+- Codex handles more Copilot Gemini stream formats and reports an error when the stream ends without usable output.
+- The WebUI gives active request statuses separate lines and opens problem details across the full table. Request records show recent first-output latency by app and source, and counts of restored and unresolved privacy placeholders.
 
-Unverified: the affected Mac's original Antigravity conversation and custom gateway model image delivery.
+Unverified: the affected Macs' original Antigravity conversations and image delivery from custom Gemini tools.

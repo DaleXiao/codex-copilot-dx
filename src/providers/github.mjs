@@ -1,7 +1,7 @@
 import { defaultCopilotClient } from "../copilot.mjs";
 import { applyCopilotResponsesRequestPolicies, stripUnsupportedGpt6ServiceTier } from "../copilot-responses-policy.mjs";
 import { hasCopilotResponseRetryPolicy, openCopilotResponse, selectCopilotResponseRetryWithHistory } from "../copilot-responses-compat.mjs";
-import { CODEX_AUTO_REVIEW_MODEL, modelIsResponsesOnly, modelSupportsChatCompletions, resolveCopilotPriorityTierModel } from "../models.mjs";
+import { CODEX_AUTO_REVIEW_MODEL, isGeminiModelId, modelIsResponsesOnly, modelSupportsChatCompletions, resolveCopilotPriorityTierModel } from "../models.mjs";
 import { responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
 
@@ -44,9 +44,9 @@ export function createGithubProvider({ client = defaultCopilotClient, profileId 
         const native = nativeBase
           || ((customTools || body?.tool_choice?.type === "allowed_tools") && Array.isArray(endpoints)
             && (endpoints.includes("/responses") || endpoints.includes("/v1/responses")));
-        const carbonChat = upstreamModel === "gemini-4-carbon" && Array.isArray(endpoints)
+        const geminiChat = isGeminiModelId(upstreamModel) && Array.isArray(endpoints)
           && modelSupportsChatCompletions({ supported_endpoints: endpoints });
-        if (customTools && !native && !carbonChat) {
+        if (customTools && !native && !geminiChat) {
           const message = `Model ${upstreamModel} has custom tool items that cannot be represented by Chat Completions, and cached endpoint metadata does not confirm Responses support`;
           throw Object.assign(new Error(message), { statusCode: 400, code: "ccdx_custom_tools_require_responses",
             jsonBody: { error: { message, type: "invalid_request_error", code: "ccdx_custom_tools_require_responses", model: upstreamModel } } });

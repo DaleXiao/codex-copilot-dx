@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
 import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
-import { copilotGatewayHistory } from "./antigravity-history.mjs";
+import { copilotGatewayHistory, restoreSettledToolGroups } from "./antigravity-history.mjs";
 import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./antigravity-tool-ids.mjs";
 import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 
@@ -19,6 +19,7 @@ const stillRunning = () => continuationError("outcome_unknown", "The previous tu
 const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
 const turnChanged = () => continuationError("outcome_unknown", "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
 const headerTimeout = () => continuationError("header_timeout", "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
+const undeliveredReply = () => continuationError("reply_not_delivered", "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
 const headerBusy = () => Object.assign(continuationError("header_busy", "This Antigravity request is still waiting for the source response.", 503), { retryAfterMs: 1000 });
 const imageInput = part => {
   const image = part?.inlineData ?? part?.inline_data;
@@ -70,12 +71,43 @@ export function antigravityHistoryDigests(contents, lengths) {
 }
 
 const historyDigest = (contents, length = contents.length) => antigravityHistoryDigests(contents, [length]).get(length);
+const nativeHistoryDigest = (contents, length = contents.length) =>
+  createHash("sha256").update(canonical(contents.slice(0, length))).digest("hex");
+
+function checkpointTail(contents) {
+  const count = Math.min(3, contents.length);
+  return count ? { count, digest: historyDigest(contents.slice(-count)) } : undefined;
+}
+
+function compactedBoundary(contents, end, checkpoint, toolProof) {
+  const tail = checkpoint.tail;
+  const matches = [];
+  if (tail?.count > 0) {
+    for (let at = tail.count; at <= end && at < checkpoint.checkpoint; at++) {
+      if (historyDigest(contents.slice(at - tail.count, at)) === tail.digest) matches.push(at);
+      if (matches.length > 1) return undefined;
+    }
+    if (matches.length) return matches[0];
+  }
+  // Legacy checkpoints may lack the tail proof. A uniquely placed, explicitly
+  // identified issued group can anchor its own partial result recovery.
+  if (!toolProof) return undefined;
+  for (let at = 0; at < end; at++) {
+    const item = contents[at];
+    if (item?.role !== "model" || !Array.isArray(item.parts)) continue;
+    const calls = item.parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
+    if (calls.length && calls.every(call => typeof call.id === "string" && call.id) && matchDurableToolTurn(toolProof, calls)) matches.push(at);
+    if (matches.length > 1) return undefined;
+  }
+  return matches[0];
+}
 
 export function appendsAntigravityUserMessage(request, previous) {
   if (!previous || !Array.isArray(request.contents)) return false;
-  const { contents } = copilotGatewayHistory(request.contents);
+  const contents = previous.native ? request.contents : copilotGatewayHistory(request.contents).contents;
+  const digest = previous.native ? nativeHistoryDigest : historyDigest;
   return contents.length > previous.count && isAntigravityUserInput(contents.at(-1))
-    && historyDigest(contents, previous.count) === previous.digest;
+    && digest(contents, previous.count) === previous.digest;
 }
 
 export function createAntigravityContinuation(store) {
@@ -87,6 +119,66 @@ export function createAntigravityContinuation(store) {
     const row = db.get("tools", key);
     return row?.state === "verified" ? row.value : null;
   };
+
+  function prepareNative(scope, owner, request, aliases, requestId) {
+    if (!Array.isArray(request.contents)) return null;
+    const turn = { count: request.contents.length, digest: nativeHistoryDigest(request.contents), native: true };
+    const id = ticket(scope, "native\0" + turn.digest);
+    const state = db => ({ existing: db.get("attempt", id), waiting: db.list("attempt", ["sent", "unknown"]).at(-1) });
+    const read = ({ existing, waiting }) => {
+      if (existing?.state === "rejected" && existing.value.retryAt > Date.now()) {
+        const error = continuationError("source_limited", "Gemini generation was refused (HTTP 429)", 429);
+        error.retryAfterMs = existing.value.retryAt - Date.now();
+        error.origin = "upstream_http";
+        error.reconnectRequestId = existing.value.requestId;
+        throw error;
+      }
+      if (existing && existing.state !== "rejected") {
+        const error = active.has(id) || dispatchIsAlive(existing) === true ? headerBusy()
+          : existing.state === "complete" ? replay() : existing.value.replyNotDelivered ? undeliveredReply()
+          : existing.value.awaitingHeaders ? headerTimeout() : newMessageRequired();
+        error.reconnectRequestId = existing.value.requestId;
+        throw error;
+      }
+      if (waiting) {
+        if (active.has(waiting.id) || dispatchIsAlive(waiting) === true) throw stillRunning();
+        if (!appendsAntigravityUserMessage(request, waiting.value.turn)) throw newMessageRequired();
+      }
+      return waiting;
+    };
+    const waiting = store.view(scope, owner, db => read(state(db)));
+    let begun = false, settled = false;
+    const update = (kind, fields) => {
+      if (!begun || settled) return;
+      store.change(scope, owner, db => {
+        const row = db.get("attempt", id);
+        if (row?.state !== "sent") throw turnChanged();
+        if (kind === "rejected" && waiting) db.put("attempt", waiting.id, waiting.state, waiting.value);
+        db.put("attempt", id, kind, { ...row.value, ...fields });
+      });
+      settled = kind !== "sent";
+    };
+    return {
+      turn,
+      recovering: Boolean(waiting),
+      begin() {
+        if (begun) return;
+        store.change(scope, owner, db => {
+          const current = read(state(db));
+          if (current?.id !== waiting?.id) throw turnChanged();
+          if (current) db.put("attempt", current.id, "abandoned", current.value);
+          db.put("attempt", id, "sent", { turn, requestId, at: Date.now(), workerPid: process.pid, awaitingHeaders: true });
+          db.bindAliases(aliases);
+        });
+        begun = true;active.add(id);
+      },
+      headersReceived(fields) { update("sent", { awaitingHeaders: false, ...fields }); },
+      rejected(retryAt) { update("rejected", { retryAt, awaitingHeaders: false }); },
+      notSent() { update("rejected", { awaitingHeaders: false }); },
+      finish() { update("complete", { awaitingHeaders: false }); },
+      end() { try { update("unknown"); } finally { active.delete(id); } },
+    };
+  }
 
   function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity) {
     if (!Array.isArray(request.contents)) return { request };
@@ -124,6 +216,11 @@ export function createAntigravityContinuation(store) {
       };
     });
     if (existing) {
+      if (existing.value.replyNotDelivered && ["unknown", "tool_wait"].includes(existing.state)) {
+        const error = undeliveredReply();
+        error.reconnectRequestId = existing.value.requestId;
+        throw error;
+      }
       if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent")) {
         const error = active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout();
         error.reconnectRequestId = existing.value.requestId;
@@ -163,8 +260,13 @@ export function createAntigravityContinuation(store) {
     const recoveryRequest = cut => ({ ...request, contents: project(cut), tools: [],
       toolConfig: { functionCallingConfig: { mode: "NONE" } } });
     const through = contents.length - 1;
-    const boundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
     const newUserInput = Boolean(waiting && isAntigravityUserInput(contents[through]));
+    let boundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
+    if (boundary === undefined && newUserInput && allowInterruption && (manualRecovery || canRecover || waiting.state === "tool_wait")) {
+      const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null
+        : readToolProof(db, toolKey(waiting.value.ids)));
+      boundary = compactedBoundary(contents, through, waiting.value, proof);
+    }
     const userInterrupted = boundary !== undefined && through >= boundary && newUserInput;
     const recoveryCut = from => ({ from, through, fingerprint: historyDigest(contents, through), canonical: true });
     let recovering, value = { ...request, contents };
@@ -241,6 +343,20 @@ export function createAntigravityContinuation(store) {
       return match;
     }
 
+    function unwindDispatch(retryAt) {
+      if (finished || !active.has(id)) return;
+      store.change(scope, owner, db => {
+        const attempt = db.get("attempt", id);
+        if (attempt?.state !== "sent") throw turnChanged();
+        for (const { kind, record, before } of reversible?.values() || []) {
+          if (before) db.put(kind, record, before.state, before.value);
+          else db.remove(kind, record);
+        }
+        db.put("attempt", id, "rejected", { ...attempt.value, retryAt, awaitingHeaders: false });
+      });
+      finished = true;reversible = null;
+    }
+
     return {
       id, request: value, recovering, verifyTools, turn: { count: checkpoint, digest },
       legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
@@ -256,6 +372,29 @@ export function createAntigravityContinuation(store) {
       },
       releaseHistory() {
         interruptionHistory = this.legacyHistory = null;
+      },
+      restoreSettledHistory(request) {
+        let proof;
+        const pending = new Set(waiting?.value.ids || []);
+        return restoreSettledToolGroups(request, id => {
+          if (pending.has(id)) return 0;
+          proof = store.view(scope, owner, db => {
+            const ref = db.get("issued", index("issued-call", id))?.value.ref;
+            return ref && readToolProof(db, ref);
+          });
+          return proof?.issued.length || 0;
+        }, pairs => {
+          if (pairs.some(pair => pending.has(pair.call.id))
+            || !matchDurableToolTurn(proof, pairs.map(pair => pair.call))) return false;
+          const ids = pairs.map(pair => index("submitted-call", pair.call.id));
+          return store.view(scope, owner, db => {
+            const receipts = db.getMany("submitted", ids);
+            return pairs.every(({ result }, n) => {
+              const receipt = receipts.get(ids[n]);
+              return receipt?.state === "sent" && receipt.value.digest === index("tool-result", canonical(result.response));
+            });
+          });
+        });
       },
       recoveryCode() { return !finished && active.has(id) ? id.slice(0, 8) : null; },
       waitingRecoveryCode: waiting?.state === "tool_wait" && boundary !== undefined ? waiting.id.slice(0, 8) : null,
@@ -282,6 +421,7 @@ export function createAntigravityContinuation(store) {
           results.set(call, { id: index("submitted-call", call), content: message.content, trailing });
         }
         let idless = false, submitted = [];
+        const tail = checkpointTail(contents);
         store.change(scope, owner, db => {
           const previous = priorAttempt(db);
           if (previous) throw replay();
@@ -336,7 +476,7 @@ export function createAntigravityContinuation(store) {
           }
           idless = claim?.(previousRows ? { ...db, put } : db) === true;
           const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
-          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now(), workerPid: process.pid,
+          db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, tail, at: Date.now(), workerPid: process.pid,
             ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
             ...(dispatchIdentity ? { awaitingHeaders: true, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
           db.bindAliases(aliases);
@@ -354,11 +494,20 @@ export function createAntigravityContinuation(store) {
           db.put("attempt", id, "sent", { ...current.value, beforeDispatch: false });
         });
       },
-      headersReceived() {
+      headersReceived({ replyNotDelivered = false } = {}) {
         store.change(scope, owner, db => {
           const current = db.get("attempt", id);
           if (current?.state !== "sent") throw turnChanged();
-          if (current.value.awaitingHeaders) db.put("attempt", id, "sent", { ...current.value, awaitingHeaders: false });
+          if (current.value.awaitingHeaders) db.put("attempt", id, "sent", { ...current.value, awaitingHeaders: false,
+            ...(replyNotDelivered ? { replyNotDelivered: true } : {}) });
+        });
+      },
+      deliveryLost() {
+        store.change(scope, owner, db => {
+          const current = db.get("attempt", id);
+          if (!current || !["sent", "complete", "tool_wait"].includes(current.state)) return;
+          db.put("attempt", id, current.state === "tool_wait" ? "tool_wait" : "unknown",
+            { ...current.value, awaitingHeaders: false, replyNotDelivered: true });
         });
       },
       finish(calls, opaque, stage) {
@@ -411,18 +560,9 @@ export function createAntigravityContinuation(store) {
         finished = true;
       },
       rateLimited(retryAt) {
-        store.change(scope, owner, db => {
-          const attempt = db.get("attempt", id);
-          if (attempt?.state !== "sent" || !active.has(id)) throw turnChanged();
-          for (const { kind, record, before } of reversible?.values() || []) {
-            if (before) db.put(kind, record, before.state, before.value);
-            else db.remove(kind, record);
-          }
-          db.put("attempt", id, "rejected", { ...attempt.value, retryAt, awaitingHeaders: false });
-        });
-        finished = true;
-        reversible = null;
+        unwindDispatch(retryAt);
       },
+      notSent() { unwindDispatch(null); },
       end() {
         if (!active.delete(id) || finished) return;
         store.change(scope, owner, db => {
@@ -435,6 +575,7 @@ export function createAntigravityContinuation(store) {
 
   return {
     prepare,
+    prepareNative,
     recoveryRows(owner) {
       return store.recoveryRows(owner).filter(({ record, kind }) => kind === "attempt" && !active.has(record.id) && dispatchIsAlive(record) !== true).map(({ record }) => ({
         id: record.id, at: record.value.at, state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",

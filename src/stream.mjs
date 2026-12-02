@@ -89,3 +89,22 @@ export async function* webStreamLines(response, { onChunk, maxBufferBytes = MAX_
     releaseSourceReader(reader);
   }
 }
+
+export async function* webSseData(response, { onChunk, maxBufferBytes = MAX_SSE_BUFFER_BYTES } = {}) {
+  let parts = [], bytes = 0;
+  for await (const line of webStreamLines(response, { onChunk, maxBufferBytes })) {
+    if (!line) {
+      if (parts.length) yield parts.length === 1 ? parts[0] : parts.join("\n");
+      parts = [];bytes = 0;
+    } else if (line === "data" || line.startsWith("data:")) {
+      const start = line[5] === " " ? 6 : 5;
+      const value = line.slice(start);
+      bytes += Buffer.byteLength(value) + 1;
+      if (bytes > maxBufferBytes) throw new Error(`Upstream SSE event exceeds ${maxBufferBytes} bytes`);
+      parts.push(value);
+    }
+  }
+  // Some Chat relays close directly after the standalone terminal sentinel.
+  // An incomplete JSON event still cannot be dispatched at EOF.
+  if (parts.length === 1 && parts[0].trim() === "[DONE]") yield parts[0];
+}

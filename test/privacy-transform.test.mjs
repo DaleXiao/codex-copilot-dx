@@ -1,11 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { maskPrivacyRequest, createPrivacyStream, protectPrivacyResponse, createPrivacyRuleCache } from "../src/privacy-transform.mjs";
+import { maskPrivacyRequest, observePrivacyDelivery, createPrivacyStream, protectPrivacyResponse, createPrivacyRuleCache } from "../src/privacy-transform.mjs";
+import { runWithRequestContext } from "../src/request-context.mjs";
 
 const secret = Buffer.alloc(32, 7), noModel = async texts => texts.map(() => []);
 const key = "ghp_" + "a".repeat(36);
 const options = { protocol: "messages", client: "claude_app", secret, find: noModel };
 const body = text => ({ model: "model", messages: [{ role: "user", content: text }], max_tokens: 64 });
+test("delivery counts distinct restored and unresolved placeholders without publishing identifiers", async () => {
+  const session=await maskPrivacyRequest(body(key),options);
+  const known=session.body.messages[0].content, missing="{{CCDX_"+"1".repeat(24)+"}}";
+  const delivery=observePrivacyDelivery(session), observations=[];
+  runWithRequestContext({streamPerformance:{observeContext:value=>observations.push(value)}},()=>{
+    assert.equal(delivery.restoreText(known+" "+missing),key+" "+missing);
+    assert.equal(delivery.restoreToolValue({fixture:known}).fixture,key);
+    assert.equal(delivery.restoreValue({text:missing}).text,missing);
+  });
+  assert.deepEqual(observations.at(-1),{privacy_restored:1,privacy_unresolved:1});
+  assert.equal(observations.length,2);
+  delivery.release();
+});
 test("privacy masking preserves precise numeric literals in Responses function arguments", async () => {
   const numbers = '"id":9007199254740993,"negative":-9007199254740993,"decimal":0.123456789012345678901,"large":1e400,"small":1e-400,"zero":-0';
   const credential = 'a"b\\c\n中文';

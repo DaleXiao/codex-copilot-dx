@@ -114,7 +114,8 @@
       if (signature === failureSignature) return;
       failureSignature = signature;
       const list = element("failures");
-      const expanded = new Set([...list.querySelectorAll("details[open]")].filter(item => item.dataset.disclosureClosing !== "true").map(item => item.dataset.key));
+      const expanded = new Set([...list.querySelectorAll(".failure-toggle[aria-expanded=true]")].map(item => item.dataset.key));
+      const focused = document.activeElement?.closest?.(".failure-toggle")?.dataset.key;
       list.replaceChildren();
       const requests = Array.isArray(recentRequests) ? recentRequests.slice(-20) : [];
       const byRequest = new Map(requests.filter((request) => request.request_id).map((request) => [request.request_id, request]));
@@ -142,12 +143,25 @@
         emptyTable("failures", 4, "no_recent_request_failures_recorded");
         return;
       }
-      for (const failure of failures) {
+      for (const [index, failure] of failures.entries()) {
         const notModelRequest = ["not_found", "image_mcp", "models", "claude_models"].includes(failure.route);
-        const details = document.createElement("details");
-        details.dataset.key = `${failure.at}/${failure.request_id || failure.response_id}/${failure.code}`;
-        details.open = expanded.has(details.dataset.key);
-        const title = document.createElement("summary");
+        const detailRow = document.createElement("tr"), details = document.createElement("td");
+        detailRow.className = "request-detail-row failure-detail-row";
+        detailRow.id = "failure-detail-" + index;
+        details.colSpan = 4;
+        details.className = "request-detail-cell";
+        detailRow.append(details);
+        const title = document.createElement("button");
+        title.type = "button";
+        title.className = "failure-toggle";
+        title.dataset.key = `${failure.at}/${failure.request_id || failure.response_id}/${failure.code}`;
+        title.setAttribute("aria-controls", detailRow.id);
+        const toggle = open => {
+          title.setAttribute("aria-expanded", String(open));
+          detailRow.hidden = !open;
+        };
+        toggle(expanded.has(title.dataset.key));
+        title.addEventListener("click", () => toggle(detailRow.hidden));
         const timeline = failure.timeline;
         const attempt = (failure.attempt_timings || timeline?.attempts)?.at(-1);
         const seconds = retryAfterSeconds(failure);
@@ -174,6 +188,8 @@
         const at = failure.at ? time(failure.at, { date: true }) : phrase("unknown_time");
         const app = failure.application || timeline?.application;
         const row = tableRow([at, "", notModelRequest ? "" : failure.model || "", ""]);
+        row.className = "failure-summary-row";
+        ["time", "client", "model", "failure_reason"].forEach((key, index) => { row.children[index].dataset.field = phrase(key); });
         localize(row.children[1], app ? `flow_app_${app}` : "unknown");
         if (notModelRequest || !failure.model) localize(row.children[2], notModelRequest ? "not_applicable" : "unknown_model");
         const retryWait = seconds && cause === "issue_source_rate";
@@ -203,7 +219,7 @@
           attempt_timings: failure.attempt_timings || timeline?.attempts ? JSON.stringify(failure.attempt_timings || timeline.attempts) : undefined,
           timings_ms: timingText };
         const diagnostic = document.createElement("dl");
-        diagnostic.className = "failure-detail";
+        diagnostic.className = "request-detail-fields";
         const lines = [];
         for (const [key, value] of Object.entries(fields)) {
           if (value === undefined || value === null || value === "") continue;
@@ -213,7 +229,10 @@
           const rawValue = (typeof value?.key === "string" ? globalThis.ccdxLanguage.format(value.key, value.values) : String(value)).slice(0, 500);
           if (key === "retry" || (key === "message" && failure.local_message)) localize(content, rawValue);
           else content.textContent = rawValue;
-          diagnostic.append(label, content);
+          const field = document.createElement("div");
+          if (["message", "diagnostic_message", "attempt_timings", "timings_ms", "transport"].includes(key)) field.className = "request-detail-wide";
+          field.append(label, content);
+          diagnostic.append(field);
           lines.push(`${key}: ${rawValue}`);
         }
         const copy = document.createElement("button");
@@ -227,10 +246,11 @@
         });
         const privacy = document.createElement("p");privacy.className = "hint";
         localize(privacy, "upstream_messages_may_contain_sensitive_text");
-        details.append(title, diagnostic);
+        details.append(diagnostic);
         if (failure.diagnostic_message) details.append(privacy);
         details.append(copy);
-        row.children[3].append(details);list.append(row);
+        row.children[3].append(title);list.append(row, detailRow);
+        if (focused && focused === title.dataset.key) title.focus({ preventScroll: true });
       }
     }
     
@@ -332,6 +352,15 @@
     }
     function renderRequestTables(data) {
       const claudeMetrics = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
+      const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
+      const latencyPanel = element("request-latency-window");
+      if (latencyPanel) {
+        latencyPanel.hidden = !recentLatency.length;
+        const timing = sample => sample.samples
+          ? phrase("percentile_values", { p50: Number(sample.p50).toFixed(0), p95: Number(sample.p95).toFixed(0), samples: number(sample.samples) }) : "—";
+        const body = element("request-latency-body");
+        body.replaceChildren(...recentLatency.map(row => tableRow([phrase(`flow_app_${row.application}`), sourceLabel(row.provider), timing(row.headers), timing(row.content)])));
+      }
       const sourceBody = element("source-requests-body");
       if (sourceBody && visible(sourceBody)) {
         sourceBody.replaceChildren();
@@ -495,6 +524,7 @@
           ...(context.reconnect_request_id ? [["reconnect_request_id", context.reconnect_request_id]] : []),
           ...(attempt?.client_request_id ? [["client_request_id", attempt.client_request_id]] : []),
           ...(Number.isSafeInteger(context.privacy_count) ? [["request_masking", phrase("privacy_result", { count: context.privacy_count, ms: context.privacy_ms || 0 })]] : []),
+          ...["privacy_restored","privacy_unresolved"].flatMap(key => Number.isSafeInteger(context[key]) ? [[key, number(context[key])]] : []),
           ["wire_mib", finite(context.payload_bytes) ? `${(Number(context.payload_bytes) / 1048576).toFixed(2)} MiB` : "—"],
           ["images", number(context.images)], ["model_window", number(context.context_window_tokens)], ["input_window", ratio],
           ["output_requested", number(context.max_output_tokens_requested)], ["output_sent", number(context.max_output_tokens_sent)], ["output_used", number(context.output_tokens)],

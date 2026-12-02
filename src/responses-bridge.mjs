@@ -1,11 +1,12 @@
 import { markToolActivity } from "./stream-performance.mjs";
 import { randomUUID } from "node:crypto";
 import { chatCompletions } from "./copilot.mjs";
-import { webStreamLines } from "./stream.mjs";
+import { webSseData } from "./stream.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { normalizeCallLessToolOutputs, regroupImageToolOutputs } from "./responses-tool-output.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { chatUsageForResponses } from "./usage-normalization.mjs";
+import { isGeminiModelId } from "./models.mjs";
 import {
   abortErrorStatusCode,
   isAbortLikeError,
@@ -81,16 +82,31 @@ function chatCompatibilityError(kind, itemType) {
   return error;
 }
 
-function emptyReasoningItem(item) {
-  return item?.type === "reasoning" && Array.isArray(item.summary) && item.summary.length === 0
-    && (item.content === undefined || Array.isArray(item.content) && item.content.length === 0)
+export function omitOptionalHostedSearch(body) {
+  const search = tool => tool?.type === "web_search" || tool?.type === "web_search_preview";
+  if (!Array.isArray(body.tools)) return body;
+  const tools = body.tools.filter(tool => !search(tool));
+  const choice = body.tool_choice;
+  if (search(choice) || choice === "required" && body.tools.length && !tools.length) throw chatCompatibilityError("tool", "web_search");
+  if (tools.length === body.tools.length) return body;
+  if (choice?.type !== "allowed_tools" || !Array.isArray(choice.tools)) return { ...body, tools };
+  const allowed = choice.tools.filter(tool => !search(tool));
+  if (!allowed.length && choice.mode === "required") throw chatCompatibilityError("tool", "web_search");
+  return { ...body, tools, tool_choice: allowed.length ? { ...choice, tools: allowed } : "none" };
+}
+
+function displayReasoningItem(item) {
+  return item?.type === "reasoning" && Array.isArray(item.summary)
+    && (item.content == null || Array.isArray(item.content) && item.content.length === 0)
     && item.encrypted_content == null
-    && Object.keys(item).every(key => ["type", "id", "status", "summary", "content", "encrypted_content"].includes(key));
+    && Object.keys(item).every(key => ["type", "id", "status", "summary", "content", "encrypted_content"].includes(key))
+    && (item.summary.length === 0 || /^rs_ccdx_[a-f0-9]{32}$/.test(item.id || "") && item.summary.every(part =>
+      part?.type === "summary_text" && typeof part.text === "string" && Object.keys(part).every(key => key === "type" || key === "text")));
 }
 
 const isEmptyUser = message => message.role === "user" && (message.content === "" || Array.isArray(message.content) && message.content.length === 0);
 
-export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream = true } = {}) {
+export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream = true, flattenSystemText = false } = {}) {
   body = regroupImageToolOutputs(body);
   const messages = [];
   let emptyUserPlaceholder = false;
@@ -140,7 +156,11 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream =
         && ["user", "assistant", "system", "developer"].includes(item?.role)
         && Object.prototype.hasOwnProperty.call(item, "content");
       if (item?.type === "message" || isEasyMessage) {
-        const message = { role: item.role, content: messageContent(item.content, item) };
+        let content = messageContent(item.content, item);
+        if (flattenSystemText && item.role === "system" && Array.isArray(content) && content.length &&
+          content.every(part => part.type === "text" && Object.keys(part).every(key => key === "type" || key === "text")))
+          content = content.map(part => part.text).join("\n");
+        const message = { role: item.role, content };
         if (isEmptyUser(message)) emptyUserPlaceholder = true;
         messages.push(message);
       } else if (item?.type === "agent_message") {
@@ -195,7 +215,7 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream =
           if (!adapted) throw chatCompatibilityError("input item", "function_call_output");
           messages.push({ role: "user", content: messageContent(adapted.input[0].content) });
         }
-      } else if (emptyReasoningItem(item)) {
+      } else if (displayReasoningItem(item)) {
         continue;
       } else {
         throw chatCompatibilityError("input item", item?.type);
@@ -300,6 +320,22 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream =
 
 function uid() { return randomUUID().replace(/-/g, ""); }
 function chatReasoningId() { return `rs_ccdx_${uid()}`; }
+const noGeminiOutput = () => invalidUpstreamStream("Gemini ended without an answer or a complete tool call. Try the request again.", "ccdx_chat_no_visible_output");
+
+function messageParts(message) {
+  const content = chatOutputParts(message?.content);
+  if (typeof message?.refusal === "string" && message.refusal && !content.some(part => !part.thought))
+    content.push({ text: message.refusal, thought: false });
+  return content;
+}
+
+function checkGeminiTerminal(model, actual, finish, hasText, hasTool) {
+  if (!isGeminiModelId(model) && !isGeminiModelId(actual)) return;
+  if (finish != null && !["stop", "tool_calls", "length", "content_filter"].includes(finish))
+    throw incompleteUpstreamStream("Gemini finish reason");
+  if (finish === "tool_calls" ? !hasTool : finish !== "length" && finish !== "content_filter" && !hasText && !hasTool)
+    throw noGeminiOutput();
+}
 
 function chatTerminal(finishReason) {
   const reason = finishReason === "length" ? "max_output_tokens"
@@ -326,14 +362,17 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
     const name = call?.function?.name || "";
     return terminal.status === "completed" ? !allowed.has(name) : name && ![...allowed].some(candidate => candidate.startsWith(name));
   }) || terminal.status === "completed" && toolChoice.allowed_tools.mode === "required" && !msg?.tool_calls?.length)) throw disallowedUpstreamTool();
-  for (const { text, thought } of chatOutputParts(msg?.content)) {
+  const parts = messageParts(msg);
+  checkGeminiTerminal(model, chatResp.model, choice?.finish_reason, parts.some(part => !part.thought && part.text.trim()),
+    msg?.tool_calls?.some(call => typeof call?.function?.name === "string" && call.function.name.length));
+  for (const { text, thought } of parts) {
     output.push(thought ? { type: "reasoning", id: chatReasoningId(), summary: [{ type: "summary_text", text }] }
       : { type: "message", id: `msg_${uid()}`, role: "assistant", status: terminal.status, content: [{ type: "output_text", text }] });
   }
   if (msg?.tool_calls) for (const tc of msg.tool_calls) output.push(toolAdapter
     ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name: tc.function?.name, arguments: tc.function?.arguments }, terminal.status)
     : { type: "function_call", id: tc.id, call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments, status: terminal.status });
-  return { id, object: "response", ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
+  return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 
 export async function forwardToChat(chatReq, emitEvent, onDone, onError, options = {}) {
@@ -403,6 +442,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
   onUpstreamResponse?.(resp);
   abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
   const respId = `resp_${uid()}`;
+  const createdAt = Math.floor(Date.now() / 1000);
   let actualModel = requestModel;
   let finishReason = null;
   let fullText = "";
@@ -435,6 +475,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       item: { type: "message", id: messageItem.id, role: "assistant", status: "in_progress", content: [] },
     });
     await emitEvent("response.content_part.added", {
+      item_id: messageItem.id,
       output_index: messageItem.outputIndex,
       content_index: 0,
       part: { type: "output_text", text: "" },
@@ -483,6 +524,9 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
 
   const emitTerminal = async () => {
     const terminal = chatTerminal(finishReason);
+    const hasTool = toolCalls.size > 0 && [...toolCalls.values()].every(tool => tool.name);
+    checkGeminiTerminal(requestModel, actualModel, finishReason, Boolean(fullText.trim()), hasTool);
+    if (hasTool && (isGeminiModelId(requestModel) || isGeminiModelId(actualModel))) markPerformanceOutput();
     if (allowed && terminal.status === "completed" && ([...toolCalls.values()].some(tool => !allowed.has(tool.name)) || allowedRequired && !toolCalls.size)) throw disallowedUpstreamTool();
     if (!messageItem && !reasoningItem && toolCalls.size === 0) await ensureMessageItem();
     const output = [];
@@ -504,8 +548,8 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
         status: terminal.status,
         content: [{ type: "output_text", text: fullText }],
       };
-      await emitEvent("response.output_text.done", { output_index: messageItem.outputIndex, content_index: 0, text: fullText });
-      await emitEvent("response.content_part.done", { output_index: messageItem.outputIndex, content_index: 0, part: item.content[0] });
+      await emitEvent("response.output_text.done", { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, text: fullText });
+      await emitEvent("response.content_part.done", { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, part: item.content[0] });
       await emitEvent("response.output_item.done", { output_index: messageItem.outputIndex, item });
       output[messageItem.outputIndex] = item;
     }
@@ -535,6 +579,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       response: {
         id: respId,
         object: "response",
+        created_at: createdAt,
         ...terminal,
         model: actualModel,
         output: output.filter(Boolean),
@@ -548,15 +593,14 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
   };
 
   try {
-    await emitEvent("response.created", { response: { id: respId, object: "response", status: "in_progress", model: actualModel, output: [] } });
-    for await (const line of webStreamLines(resp, {
+    await emitEvent("response.created", { response: { id: respId, object: "response", created_at: createdAt, status: "in_progress", model: actualModel, output: [] } });
+    for await (const eventData of webSseData(resp, {
       onChunk: () => {
         markUpstreamActivity();
-        abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
       },
     })) {
-      if (!line.startsWith("data: ")) continue;
-      const data = line.slice(6).trim();
+      const data = eventData.trim();
+      if (!data) continue;
       if (data === "[DONE]") { const completed = await emitTerminal();if (completed) sourceResponseAccepted(resp);onDone();return completed; }
       let parsed;
       try {
@@ -581,17 +625,23 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
         markOutputTokens(usage?.output_tokens);
       }
       const choice = parsed.choices?.[0];
+      if (choice?.finish_reason && choice.finish_reason !== finishReason) abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
       if (choice?.finish_reason) finishReason = choice.finish_reason;
       const delta = choice?.delta;
       if (!delta) continue;
-      const parts = chatOutputParts(delta.content);
-      if (parts.length || isChatOutputDelta(delta)) markPerformanceOutput();
+      const parts = messageParts(delta);
+      if (parts.length || delta.reasoning_content ||
+        Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => call?.function?.arguments))
+        abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+      if (isGeminiModelId(requestModel) || isGeminiModelId(actualModel)) {
+        if (parts.some(part => !part.thought && part.text.trim())) markPerformanceOutput();
+      } else if (parts.length || isChatOutputDelta(delta)) markPerformanceOutput();
       for (const { text, thought } of parts) {
         if (thought) await appendReasoning(text);
         else {
           const message = await ensureMessageItem();
           fullText += text;
-          await emitEvent("response.output_text.delta", { output_index: message.outputIndex, content_index: 0, delta: text });
+          await emitEvent("response.output_text.delta", { item_id: message.id, output_index: message.outputIndex, content_index: 0, delta: text });
         }
       }
       if (delta.tool_calls) {

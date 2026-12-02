@@ -11,6 +11,7 @@ import { createAntigravityToolBatches } from "../src/antigravity-tool-batches.mj
 import { antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 
 const user = text => ({ role: "user", parts: [{ text }] });
+const modelText = text => ({ role: "model", parts: [{ text }] });
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-continuation-"));
   const options = { home, env: {} }, stores = [];
@@ -317,4 +318,84 @@ test("parallel tool interruption and historical result receipts remain safe afte
   next.begin(convert(next));
   next.finish([]);
   next.end();
+});
+
+test("a completed gateway tool batch split at message 92 can replay after restart", t => {
+  const { open } = fixture(t), owner = "fixture-owner", scope = "long-thread";
+  let storage = open(), engine = createAntigravityContinuation(storage);
+  const prefix = Array.from({ length: 91 }, (_, index) => (index % 2 ? modelText : user)("synthetic-" + index));
+  const calls = ["a","b"].map((id, index) => ({ id, name: "lookup_" + id, args: { index } }));
+  const callRow = call => ({ role: "model", parts: [{ functionCall: call }] });
+  const result = ({ id, name }) => ({ functionResponse: { id, name, response: { ok: true } } });
+  const resultRow = call => ({ role: "user", parts: [result(call)] });
+  const prepare = contents => engine.prepare(scope, owner, { contents }, [], true);
+  const convert = context => antigravityToChat(context.restoreSettledHistory(context.request), {
+    model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+  }).chat;
+  const first = prepare(prefix);
+  first.begin(convert(first));
+  first.finish(calls, { ids: ["a","b"], value: "fixture-opaque" });
+  first.end();
+  const settled = prepare([...prefix, { role: "model", parts: calls.map(functionCall => ({ functionCall })) },
+    { role: "user", parts: calls.map(result) }]);
+  settled.begin(convert(settled));
+  settled.finish([]);
+  settled.end();
+  storage.close();
+  storage = open();
+  engine = createAntigravityContinuation(storage);
+
+  const split = [...prefix, callRow(calls[0]), resultRow(calls[0]), callRow(calls[1]), resultRow(calls[1]),
+    modelText("previous reply"), user("new input")];
+  for (const change of ["arguments","result"]) {
+    const forged = structuredClone(split);
+    if (change === "arguments") forged[91].parts[0].functionCall.args.index = 9;
+    else forged[92].parts[0].functionResponse.response.ok = false;
+    assert.throws(() => convert(prepare(forged)), { code: "ccdx_antigravity_continuation_tool_origin" });
+  }
+  const resumed = prepare(split), chat = convert(resumed);
+  assert.deepEqual(chat.messages.filter(message => message.role === "tool").map(message => message.tool_call_id), ["a","b"]);
+  const reassembled = resumed.attachReasoning(chat).messages.find(message => message.tool_calls?.length === 2);
+  assert.equal(reassembled.reasoning_opaque, "fixture-opaque");
+  resumed.begin(chat);
+  resumed.finish([]);
+  resumed.end();
+  assert.throws(() => prepare(split), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
+test("a compacted conversation can keep verified progress without replaying pending tools", t => {
+  const { open } = fixture(t), owner = "fixture-owner", storage = open();
+  const prefix = Array.from({ length: 15 }, (_, index) => (index % 2 ? modelText : user)("fixture-" + index));
+  const calls = ["a","b"].map((id, index) => ({ id, name: "lookup_" + id, args: { index } }));
+  const group = { role: "model", parts: calls.map(functionCall => ({ functionCall })) };
+  const receipt = { role: "user", parts: [{ functionResponse: { id: "a", name: "lookup_a", response: { result: "done" } } }] };
+  const summary = user("synthetic compacted history"), followup = user("continue safely");
+  for (const legacy of [false,true]) {
+    const scope = "compaction-" + legacy, engine = createAntigravityContinuation(storage);
+    const prepare = contents => engine.prepare(scope, owner, { contents }, [], true);
+    const convert = context => antigravityToChat(context.request, {
+      model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+    }).chat;
+    const first = prepare(prefix);
+    first.begin(convert(first));
+    first.finish(calls);
+    first.end();
+    if (legacy) storage.change(scope, owner, db => {
+      const current = db.get("attempt", first.id);
+      const { tail, ...beforeTailSchema } = current.value;
+      db.put("attempt", first.id, current.state, beforeTailSchema);
+    });
+
+    const missing = prepare([summary, followup]);
+    assert.throws(() => missing.begin(convert(missing)), { code: "ccdx_antigravity_continuation_outcome_unknown" });
+    const compacted = [summary, ...(legacy ? [] : prefix.slice(-3)), group, receipt, followup];
+    const resumed = prepare(compacted);
+    assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+    const chat = convert(resumed);
+    assert.deepEqual(chat.messages.filter(message => message.role === "tool").map(message => message.tool_call_id), ["a"]);
+    assert.deepEqual(chat.messages.filter(message => message.tool_calls).flatMap(message => message.tool_calls.map(call => call.id)), ["a"]);
+    resumed.begin(chat);
+    resumed.finish([]);
+    resumed.end();
+  }
 });

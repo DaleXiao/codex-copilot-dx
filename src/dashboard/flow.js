@@ -91,11 +91,26 @@
     for (const [index, row] of records.entries()) {
       const id = row.request_id || JSON.stringify([row.application, row.provider, row.model, index]);wanted.add(id);
       let tr = detailRows.get(id);
-      if (!tr) { tr = entry("tr");for (let i = 0; i < 6; i++) tr.append(entry("td"));detailRows.set(id, tr); }
+      if (!tr) {
+        tr = entry("tr");for (let i = 0; i < 6; i++) tr.append(entry("td"));
+        tr.children[3].className = "flow-request-state";
+        const previous = entry("small");previous.className = "flow-previous-result";previous.hidden = true;
+        tr.children[3].append(entry("span"), previous);
+        tr.children[4].className = "flow-request-number";tr.children[5].className = "flow-request-number";
+        detailRows.set(id, tr);
+      }
       const values = [appName(row.application), sourceName(row.provider, awaitingMetadata(row)), modelName(row.model, awaitingMetadata(row)), format(fresh ? status(row) : "flow_last_observed"), `${((row.elapsed_ms + Math.max(0, Date.now() - sampledAt)) / 1000).toFixed(1)} s`, row.upstream_attempts.toLocaleString()];
-      if (row.previous_request) values[3] += " (" + format("flow_previous_result", { reason: row.previous_request.stop_reason || row.previous_request.outcome || "—", seconds: (row.previous_request.elapsed_ms / 1000).toFixed(1) }) + ")";
+      const fieldNames = ["client", "source", "model", "state", "flow_elapsed", "attempts"];
       tr.title = row.session_id ? format("flow_session_previous", { session: row.session_id, reason: row.previous_request?.stop_reason || row.previous_request?.outcome || "—", seconds: row.previous_request ? (row.previous_request.elapsed_ms / 1000).toFixed(1) : "—" }) : format("flow_session_unknown");
-      values.forEach((value, i) => { if (tr.children[i].textContent !== value) tr.children[i].textContent = value; });
+      values.forEach((value, i) => {
+        const node = i === 3 ? tr.children[i].firstElementChild : tr.children[i];
+        if (node.textContent !== value) node.textContent = value;
+        const name = format(fieldNames[i]);if (tr.children[i].dataset.field !== name) tr.children[i].dataset.field = name;
+      });
+      const previous = tr.children[3].lastElementChild;
+      const text = row.previous_request ? format("flow_previous_result", { reason: row.previous_request.stop_reason || row.previous_request.outcome || "—", seconds: (row.previous_request.elapsed_ms / 1000).toFixed(1) }) : "";
+      if (previous.textContent !== text) previous.textContent = text;
+      previous.hidden = !text;
       if (body.children[index] !== tr) body.insertBefore(tr, body.children[index] || null);
     }
     for (const [id, tr] of detailRows) if (!wanted.has(id)) { tr.remove();detailRows.delete(id); }

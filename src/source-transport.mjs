@@ -2,6 +2,13 @@ import { SOURCE_HTTP_CONTEXT } from "./source-response.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { markUpstreamStarted, markRequestObservation } from "./stream-performance.mjs";
 
+const notSent = Symbol("upstream request not sent");
+export function proveUpstreamNotSent(error) {
+  if (error && typeof error === "object") error[notSent] = true;
+  return error;
+}
+export const upstreamProvenNotSent = error => error?.[notSent] === true;
+
 const send = input => {
   input.onUpstreamStart?.();if (input.observe) { markUpstreamStarted(input.stream);if (input.evidence) markRequestObservation(input.evidence); }
   return input.send.apply(input.receiver, input.args);

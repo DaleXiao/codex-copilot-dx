@@ -54,3 +54,41 @@ export function copilotGatewayHistory(contents) {
   }
   return { contents: history, boundaries };
 }
+
+function settledToolPair(contents, index) {
+  const [model, user] = [contents[index], contents[index + 1]];
+  if (model?.role !== "model" || user?.role !== "user" || model.parts?.length !== 1 || user.parts?.length !== 1) return null;
+  const [callPart, resultPart] = [model.parts[0], user.parts[0]];
+  const call = callPart?.functionCall, result = resultPart?.functionResponse;
+  if (!call?.id || typeof call.id !== "string" || result?.id !== call.id || result.name !== call.name
+    || !isObject(result.response) || Object.keys(callPart).length !== 1 || Object.keys(resultPart).length !== 1) return null;
+  return { call, result, callPart, resultPart };
+}
+
+// This changes only the wire history. The caller must attest the full original
+// batch and every result, so pending calls never become historical evidence.
+export function restoreSettledToolGroups(request, findSize, verifies) {
+  const { contents } = request;
+  if (!Array.isArray(contents) || contents.length < 5) return request;
+  let output, cursor = 0;
+  for (let index = 0; index + 4 < contents.length; index++) {
+    const first = settledToolPair(contents, index), second = first && settledToolPair(contents, index + 2);
+    if (!second) continue;
+    const size = findSize(first.call.id);
+    if (!size || size < 2 || size > 256 || index + size * 2 >= contents.length) continue;
+    const pairs = [first, second];
+    for (let member = 2; member < size; member++) {
+      const pair = settledToolPair(contents, index + member * 2);
+      if (!pair) break;
+      pairs.push(pair);
+    }
+    if (pairs.length !== size || !verifies(pairs)) continue;
+    output ||= [];
+    for (; cursor < index; cursor++) output.push(contents[cursor]);
+    output.push({ role: "model", parts: pairs.map(pair => pair.callPart) },
+      { role: "user", parts: pairs.map(pair => pair.resultPart) });
+    cursor = index + size * 2;
+    index = cursor - 1;
+  }
+  return output ? { ...request, contents: output.concat(contents.slice(cursor)) } : request;
+}

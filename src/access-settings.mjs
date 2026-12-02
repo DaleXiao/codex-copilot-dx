@@ -162,6 +162,25 @@ export function readAccessSettings(options = {}) {
   try { return checkedAccessSettings(JSON.parse(readBoundedFileSync(accessSettingsPath(options), { maxBytes: 8 * 1024 * 1024, encoding: "utf8" }))); }
   catch (error) { if (error.code === "ENOENT") return defaultAccessSettings();throw accessError("ccdx_connections_invalid", 409); }
 }
+export function createAccessSettingsReader(options) {
+  const file = accessSettingsPath(options);
+  let version, cached;
+  const revision = () => {
+    try {
+      const current = fs.statSync(file, { bigint: true });
+      if (current.isFile()) return [current.dev, current.ino, current.size, current.mtimeNs, current.ctimeNs].join(":");
+    } catch { /* The strict reader handles missing or invalid settings. */ }
+    return undefined;
+  };
+  return () => {
+    const before = revision();
+    if (before !== undefined && before === version) return cached;
+    const value = readAccessSettings(options);
+    version = before !== undefined && before === revision() ? before : undefined;
+    cached = value;
+    return value;
+  };
+}
 export function updateAccessSettings(change, options = {}) {
   const file = accessSettingsPath(options);fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   return withFileLockSync(`${file}.lock`, () => {

@@ -8,9 +8,10 @@ import { apiUrl, accessError } from "../access-settings.mjs";
 import { privateHelperEnvironment } from "../private-helper-environment.mjs";
 import { transportErrorDetails } from "../operation-error.mjs";
 import { apiTargetAllowed } from "../api-target.mjs";
+import { proveUpstreamNotSent } from "../source-transport.mjs";
 
 export async function createApiNetwork({ targets, geminiModelsUrl, env = process.env, platform = process.platform, signal,
-  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork } = {}) {
+  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000 } = {}) {
   const urls = new Set(targets.map(raw => new URL(apiUrl(raw)).href));if (!urls.size || urls.size > 8) throw accessError("ccdx_api_url_invalid");
   const first = new URL([...urls][0]);
   if (geminiModelsUrl && !urls.has(new URL(apiUrl(geminiModelsUrl)).href)) throw accessError("ccdx_api_url_invalid");
@@ -25,7 +26,7 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
       requestImpl = worker.requestImpl;
     }
   }
-  const agent = worker ? undefined : createProxyAgent(plan, { freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;
+  const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;
   const close = () => { if (closed) return;closed = true;agent?.destroy();worker?.close();finishRetiring?.(); };
   return {
     healthy: () => !closed && !broken && !retiring && (!worker || worker.healthy()),
@@ -35,12 +36,18 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
         if (closed || retiring || !apiTargetAllowed(url.href, [...urls], init.method || "GET", geminiModelsUrl) || !["GET", "POST"].includes(init.method || "GET")) { reject(accessError("ccdx_api_url_invalid"));return; }
         if (init.signal?.aborted) { reject(init.signal.reason);return; }
         active++;
-        let req, incoming, socket, phase = "request", handedOff = false, released = false;
+        let req, incoming, socket, timer, phase = "request", handedOff = false, released = false, bodyFinished = false, reported = false;
+        const bodySent = () => {
+          if (!reported && bodyFinished && socket && phase === "request") {
+            reported = true;init.onBodySent?.();
+          }
+        };
         const release = () => { if (released) return;released = true;active--;if (retiring && !active) close(); };
         const lookup = error => { phase = error ? "dns" : "connect"; };
         const connected = () => { phase = "tls"; };
-        const secure = () => { phase = "request"; };
+        const secure = () => { clearTimeout(timer);phase = "request";bodySent(); };
         const cleanup = () => {
+          clearTimeout(timer);
           init.signal?.removeEventListener("abort", abort);
           socket?.off("lookup", lookup);socket?.off("connect", connected);socket?.off("secureConnect", secure);
         };
@@ -49,6 +56,8 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
           cleanup();
           const failure = new Error("API transport failed", { cause: error });
           failure.transport = { ...transportErrorDetails(error), phase, reused_socket: typeof req?.reusedSocket === "boolean" ? req.reusedSocket : null };
+          if (requestImpl === https.request && !handedOff && !req?.reusedSocket &&
+            (!socket && !req?.socket || ["dns","connect","tls"].includes(phase))) proveUpstreamNotSent(failure);
           release();
           reject(failure);
         };
@@ -70,9 +79,12 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
           });
           req.once("socket", value => {
             socket = value;
-            if (!value.connecting || req.reusedSocket) return;
+            if (!value.connecting || req.reusedSocket) { bodySent();return; }
             phase = "connect";value.once("lookup", lookup);value.once("connect", connected);value.once("secureConnect", secure);
+            timer = setTimeout(() => req.destroy(Object.assign(new Error("Upstream connection timed out"), { code: "ETIMEDOUT", syscall: "connect" })), connectTimeoutMs);
+            timer.unref?.();
           });
+          req.once("finish", () => { bodyFinished = true;bodySent(); });
           req.on("error", failed);init.signal?.addEventListener("abort", abort, { once: true });
           if (init.signal?.aborted) { abort();return; }req.end(init.body);
         } catch (error) { failed(error);req?.destroy(); }

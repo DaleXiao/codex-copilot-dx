@@ -12,7 +12,7 @@ import {createCopilotWeb} from "./copilot-web.mjs";
 import {hasManagedAntigravityGateway,inspectGeminiApp,planGeminiAppLaunch} from "./gemini-app.mjs";
 import {launchWindowsAntigravity} from "./windows-antigravity-app.mjs";
 import {readUserSettings,userSettingsPath} from "./user-settings.mjs";
-import {readAccessSettings} from "./access-settings.mjs";
+import {createAccessSettingsReader} from "./access-settings.mjs";
 import {readClientGatewayKeys} from "./client-gateway-keys.mjs";
 import {createConversationSourceGuard} from "./conversation-source-guard.mjs";
 import {readSavedGithubToken,readGithubTokenMetadata} from "./auth-credentials.mjs";
@@ -42,7 +42,7 @@ const gatewayNativeAlias=row=>ANTIGRAVITY_NATIVE_PREFIX+createHash("sha256").upd
 export function createAntigravityRuntime({client,models=()=>[],refreshModels,privacy,home=os.homedir(),env=process.env,platform=process.platform,inspect=inspectGeminiApp,
   exec=execute,launchWindows=launchWindowsAntigravity,searchFn,imageFn,guardSource,googleFetch,acquireRequest,applicationControl,readToken=()=>readSavedGithubToken(home),
   upstreamTimeoutMs=180000,copilotTimeoutMs,nativeSources=()=>[],getSource=()=>null,handleGatewayRequest,startGateway=startAntigravityGateway,...timeouts}={}) {
-  const options={home,env},guard=createConversationSourceGuard(options);
+  const options={home,env},guard=createConversationSourceGuard(options),access=createAccessSettingsReader(options);
   const continuationStore=createAntigravityContinuationStore(options);
   const catalogIdentifiers=createAntigravityCatalogIdentifiers(options);
   const modelSwitches=createAntigravityModelSwitches();
@@ -69,7 +69,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   };
   const defaultCopilotTimeoutMs=parseTimerMs(env.CCDX_UPSTREAM_TIMEOUT_MS,180000);
   const effectiveCopilotTimeoutMs=saved=>copilotTimeoutMs??(saved.copilot_timeout_seconds===null?defaultCopilotTimeoutMs:saved.copilot_timeout_seconds*1000);
-  const available=(saved=settings())=>saved.enabled&&readAccessSettings(options).providers.github?models():[];
+  const available=(saved=settings())=>saved.enabled&&access().providers.github?models():[];
   const nativeModels=(sourceId=settings().native_source)=>{
     if(!sourceId)return [];
     const source=nativeSources().find(item=>item.id===sourceId);
@@ -183,14 +183,17 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     return null;
   }
-  const sourceGuard=guardSource||(async(body,source,signal)=>{
+  const sourceGuard=guardSource||(async(body,source,signal,gatewayIds)=>{
     const labels=body.request?.labels||{},id=labels.root_cascade_id||labels.cascade_id;
-    if(typeof id!=="string"||!id||id.length>160)throw httpError("Antigravity request has no stable conversation identifier",400);
+    if(!gatewayIds?.length&&(typeof id!=="string"||!id||id.length>160))throw httpError("Antigravity request has no stable conversation identifier",400);
     const github=source==="github"?githubProfiles():null;
     const profile=github?.transport||profileFor(source);
     if(!profile)throw httpError("Antigravity source is unavailable",503);
-    try { await guard("gemini",github?.account||profile,{messages:[]},{session_id:id},readClientGatewayKeys({...options,create:false}).codex,
-      undefined,signal,github?.account?profile:undefined); }
+    try {
+      const owner=github?.account||profile,salt=readClientGatewayKeys({...options,create:false}).codex,previous=github?.account?profile:undefined;
+      if(gatewayIds?.length)await guard.antigravity(owner,gatewayIds,salt,signal,previous);
+      else await guard("gemini",owner,{messages:[]},{session_id:id},salt,undefined,signal,previous);
+    }
     catch(error){
       if(error.code==="ccdx_conversation_source_changed"){
         const message=await sourceConflictMessage(body).catch(()=>null);
@@ -280,7 +283,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     return handler(req,res,{...wire,launch:listener});
   }
   function snapshot(){
-    const {catalog_seed,...config}=settings(),sourceEnabled=readAccessSettings(options).providers.github,activity=handler.snapshot(config);
+    const {catalog_seed,...config}=settings(),sourceEnabled=access().providers.github,activity=handler.snapshot(config);
     const sources=nativeSources(), selectedNative=sources.find(item=>item.id===config.native_source);
     const catalog=models();
     const listed=antigravityCopilotModels(catalog).map(({id,model,displayName,effort,maxTokens})=>({id,model,name:displayName,effort,context_window:maxTokens,default:id===config.default_model,selected:config.selected_models===null||config.selected_models.includes(id)}));
@@ -320,14 +323,14 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(operation==="confirm-model-switch"){
       if(typeof input.model_switch_id!=="string"||!/^[a-f0-9]{32}$/.test(input.model_switch_id))throw httpError("Select a model switch in CCDX WebUI",400);
       const owner=continuationOwner();
-      if(!owner||!settings().enabled||!readAccessSettings(options).providers.github)throw httpError("Antigravity Copilot access is unavailable",409);
+      if(!owner||!settings().enabled||!access().providers.github)throw httpError("Antigravity Copilot access is unavailable",409);
       modelSwitches.approve(input.model_switch_id,owner,modelSwitchRevision());
       return snapshot();
     }
     if(operation==="recover"){
       if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Choose Continue from confirmed progress next to the recovery code in the CCDX WebUI",400);
       const owner=continuationOwner();
-      if(!owner||!gateway?.active()||!settings().enabled||!readAccessSettings(options).providers.github)throw httpError("Antigravity gateway recovery is unavailable",409);
+      if(!owner||!gateway?.active()||!settings().enabled||!access().providers.github)throw httpError("Antigravity gateway recovery is unavailable",409);
       handler.continuation.arm(owner,input.recovery_id);
       lastOperation={action:operation,status:"recovery_ready"};
       return snapshot();
@@ -404,7 +407,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       withFileLockSync(file+".lock",()=>{
         const saved=readUserSettings({...options,strict:true});
         if(operation==="enable"&&![key,modelKey,defaultKey].some(name=>Object.hasOwn(saved,name))
-          &&readAccessSettings(options).providers.github&&antigravityCopilotModels(models()).some(model=>model.id===initialDefaultModel))
+          &&access().providers.github&&antigravityCopilotModels(models()).some(model=>model.id===initialDefaultModel))
           saved[defaultKey]=initialDefaultModel;
         saved[key]=operation==="enable";
         atomicWriteFileIfChangedSync(file,JSON.stringify(saved,null,2)+"\n",{mode:0o600});

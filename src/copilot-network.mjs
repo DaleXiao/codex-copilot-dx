@@ -1,0 +1,39 @@
+import { createApiNetwork } from "./providers/api-network.mjs";
+import { proveUpstreamNotSent } from "./source-transport.mjs";
+
+const PROXY_REVISION_MS = 30_000;
+const MAX_TARGETS = 12;
+
+export function createCopilotNetwork({ env = process.env, now = Date.now, create = createApiNetwork, platform = process.platform } = {}) {
+  const entries = new Map();
+  const configured = Number(env.CCDX_COPILOT_CONNECT_TIMEOUT_MS);
+  const connectTimeoutMs = Number.isSafeInteger(configured) && configured >= 1000 && configured <= 120_000 ? configured : 30_000;
+  const retire = entry => { if (entry) void entry.ready.then(network => network.retire(), () => {}); };
+  return async (url, init) => {
+    init.signal?.throwIfAborted();
+    let entry = entries.get(url);
+    if (!entry || now() >= entry.expires || entry.network && !entry.network.healthy()) {
+      retire(entry);
+      entries.delete(url);
+      if (entries.size >= MAX_TARGETS) {
+        const [key, oldest] = entries.entries().next().value;
+        entries.delete(key); retire(oldest);
+      }
+      const current = { expires: now() + PROXY_REVISION_MS };
+      current.ready = Promise.resolve().then(() => create({ targets: [url], env, platform, connectTimeoutMs,
+        signal: AbortSignal.timeout(3500) })).then(network => {
+        current.network = network;return network;
+      }, error => {
+        if (entries.get(url) === current) entries.delete(url);
+        throw proveUpstreamNotSent(error);
+      });
+      entries.set(url, current);
+      entry = current;
+    }
+    const network = await entry.ready;
+    if (init.signal?.aborted) throw proveUpstreamNotSent(init.signal.reason);
+    return network.fetch(url, init);
+  };
+}
+
+export const fetchCopilotNetwork = createCopilotNetwork();

@@ -55,6 +55,21 @@ test("histogram percentile estimates retain samples, partial failures and overfl
   assert.equal(metrics.snapshot().by_route.responses.errors_with_output, 3);
 });
 
+test("the recent latency window separates headers and usable output, then rotates", () => {
+  let time=0;
+  const metrics=createStreamPerformanceMetrics({routeNames:["antigravity"],now:()=>time});
+  const request=metrics.begin("antigravity",{application:"gemini_app"});
+  request.setProvider("github");request.upstreamStarted();
+  time=4500;request.upstreamHeaders(200);
+  time=77200;request.antigravityProgress("downstream_first_content");request.firstOutput();
+  request.finish({statusCode:200});
+  assert.deepEqual(metrics.snapshot().recent_latency,[{application:"gemini_app",provider:"github",
+    headers:{samples:1,p50:4500,p95:4500},content:{samples:1,p50:72700,p95:72700}}]);
+  assert.equal(metrics.activitySnapshot().recent_latency,undefined);
+  time=61*60000;
+  assert.equal(metrics.snapshot().recent_latency,undefined);
+});
+
 test("slow Antigravity requests retain their delivery stages after the recent request ring rolls over",()=>{
   let time=0;
   const metrics=createStreamPerformanceMetrics({routeNames:["antigravity","responses"],now:()=>time});

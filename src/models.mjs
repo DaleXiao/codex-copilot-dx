@@ -30,6 +30,10 @@ export function modelSupportsChatCompletions(model) {
   return modelEndpoints(model).some(path => ["/chat/completions", "/v1/chat/completions"].includes(path));
 }
 
+export function isGeminiModelId(model) {
+  return typeof model === "string" && /(?:^|\/)gemini[-_.]/i.test(model);
+}
+
 export function modelIsResponsesOnly(model) {
   const endpoints = modelEndpoints(model);
   const hasResponses = endpoints.includes("/responses") || endpoints.includes("/v1/responses");

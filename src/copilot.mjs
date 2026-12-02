@@ -1,5 +1,6 @@
 import { fetchWithBodyWriteTiming } from "./copilot-send-timing.mjs";
-import { observeUpstreamBodyWrite } from "./stream-performance.mjs";
+import { markUpstreamStarted, observeUpstreamBodyWrite } from "./stream-performance.mjs";
+import { upstreamProvenNotSent } from "./source-transport.mjs";
 import { randomUUID } from "node:crypto";
 import { status } from "./status.mjs";
 import { debugLog } from "./log.mjs";
@@ -164,6 +165,8 @@ export async function fetchCopilotUpstream(
     retryDelayMs = UPSTREAM_RETRY_DELAY_MS,
     observeBodyWrite = false,
     onBodySent,
+    requireUnsent = false,
+    observeStream = false,
   } = {},
 ) {
   const retryCount = parseUpstreamRetries(retries);
@@ -172,14 +175,17 @@ export async function fetchCopilotUpstream(
   const signal = init.signal;
   const target = upstreamTarget(url);
   const totalStart = Date.now();
+  const managedNetwork = fetchImpl === fetch && method === "POST" && /^https:\/\//i.test(String(url))
+    && (requireUnsent || /\/(?:chat\/completions|responses(?:\/compact)?)$/.test(target));
+  const transport = managedNetwork ? (await import("./copilot-network.mjs")).fetchCopilotNetwork : fetchImpl;
 
   for (let attempt = 0; ; attempt += 1) {
     const attemptStart = Date.now();
     debugLog(`upstream ${method} ${target} attempt=${attempt + 1}/${retryCount + 1}`);
     try {
       const observedPost = observeBodyWrite && method === "POST" && fetchImpl === fetch;
-      const observe = observedPost && observeUpstreamBodyWrite(init.headers?.["X-Request-Id"]);
-      const releaseInput = observedPost && retryCount === 0 && typeof onBodySent === "function";
+      const observe = observedPost ? observeUpstreamBodyWrite(init.headers?.["X-Request-Id"]) : undefined;
+      const releaseInput = observedPost && (retryCount === 0 || managedNetwork) && typeof onBodySent === "function";
       const report = releaseInput ? (kind, value) => {
         if (observe) observe(kind, value);
         if (kind === "sent" && !signal?.aborted) {
@@ -188,7 +194,14 @@ export async function fetchCopilotUpstream(
         }
       } : observe;
       if (releaseInput) init.redirect = "error";
-      const resp = await (report ? fetchWithBodyWriteTiming(url, init, report) : fetchImpl(url, init));
+      if (managedNetwork) report?.("start");
+      const reportBodySent = report && (() => {
+        const bytes = typeof init.body === "string" ? Buffer.byteLength(init.body) : init.body?.byteLength;
+        if (Number.isSafeInteger(bytes) && bytes > 0) report("chunk", bytes);
+        report("sent");
+      });
+      const resp = await (managedNetwork ? transport(url, { ...init, onBodySent: reportBodySent })
+        : report ? fetchWithBodyWriteTiming(url, init, report) : transport(url, init));
       debugLog(`upstream ${method} ${target} status=${resp.status} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
       if (attempt < retryCount && isRetryableUpstreamStatus(resp.status, method)) {
         await discardBoundedResponseBody(resp);
@@ -200,10 +213,11 @@ export async function fetchCopilotUpstream(
       return resp;
     } catch (e) {
       debugLog(`upstream ${method} ${target} error=${describeUpstreamError(e)} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
-      if (attempt >= retryCount || !isRetryableUpstreamError(e, { signal, method })) throw e;
+      if (attempt >= retryCount || (requireUnsent || managedNetwork) && !upstreamProvenNotSent(e) || !isRetryableUpstreamError(e, { signal, method })) throw e;
       const delay = upstreamRetryDelay(attempt, baseDelay);
       console.warn(status("warn", `upstream ${target} ${describeUpstreamError(e)}; retry ${attempt + 1}/${retryCount} in ${delay}ms`));
       await sleep(delay, { signal });
+      if (managedNetwork || requireUnsent) markUpstreamStarted(observeStream);
     }
   }
 }

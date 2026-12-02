@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { webStreamLines } from "./stream.mjs";
+import { webSseData } from "./stream.mjs";
 import { MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES } from "./http-transport.mjs";
 import { ToolArgumentDeltaGuard, upstreamChatStreamError } from "./stream-contract.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
@@ -288,12 +288,11 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
     ...geminiUsage(usage) };
 }
 
-export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent } = {}) {
+export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress } = {}) {
   if (!response?.body) throw invalid("Upstream Chat stream has no body", 502);
-  const calls = new Map(), data = [], guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
-  const frame = async function* () {
-    if (!data.length) return;
-    const raw = data.join("\n");data.length = 0;
+  const calls = new Map(), guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
+  const frame = async function* (raw) {
+    if (!raw) return;
     if (raw === "[DONE]") { done = true;return; }
     let event;try { event = JSON.parse(raw); } catch { throw invalid("Invalid upstream Chat stream event", 502); }
     if (event?.usage) usage = mergeChatUsage(usage, event.usage);
@@ -306,11 +305,14 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     }
     const choice = event?.choices?.[0];
     if (!choice) return;
+    let progressed = Boolean(choice.finish_reason && choice.finish_reason !== finish);
     if (choice.finish_reason) { finish = choice.finish_reason;sourceResponseAccepted(response); }
     const delta = choice.delta || {};
     if (onOpaque && typeof delta.reasoning_opaque === "string" && delta.reasoning_opaque) {
       // Copilot sends a full replacement value in each such delta.
-      opaque = delta.reasoning_opaque.length <= MAX_OPAQUE_LENGTH ? delta.reasoning_opaque : undefined;
+      const next = delta.reasoning_opaque.length <= MAX_OPAQUE_LENGTH ? delta.reasoning_opaque : undefined;
+      progressed ||= Boolean(next && next !== opaque);
+      opaque = next;
     }
     const parts = [];
     for (const [key, thought] of [["reasoning_content", true], ["refusal", false]]) {
@@ -320,12 +322,16 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     }
     const reasoning = parts.filter(part => part.thought);
     const refusal = parts.filter(part => !part.thought);
-    for (const { text, thought } of [...reasoning, ...chatOutputParts(delta.content), ...refusal]) {
+    const output = [...reasoning, ...chatOutputParts(delta.content), ...refusal];
+    progressed ||= output.length > 0;
+    if (progressed) onProgress?.();
+    for (const { text, thought } of output) {
       if (!thought) { visible = true;onContent?.();onContent = undefined; }
       yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text, ...(thought ? { thought: true } : {}) }] } }] } };
     }
     if (delta.function_call) throw invalid("Unsupported upstream Chat function call", 502);
     if (delta.tool_calls !== undefined && !Array.isArray(delta.tool_calls)) throw invalid("Invalid upstream Chat tool calls", 502);
+    let toolProgress = false;
     for (const call of delta.tool_calls || []) {
       if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 255) throw invalid("Invalid upstream Chat tool index", 502);
       let state = calls.get(call.index);
@@ -333,28 +339,27 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       if (call.id) {
         if (typeof call.id !== "string") throw invalid("Invalid upstream Chat tool ID", 502);
         if (state.id && state.id !== call.id) throw invalid("Upstream Chat tool ID changed", 502);
+        toolProgress ||= !state.id;
         state.id = call.id;
       }
       if (call.function?.name) {
         if (typeof call.function.name !== "string") throw invalid("Invalid upstream Chat tool name", 502);
         const name = call.function.name, duplicate = name === state.function.name && originalNames.has(name)
           && ![...originalNames.keys()].some(declared => declared.startsWith(state.function.name + name));
-        if (!duplicate) state.function.name += name;
+        if (!duplicate) { state.function.name += name;toolProgress = true; }
       }
       if (call.function?.arguments) {
         if (typeof call.function.arguments !== "string") throw invalid("Invalid upstream Chat tool arguments", 502);
         guard.observe(call.index, call.function.arguments);
+        toolProgress = true;
         state.function.arguments += call.function.arguments;bytes += Buffer.byteLength(call.function.arguments);
         onContent?.();onContent = undefined;
       }
       if (bytes > MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES) throw invalid("Upstream Chat tool arguments are too large", 502);
     }
+    if (toolProgress && !progressed) onProgress?.();
   };
-  for await (const line of webStreamLines(response, { onChunk })) {
-    if (!line) { yield* frame();if (done) break;continue; }
-    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-  }
-  if (!done && data.length) yield* frame();
+  for await (const data of webSseData(response, { onChunk })) { yield* frame(data);if (done) break; }
   if (!done || !finish) {
     if (!visible && !calls.size && validCount(usage?.completion_tokens) && usage.completion_tokens > 0) throw emptyChatReply(usage);
     throw invalid("Upstream Chat stream ended before completion", 502);

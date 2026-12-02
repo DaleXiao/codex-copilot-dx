@@ -6,7 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { parse } from "smol-toml";
-import { accessSettingsPath, readAccessSettings, updateAccessSettings, checkedApi, defaultAccessSettings } from "../src/access-settings.mjs";
+import { accessSettingsPath, createAccessSettingsReader, readAccessSettings, updateAccessSettings, checkedApi, defaultAccessSettings } from "../src/access-settings.mjs";
 import { createApiSecretStore } from "../src/api-secrets.mjs";
 import { createApiProvider } from "../src/providers/api.mjs";
 import { createProviderRuntime } from "../src/provider-runtime.mjs";
@@ -21,6 +21,26 @@ import { claudeModelEntries } from "../src/claude-models.mjs";
 import { deploymentModelId } from "../src/model-capabilities.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
+test("the access snapshot immediately observes external atomic replacement and rejects invalid settings", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-access-snapshot-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} }, file = accessSettingsPath(options);
+  const first = updateAccessSettings(value => value, options);
+  const read = createAccessSettingsReader(options), cached = read();
+  assert.strictEqual(read(), cached);
+  first.clients.codex.enabled = !cached.clients.codex.enabled;
+  const replace = value => {
+    fs.writeFileSync(file + ".new", value);
+    fs.renameSync(file + ".new", file);
+  };
+  replace(JSON.stringify(first));
+  assert.equal(read().clients.codex.enabled, first.clients.codex.enabled);
+  replace("invalid settings");
+  assert.throws(read, { code: "ccdx_connections_invalid" });
+  replace(JSON.stringify(first));
+  assert.equal(read().clients.codex.enabled, first.clients.codex.enabled);
+});
+
 test("runtime revalidates installed contracts once, invalidates plans and respects manual sync", async t => {
   let inspections = 0, release;
   const contract = { status: "verified", fingerprint: "same-contract", installation: "build-a", app_version: "5.0.0", fields: { models: true, context: true, output: false, discovery: true }, profiles: [{ model: "claude-opus-4-6", efforts: ["low", "medium", "high", "max"] }] };

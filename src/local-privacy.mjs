@@ -6,7 +6,7 @@ import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
 import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
-import { maskPrivacyRequest, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
+import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { markRequestObservation } from "./stream-performance.mjs";
 
@@ -93,9 +93,9 @@ export function createLocalPrivacy(options = {}) {
       if (!current) {
         const sessions = [];
         current = { count: session.count, sessions,
-          restoreText: value => sessions.reduce((text, item) => item.restoreText(text), value),
-          restoreValue: value => sessions.reduce((text, item) => item.restoreValue(text), value),
-          restoreToolValue: value => sessions.reduce((text, item) => item.restoreToolValue(text), value),
+          restoreText: (value, observe) => sessions.reduce((text, item) => item.restoreText(text, observe), value),
+          restoreValue: (value, observe) => sessions.reduce((text, item) => item.restoreValue(text, observe), value),
+          restoreToolValue: (value, observe) => sessions.reduce((text, item) => item.restoreToolValue(text, observe), value),
           release: () => { sessions.forEach(item => item.release());sessions.length = 0;responses.delete(res); } };
         responses.set(res, current);sessions.push(session);protectPrivacyResponse(res, current, {
           onFailure(details) { lastResponse = { state: "failed", at: new Date().toISOString(), ...details };changes.changed(); },
@@ -136,7 +136,7 @@ export function createLocalPrivacy(options = {}) {
     async prepareSession(body, context) {
       let session;
       const masked = await prepare(body, { ...context, onSession: value => { session = value; } });
-      return session || { body: masked, count: 0, restoreText: value => value, restoreValue: value => value, restoreToolValue: value => value, release() {} };
+      return (session?.count ? observePrivacyDelivery(session) : session) || { body: masked, count: 0, restoreText: value => value, restoreValue: value => value, restoreToolValue: value => value, release() {} };
     },
     wrap(fn, context) {
       if (!fn) return fn;

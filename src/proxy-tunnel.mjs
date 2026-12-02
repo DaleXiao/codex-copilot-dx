@@ -32,7 +32,7 @@ async function connectProxy(target, route, timeoutMs, pending) {
     ? tls.connect({ host: proxyHost, port: Number(proxy.port || 443), servername: net.isIP(proxyHost) ? undefined : proxyHost, rejectUnauthorized: true })
     : net.connect({ host: proxyHost, port: Number(proxy.port || (proxy.protocol.startsWith("socks") ? 1080 : 80)) });
   pending.add(socket);
-  const timer = setTimeout(() => socket.destroy(new Error("Proxy connection timed out")), timeoutMs);
+  const timer = setTimeout(() => socket.destroy(Object.assign(new Error("Proxy connection timed out"), { code: "ETIMEDOUT", syscall: "connect" })), timeoutMs);
   socket.once("close", () => pending.delete(socket));
   try {
     await new Promise((resolve, reject) => {
@@ -103,11 +103,12 @@ export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs
     const host = options.hostname || options.host;
     const target = new URL(`https://${net.isIP(host) === 6 ? `[${host}]` : host}:${options.port || 443}`), route = networkProxyFor(target, plan);
     if (!route) return direct(options, callback);
+    const deadline = Date.now() + timeoutMs;
     void connectProxy(target, route, timeoutMs, pending).then(socket => {
       if (closed) { socket.destroy(); callback(new Error("Proxy agent is closed")); return; }
       const secure = tls.connect({ ...options, socket, rejectUnauthorized: true });
       pending.add(secure);
-      const timer = setTimeout(() => secure.destroy(new Error("Proxy target TLS timed out")), timeoutMs);
+      const timer = setTimeout(() => secure.destroy(Object.assign(new Error("Proxy target TLS timed out"), { code: "ETIMEDOUT", syscall: "connect" })), Math.max(1, deadline - Date.now()));
       const fail = (error) => { clearTimeout(timer); pending.delete(secure); secure.off("secureConnect", done); callback(error); };
       const done = () => { clearTimeout(timer); pending.delete(secure); secure.off("error", fail); callback(null, secure); };
       secure.once("error", fail); secure.once("secureConnect", done); secure.resume();

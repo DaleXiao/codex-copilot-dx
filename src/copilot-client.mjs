@@ -116,7 +116,7 @@ export function createCopilotClientRuntime({
       headers,
       body: serializedBody,
       signal,
-    }, { fetchImpl, ...retryOptions, observeBodyWrite, onBodySent }] });
+    }, { fetchImpl, ...retryOptions, observeBodyWrite, onBodySent, observeStream: upstreamReq.stream === true }] });
   }
 
   async function fetchModels({ signal, fetchImpl, retryOptions }) {
@@ -212,7 +212,7 @@ export function createCopilotClientRuntime({
         headers,
         body: bodyText,
         signal,
-      }, { fetchImpl, ...retryOptions }] });
+      }, { fetchImpl, ...retryOptions, observeStream: reqBody.stream === true }] });
     } catch (error) {
       if (error.sourceQueue || error.origin === "source_admission") throw error;
       if (signal?.aborted) throw abortError(signal);

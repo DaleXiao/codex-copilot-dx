@@ -44,12 +44,23 @@ class Node {
   getAttribute(key) { return this.attributes[key] ?? null; }
   hasAttribute(key) { return Object.hasOwn(this.attributes, key); }
   addEventListener(event, fn) { this.listeners[event] = fn; }
-  querySelectorAll(selector) { return this.children.flatMap((node) => [...(selector === "details[open]" && node.tag === "details" && node.open ? [node] : []), ...node.querySelectorAll(selector)]); }
+  querySelectorAll(selector) {
+    return this.children.flatMap(node => {
+      const matches = selector === "details[open]" && node.tag === "details" && node.open
+        || selector === ".failure-toggle[aria-expanded=true]" && node.className === "failure-toggle" && node.attributes["aria-expanded"] === "true";
+      return [...(matches ? [node] : []), ...node.querySelectorAll(selector)];
+    });
+  }
   closest() { return null; }
   querySelector() { return new Node("summary"); }
   scrollIntoView() {}
   focus() {}
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); }
+}
+
+function failureControls(list, index = 0) {
+  const [summary, detail] = list.children.slice(index * 2, index * 2 + 2);
+  return { summary, detail, toggle: summary.children[3].children[0], copy: detail.children[0].children.at(-1) };
 }
 
 function harness({ fetchFn, clipboard = async () => {}, reduced = false, language = false, savedLanguage = "en", savedAutomatic = "on" } = {}) {
@@ -201,8 +212,8 @@ test("language switch preserves unsaved animation, chart nodes/selection and exp
   h.nodes.get("daily-bars").children.at(-1).listeners.click();
   await flush();
   h.api.renderFailures([{ at: "time", model: "test", code: "response.failed", message: "<script>raw source</script>", retried: true }]);
-  const failure = h.nodes.get("failures").children[0].children[3].children[0];
-  failure.open = true;
+  const list = h.nodes.get("failures");
+  failureControls(list).toggle.listeners.click();
   const calendar = [...h.nodes.get("activity-calendar").children];
   const requests = h.requests.length;
   const timer = h.api.timer;
@@ -214,12 +225,12 @@ test("language switch preserves unsaved animation, chart nodes/selection and exp
   assert.equal(h.nodes.get("usage-state").textContent, "2026-10-01");
   assert.equal(h.nodes.get("usage-body").children[0].children[0].textContent, "总用量");
   assert.deepEqual(h.nodes.get("activity-calendar").children, calendar);
-  assert.equal(failure.open, true);
+  assert.equal(failureControls(list).detail.hidden, false);
   assert.strictEqual(h.api.timer, timer);
   assert.equal(h.requests.length, requests);
   assert.equal(h.nodes.get("provider-auth").children[0].children[2].textContent, "登录已存");
   assert.match(h.nodes.get("daily-bars").children.at(-1).attributes.title, /已计入输入/);
-  await failure.children.at(-1).listeners.click();
+  await failureControls(list).copy.listeners.click();
   assert.match(copied, /message: <script>raw source<\/script>/);
   assert.match(copied, /retry: attempted \(outcome not recorded here\)/);
   h.nodes.get("language-toggle").listeners.click();
@@ -278,16 +289,18 @@ test("English copy and Chinese failures keep raw values, missing states and diag
   assert.equal(h.nodes.get("connection").textContent, "CONNECTED LOCALLY");
   h.api.renderFailures([{ at: "time", model: "Comet", code: "response.failed", message: "DEFAULT {input}", retried: false }, {}]);
   h.nodes.get("language-toggle").listeners.click();
-  const rows = h.nodes.get("failures").children;
-  assert.ok(rows.some((row) => /模型未知/.test(row.children[2].textContent)));
-  const literal = rows.find((row) => /Comet/.test(row.children[2].textContent)).children[3].children[0];
-  assert.match(literal.children[0].textContent, /请求未完成/);
-  await literal.children.at(-1).listeners.click();
+  const list = h.nodes.get("failures");
+  const rows = list.children.filter(row => row.className === "failure-summary-row");
+  assert.ok(rows.some(row => /模型未知/.test(row.children[2].textContent)));
+  const literal = failureControls(list, rows.findIndex(row => /Comet/.test(row.children[2].textContent)));
+  assert.match(literal.toggle.textContent, /请求未完成/);
+  literal.toggle.listeners.click();
+  await literal.copy.listeners.click();
   assert.match(copied, /model: Comet/);
   assert.match(copied, /code: response.failed/);
   assert.match(copied, /message: DEFAULT \{input\}/);
   assert.match(copied, /retry: not attempted/);
-  assert.equal(literal.children.at(-1).textContent, "已复制");
+  assert.equal(literal.copy.textContent, "已复制");
 });
 
 for (const command of ["ccdx models", "ccdx app codex models"]) test("model HTTP errors preserve status and keep setup in WebUI: " + command, async () => {
@@ -531,18 +544,19 @@ test("failure details are text-only, preserve expansion and copy only existing d
   const failures = Array.from({ length: 11 }, (_, index) => ({ at: `time${index}`, model: "test", code: "failure", message: "<script>alert(1)</script>", response_id: `response${index}`, upstream_request_id: "request", retried: true, token: "excluded", prompt: "excluded" }));
   h.api.renderFailures(failures);
   const list = h.nodes.get("failures");
-  assert.equal(list.children.length, 10);
-  const details = list.children[0].children[3].children[0];
-  details.open = true;
-  await details.children.at(-1).listeners.click();
+  assert.equal(list.children.filter(row => row.className === "failure-summary-row").length, 10);
+  const initial = failureControls(list);
+  assert.equal(initial.detail.children[0].colSpan, 4);
+  initial.toggle.listeners.click();
+  await initial.copy.listeners.click();
   assert.match(copied, /<script>alert\(1\)<\/script>/);
   assert.match(copied, /outcome not recorded here/);
   assert.doesNotMatch(copied, /excluded/);
-  h.api.renderFailures(failures);
-  assert.equal(list.children[0].children[3].children[0].open, true);
-  details.dataset.disclosureClosing = "true";
-  h.api.renderFailures(failures.map(failure => ({ ...failure, message: "Updated while closing" })));
-  assert.equal(list.children[0].children[3].children[0].open, false, "A background refresh preserves the closing intent");
+  h.api.renderFailures(failures.map(failure => ({ ...failure, message: "Updated while expanded" })));
+  assert.equal(failureControls(list).detail.hidden, false);
+  failureControls(list).toggle.listeners.click();
+  h.api.renderFailures(failures.map(failure => ({ ...failure, message: "Updated while collapsed" })));
+  assert.equal(failureControls(list).detail.hidden, true);
 });
 
 test("background, auto-off and collapsed groups do not poll; a visible stale page catches up once", async () => {
@@ -637,18 +651,20 @@ test("failure timelines correlate recovered events and include transport failure
     model: "gpt-6-astra", event_type: "response.failed", code: "encrypted-replay", message: "upstream {input}", retried: true }];
   h.api.renderFailures(failures, requests);
   const list = h.nodes.get("failures");
-  assert.equal(list.children.length, 2);
-  const detail = list.children[0].children[3].children[0];
-  detail.open = true;
-  await detail.children.at(-1).listeners.click();
+  assert.equal(list.children.filter(row => row.className === "failure-summary-row").length, 2);
+  const first = failureControls(list);
+  first.toggle.listeners.click();
+  await first.copy.listeners.click();
   assert.match(copied, /request_id: local-2/);
   assert.match(copied, /origin: transport/);
   assert.match(copied, /last_activity=500.0/);
   assert.match(copied, /http_status: 200/);
   assert.doesNotMatch(copied, /excluded/);
   h.api.renderFailures(failures, requests);
-  assert.equal(list.children[0].children[3].children[0].open, true);
-  await list.children[1].children[3].children[0].children.at(-1).listeners.click();
+  assert.equal(failureControls(list).detail.hidden, false);
+  const second = failureControls(list, 1);
+  second.toggle.listeners.click();
+  await second.copy.listeners.click();
   assert.match(copied, /outcome: completed/);
   assert.match(copied, /upstream_attempts: 2/);
   assert.match(copied, /upstream \{input\}/);

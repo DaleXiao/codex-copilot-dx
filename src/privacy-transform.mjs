@@ -214,26 +214,50 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   }
   if(measure)onTiming({ scan_ms: Math.round(scanEnd-started), detection_ms: Math.round(detectionEnd-scanEnd),
     merge_ms: Math.round(performance.now()-detectionEnd) });
-  const restoreText = text => text.replace(tokenPattern, token => values.get(token) ?? token);
-  function restoreValue(value, inToolData = false) {
-    if (typeof value === "string") return restoreText(value);
-    if (Array.isArray(value)) return value.map(item => restoreValue(item, inToolData));
+  const restoreText = (text, observe) => text.replace(tokenPattern, token => {
+    const restored = values.get(token);
+    observe?.(token, restored !== undefined);
+    return restored ?? token;
+  });
+  function restoreValue(value, inToolData, observe) {
+    if (typeof value === "string") return restoreText(value, observe);
+    if (Array.isArray(value)) return value.map(item => restoreValue(item, inToolData, observe));
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
     if (!inToolData && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, !inToolData && kept.has(key) ? item
-      : !inToolData && key === "arguments" && typeof item === "string" && item ? restoreArguments(item)
-        : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || protocol === "gemini" && key === "args")]));
+      : !inToolData && key === "arguments" && typeof item === "string" && item ? restoreArguments(item, observe)
+        : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || protocol === "gemini" && key === "args", observe)]));
   }
-  function restoreArguments(text) {
+  function restoreArguments(text, observe) {
     if (!text.includes(TOKEN_START) && !text.includes("\\u")) return text;
-    try { return JSON.stringify(restoreValue(parseToolArguments(text), true)); } catch { return restoreText(text); }
+    try { return JSON.stringify(restoreValue(parseToolArguments(text), true, observe)); } catch { return restoreText(text, observe); }
   }
-  return { body: total.count ? copy : body, count: total.count, kinds, restoreText, restoreValue, [SESSION_MAPPINGS]: values,
-    restoreToolValue: value => restoreValue(value, true), release: () => values.clear() };
+  return { body: total.count ? copy : body, count: total.count, kinds, restoreText,
+    restoreValue: (value, observe) => restoreValue(value, false, observe), [SESSION_MAPPINGS]: values,
+    restoreToolValue: (value, observe) => restoreValue(value, true, observe), release: () => values.clear() };
+}
+
+export function observePrivacyDelivery(session) {
+  const restored = new Set(), unresolved = new Set();
+  const observe = (token, matched) => {
+    if (restored.has(token) || !matched && unresolved.has(token)) return;
+    if (restored.size + unresolved.size >= 8192 && !unresolved.has(token)) return;
+    if (matched) { unresolved.delete(token);restored.add(token); }
+    else unresolved.add(token);
+    markRequestObservation({ privacy_restored: restored.size, privacy_unresolved: unresolved.size });
+  };
+  return {
+    ...session,
+    restoreText: value => session.restoreText(value, observe),
+    restoreValue: value => session.restoreValue(value, observe),
+    restoreToolValue: value => session.restoreToolValue(value, observe),
+    release() { restored.clear();unresolved.clear();session.release(); },
+  };
 }
 
 export function protectPrivacyResponse(res, session, { onFailure, onComplete } = {}) {
   if (!session.count) return;
+  session = observePrivacyDelivery(session);
   const write = res.write.bind(res), end = res.end.bind(res), writeHead = res.writeHead.bind(res), stream = createPrivacyStream(session);
   let mode = null, parts = [], size = 0, released = false;
   const detach = () => { res.write = write;res.end = end;res.writeHead = writeHead;parts = [];session.release(); };

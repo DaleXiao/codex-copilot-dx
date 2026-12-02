@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { prepareResponsesChatPayload } from "../src/responses-chat-payload.mjs";
-import { forwardToChat, responsesToChat } from "../src/responses-bridge.mjs";
+import { chatToResponses, forwardToChat, responsesToChat } from "../src/responses-bridge.mjs";
 
 test("the image resize notice follows a complete parallel tool run without moving user messages", () => {
   const call=id=>({type:"function_call",call_id:id,name:"read",arguments:"{}"});
@@ -342,6 +342,52 @@ test("empty reasoning does not introduce assistant turns or split parallel tool 
   for (const item of [{ ...empty, summary: [{ type: "summary_text", text: "reason" }] }, { ...empty, encrypted_content: "opaque" },
     { ...empty, content: [{ type: "reasoning_text", text: "reason" }] }, { ...empty, extension: "unknown" }, { type: "reasoning", summary: null }])
     assert.throws(() => responsesToChat({ model: "model", input: [item] }), { code: "ccdx_responses_chat_incompatible" });
+});
+
+test("the bridge accepts its own display summary in a later Gemini request", () => {
+  const model = "gemini-4-neon";
+  const output = chatToResponses({ model, choices: [{ finish_reason: "stop", message: { content: [
+    { type: "thinking", thinking: "fixture summary" }, { type: "text", text: "first answer" },
+  ] } }] }, model).output;
+  output[0].content = null;
+  output[0].encrypted_content = null;
+  assert.deepEqual(responsesToChat({ model, input: [...output, { role: "user", content: "follow-up" }] }).messages,
+    [{ role: "assistant", content: "first answer" }, { role: "user", content: "follow-up" }]);
+  assert.throws(() => responsesToChat({ model, input: [{ ...output[0], encrypted_content: "fixture-opaque" }] }),
+    { code: "ccdx_responses_chat_incompatible" });
+});
+
+test("Gemini Chat accepts data with no optional space and fails an answerless completion", async () => {
+  const model = "gemini-4-neon";
+  for (const [kind, line] of [
+    ["answer", 'data:{"choices":[{"delta":{"content":"visible"},"finish_reason":"stop"}]}'],
+    ["answer", 'data: {"model":"gemini-4-neon",\r\ndata: "choices":[{"delta":{"content":"visible"},"finish_reason":"stop"}]}'],
+    ["summary only", 'data: {"choices":[{"delta":{"reasoning_content":"synthetic"},"finish_reason":"stop"}]}'],
+  ]) {
+    const events = [], errors = [];
+    const ok = await forwardToChat({ model, messages: [] }, async (event, data) => events.push({ event, data }),
+      () => {}, (status, _message, error) => errors.push({ status, code: error.code }), {
+        chatCompletionsFn: async () => new Response(line + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } }),
+      });
+    if (kind === "answer") {
+      assert.equal(ok, true);
+      assert.equal(events.at(-1).data.response.output[0].content[0].text, "visible");
+    } else {
+      assert.equal(ok, false);
+      assert.equal(events.some(item => item.event === "response.completed"), false);
+      assert.deepEqual(errors, [{ status: 502, code: "ccdx_chat_no_visible_output" }]);
+    }
+  }
+});
+
+test("Copilot Chat flattens only unmarked system text and keeps its order", () => {
+  const plain=[{type:"input_text",text:"first"},{type:"input_text",text:"second"}];
+  const marked=[plain[0],{...plain[1],cache_control:{type:"ephemeral"}}];
+  const body={model:"fixture",input:[{role:"system",content:plain},{role:"system",content:marked},{role:"user",content:plain}]};
+  const {messages}=responsesToChat(body,{flattenSystemText:true,cacheSupport:{cache_control:true}});
+  assert.deepEqual(messages[0],{role:"system",content:"first\nsecond"});
+  assert.deepEqual(messages[1].content[1].cache_control,{type:"ephemeral"});
+  assert.equal(messages[2].content.length,2);
 });
 
 test("Chat conversion preserves reasoning effort, validates advertised levels and rejects lost semantics", () => {

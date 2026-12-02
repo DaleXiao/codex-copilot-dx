@@ -193,10 +193,12 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     conversation(owner, model, ids) {
       return guarded(() => {
         const keys = ids.map(id => hash("conversation-alias", JSON.stringify([owner, model, id])));
-        const known = keys.map(key => db.prepare("SELECT conversation FROM aliases WHERE id=?").get(key)?.conversation).filter(Boolean);
+        const findAlias = db.prepare("SELECT conversation FROM aliases WHERE id=?");
+        const routes = keys.map(key => findAlias.get(key)?.conversation);
+        const known = routes.filter(Boolean);
         if (new Set(known).size > 1)
           throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
-        return { scope: known[0] || hash("conversation", keys[0]), aliases: known.length ? [] : keys };
+        return { scope: known[0] || hash("conversation", keys[0]), aliases: keys.filter((_, index) => !routes[index]) };
       });
     },
     view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },

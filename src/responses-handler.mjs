@@ -16,9 +16,10 @@ import {
 } from "./http-transport.mjs";
 import {
   CODEX_AUTO_REVIEW_MODEL,
+  isGeminiModelId,
   modelContextWindowTokens,
 } from "./models.mjs";
-import { chatToResponses, forwardToChat, responsesBodyUsesCustomTools } from "./responses-bridge.mjs";
+import { chatToResponses, forwardToChat, omitOptionalHostedSearch, responsesBodyUsesCustomTools } from "./responses-bridge.mjs";
 import { prepareResponsesChatPayload } from "./responses-chat-payload.mjs";
 import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
@@ -342,15 +343,18 @@ export function createResponsesHandler(options) {
         const chatSupport = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
           ?.find(model => model?.id === upstreamModel)?.capabilities?.supports;
         const carbonRoute = provider.id === "github" && upstreamModel === "gemini-4-carbon";
+        const geminiTools = provider.id === "github" && isGeminiModelId(upstreamModel);
+        const chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
         let carbonBridge = null, carbonStream = null;
-        if (carbonRoute && responsesBodyUsesCustomTools(prepared.body)) {
+        if (geminiTools && responsesBodyUsesCustomTools(chatBody)) {
           const { prepareCarbonToolBridge, createCarbonStreamAdapter } = await import("./carbon-tool-bridge.mjs");
-          carbonBridge = prepareCarbonToolBridge(prepared.body, prepared.currentInputStart);
+          carbonBridge = prepareCarbonToolBridge(chatBody, prepared.currentInputStart);
           if (streaming) carbonStream = createCarbonStreamAdapter(carbonBridge);
         }
         let chatContext = carbonBridge
-          ? { ...prepared, body: carbonBridge.body, currentInputStart: carbonBridge.currentInputStart } : prepared;
-        if (carbonRoute) {
+          ? { ...prepared, body: carbonBridge.body, currentInputStart: carbonBridge.currentInputStart }
+          : chatBody === prepared.body ? prepared : { ...prepared, body: chatBody };
+        if (carbonRoute || carbonBridge) {
           const { normalizeCarbonToolSchemas } = await import("./carbon-tool-schema.mjs");
           chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
         }
@@ -359,6 +363,7 @@ export function createResponsesHandler(options) {
           payloadOptions: responsesPayloadOptions,
           reasoningEfforts: chatSupport?.reasoning_effort,
           cacheSupport: chatSupport,
+          flattenSystemText: provider.id === "github",
           signal: abort.signal,
           stream: streaming,
         });
@@ -379,7 +384,7 @@ export function createResponsesHandler(options) {
               Connection: "keep-alive",
             });
             keepalive.activity();
-            const wireData = carbonRoute ? { type: event, sequence_number: streamMetadata.sequenceNumber, ...data } : data;
+            const wireData = { type: event, sequence_number: streamMetadata.sequenceNumber, ...data };
             const written = await writeOrDrain(res, `event: ${event}\ndata: ${JSON.stringify(wireData)}\n\n`, { signal: abort.signal });
             if (!written) return false;
             if (data.response && typeof data.response === "object") {
@@ -405,7 +410,7 @@ export function createResponsesHandler(options) {
               sendJsonError(res, responseError, statusCode || 500);
               return;
             }
-            if (carbonRoute && error?.code === "ccdx_carbon_invalid_tool_call") {
+            if (geminiTools && error?.code === "ccdx_carbon_invalid_tool_call") {
               const incomplete = { type: "response.incomplete", sequence_number: streamMetadata.sequenceNumber,
                 response: { ...streamMetadata.response, object: "response", status: "incomplete", output: [],
                   incomplete_details: { reason: "invalid_tool_call" } } };

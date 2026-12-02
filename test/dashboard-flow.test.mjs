@@ -23,6 +23,8 @@ function fixture() {
     insertBefore(child, target) { child.remove();child.parent = this;const index = this.children.indexOf(target);this.children.splice(index < 0 ? this.children.length : index, 0, child); }
     remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);this.parent = null; }
     closest() { return hidden ? {} : null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children.at(-1) || null; }
     get isConnected() { return Boolean(this.parent); }
     getBoundingClientRect() {
       measurements++;
@@ -58,7 +60,7 @@ test("elapsed updates reuse flow geometry and nodes without repeated layout read
 });
 
 test("flow groups concurrent work, selects only names and keeps the exact total outside filters", () => {
-  const f = fixture(), records = [row("codex_app", "gpt-test", { first_output_ms: 2 }), row("claude_code", "claude-test", { upstream_attempts: 2 }), row("claude_app", "claude-other")];
+  const f = fixture(), records = [row("codex_app", "gpt-test", { first_output_ms: 2, previous_request: { outcome: "completed", elapsed_ms: 2100 } }), row("claude_code", "claude-test", { upstream_attempts: 2 }), row("claude_app", "claude-other")];
   f.api.update(snapshot(records));
   assert.equal(f.el("request-flow").dataset.state, "active");
   assert.equal(f.el("flow-apps").children.length, 3);
@@ -66,11 +68,14 @@ test("flow groups concurrent work, selects only names and keeps the exact total 
   assert.equal(choice.attributes["aria-pressed"], "true");assert.equal(choice.children.length, 0);
   assert.match(f.el("flow-state").textContent, /"count":3/);
   assert.equal(f.el("flow-active-body").children.length, 1);
-  assert.equal(f.el("flow-active-body").children[0].children[3].textContent, "flow_responding");
+  const first = f.el("flow-active-body").children[0];
+  assert.equal(first.children[3].firstElementChild.textContent, "flow_responding");
+  assert.match(first.children[3].lastElementChild.textContent, /flow_previous_result.*completed/);
+  assert.equal(first.children[4].textContent, "1.0 s");
   f.el("flow-clear").events.click();assert.equal(f.el("flow-active-body").children.length, 3);
-  assert.equal(f.el("flow-active-body").children[1].children[3].textContent, "flow_retrying");
+  assert.equal(f.el("flow-active-body").children[1].children[3].firstElementChild.textContent, "flow_retrying");
   records[0].terminal_outcome = "failed";f.api.update(snapshot(records));
-  assert.equal(f.el("flow-active-body").children[0].children[3].textContent, "flow_finishing");
+  assert.equal(f.el("flow-active-body").children[0].children[3].firstElementChild.textContent, "flow_finishing");
   f.api.update(snapshot([]));assert.equal(f.el("request-flow").dataset.state, "idle");
   assert.equal(f.el("flow-apps").children[0].children[1].hidden, true);
   f.api.update({ stream_performance: { active_requests: [records[0]], active_total: 65 } });

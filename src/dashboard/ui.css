@@ -908,6 +908,31 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .failure-table td :is(dt,dd) { overflow-wrap: anywhere; }
 .failure-table details > :is(dl,p) { contain: none; }
 .failure-table .failure-detail { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+#flow-active-body td { white-space: normal;overflow-wrap: anywhere;vertical-align: top; }
+#flow-active-body .flow-request-number { white-space: nowrap;text-align: right;font-variant-numeric: tabular-nums; }
+#flow-active .column-table th:nth-last-child(-n+2) { text-align: right; }
+.flow-request-state > :is(span, small) { display: block; }
+.flow-previous-result { color: var(--muted);font-size: .92em; }
+.failure-toggle {
+  display: inline-flex;align-items: baseline;gap: 8px;max-width: 100%;min-height: 0;padding: 0;
+  background: transparent;border: 0;color: var(--table-text);font: inherit;text-align: left;
+  white-space: normal;overflow-wrap: anywhere;text-transform: none;
+}
+.failure-toggle:hover { background: transparent;color: var(--accent); }
+.failure-toggle::before { content: "";flex: none;width: 6px;height: 6px;border: solid currentColor;border-width: 0 1px 1px 0;transform: rotate(45deg) translateY(-2px); }
+.failure-toggle[aria-expanded="true"]::before { transform: rotate(225deg) translate(-1px,-1px); }
+.failure-detail-row .request-detail-cell { padding: 9px 12px 12px; }
+.failure-detail-row button { margin-top: 8px; }
+@media (max-width:560px) {
+  #flow-active table, .failure-table, #flow-active-body, #failures { display: block; }
+  #flow-active thead, .failure-table thead { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%); }
+  #flow-active-body tr:not(:has(td[colspan])), .failure-summary-row { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 12px;border-top:1px solid var(--border);padding:9px 0; }
+  #flow-active-body td, .failure-summary-row td { display:block;padding:0;border:0;text-align:left; }
+  #flow-active-body .flow-request-number { text-align:left; }
+  #flow-active-body td[data-field]::before, .failure-summary-row td[data-field]::before { content:attr(data-field);display:block;color:var(--muted);font-size:11px; }
+  .failure-summary-row :is(td:first-child,td:last-child) { grid-column:1/-1; }
+  .failure-detail-row, .failure-detail-row td { display:block;width:100%; }
+}
 .usage-row-details { display: none; margin-block-start: 4px; }
 .usage-row-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 8px; margin: 6px 0; }
 .usage-row-stats dt { color: var(--muted); }

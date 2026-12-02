@@ -149,6 +149,44 @@ function histogramSnapshot(histogram, unit) {
   };
 }
 
+function recentLatencyWindow(now) {
+  const minutes = 60, buckets = [];
+  const pair = (application, provider) => ({ application, provider, headers: createHistogram(TTFT_EDGES_MS), content: createHistogram(TTFT_EDGES_MS) });
+  const merge = (sum, part) => {
+    sum.samples += part.samples;sum.total += part.total;sum.max = Math.max(sum.max, part.max);
+    for (let i = 0; i < sum.counts.length; i++) sum.counts[i] += part.counts[i];
+  };
+  const summary = histogram => {
+    const { samples, p50, p95 } = histogramSnapshot(histogram, "ms");
+    return { samples, p50, p95 };
+  };
+  return {
+    record(at, application, provider, started, headers, first) {
+      if (started === null || headers === null) return;
+      const minute = Math.floor(at / 60_000), slot = minute % minutes;
+      if (buckets[slot]?.minute !== minute) buckets[slot] = { minute, groups: new Map() };
+      const { groups } = buckets[slot];
+      let key = application + "/" + provider;
+      if (!groups.has(key) && groups.size >= 64) { key = application + "/other";provider = "other"; }
+      if (!groups.has(key)) groups.set(key, pair(application, provider));
+      const group = groups.get(key);
+      observe(group.headers, headers - started);
+      if (first !== null) observe(group.content, first - headers);
+    },
+    snapshot() {
+      const current = Math.floor(now() / 60_000), aggregate = new Map();
+      for (const bucket of buckets) if (bucket && bucket.minute > current - minutes && bucket.minute <= current)
+        for (const [key, record] of bucket.groups) {
+          if (!aggregate.has(key)) aggregate.set(key, pair(record.application, record.provider));
+          const sum = aggregate.get(key);merge(sum.headers, record.headers);merge(sum.content, record.content);
+        }
+      return [...aggregate.values()].map(({ application, provider, headers, content }) => ({
+        application, provider, headers: summary(headers), content: summary(content),
+      }));
+    },
+  };
+}
+
 function emptyOutcomes() {
   return Object.fromEntries(TERMINAL_OUTCOMES.map((outcome) => [outcome, 0]));
 }
@@ -223,6 +261,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
   const toolActivity = createToolActivity({ now, changed: changes.changed });
   const routes = Object.fromEntries(routeNames.map((name) => [name, createRoutePerformance()]));
   const recentRequests = [];
+  const recentLatency = recentLatencyWindow(now);
   const antigravityIncidents = [];
   const contexts = createContextMetrics();
   const activeRequests = new Map();
@@ -369,6 +408,8 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (values.body_queue) context.body_queue = values.body_queue;
           if (Number.isSafeInteger(values.source_queue_ms) && values.source_queue_ms >= 0) context.source_queue_ms = values.source_queue_ms;
           if (values.delivery_cancelled === 1) context.delivery_cancelled = 1;
+          if (Number.isSafeInteger(values.privacy_restored) && values.privacy_restored >= 0) context.privacy_restored = values.privacy_restored;
+          if (Number.isSafeInteger(values.privacy_unresolved) && values.privacy_unresolved >= 0) context.privacy_unresolved = values.privacy_unresolved;
           if (progress && typeof values.reconnect_request_id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(values.reconnect_request_id))
             context.reconnect_request_id = values.reconnect_request_id;
           if (values.health_probe_reused === 1) context.health_probe_reused = 1;
@@ -443,6 +484,8 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             for (const stage of PREPARATION_STAGES) observe(sourceStats.preparation[stage], preparationMs[stage]);
           }
           const finishedAt = now();
+          const usableAt = progress?.downstream_first_content !== undefined ? requestStartedAt + progress.downstream_first_content : firstOutputAt;
+          recentLatency.record(finishedAt, client, provider || "unknown", firstAttemptAt, headersAt, usableAt);
           contexts.record({ session, application: client, provider, model, route: routeName, at, started: requestStartedAt,
             finished: finishedAt, request_id: safeRequestId, outcome, context, cached_input_tokens: cachedInput });
           // Only scalar, allowlisted metadata survives the request; never retain payloads.
@@ -532,12 +575,14 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       };
     },
     snapshot() {
+      const recent_latency = recentLatency.snapshot();
       return {
         tool_activity: toolActivity.snapshot(),
         by_route: Object.fromEntries(routeNames.map((name) => [name, routeSnapshot(routes[name])])),
         active_requests: [...activeRequests.values()].map(snapshot => snapshot()),
         active_total: activeTotal,
         active_omitted: Math.max(0, activeTotal - activeRequests.size),
+        ...(recent_latency.length ? { recent_latency } : {}),
         ...(antigravityIncidents.length ? { antigravity_incidents: antigravityIncidents.map(entry => ({
           ...entry, attempts: entry.attempts.map(attempt => ({ ...attempt })), context: { ...entry.context }, timings_ms: { ...entry.timings_ms },
         })) } : {}),

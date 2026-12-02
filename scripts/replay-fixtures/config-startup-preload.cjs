@@ -1,9 +1,39 @@
 // Isolated startup replay only: fake profile and upstream, no external requests.
 const os = require("node:os");
 const http = require("node:http");
+const https = require("node:https");
+const { EventEmitter } = require("node:events");
+const { Readable } = require("node:stream");
 const { syncBuiltinESMExports } = require("node:module");
 if (!process.env.CCDX_TEST_HOME) throw new Error("Startup replay requires an isolated profile");
 os.homedir = () => process.env.CCDX_TEST_HOME;
+process.env.no_proxy = [process.env.no_proxy || process.env.NO_PROXY, "startup-replay.example"].filter(Boolean).join(",");
+https.request = (options, callback) => {
+  if (options.hostname !== "startup-replay.example") throw new Error("External HTTPS is disabled in startup replay");
+  const request = new EventEmitter();
+  let destroyed = false;
+  request.destroy = error => {
+    destroyed = true;
+    if (error) queueMicrotask(() => request.emit("error", error));
+  };
+  request.end = body => {
+    queueMicrotask(async () => {
+      if (destroyed) return;
+      request.socket = { connecting: false, off() {} };
+      request.emit("socket", request.socket);
+      request.emit("finish");
+      try {
+        const response = await globalThis.fetch(`https://${options.hostname}${options.path}`, { method: options.method, headers: options.headers, body });
+        if (destroyed) { await response.body?.cancel(); return; }
+        const stream = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
+        stream.statusCode = response.status;
+        stream.headers = Object.fromEntries(response.headers);
+        callback(stream);
+      } catch (error) { request.emit("error", error); }
+    });
+  };
+  return request;
+};
 if (process.env.CCDX_TEST_VERSION_SCAN_BLOCKED === "1") {
   const io = require("node:fs/promises"), stat = io.stat;let reported = false;
   io.stat = (file, ...args) => {

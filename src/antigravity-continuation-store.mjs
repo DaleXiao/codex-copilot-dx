@@ -26,7 +26,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, findRecord, closed = false, prunedAt = null;
+  let db, key, findRecord, findAlias, insertAlias, accountLinks, closed = false, prunedAt = null;
   const recordQueries = new Map();
   const recentProofs = new Map();
 
@@ -73,6 +73,10 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           kind TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL,
           PRIMARY KEY(scope, kind, id)
         );
+        CREATE TABLE IF NOT EXISTS account_links (
+          owner TEXT NOT NULL, credential TEXT NOT NULL, body TEXT NOT NULL,
+          PRIMARY KEY(owner, credential)
+        );
         CREATE INDEX IF NOT EXISTS records_state ON records(kind, state, scope);
         CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL);
         INSERT OR IGNORE INTO storage VALUES (1, 0);
@@ -85,9 +89,15 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         CREATE TRIGGER IF NOT EXISTS record_delete AFTER DELETE ON records BEGIN
           UPDATE storage SET bytes = bytes - length(old.body) - 256 WHERE id = 1;
         END;
+        CREATE TRIGGER IF NOT EXISTS account_link_insert AFTER INSERT ON account_links BEGIN
+          UPDATE storage SET bytes = bytes + length(new.body) + 256 WHERE id = 1;
+        END;
         COMMIT;
       `);
       findRecord = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?");
+      findAlias = handle.prepare("SELECT scope, conversation FROM aliases WHERE id=?");
+      insertAlias = handle.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)");
+      accountLinks = handle.prepare("SELECT credential, body FROM account_links WHERE owner=?");
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -115,6 +125,20 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   }
   const ownerId = owner => hash("owner", owner);
   const scopeId = scope => hash("scope", scope);
+  const linkScope = (owner, credential) => JSON.stringify(["antigravity-account-link", owner, credential]);
+  function linkedCredentials(owner) {
+    const account = ownerId(owner);
+    return accountLinks.all(account).map(row => openContextCompaction(row.body,
+      { key, scope: linkScope(account, row.credential), maxBytes: 512 }));
+  }
+  function rememberCredential(owner, previousOwner) {
+    const account = ownerId(owner), credential = ownerId(previousOwner);
+    if (db.prepare("SELECT 1 FROM account_links WHERE owner=? AND credential=?").get(account, credential)) return;
+    const body = sealContextCompaction(previousOwner, { key, scope: linkScope(account, credential), maxBytes: 512 });
+    db.prepare("INSERT INTO account_links VALUES (?, ?, ?)").run(account, credential, body);
+    if (db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
+      throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
+  }
 
   function transaction(fn) {
     db.exec("BEGIN IMMEDIATE");
@@ -168,10 +192,11 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       remove(kind, record) {
         db.prepare("DELETE FROM records WHERE scope=? AND kind=? AND id=?").run(id, kind, record);
       },
-      bindAliases(keys) {
+      bindAliases(keys, { createScope = false } = {}) {
+        if (createScope && keys.length) db.prepare("INSERT OR IGNORE INTO scopes VALUES (?, ?, ?)").run(id, ownerId(owner), now());
         for (const alias of keys) {
-          db.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)").run(alias, id, scope);
-          if (db.prepare("SELECT scope FROM aliases WHERE id=?").get(alias)?.scope !== id)
+          insertAlias.run(alias, id, scope);
+          if (findAlias.get(alias)?.scope !== id)
             throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
         }
       },
@@ -190,16 +215,46 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
 
   return {
     fingerprint(label, value) { return guarded(() => hash(label, value)); },
-    conversation(owner, model, ids) {
+    conversation(owner, model, ids, previousOwner) {
       return guarded(() => {
-        const keys = ids.map(id => hash("conversation-alias", JSON.stringify([owner, model, id])));
-        const findAlias = db.prepare("SELECT conversation FROM aliases WHERE id=?");
+        const keyFor = (identity, id) => hash("conversation-alias", JSON.stringify([identity, model, id]));
+        const keys = ids.map(id => keyFor(owner, id));
         const routes = keys.map(key => findAlias.get(key)?.conversation);
         const known = routes.filter(Boolean);
+        const migrated = [], matchedCredentials = new Set();
+        if (previousOwner && routes.some(route => !route)) {
+          const compatible = new Set([previousOwner, ...linkedCredentials(owner)]);
+          ids.forEach((id, index) => {
+            if (routes[index]) return;
+            let matched = false;
+            for (const credential of compatible) {
+              const prior = findAlias.get(keyFor(credential, id))?.conversation;
+              if (!prior) continue;
+              known.push(prior);
+              matchedCredentials.add(credential);
+              matched = true;
+            }
+            if (matched) migrated.push(index);
+          });
+        }
         if (new Set(known).size > 1)
           throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
+        if (migrated.length) transaction(() => {
+          const scope = known[0], rowId = scopeId(scope), nextOwner = ownerId(owner);
+          const savedOwner = db.prepare("SELECT owner FROM scopes WHERE id=?").get(rowId)?.owner;
+          if (savedOwner !== nextOwner && ![...matchedCredentials].some(credential => ownerId(credential) === savedOwner))
+            throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation ownership.");
+          scoped(scope, owner).bindAliases(migrated.map(index => keys[index]));
+          if (savedOwner !== nextOwner) db.prepare("UPDATE scopes SET owner=? WHERE id=?").run(nextOwner, rowId);
+          if (matchedCredentials.has(previousOwner)) rememberCredential(owner, previousOwner);
+          for (const index of migrated) routes[index] = scope;
+        });
         return { scope: known[0] || hash("conversation", keys[0]), aliases: keys.filter((_, index) => !routes[index]) };
       });
+    },
+    linkedCredentials(owner) {
+      if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      return guarded(() => linkedCredentials(owner));
     },
     view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },
     change(scope, owner, fn) {
@@ -208,13 +263,21 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         return transaction(() => fn(scoped(scope, owner)));
       });
     },
-    recoveryRows(owner) {
+    recoveryRows(owner, visible = () => true) {
       if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
-      return guarded(() => db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
-        WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
-        ORDER BY records.rowid DESC LIMIT 20`).all(ownerId(owner)).map(row => ({
-          record: read(row), scope: row.scope, kind: row.kind,
-        })));
+      return guarded(() => {
+        const recoveries = [];
+        const rows = db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+          WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+          ORDER BY records.rowid DESC`).iterate(ownerId(owner));
+        for (const row of rows) {
+          const record = read(row);
+          if (!visible(record)) continue;
+          recoveries.push({ record, scope: row.scope, kind: row.kind });
+          if (recoveries.length === 20) break;
+        }
+        return recoveries;
+      });
     },
     arm(owner, ticket, validate) {
       return guarded(() => transaction(() => {
@@ -230,6 +293,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
       }));
     },
-    close() { closed = true;db?.close();db = undefined;key = undefined;findRecord = undefined;recordQueries.clear();recentProofs.clear(); },
+    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = accountLinks = undefined;recordQueries.clear();recentProofs.clear(); },
   };
 }

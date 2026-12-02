@@ -6,6 +6,11 @@ const metadata = config => Object.fromEntries(["name", "base_url", "endpoints", 
 const routes = { messages: "messages", responses: "responses", chat: "chat/completions" };
 const append = (base, route) => base.replace(/\/+$/, "") + "/" + route;
 
+export function ccSwitchUsesManagedAccount(meta) {
+  return meta?.authBinding?.source === "managed_account" ||
+    ["codex_oauth", "github_copilot", "xai_oauth"].includes(meta?.providerType || meta?.provider_type);
+}
+
 // Only an explicitly supplied JSON file is interpreted. Credential values,
 // tool permissions, commands, cached evidence and foreign route IDs stay out.
 export function previewSourceImport(value, existing = []) {
@@ -18,6 +23,10 @@ export function previewSourceImport(value, existing = []) {
   else if (object(value.providers) && Object.values(value.providers).every(row => object(row?.settingsConfig))) { format = "cc-switch";entries = Object.values(value.providers); }
   else throw new Error("ccdx_import_format_invalid");
   if (!entries.length || entries.length > 16) throw new Error("ccdx_import_size_invalid");
+  if (format === "cc-switch") {
+    entries = entries.filter(entry => !ccSwitchUsesManagedAccount(entry?.meta));
+    if (!entries.length) throw new Error("ccdx_import_managed_account");
+  }
   const drafts = entries.map((entry, index) => {
     const warnings = [];let config;
     if (!object(entry)) throw new Error("ccdx_import_format_invalid");

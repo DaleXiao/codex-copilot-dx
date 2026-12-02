@@ -298,6 +298,23 @@ test("stream forwards text before the upstream finishes", async () => {
   assert.equal((await iterator.next()).done, true);
 });
 
+test("nullable tool deltas leave an in-progress Chat tool intact for Antigravity", async () => {
+  const event = (delta, finish_reason) => "data: " + JSON.stringify({ choices: [{ delta, finish_reason }] }) + "\n\n";
+  const source = event({ tool_calls: [{ index: 0, id: "fixture-call", function: { name: "lookup", arguments: '{"value":' } }] }) +
+    event({ function_call: null, tool_calls: null }) +
+    event({ tool_calls: [{ index: 0, function: { arguments: "17}" } }] }, "tool_calls") + "data: [DONE]\n\n";
+  const frames = [];let progress = 0;
+  for await (const chunk of chatStreamToAntigravity(new Response(source), new Map([["lookup", "lookup"]]), {
+    onProgress: () => { progress++; },
+  })) frames.push(chunk.response.candidates[0]);
+  assert.deepEqual(frames[0].content.parts, [{ functionCall: { id: "fixture-call", name: "lookup", args: { value: 17 } } }]);
+  assert.equal(frames[1].finishReason, "STOP");
+  assert.equal(progress, 2);
+  await assert.rejects(async () => {
+    for await (const _ of chatStreamToAntigravity(new Response(event({ tool_calls: {} })), new Map())) {}
+  }, /Invalid upstream Chat tool calls/);
+});
+
 test("thinking-only success is not reported as a completed answer", async () => {
   const source = 'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}],"usage":{"completion_tokens":9,"reasoning_tokens":8}}\n\ndata: [DONE]\n\n';
   const diagnostic = /no text or tool calls \(output tokens: 9, reasoning tokens: 8\)/;

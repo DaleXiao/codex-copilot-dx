@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { readBoundedFile } from "./bounded-file.mjs";
 import { parseCodexToml } from "./config-toml.mjs";
-import { previewSourceImport } from "./source-import.mjs";
+import { ccSwitchUsesManagedAccount, previewSourceImport } from "./source-import.mjs";
 
 const execute = promisify(execFile), pending = new Map(), tools = ["cc-switch", "magpie"];
 const failure = () => new Error("ccdx_import_discovery_invalid");
@@ -29,7 +29,7 @@ export function discoveredProviderConfig(tool, row) {
       auth_header: row.authHeader === "x-api-key" ? "x-api-key" : "bearer", models: [] };
   }
   const settings = row.settings, meta = row.meta || {};
-  if (!settings || ["codex_oauth", "xai_oauth"].includes(meta.providerType || meta.provider_type)) return null;
+  if (!settings || ccSwitchUsesManagedAccount(meta)) return null;
   if (row.app_type === "codex") {
     if (typeof settings.config !== "string") return null;
     const config = parseCodexToml(settings.config), provider = config.model_providers?.[config.model_provider];

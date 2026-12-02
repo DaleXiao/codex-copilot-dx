@@ -17,6 +17,16 @@ test("CCDX imports keep explicit model metadata and preview conflicts, dropping 
   assert.equal(result.drafts[0].config.models[0].metadata, undefined);assert.ok(result.drafts[0].warnings.includes("name_exists"));
   assert.throws(() => previewSourceImport({ config: { ...config, models: [{ id: "ccdx/model-1", protocols: ["responses"] }] } }), /route_invalid/);
 });
+
+test("CC Switch file previews keep direct API entries and omit managed sign-in", () => {
+  const settingsConfig = { env: { ANTHROPIC_BASE_URL: "https://example.test", ANTHROPIC_AUTH_TOKEN: "synthetic-only" } };
+  const managed = { name: "Managed", settingsConfig, meta: { authBinding: { source: "managed_account" } } };
+  const direct = { name: "Direct", settingsConfig, meta: { authBinding: { source: "api_key" } } };
+  const result = previewSourceImport({ providers: { managed, direct } });
+  assert.deepEqual(result.drafts.map(draft => [draft.number, draft.config.name]), [[1, "Direct"]]);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-only/);
+  assert.throws(() => previewSourceImport(managed), /ccdx_import_managed_account/);
+});
 test("invalid URLs, mismatched origins and executable settings are not accepted as API metadata", () => {
   for (const base of ["http://localhost", "https://user:password@api.example.test", "https://api.example.test?key=secret"]) assert.throws(() => previewSourceImport({ name: "X", settingsConfig: { env: { ANTHROPIC_BASE_URL: base } } }));
   assert.throws(() => previewSourceImport({ providers: [{ name: "X", anthropic: "https://one.test", responses: "https://two.test/v1" }] }));

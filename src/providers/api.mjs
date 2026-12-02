@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { sourceTransport } from "../source-transport.mjs";
+import { proveUpstreamNotSent, sourceTransport, upstreamProvenNotSent } from "../source-transport.mjs";
 import { SOURCE_HTTP_CLIENT, sourceResponseFeedback, cancelSourceResponse } from "../source-response.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
 import { accessError, supportsClientProtocols } from "../access-settings.mjs";
@@ -191,10 +191,11 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       if (!observed) cooldown?.complete(recovery, localAdmission ? false : confirmedNetworkFailure(error), options.signal?.aborted === true || localAdmission);
       if (localAdmission) throw error;
       if (options.signal?.aborted) throw error;
-      if (error.code === "ccdx_api_redirect_refused") throw error;
+      if (error.code === "ccdx_api_redirect_refused" || api === "gemini" && error.code === "ccdx_conversation_source_changed") throw error;
       const failure = accessError("ccdx_api_network_unavailable", 502);
       Object.defineProperty(failure, "cause", { value: error });
       failure.transport = transportErrorDetails(error);failure.jsonBody.error.diagnostic = failure.transport;
+      if (api === "gemini" && upstreamProvenNotSent(error)) proveUpstreamNotSent(failure);
       throw failure;
     }
   }

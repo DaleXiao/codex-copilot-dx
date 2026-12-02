@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
+import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
 
 const replyDeliveryWindowMs = 15_000;
 const transportFields = new Set(["requestId", "request_id", "traceId", "trace_id", "sessionId"]);
@@ -13,10 +14,7 @@ export function antigravityReconnectKey(owner, profile, scope, model, input) {
     if (Object.keys(labels).length) body.labels = labels;
     else delete body.labels;
   }
-  const json = JSON.stringify([owner, profile, scope, model, body], (_key, value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value) || JSON.isRawJSON(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-  });
+  const json = canonicalAntigravityJSON([owner, profile, scope, model, body]);
   return createHash("sha256").update(json).digest("hex");
 }
 
@@ -26,11 +24,11 @@ export function createAntigravityHeaderReconnect() {
   function channel(initial) {
     const events = new EventEmitter();
     const finishedWork = Promise.withResolvers();
-    let response, deliveryTimer, unregister, waiting, identity, headers;
-    let phase = "initial";
+    let response, deliveryTimer, unregister, waiting, identity, headers, listener;
+    let phase = "initial", dispatched = false;
     const attachable = () => phase === "headers" || phase === "output";
     const closed = () => {
-      if (!attachable() || response?.writableEnded) {
+      if (!attachable() || !dispatched || response?.writableEnded) {
         phase = "closed";
         events.emit("close");
         return;
@@ -83,11 +81,16 @@ export function createAntigravityHeaderReconnect() {
         if (jobs.has(key) || [...jobs.values()].some(flight => flight.matches(conversation))) return false;
         phase = "headers";
         identity = conversation;
+        listener = launch;
         jobs.set(key, this);
         unregister = () => jobs.delete(key);
         return true;
       },
       get requestId() { return identity?.requestId; },
+      get launch() { return listener; },
+      get recipient() { return response; },
+      get detached() { return dispatched && attachable() && !response; },
+      dispatched() { dispatched = true; },
       matches(other) {
         return attachable() && identity.owner === other.owner
           && (identity.scope === other.scope || identity.ids.some(id => other.ids.includes(id)));
@@ -97,8 +100,9 @@ export function createAntigravityHeaderReconnect() {
         expire();
         return finishedWork.promise;
       },
-      reconnect(target) {
+      reconnect(target, launch, beforeAttach) {
         if (!attachable() || response || target.destroyed) return false;
+        beforeAttach?.();
         const done = new Promise(resolve => {
           const settle = () => {
             target.off("finish", settle);
@@ -108,6 +112,7 @@ export function createAntigravityHeaderReconnect() {
           target.once("finish", settle);
           target.once("close", settle);
         });
+        listener = launch;
         attach(target);
         if (headers) { target.writeHead(...headers);target.flushHeaders(); }
         waiting?.resolve(true);

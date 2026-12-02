@@ -1,8 +1,8 @@
-# CCDX 1.5.14
+# CCDX 1.5.15
 
-- Antigravity can reattach to a live request after a late reconnect or App reopen. When recovering a long conversation, it can reuse verified results from earlier tool calls, including when Antigravity splits those calls across messages.
-- Copilot generation honors existing proxy rules. Antigravity retries a connection failure automatically when transport evidence proves the request stayed local.
-- Codex handles more Copilot Gemini stream formats and reports an error when the stream ends without usable output.
-- The WebUI gives active request statuses separate lines and opens problem details across the full table. Request records show recent first-output latency by app and source, and counts of restored and unresolved privacy placeholders.
+- Antigravity gateway can recover more long conversations after history compaction, an App restart, or renewal of credentials for the same verified GitHub account. Matching retries can reattach before content delivery. Already submitted tool receipts stay protected against duplicate dispatch.
+- The standalone App can show an error when a Copilot or custom Gemini stream ends early. Send a new message in the original conversation to continue from confirmed progress. Request details show the timing of response headers, first bytes, and visible output.
+- Copilot tool calls keep their accumulated arguments when a stream sends a null tool field. Custom Gemini sources retain their original signed history when CCDX can verify it.
+- The WebUI opens model details across the full catalog row. CC Switch discovery and file import skip entries that require a managed account.
 
-Unverified: the affected Macs' original Antigravity conversations and image delivery from custom Gemini tools.
+Unverified: the affected Macs' original conversations and live upstream behavior during a prolonged outage.

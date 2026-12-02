@@ -105,7 +105,7 @@ export function createAntigravityToolBatches(continuation) {
     let state = launches.get(launch);
     if (!state) launches.set(launch, state = { records: [], bytes: 0, pending: 0 });
     const records = durable ? durable.records.list("batch", ["pending", "submitted"]).map(row => row.value) : state.records;
-    const { start, prefix, canonical: normalized } = anchor;
+    const { start, prefix, canonical: normalized, tail } = anchor;
     const sameStep = record => record.scope === scope && record.start === start && record.prefix === prefix;
     if (records.some(sameStep) || state.history?.some(sameStep))
       throw conflict("Antigravity already has a tool batch at this step");
@@ -121,7 +121,7 @@ export function createAntigravityToolBatches(continuation) {
       + Buffer.byteLength(reasoning || "") + 128;
     if (!durable && state.bytes + proofBytes + bytes > MAX_LAUNCH_BYTES)
       throw conflict("Antigravity launch has reached its tool history limit", "capacity");
-    const record = { scope, start, prefix, ...(normalized ? { canonical: true } : {}),
+    const record = { scope, start, prefix, ...(normalized ? { canonical: true } : {}), ...(tail ? { tail } : {}),
       members, ids, reasoning, calls, bytes, proofBytes, issued: 1, results: [], at: Date.now() };
     if (durable) durable.records.put("batch", durable.id, "pending", { ...record, key: durable.id });
     else {
@@ -182,10 +182,31 @@ export function createAntigravityToolBatches(continuation) {
       if (matches.length > 1) throw conflict("Antigravity tool history matches several completed batches", "ambiguous");
       return matches[0];
     }
+    function locatePending(record) {
+      if (!durable) return undefined;
+      const { id } = record.members[0];
+      const tail = record.tail ?? continuation.view(scope, owner, db => {
+        const checkpoint = db.get("attempt", record.key)?.value;
+        if (checkpoint?.checkpoint === record.start && checkpoint.fingerprint === record.prefix) return checkpoint.tail;
+      });
+      if (!tail?.count) return undefined;
+      let found;
+      for (let offset = tail.count; offset < record.start && offset + 1 < contents.length; offset++) {
+        if (reserved.has(offset)) continue;
+        const pair = serialPair(contents, offset, record.members[0], false);
+        if (!pair || pair.callPart.functionCall.id !== id && pair.resultPart.functionResponse.id !== id) continue;
+        if (record.results[0] !== undefined && record.results[0] !== pair.proof) continue;
+        const suffix = contents.slice(offset - tail.count, offset);
+        if (antigravityHistoryDigests(suffix, [tail.count]).get(tail.count) !== tail.digest) continue;
+        if (found !== undefined) throw conflict("Antigravity tool history matches several pending steps", "ambiguous");
+        found = offset;
+      }
+      return found;
+    }
     let finalBatch;
     for (const record of records) {
       const { calls, members } = record;
-      const start = anchored.get(record) ?? (!calls ? locateSubmitted(record) : undefined);
+      const start = anchored.get(record) ?? (calls ? locatePending(record) : locateSubmitted(record));
       if (start === undefined) {
         if (!calls) continue;
         throw conflict("Antigravity changed the history of a pending tool batch", "history_changed");

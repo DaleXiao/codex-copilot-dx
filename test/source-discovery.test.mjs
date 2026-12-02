@@ -43,6 +43,23 @@ test("cc-switch discovery reads actual SQLite without changing configuration and
   assert.doesNotMatch(JSON.stringify(value), /fixture-not-a-real/);assert.deepEqual((await fs.readdir(path.dirname(file))).sort(), ["cc-switch.db"]);
 });
 
+test("CC Switch discovery skips managed sign-in rows even when they retain direct API settings", async t => {
+  const root = await home(t), file = path.join(root, ".cc-switch/cc-switch.db");
+  const managed = row("Managed Claude", { meta: { authBinding: { source: "managed_account" } } });
+  const copilot = row("Managed Copilot", {
+    app_type: "codex",
+    meta: { providerType: "github_copilot" },
+    settings: { config: 'model_provider="fixture"\n[model_providers.fixture]\nbase_url="https://example.test/v1"\nwire_api="responses"\n' },
+  });
+  (await database(file, [managed, copilot, row("Direct API", { meta: { authBinding: { source: "api_key" } } })])).close();
+  const before = await digest(file);
+  const result = await discoverSourceImport("cc-switch", { home: root, env: {} });
+  assert.equal(result.discovery.skipped, 2);
+  assert.deepEqual(result.drafts.map(draft => draft.config.name), ["Direct API"]);
+  assert.equal(await digest(file), before);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-not-a-real/);
+});
+
 test("known custom directories and XDG paths follow each tool without scanning other folders", async t => {
   const root = await home(t), custom = path.join(root, "custom"), appData = path.join(root, "roaming");await fs.mkdir(custom);
   for (const platform of ["darwin", "win32"]) {

@@ -17,6 +17,7 @@ import {createRequestAdmission} from "../src/request-admission.mjs";
 import {createSourceAdmission} from "../src/source-admission.mjs";
 import {proveUpstreamNotSent,sourceTransport} from "../src/source-transport.mjs";
 import {SOURCE_HTTP_CONTEXT} from "../src/source-response.mjs";
+import {createApiProvider} from "../src/providers/api.mjs";
 import {gzipSync} from "node:zlib";
 
 const catalog={data:["gemini-4-carbon","gemini-4-argon"].map(id=>({id,supported_endpoints:["/chat/completions"],capabilities:{supports:{vision:true,reasoning_effort:["low","medium","high"]},limits:{max_context_window_tokens:1000000,max_output_tokens:64000}}}))};
@@ -247,7 +248,8 @@ function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateConten
   const res=new EventEmitter(),chunks=[];Object.assign(res,{destroyed:false,writableEnded:false,headersSent:false,statusCode:200,headers:{},
     writeHead(status,headers){this.statusCode=status;this.headers=headers;this.headersSent=true;return this},
     flushHeaders(){assert.equal(this.headersSent,true);this.emit("headers-flushed")},
-    write(value){chunks.push(Buffer.from(value));onWrite?.(value);return true},end(value){if(value)this.write(value);this.writableEnded=true;this.emit("finish")}});
+    write(value){chunks.push(Buffer.from(value));return onWrite?.(value)!==false},end(value){if(value)this.write(value);this.writableEnded=true;this.emit("finish")},
+    destroy(){this.destroyed=true;this.emit("close")}});
   const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
 
@@ -443,6 +445,48 @@ test("source queue refusal before dispatch leaves the same gateway turn retryabl
   assert.equal(calls,1);
 });
 
+test("a gateway client that disconnects in the source queue releases its turn before dispatch", async t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-cancel-queue-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:1_800_000_000_000});
+  for(const [method,native] of [["streamGenerateContent",false],["generateContent",false],["streamGenerateContent",true]]){
+    const admission=createSourceAdmission({initialLimit:1,maxQueued:1});
+    t.after(()=>admission.close());
+    const stream=method==="streamGenerateContent";
+    const descriptor=()=>({source:native?"api_fixture":"github",account:"profile"});
+    const occupied=Promise.withResolvers(),queued=Promise.withResolvers();
+    const hold=admission.run(descriptor(),()=>occupied.promise,{bytes:0,bodyText:""});
+    let calls=0;
+    const submit=(_body,options)=>{
+      const task=sourceTransport({...options,[SOURCE_HTTP_CONTEXT]:{scheduler:admission,descriptor}},
+        {send:()=>{
+          calls++;
+          return native?nativeEventStream(geminiFrame(geminiEvent({text:"sent once"}))):stream?sse("sent once")
+            :Response.json({choices:[{message:{content:"sent once"},finish_reason:"stop"}]});
+        },args:[],bodyText:"fixture",bodyBytes:7,model:"fixture",stream});
+      queued.resolve();
+      return task;
+    };
+    const {handler}=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+      client:{chatCompletions:submit},resolveNativeModel:()=>({source:"api_fixture",model:"fixture",transport:{profileId:()=>"profile",client:{gemini:submit}}})});
+    const gateway={model:native?"ccdx-gemini-api_fixture-native":alias,launch:{},method};
+    const request=nativeInput("cancel-queue-"+method+native);
+    const original=invoke(handler,request,{gateway});
+    await queued.promise;
+    assert.equal(admission.snapshot()[0].queued,1);
+    original.res.destroyed=true;original.res.emit("close");
+    occupied.resolve(Response.json({}));await (await hold).text();
+    await new Promise(setImmediate);
+    t.mock.timers.tick(16000);
+    await original.done;
+    assert.equal(calls,0);
+    assert.equal(admission.snapshot()[0].queued,0);
+    const reply=await invoke(handler,request,{gateway}).done;
+    assert.equal(reply.status,200,reply.text);assert.match(reply.text,/sent once/);assert.equal(calls,1);
+  }
+});
+
 test("a retry changing generation settings leaves the detached request available for a matching retry",async t=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-different-retry-"));
   const store=createAntigravityContinuationStore({home,env:{}});
@@ -516,6 +560,8 @@ test("a known rejection of tool results releases only their submission, preservi
       if(sent.length===1)return new Response("data: "+JSON.stringify({choices:[{delta:{tool_calls:[tool]},finish_reason:"tool_calls"}]})+"\n\ndata: [DONE]\n\n");
       if(sent.length===2)throw proveUpstreamNotSent(Object.assign(Error("fixture connect timeout"),{code:"ETIMEDOUT"}));
       if(sent.length===3)return new Response(null,{status:429,headers:{"Retry-After":"0"}});
+      if(sent.length===4)return new Response(null,{status:403});
+      if(sent.length===5)return new Response(null,{status:413});
       return sse("used confirmed result");
     }}});
   const gateway={model:alias,launch:{},method:"streamGenerateContent"};
@@ -529,12 +575,320 @@ test("a known rejection of tool results releases only their submission, preservi
   const continued={...request,contents:[...request.contents,{role:"model",parts:[{functionCall}]},{role:"user",parts:[result]}]};
   assert.equal((await invoke(f.handler,continued,{gateway}).done).status,502);
   assert.equal((await invoke(f.handler,continued,{gateway}).done).status,429);
-  const reply=await invoke(f.handler,continued,{gateway}).done;
+  assert.equal((await invoke(f.handler,continued,{gateway}).done).status,403);
+  assert.equal((await invoke(f.handler,continued,{gateway}).done).status,413);
+  const reply=await invoke(f.handler,{...continued,generationConfig:{maxOutputTokens:512}},{gateway}).done;
   assert.equal(reply.status,200,reply.text);
   assert.match(reply.text,/used confirmed result/);
-  assert.equal(sent.length,4);
+  assert.equal(sent.length,6);
   assert.deepEqual(sent[2].messages,sent[1].messages);
   assert.deepEqual(sent[3].messages,sent[1].messages);
+  assert.deepEqual(sent[4].messages,sent[1].messages);
+  assert.deepEqual(sent[5].messages,sent[1].messages);
+});
+
+test("Copilot JSON with contradictory tool completion never issues a tool or a successful reply",async()=>{
+  const tool={id:"unexpected",function:{name:"lookup",arguments:"{}"}};
+  for(const [finish,message] of [["stop",{tool_calls:[tool]}],["length",{tool_calls:[tool]}],["tool_calls",{content:"text only"}]]){
+    const {handler}=fixture({client:{async chatCompletions(){
+      return Response.json({choices:[{message,finish_reason:finish}]});
+    }}});
+    const reply=await invoke(handler,{...nativeInput(finish),tools:[{functionDeclarations:[{name:"lookup"}]}]},
+      {gateway:{model:alias,launch:{},method:"generateContent"}}).done;
+    assert.equal(reply.status,502,reply.text);
+    assert.match(reply.text,/Invalid upstream Chat tool completion/);
+    assert.doesNotMatch(reply.text,/functionCall|finishReason/);
+  }
+});
+
+test("a compacted pending serial batch advances only with its verified suffix and matching receipt",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-serial-checkpoint-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),owner="owner";
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const contents=Array.from({length:103},(_,i)=>({role:i%2?"model":"user",parts:[{text:"history "+i}]}));
+  const tools=[{functionDeclarations:[{name:"lookup"}]}],gateway={model:alias,launch:{},method:"generateContent"};
+  const addReceipt=(contents,functionCall)=>[...contents,{role:"model",parts:[{functionCall}]},
+    {role:"user",parts:[{functionResponse:{name:functionCall.name,id:functionCall.id,response:{ok:true}}}]}];
+  for(const legacy of [false,true]){
+    const sent=[];
+    const {handler}=fixture({continuationStore:store,continuationOwner:()=>owner,sourceProfile:()=>"profile",
+      client:{async chatCompletions(body,options){
+        options.onUpstreamStart();sent.push(body);
+        const message=sent.length===1?{tool_calls:[0,1].map(n=>({id:"tool-"+n,function:{name:"lookup",arguments:JSON.stringify({n})}}))}
+          :{content:"matched receipts"};
+        return Response.json({choices:[{message,finish_reason:message.tool_calls?"tool_calls":"stop"}]});
+      }}});
+    const request={sessionId:"compacted-serial-"+legacy,contents,tools};
+    const readCall=reply=>{
+      assert.equal(reply.status,200,reply.text);
+      return JSON.parse(reply.text).candidates[0].content.parts[0].functionCall;
+    };
+    const first=readCall(await invoke(handler,request,{gateway}).done);
+    if(legacy){
+      const {scope}=store.conversation(owner,alias,["session:"+request.sessionId]);
+      store.change(scope,owner,db=>{
+        const row=db.list("batch",["pending"])[0],{tail,...prior}=row.value;
+        db.put("batch",row.id,row.state,prior);
+      });
+    }
+    const compact={...request,contents:addReceipt([{role:"user",parts:[{text:"earlier summary"}]},...contents.slice(-3)],first)};
+    const tampered=structuredClone(compact);
+    tampered.contents[1].parts[0].text="different suffix";
+    assert.equal((await invoke(handler,tampered,{gateway}).done).status,409);
+    const second=readCall(await invoke(handler,compact,{gateway}).done);
+    assert.equal(second.id,"tool-1");
+    assert.equal((await invoke(handler,compact,{gateway}).done).status,409);
+    assert.equal(sent.length,1);
+    const completed={...compact,contents:addReceipt(compact.contents,second)};
+    assert.match((await invoke(handler,completed,{gateway}).done).text,/matched receipts/);
+    assert.equal((await invoke(handler,completed,{gateway}).done).status,409);
+    assert.deepEqual(sent[1].messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-0","tool-1"]);
+    assert.equal(sent.length,2);
+  }
+});
+
+test("a reattached Copilot flight can issue a same-name batch on the new listener",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-reopen-tool-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),started=Promise.withResolvers(),reply=Promise.withResolvers();
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const calls=[],tools=[0,1].map(index=>({index,id:"reopened-"+index,function:{name:"lookup",arguments:JSON.stringify({index})}}));
+  const {handler}=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(value,options){
+      options.onUpstreamStart();calls.push(value);started.resolve();
+      return calls.length===1?reply.promise:sse("both results recorded");
+    }}});
+  const originalGateway={model:alias,launch:{},method:"streamGenerateContent"},gateway={...originalGateway,launch:{}};
+  const request={sessionId:"reopened-tool",tools:[{functionDeclarations:[{name:"lookup"}]}],
+    contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const original=invoke(handler,request,{gateway:originalGateway});
+  await bounded(started.promise);
+  const headers=Promise.withResolvers();
+  original.res.once("headers-flushed",headers.resolve);
+  let controller;
+  reply.resolve(new Response(new ReadableStream({start(value){controller=value;}})));
+  await bounded(headers.promise);
+  handler.replaceGatewayLaunch(originalGateway.launch,gateway.launch);
+  original.res.destroyed=true;original.res.emit("close");
+  controller.enqueue(new TextEncoder().encode("data: "+JSON.stringify({choices:[{delta:{tool_calls:tools},finish_reason:"tool_calls"}]})+"\n\ndata: [DONE]\n\n"));
+  controller.close();
+  await new Promise(setImmediate);
+  const retry=invoke(handler,request,{gateway});
+  const readCall=result=>{
+    assert.equal(result.status,200,result.text);
+    const seen=result.text.split("\n").filter(line=>line.startsWith("data: "))
+      .flatMap(line=>JSON.parse(line.slice(6)).candidates?.[0]?.content?.parts||[]).flatMap(part=>part.functionCall?[part.functionCall]:[]);
+    assert.equal(seen.length,1,result.text);
+    return seen[0];
+  };
+  const addReceipt=(input,functionCall)=>({...input,contents:[...input.contents,{role:"model",parts:[{functionCall}]},
+    {role:"user",parts:[{functionResponse:{name:functionCall.name,id:functionCall.id,response:{ok:true}}}]}]});
+  const first=addReceipt(request,readCall(await bounded(retry.done)));
+  await original.done;
+  const final=addReceipt(first,readCall(await invoke(handler,first,{gateway}).done));
+  assert.equal(calls.length,1);
+  assert.match((await invoke(handler,final,{gateway}).done).text,/both results recorded/);
+  assert.equal((await invoke(handler,final,{gateway}).done).status,409);
+  assert.deepEqual(calls.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["reopened-0","reopened-1"]);
+  assert.equal(calls.length,2);
+});
+
+test("a session ID first seen during reattachment can return its verified tool result on its own",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-reconnect-alias-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),started=Promise.withResolvers(),reply=Promise.withResolvers();
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const upstreams=[];
+  const {handler}=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(value,options){
+      options.onUpstreamStart();upstreams.push(value);started.resolve();
+      return upstreams.length===1?reply.promise:sse("accepted receipt");
+    }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"prior-id",labels:{root_cascade_id:"stable-root"},tools:[{functionDeclarations:[{name:"lookup"}]}],
+    contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const original=invoke(handler,request,{gateway});
+  await bounded(started.promise);
+  original.res.destroyed=true;original.res.emit("close");
+  const retry=invoke(handler,{...request,sessionId:"replacement-id"},{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  const call={index:0,id:"issued-by-original",function:{name:"lookup",arguments:"{}"}};
+  reply.resolve(new Response(geminiFrame({choices:[{delta:{tool_calls:[call]},finish_reason:"tool_calls"}]})+"data: [DONE]\n\n"));
+  const response=await bounded(retry.done);
+  const issued=response.text.split("\n").filter(line=>line.startsWith("data: "))
+    .map(line=>JSON.parse(line.slice(6))).find(row=>row.candidates?.[0]?.content).candidates[0].content.parts[0].functionCall;
+  assert.equal(issued.id,call.id);
+  await original.done;
+  const followup={sessionId:"replacement-id",tools:request.tools,contents:[...request.contents,
+    {role:"model",parts:[{functionCall:issued}]},{role:"user",parts:[{functionResponse:{name:issued.name,id:issued.id,response:{ok:true}}}]}]};
+  const accepted=await invoke(handler,followup,{gateway}).done;
+  assert.equal(accepted.status,200,accepted.text);assert.match(accepted.text,/accepted receipt/);
+  assert.equal(upstreams.length,2);
+  assert.equal(upstreams[1].messages.at(-1).tool_call_id,issued.id);
+  assert.equal((await invoke(handler,followup,{gateway}).done).status,409);
+  assert.equal(upstreams.length,2);
+});
+
+test("account verification during a live Copilot turn preserves the original flight",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-owner-reconnect-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),started=Promise.withResolvers(),reply=Promise.withResolvers();
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  let identity={owner:"credential"},calls=0;
+  const {handler}=fixture({continuationStore:store,continuationIdentity:()=>identity,sourceProfile:()=>"same-profile",
+    guardSource:async()=>"same-profile",client:{async chatCompletions(_body,options){
+      options.onUpstreamStart();calls++;started.resolve();return reply.promise;
+    }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"},request=nativeInput("live-account-discovery");
+  const original=invoke(handler,request,{gateway});
+  await bounded(started.promise);
+  original.res.destroyed=true;original.res.emit("close");
+  identity={owner:"account",previousOwner:"credential"};
+  const retry=invoke(handler,request,{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  reply.resolve(sse("retained original flight"));
+  const result=await bounded(retry.done);
+  assert.equal(result.status,200,result.text);assert.match(result.text,/retained original flight/);
+  assert.equal(calls,1);
+  await bounded(original.done);
+});
+
+test("Copilot JSON can reattach after source headers and will not attach a streaming request",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-json-reconnect-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const started=Promise.withResolvers();
+  let controller,calls=0;
+  const upstream=new ReadableStream({start(value){controller=value;}});
+  const {handler}=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(value,options){
+      options.onUpstreamStart();assert.equal(value.stream,false);calls++;started.resolve();
+      return new Response(upstream,{headers:{"content-type":"application/json"}});
+    }}});
+  const gateway={model:alias,launch:{},method:"generateContent"},request=nativeInput("copilot-json");
+  request.contents.push({role:"model",parts:[{text:"previous answer",thoughtSignature:"Y29waWxvdA=="}]},
+    {role:"user",parts:[{text:"next input"}]});
+  const original=invoke(handler,request,{gateway});
+  await bounded(started.promise);
+  await new Promise(setImmediate);
+  original.res.destroyed=true;original.res.emit("close");
+  const incompatible=await bounded(invoke(handler,request,{gateway:{...gateway,method:"streamGenerateContent"}}).done);
+  assert.equal(incompatible.status,503,incompatible.text);
+  const invalid=await bounded(invoke(handler,{...request,contents:"invalid history"},{gateway}).done);
+  assert.equal(invalid.status,400,invalid.text);
+  const changed=await bounded(invoke(handler,{...request,generationConfig:{temperature:0.1}},{gateway}).done);
+  assert.equal(changed.status,503,changed.text);
+  const repackaged=structuredClone(request);
+  repackaged.contents[1].parts=[{text:"previous "},{text:"answer"}];
+  const retry=invoke(handler,repackaged,{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  controller.enqueue(new TextEncoder().encode(JSON.stringify({choices:[{message:{content:"retained JSON"},finish_reason:"stop"}]})));
+  controller.close();
+  const result=await bounded(retry.done);
+  assert.equal(result.status,200,result.text);
+  assert.equal(JSON.parse(result.text).candidates[0].content.parts[0].text,"retained JSON");
+  assert.equal(calls,1);
+  await bounded(original.done);
+});
+
+test("an empty Copilot frame while restoring a split privacy placeholder does not commit delivery",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-masked-reconnect-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),empty=Promise.withResolvers();
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  let controller,calls=0;
+  const upstream=new ReadableStream({start(value){controller=value;}});
+  const {handler}=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    privacy:{async prepareSession(value){return {body:value,count:1,restoreText:()=>"restored result",release(){}};}},
+    client:{async chatCompletions(_body,options){options.onUpstreamStart();calls++;return new Response(upstream);}}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"},request=nativeInput("masked-reconnect");
+  const original=invoke(handler,request,{gateway,onWrite(value){if(String(value).includes('"text":""'))empty.resolve();}});
+  const chunk=(content,terminal=false)=>geminiFrame({choices:[{delta:{content},...(terminal?{finish_reason:"stop"}:{})}]});
+  const encoder=new TextEncoder();
+  controller.enqueue(encoder.encode(chunk("{{CCDX_")));
+  await bounded(empty.promise);
+  original.res.destroyed=true;original.res.emit("close");
+  const retry=invoke(handler,request,{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  controller.enqueue(encoder.encode(chunk("a".repeat(24)+"}}",true)+"data: [DONE]\n\n"));
+  controller.close();
+  const result=await bounded(retry.done);
+  assert.equal(result.status,200,result.text);assert.match(result.text,/restored result/);assert.equal(calls,1);
+  await bounded(original.done);
+});
+
+test("a detached definitive refusal releases its body and is reported once after restart",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-detached-refusal-"));
+  let store=createAntigravityContinuationStore({home,env:{}}),calls=0,cancelled=false;
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:1_800_000_000_000});
+  const started=Promise.withResolvers(),reply=Promise.withResolvers();
+  const open=()=>fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(_body,options){
+      options.onUpstreamStart();started.resolve();
+      return ++calls===1?reply.promise:sse("available again");
+    }}}).handler;
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"known-refusal",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const original=invoke(open(),request,{gateway});
+  await started.promise;
+  original.res.destroyed=true;original.res.emit("close");
+  reply.resolve(new Response(new ReadableStream({cancel(){cancelled=true;}}),{status:403}));
+  await new Promise(setImmediate);
+  assert.equal(cancelled,true);
+  t.mock.timers.tick(16000);
+  await original.done;
+  store.close();store=createAntigravityContinuationStore({home,env:{}});
+  const handler=open(),renewed={...gateway,launch:{}};
+  const cached=await invoke(handler,request,{gateway:renewed}).done;
+  assert.equal(cached.status,403,cached.text);assert.match(cached.text,/Copilot generation was refused/);assert.equal(calls,1);
+  assert.match((await invoke(handler,request,{gateway:renewed}).done).text,/available again/);
+  assert.equal(calls,2);
+});
+
+test("a Copilot JSON 429 retains its cooldown after service restart",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-json-refusal-"));
+  let store=createAntigravityContinuationStore({home,env:{}}),calls=0;
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:1_800_000_000_000});
+  const open=()=>fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(_body,options){
+      options.onUpstreamStart();
+      return ++calls===1?new Response(null,{status:429,headers:{"Retry-After":"120"}})
+        :Response.json({choices:[{message:{content:"cooldown ended"},finish_reason:"stop"}]});
+    }}}).handler;
+  const gateway={model:alias,launch:{},method:"generateContent"};
+  const request={sessionId:"json-cooldown",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  assert.equal((await invoke(open(),request,{gateway}).done).status,429);
+  t.mock.timers.tick(30_000);
+  store.close();store=createAntigravityContinuationStore({home,env:{}});
+  const handler=open();
+  const cached=await invoke(handler,request,{gateway:{...gateway,launch:{}}}).done;
+  assert.equal(cached.status,429,cached.text);assert.equal(cached.res.headers["Retry-After"],"90");assert.equal(calls,1);
+  t.mock.timers.tick(90_000);
+  assert.match((await invoke(handler,request,{gateway}).done).text,/cooldown ended/);assert.equal(calls,2);
+});
+
+test("a detached HTTP refusal remains available when the same credential becomes verified",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-owner-refusal-"));
+  const store=createAntigravityContinuationStore({home,env:{}}),started=Promise.withResolvers(),reply=Promise.withResolvers();
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:1_800_000_000_000});
+  let identity={owner:"credential"},calls=0;
+  const {handler}=fixture({continuationStore:store,continuationIdentity:()=>identity,sourceProfile:()=>"same-profile",
+    guardSource:async()=>"same-profile",client:{async chatCompletions(_body,options){
+      options.onUpstreamStart();started.resolve();
+      return ++calls===1?reply.promise:sse("later reply");
+    }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"},request=nativeInput("account-refusal");
+  const original=invoke(handler,request,{gateway});
+  await started.promise;
+  original.res.destroyed=true;original.res.emit("close");
+  reply.resolve(new Response(null,{status:403}));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(16000);
+  await original.done;
+  identity={owner:"account",previousOwner:"credential"};
+  const cached=await invoke(handler,request,{gateway}).done;
+  assert.equal(cached.status,403,cached.text);assert.equal(calls,1);
+  assert.match((await invoke(handler,request,{gateway}).done).text,/later reply/);
+  assert.equal(calls,2);
 });
 
 test("native Gemini non-stream gateway retains the same turn fence after restart", async t=>{
@@ -553,6 +907,212 @@ test("native Gemini non-stream gateway retains the same turn fence after restart
   const retry=await invoke(open(),request,{gateway:{...gateway,launch:{}}}).done;
   assert.equal(retry.status,409,retry.text);
   assert.equal(calls,1);
+});
+
+function nativeGatewayFixture(t,gemini,settings={}){
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-native-gateway-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const source={source:"api_fixture",model:"fixture-native",transport:{profileId:()=>"native-owner",client:{gemini}}};
+  const {handler}=fixture({continuationStore:store,resolveNativeModel:()=>source,...settings});
+  return {handler,gateway:{model:"ccdx-gemini-api_fixture-native",launch:{},method:"streamGenerateContent"}};
+}
+
+const geminiFrame=value=>"data: "+JSON.stringify(value)+"\n\n";
+const geminiEvent=part=>({candidates:[{index:0,finishReason:"STOP",...(part?{content:{role:"model",parts:[part]}}:{})}]});
+const nativeInput=sessionId=>({sessionId,contents:[{role:"user",parts:[{text:"fixture"}]}]});
+const nativeEventStream=value=>new Response(value,{headers:{"content-type":"text/event-stream"}});
+
+test("native JSON and SSE reject cross-method takeovers and preserve same-method reconnects",async t=>{
+  for(const firstMethod of ["streamGenerateContent","generateContent"]){
+    const started=Promise.withResolvers(),reply=Promise.withResolvers();
+    let calls=0;
+    const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+      options.onUpstreamStart();calls++;started.resolve();return reply.promise;
+    });
+    const originalGateway={...gateway,method:firstMethod};
+    const request=nativeInput("method-"+firstMethod),original=invoke(handler,request,{gateway:originalGateway});
+    await bounded(started.promise);
+    original.res.destroyed=true;original.res.emit("close");
+    const other=await bounded(invoke(handler,request,{gateway:{...gateway,method:firstMethod==="generateContent"?"streamGenerateContent":"generateContent"}}).done);
+    assert.equal(other.status,503,other.text);
+    const retry=invoke(handler,request,{gateway:originalGateway});
+    for(let i=0;i<5;i++)await new Promise(setImmediate);
+    const value=geminiEvent({text:"original result"});
+    reply.resolve(firstMethod==="generateContent"?Response.json(value):nativeEventStream(geminiFrame(value)));
+    const returned=await bounded(retry.done);
+    assert.equal(returned.status,200);assert.equal(calls,1);
+    if(firstMethod==="generateContent")assert.deepEqual(JSON.parse(returned.text),value);
+    else assert.match(returned.text,/^data: .*original result/);
+    await bounded(original.done);
+  }
+});
+
+test("native usage-only backpressure can disconnect and reattach before content",async t=>{
+  let controller,calls=0;
+  const stream=new ReadableStream({start(value){controller=value;}});
+  const written=Promise.withResolvers();
+  const {handler,gateway}=nativeGatewayFixture(t,async(_input,options)=>{
+    options.onUpstreamStart();calls++;return nativeEventStream(stream);
+  });
+  const request=nativeInput("metadata-reconnect"),old=invoke(handler,request,{gateway,onWrite(value){
+    if(String(value).includes("usageMetadata")){written.resolve();return false;}
+  }});
+  controller.enqueue(new TextEncoder().encode(geminiFrame({usageMetadata:{promptTokenCount:2},
+    candidates:[{index:0,content:{role:"model",parts:[{text:""}]}}]})));
+  await bounded(written.promise);
+  old.res.destroyed=true;old.res.emit("close");
+  const retry=invoke(handler,request,{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  controller.enqueue(new TextEncoder().encode(geminiFrame(geminiEvent({text:"single retained result"}))));
+  controller.close();
+  const result=await bounded(retry.done);
+  assert.equal(result.status,200,result.text);assert.match(result.text,/single retained result/);assert.equal(calls,1);
+  await bounded(old.done);
+});
+
+test("native empty STOP fails, while text, tools, images and prompt blocks keep their terminal semantics",async t=>{
+  const responses=[["empty",geminiEvent(),null],["thought-only",geminiEvent({text:"internal",thought:true,thoughtSignature:"YQ=="}),null],
+    ["text",geminiEvent({text:"fixture answer"}),"completed"],["tool",geminiEvent({functionCall:{name:"lookup",args:{}}}),"completed"],
+    ["image",geminiEvent({inlineData:{mimeType:"image/png",data:"YQ=="}}),"completed"],
+    ["blocked",{promptFeedback:{blockReason:"SAFETY"}},"incomplete"]];
+  for(const method of ["generateContent","streamGenerateContent"]){
+    const stream=method==="streamGenerateContent";
+    for(const [name,value,outcome] of responses){
+      const {handler,gateway}=nativeGatewayFixture(t,async(_input,options)=>{
+        options.onUpstreamStart();return stream?nativeEventStream(geminiFrame(value)):Response.json(value);
+      });
+      const metrics=createStreamPerformanceMetrics({routeNames:["antigravity"]}),tracker=metrics.begin("antigravity");
+      const result=await runWithRequestContext({streamPerformance:tracker},()=>invoke(handler,nativeInput(name),{gateway:{...gateway,method}}).done);
+      tracker.finish({statusCode:result.status});
+      const record=metrics.snapshot().recent_requests.at(-1),timing=record.timings_ms;
+      assert.equal(record.outcome,outcome||"failed",result.text);
+      if(!outcome){
+        assert.equal(result.status,stream?200:502);
+        if(stream){assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);}
+        else assert.match(result.text,/ended without a reply/);
+        assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+      }else if(outcome==="completed"){
+        assert.equal(result.status,200);
+        for(const field of ["upstream_first_bytes","upstream_first_content","downstream_headers","downstream_first_content"])
+          assert.ok(Number.isFinite(timing[field]),field+" "+JSON.stringify(timing));
+        assert.ok(timing.upstream_first_bytes<=timing.upstream_first_content);
+        assert.ok(timing.upstream_first_content<=timing.downstream_first_content);
+      }
+    }
+  }
+});
+
+test("native bodies without progress time out and cancel even after upstream headers",async t=>{
+  for(const method of ["generateContent","streamGenerateContent"]){
+    let cancelled=false;
+    const body=new ReadableStream({cancel(){cancelled=true;}});
+    const {handler,gateway}=nativeGatewayFixture(t,async(_input,options)=>{
+      options.onUpstreamStart();
+      return method==="generateContent"?new Response(body,{headers:{"content-type":"application/json"}}):nativeEventStream(body);
+    },{upstreamTimeoutMs:20,streamIdleTimeoutMs:20});
+    const result=await bounded(invoke(handler,nativeInput("stalled-"+method),{gateway:{...gateway,method}}).done);
+    assert.equal(result.status,method==="generateContent"?504:200);
+    if(method==="generateContent")assert.match(result.text,/aborted|timed out/);
+    else {assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);}
+    assert.equal(cancelled,true);
+    assert.equal(handler.snapshot().active,0);
+  }
+});
+
+test("native gateway finishes a delivered STOP and keeps later usage from a bounded trailer",async t=>{
+  const ledger=[];let cancels=0,timer;
+  t.after(()=>clearTimeout(timer));
+  const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+    options.onUpstreamStart();
+    const encoder=new TextEncoder();
+    return nativeEventStream(new ReadableStream({
+      start(controller){
+        controller.enqueue(encoder.encode(geminiFrame(geminiEvent({text:"finished reply"}))));
+        timer=setTimeout(()=>controller.enqueue(encoder.encode(geminiFrame({
+          usageMetadata:{promptTokenCount:10,candidatesTokenCount:4,totalTokenCount:14}}))),35);
+      },
+      cancel(){cancels++;clearTimeout(timer);},
+    }));
+  },{streamIdleTimeoutMs:20,recordUsageFn:record=>ledger.push(record)});
+  const metrics=createStreamPerformanceMetrics({routeNames:["antigravity"]}),tracker=metrics.begin("antigravity");
+  const request=nativeInput("native-stop-trailer");
+  const reply=await bounded(runWithRequestContext({streamPerformance:tracker},()=>invoke(handler,request,{gateway}).done));
+  tracker.finish({statusCode:reply.status});
+  assert.match(reply.text,/"finishReason":"STOP"/);assert.match(reply.text,/"candidatesTokenCount":4/);
+  assert.doesNotMatch(reply.text,/"error"/);
+  assert.equal(metrics.snapshot().recent_requests.at(-1).outcome,"completed");
+  assert.equal(ledger[0].usage.output_tokens,4);assert.equal(cancels,1);
+  const duplicate=await invoke(handler,request,{gateway}).done;
+  assert.equal(duplicate.status,409);assert.match(duplicate.text,/already received/);
+});
+
+test("the native trailer begins only after all declared candidates reach a terminal",async t=>{
+  const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+    options.onUpstreamStart();
+    const first={...geminiEvent({text:"first"}).candidates[0],finishReason:"MAX_TOKENS"};
+    const second={...geminiEvent({text:"second"}).candidates[0],index:1};
+    return nativeEventStream(geminiFrame({candidates:[first]})+geminiFrame({candidates:[second]}));
+  });
+  const metrics=createStreamPerformanceMetrics({routeNames:["antigravity"]}),tracker=metrics.begin("antigravity");
+  const reply=await runWithRequestContext({streamPerformance:tracker},()=>invoke(handler,
+    {...nativeInput("two-candidates"),generationConfig:{candidateCount:2}},{gateway}).done);
+  tracker.finish({statusCode:reply.status});
+  assert.match(reply.text,/first/);assert.match(reply.text,/second/);
+  assert.equal(metrics.snapshot().recent_requests.at(-1).outcome,"incomplete");
+});
+
+test("a malformed native usage trailer cannot interrupt an already delivered terminal",async t=>{
+  const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+    options.onUpstreamStart();
+    return nativeEventStream(geminiFrame(geminiEvent({text:"finished reply"}))+"data: malformed trailer\n\n");
+  });
+  const result=await invoke(handler,nativeInput("native-malformed-trailer"),{gateway}).done;
+  assert.match(result.text,/"finishReason":"STOP"/);assert.doesNotMatch(result.text,/"error"/);
+  assert.equal(result.res.writableEnded,true);assert.equal(result.res.destroyed,false);
+});
+
+test("native gateway errors before stream headers still have a complete HTTP error body",async t=>{
+  const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+    options.onUpstreamStart();
+    return Response.json({unexpected:"non-streaming response"});
+  });
+  const result=await invoke(handler,nativeInput("native-non-sse-body"),{gateway}).done;
+  assert.equal(result.status,502);assert.match(result.text,/Expected a Gemini response stream/);
+  assert.equal(result.res.writableEnded,true);assert.equal(result.res.destroyed,false);
+});
+
+test("an empty native candidate does not discard the other requested candidate",async t=>{
+  const {handler,gateway}=nativeGatewayFixture(t,async(_body,options)=>{
+    options.onUpstreamStart();
+    const first={index:0,finishReason:"STOP"};
+    const second={...geminiEvent({text:"usable second candidate"}).candidates[0],index:1};
+    return nativeEventStream(geminiFrame({candidates:[first]})+geminiFrame({candidates:[second]}));
+  });
+  const reply=await invoke(handler,{...nativeInput("one-empty-candidate"),generationConfig:{candidateCount:2}},{gateway}).done;
+  assert.match(reply.text,/usable second candidate/);
+  assert.doesNotMatch(reply.text,/"error"/);
+});
+
+test("the native provider preserves pre-send proof without releasing ambiguous dispatches",async t=>{
+  for(const proven of [true,false]){
+    let attempts=0;
+    const root="https://fixture.invalid/v1beta";
+    const provider=createApiProvider({config:{id:"api_fixture",name:"Gemini fixture",enabled:true,base_url:root,
+      key_env:"TEST_API_KEY",auth_header:"bearer",endpoints:{gemini:root+"/models"},models:[{id:"fixture-native",protocols:["gemini"]}]},
+      env:{TEST_API_KEY:"synthetic"},networkFactory:async()=>({close(){},async fetch(){
+        if(++attempts>1)return Response.json(geminiEvent({text:"safe retry"}));
+        const error=Object.assign(new Error("synthetic transport failure"),{code:"ECONNRESET"});
+        throw proven?proveUpstreamNotSent(error):error;
+      }})});
+    t.after(()=>provider.close());
+    const {handler,gateway}=nativeGatewayFixture(t,provider.client.gemini);
+    const request=nativeInput("native-pre-send-"+proven),options={gateway:{...gateway,method:"generateContent"}};
+    assert.equal((await invoke(handler,request,options).done).status,502);
+    const retry=await invoke(handler,request,options).done;
+    assert.equal(retry.status,proven?200:504,retry.text);
+    assert.equal(attempts,proven?2:1);
+  }
 });
 
 test("gateway observes tool argument progress before delivering the completed tool call", async () => {
@@ -674,7 +1234,9 @@ test("standalone gateway safely accepts a new message during a serial tool batch
   }, { gateway }).done;
   assert.equal((await request([message("start")])).status, 200);
   const intercepted = await request([message("start"), call(0), message("unexpected-tool-reply")]);
-  assert.match(intercepted.text, /Invalid upstream Chat function call/);
+  assert.equal(intercepted.status, 200);
+  assert.equal(intercepted.res.destroyed, true);
+  assert.equal(intercepted.res.writableEnded, false);
   assert.doesNotMatch(intercepted.text, /functionCall|finishReason/);
 });
 

@@ -546,6 +546,7 @@
     "import_name_exists": ["This source name already exists. Review it or rename the draft.", "已有同名来源。请核对现有来源或修改草稿名称。"],
     "import_endpoint_exists": ["This endpoint is already configured. Review before saving another source.", "已有相同接口地址。保存新来源前请核对。"],
     "ccdx_import_format_invalid": ["Unsupported JSON format. Use CCDX API metadata, CC Switch Claude provider JSON or Magpie providers.json.", "JSON 格式不支持。请使用 CCDX API 元数据、CC Switch Claude 来源 JSON 或 Magpie providers.json。"],
+    "ccdx_import_managed_account": ["This CC Switch file contains managed accounts. This import supports direct API sources.", "这个 CC Switch 文件包含托管账号。此导入功能仅支持直连 API 来源。"],
     "ccdx_import_size_invalid": ["Import at most 16 APIs in a file up to 256 KiB.", "文件最多 256 KiB，最多导入 16 个 API。"],
     "ccdx_import_metadata_invalid": ["API metadata is invalid. Check HTTPS addresses, interface origins and model declarations.", "API 元数据无效。请核对 HTTPS 地址、接口来源和模型声明。"],
     "ccdx_import_route_invalid": ["Replace external route aliases with actual source model IDs.", "请将外部路由别名改为实际来源模型 ID。"],

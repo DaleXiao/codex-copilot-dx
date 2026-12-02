@@ -47,7 +47,8 @@ class Node {
   querySelectorAll(selector) {
     return this.children.flatMap(node => {
       const matches = selector === "details[open]" && node.tag === "details" && node.open
-        || selector === ".failure-toggle[aria-expanded=true]" && node.className === "failure-toggle" && node.attributes["aria-expanded"] === "true";
+        || [".failure-toggle[aria-expanded=true]", ".model-detail-toggle[aria-expanded=true]"].includes(selector)
+          && selector.startsWith("." + node.className + "[") && node.attributes["aria-expanded"] === "true";
       return [...(matches ? [node] : []), ...node.querySelectorAll(selector)];
     });
   }
@@ -669,6 +670,36 @@ test("failure timelines correlate recovered events and include transport failure
   assert.match(copied, /upstream_attempts: 2/);
   assert.match(copied, /upstream \{input\}/);
   assert.equal(h.requests.length, requestCount);
+});
+
+test("model catalog details span all columns and stay expanded by model when the catalog changes", async () => {
+  let changed = false;
+  const h = harness({ fetchFn: async url => {
+    if (!url.includes("/models/")) return;
+    const models = [{ id: "first", endpoints: ["chat"], context_window: changed ? 200 : 100 }, { id: "second", endpoints: ["responses"] }];
+    return { ok: true, json: async () => ({ source: "live", models: changed ? models.reverse() : models }) };
+  } });
+  await flush();
+  const list = h.nodes.get("live-models-body");
+  const controls = index => {
+    const [summary, detail] = list.children.slice(index * 2, index * 2 + 2);
+    return { toggle: summary.children[2].children[0], detail, fields: detail.children[0].children[0] };
+  };
+  const first = controls(0);
+  assert.equal(first.detail.hidden, true);
+  assert.equal(first.detail.children[0].colSpan, 3);
+  assert.equal(first.toggle.attributes["aria-controls"], first.detail.id);
+  assert.equal(first.fields.children.length, 0);
+  first.toggle.listeners.click();
+  assert.equal(first.detail.hidden, false);
+  assert.equal(first.fields.children.at(-1).children[1].textContent, "100");
+  changed = true;await h.api.loadModels();
+  assert.equal(controls(0).detail.hidden, true);
+  const retained = controls(1);
+  assert.equal(retained.detail.hidden, false);
+  assert.equal(retained.fields.children.at(-1).children[1].textContent, "200");
+  retained.toggle.listeners.click();
+  assert.equal(retained.detail.hidden, true);
 });
 
 test("provider tabs abort stale responses, retain independent catalogs and survive provider removal", async () => {

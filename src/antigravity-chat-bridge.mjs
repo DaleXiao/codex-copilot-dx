@@ -277,12 +277,15 @@ function geminiUsage(usage) {
 export function chatToAntigravity(response, originalNames, usage = mergeChatUsage(null, response?.usage)) {
   const choice = response?.choices?.[0], message = choice?.message;
   if (!object(message)) throw invalid("Invalid upstream Chat response", 502);
+  const finish = { stop: "STOP", tool_calls: "STOP", length: "MAX_TOKENS", content_filter: "SAFETY" }[choice.finish_reason];
+  if (!finish) throw invalid("Upstream Chat response did not complete", 502);
+  const tools = message.tool_calls ?? [];
+  if (!Array.isArray(tools) || (choice.finish_reason === "tool_calls") !== (tools.length > 0))
+    throw invalid("Invalid upstream Chat tool completion", 502);
   const parts = [];
   if (typeof message.reasoning_content === "string" && message.reasoning_content) parts.push({ text: message.reasoning_content, thought: true });
   for (const { text, thought } of chatOutputParts(message.content)) parts.push({ text, ...(thought ? { thought: true } : {}) });
-  if (Array.isArray(message.tool_calls)) for (const call of message.tool_calls) parts.push(chatFunctionPart(call, originalNames));
-  const finish = { stop: "STOP", tool_calls: "STOP", length: "MAX_TOKENS", content_filter: "SAFETY" }[choice.finish_reason];
-  if (!finish) throw invalid("Upstream Chat response did not complete", 502);
+  for (const call of tools) parts.push(chatFunctionPart(call, originalNames));
   if (finish === "STOP" && !parts.some(part => !part.thought)) throw emptyChatReply(usage);
   return { candidates: [{ content: { role: "model", parts }, finishReason: finish, index: 0 }],
     ...geminiUsage(usage) };
@@ -330,7 +333,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text, ...(thought ? { thought: true } : {}) }] } }] } };
     }
     if (delta.function_call) throw invalid("Unsupported upstream Chat function call", 502);
-    if (delta.tool_calls !== undefined && !Array.isArray(delta.tool_calls)) throw invalid("Invalid upstream Chat tool calls", 502);
+    if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) throw invalid("Invalid upstream Chat tool calls", 502);
     let toolProgress = false;
     for (const call of delta.tool_calls || []) {
       if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 255) throw invalid("Invalid upstream Chat tool index", 502);

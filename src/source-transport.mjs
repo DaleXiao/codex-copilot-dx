@@ -9,9 +9,14 @@ export function proveUpstreamNotSent(error) {
 }
 export const upstreamProvenNotSent = error => error?.[notSent] === true;
 
-const send = input => {
-  input.onUpstreamStart?.();if (input.observe) { markUpstreamStarted(input.stream);if (input.evidence) markRequestObservation(input.evidence); }
+const dispatch = input => {
+  if (input.observe) { markUpstreamStarted(input.stream);if (input.evidence) markRequestObservation(input.evidence); }
   return input.send.apply(input.receiver, input.args);
+};
+
+const send = input => {
+  const ready = input.onUpstreamStart?.();
+  return typeof ready?.then === "function" ? ready.then(() => dispatch(input)) : dispatch(input);
 };
 
 // Providers call this after final wire serialization. Queues count the exact

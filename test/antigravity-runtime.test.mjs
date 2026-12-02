@@ -38,6 +38,93 @@ test("first Copilot enablement prefers Carbon High and re-enable honors explicit
   assert.equal((await noHigh.action(enable)).default_model, null);
 });
 
+test("a fresh native-only TLS gateway isolates token counts and recovers a signed compacted suffix",async t=>{
+  const f=fixture(t,"stopped"),sources=["api_fixture","api_other"],model="gemini-fixture";
+  let gateway;
+  const sent=[],counts=[];
+  const runtime=createAntigravityRuntime({...f.options,readToken:()=>null,
+    guardSource:undefined,
+    applicationControl:{snapshot:()=>({}),check:async()=>{},
+      openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:"2.37.0"});return{status:"opened"};}},
+    nativeSources:()=>sources.map(id=>({id,name:id,models:[{id:model}]})),
+    getSource:source=>({profileId:()=>"native:"+source,client:{async gemini(input,options){
+      if(options.countTokens){counts.push(source);return Response.json({totalTokens:42});}
+      await options.onUpstreamStart();sent.push(input);
+      const event={candidates:[{index:0,content:{role:"model",parts:[{text:sent.length===1?"partial reply":"recovered reply"}]},
+        ...(sent.length===1?{}:{finishReason:"STOP"})}]};
+      const wire="data: "+JSON.stringify(event)+"\n\n";
+      if(sent.length!==1)return new Response(wire,{headers:{"content-type":"text/event-stream"}});
+      let timer;
+      const stream=new ReadableStream({
+        start(controller){
+          controller.enqueue(new TextEncoder().encode(wire));
+          timer=setTimeout(()=>controller.close(),15);
+        },
+        cancel(){clearTimeout(timer);},
+      });
+      return new Response(stream,{headers:{"content-type":"text/event-stream"}});
+    }}}),
+  });
+  t.after(()=>runtime.close());
+  function request(route,input){
+    const env=gateway.environment;
+    return new Promise((resolve,reject)=>{
+      const req=httpsRequest(new URL(route,env.AGY_LLM_GATEWAY_URL),{ca:fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),agent:false,
+        method:input?"POST":"GET",signal:AbortSignal.timeout(6000),
+        headers:{authorization:"Bearer "+env.AGY_LLM_GATEWAY_API_KEY,...(input?{"content-type":"application/json"}:{})}},response=>{
+        let text="";response.setEncoding("utf8");response.on("data",value=>{text+=value;});
+        response.once("aborted",()=>resolve({status:response.statusCode,text,interrupted:true}));
+        response.on("error",error=>{if(!response.aborted)reject(error);});
+        response.on("end",()=>resolve({status:response.statusCode,text,interrupted:false}));
+      });
+      req.on("error",reject);req.end(input?JSON.stringify(input):undefined);
+    });
+  }
+  await runtime.action({action:"models",native_source:sources[0]});
+  assert.throws(()=>readClientGatewayKeys({home:f.home,env:{},create:false}),{code:"ENOENT"});
+  await runtime.action({action:"gateway-open"});
+  const route="/v1beta/"+JSON.parse((await request("/v1beta/models")).text).models[0].name+":streamGenerateContent";
+  const contents=Array.from({length:103},(_,index)=>({role:index%2?"model":"user",
+    parts:[{text:"history "+index,...(index%2?{thoughtSignature:"Y29uZmlybWVk"}:{})}]}));
+  const initial={sessionId:"native-recovery",contents};
+  const interrupted=await request(route,initial);
+  assert.equal(interrupted.interrupted,true);assert.match(interrupted.text,/partial reply/);
+  const [recovery]=runtime.snapshot().recoveries;
+  assert.ok(recovery?.id);
+  const replay=await request(route,initial);
+  assert.equal(replay.status,409,replay.text);assert.match(replay.text,new RegExp(recovery.id.slice(0,8)));
+  assert.equal(sent.length,1);
+  const recover={action:"recover",confirmed:true,recovery_id:recovery.id};
+  await runtime.action({action:"models",native_source:sources[1]});
+  assert.deepEqual(runtime.snapshot().recoveries,[]);
+  await assert.rejects(runtime.action(recover),{code:"ccdx_antigravity_continuation_recovery_expired"});
+  const otherCount="/v1beta/"+JSON.parse((await request("/v1beta/models")).text).models[0].name+":countTokens";
+  assert.equal((await request(otherCount,{generateContentRequest:initial})).status,409);
+  assert.equal((await request(otherCount,{sessionId:initial.sessionId,generateContentRequest:{contents}})).status,409);
+  assert.deepEqual(counts,[]);
+  assert.equal((await request(otherCount,{sessionId:"new-owner",generateContentRequest:{contents}})).status,200);
+  await runtime.action({action:"models",native_source:sources[0]});
+  const compact={...initial,contents:[{role:"user",parts:[{text:"compacted history"}]},
+    ...contents.slice(-3),{role:"user",parts:[{text:"continue"}]}]};
+  assert.equal((await request(route,compact)).status,409);
+  assert.equal((await runtime.action(recover)).recoveries[0].state,"ready");
+  const changed=structuredClone(compact);
+  changed.contents[2].parts[0].thoughtSignature="ZGlmZmVyZW50";
+  assert.equal((await request(route,changed)).status,409);
+  const continued=await request(route,compact);
+  assert.equal(continued.status,200,continued.text);assert.match(continued.text,/recovered reply/);
+  assert.equal(continued.interrupted,false);
+  assert.equal(sent.length,2);
+  assert.deepEqual(sent[1].request.contents,compact.contents);
+  assert.equal(sent[1].request.toolConfig.functionCallingConfig.mode,"NONE");
+  assert.deepEqual(runtime.snapshot().recoveries,[]);
+  assert.equal((await request(route,compact)).status,409);
+  assert.equal(sent.length,2);
+  assert.equal((await request(route,{sessionId:"new-owner",contents})).status,200);
+  assert.equal(sent.length,3);
+  assert.deepEqual(counts,[sources[1]]);
+});
+
 test("the standalone Antigravity gateway serves the Gemini protocol over authenticated loopback TLS",async t=>{
   const f=fixture(t,"stopped");
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
@@ -93,9 +180,12 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   const request=(route,{value,authorization,headers={}}={})=>new Promise((resolve,reject)=>{
     const active=gateway.environment;
     const req=httpsRequest(new URL(route,active.AGY_LLM_GATEWAY_URL),{ca:fs.readFileSync(active.AGY_LLM_GATEWAY_CA_CERT),agent:false,method:value===undefined?"GET":"POST",
+      signal:AbortSignal.timeout(6000),
       headers:{authorization:authorization??"Bearer "+active.AGY_LLM_GATEWAY_API_KEY,...(value===undefined?{}:{"content-type":"application/json"}),...headers}},reply=>{
       let text="";reply.setEncoding("utf8");reply.on("data",data=>{text+=data});
-      reply.on("end",()=>resolve({status:reply.statusCode,text}));
+      reply.once("aborted",()=>resolve({status:reply.statusCode,text,interrupted:true}));
+      reply.on("error",error=>{if(!reply.aborted)reject(error)});
+      reply.once("end",()=>resolve({status:reply.statusCode,text,interrupted:false}));
     });req.on("error",reject);req.end(value===undefined?undefined:JSON.stringify(value));
   });
   const input={contents:[{role:"user",parts:[{text:"fixture"}]}]};
@@ -172,8 +262,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   const beforeCut=calls.length;
   const cutResult=await request(toolRoute,{value:cutFinal});
   assert.equal(cutResult.status,200);
-  assert.match(cutResult.text,/accepted partial continuation/);
-  assert.match(cutResult.text,/"error"/);
+  assert.equal(cutResult.interrupted,true);
   assert.doesNotMatch(cutResult.text,/"finishReason":"STOP"/);
   assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
   const repackagedCut={...cutFinal,contents:cutFinal.contents.flatMap(item=>item.parts.some(part=>part.functionCall)
@@ -184,12 +273,13 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(calls.length,beforeCut+1);
   assert.equal(runtime.snapshot().activity.gateway_tool_idless_batches,2);
   const unscoped=await request(toolRoute,{value:{contents:batchRequest.contents,tools:batchRequest.tools}});
+  assert.equal(unscoped.interrupted,false);
   assert.match(unscoped.text,/stable conversation identifier/);
   assert.deepEqual(readCalls(unscoped),[]);
   const partial=await request("/v1beta/models/"+alias+":streamGenerateContent?alt=sse",{value:{
     contents:[{role:"user",parts:[{text:"partial fixture"}]}],
   }});
-  assert.match(partial.text,/partial text/);assert.match(partial.text,/"error"/);
+  assert.equal(partial.status,200);assert.equal(partial.interrupted,true);
   assert.doesNotMatch(partial.text,/"finishReason":"STOP"|\[DONE\]/);
   const configured=await request("/v1beta/models/"+custom+":generateContent",{value:input});
   assert.equal(configured.status,200);
@@ -668,6 +758,58 @@ test("verified same-account Copilot credential rotation keeps the Antigravity co
   assert.equal(wrongAccount.status,409,wrongAccount.text);
   assert.equal(JSON.parse(wrongAccount.text).error.code,"ccdx_conversation_source_changed");
   assert.equal(calls.length,3);
+});
+
+test("the standalone gateway keeps legacy tool receipts when the same GitHub credential is verified",async t=>{
+  const f=fixture(t,"stopped"),model="ccdx-copilot-gemini-4-carbon-high",sessionId="credential-to-account";
+  let token="synthetic-fallback-credential",gateway;
+  const sent=[];
+  const options={...f.options,guardSource:undefined,readToken:()=>token,
+    client:{async chatCompletions(body,request){
+      await request.onUpstreamStart();sent.push(body);
+      const message=sent.length===1?{tool_calls:[{id:"previously-issued",function:{name:"lookup",arguments:"{}"}}]}:{content:"continued"};
+      return Response.json({choices:[{message,finish_reason:message.tool_calls?"tool_calls":"stop"}]});
+    }},
+    applicationControl:{snapshot:()=>({}),check:async()=>{},
+      openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:"2.37.0"});return{status:"opened"};}},
+  };
+  let runtime=createAntigravityRuntime(options);
+  t.after(()=>runtime.close());
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  await runtime.action({action:"gateway-open"});
+  const request=value=>new Promise((resolve,reject)=>{
+    const env=gateway.environment;
+    const req=httpsRequest(new URL("/v1beta/models/"+model+":generateContent",env.AGY_LLM_GATEWAY_URL),
+      {ca:fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),agent:false,method:"POST",signal:AbortSignal.timeout(6000),
+       headers:{authorization:"Bearer "+env.AGY_LLM_GATEWAY_API_KEY,"content-type":"application/json"}},res=>{
+        let text="";res.setEncoding("utf8");res.on("data",chunk=>text+=chunk);
+        res.on("error",reject);res.on("end",()=>resolve({status:res.statusCode,text}));
+      });
+    req.on("error",reject);req.end(JSON.stringify(value));
+  });
+  const user=text=>({role:"user",parts:[{text}]});
+  const initial={sessionId,contents:[user("fixture")],tools:[{functionDeclarations:[{name:"lookup"}]}]};
+  const original=await request(initial);
+  assert.equal(original.status,200,original.text);
+  const issued=JSON.parse(original.text).candidates[0].content.parts[0].functionCall;
+  writeGithubTokenMetadata({login:"fixture-owner",id:942},f.home,token);
+  const followup={...initial,contents:[...initial.contents,{role:"model",parts:[{functionCall:issued}]},
+    {role:"user",parts:[{functionResponse:{id:issued.id,name:issued.name,response:{ok:true}}}]}]};
+  const continued=await request(followup);
+  assert.equal(continued.status,200,continued.text);
+  assert.deepEqual(sent[1].messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),[issued.id]);
+  assert.equal((await request(followup)).status,409);
+  runtime.close();runtime=createAntigravityRuntime(options);
+  token="synthetic-renewed-credential";
+  writeGithubTokenMetadata({login:"fixture-owner",id:942},f.home,token);
+  await runtime.action({action:"gateway-open"});
+  const later=await request({...followup,contents:[...followup.contents,{role:"model",parts:[{text:"continued"}]},user("new turn")]});
+  assert.equal(later.status,200,later.text);
+  token="synthetic-unrelated-credential";
+  writeGithubTokenMetadata({login:"other-owner",id:943},f.home,token);
+  const wrongAccount=await request({...initial,contents:[user("another account")]});
+  assert.equal(wrongAccount.status,409,wrongAccount.text);
+  assert.equal(sent.length,3);
 });
 
 test("the Antigravity Copilot timeout override does not change native Google waits", async t => {

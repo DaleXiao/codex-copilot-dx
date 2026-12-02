@@ -300,36 +300,57 @@ function catalogReadDetails(data) {
     const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);detail.textContent = String(value);fields.append(term, detail);
   }
 }
+const catalogClientName = id => ({ codex: "Codex App", claude_app: "Claude App", claude_code: "Claude Code", antigravity: "Antigravity" })[id] || id;
+function fillCatalogModelDetails(model, fields) {
+  const append = (label, value, translated, client) => {
+    const field = document.createElement("div"), term = document.createElement("dt"), detail = document.createElement("dd");
+    if (client) term.textContent = catalogClientName(label);else localize(term, label);
+    if (translated) localize(detail, value);else detail.textContent = value;
+    field.append(term, detail);fields.append(field);
+  };
+  for (const [key, value, translated] of [["model_id", model.id], ["vendor", model.vendor && model.vendor !== "Unknown" ? model.vendor : "cap_unknown", !model.vendor || model.vendor === "Unknown"],
+    ["model_owner", model.owned_by], ["api", model.endpoints.join(" / ") || "—"], ["reasoning", model.reasoning_efforts?.join(" / ") || "—"],
+    ["state", model.preview ? "preview" : model.state || "listed", true], ["model_window", number(model.context_window)]]) {
+    if (value !== undefined) append(key, value, translated);
+  }
+  for (const item of model.client_visibility || []) if (item.reason) append(item.client, "visibility_" + item.reason, true, true);
+}
 function applyModels(data, { changed }) {
   modelSnapshots.set(data.provider || selectedProvider, data);
   if (changed) void globalThis.ccdxConnections?.load?.();
   if (data.provider && data.provider !== selectedProvider) return;
   if (changed) {
     const body = element("live-models-body");
-    const expanded = new Set([...body.querySelectorAll("details[open]")].filter(node => node.dataset.disclosureClosing !== "true").map(node => node.dataset.model));
+    const sameProvider = body.dataset.provider === selectedProvider;
+    const expanded = new Set(sameProvider ? [...body.querySelectorAll(".model-detail-toggle[aria-expanded=true]")].map(node => node.dataset.model) : []);
+    const focused = sameProvider ? document.activeElement?.closest?.(".model-detail-toggle")?.dataset.model : null;
+    body.dataset.provider = selectedProvider;
     body.replaceChildren();
-    for (const model of data.models) {
-      const clients = (model.clients || []).map(id => ({ codex: "Codex App", claude_app: "Claude App", claude_code: "Claude Code", antigravity: "Antigravity" })[id] || id).join(" / ") || "—";
+    for (const [index, model] of data.models.entries()) {
+      const clients = (model.clients || []).map(catalogClientName).join(" / ") || "—";
       const row = tableRow([model.display_name || model.id, clients, ""]);row.children[0].className = "model-name";
+      row.className = "model-catalog-row";
+      row.children[0].id = "model-catalog-name-" + index;
       if (model.kind === "image") { const badge = document.createElement("span");badge.className = "model-maker";localize(badge, "image_purpose");row.children[0].append(badge); }
       if (model.vendor && model.vendor !== "Unknown") { const maker = document.createElement("span");maker.className = "model-maker";maker.textContent = model.vendor;row.children[0].append(maker); }
-      const details = document.createElement("details"), summary = document.createElement("summary"), fields = document.createElement("dl");
-      details.dataset.model = model.id;details.open = expanded.has(model.id);fields.className = "failure-detail";
-      localize(summary, "model_details");details.append(summary, fields);
-      for (const [key, value, translated] of [["model_id", model.id], ["vendor", model.vendor && model.vendor !== "Unknown" ? model.vendor : phrase("cap_unknown")], ["model_owner", model.owned_by], ["api", model.endpoints.join(" / ") || "—"],
-        ["reasoning", model.reasoning_efforts?.join(" / ") || "—"], ["state", model.preview ? "preview" : model.state || "listed", true],
-        ["model_window", number(model.context_window)]]) {
-        if (value === undefined) continue;
-        const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);
-        if (translated) localize(detail, value);else detail.textContent = value;
-        fields.append(term, detail);
-      }
-      for (const item of model.client_visibility || []) if (item.reason) {
-        const term = document.createElement("dt"), detail = document.createElement("dd");
-        term.textContent = ({ codex: "Codex App", claude_app: "Claude App", claude_code: "Claude Code", antigravity: "Antigravity" })[item.client] || item.client;
-        localize(detail, "visibility_" + item.reason);fields.append(term, detail);
-      }
-      row.children[2].append(details);body.append(row);
+      const detailRow = document.createElement("tr"), detailCell = document.createElement("td"), fields = document.createElement("dl");
+      detailRow.id = "model-catalog-detail-" + index;
+      detailRow.className = "model-catalog-detail-row";
+      detailCell.colSpan = 3;detailCell.className = "request-detail-cell";fields.className = "request-detail-fields";
+      detailCell.append(fields);detailRow.append(detailCell);
+      const toggle = document.createElement("button");
+      toggle.type = "button";toggle.className = "model-detail-toggle";toggle.dataset.model = model.id;
+      toggle.id = "model-catalog-toggle-" + index;
+      toggle.setAttribute("aria-labelledby", toggle.id + " " + row.children[0].id);
+      toggle.setAttribute("aria-controls", detailRow.id);localize(toggle, "model_details");
+      const show = open => {
+        if (open && !fields.children.length) fillCatalogModelDetails(model, fields);
+        detailRow.hidden = !open;toggle.setAttribute("aria-expanded", String(open));
+      };
+      show(expanded.has(model.id));
+      toggle.addEventListener("click", () => show(detailRow.hidden));
+      row.children[2].append(toggle);body.append(row, detailRow);
+      if (focused === model.id) toggle.focus({ preventScroll: true });
     }
     if (!data.models.length) emptyTable("live-models-body", 3, "no_models_advertised");
   }

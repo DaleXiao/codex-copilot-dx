@@ -106,6 +106,8 @@ Codex model discovery checks the current source, account and catalog generation 
 
 Standalone gateway tests cover parallel calls with the same tool name, native thought signatures, interrupted streams and malformed empty results. Gemini Chat tests keep typed tool enums that the existing Copilot route accepts. [LiteLLM wire tests](https://github.com/BerriAI/litellm/blob/d7be244339175e9afcd93b2710b7a4f41e166ff3/tests/integration/providers/test_gemini_tool_result_part_reference_wire.py) · [CC Switch schema compatibility](https://github.com/farion1231/cc-switch/blob/1963028ee162ac467e1b1a641e6be876e9a191ad/src-tauri/src/proxy/providers/transform_codex_chat_gemini_schema.rs)
 
+A null Chat tool delta leaves any in-progress tool intact. This applies the optional-field treatment from [Floway's reassembler](https://github.com/Menci/Floway/commit/edc5b07a59217fe2b01e90eae4d8ebbf76545952).
+
 The Chat bridge gives generated Responses reasoning items a distinct local ID namespace, following [CC Switch's reasoning history correction](https://github.com/farion1231/cc-switch/commit/148c1005be). The [LiteLLM empty user turn fix](https://github.com/BerriAI/litellm/pull/53947) informs regression coverage for the native Gemini path, which passes through the last user turn.
 
 ## Composition and lifecycle

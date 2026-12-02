@@ -6,6 +6,17 @@ const textPart = part => isObject(part) && typeof part.text === "string"
   && Object.keys(part).every(key => key === "text" || key === "thought")
   && (part.thought === undefined || typeof part.thought === "boolean");
 
+export function canonicalAntigravityJSON(input) {
+  return JSON.stringify(input, (_key, value) => {
+    if (!isObject(value) || JSON.isRawJSON(value)) return value;
+    const keys = Object.keys(value);
+    for (let i = 1; i < keys.length; i++) {
+      if (keys[i - 1] > keys[i]) return Object.fromEntries(keys.sort().map(key => [key, value[key]]));
+    }
+    return value;
+  });
+}
+
 // Project Gemini history for the Copilot gateway only. Keep the original
 // message boundaries available to readers of older continuation records.
 export function copilotGatewayHistory(contents) {

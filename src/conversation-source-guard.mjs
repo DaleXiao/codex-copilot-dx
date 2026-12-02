@@ -66,7 +66,7 @@ export function createConversationSourceGuard(options = {}) {
     const key = createHmac("sha256", salt).update(client + "\0session\0" + session).digest("hex");
     if (cache?.[key]) return cache[key];cache = await loadOwners();return cache[key] || null;
   };
-  guard.antigravity = async (profile, identifiers, salt, signal, previousProfile) => {
+  guard.antigravity = async (profile, identifiers, salt, signal, previousProfile, { checkOnly = false, deferBind = false, linkedProfiles } = {}) => {
     signal?.throwIfAborted();
     const hash = value => createHmac("sha256", salt).update(value).digest("hex");
     const keys = [...new Set(identifiers.map(id => id.startsWith("cascade:")
@@ -75,12 +75,28 @@ export function createConversationSourceGuard(options = {}) {
     if (!keys.length) return;
     const owner = hash(profile), previous = previousProfile ? hash(previousProfile) : null;
     if (keys.every(key => cache?.[key] === owner)) return;
+    const verify = owners => {
+      const conflicting = keys.map(key => owners[key]).filter(value => value && value !== owner && value !== previous);
+      if (!conflicting.length) return;
+      const linked = new Set(linkedProfiles?.().map(hash));
+      if (conflicting.some(value => !linked.has(value)))
+        throw accessError("ccdx_conversation_source_changed", 409);
+    };
+    if (checkOnly) {
+      // Generation performs the authoritative check under the write lock at
+      // dispatch. Token counting has no later check and always reads unknowns.
+      if (deferBind && cache && keys.every(key => !cache[key])) return;
+      const owners = await loadOwners();
+      signal?.throwIfAborted();
+      verify(owners);
+      cache = owners;
+      return;
+    }
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await withFileLock(`${file}.lock`, async () => {
       signal?.throwIfAborted();
       const owners = await loadOwners();
-      if (keys.some(key => owners[key] && owners[key] !== owner && owners[key] !== previous))
-        throw accessError("ccdx_conversation_source_changed", 409);
+      verify(owners);
       if (keys.some(key => owners[key] !== owner)) {
         for (const key of keys) { delete owners[key];owners[key] = owner; }
         while (Object.keys(owners).length > 1024) delete owners[Object.keys(owners)[0]];

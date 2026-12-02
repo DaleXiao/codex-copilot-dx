@@ -40,6 +40,44 @@ test("pre-header recovery permits only one proven undispatched retry and reports
   assert.throws(()=>engine.prepare(scope,owner,request,[],true,"dispatch-key"),{statusCode:504});
 });
 
+test("in-flight turns do not hide an older actionable recovery", t => {
+  const { open } = fixture(t), owner = "owner";
+  const engine = createAntigravityContinuation(open());
+  const request = { contents: [user("fixture")] };
+  const interrupted = engine.prepare("older",owner,request,[],true,"older-key");
+  interrupted.begin({messages:[]},undefined,{atDispatch:true});
+  interrupted.end();
+  const active = Array.from({length:20},(_,index)=>{
+    const turn=engine.prepare("active-"+index,owner,request,[],true,"key-"+index);
+    turn.begin({messages:[]},undefined,{atDispatch:true});
+    return turn;
+  });
+  assert.deepEqual(engine.recoveryRows(owner).map(row=>row.id),[interrupted.id]);
+  active.forEach(turn=>turn.end());
+  assert.equal(engine.recoveryRows(owner).length,20);
+});
+
+test("owner migration preserves the original scope and rejects mixed or already transferred ownership", t => {
+  const { open } = fixture(t), store = open(), model = "fixture";
+  const seed = (owner, id) => {
+    const identity = store.conversation(owner, model, [id]);
+    store.change(identity.scope, owner, db => {
+      db.put("submitted", "receipt", "sent", { digest: id });
+      db.bindAliases(identity.aliases);
+    });
+    return identity.scope;
+  };
+  const prior = seed("credential", "session:legacy");
+  const current = seed("account", "session:current");
+  const conflict = { code: "ccdx_antigravity_continuation_conversation_conflict" };
+  assert.throws(() => store.conversation("account", model, ["session:legacy", "session:current"], "credential"), conflict);
+  assert.equal(store.conversation("account", model, ["session:current"]).scope, current);
+  assert.equal(store.conversation("account", model, ["session:legacy"], "credential").scope, prior);
+  assert.equal(store.conversation("account", model, ["session:legacy"]).scope, prior);
+  assert.equal(store.view(prior,"account",db=>db.get("submitted","receipt")).value.digest,"session:legacy");
+  assert.throws(() => store.conversation("other-account", model, ["session:legacy"], "credential"), conflict);
+});
+
 test("committed pre-dispatch state survives abrupt process exit and fences late output", t => {
   const { options, open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   const moduleUrl = new URL("../src/antigravity-continuation-store.mjs", import.meta.url).href;

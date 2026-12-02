@@ -78,6 +78,7 @@ export async function readBoundedResponseBuffer(response, {
   maxBytes,
   label = "Upstream response body",
   signal,
+  onFirstChunk,
 } = {}) {
   const limit = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : 0;
   if (signal?.aborted) {
@@ -92,6 +93,7 @@ export async function readBoundedResponseBuffer(response, {
     if (typeof response?.text === "function") {
       const buffer = Buffer.from(await response.text());
       if (buffer.length > limit) throw upstreamBodyTooLarge(label, limit);
+      if (buffer.length) onFirstChunk?.();
       return buffer;
     }
     if ((responseContentLength(response) || 0) > 0) throw unreadableUpstreamBody(label);
@@ -106,6 +108,7 @@ export async function readBoundedResponseBuffer(response, {
       const { done, value } = await readResponseChunk(reader, signal);
       if (done) break;
       const chunk = Buffer.from(value);
+      if (!total && chunk.length) onFirstChunk?.();
       total += chunk.length;
       if (total > limit) {
         await cancelSourceReader(reader).catch(() => {});

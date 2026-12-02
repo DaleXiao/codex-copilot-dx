@@ -12,7 +12,7 @@ import {createCopilotWeb} from "./copilot-web.mjs";
 import {hasManagedAntigravityGateway,inspectGeminiApp,planGeminiAppLaunch} from "./gemini-app.mjs";
 import {launchWindowsAntigravity} from "./windows-antigravity-app.mjs";
 import {readUserSettings,userSettingsPath} from "./user-settings.mjs";
-import {createAccessSettingsReader} from "./access-settings.mjs";
+import {accessError,createAccessSettingsReader} from "./access-settings.mjs";
 import {readClientGatewayKeys} from "./client-gateway-keys.mjs";
 import {createConversationSourceGuard} from "./conversation-source-guard.mjs";
 import {readSavedGithubToken,readGithubTokenMetadata} from "./auth-credentials.mjs";
@@ -89,6 +89,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const discovery=antigravityGroupingClient(verified?.version);
     const {menu}=gatewayCatalog(settings(),discovery?32:Infinity);
     if(!menu.length)throw httpError("Select an available Copilot or custom Gemini model before opening the gateway",409);
+    readClientGatewayKeys(options);
     const listener=await startGateway({handle:handleGatewayRequest||handle,models:discovery?undefined:menu.map(row=>row.id)});
     if(gateway){
       handler.replaceGatewayLaunch(gateway,listener);
@@ -110,19 +111,24 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     });
   }
   const profileFor=source=>source==="github"?"codex:"+githubTokenFingerprint(readToken()||"")
-    :source==="google"?"google:gemini-native":getSource(source)?.profileId("gemini");
+    :source==="google"?"google:gemini-native":getSource(source)?.profileId?.("gemini");
   let verifiedGithubProfiles;
   function githubProfiles(){
     const token=readToken(), fingerprint=githubTokenFingerprint(token||""), transport="codex:"+fingerprint;
     if(verifiedGithubProfiles?.transport===transport)return verifiedGithubProfiles;
     const identity=token&&readGithubTokenMetadata(home,token);
     const account=identity?.id?"github-account:"+identity.id:null;
-    const profiles={transport,account,continuation:token?account||"github-credential:"+fingerprint:null};
+    const credential=token?"github-credential:"+fingerprint:null;
+    const profiles={transport,account,credential,continuation:account||credential};
     if(account)verifiedGithubProfiles=profiles;
     return profiles;
   }
   function continuationOwner(){
     return githubProfiles().continuation;
+  }
+  function continuationIdentity(){
+    const {account,credential,continuation:owner}=githubProfiles();
+    return {owner,previousOwner:account?credential:null};
   }
   function resolveBinding(body){
     const {account,transport}=githubProfiles();
@@ -183,15 +189,18 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     return null;
   }
-  const sourceGuard=guardSource||(async(body,source,signal,gatewayIds)=>{
+  const sourceGuard=guardSource||(async(body,source,signal,gatewayIds,check)=>{
     const labels=body.request?.labels||{},id=labels.root_cascade_id||labels.cascade_id;
     if(!gatewayIds?.length&&(typeof id!=="string"||!id||id.length>160))throw httpError("Antigravity request has no stable conversation identifier",400);
     const github=source==="github"?githubProfiles():null;
     const profile=github?.transport||profileFor(source);
     if(!profile)throw httpError("Antigravity source is unavailable",503);
+    if(check?.expectedProfile&&profile!==check.expectedProfile)throw accessError("ccdx_conversation_source_changed",409);
     try {
       const owner=github?.account||profile,salt=readClientGatewayKeys({...options,create:false}).codex,previous=github?.account?profile:undefined;
-      if(gatewayIds?.length)await guard.antigravity(owner,gatewayIds,salt,signal,previous);
+      if(gatewayIds?.length)await guard.antigravity(owner,gatewayIds,salt,signal,previous,{...check,
+        linkedProfiles:github?.account?()=>continuationStore.linkedCredentials(owner).map(credential=>
+          "codex:"+credential.slice("github-credential:".length)):undefined});
       else await guard("gemini",owner,{messages:[]},{session_id:id},salt,undefined,signal,previous);
     }
     catch(error){
@@ -206,7 +215,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   });
   const handler=createAntigravityHandler({client,models:available,selectedModels:(saved=settings())=>saved.selected_models,
     defaultModel:(saved=settings())=>saved.default_model,enabled:(saved=settings())=>saved.configured||saved.native_source!==null,
-    requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationOwner,checkCopilotModelSwitch,
+    requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationIdentity,checkCopilotModelSwitch,
+    bindGatewaySource:guardSource?undefined:sourceGuard,
     withCatalogIdentifiers(merge,signal){
       const saved=settings();
       if(!saved.native_source&&(!saved.enabled||saved.selected_models?.length===0))return merge(new Map());
@@ -282,6 +292,11 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(wire.method!=="countTokens")res.once("finish",()=>{if(res.statusCode>=200&&res.statusCode<300)listener.observe?.("inference");});
     return handler(req,res,{...wire,launch:listener});
   }
+  function recoveryOwners(saved, sourceEnabled){
+    const copilot=saved.enabled&&sourceEnabled?continuationIdentity():null;
+    const native=saved.native_source&&profileFor(saved.native_source);
+    return [...new Set([copilot?.owner,copilot?.previousOwner,native].filter(Boolean))];
+  }
   function snapshot(){
     const {catalog_seed,...config}=settings(),sourceEnabled=access().providers.github,activity=handler.snapshot(config);
     const sources=nativeSources(), selectedNative=sources.find(item=>item.id===config.native_source);
@@ -302,7 +317,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const reload=current?.launch_mode==="gateway"||(!current?.launch_mode&&gatewayActive)?gatewayReload:googleReload;
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
     let recoveries=[],continuationUnavailable=false;
-    if(gatewayActive&&sourceEnabled&&config.enabled)try{recoveries=handler.continuation.recoveryRows(continuationOwner());}catch{continuationUnavailable=true;}
+    if(gatewayActive)try{
+      recoveries=recoveryOwners(config,sourceEnabled).flatMap(owner=>handler.continuation.recoveryRows(owner))
+        .sort((a,b)=>b.at-a.at).slice(0,20);
+    }catch{continuationUnavailable=true;}
     const model_switches=config.enabled&&sourceEnabled&&modelSwitches.size?modelSwitches.pending(continuationOwner(),modelSwitchRevision(config)):[];
     return {source:"gemini_antigravity",...config,recoveries,model_switches,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
       source_enabled:sourceEnabled,default_model_unavailable:defaultUnavailable,models_reload_required:reload,app:visibleApp,application:current||null,route_observed:activity.observed,
@@ -329,9 +347,12 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     if(operation==="recover"){
       if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Choose Continue from confirmed progress next to the recovery code in the CCDX WebUI",400);
-      const owner=continuationOwner();
-      if(!owner||!gateway?.active()||!settings().enabled||!access().providers.github)throw httpError("Antigravity gateway recovery is unavailable",409);
-      handler.continuation.arm(owner,input.recovery_id);
+      const owners=gateway?.active()?recoveryOwners(settings(),access().providers.github):[];
+      if(!owners.length)throw httpError("Antigravity gateway recovery is unavailable",409);
+      for(const [index,owner] of owners.entries()){
+        try{handler.continuation.arm(owner,input.recovery_id);break;}
+        catch(error){if(error.code!=="ccdx_antigravity_continuation_recovery_expired"||index===owners.length-1)throw error;}
+      }
       lastOperation={action:operation,status:"recovery_ready"};
       return snapshot();
     }

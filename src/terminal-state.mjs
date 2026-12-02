@@ -74,7 +74,8 @@ export function retainedRequests(data = {}) {
   const claude = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
   const parts = [data.stream_performance, claude].filter(Boolean), rows = new Map();
   for (const part of parts) {
-    for (const record of part.recent_requests || []) if (record.request_id) rows.set(record.request_id, { ...record, state: record.outcome || record.terminal_outcome || "unknown", active: false });
+    for (const record of [...(part.antigravity_incidents || []), ...(part.recent_requests || [])])
+      if (record.request_id) rows.set(record.request_id, { ...record, state: record.outcome || record.terminal_outcome || "unknown", active: false });
     for (const record of part.active_requests || []) if (record.request_id) rows.set(record.request_id, { ...record, state: record.phase || "active", active: true });
   }
   for (const record of data.http_errors?.recent || data.http_errors?.actionable_recent || []) if (record.request_id) {

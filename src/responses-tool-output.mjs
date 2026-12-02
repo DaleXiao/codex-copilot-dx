@@ -40,16 +40,17 @@ export function isMissingCallIdError(status, text) {
     || /^Missing required parameter:\s*[`'"]input\[\d+\]\.call_id[`'"]\.?\s*$/i.test(message)
     || /^Invalid Value:\s*[`'"]input\.call_id[`'"]\. Function call output requires call_id\.?\s*$/i.test(message);
 }
-export function regroupKimiImageOutputs(body) {
+export function regroupImageToolOutputs(body, { viewImageOnly = false } = {}) {
   const input = body.input;
   if (!Array.isArray(input)) return body;
+  const isCall = item => item?.type === "function_call" && (!viewImageOnly || item.name === "view_image");
   let adjusted;
   for (let index = 0; index < input.length; index++) {
-    if (input[index]?.type !== "function_call" || input[index].name !== "view_image") continue;
+    if (!isCall(input[index])) continue;
     const start = index;
     const pending = new Set();
-    while (input[index]?.type === "function_call" && input[index].name === "view_image"
-      && typeof input[index].call_id === "string" && !pending.has(input[index].call_id)) {
+    while (isCall(input[index]) && typeof input[index].call_id === "string" && input[index].call_id.trim()
+      && !pending.has(input[index].call_id)) {
       pending.add(input[index++].call_id);
     }
     if (pending.size < 2) { index = Math.max(start, index - 1);continue; }
@@ -67,7 +68,8 @@ export function regroupKimiImageOutputs(body) {
         notices.push(item);
       } else break;
     }
-    if (!pending.size && notices.length) {
+    const following = input[first + outputs.length + notices.length];
+    if (!pending.size && notices.length && !(following?.type === "function_call_output" && outputs.some(item => item.call_id === following.call_id))) {
       adjusted ||= input.slice();
       adjusted.splice(first, outputs.length + notices.length, ...outputs, ...notices);
     }

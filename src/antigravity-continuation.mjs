@@ -71,6 +71,13 @@ export function antigravityHistoryDigests(contents, lengths) {
 
 const historyDigest = (contents, length = contents.length) => antigravityHistoryDigests(contents, [length]).get(length);
 
+export function appendsAntigravityUserMessage(request, previous) {
+  if (!previous || !Array.isArray(request.contents)) return false;
+  const { contents } = copilotGatewayHistory(request.contents);
+  return contents.length > previous.count && isAntigravityUserInput(contents.at(-1))
+    && historyDigest(contents, previous.count) === previous.digest;
+}
+
 export function createAntigravityContinuation(store) {
   const active = new Set();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
@@ -100,6 +107,16 @@ export function createAntigravityContinuation(store) {
     };
     const { existing, waiting, rewrites, batch } = store.view(scope, owner, db => {
       const waiting = waitingAttempt(db);
+      const refused = dispatchIdentity && db.get("attempt", id);
+      const until = refused?.state === "rejected" && refused.value.retryAt;
+      const remaining = Number.isFinite(until) ? until - Date.now() : 0;
+      if (remaining > 0) {
+        const error = continuationError("source_limited", "Copilot generation was refused (HTTP 429)", 429);
+        error.retryAfterMs = remaining;
+        error.origin = "upstream_http";
+        error.reconnectRequestId = refused.value.requestId;
+        throw error;
+      }
       return {
         existing: priorAttempt(db), waiting,
         rewrites: db.list("rewrite").map(row => row.value),
@@ -107,8 +124,11 @@ export function createAntigravityContinuation(store) {
       };
     });
     if (existing) {
-      if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent"))
-        throw active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout();
+      if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent")) {
+        const error = active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout();
+        error.reconnectRequestId = existing.value.requestId;
+        throw error;
+      }
       if (existing.state === "unknown" || existing.state === "recovery") throw newMessageRequired();
       if (existing.state === "sent") throw dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired();
       throw replay();
@@ -182,7 +202,7 @@ export function createAntigravityContinuation(store) {
     let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
     const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
     const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
-    let finished = false, holdsToolResults = false;
+    let finished = false, holdsToolResults = false, reversible;
     function verifyTools(parts, verifiedBatch = false) {
       if (inspected.has(parts)) return inspected.get(parts);
       const calls = parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
@@ -222,7 +242,8 @@ export function createAntigravityContinuation(store) {
     }
 
     return {
-      id, request: value, recovering, verifyTools, legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
+      id, request: value, recovering, verifyTools, turn: { count: checkpoint, digest },
+      legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
       anchor: { start: value.contents.length, prefix: value.contents === contents ? digest : historyDigest(value.contents), canonical: true },
       interruptSerialBatch({ fromItem, ...decision }) {
         if (!interruptionHistory || decision.id !== waiting.id) throw unresolved(waiting?.id);
@@ -247,7 +268,7 @@ export function createAntigravityContinuation(store) {
         }) : chat.messages;
         return { ...chat, messages: restoreAntigravityToolIds(messages, sourceIds) };
       },
-      begin(chat, claim) {
+      begin(chat, claim, { atDispatch = false, requestId } = {}) {
         const results = new Map(), waitingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
         let trailing = true;
         for (let position = chat.messages.length - 1; position >= 0; position--) {
@@ -280,34 +301,47 @@ export function createAntigravityContinuation(store) {
             } else submitted.push({ id: result.id, digest });
           }
           if (!recovering && ![...waitingIds].every(call => results.has(call))) throw unresolved(latest?.id);
+          // A definitive source refusal can unwind only this dispatch's changes.
+          const previousRows = atDispatch && (latest || claim || results.size) ? new Map() : null;
+          function remember(kind, record) {
+            if (!previousRows) return;
+            const key = kind + "\0" + record;
+            if (!previousRows.has(key)) previousRows.set(key, { kind, record, before: db.get(kind, record) });
+          }
+          const put = (kind, record, state, value) => {
+            remember(kind, record);
+            db.put(kind, record, state, value);
+          };
           if (latest) {
-            db.put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
+            put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
             if (recovering) {
               if (latest.value.ids?.some(id => !results.has(id))) {
                 const key = toolKey(latest.value.ids);
-                if (readToolProof(db, key)) db.put("tools", key, "abandoned", {});
+                if (readToolProof(db, key)) put("tools", key, "abandoned", {});
               }
-              if (parallelProof) db.put("tools", toolKey(parallelProof.issued.map(call => call.id)), "verified", parallelProof);
+              if (parallelProof) put("tools", toolKey(parallelProof.issued.map(call => call.id)), "verified", parallelProof);
               const batch = db.get("batch", latest.id);
               if (recovering.commitProofs && batch?.state !== "pending") throw unresolved(latest.id);
               if (batch?.state === "pending") {
                 const retained = recovering.keep;
                 // Fence a concurrent tool delivery in the same transaction that retires the batch.
                 recovering.commitProofs?.(batch.value);
-                db.put("batch", latest.id, retained ? "submitted" : "abandoned", {
+                put("batch", latest.id, retained ? "submitted" : "abandoned", {
                   ...batch.value, calls: null, members: batch.value.members.slice(0, retained),
                   reasoning: retained === batch.value.members.length ? batch.value.reasoning : null,
                 });
               }
-              if (recovering.cut.through > recovering.cut.from) db.put("rewrite", id, "verified", recovering.cut);
+              if (recovering.cut.through > recovering.cut.from) put("rewrite", id, "verified", recovering.cut);
             }
           }
-          idless = claim?.(db) === true;
+          idless = claim?.(previousRows ? { ...db, put } : db) === true;
           const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
           db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, at: Date.now(), workerPid: process.pid,
-            ...(dispatchIdentity ? { awaitingHeaders: true, beforeDispatch: true, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
+            ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
+            ...(dispatchIdentity ? { awaitingHeaders: true, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
           db.bindAliases(aliases);
-          for (const result of submitted) db.put("submitted", result.id, "sent", { digest: result.digest });
+          for (const result of submitted) put("submitted", result.id, "sent", { digest: result.digest });
+          reversible = previousRows;
         });
         holdsToolResults = submitted.length > 0;
         active.add(id);
@@ -375,6 +409,19 @@ export function createAntigravityContinuation(store) {
           if (attempt?.state === "sent") db.put("attempt", id, "rejected", attempt.value);
         });
         finished = true;
+      },
+      rateLimited(retryAt) {
+        store.change(scope, owner, db => {
+          const attempt = db.get("attempt", id);
+          if (attempt?.state !== "sent" || !active.has(id)) throw turnChanged();
+          for (const { kind, record, before } of reversible?.values() || []) {
+            if (before) db.put(kind, record, before.state, before.value);
+            else db.remove(kind, record);
+          }
+          db.put("attempt", id, "rejected", { ...attempt.value, retryAt, awaitingHeaders: false });
+        });
+        finished = true;
+        reversible = null;
       },
       end() {
         if (!active.delete(id) || finished) return;

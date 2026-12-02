@@ -159,7 +159,11 @@ If an existing Gemini conversation still shows a model selected from an older CC
 
 If the native Gemini App asks for a different Copilot model in an existing conversation, the error shows the original and requested models. To keep the original model, select it in Antigravity and send a new message. To switch, approve the named model in **CCDX WebUI → Antigravity → Model switches**, then send a new message in the original conversation. The request still has to pass verification of its conversation and tool history.
 
-In standalone gateway mode, if the App disconnects while CCDX is waiting for upstream response headers, an identical retry can take over the original request within a short reconnection window. CCDX retains the original upstream deadline and response status, including 429 and `Retry-After`. A new message can interrupt the detached request. If CCDX can no longer resume it and cannot verify that it stayed local, the error directs you to send a new message from confirmed progress.
+In standalone gateway mode, a retry can take over the original request while it waits for upstream headers and the reconnection window is open. CCDX treats transport metadata changes as part of the retry. A change to generation settings keeps the original request alive. A verified new message can interrupt a detached request and continue from confirmed progress.
+
+A request rejected or canceled in the local source queue can be retried after the queue frees. An upstream 429 with a valid `Retry-After` stays available for this turn through its original limit, even across a CCDX restart. CCDX reports the remaining delay. A request that may have reached the source can require a new message in the same conversation for safe recovery.
+
+Request details separate upstream headers, body bytes, the first text or tool argument, and the first usable content sent to the App. Empty events and thinking do not count as usable output. The current service keeps a small set of slow requests and failures for `ccdx requests show` after the recent request list rolls over. A retry can carry the original request ID.
 
 From a terminal, use:
 
@@ -212,7 +216,7 @@ Sources own accounts, API addresses, keys and model capabilities. The model dire
 
 In the Web UI, **Model sources → Add API** saves the source and immediately reads its catalog. A failed read keeps the saved source and editor. Select supported models and their declared interfaces before assigning them to apps. Table details expand downward without shifting their controls or redistributing columns, including request metadata and check results. API-editor capability details open below their model row; manual overrides are separate from reported metadata.
 
-Codex prefers native Responses when the selected API model declares both interfaces. A model that declares only Chat Completions uses the Responses bridge for text and supported function tools, including non-streaming requests.
+Codex prefers native Responses when the selected API model declares both interfaces. A model that declares only Chat Completions uses the Responses bridge for text and supported function tools, including non-streaming requests. An explicit lack of hosted web search support removes optional search for that model and interface. A request that requires hosted search receives a local capability error. The Chat bridge keeps verified parallel tool results together when an image resize notice falls between them.
 
 Manual APIs require HTTPS. Codex requires Responses; Claude requires Messages. CCDX does not invent an interface, token-count result, reasoning level or web-search capability absent from the source declaration. Returned maker/name metadata is displayed separately from the source name. Model IDs are not used to guess a maker.
 
@@ -314,7 +318,7 @@ Native records use source `google`; Copilot records use `github`. Google output 
 
 Requests and usage share the CCDX request ID; an upstream response ID is separate. Request details show the original model when it differs from the actual model, and distinguish reported, partial, missing and unreadable usage metadata. Requests waiting for body parsing show “Model pending” and “Source pending”; queue, input processing, upstream wait and response delivery have separate states. The CLI exposes the same retained metadata with `ccdx requests show ID --format json`; `ccdx requests --app antigravity` filters the native integration.
 
-Usage source, model, purpose and time controls apply to the entire token-usage page. Select a day or an inclusive date range in the calendar to filter totals, model rows and charts in the displayed time zone. **Clear date** restores the previous period. Chart type, language and theme changes stay local. Date charts keep at most 365 daily points and combine earlier valid records into an Earlier records bucket. Invalid or future timestamps remain in all-history totals. Date filters exclude them and show the exclusion count. The model selector keeps up to 100 choices.
+Usage source, model, purpose and time controls apply to the entire token-usage page. Select a day or an inclusive date range in the calendar to filter totals, model rows and charts in the displayed time zone. **Clear date** restores the previous period. Chart type, language and theme changes stay local. Date charts keep at most 365 daily points and combine earlier valid records into an Earlier records bucket. Invalid or future timestamps remain in all-history totals. Date filters exclude them and show the exclusion count. The model selector keeps up to 100 choices. Date range details show the first eight model rows and an expandable Other total from the same data.
 
 CLI and TUI subcommands share the same source/model/calendar semantics:
 

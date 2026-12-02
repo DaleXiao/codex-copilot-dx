@@ -17,6 +17,8 @@ const TERMINAL_ORIGINS = new Set([
 ]);
 const MAX_MODEL_OUTCOME_LABELS = 32;
 const MAX_RECENT_REQUESTS = 20;
+const MAX_ANTIGRAVITY_INCIDENTS = 12;
+const ANTIGRAVITY_PROGRESS = ["downstream_headers", "upstream_first_bytes", "upstream_first_content", "downstream_first_content"];
 const MAX_ACTIVE_REQUESTS = 64;
 const MAX_PROVIDER_LABELS = 18;
 const PREPARATION_EDGES_MS = Object.freeze([1, 2, 5, 10, 20, 50, 100, 250, 500, 1_000, 5_000, 30_000, 120_000]);
@@ -221,6 +223,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
   const toolActivity = createToolActivity({ now, changed: changes.changed });
   const routes = Object.fromEntries(routeNames.map((name) => [name, createRoutePerformance()]));
   const recentRequests = [];
+  const antigravityIncidents = [];
   const contexts = createContextMetrics();
   const activeRequests = new Map();
   let activeTotal = 0, activeSequence = 0;
@@ -263,6 +266,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       const context = { payload_bytes: null, images: null, input_tokens: null, context_window_tokens: null, output_tokens: null, max_output_tokens_requested: null, max_output_tokens_sent: null };
       let stopReason = null;
       let toolObserver = null;
+      const progress = routeName === "antigravity" ? {} : null;
       const tools = () => toolObserver ||= toolActivity.request(() => ({ application: client, session,
         provider: provider || currentRequestContext()?.provider, model: model === "other" ? currentRequestContext()?.requestedModel || model : model }));
       const elapsed = (time) => time === null ? null : Number(Math.max(0, time - requestStartedAt).toFixed(1));
@@ -333,6 +337,10 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           lastActivityAt = now();
           if (phase !== "upstream_stream") { phase = "upstream_stream";changes.changed(); }
         },
+        antigravityProgress(stage) {
+          if (!finished && progress && ANTIGRAVITY_PROGRESS.includes(stage) && progress[stage] === undefined)
+            progress[stage] = elapsed(now());
+        },
         firstOutput(source = "delta") {
           if (firstOutputAt === null) {
             firstOutputAt = now();
@@ -361,6 +369,8 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (values.body_queue) context.body_queue = values.body_queue;
           if (Number.isSafeInteger(values.source_queue_ms) && values.source_queue_ms >= 0) context.source_queue_ms = values.source_queue_ms;
           if (values.delivery_cancelled === 1) context.delivery_cancelled = 1;
+          if (progress && typeof values.reconnect_request_id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(values.reconnect_request_id))
+            context.reconnect_request_id = values.reconnect_request_id;
           if (values.health_probe_reused === 1) context.health_probe_reused = 1;
           if (values.health_probe_state && ["recognized", "stored", "not_stored", "reused_recent", "reused_inflight"].includes(values.health_probe_state)) {
             context.health_probe_state = values.health_probe_state;
@@ -436,7 +446,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           contexts.record({ session, application: client, provider, model, route: routeName, at, started: requestStartedAt,
             finished: finishedAt, request_id: safeRequestId, outcome, context, cached_input_tokens: cachedInput });
           // Only scalar, allowlisted metadata survives the request; never retain payloads.
-          recentRequests.push({
+          const record = {
             ...attribution,
             request_id: safeRequestId, ...(session ? { session_id: session.slice(0, 16) } : {}), application: client,
             at, route: routeName, purpose: purposeLabel, model, outcome, origin, phase,
@@ -453,10 +463,17 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             timings_ms: {
               ...Object.fromEntries(PREPARATION_STAGES.map((stage) => [stage, Number(preparationMs[stage].toFixed(1))])),
               upstream_start: elapsed(firstAttemptAt), upstream_headers: elapsed(headersAt),
+              ...progress,
               first_output: elapsed(firstOutputAt), last_activity: elapsed(lastActivityAt),
               terminal: elapsed(terminalAt), finished: elapsed(finishedAt),
             },
-          });
+          };
+          recentRequests.push(record);
+          if (progress && (failed || aborted || statusCode >= 400 || elapsed(firstOutputAt) >= 60_000
+            || progress.downstream_first_content >= 60_000)) {
+            antigravityIncidents.push(record);
+            if (antigravityIncidents.length > MAX_ANTIGRAVITY_INCIDENTS) antigravityIncidents.shift();
+          }
           if (recentRequests.length > MAX_RECENT_REQUESTS) recentRequests.shift();
           if (firstOutputAt !== null) observe(route.requestTtft, Math.max(0, firstOutputAt - requestStartedAt));
           if (firstOutputSource) route.outputSources[firstOutputSource] += 1;
@@ -521,6 +538,9 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
         active_requests: [...activeRequests.values()].map(snapshot => snapshot()),
         active_total: activeTotal,
         active_omitted: Math.max(0, activeTotal - activeRequests.size),
+        ...(antigravityIncidents.length ? { antigravity_incidents: antigravityIncidents.map(entry => ({
+          ...entry, attempts: entry.attempts.map(attempt => ({ ...attempt })), context: { ...entry.context }, timings_ms: { ...entry.timings_ms },
+        })) } : {}),
         recent_requests: recentRequests.map((entry) => ({ ...entry, attempts: entry.attempts.map(attempt => ({ ...attempt })), context: { ...entry.context }, timings_ms: { ...entry.timings_ms } })),
       };
     },
@@ -565,6 +585,10 @@ export function markUpstreamHeaders(statusCode) {
 
 export function markUpstreamActivity() {
   tracker()?.upstreamActivity?.();
+}
+
+export function markAntigravityProgress(stage) {
+  tracker()?.antigravityProgress?.(stage);
 }
 
 export function markFirstOutput(source) {

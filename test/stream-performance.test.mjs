@@ -55,6 +55,28 @@ test("histogram percentile estimates retain samples, partial failures and overfl
   assert.equal(metrics.snapshot().by_route.responses.errors_with_output, 3);
 });
 
+test("slow Antigravity requests retain their delivery stages after the recent request ring rolls over",()=>{
+  let time=0;
+  const metrics=createStreamPerformanceMetrics({routeNames:["antigravity","responses"],now:()=>time});
+  const slow=metrics.begin("antigravity",{requestId:"slow-request",application:"gemini_app"});
+  slow.upstreamStarted();
+  time=4500;slow.upstreamHeaders(200);slow.antigravityProgress("downstream_headers");
+  time=5600;slow.antigravityProgress("upstream_first_bytes");slow.upstreamActivity();
+  time=76000;slow.antigravityProgress("upstream_first_content");
+  time=77200;slow.antigravityProgress("downstream_first_content");slow.firstOutput();slow.finish({statusCode:200});
+  const retry=metrics.begin("antigravity",{requestId:"retry"});
+  retry.observeContext({reconnect_request_id:"slow-request"});
+  retry.finish({failed:true,statusCode:504});
+  for(let n=0;n<25;n++)metrics.begin("responses",{requestId:"response-"+n}).finish({statusCode:200});
+  const snapshot=metrics.snapshot();
+  assert.equal(snapshot.recent_requests.some(row=>row.request_id==="slow-request"),false);
+  const [original,linked]=snapshot.antigravity_incidents;
+  assert.equal(original.timings_ms.upstream_first_bytes,5600);
+  assert.equal(original.timings_ms.upstream_first_content,76000);
+  assert.equal(original.timings_ms.downstream_first_content,77200);
+  assert.equal(linked.context.reconnect_request_id,original.request_id);
+});
+
 test("output speed sums token intervals and durations instead of inverting average TPOT", () => {
   let time = 0;
   const metrics = createStreamPerformanceMetrics({ now: () => time });

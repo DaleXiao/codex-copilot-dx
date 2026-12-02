@@ -173,13 +173,30 @@
       const details=element("usage-range-details");
       if(!details)return;
       const effective=selectedUsageEnd&&usageData?.filters?.from===selectedUsageDate&&usageData.filters.to===selectedUsageEnd;
-      const filtered=effective?usageData.rows.slice(0,8):[];
+      const filtered=effective?usageData.rows:[];
       details.hidden=filtered.length===0;
-      details.replaceChildren(...filtered.map(row=>{
+      const modelRow=row=>{
         const entry=document.createElement("li");
         entry.textContent=phrase("usage_range_model_detail",{model:modelLabel(row.model),records:number(row.requests),tokens:number(row.total_tokens)});
         return entry;
-      }));
+      };
+      details.replaceChildren(...filtered.slice(0,8).map(modelRow));
+      if(filtered.length<=8)return;
+      const other=filtered.slice(8), modelCount=Math.max(filtered.length,usageData.model_count||0);
+      const totals=filtered.slice(0,8).reduce((sum,row)=>({
+        requests:sum.requests-row.requests,tokens:sum.tokens-row.total_tokens,
+      }),{requests:usageData.total.requests,tokens:usageData.total.total_tokens});
+      const item=document.createElement("li"), group=document.createElement("details"), summary=document.createElement("summary");
+      localize(summary,"usage_range_other",{models:number(modelCount-8),records:number(totals.requests),tokens:number(totals.tokens)});
+      group.append(summary);item.append(group);details.append(item);
+      group.addEventListener("toggle",()=>{
+        if(!group.open||group.children.length>1)return;
+        const rows=document.createElement("ul");rows.append(...other.map(modelRow));group.append(rows);
+        if(modelCount>filtered.length){
+          const note=document.createElement("li");
+          localize(note,"usage_range_unlisted",{models:number(modelCount-filtered.length)});rows.append(note);
+        }
+      });
     }
 
     function selectUsageDay(date, { refresh = true, end = "" } = {}) {

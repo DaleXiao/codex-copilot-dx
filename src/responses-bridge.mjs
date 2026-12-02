@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chatCompletions } from "./copilot.mjs";
 import { webStreamLines } from "./stream.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
-import { normalizeCallLessToolOutputs } from "./responses-tool-output.mjs";
+import { normalizeCallLessToolOutputs, regroupImageToolOutputs } from "./responses-tool-output.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { chatUsageForResponses } from "./usage-normalization.mjs";
 import {
@@ -91,6 +91,7 @@ function emptyReasoningItem(item) {
 const isEmptyUser = message => message.role === "user" && (message.content === "" || Array.isArray(message.content) && message.content.length === 0);
 
 export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream = true } = {}) {
+  body = regroupImageToolOutputs(body);
   const messages = [];
   let emptyUserPlaceholder = false;
   if (body.instructions) messages.push({ role: "system", content: body.instructions });

@@ -25,7 +25,7 @@ export function createAntigravityHeaderReconnect() {
   function channel(initial) {
     const events = new EventEmitter();
     const finishedWork = Promise.withResolvers();
-    let response, detachTimer, unregister, waiting, scope;
+    let response, detachTimer, unregister, waiting, identity;
     let phase = "initial";
     const closed = () => {
       if (phase !== "headers" || response?.writableEnded) {
@@ -76,19 +76,24 @@ export function createAntigravityHeaderReconnect() {
     });
     return {
       response: proxy,
-      start(launch, key, conversationScope) {
+      start(launch, key, conversation) {
         if (phase !== "initial") return false;
         let jobs = launches.get(launch);
         if (!jobs) launches.set(launch, jobs = new Map());
-        if (jobs.has(key)) return false;
+        if (jobs.has(key) || [...jobs.values()].some(flight => flight.matches(conversation))) return false;
         phase = "headers";
-        scope = conversationScope;
+        identity = conversation;
         jobs.set(key, this);
         unregister = () => jobs.delete(key);
         return true;
       },
-      retireDetached(conversationScope) {
-        if (phase !== "headers" || response || scope !== conversationScope) return null;
+      get requestId() { return identity?.requestId; },
+      matches(other) {
+        return phase === "headers" && identity.owner === other.owner
+          && (identity.scope === other.scope || identity.ids.some(id => other.ids.includes(id)));
+      },
+      retireDetached(other, appendsUserMessage) {
+        if (phase !== "headers" || response || identity.scope !== other.scope || !appendsUserMessage(identity.turn)) return null;
         expire();
         return finishedWork.promise;
       },
@@ -137,10 +142,9 @@ export function createAntigravityHeaderReconnect() {
   return {
     channel,
     find: (launch, key) => launches.get(launch)?.get(key),
-    retireDetached(launch, scope) {
+    predecessor(launch, conversation) {
       for (const flight of launches.get(launch)?.values() || []) {
-        const done = flight.retireDetached(scope);
-        if (done) return done;
+        if (flight.matches(conversation)) return flight;
       }
       return null;
     },

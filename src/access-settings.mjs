@@ -24,6 +24,7 @@ const messages = {
   ccdx_api_secret_unavailable: "The system credential store is unavailable. No plaintext fallback was used.",
   ccdx_review_environment_override: "The startup setting CCDX_AUTO_REVIEW_MODEL controls the Auto Review model.",
   ccdx_client_source_mismatch: "Save the source before changing its review model.",
+  ccdx_api_web_search_unavailable: "The selected model does not support hosted web search on this interface.",
 };
 export const accessError = (code, statusCode = 400) => {
   const message = messages[code] || code;return Object.assign(new Error(message), { code, statusCode,

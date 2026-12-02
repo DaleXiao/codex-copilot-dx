@@ -182,7 +182,7 @@
         else localize(title, causeKey, causeArgs);
         const provider = failure.provider || timeline?.provider;
         const timings = timeline?.timings_ms || {};
-        const timingText = ["admission", "body", "history", "images", "serialization", "upstream_start", "upstream_headers", "first_output", "last_activity", "terminal", "finished"]
+        const timingText = ["admission", "body", "history", "images", "serialization", "upstream_start", "upstream_headers", "downstream_headers", "upstream_first_bytes", "upstream_first_content", "downstream_first_content", "first_output", "last_activity", "terminal", "finished"]
           .filter((key) => finite(timings[key])).map((key) => `${key}=${Number(timings[key]).toFixed(1)}`).join(" / ");
         const fields = { time: failure.at, model: notModelRequest ? phrase("not_applicable") : failure.model, event: failure.event_type, code: failure.code, reason: failure.reason, application: failure.application === "gemini_app" ? phrase("flow_app_gemini_app") : failure.application, occurrences: failure.occurrences > 1 ? failure.occurrences : undefined, capability_cached: failure.capability_cached, shared_upstream: failure.shared_upstream,
           message: failure.message, response_id: failure.response_id, client_request_id: attempt?.client_request_id,
@@ -342,7 +342,9 @@
         }
         if (!sourceBody.children.length) emptyTable("source-requests-body", 8, "no_requests_observed");
       }
-      const recentRequests = [...(data.stream_performance?.recent_requests || []), ...(claudeMetrics?.recent_requests || [])]
+      const recentRequests = [...(data.stream_performance?.recent_requests || []), ...(claudeMetrics?.recent_requests || []), ...(data.stream_performance?.antigravity_incidents || [])];
+      const seen = new Set();
+      const requestDetails = recentRequests.filter(row => !row.request_id || !seen.has(row.request_id) && seen.add(row.request_id))
         .sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
       issueGroups = {
         issues: [...(data.response_failures?.recent || []), ...(data.http_errors?.actionable_recent || data.http_errors?.recent || [])],
@@ -351,9 +353,9 @@
         discovery: data.http_errors?.discovery_recent || [],
       };
       for (const rows of Object.values(issueGroups)) rows.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
-      issueRequests = recentRequests;
+      issueRequests = requestDetails;
       const kind = element("failure-kind")?.value || "issues";
-      renderFailures(issueGroups[kind] || [], kind === "issues" ? recentRequests : []);
+      renderFailures(issueGroups[kind] || [], kind === "issues" ? requestDetails : []);
       const history = data.http_errors?.history, historyPanel = element("failure-history");
       if (historyPanel) {
         historyPanel.hidden = !history?.total;
@@ -367,7 +369,7 @@
           }));
         }
       }
-      renderContext({ ...data.stream_performance, recent_requests: recentRequests });
+      renderContext({ ...data.stream_performance, recent_requests: requestDetails });
     }
     function renderActivity(data) {
       globalThis.ccdxDashboardActivity?.update(data.model_activity, { live: true });
@@ -488,6 +490,9 @@
           ...(Number.isFinite(attempt?.body_sent_ms) && Number.isFinite(attempt.headers_ms) ? [["upstream_wait_headers", requestTime(Math.max(0, attempt.headers_ms - attempt.body_sent_ms))]]
             : Number.isFinite(attempt?.body_sent_ms) && attempt.headers_ms === null && request.origin === "transport" && request.http_status === 504 ? [["upstream_wait_headers", phrase("upstream_no_headers")]] : []),
           ...(Number.isFinite(request.timings_ms?.first_output) ? [["request_first_output", requestTime(request.timings_ms.first_output)]] : []),
+          ...["downstream_headers", "upstream_first_bytes", "upstream_first_content", "downstream_first_content"].flatMap(key =>
+            Number.isFinite(request.timings_ms?.[key]) ? [[key, requestTime(request.timings_ms[key])]] : []),
+          ...(context.reconnect_request_id ? [["reconnect_request_id", context.reconnect_request_id]] : []),
           ...(attempt?.client_request_id ? [["client_request_id", attempt.client_request_id]] : []),
           ...(Number.isSafeInteger(context.privacy_count) ? [["request_masking", phrase("privacy_result", { count: context.privacy_count, ms: context.privacy_ms || 0 })]] : []),
           ["wire_mib", finite(context.payload_bytes) ? `${(Number(context.payload_bytes) / 1048576).toFixed(2)} MiB` : "—"],

@@ -4,6 +4,25 @@ import path from "node:path";
 import { prepareResponsesChatPayload } from "../src/responses-chat-payload.mjs";
 import { forwardToChat, responsesToChat } from "../src/responses-bridge.mjs";
 
+test("the image resize notice follows a complete parallel tool run without moving user messages", () => {
+  const call=id=>({type:"function_call",call_id:id,name:"read",arguments:"{}"});
+  const result=id=>({type:"function_call_output",call_id:id,output:[{type:"input_image",image_url:"data:image/png;base64,fixture"}]});
+  const notice={type:"message",role:"developer",content:"<image_resize_notice>fixture</image_resize_notice>"};
+  const body={model:"fixture",input:[call("one"),call("two"),result("one"),notice,result("two")]};
+  const layout=wire=>wire.messages.map(message=>message.tool_call_id||message.role);
+  for(const stream of [true,false]){
+    const wire=responsesToChat(body,{stream});
+    assert.deepEqual(layout(wire),["assistant","one","two","developer"]);
+    assert.deepEqual(JSON.parse(wire.messages[2].content),result("two").output);
+  }
+  const user={type:"message",role:"user",content:"new message"};
+  assert.deepEqual(layout(responsesToChat({...body,input:[call("one"),call("two"),result("one"),user,result("two")]})),
+    ["assistant","one","user","two"]);
+  assert.deepEqual(layout(responsesToChat({...body,input:[call("one"),call("two"),result("one"),notice,result("one")]})),
+    ["assistant","one","developer","one"]);
+  assert.equal(body.input[3],notice);
+});
+
 test("Gemini Chat tool parameters retain typed enums accepted by the existing Copilot route",()=>{
   const parameters={type:"object",properties:{enabled:{type:"boolean",enum:[true]},level:{type:"integer",enum:[1,2]}}};
   const body={model:"gemini-4-carbon",input:"fixture",tools:[{type:"function",name:"choose",parameters}]};

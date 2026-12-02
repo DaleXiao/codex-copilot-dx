@@ -165,6 +165,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         if (db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
           throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
       },
+      remove(kind, record) {
+        db.prepare("DELETE FROM records WHERE scope=? AND kind=? AND id=?").run(id, kind, record);
+      },
       bindAliases(keys) {
         for (const alias of keys) {
           db.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)").run(alias, id, scope);

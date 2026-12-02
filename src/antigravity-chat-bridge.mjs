@@ -288,7 +288,7 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
     ...geminiUsage(usage) };
 }
 
-export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque } = {}) {
+export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent } = {}) {
   if (!response?.body) throw invalid("Upstream Chat stream has no body", 502);
   const calls = new Map(), data = [], guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
   const frame = async function* () {
@@ -321,7 +321,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     const reasoning = parts.filter(part => part.thought);
     const refusal = parts.filter(part => !part.thought);
     for (const { text, thought } of [...reasoning, ...chatOutputParts(delta.content), ...refusal]) {
-      if (!thought) visible = true;
+      if (!thought) { visible = true;onContent?.();onContent = undefined; }
       yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text, ...(thought ? { thought: true } : {}) }] } }] } };
     }
     if (delta.function_call) throw invalid("Unsupported upstream Chat function call", 502);
@@ -345,6 +345,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
         if (typeof call.function.arguments !== "string") throw invalid("Invalid upstream Chat tool arguments", 502);
         guard.observe(call.index, call.function.arguments);
         state.function.arguments += call.function.arguments;bytes += Buffer.byteLength(call.function.arguments);
+        onContent?.();onContent = undefined;
       }
       if (bytes > MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES) throw invalid("Upstream Chat tool arguments are too large", 502);
     }

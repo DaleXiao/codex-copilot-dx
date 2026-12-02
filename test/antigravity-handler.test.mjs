@@ -14,6 +14,9 @@ import {createStreamPerformanceMetrics} from "../src/stream-performance.mjs";
 import {createGoogleResponseObserver} from "../src/antigravity-usage.mjs";
 import {createContextCompactionService} from "../src/context-compaction.mjs";
 import {createRequestAdmission} from "../src/request-admission.mjs";
+import {createSourceAdmission} from "../src/source-admission.mjs";
+import {sourceTransport} from "../src/source-transport.mjs";
+import {SOURCE_HTTP_CONTEXT} from "../src/source-response.mjs";
 import {gzipSync} from "node:zlib";
 
 const catalog={data:["gemini-4-carbon","gemini-4-argon"].map(id=>({id,supported_endpoints:["/chat/completions"],capabilities:{supports:{vision:true,reasoning_effort:["low","medium","high"]},limits:{max_context_window_tokens:1000000,max_output_tokens:64000}}}))};
@@ -308,6 +311,164 @@ test("a new gateway message retires a detached pre-header request and recovers t
   await bounded(old.done);
 });
 
+test("source queue refusal before dispatch leaves the same gateway turn retryable across restart", async t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-queue-"));
+  const admission=createSourceAdmission({initialLimit:1,maxQueued:0});
+  let store=createAntigravityContinuationStore({home,env:{}}), calls=0;
+  t.after(()=>{admission.close();store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const descriptor=()=>({source:"github",account:"profile"});
+  const occupied=Promise.withResolvers();
+  const held=admission.run(descriptor(),()=>occupied.promise,{bytes:0,bodyText:""});
+  const open=()=>fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{chatCompletions(body,options){
+      return sourceTransport({...options,[SOURCE_HTTP_CONTEXT]:{scheduler:admission,descriptor}},
+        {send:()=>{calls++;return sse("sent once");},args:[],bodyText:"fixture",bodyBytes:7,model:body.model,stream:true});
+    }}}).handler;
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"queue",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  let handler=open();
+  const rejected=await bounded(invoke(handler,request,{gateway}).done);
+  assert.equal(rejected.status,503,rejected.text);
+  assert.match(rejected.text,/ccdx_source_queue_full/);
+  assert.equal(calls,0);
+  occupied.resolve(Response.json({}));await (await held).text();
+  store.close();store=createAntigravityContinuationStore({home,env:{}});handler=open();
+  const reply=await bounded(invoke(handler,request,{gateway:{...gateway,launch:{}}}).done);
+  assert.equal(reply.status,200,reply.text);
+  assert.match(reply.text,/sent once/);
+  assert.equal(calls,1);
+});
+
+test("a retry changing generation settings leaves the detached request available for a matching retry",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-different-retry-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const started=Promise.withResolvers(), source=Promise.withResolvers();
+  let calls=0;
+  const f=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(_body,options){options.onUpstreamStart();calls++;started.resolve(options.signal);return source.promise;}}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"same-turn",generationConfig:{maxOutputTokens:128},contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const original=invoke(f.handler,request,{gateway});
+  const signal=await bounded(started.promise);
+  original.res.destroyed=true;original.res.emit("close");
+  const changed=await bounded(invoke(f.handler,{...request,generationConfig:{maxOutputTokens:129}},{gateway}).done);
+  assert.equal(changed.status,503,changed.text);
+  assert.equal(signal.aborted,false);
+  const retry=invoke(f.handler,{...request,requestId:"retry"},{gateway});
+  for(let i=0;i<5;i++)await new Promise(setImmediate);
+  source.resolve(sse("retained original"));
+  const reply=await bounded(retry.done);
+  assert.equal(reply.status,200,reply.text);
+  assert.match(reply.text,/retained original/);
+  assert.equal(calls,1);
+  await bounded(original.done);
+});
+
+test("a late retry after a detached 429 preserves the original deadline and survives restart", async t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-refusal-"));
+  let store=createAntigravityContinuationStore({home,env:{}}), calls=0;
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:1_800_000_000_000});
+  const started=Promise.withResolvers(), source=Promise.withResolvers();
+  const open=()=>fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(_body,options){
+      options.onUpstreamStart();calls++;
+      if(calls>1)return sse("cooldown ended");
+      started.resolve();return source.promise;
+    }}}).handler;
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"limited-turn",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  let handler=open();
+  const old=invoke(handler,request,{gateway});
+  await started.promise;
+  old.res.destroyed=true;old.res.emit("close");
+  source.resolve(new Response(null,{status:429,headers:{"Retry-After":"198"}}));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(16000);
+  await old.done;
+  store.close();store=createAntigravityContinuationStore({home,env:{}});handler=open();
+  const renewed={...gateway,launch:{}};
+  const retry=await invoke(handler,request,{gateway:renewed}).done;
+  assert.equal(retry.status,429,retry.text);
+  assert.equal(Number(retry.res.headers["Retry-After"]),182);
+  assert.equal(calls,1);
+  t.mock.timers.tick(183000);
+  const reply=await invoke(handler,request,{gateway:renewed}).done;
+  assert.equal(reply.status,200,reply.text);
+  assert.match(reply.text,/cooldown ended/);
+  assert.equal(calls,2);
+});
+
+test("a known rejection of tool results releases only their submission, preserving the issued tool", async t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-tool-refusal-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const sent=[];
+  const tool={index:0,id:"issued-tool",type:"function",function:{name:"lookup",arguments:"{}"}};
+  const f=fixture({continuationStore:store,continuationOwner:()=>"owner",sourceProfile:()=>"profile",
+    client:{async chatCompletions(body,options){
+      options.onUpstreamStart();sent.push(body);
+      if(sent.length===1)return new Response("data: "+JSON.stringify({choices:[{delta:{tool_calls:[tool]},finish_reason:"tool_calls"}]})+"\n\ndata: [DONE]\n\n");
+      if(sent.length===2)return new Response(null,{status:429,headers:{"Retry-After":"0"}});
+      return sse("used confirmed result");
+    }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"retained-tool",tools:[{functionDeclarations:[{name:"lookup"}]}],
+    contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const initial=await invoke(f.handler,request,{gateway}).done;
+  assert.equal(initial.status,200,initial.text);
+  const {functionCall}=initial.text.split("\n").filter(line=>line.startsWith("data: "))
+    .map(line=>JSON.parse(line.slice(6))).find(row=>row.candidates[0].content).candidates[0].content.parts[0];
+  const result={functionResponse:{name:functionCall.name,id:functionCall.id,response:{value:"done"}}};
+  const continued={...request,contents:[...request.contents,{role:"model",parts:[{functionCall}]},{role:"user",parts:[result]}]};
+  assert.equal((await invoke(f.handler,continued,{gateway}).done).status,429);
+  const reply=await invoke(f.handler,continued,{gateway}).done;
+  assert.equal(reply.status,200,reply.text);
+  assert.match(reply.text,/used confirmed result/);
+  assert.equal(sent.length,3);
+  assert.deepEqual(sent[2].messages,sent[1].messages);
+});
+
+test("gateway observes tool argument progress before delivering the completed tool call", async () => {
+  let time=0, controller;
+  const metrics=createStreamPerformanceMetrics({routeNames:["antigravity"],now:()=>time});
+  const tracker=metrics.begin("antigravity",{requestId:"tool-progress"});
+  const upstreamReady=Promise.withResolvers();
+  const stream=new ReadableStream({start(value){controller=value;}});
+  const f=fixture({client:{async chatCompletions(_body,options){
+    options.onUpstreamStart();
+    time=4500;
+    upstreamReady.resolve();
+    return new Response(stream,{headers:{"content-type":"text/event-stream"}});
+  }}});
+  const gateway={model:alias,launch:{},method:"streamGenerateContent"};
+  const request={sessionId:"tool-progress",contents:[{role:"user",parts:[{text:"fixture"}]}],
+    tools:[{functionDeclarations:[{name:"lookup"}]}]};
+  const output=[];
+  const run=runWithRequestContext({streamPerformance:tracker},()=>invoke(f.handler,request,{gateway,onWrite:chunk=>output.push(String(chunk))}));
+  const send=event=>controller.enqueue(new TextEncoder().encode("data: "+JSON.stringify(event)+"\n\n"));
+  await bounded(upstreamReady.promise);
+  await new Promise(setImmediate);
+  assert.equal(run.res.headersSent,true);
+  time=18000;
+  send({choices:[{delta:{tool_calls:[{index:0,id:"late",type:"function",function:{name:"lookup",arguments:'{"x":'}}]}}]});
+  await new Promise(setImmediate);
+  assert.ok(output.every(chunk=>!chunk.includes("functionCall")));
+  time=77200;
+  send({choices:[{delta:{tool_calls:[{index:0,function:{arguments:"1}"}}]},finish_reason:"tool_calls"}]});
+  controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));controller.close();
+  const reply=await bounded(run.done);
+  tracker.finish({statusCode:reply.status});
+  assert.equal(reply.status,200,reply.text);
+  assert.equal(output.filter(chunk=>chunk.includes("functionCall")).length,1);
+  const timing=metrics.snapshot().recent_requests.at(-1).timings_ms;
+  assert.equal(timing.downstream_headers,4500);
+  assert.equal(timing.upstream_first_bytes,18000);
+  assert.equal(timing.upstream_first_content,18000);
+  assert.equal(timing.downstream_first_content,77200);
+});
+
 test("standalone gateway safely accepts a new message during a serial tool batch", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-antigravity-interrupt-"));
   let store = createAntigravityContinuationStore({ home, env: {} });
@@ -320,7 +481,8 @@ test("standalone gateway safely accepts a new message during a serial tool batch
   const upstream = [];
   const open = () => fixture({ continuationStore: store, continuationOwner: () => "fixture-owner",
     sourceProfile: () => "fixture-profile",
-    client: { async chatCompletions(value) {
+    client: { async chatCompletions(value, options) {
+      options.onUpstreamStart();
       upstream.push(value);
       if (["start", "unexpected-tool-reply"].includes(value.messages.at(-1)?.content)) return new Response("data: "+JSON.stringify({
         choices: [{ delta: { tool_calls: calls }, finish_reason: "tool_calls" }],
@@ -408,7 +570,8 @@ test("reused upstream tool IDs stay distinct across batches, streaming modes and
       const continuationStore = createAntigravityContinuationStore({ home, env: {} });
       stores.push(continuationStore);
       const handler = fixture({ continuationStore, continuationOwner: () => "owner", sourceProfile: () => "profile",
-        client: { async chatCompletions(value) {
+        client: { async chatCompletions(value, options) {
+          options.onUpstreamStart();
           opens.push(value);
           const text = value.messages.at(-1)?.content;
           const n = text === "request one call" ? 1 : text === "request two calls" ? 2 : 0;

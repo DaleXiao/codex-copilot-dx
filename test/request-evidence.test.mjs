@@ -12,6 +12,28 @@ import {createApiProvider} from '../src/providers/api.mjs';
 
 process.env.CCDX_DISABLE_USAGE='1';
 
+test('custom sources enforce explicit hosted search support for the selected protocol', async t => {
+  const protocolModels = ['responses', 'chat'].flatMap(protocol => ['on','off','unknown'].map(state => ({
+    id:protocol+'-'+state,protocols:[protocol],...(state==='unknown'?{}:{capabilities:{web_search:state==='on'?[protocol]:[]}}),
+  })));
+  const provider=createApiProvider({config:{id:'api_fixture',name:'Fixture',base_url:'https://example.test/v1',
+    endpoints:{responses:'https://example.test/v1/responses',chat:'https://example.test/v1/chat/completions'},
+    models:protocolModels}});
+  t.after(()=>provider.close());
+  const search={type:'web_search'}, helper={type:'function',name:'web_search'};
+  for(const protocol of ['responses','chat']){
+    for (const state of ['on','off','unknown']){
+      const body={model:protocol+'-'+state,tools:[search,helper]};
+      provider.applyRequestPolicies(body);
+      assert.deepEqual(body.tools,state==='off'?[helper]:[search,helper]);
+    }
+    assert.throws(()=>provider.applyRequestPolicies({model:protocol+'-off',tools:[search],tool_choice:'required'}),
+      {code:'ccdx_api_web_search_unavailable',statusCode:400});
+    assert.throws(()=>provider.applyRequestPolicies({model:protocol+'-off',tools:[search,helper],tool_choice:search}),
+      {code:'ccdx_api_web_search_unavailable',statusCode:400});
+  }
+});
+
 test('a configured Chat source preserves non-stream tools, usage and diagnostic host attribution', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-custom-chat-'));
   const env = {CCDX_M365:'0'};

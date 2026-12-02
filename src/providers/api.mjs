@@ -20,7 +20,7 @@ import { markRequestObservation } from "../stream-performance.mjs";
 import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
 import { createApiTokenCounter } from "./api-token-count.mjs";
 import { apiModelDisplay } from "../api-model-display.mjs";
-import { adaptCallLessContext, CALL_LESS_TOOL_RETRIED, normalizeCallLessToolOutputs, regroupKimiImageOutputs } from "../responses-tool-output.mjs";
+import { adaptCallLessContext, CALL_LESS_TOOL_RETRIED, normalizeCallLessToolOutputs, regroupImageToolOutputs } from "../responses-tool-output.mjs";
 import { adaptMessagesToolSchemas, hasRootToolSchema, MESSAGES_TOOL_GUARD } from "../messages-tool-schema.mjs";
 import { loadRuntimeConfig } from "../runtime-config.mjs";
 import { currentRequestContext } from "../request-context.mjs";
@@ -237,7 +237,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     getCachedModelEndpoints: id => catalog.find(model => model.id === id)?.supported_endpoints || null,
     async responses(body, options = {}) {
       selected(body.model, "responses");
-      if (kimiResponses) body = regroupKimiImageOutputs(body);
+      if (kimiResponses) body = regroupImageToolOutputs(body, { viewImageOnly: true });
       const prepared = await prepareResponsesPayload(body, { ...options.payloadOptions, assertActive: options.assertActive,
         currentInputStart: options.currentInputStart || 0, signal: options.signal, profiles: options.payloadPrepared ? [] : options.payloadOptions?.profiles,
         skipInitialOptimization: options.payloadPrepared || options.payloadOptions?.skipInitialOptimization });
@@ -334,7 +334,23 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       const protocol = chat && !forceResponses && surface === "responses" ? "openai-chat-completions" : "openai-responses";
       return createRoutePlan({ disposition: "relay", origin: config.id, profile: profiles[chat ? "chat" : "responses"], protocol, model: upstreamModel, surface });
     },
-    applyRequestPolicies() {},
+    applyRequestPolicies(body) {
+      const selectedModel = catalog.find(model => model.id === body.model);
+      const protocol = codexProtocol(selectedModel);
+      const search = selectedModel?.protocol_capabilities[protocol]?.values.web_search;
+      if (!Array.isArray(search) || search.includes(protocol) || !Array.isArray(body.tools)) return;
+      const isSearch = tool => ["web_search", "web_search_preview"].includes(tool?.type);
+      const tools = body.tools.filter(tool => !isSearch(tool));
+      const choice = body.tool_choice;
+      if (isSearch(choice) || choice === "required" && body.tools.length && !tools.length) throw accessError("ccdx_api_web_search_unavailable");
+      if (tools.length === body.tools.length) return;
+      body.tools = tools;
+      if (choice?.type === "allowed_tools" && Array.isArray(choice.tools)) {
+        const allowed = choice.tools.filter(tool => !isSearch(tool));
+        if (!allowed.length && choice.mode === "required") throw accessError("ccdx_api_web_search_unavailable");
+        body.tool_choice = allowed.length ? { ...choice, tools: allowed } : "none";
+      }
+    },
     compatibility: { hasRetry: () => false, selectRetry: async () => null,
       async openResponse(context, upstream, options) {
         let headersObserved = false;

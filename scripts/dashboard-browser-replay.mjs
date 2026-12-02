@@ -952,14 +952,34 @@ try {
         await page.locator("#usage-range-form").evaluate(form => { form.closest("details").open = true; });
         await page.locator("#usage-range-from").fill(from);
         await page.locator("#usage-range-to").fill(to);
-        const rangeResult = page.waitForResponse(response => {
-          const query = new URL(response.url()).searchParams;
+        const rangeRoute = "**/_ccdx/ui/usage*";
+        const selectedRange = url => {
+          const query = new URL(url).searchParams;
           return query.get("from") === from && query.get("to") === to && query.has("time_zone");
+        };
+        await page.route(rangeRoute, async route => {
+          if (!selectedRange(route.request().url())) return route.continue();
+          const response = await route.fetch();
+          const data = await response.json();
+          const rows = Array.from({ length: 10 }, (_, index) => ({ ...data.rows[0], model: "fixture-model-" + index, requests: 1, total_tokens: 100 }));
+          return route.fulfill({ json: { ...data, rows, model_count: 11, total: { ...data.total, requests: 11, total_tokens: 1100 } } });
+        });
+        const rangeResult = page.waitForResponse(response => {
+          return selectedRange(response.url());
         });
         await page.locator("#usage-range-form button").click();
         assert.ok((await rangeResult).ok());
         await page.locator("#usage-range-details li").first().waitFor();
         assert.match(await page.locator("#usage-state").innerText(), new RegExp(`${from}.*${to}`));
+        const other = page.locator("#usage-range-details details");
+        const readsBeforeOther = summaries;
+        const otherSummary = other.locator("summary");
+        assert.match(await otherSummary.innerText(), /300/);
+        await otherSummary.press("Enter");
+        await other.locator("ul > li").last().waitFor();
+        assert.equal(await other.locator("li").count(), 3);
+        assert.equal(summaries, readsBeforeOther, "Expanding other usage models does not read usage again");
+        await page.unroute(rangeRoute);
         await page.locator("#clear-usage-day").click();
         await page.waitForFunction(()=>!document.getElementById("refresh-usage").disabled);
         if (output && language === "zh") { await page.clock.fastForward(700);await page.locator("#usage-analytics").screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-${width}-curves.png`) }); }

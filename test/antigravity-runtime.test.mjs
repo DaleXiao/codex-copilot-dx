@@ -21,7 +21,18 @@ const catalog={data:[{id:"gemini-4-carbon",supported_endpoints:["/chat/completio
 function fixture(t,state="running"){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-gemini-")),env={},file=userSettingsPath({home,env});fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify({future:"keep",terminal_color_theme:"pink"}));
   const calls=[],options={home,env,client:{},models:()=>catalog,platform:"darwin",inspect:async()=>({status:state,app:"/Applications/Gemini.app",version:"1.135.1.1291",pids:state==="running"?[38378]:[]}),exec:async(...args)=>{calls.push(args)},guardSource:()=>{}};
-  const runtime=createAntigravityRuntime(options);t.after(()=>{runtime.close();fs.rmSync(home,{recursive:true,force:true})});return {runtime,options,calls,file,home};
+  const runtimes=[];
+  const createRuntime=(runtimeOptions=options)=>{
+    const runtime=createAntigravityRuntime(runtimeOptions);
+    runtimes.push(runtime);
+    return runtime;
+  };
+  const runtime=createRuntime();
+  t.after(()=>{
+    for(const instance of runtimes)instance.close();
+    fs.rmSync(home,{recursive:true,force:true});
+  });
+  return {runtime,options,calls,file,home,createRuntime};
 }
 
 test("first Copilot enablement prefers Carbon High and re-enable honors explicit clearing", async t => {
@@ -33,8 +44,7 @@ test("first Copilot enablement prefers Carbon High and re-enable honors explicit
   await f.runtime.action({ action: "disable" });
   assert.equal((await f.runtime.action(enable)).default_model, null);
   const other = fixture(t);
-  const noHigh = createAntigravityRuntime({ ...other.options, models: () => ({ data: [] }) });
-  t.after(() => noHigh.close());
+  const noHigh = other.createRuntime({ ...other.options, models: () => ({ data: [] }) });
   assert.equal((await noHigh.action(enable)).default_model, null);
 });
 
@@ -42,7 +52,7 @@ test("a fresh native-only TLS gateway isolates token counts and recovers a signe
   const f=fixture(t,"stopped"),sources=["api_fixture","api_other"],model="gemini-fixture";
   let gateway;
   const sent=[],counts=[];
-  const runtime=createAntigravityRuntime({...f.options,readToken:()=>null,
+  const runtime=f.createRuntime({...f.options,readToken:()=>null,
     guardSource:undefined,
     applicationControl:{snapshot:()=>({}),check:async()=>{},
       openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:"2.37.0"});return{status:"opened"};}},
@@ -65,7 +75,6 @@ test("a fresh native-only TLS gateway isolates token counts and recovers a signe
       return new Response(stream,{headers:{"content-type":"text/event-stream"}});
     }}}),
   });
-  t.after(()=>runtime.close());
   function request(route,input){
     const env=gateway.environment;
     return new Promise((resolve,reject)=>{
@@ -164,8 +173,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
     }}}:null,
     googleFetch:()=>assert.fail("standalone gateway must never call Google"),
   };
-  let runtime=createAntigravityRuntime(runtimeOptions);
-  t.after(()=>runtime.close());
+  let runtime=f.createRuntime(runtimeOptions);
   await runtime.action({action:"models",native_source:source});
   const opened=await runtime.action({action:"gateway-open"});
   assert.equal(opened.last_operation.status,"opened");
@@ -354,7 +362,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
   runtime.close();
   assert.equal(fs.existsSync(replacement.AGY_LLM_GATEWAY_CA_CERT),false);
-  runtime=createAntigravityRuntime(runtimeOptions);
+  runtime=f.createRuntime(runtimeOptions);
   assert.equal((await runtime.action({action:"gateway-open"})).last_operation.status,"opened");
   assert.equal(runtime.snapshot().recoveries.some(row=>row.id===unknown.id),true);
   assert.equal((await request(toolRoute,{value:cutFinal})).status,409);
@@ -410,12 +418,11 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
 test("WebUI launch preferences are explicit, persisted after launch, and separate from the observed mode",async t=>{
   const f=fixture(t,"stopped");
   const calls=[];
-  const runtime=createAntigravityRuntime({...f.options,applicationControl:{snapshot:()=>({}),check:async()=>{},
+  const runtime=f.createRuntime({...f.options,applicationControl:{snapshot:()=>({}),check:async()=>{},
     openAntigravityFromWeb:async(input,launch)=>{
       calls.push([input.operation,launch.mode,launch.preference]);
       return launch.mode||launch.preference?{status:"opened",mode:launch.mode||launch.preference}:{status:"launch_choice_required"};
     }}});
-  t.after(()=>runtime.close());
   assert.equal((await runtime.action({action:"web-open"})).last_operation.status,"launch_choice_required");
   assert.equal((await runtime.action({action:"web-open",launch_mode:"gateway"})).launch_preference,"gateway");
   assert.equal((await runtime.action({action:"web-open"})).last_operation.mode,"gateway");
@@ -435,10 +442,9 @@ test("enable is explicit, edits only CCDX settings, and never restarts a running
 test("a rejected first Copilot request cannot claim a Gemini conversation",async t=>{
   const f=fixture(t,"stopped");
   let copilot=0,google=0;
-  const runtime=createAntigravityRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-provider",
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-provider",
     client:{chatCompletions:async()=>{copilot++;throw Error("Rejected request must not be sent");}},
     googleFetch:async()=>{google++;return Response.json({native:true});}});
-  t.after(()=>runtime.close());
   await runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const user={role:"user",parts:[{text:"fixture"}]};
   const invoke=(model,contents)=>{
@@ -548,8 +554,7 @@ test("saving model choices leaves the App catalog unchanged until sync and keeps
   let upstreamModels=models;
   const native={models:{"gemini-4-neon-high":{model:"NATIVE_NEON",displayName:"Google Neon"}},defaultAgentModelId:"gemini-4-neon-high"};
   const options={...f.options,models:()=>({data:upstreamModels}),googleFetch:async()=>Response.json(native)};
-  let runtime=createAntigravityRuntime(options);
-  t.after(()=>runtime.close());
+  let runtime=f.createRuntime(options);
   await runtime.action({action:"enable",accept_background_copilot:true});
   const flash="ccdx-copilot-gemini-3.8-flash-low",hydrogen="ccdx-copilot-gemini-4-hydrogen-medium",neon="ccdx-copilot-gemini-4-neon-high";
   const hydrogenGroup="ccdx-copilot-gemini-4-hydrogen";
@@ -572,7 +577,7 @@ test("saving model choices leaves the App catalog unchanged until sync and keeps
   assert.equal(saved.pending_catalog.default_model,hydrogen);
   assert.deepEqual(await readCatalog(),initial);
   runtime.close();
-  runtime=createAntigravityRuntime(options);
+  runtime=f.createRuntime(options);
   assert.deepEqual(runtime.snapshot().pending_catalog.selected_models,trimmed);
   upstreamModels=models.filter(row=>row.id!=="gemini-4-hydrogen");
   await assert.rejects(runtime.action({action:"sync-models"}),/no longer available/);
@@ -623,12 +628,11 @@ test("the first sync after upgrading reserves the previous picker's numbers befo
   saved.gemini_antigravity_models=[flash,neon];
   fs.writeFileSync(f.file,JSON.stringify(saved));
   const options={...f.options,models:()=>models,googleFetch:async()=>Response.json(native)};
-  const beforeRead=createAntigravityRuntime(options);
+  const beforeRead=f.createRuntime(options);
   await beforeRead.action({action:"save-models",models:[neon]});
   await beforeRead.action({action:"sync-models"});
   beforeRead.close();
-  const reopened=createAntigravityRuntime(options);
-  t.after(()=>reopened.close());
+  const reopened=f.createRuntime(options);
   const req=Readable.from(["{}"]);
   Object.assign(req,{method:"POST",url:"/antigravity/v1internal:fetchAvailableModels",
     headers:{host:"127.0.0.1:2026","content-type":"application/json","user-agent":"antigravity/hub/2.37.0"},
@@ -645,10 +649,9 @@ test("a legacy native Gemini conversation requires its specific model switch bef
   const f=fixture(t), carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
   const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
   const calls=[];
-  const runtime=createAntigravityRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-credential",
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-credential",
     models:()=>all,client:{async chatCompletions(value){calls.push(value.model);return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});}},
   });
-  t.after(()=>runtime.close());
   await runtime.action({action:"enable",accept_background_copilot:true});
   const send=(model,id="existing")=>{
     const body={model,requestType:"agent",request:{labels:{root_cascade_id:id},contents:[{role:"user",parts:[{text:"fixture"}]}]}};
@@ -681,14 +684,13 @@ test("a legacy native Gemini conversation requires its specific model switch bef
 test("an existing native Gemini conversation keeps its verified effort when its catalog default changes",async t=>{
   const f=fixture(t), parent="ccdx-copilot-gemini-4-carbon", high=parent+"-high", low=parent+"-low";
   const requestEfforts=[];
-  const runtime=createAntigravityRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",
     googleFetch:async()=>Response.json({models:{native:{model:"NATIVE"}},defaultAgentModelId:"native"}),
     client:{chatCompletions:async body=>{
       requestEfforts.push(body.reasoning_effort);
       return Response.json({choices:[{message:{content:"ok"},finish_reason:"stop"}]});
     }},
   });
-  t.after(()=>runtime.close());
   await runtime.action({action:"enable",accept_background_copilot:true});
   const send=(method,value)=>{
     const req=Readable.from([JSON.stringify(value)]);
@@ -726,8 +728,7 @@ test("verified same-account Copilot credential rotation keeps the Antigravity co
   const calls=[];
   const options={...f.options,guardSource:undefined,readToken:()=>token,
     client:{chatCompletions:async value=>{calls.push(value);return Response.json({choices:[{message:{content:"ok"},finish_reason:"stop"}]});}}};
-  let runtime=createAntigravityRuntime(options);
-  t.after(()=>runtime.close());
+  let runtime=f.createRuntime(options);
   await runtime.action({action:"enable",accept_background_copilot:true});
   const salt=readClientGatewayKeys({...home,create:false}).codex;
   const legacyGuard=createConversationSourceGuard(home), legacyProfile="codex:"+githubTokenFingerprint(token);
@@ -744,7 +745,7 @@ test("verified same-account Copilot credential rotation keeps the Antigravity co
   const upgraded=await generate(body);
   assert.equal(upgraded.status,200,upgraded.text);
   runtime.close();
-  runtime=createAntigravityRuntime(options);
+  runtime=f.createRuntime(options);
   token="fixture-renewed-credential";
   writeGithubTokenMetadata({...identity,login:"fixture-renamed"},f.home,token);
   const renewed=await generate(body);
@@ -773,8 +774,7 @@ test("the standalone gateway keeps legacy tool receipts when the same GitHub cre
     applicationControl:{snapshot:()=>({}),check:async()=>{},
       openStandaloneAntigravity:async prepare=>{gateway=await prepare({version:"2.37.0"});return{status:"opened"};}},
   };
-  let runtime=createAntigravityRuntime(options);
-  t.after(()=>runtime.close());
+  let runtime=f.createRuntime(options);
   await runtime.action({action:"enable",accept_background_copilot:true});
   await runtime.action({action:"gateway-open"});
   const request=value=>new Promise((resolve,reject)=>{
@@ -799,7 +799,7 @@ test("the standalone gateway keeps legacy tool receipts when the same GitHub cre
   assert.equal(continued.status,200,continued.text);
   assert.deepEqual(sent[1].messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),[issued.id]);
   assert.equal((await request(followup)).status,409);
-  runtime.close();runtime=createAntigravityRuntime(options);
+  runtime.close();runtime=f.createRuntime(options);
   token="synthetic-renewed-credential";
   writeGithubTokenMetadata({login:"fixture-owner",id:942},f.home,token);
   await runtime.action({action:"gateway-open"});
@@ -849,14 +849,13 @@ test("saving only the Antigravity Copilot timeout preserves models and leaves in
   const f = fixture(t);
   await f.runtime.action({ action: "enable", accept_background_copilot: true }, "http://127.0.0.1:2026");
   const old = Promise.withResolvers(), next = Promise.withResolvers(), started = [old, next];
-  const runtime = createAntigravityRuntime({ ...f.options, upstreamTimeoutMs: 100, client: { chatCompletions: async (_, { signal, onUpstreamStart }) => {
+  const runtime = f.createRuntime({ ...f.options, upstreamTimeoutMs: 100, client: { chatCompletions: async (_, { signal, onUpstreamStart }) => {
     onUpstreamStart();
     return new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       started.shift().resolve(signal);
     });
   } } });
-  t.after(() => runtime.close());
   const invoke = () => {
     const body = { model: "ccdx-copilot-gemini-4-carbon-high", requestType: "agent",
       request: { contents: [{ role: "user", parts: [{ text: "fixture" }] }] } };
@@ -886,11 +885,9 @@ test("saving only the Antigravity Copilot timeout preserves models and leaves in
   t.mock.timers.tick(60000);
   assert.equal((await second).status, 504);
   const sharedOptions = { ...f.options, env: { ...f.options.env, CCDX_UPSTREAM_TIMEOUT_MS: "210000" } };
-  const shared = createAntigravityRuntime(sharedOptions);
-  t.after(() => shared.close());
+  const shared = f.createRuntime(sharedOptions);
   assert.deepEqual(shared.snapshot().copilot_timeout, { default_ms: 210000, effective_ms: 240000, locked: false });
-  const locked = createAntigravityRuntime({ ...sharedOptions, copilotTimeoutMs: 260000 });
-  t.after(() => locked.close());
+  const locked = f.createRuntime({ ...sharedOptions, copilotTimeoutMs: 260000 });
   assert.deepEqual(locked.snapshot().copilot_timeout, { default_ms: 210000, effective_ms: 260000, locked: true });
   await assert.rejects(locked.action({ action: "models", copilot_timeout_seconds: 300 }), { statusCode: 409 });
   assert.equal((await save(null)).copilot_timeout.effective_ms, 180000);
@@ -925,7 +922,7 @@ test("terminal status includes Antigravity before its first UI visit and summary
 test("explicit refresh updates available models without changing saved choices or starting clients",async t=>{
   const f=fixture(t),registry={models:structuredClone(catalog)};let reads=0,fail=false;
   const hydrogen={...catalog.data[0],id:"gemini-4-hydrogen",capabilities:{...catalog.data[0].capabilities,supports:{reasoning_effort:["low","medium","high","xhigh"]}}};
-  const runtime=createAntigravityRuntime({...f.options,models:()=>registry.models,refreshModels:async()=>{reads++;if(fail)throw Error("catalog unavailable");registry.models={data:[...catalog.data,hydrogen]}}});t.after(()=>runtime.close());
+  const runtime=f.createRuntime({...f.options,models:()=>registry.models,refreshModels:async()=>{reads++;if(fail)throw Error("catalog unavailable");registry.models={data:[...catalog.data,hydrogen]}}});
   const selected=["ccdx-copilot-gemini-4-carbon-high"];
   await runtime.action({action:"models",models:selected},"http://127.0.0.1:2026");const before=fs.readFileSync(f.file,"utf8");
   await runtime.action({action:"summary"});assert.equal(reads,0);
@@ -989,7 +986,7 @@ test("parallel model choices commit in request order and a failed SSE cannot rep
   const f=fixture(t),sent=[],pending=Promise.withResolvers(),release=Promise.withResolvers();
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const argon="gemini-4-argon",registry={data:[...catalog.data,{...catalog.data[0],id:argon}]};
-  const runtime=createAntigravityRuntime({...f.options,guardSource:undefined,models:()=>registry,
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,models:()=>registry,
     client:{async chatCompletions(value){
       sent.push(value.model);
       if(sent.length===1){pending.resolve();await release.promise;}
@@ -999,7 +996,6 @@ test("parallel model choices commit in request order and a failed SSE cannot rep
       );
       return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
     }}});
-  t.after(()=>runtime.close());
   const call=(model,{stream=false,type="agent"}={})=>{
     const body={model,requestType:type,request:{labels:{root_cascade_id:"ordered-compaction"},contents:[{role:"user",parts:[{text:"fixture"}]}]}};
     const req=Readable.from([JSON.stringify(body)]);
@@ -1023,12 +1019,11 @@ test("parallel model choices commit in request order and a failed SSE cannot rep
 test("explicit reasoning families group the API and TUI choices without replacing wire aliases", async t => {
   const f = fixture(t);
   const model = id => ({ id, supported_endpoints: ["/chat/completions"] });
-  const runtime = createAntigravityRuntime({ ...f.options, models: () => ({ data: [
+  const runtime = f.createRuntime({ ...f.options, models: () => ({ data: [
     { ...model("gemini-4-carbon-low"), base_model_id: "gemini-4-carbon", reasoning_effort: "low" },
     { ...model("gemini-4-carbon-high"), base_model_id: "gemini-4-carbon", reasoning_effort: "high" },
     model("gemini-4-carbon-preview"), model("gemini-4-independent-high"),
   ] }) });
-  t.after(() => runtime.close());
   const high = "ccdx-copilot-gemini-4-carbon-high";
   const state = await runtime.action({ action: "models", models: [high], default_model: high }, "http://127.0.0.1:2026");
   assert.equal(state.default_model, high);

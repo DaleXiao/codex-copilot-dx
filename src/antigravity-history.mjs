@@ -1,7 +1,6 @@
-import { httpError } from "./http-errors.mjs";
-
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const signatureKeys = ["thoughtSignature", "thought_signature"];
+const hasSignature = part => isObject(part) && signatureKeys.some(key => Object.hasOwn(part, key));
 const textPart = part => isObject(part) && typeof part.text === "string"
   && Object.keys(part).every(key => key === "text" || key === "thought")
   && (part.thought === undefined || typeof part.thought === "boolean");
@@ -17,13 +16,13 @@ export function canonicalAntigravityJSON(input) {
   });
 }
 
-// Project Gemini history for the Copilot gateway only. Keep the original
+// Project Antigravity history at the Copilot boundary. Keep the original
 // message boundaries available to readers of older continuation records.
 export function copilotGatewayHistory(contents) {
   const history = [], boundaries = [0];
   let modelRun;
-  for (const [messageIndex, item] of contents.entries()) {
-    if (item?.role !== "model" || !Array.isArray(item.parts)) {
+  for (const item of contents) {
+    if (!Array.isArray(item?.parts) || item.role !== "model" && !item.parts.some(hasSignature)) {
       modelRun = null;
       history.push(item);
       boundaries.push(history.length);
@@ -31,20 +30,19 @@ export function copilotGatewayHistory(contents) {
     }
 
     const parts = [];
-    for (const [partIndex, original] of item.parts.entries()) {
+    for (const original of item.parts) {
       let part = original;
-      if (isObject(part) && signatureKeys.some(key => Object.hasOwn(part, key))) {
-        if (signatureKeys.some(key => Object.hasOwn(part, key) && typeof part[key] !== "string")) {
-          throw Object.assign(httpError(`Message ${messageIndex + 1}, part ${partIndex + 1}. Invalid Gemini signature metadata.`, 400),
-            { code: "ccdx_antigravity_signature_shape" });
-        }
+      if (hasSignature(part)) {
         part = { ...part };
         for (const key of signatureKeys) delete part[key];
         if (Object.keys(part).every(key => key === "thought" && typeof part.thought === "boolean")) continue;
       }
-      if (!textPart(part) || part.text) parts.push(part);
+      if (item.role !== "model" || !textPart(part) || part.text) parts.push(part);
     }
-    if (parts.some(part => part?.functionResponse)) {
+    if (item.role !== "model") {
+      modelRun = null;
+      history.push({ ...item, parts });
+    } else if (parts.some(part => part?.functionResponse)) {
       modelRun = null;
       history.push({ ...item, role: parts.every(part => part?.functionResponse) ? "user" : "model", parts });
     } else if (parts.length) {

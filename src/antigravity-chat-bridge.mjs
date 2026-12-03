@@ -22,8 +22,6 @@ function invalid(message, statusCode = 400, code = "ccdx_antigravity_protocol") 
 function unsupportedPart(part, messageIndex, partIndex) {
   const location = "Message " + (messageIndex + 1) + ", part " + (partIndex + 1) + ". ";
   if (object(part)) {
-    if (part.thoughtSignature || part.thought_signature)
-      return invalid(location + "The Copilot Chat route cannot use a Gemini thought signature. Continue with the original Gemini model or start a new Copilot conversation.", 400, "ccdx_antigravity_thought_signature");
     if (Object.hasOwn(part, "fileData") || Object.hasOwn(part, "file_data"))
       return invalid(location + "The Copilot Chat route cannot use a Gemini file reference.", 400, "ccdx_antigravity_file_reference");
     if (Object.hasOwn(part, "partMetadata") || Object.hasOwn(part, "part_metadata"))
@@ -85,7 +83,7 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyGatewayTools, acceptBoundSignedText = false } = {}) {
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], verifyTools } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -130,10 +128,9 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     const item = request.contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
     if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
     let content = [], calls = [], reasoning = "";
-    const toolHistory = role === "assistant" && (verifyGatewayTools || acceptSignedToolTurn)
-      && item.parts.some(part => part?.functionCall);
-    const trustedToolTurn = toolHistory ? (verifyGatewayTools || acceptSignedToolTurn)(item.parts) : null;
-    if (toolHistory && verifyGatewayTools && !trustedToolTurn)
+    const toolHistory = role === "assistant" && verifyTools && item.parts.some(part => part?.functionCall);
+    const trustedToolTurn = toolHistory ? verifyTools(item.parts) : null;
+    if (toolHistory && !trustedToolTurn)
       throw invalid(`Message ${i + 1}. CCDX could not verify the issued tools in this Antigravity conversation.`, 400, "ccdx_antigravity_continuation_tool_origin");
     const recovered = trustedToolTurn && trustedToolTurn !== true ? trustedToolTurn : null;
     const flush = () => {
@@ -149,26 +146,11 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
         content.push({ type: "text", text: part.text });
         continue;
       }
-      const signatureField = part.thoughtSignature !== undefined ? "thoughtSignature"
-        : part.thought_signature !== undefined ? "thought_signature" : null;
-      if (signatureField) {
-        const valid = role === "assistant" && typeof part[signatureField] === "string" && part[signatureField]
-          && part[signatureField].length <= MAX_OPAQUE_LENGTH
-          && (part.thoughtSignature === undefined || part.thought_signature === undefined || part.thoughtSignature === part.thought_signature);
-        const signedText = acceptBoundSignedText && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
-          || key === "text" && typeof part.text === "string" || key === "thought" && typeof part.thought === "boolean");
-        const emptySignaturePart = valid && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
-          || key === "text" && part.text === "" || key === "thought" && typeof part.thought === "boolean")
-          && (trustedToolTurn || signedText);
-        if (emptySignaturePart) continue;
-        if (!valid || !signedText && (!part.functionCall || !trustedToolTurn))
-          throw unsupportedPart(part, i, j);
-      }
       const textPart = typeof part.text === "string", inline = part.inlineData || part.inline_data;
       const count = Number(textPart) + Number(Boolean(inline)) + Number(Boolean(part.functionCall)) + Number(Boolean(part.functionResponse));
       if (count !== 1) throw unsupportedPart(part, i, j);
       for (const key of fields) {
-        if (!chatPartFields.has(key) && key !== "thoughtSignature" && key !== "thought_signature") throw unsupportedPart(part, i, j);
+        if (!chatPartFields.has(key)) throw unsupportedPart(part, i, j);
       }
       if (textPart) {
         if (part.thought) { if (role !== "assistant") throw invalid("Invalid Gemini thought");reasoning += part.text; }
@@ -178,7 +160,7 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
         if (role !== "assistant" || !object(part.functionCall) || !object(part.functionCall.args)) throw invalid("Invalid Gemini function call");
         const call = part.functionCall, alias = modelToolName(call.name), id = call.id || recovered?.get(call) || "call_" + createHash("sha256").update(`${i}\0${j}\0${call.name}`).digest("hex").slice(0, 24);
         if (typeof id !== "string" || !id || pending.has(id)) throw invalid("Invalid Gemini function call ID");
-        if (recovered || verifyGatewayTools) (recoveredPending ||= new Set()).add(id);
+        if (trustedToolTurn) (recoveredPending ||= new Set()).add(id);
         pending.set(id, call.name);const queue = queues.get(call.name) || [];queue.push(id);queues.set(call.name, queue);
         calls.push({ id, type: "function", function: { name: alias, arguments: JSON.stringify(call.args) } });
       } else if (part.functionResponse) {

@@ -213,7 +213,7 @@ test("a completed serial batch can be restored after 26 batches, compaction, and
     { role: "user", parts: [{ functionResponse: { name: call.name, response: { result } } }] },
   ];
   const convert = (context, batch) => antigravityToChat(batch.request, {
-    model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts, batch.verifies?.(parts)),
+    model: "fixture-chat", verifyTools: parts => context.verifyTools(parts, batch.verifies?.(parts)),
   }).chat;
   for (let turn = 0; turn < 26; turn++) {
     contents.push(user("round " + turn));
@@ -292,7 +292,7 @@ test("parallel tool interruption and historical result receipts remain safe afte
   const issued = { role: "model", parts: calls.map(functionCall => ({ functionCall })) };
   const prepare = (scope, contents) => engine.prepare(scope, owner, { contents }, [], true);
   const convert = context => antigravityToChat(context.request, {
-    model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+    model: "fixture-chat", verifyTools: parts => context.verifyTools(parts),
   }).chat;
   for (const scope of ["interrupt", "partial", "complete"]) {
     const first = prepare(scope, [start]);
@@ -368,7 +368,7 @@ test("a completed gateway tool batch split at message 92 can replay after restar
   const resultRow = call => ({ role: "user", parts: [result(call)] });
   const prepare = contents => engine.prepare(scope, owner, { contents }, [], true);
   const convert = context => antigravityToChat(context.restoreSettledHistory(context.request), {
-    model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+    model: "fixture-chat", verifyTools: parts => context.verifyTools(parts),
   }).chat;
   const first = prepare(prefix);
   first.begin(convert(first));
@@ -412,7 +412,7 @@ test("a compacted conversation can keep verified progress without replaying pend
     const scope = "compaction-" + legacy, engine = createAntigravityContinuation(storage);
     const prepare = contents => engine.prepare(scope, owner, { contents }, [], true);
     const convert = context => antigravityToChat(context.request, {
-      model: "fixture-chat", verifyGatewayTools: parts => context.verifyTools(parts),
+      model: "fixture-chat", verifyTools: parts => context.verifyTools(parts),
     }).chat;
     const first = prepare(prefix);
     first.begin(convert(first));

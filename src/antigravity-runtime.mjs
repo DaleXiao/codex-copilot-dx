@@ -217,12 +217,6 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     defaultModel:(saved=settings())=>saved.default_model,enabled:(saved=settings())=>saved.configured||saved.native_source!==null,
     requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationIdentity,checkCopilotModelSwitch,
     bindGatewaySource:guardSource?undefined:sourceGuard,
-    async verifiedSignedTextProfile(body,model){
-      const profile=profileFor("github");
-      const binding=await resolveBinding(body);
-      if(binding?.pinned===model&&isCopilotOwner(binding.owner)&&profileFor("github")===profile)return profile;
-      return null;
-    },
     withCatalogIdentifiers(merge,signal){
       const saved=settings();
       if(!saved.native_source&&(!saved.enabled||saved.selected_models?.length===0))return merge(new Map());
@@ -261,7 +255,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       }
       if(isCopilotOwner(owner)){
         const model=pinned||(validAlias(body.model)?body.model:null);
-        return model?{source:"github",model}:{source:"github",background:true};
+        if(!model)throw httpError("CCDX could not verify the original Copilot model for this Antigravity conversation",409);
+        return {source:"github",model};
       }
       const selected=saved.native_source, profile=selected&&profileFor(selected);
       const model=profile&&owner===bindings.hashProfile(profile)&&nativeModels(selected).find(entry=>entry.id===(pinned||body.model));

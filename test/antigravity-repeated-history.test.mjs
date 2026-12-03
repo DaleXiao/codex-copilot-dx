@@ -29,7 +29,7 @@ function prepare(f, contents = f.contents) {
   const context = f.engine.prepare(scope, owner, { contents });
   const batch = f.batches.resume(f.launch, scope, context.request, owner);
   const chat = () => antigravityToChat(batch.request, {
-    model: "fixture", verifyGatewayTools: parts => context.verifyTools(parts, batch.verifies?.(parts)),
+    model: "fixture", verifyTools: parts => context.verifyTools(parts, batch.verifies?.(parts)),
   }).chat;
   return { context, batch, chat };
 }

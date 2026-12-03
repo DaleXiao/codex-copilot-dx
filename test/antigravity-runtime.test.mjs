@@ -454,7 +454,7 @@ test("a rejected first Copilot request cannot claim a Gemini conversation",async
     req.headers={host:"127.0.0.1:2026","content-type":"application/json"};req.socket={remoteAddress:"127.0.0.1"};
     return invokeAdapterRequest({},req,runtime.handle);
   };
-  const rejected=await invoke("ccdx-copilot-gemini-4-carbon-high",[user,{role:"model",parts:[{text:"old reply",thoughtSignature:"fixture"}]}]);
+  const rejected=await invoke("ccdx-copilot-gemini-4-carbon-high",[user,{role:"model",parts:[{unsupported_part:true}]}]);
   assert.equal(rejected.status,400);assert.equal(copilot+google,0);
   assert.equal((await invoke("gemini-native",[user])).status,200);
   assert.equal(copilot,0);assert.equal(google,1);
@@ -512,11 +512,12 @@ test("Gemini CLI uses the same management API without selecting the Codex client
   const result=await runManagementCommand(command,{request:async input=>{calls.push(input);return {source:"gemini_antigravity",enabled:false}},output:{isTTY:false,write(){}}});
   assert.equal(JSON.parse(result).source,"gemini_antigravity");assert.deepEqual(calls,[{path:"gemini"}]);
 });
-test("signed text from a synced Code Assist history resumes only on its recorded Copilot account and model",async t=>{
+test("synced Code Assist history ignores signatures while retaining the Copilot account, model and replay fence",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const calls=[];
   let token="synthetic-antigravity-sync";
-  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{async chatCompletions(value){
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{async chatCompletions(value,dispatch){
+    await dispatch.onUpstreamStart();
     calls.push(value);
     return new Response('data: {"choices":[{"delta":{"content":"fixture answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
   }},antigravityOptions:{readToken:()=>token}};
@@ -534,16 +535,15 @@ test("signed text from a synced Code Assist history resumes only on its recorded
   assert.equal(calls[1].reasoning_effort,"high");
   assert.deepEqual(calls[1].messages,[{role:"user",content:"start fixture"},{role:"assistant",content:"fixture answer"},{role:"user",content:"continue fixture"}]);
   assert.doesNotMatch(JSON.stringify(calls),/fixture-sync-signature|fixture-meta/);
-  assert.equal((await send(synced,"unknown-root")).status,400);
   assert.equal((await send(synced,"fixture-synced","ccdx-copilot-gemini-4-carbon-medium")).status,409);
   const conflictingSignatures=structuredClone(synced);
   conflictingSignatures[1].parts[0].thought_signature="conflicting";
-  assert.equal((await send(conflictingSignatures)).status,400);
+  assert.equal((await send(conflictingSignatures)).status,409);
   const signedTool=[initial,{role:"model",parts:[{thoughtSignature:"unverified-tool",functionCall:{name:"read_file",id:"unissued",args:{}}}]},
     {role:"user",parts:[{functionResponse:{name:"read_file",id:"unissued",response:{}}}]}];
   assert.equal((await send(signedTool)).status,400);
   token="different-synthetic-account";
-  assert.equal((await send(synced)).status,400);
+  assert.equal((await send(synced)).status,409);
   assert.equal(calls.length,2);
 });
 test("new Copilot Code Assist tool history survives runtime replacement and blocks a submitted result replay",async t=>{
@@ -586,7 +586,7 @@ test("new Copilot Code Assist tool history survives runtime replacement and bloc
   assert.deepEqual(journalRecords(),beforeCompaction);
   assert.equal(sent.length,3);
 });
-test("a same-process Code Assist checkpoint uses a verified legacy tool in the pinned conversation",async t=>{
+test("a Code Assist checkpoint uses only submitted receipts in the pinned conversation",async t=>{
   const f=fixture(t),sent=[];
   const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",client:{async chatCompletions(value,dispatch){
     await dispatch.onUpstreamStart();sent.push(value);
@@ -600,26 +600,95 @@ test("a same-process Code Assist checkpoint uses a verified legacy tool in the p
     const req=Readable.from([JSON.stringify({model:requestType==="agent"?model:"discovery-model",requestType,request:{
       labels:{root_cascade_id:root},tools:[{functionDeclarations:[{name:"read_file"}]}],contents}})]);
     Object.assign(req,{method:"POST",url:"/antigravity/v1internal:generateContent",socket:{remoteAddress:"127.0.0.1"},
-      headers:{host:"127.0.0.1:2026","content-type":"application/json",...(requestType==="agent"?{}:{authorization:"Bearer fixture-google"})}});
+      headers:{host:"127.0.0.1:2026","content-type":"application/json",authorization:"Bearer fixture-google"}});
     return invokeAdapterRequest({},req,runtime.handle);
   };
   assert.equal((await send([user])).status,200);
   const history=[user,{role:"model",parts:[{thoughtSignature:"client-added",functionCall:{name:"read_file",args:{}}}]},
-    {role:"user",parts:[{functionResponse:{name:"read_file",response:{value:"confirmed"}}}]},user];
+    {role:"user",parts:[{functionResponse:{name:"read_file",response:{value:"confirmed"}}}]}];
+  assert.equal((await send(history,"checkpoint")).status,409);
+  assert.equal((await send(history)).status,200);
+  history.push({role:"model",parts:[{text:"compacted"}]},user);
   const valid=await send(history,"checkpoint");
   assert.equal(valid.status,200,valid.text);
-  assert.equal(sent[1].messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
-  assert.equal(sent[1].tools,undefined);
+  assert.equal(sent[2].messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
+  assert.equal(sent[2].tools,undefined);
   assert.equal((await send(history,"checkpoint","another-scope")).status,400);
   history[1].parts[0].functionCall.args={changed:true};
   assert.equal((await send(history,"checkpoint")).status,400);
-  assert.equal(sent.length,2);
+  assert.equal(sent.length,3);
+});
+test("the three Antigravity entry points share Copilot receipts and dispatch decisions in all six directions",async t=>{
+  const f=fixture(t,"stopped"), sent=[];
+  const model="ccdx-copilot-gemini-4-carbon-high";
+  let gateway;
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-cross-entry-account",
+    applicationControl:{snapshot:()=>({}),check:async()=>{},openStandaloneAntigravity:async prepare=>{
+      gateway=await prepare({version:"2.37.0"});return{status:"opened"};
+    }},googleFetch:()=>assert.fail("A bound Copilot conversation cannot dispatch to Google"),
+    client:{async chatCompletions(value,dispatch){
+      await dispatch.onUpstreamStart();sent.push(value);
+      const tool=value.messages.length===1;
+      const message=tool?{tool_calls:[{id:`cross-entry-${sent.length}`,type:"function",function:{name:"read_file",arguments:"{}"}}]}:
+        {content:"verified fixture reply"};
+      return Response.json({choices:[{message,finish_reason:tool?"tool_calls":"stop"}]});
+    }}
+  });
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  await runtime.action({action:"gateway-open"});
+  const codeAssist=(agent,request)=>{
+    const req=Readable.from([JSON.stringify({model,requestType:"agent",request})]);
+    Object.assign(req,{method:"POST",url:"/antigravity/v1internal:generateContent",socket:{remoteAddress:"127.0.0.1"},
+      headers:{host:"127.0.0.1:2026","content-type":"application/json",authorization:"Bearer fixture-google","user-agent":agent}});
+    return invokeAdapterRequest({},req,runtime.handle);
+  };
+  const tls=request=>new Promise((resolve,reject)=>{
+    const env=gateway.environment;
+    const req=httpsRequest(new URL(`/v1beta/models/${model}:generateContent`,env.AGY_LLM_GATEWAY_URL),
+      {ca:fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),agent:false,method:"POST",signal:AbortSignal.timeout(6000),
+       headers:{authorization:"Bearer "+env.AGY_LLM_GATEWAY_API_KEY,"content-type":"application/json"}},res=>{
+        let text="";res.setEncoding("utf8");res.on("data",chunk=>text+=chunk);
+        res.on("error",reject);res.on("end",()=>resolve({status:res.statusCode,text}));
+      });
+    req.on("error",reject);req.end(JSON.stringify(request));
+  });
+  const entries=[request=>codeAssist("antigravity/hub/2.37.0",request),tls,request=>codeAssist("gemini/1.150.3.1601",request)];
+  const user=text=>({role:"user",parts:[{text}]});
+  for(const [from,open] of entries.entries())for(const [to,continueIn] of entries.entries()){
+    if(from===to)continue;
+    const pair=`${from}-${to}`, before=sent.length;
+    const request={sessionId:`fixture-session-${pair}`,labels:{root_cascade_id:`fixture-root-${pair}`},
+      tools:[{functionDeclarations:[{name:"read_file"}]}],contents:[user("fixture start")]};
+    const first=await open(request);
+    assert.equal(first.status,200,first.text);
+    const response=JSON.parse(first.text);
+    const issued=(response.response??response).candidates[0].content.parts[0].functionCall;
+    const receipt=[...request.contents,{role:"model",parts:[{functionCall:issued,thoughtSignature:"client metadata"}]},
+      {role:"user",parts:[{functionResponse:{id:issued.id,name:issued.name,response:{verified:pair}}}]}];
+    assert.equal((await open({...request,contents:receipt})).status,200);
+    const journal=new DatabaseSync(path.join(path.dirname(f.file),"antigravity-continuation.sqlite"),{readOnly:true});
+    try{
+      const receipts=()=>journal.prepare("SELECT id,state,body FROM records WHERE kind='submitted' ORDER BY id").all();
+      const original=receipts();
+      const next=[...receipt,{role:"model",parts:[{text:"verified fixture reply"}]},user("continue on a new entry")];
+      const idless=structuredClone(next);
+      delete idless[1].parts[0].functionCall.id;delete idless[2].parts[0].functionResponse.id;
+      const continued=await continueIn({...request,contents:idless});
+      assert.equal(continued.status,200,continued.text);
+      assert.deepEqual(sent.at(-1).messages.filter(item=>item.role==="tool").map(item=>item.tool_call_id),[issued.id]);
+      const replay=await open({...request,contents:next});
+      assert.equal(replay.status,409,replay.text);
+      assert.match(replay.text,/already received/);
+      assert.deepEqual(receipts(),original);
+      assert.equal(sent.length,before+3);
+    }finally{journal.close();}
+  }
 });
 test("switching a Copilot conversation to Google explains how to continue on its original model",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   let googleCalls=0,copilotCalls=0;
   const models={data:["hydrogen","neon"].map(name=>({...catalog.data[0],id:"gemini-4-"+name,name:"Gemini 4 "+name[0].toUpperCase()+name.slice(1)}))};
-  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models},codexClient:{chatCompletions:async()=>{copilotCalls++;return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')}},
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models},codexClient:{chatCompletions:async(_value,dispatch)=>{await dispatch.onUpstreamStart();copilotCalls++;return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')}},
     antigravityOptions:{googleFetch:async()=>{googleCalls++;return Response.json({})}}};
   const original="ccdx-copilot-gemini-4-hydrogen-medium";
   const request={requestType:"agent",model:original,request:{labels:{root_cascade_id:"fixture-root"},contents:[{role:"user",parts:[{text:"private fixture"}]}]}};
@@ -754,7 +823,7 @@ test("a legacy native Gemini conversation requires its specific model switch bef
   const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
   const calls=[];
   const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-credential",
-    models:()=>all,client:{async chatCompletions(value){calls.push(value.model);return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});}},
+    models:()=>all,client:{async chatCompletions(value,dispatch){await dispatch.onUpstreamStart();calls.push(value.model);return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});}},
   });
   await runtime.action({action:"enable",accept_background_copilot:true});
   const send=(model,id="existing")=>{
@@ -790,7 +859,8 @@ test("an existing native Gemini conversation keeps its verified effort when its 
   const requestEfforts=[];
   const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",
     googleFetch:async()=>Response.json({models:{native:{model:"NATIVE"}},defaultAgentModelId:"native"}),
-    client:{chatCompletions:async body=>{
+    client:{chatCompletions:async (body,dispatch)=>{
+      await dispatch.onUpstreamStart();
       requestEfforts.push(body.reasoning_effort);
       return Response.json({choices:[{message:{content:"ok"},finish_reason:"stop"}]});
     }},
@@ -831,7 +901,7 @@ test("verified same-account Copilot credential rotation keeps the Antigravity co
   let token="fixture-first-credential";
   const calls=[];
   const options={...f.options,guardSource:undefined,readToken:()=>token,
-    client:{chatCompletions:async value=>{calls.push(value);return Response.json({choices:[{message:{content:"ok"},finish_reason:"stop"}]});}}};
+    client:{chatCompletions:async (value,dispatch)=>{await dispatch.onUpstreamStart();calls.push(value);return Response.json({choices:[{message:{content:"ok"},finish_reason:"stop"}]});}}};
   let runtime=f.createRuntime(options);
   await runtime.action({action:"enable",accept_background_copilot:true});
   const salt=readClientGatewayKeys({...home,create:false}).codex;
@@ -1069,18 +1139,19 @@ test("a reconstructed gateway keeps a known Copilot conversation's compression m
   const f=fixture(t),sent=[];
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const registry={data:[...catalog.data,{...catalog.data[0],id:"gemini-4-argon"}]};
-  const environment={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:registry},codexClient:{async chatCompletions(value){
+  const environment={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:registry},codexClient:{async chatCompletions(value,dispatch){
+    await dispatch.onUpstreamStart();
     sent.push([value.model,value.reasoning_effort]);
     return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
   }}};
   const request={requestType:"agent",model:"ccdx-copilot-gemini-4-carbon-high",request:{labels:{root_cascade_id:"fixture-compression-session"},contents:[{role:"user",parts:[{text:"private fixture"}]}]}};
   const call=body=>invokeAdapter(environment,{url:"/antigravity/v1internal:generateContent",headers:{host:"127.0.0.1:2026"},body});
   assert.equal((await call(request)).status,200);
-  const invalid={...request,model:"ccdx-copilot-gemini-4-argon-high",request:{
+  const invalid={...request,request:{
     ...request.request,contents:[{role:"user",parts:[{unsupported_part:true}]}],
   }};
   assert.equal((await call(invalid)).status,400);
-  assert.equal(sent.length,1,"a locally rejected model switch never reaches upstream");
+  assert.equal(sent.length,1,"locally rejected history never reaches upstream");
   assert.equal((await call({...request,requestType:"summarization",model:"discovery-model"})).status,200);
   assert.deepEqual(sent,[["gemini-4-carbon","high"],["gemini-4-carbon","high"]]);
   assert.doesNotMatch(fs.readFileSync(path.join(path.dirname(f.file),"antigravity-conversations.json"),"utf8"),/fixture-compression-session|private fixture/);
@@ -1091,7 +1162,8 @@ test("parallel model choices commit in request order and a failed SSE cannot rep
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const argon="gemini-4-argon",registry={data:[...catalog.data,{...catalog.data[0],id:argon}]};
   const runtime=f.createRuntime({...f.options,guardSource:undefined,models:()=>registry,
-    client:{async chatCompletions(value){
+    client:{async chatCompletions(value,dispatch){
+      await dispatch.onUpstreamStart();
       sent.push(value.model);
       if(sent.length===1){pending.resolve();await release.promise;}
       if(value.stream)return new Response(

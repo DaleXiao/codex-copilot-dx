@@ -100,8 +100,6 @@ test("unsupported attachments are refused rather than silently omitted", () => {
 
 test("unsupported Gemini parts identify the form and position without echoing part data", () => {
   const fixtures = [
-    [{ text: "fixture", thoughtSignature: "fixture-signature" }, "ccdx_antigravity_thought_signature"],
-    [{ functionCall: { name: "probe", args: {} }, thought_signature: "fixture-signature" }, "ccdx_antigravity_thought_signature"],
     [{ fileData: { fileUri: "https://fixture.invalid/file" } }, "ccdx_antigravity_file_reference"],
     [{ file_data: { file_uri: "fixture-path" } }, "ccdx_antigravity_file_reference"],
     [{ text: "fixture", partMetadata: { "fixture-key": "fixture-value" } }, "ccdx_antigravity_part_metadata"],
@@ -164,8 +162,8 @@ test("a signed tool pair without IDs recovers the original IDs in the outbound c
     {role:"user",parts:[{functionResponse:{name:issued.name,response:{result:"fixture"}}}]},
   ]};
   const before=structuredClone(request);
-  const {chat}=antigravityToChat(request,{model:"fixture-model",
-    acceptSignedToolTurn:parts=>cache.recoverToolTurn(scope,parts.map(part=>part.functionCall))});
+  const {chat}=antigravityToChat({...request,contents:copilotGatewayHistory(request.contents).contents},{model:"fixture-model",
+    verifyTools:parts=>cache.recoverToolTurn(scope,parts.map(part=>part.functionCall))});
   assert.equal(chat.messages[1].tool_calls[0].id,issued.id);
   assert.equal(chat.messages[2].tool_call_id,issued.id);
   assert.doesNotMatch(JSON.stringify(chat),/fixture-signature/);
@@ -185,7 +183,7 @@ test("authenticated adjacent model fragments restore one complete tool group",()
     {role:"model",parts:[{functionCall:{name:"inspect",args:{index:2}}}]},
     {role:"user",parts:calls.map(({name})=>({functionResponse:{name,response:{ok:true}}}))},
   ];
-  const options={model:"fixture-chat", verifyGatewayTools:parts=>cache.recoverToolTurn(scope,parts.flatMap(part=>part.functionCall?[part.functionCall]:[]))};
+  const options={model:"fixture-chat", verifyTools:parts=>cache.recoverToolTurn(scope,parts.flatMap(part=>part.functionCall?[part.functionCall]:[]))};
   const convert=history=>antigravityToChat({contents:copilotGatewayHistory(history).contents},options).chat;
   const chat=convert(contents);
   assert.equal(chat.messages.filter(message=>message.role==="assistant").length,1);
@@ -214,7 +212,7 @@ test("Copilot text history is equivalent across fragment and signature placement
   for(const parts of variants)assert.deepEqual(convert(parts),convert(original));
   assert.equal(convert(original).messages[1].content,"Exact spaces\nand order.");
   assert.equal(convert(original).messages[1].reasoning_content,"private channel");
-  assert.throws(()=>copilotGatewayHistory([model({...left,thoughtSignature:{}})]),{code:"ccdx_antigravity_signature_shape"});
+  assert.deepEqual(convert([model(thought,{...left,thoughtSignature:{},thought_signature:null},right)]),convert(original));
 });
 
 test("gateway tool results use explicit IDs regardless of order and refuse ambiguous missing IDs",()=>{
@@ -222,7 +220,7 @@ test("gateway tool results use explicit IDs regardless of order and refuse ambig
     {role:"model",parts:["a","b"].map(id=>({functionCall:{id,name:"lookup",args:{}}}))},
     {role:"user",parts:["b","a"].map(id=>({functionResponse:{id,name:"lookup",response:{value:id}}}))},
   ];
-  const options={model:"fixture-chat", verifyGatewayTools:()=>true};
+  const options={model:"fixture-chat", verifyTools:()=>true};
   const {chat}=antigravityToChat({contents},options);
   assert.deepEqual(chat.messages.filter(message=>message.role==="tool").map(message=>
     [message.tool_call_id,JSON.parse(message.content).value]),[["b","b"],["a","a"]]);
@@ -241,15 +239,16 @@ test("signed same-name results reserve later explicit IDs before pairing a missi
     {role:"user",parts:[{functionResponse:{id:"issued-one",name:"lookup",response:{value:"first"}}}]},
   ]};
   const options={model:"fixture-model",
-    acceptSignedToolTurn:parts=>cache.recoverToolTurn(scope,parts.map(part=>part.functionCall))};
+    verifyTools:parts=>cache.recoverToolTurn(scope,parts.map(part=>part.functionCall))};
   const before=structuredClone(request);
-  const {chat}=antigravityToChat(request,options);
+  const convert=()=>antigravityToChat({...request,contents:copilotGatewayHistory(request.contents).contents},options);
+  const {chat}=convert();
   assert.deepEqual(chat.messages.filter(message=>message.role==="tool").map(message=>
     [message.tool_call_id,JSON.parse(message.content).value]),[["issued-two","second"],["issued-one","first"]]);
   assert.deepEqual(request,before);
 
   delete request.contents[2].parts[0].functionResponse.id;
-  assert.throws(()=>antigravityToChat(request,options),{code:"ccdx_antigravity_ambiguous_tool_result"});
+  assert.throws(convert,{code:"ccdx_antigravity_ambiguous_tool_result"});
 });
 
 test("stream emits text promptly and reconstructs split tool arguments without losing integers", async () => {

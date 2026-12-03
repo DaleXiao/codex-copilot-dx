@@ -33,24 +33,21 @@ test("newly advertised Hydrogen routes xhigh while a native tiered model keeps G
   assert.equal(native.handler.snapshot().google_generation,1);
 });
 
-test("Gemini-signed history stays on its native route and is diagnosed before Copilot dispatch",async()=>{
-  const f=fixture(), errors=[];
+test("the outbound protocol controls whether history signatures are kept",async()=>{
+  const f=fixture();
   const signedTurn={role:"model",parts:[{text:"fixture answer",thoughtSignature:"fixture-signature"}]};
   const request=body();
   request.request.contents.push(signedTurn);
-  const rejected=await runWithRequestContext({onHttpError:value=>errors.push(value)},()=>invoke(f.handler,request).done);
-  assert.equal(rejected.status,400);
-  assert.match(JSON.parse(rejected.text).error,/Message 2, part 1.*Gemini thought signature/);
-  assert.doesNotMatch(rejected.text,/fixture-signature|fixture answer/);
-  assert.deepEqual(errors.map(error=>[error.code,error.origin]),[["ccdx_antigravity_thought_signature","client_validation"]]);
-  assert.equal(f.copilot.length+f.google.length,0);
+  assert.equal((await invoke(f.handler,request).done).status,200);
+  assert.deepEqual(f.copilot[0].value.messages.at(-1),{role:"assistant",content:"fixture answer"});
+  assert.equal(f.copilot.length,1);assert.equal(f.google.length,0);
   assert.equal((await invoke(f.handler,{...request,model:"gemini-3.8-flash-tiered"}).done).status,200);
   assert.deepEqual(JSON.parse(f.google[0].request.body).request.contents.at(-1),signedTurn);
 });
 
 test("the bound Copilot account is checked again before sending a synced signed history",async()=>{
   let profile="original-profile", dispatched=0;
-  const f=fixture({verifiedSignedTextProfile:()=>profile,sourceProfile:()=>profile,guardSource:()=>profile,
+  const f=fixture({sourceProfile:()=>profile,guardSource:()=>profile,
     client:{async chatCompletions(_body,options){
       profile="replacement-profile";
       await options.onUpstreamStart();dispatched++;
@@ -125,7 +122,7 @@ test("Neon aliases send and report the chosen effort and preserve both Copilot r
 test("native Google and Copilot tool results update the same isolated activity contract",async()=>{
   for(const native of [true,false]){
     let first=true;const performance=createStreamPerformanceMetrics({routeNames:["antigravity"]});
-    const f=fixture({fetchGoogle:async()=>Response.json({response:{candidates:[{content:{role:"model",parts:first?(first=false,[{functionCall:{id:"native-tool",name:"read_file",args:{private:"not retained"}}}]):[{text:"continued"}]},finishReason:"STOP"}]}}),
+    const f=fixture({sourceProfile:()=>"fixture-profile",guardSource:()=>"fixture-profile",fetchGoogle:async()=>Response.json({response:{candidates:[{content:{role:"model",parts:first?(first=false,[{functionCall:{id:"native-tool",name:"read_file",args:{private:"not retained"}}}]):[{text:"continued"}]},finishReason:"STOP"}]}}),
       client:{chatCompletions:async()=>{const message=first?(first=false,{tool_calls:[{id:"tool-one",type:"function",function:{name:"read_file",arguments:"{}"}}]}):{content:"continued"};return Response.json({choices:[{message,finish_reason:message.tool_calls?"tool_calls":"stop"}]});}}});
     const call=async value=>{
       const tracker=performance.begin("antigravity",{application:"gemini_app"});
@@ -144,7 +141,7 @@ test("native Google and Copilot tool results update the same isolated activity c
 test("Copilot Antigravity streaming keeps parallel calls distinct across separate chunks",async()=>{
   let requests=0;const performance=createStreamPerformanceMetrics({routeNames:["antigravity"]});
   const toolCalls=["read_file","search_files"].map((name,index)=>({index,id:`parallel-${index}`,type:"function",function:{name,arguments:"{}"}}));
-  const f=fixture({client:{chatCompletions:async()=>requests++?sse("continued"):new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:toolCalls},finish_reason:"tool_calls"}]})+'\n\ndata: [DONE]\n\n',{headers:{"content-type":"text/event-stream"}})}});
+  const f=fixture({sourceProfile:()=>"fixture-profile",guardSource:()=>"fixture-profile",client:{chatCompletions:async()=>requests++?sse("continued"):new Response('data: '+JSON.stringify({choices:[{delta:{tool_calls:toolCalls},finish_reason:"tool_calls"}]})+'\n\ndata: [DONE]\n\n',{headers:{"content-type":"text/event-stream"}})}});
   const call=async value=>{const tracker=performance.begin("antigravity",{application:"gemini_app"});const result=await runWithRequestContext({streamPerformance:tracker},()=>invoke(f.handler,value).done);tracker.finish({statusCode:result.status});return result;};
   const initial=body();initial.request.labels={root_cascade_id:"parallel-tool-session"};initial.request.tools=[{functionDeclarations:toolCalls.map(call=>({name:call.function.name,parameters:{type:"OBJECT",properties:{}}}))}];
   const result=await call(initial);assert.equal(result.status,200);assert.equal(performance.snapshot().tool_activity.items.length,2);
@@ -198,7 +195,7 @@ test("Copilot tool reasoning returns to its own account, model and complete tool
         { role: "user", parts: tools.map(call => ({ functionResponse: { ...(omitResultIds?{}:{id:call.id}), name: call.function.name, response: {} } })) });
       const before=sent.length,result=await invoke(f.handler, request).done;
       if(rejected){
-        assert.equal(result.status,400);assert.match(result.text,ambiguous?/Ambiguous Gemini tool results/:/Gemini thought signature/);
+        assert.equal(result.status,400);assert.match(result.text,ambiguous?/Ambiguous Gemini tool results/:/could not verify the issued tools/);
         assert.equal(sent.length,before);return;
       }
       assert.equal(result.status, 200);
@@ -206,22 +203,22 @@ test("Copilot tool reasoning returns to its own account, model and complete tool
       if(omitCallIds)assert.deepEqual(sent.at(-1).messages.find(message=>message.role==="assistant").tool_calls.map(call=>call.id),tools.map(call=>call.id));
       return sent.at(-1).messages.find(message => message.role === "assistant").reasoning_opaque;
     };
-    assert.equal(await replay(), mode === "truncated" ? undefined : "fixture-sealed");
+    assert.equal(await replay({rejected:mode==="truncated"}), mode === "truncated" ? undefined : "fixture-sealed");
     assert.equal(await replay({signed:true,rejected:mode==="truncated"}), mode === "truncated" ? undefined : "fixture-sealed");
     if (mode !== "truncated") assert.equal(await replay({omitCallIds:true}), "fixture-sealed");
     assert.equal(await replay({signed:true,omitCallIds:true,rejected:mode==="truncated"}),mode==="truncated"?undefined:"fixture-sealed");
     await replay({signed:true,omitCallIds:true,omitResultIds:true,rejected:true,ambiguous:mode!=="truncated"});
     await replay({signed:true,rejected:true,changed:true});
-    assert.equal(await replay({changed:true}), undefined);
+    await replay({changed:true,rejected:true});
     await replay({signed:true,rejected:true,tools:calls.slice(0,1)});
     await replay({signed:true,rejected:true,conversation:"different-conversation"});
     await replay({signed:true,rejected:true,model:"ccdx-copilot-gemini-4-argon-high"});
-    assert.equal(await replay({ conversation: "different-conversation" }), undefined);
-    assert.equal(await replay({ model: "ccdx-copilot-gemini-4-argon-high" }), undefined);
-    assert.equal(await replay({ tools: calls.slice(0, 1) }), undefined);
+    await replay({conversation:"different-conversation",rejected:true});
+    await replay({model:"ccdx-copilot-gemini-4-argon-high",rejected:true});
+    await replay({tools:calls.slice(0,1),rejected:true});
     profile = "copilot-account-two";
     await replay({signed:true,rejected:true});
-    assert.equal(await replay(), undefined);
+    await replay({rejected:true});
   }
 });
 
@@ -1745,9 +1742,10 @@ test("ordinary Gemini endpoints and browser-origin callers cannot enter the Anti
   assert.equal((await invoke(f.handler,body(),{headers:{origin:"https://example.test"}}).done).status,403);assert.equal(f.google.length+f.copilot.length,0);
 });
 test("large tool integers survive the incoming request and outgoing function call",async()=>{
-  let seen;const f=fixture({client:{chatCompletions:async value=>{seen=value;return new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{\\"n\\":9007199254740993}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')}}});
-  const value=body();value.request.tools=[{functionDeclarations:[{name:"read",parameters:{type:"OBJECT",properties:{n:{type:"INTEGER"}}}}]}];
-  value.request.contents.push({role:"model",parts:[{functionCall:{id:"prior",name:"read",args:{n:1}}}]},{role:"user",parts:[{functionResponse:{id:"prior",name:"read",response:{output:"ok"}}}]});
+  let seen;const f=fixture({sourceProfile:()=>"fixture-profile",guardSource:()=>"fixture-profile",client:{chatCompletions:async value=>{seen=value;return new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{\\"n\\":9007199254740993}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')}}});
+  const value=body();value.request.labels={root_cascade_id:"precise-tool-fixture"};value.request.tools=[{functionDeclarations:[{name:"read",parameters:{type:"OBJECT",properties:{n:{type:"INTEGER"}}}}]}];
+  assert.equal((await invoke(f.handler,value).done).status,200);
+  value.request.contents.push({role:"model",parts:[{functionCall:{id:"call",name:"read",args:{n:1}}}]},{role:"user",parts:[{functionResponse:{id:"call",name:"read",response:{output:"ok"}}}]});
   const raw=JSON.stringify(value).replace('"n":1','"n":9007199254740993');const result=await invoke(f.handler,value,{raw}).done;
   assert.equal(result.status,200);assert.match(seen.messages.find(x=>x.tool_calls).tool_calls[0].function.arguments,/9007199254740993/);assert.match(result.text,/9007199254740993/);
 });

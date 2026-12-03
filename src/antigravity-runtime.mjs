@@ -217,6 +217,12 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     defaultModel:(saved=settings())=>saved.default_model,enabled:(saved=settings())=>saved.configured||saved.native_source!==null,
     requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationIdentity,checkCopilotModelSwitch,
     bindGatewaySource:guardSource?undefined:sourceGuard,
+    async verifiedSignedTextProfile(body,model){
+      const profile=profileFor("github");
+      const binding=await resolveBinding(body);
+      if(binding?.pinned===model&&isCopilotOwner(binding.owner)&&profileFor("github")===profile)return profile;
+      return null;
+    },
     withCatalogIdentifiers(merge,signal){
       const saved=settings();
       if(!saved.native_source&&(!saved.enabled||saved.selected_models?.length===0))return merge(new Map());

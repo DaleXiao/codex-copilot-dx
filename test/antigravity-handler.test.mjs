@@ -48,6 +48,21 @@ test("Gemini-signed history stays on its native route and is diagnosed before Co
   assert.deepEqual(JSON.parse(f.google[0].request.body).request.contents.at(-1),signedTurn);
 });
 
+test("the bound Copilot account is checked again before sending a synced signed history",async()=>{
+  let profile="original-profile", dispatched=0;
+  const f=fixture({verifiedSignedTextProfile:()=>profile,sourceProfile:()=>profile,guardSource:()=>profile,
+    client:{async chatCompletions(_body,options){
+      profile="replacement-profile";
+      await options.onUpstreamStart();dispatched++;
+      return sse();
+    }}});
+  const request=body();request.request.labels={root_cascade_id:"fixture-root"};
+  request.request.contents.push({role:"model",parts:[{text:"fixture answer",thoughtSignature:"fixture-signature"}]});
+  const result=await invoke(f.handler,request).done;
+  assert.equal(result.status,409,result.text);
+  assert.equal(dispatched,0);
+});
+
 test("Neon aliases send and report the chosen effort and preserve both Copilot reasoning usage formats", async () => {
   const neon = { ...catalog.data[0], id: "gemini-4-neon", capabilities: {
     ...catalog.data[0].capabilities, supports: { reasoning_effort: ["low", "medium", "high", "xhigh"] },

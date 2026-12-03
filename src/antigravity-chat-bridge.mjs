@@ -85,7 +85,7 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyGatewayTools } = {}) {
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], acceptSignedToolTurn, verifyGatewayTools, acceptBoundSignedText = false } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -155,11 +155,13 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
         const valid = role === "assistant" && typeof part[signatureField] === "string" && part[signatureField]
           && part[signatureField].length <= MAX_OPAQUE_LENGTH
           && (part.thoughtSignature === undefined || part.thought_signature === undefined || part.thoughtSignature === part.thought_signature);
+        const signedText = acceptBoundSignedText && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
+          || key === "text" && typeof part.text === "string" || key === "thought" && typeof part.thought === "boolean");
         const emptySignaturePart = valid && fields.every(key => key === "thoughtSignature" || key === "thought_signature"
           || key === "text" && part.text === "" || key === "thought" && typeof part.thought === "boolean")
-          && trustedToolTurn;
+          && (trustedToolTurn || signedText);
         if (emptySignaturePart) continue;
-        if (!valid || !part.functionCall || !trustedToolTurn)
+        if (!valid || !signedText && (!part.functionCall || !trustedToolTurn))
           throw unsupportedPart(part, i, j);
       }
       const textPart = typeof part.text === "string", inline = part.inlineData || part.inline_data;

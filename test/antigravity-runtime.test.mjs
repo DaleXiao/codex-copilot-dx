@@ -511,6 +511,40 @@ test("Gemini CLI uses the same management API without selecting the Codex client
   const result=await runManagementCommand(command,{request:async input=>{calls.push(input);return {source:"gemini_antigravity",enabled:false}},output:{isTTY:false,write(){}}});
   assert.equal(JSON.parse(result).source,"gemini_antigravity");assert.deepEqual(calls,[{path:"gemini"}]);
 });
+test("signed text from a synced Code Assist history resumes only on its recorded Copilot account and model",async t=>{
+  const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
+  const calls=[];
+  let token="synthetic-antigravity-sync";
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{async chatCompletions(value){
+    calls.push(value);
+    return new Response('data: {"choices":[{"delta":{"content":"fixture answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  }},antigravityOptions:{readToken:()=>token}};
+  const model="ccdx-copilot-gemini-4-carbon-high";
+  const send=(contents,root="fixture-synced",requested=model)=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",
+    headers:{host:"127.0.0.1:2026"},body:{model:requested,requestType:"agent",request:{labels:{root_cascade_id:root},contents}}});
+  const user=text=>({role:"user",parts:[{text}]});
+  const initial=user("start fixture");
+  assert.equal((await send([initial])).status,200);
+  const synced=[initial,{role:"model",parts:[{text:"fixture answer",thoughtSignature:"fixture-sync-signature"},
+    {thought_signature:"fixture-meta"}]},user("continue fixture")];
+  const accepted=await send(synced);
+  assert.equal(accepted.status,200,accepted.text);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].reasoning_effort,"high");
+  assert.deepEqual(calls[1].messages,[{role:"user",content:"start fixture"},{role:"assistant",content:"fixture answer"},{role:"user",content:"continue fixture"}]);
+  assert.doesNotMatch(JSON.stringify(calls),/fixture-sync-signature|fixture-meta/);
+  assert.equal((await send(synced,"unknown-root")).status,400);
+  assert.equal((await send(synced,"fixture-synced","ccdx-copilot-gemini-4-carbon-medium")).status,409);
+  const conflictingSignatures=structuredClone(synced);
+  conflictingSignatures[1].parts[0].thought_signature="conflicting";
+  assert.equal((await send(conflictingSignatures)).status,400);
+  const signedTool=[initial,{role:"model",parts:[{thoughtSignature:"unverified-tool",functionCall:{name:"read_file",id:"unissued",args:{}}}]},
+    {role:"user",parts:[{functionResponse:{name:"read_file",id:"unissued",response:{}}}]}];
+  assert.equal((await send(signedTool)).status,400);
+  token="different-synthetic-account";
+  assert.equal((await send(synced)).status,400);
+  assert.equal(calls.length,2);
+});
 test("switching a Copilot conversation to Google explains how to continue on its original model",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   let googleCalls=0,copilotCalls=0;

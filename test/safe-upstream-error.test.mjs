@@ -22,6 +22,14 @@ test("specific failures retain only a safe field and bounded technical maximum",
   assert.equal(classifyUpstreamError({ error: { message: "input tokens exceed context window" } }, 400).code, "context_length_exceeded");
 });
 
+test("the Copilot prompt-limit code identifies context overflow without relying on prose", () => {
+  const body = { error: { code: "model_max_prompt_tokens_exceeded", message: "fixture private", maximum: 128000 } };
+  assert.deepEqual(classifyUpstreamError(body, 400), {
+    code: "context_length_exceeded", message: "The source reports that the context is too long. Reported maximum: 128000.", maximum: 128000,
+  });
+  assert.equal(classifyUpstreamError(body, 429), null);
+});
+
 test("input-range failures retain only a validated range and client-recognizable wording", () => {
   for (const maximum of [1048576, 262144, 128000]) {
     const reason = classifyUpstreamError({ error: { type: "invalid_request_error", message: `Range of input length should be [1, ${maximum}]` } }, 400);

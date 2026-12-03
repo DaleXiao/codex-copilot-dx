@@ -28,6 +28,7 @@ const MAX_ACTIVE_READS = 4;
 let activeReads = 0;
 
 export function safeUpstreamReason(code, status, { stream = false } = {}) {
+  if (code === "model_max_prompt_tokens_exceeded") code = "context_length_exceeded";
   const reason = typeof code === "string" ? reasons.get(code) : null;
   return reason && (stream || reason.statuses.includes(status)) ? { code, message: reason.message } : null;
 }

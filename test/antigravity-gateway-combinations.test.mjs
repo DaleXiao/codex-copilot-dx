@@ -104,6 +104,14 @@ test("the standalone gateway restores repeated idless tools after restarting its
   const state = journalFor(f.journal, credential(token), copilotModel, ["session:" + sessionId]);
   assert.deepEqual(state.attempts, ["complete", "complete", "complete"]);
   assert.equal(state.receipts.length, 2);
+  f.journal.change(state.scope, credential(token), db => db.remove("submitted", f.journal.fingerprint("submitted-call", "status-2")));
+  const missingReceipt = structuredClone(request());
+  missingReceipt.contents.at(-1).parts[0].functionResponse.response.result = "unverified historical result";
+  missingReceipt.contents.push(assistant("continued after restart"), user("continue"));
+  const refused = await gateway.copilot(missingReceipt);
+  assert.equal(refused.status, 409, refused.text);
+  assert.match(refused.text, /could not verify the submitted result/);
+  assert.equal(dispatched.length, 3);
 });
 
 test("known incomplete Copilot turns preserve their terminal without issuing partial tools", async t => {

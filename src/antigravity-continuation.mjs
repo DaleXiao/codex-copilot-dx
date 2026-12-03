@@ -387,7 +387,7 @@ export function createAntigravityContinuation(store) {
 
     let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
     const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
-    let historicalToolAnchors;
+    let historicalToolAnchors, historicalReceipts;
     function historicalToolProof(db, parts) {
       if (!historicalToolAnchors) {
         const checkpoints = [];
@@ -419,7 +419,7 @@ export function createAntigravityContinuation(store) {
       const match = store.view(scope, owner, db => {
         if (!calls.length) return null;
         const ids = durableToolIds(calls);
-        let proof;
+        let proof, fromHistory = false;
         if (parts === parallelParts) proof = parallelProof;
         else if (ids) proof = readToolProof(db, index("call-ids", ids));
         else {
@@ -434,13 +434,17 @@ export function createAntigravityContinuation(store) {
             const payloads = durableToolPayloads(calls);
             const indexed = payloads && db.get("tool-index", index("call-payload", payloads))?.value;
             if (indexed?.ref) proof = readToolProof(db, indexed.ref);
-            else if (indexed?.ref === null) proof = historicalToolProof(db, parts);
+            else if (indexed?.ref === null) {
+              proof = historicalToolProof(db, parts);
+              fromHistory = Boolean(proof);
+            }
           }
         }
         const tools = matchDurableToolTurn(proof, calls);
         if (tools) {
           for (const call of proof.issued) {
             verifiedCalls.add(call.id);
+            if (fromHistory) (historicalReceipts ??= new Set()).add(call.id);
             if (call.sourceId) sourceIds.set(call.id, call.sourceId);
           }
           if (proof.value) reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
@@ -545,6 +549,8 @@ export function createAntigravityContinuation(store) {
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
           for (const [call, result] of results) {
             const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
+          if (historicalReceipts?.has(call) && prior?.state !== "sent")
+            throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
             if (!prior && !fresh) continue;
             const digest = index("tool-result", canonical(parseAntigravityJSON(result.content)));
             if (prior) {

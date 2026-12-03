@@ -146,3 +146,20 @@ test("restored historical tool IDs still reject changes to an already submitted 
     "ccdx_antigravity_continuation_history_unverified",
   ].includes(error.code));
 });
+
+test("an anchored historical tool result requires its original submitted receipt", t => {
+  const f = fixture(t); repeat(f);
+  const completed = prepare(f);
+  completed.context.begin(completed.chat(), completed.batch.claim, { atDispatch: true });
+  completed.context.finish([]); completed.context.end();
+  f.contents.push({ role: "model", parts: [{ text: "finished" }] }, user("confirm progress"));
+  f.store.change(scope, owner, db => db.remove("submitted", f.store.fingerprint("submitted-call", "call-second")));
+  const changed = structuredClone(f.contents);
+  changed[4].parts[0].functionResponse.response.result = "unverified historical result";
+  const { context, batch, chat } = prepare(f, changed);
+  const converted = chat();
+  assert.deepEqual(ids(converted), ["call-first", "call-second"]);
+  assert.throws(() => context.begin(converted, batch.claim, { atDispatch: true }), {
+    code: "ccdx_antigravity_continuation_tool_receipt_missing",
+  });
+});

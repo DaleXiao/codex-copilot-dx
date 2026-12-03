@@ -387,6 +387,30 @@ export function createAntigravityContinuation(store) {
 
     let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
     const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
+    let historicalToolAnchors;
+    function historicalToolProof(db, parts) {
+      if (!historicalToolAnchors) {
+        const checkpoints = [];
+        for (const [position, item] of contents.entries()) {
+          if (item?.role === "model" && Array.isArray(item.parts) && item.parts.some(part => part?.functionCall))
+            checkpoints.push(position);
+        }
+        const prefixes = antigravityHistoryDigests(contents, checkpoints);
+        historicalToolAnchors = new WeakMap(checkpoints.map(checkpoint =>
+          [contents[checkpoint].parts, { checkpoint, fingerprint: prefixes.get(checkpoint) }]));
+      }
+      const anchor = historicalToolAnchors.get(parts);
+      if (!anchor) return null;
+      const { checkpoint, fingerprint } = anchor;
+      // Canonical attempts are already keyed by the exact history before the
+      // tool group. Open only that record within the current conversation.
+      const attempt = db.get("attempt", ticket(scope, "canonical\0" + fingerprint));
+      if (attempt?.state !== "complete" && attempt?.state !== "tool_wait") return null;
+      const saved = attempt.value;
+      if (saved.canonical !== true || saved.checkpoint !== checkpoint || saved.fingerprint !== fingerprint
+        || !Array.isArray(saved.ids) || !saved.ids.length) return null;
+      return readToolProof(db, toolKey(saved.ids));
+    }
     const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
     let finished = false, pendingRefusal = false, reversible;
     function verifyTools(parts, verifiedBatch = false) {
@@ -408,8 +432,9 @@ export function createAntigravityContinuation(store) {
           }
           if (!proof) {
             const payloads = durableToolPayloads(calls);
-            const ref = payloads && db.get("tool-index", index("call-payload", payloads))?.value?.ref;
-            if (ref) proof = readToolProof(db, ref);
+            const indexed = payloads && db.get("tool-index", index("call-payload", payloads))?.value;
+            if (indexed?.ref) proof = readToolProof(db, indexed.ref);
+            else if (indexed?.ref === null) proof = historicalToolProof(db, parts);
           }
         }
         const tools = matchDurableToolTurn(proof, calls);

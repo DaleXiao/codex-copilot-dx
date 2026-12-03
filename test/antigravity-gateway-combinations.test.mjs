@@ -74,6 +74,38 @@ function journalFor(journal, owner, model, ids) {
   }));
 }
 
+test("the standalone gateway restores repeated idless tools after restarting its listener", async t => {
+  const token = "fixture-repeated-history", dispatched = [];
+  const f = fixture(t, { readToken: () => token, chat: async (body, options) => {
+    await options.onUpstreamStart();dispatched.push(body);
+    if (dispatched.length <= 2) return cpCalls([{ id: `status-${dispatched.length}`, type: "function",
+      function: { name: "manage_task", arguments: '{"Action":"status","TaskId":"fixture"}' } }]);
+    return cpReply("continued after restart");
+  } });
+  let gateway = await f.boot();
+  const sessionId = "repeated-idless-history", contents = [user("check status")];
+  const request = () => ({ sessionId, contents, tools: tools(["manage_task"]) });
+  for (const [index, result] of [[1, "running"], [2, "done"]]) {
+    const reply = await gateway.copilot(request());
+    assert.equal(reply.status, 200, reply.text);
+    const [call] = issuedCalls(reply);
+    assert.equal(call.id, `status-${index}`);
+    contents.push({ role: "model", parts: [{ functionCall: { name: call.name, args: call.args } }] },
+      { role: "user", parts: [{ functionResponse: { name: call.name, response: { result } } }] });
+  }
+  gateway = await f.boot();
+  const resumed = await gateway.copilot(request());
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /continued after restart/);
+  assert.deepEqual(toolIds(dispatched.at(-1)), ["status-1", "status-2"]);
+  const replay = await gateway.copilot(request());
+  assert.equal(replay.status, 409);
+  assert.equal(dispatched.length, 3);
+  const state = journalFor(f.journal, credential(token), copilotModel, ["session:" + sessionId]);
+  assert.deepEqual(state.attempts, ["complete", "complete", "complete"]);
+  assert.equal(state.receipts.length, 2);
+});
+
 test("known incomplete Copilot turns preserve their terminal without issuing partial tools", async t => {
   const token = "fixture-copilot-incomplete", dispatched = [];
   const partial = { id: "partial-tool", type: "function", function: { name: "lookup", arguments: '{"unfinished":' } };

@@ -270,3 +270,122 @@ test("legacy explicit checkpoints still recover when Antigravity later omits ear
     code: "ccdx_antigravity_continuation_tool_receipt_missing",
   });
 });
+
+function legacyCompactedFixture(t) {
+  const f = fixture(t);
+  const answer = text => ({ role: "model", parts: [{ text }] });
+  f.contents.push(answer("old 1"), user("old 2"), answer("old 2"), user("old 3"), answer("old 3"), user("check status"));
+  const start = f.contents.length;
+  const commit = contents => {
+    const { context, batch, chat } = prepare(f, contents);
+    const value = chat();
+    context.begin(value, batch.claim, { atDispatch: true }); context.finish([]); context.end();
+    return value;
+  };
+  for (const [id, result] of [["first", "running"], ["second", "done"]]) {
+    issue(f, statusCall(id));
+    append(f.contents, statusCall(id), result);
+    f.contents.at(-2).parts[0].functionCall.id = id;
+    f.contents.at(-1).parts[0].functionResponse.id = id;
+  }
+  commit(f.contents);
+  f.contents.push(answer("confirmed reply"), user("continue"));
+  const compact = () => {
+    const contents = [user("summary of old prefix"), ...structuredClone(f.contents.slice(start - 3))];
+    for (const item of contents) for (const part of item.parts) {
+      if (part.functionCall) delete part.functionCall.id;
+      if (part.functionResponse) delete part.functionResponse.id;
+    }
+    return contents;
+  };
+  const receipts = () => f.store.view(scope, owner, db => db.list("submitted"));
+  return { f, commit, compact, receipts };
+}
+
+test("a shortened legacy prefix restores repeated ID-less tools from a unique old tail and unchanged receipts", t => {
+  const { f, commit, compact, receipts } = legacyCompactedFixture(t);
+  const previous = receipts();
+  const contents = compact();
+  assert.deepEqual(ids(commit(contents)), ["first", "second"]);
+  assert.deepEqual(receipts(), previous);
+  Object.assign(f, f.reopen());
+  assert.throws(() => commit(contents), { code: "ccdx_antigravity_continuation_already_sent" });
+  const equivalent = structuredClone(contents);equivalent[0] = user("a differently worded summary");
+  assert.throws(() => commit(equivalent), { code: "ccdx_antigravity_continuation_already_sent" });
+  const following = [...equivalent, { role: "model", parts: [{ text: "new reply" }] }, user("continue")];
+  assert.deepEqual(ids(commit(following)), ["first", "second"]);
+  assert.deepEqual(receipts(), previous);
+});
+
+test("a compacted replay of a dispatched legacy turn is blocked before creating an attempt", t => {
+  const { f, commit, compact, receipts } = legacyCompactedFixture(t);
+  commit(f.contents);
+  f.store.change(scope, owner, db => {
+    for (const record of db.list("attempt-index")) db.remove("attempt-index", record.id);
+  });
+  const previous = receipts(), attempts = f.store.view(scope, owner, db => db.list("attempt"));
+  assert.throws(() => commit(compact()), { code: "ccdx_antigravity_continuation_already_sent" });
+  assert.deepEqual(f.store.view(scope, owner, db => db.list("attempt")), attempts);
+  assert.deepEqual(receipts(), previous);
+});
+
+test("a compacted historical match is checked again inside the dispatch transaction", t => {
+  const { f, compact, receipts } = legacyCompactedFixture(t);
+  const pending = prepare(f, compact()), value = pending.chat();
+  const previous = receipts();
+  f.store.change(scope, owner, db => {
+    const original = db.list("attempt", ["complete"]).find(row => row.value.ids?.includes("first"));
+    db.put("attempt", "another-matching-checkpoint", "complete", original.value);
+  });
+  assert.throws(() => pending.context.begin(value, pending.batch.claim, { atDispatch: true }), {
+    code: "ccdx_antigravity_continuation_history_unverified",
+  });
+  assert.deepEqual(receipts(), previous);
+});
+
+test("compacted lookup cannot infer uniqueness from an incomplete old journal scan", t => {
+  const { f, commit, compact, receipts } = legacyCompactedFixture(t);
+  const previous = receipts();
+  f.store.change(scope, owner, db => {
+    const original = db.list("attempt", ["complete"]).find(row => row.value.ids?.includes("first"));
+    for (let index = 0; index < 256; index++) db.put("attempt", `older-${index}`, "complete", {
+      ...original.value, tail: { count: 3, digest: `different-${index}` },
+    });
+  });
+  assert.throws(() => commit(compact()), { code: "ccdx_antigravity_continuation_history_unverified" });
+  assert.deepEqual(receipts(), previous);
+});
+
+test("compaction with a changed receipt cannot restore a historical tool group", t => {
+  const { f, commit, compact, receipts } = legacyCompactedFixture(t);
+  const previous = receipts();
+  const input = compact();
+  input.findLast(item => item.parts[0].functionResponse).parts[0].functionResponse.response.result = "changed";
+  assert.throws(() => commit(input), { code: "ccdx_antigravity_continuation_tool_origin" });
+  assert.deepEqual(receipts(), previous);
+  assert.equal(f.store.view(scope, owner, db => db.list("attempt")).length, 3);
+});
+
+test("two distinct completed tools with identical retained tails and receipts remain ambiguous", t => {
+  const f = fixture(t);
+  const answer = text => ({ role: "model", parts: [{ text }] });
+  const repeatedTail = () => [user("check"), answer("ready"), user("same query")];
+  f.contents.push(answer("older reply"), ...repeatedTail());
+  const start = f.contents.length;
+  for (const id of ["first", "second"]) {
+    issue(f, statusCall(id));
+    append(f.contents, statusCall(id), "same result");
+    f.contents.at(-2).parts[0].functionCall.id = id;
+    f.contents.at(-1).parts[0].functionResponse.id = id;
+    if (id === "first") f.contents.push(...repeatedTail());
+  }
+  const step = prepare(f);
+  step.context.begin(step.chat(), step.batch.claim, { atDispatch: true }); step.context.finish([]); step.context.end();
+  const compacted = [user("summary of old prefix"), ...structuredClone(f.contents.slice(start - 3)), answer("confirmed"), user("continue")];
+  for (const item of compacted) for (const part of item.parts) {
+    if (part.functionCall) delete part.functionCall.id;
+    if (part.functionResponse) delete part.functionResponse.id;
+  }
+  assert.throws(() => prepare(f, compacted).chat(), { code: "ccdx_antigravity_continuation_tool_origin" });
+  assert.equal(f.store.view(scope, owner, db => db.list("submitted")).length, 2);
+});

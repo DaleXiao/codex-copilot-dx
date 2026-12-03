@@ -176,6 +176,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           : db.prepare("SELECT * FROM records WHERE scope=? AND kind=? ORDER BY rowid").all(id, kind);
         return rows.map(read);
       },
+      listBounded(kind, states, maxRows, maxBytes) {
+        const rows = [];
+        const query = db.prepare("SELECT rowid, * FROM records WHERE scope=? AND kind=? LIMIT ?");
+        let bytes = 0;
+        for (const row of query.iterate(id, kind, maxRows + 1)) {
+          bytes += Buffer.byteLength(row.body);
+          if (rows.length === maxRows || bytes > maxBytes) return null;
+          rows.push(row);
+        }
+        return rows.filter(row => states.includes(row.state)).sort((a, b) => a.rowid - b.rowid).map(read);
+      },
       put(kind, record, state, value) {
         const body = sealContextCompaction(JSON.stringify(value), {
           key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES,

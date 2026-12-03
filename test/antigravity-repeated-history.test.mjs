@@ -163,3 +163,110 @@ test("an anchored historical tool result requires its original submitted receipt
     code: "ccdx_antigravity_continuation_tool_receipt_missing",
   });
 });
+
+test("the same turn after a confirmed receipt cannot dispatch again when the earlier prefix or ID fields change", t => {
+  const f = fixture(t);
+  f.contents.push({ role: "model", parts: [{ text: "earlier answer" }] }, user("check the current status"));
+  const toolPosition = f.contents.length;
+  issue(f, statusCall("call-confirmed"));
+  append(f.contents, statusCall("call-confirmed"), "done");
+  const commit = contents => {
+    const { context, batch, chat } = prepare(f, contents);
+    context.begin(chat(), batch.claim, { atDispatch: true }); context.finish([]); context.end();
+  };
+  commit(f.contents);
+  f.contents.push({ role: "model", parts: [{ text: "confirmed reply" }] }, user("continue"));
+  f.contents[toolPosition].parts[0].functionCall.id = "call-confirmed";
+  f.contents[toolPosition + 1].parts[0].functionResponse.id = "call-confirmed";
+  commit(f.contents);
+
+  Object.assign(f, f.reopen());
+  const compacted = [user("summary of earlier history"), ...structuredClone(f.contents.slice(toolPosition))];
+  const idless = structuredClone(f.contents);
+  delete idless[toolPosition].parts[0].functionCall.id;
+  delete idless[toolPosition + 1].parts[0].functionResponse.id;
+  for (const replay of [f.contents, compacted, idless]) {
+    assert.throws(() => commit(replay), { code: "ccdx_antigravity_continuation_already_sent" });
+  }
+  commit([...compacted, { role: "model", parts: [{ text: "reply to continue" }] }, user("continue")]);
+});
+
+test("an attempt proven unsent releases the equivalent history guard", t => {
+  const f = fixture(t);
+  issue(f, statusCall("call-confirmed"));
+  append(f.contents, statusCall("call-confirmed"), "done");
+  let next = prepare(f);
+  next.context.begin(next.chat(), next.batch.claim, { atDispatch: true }); next.context.finish([]); next.context.end();
+  f.contents.push({ role: "model", parts: [{ text: "confirmed reply" }] }, user("follow up"));
+  next = prepare(f);
+  next.context.begin(next.chat(), next.batch.claim, { atDispatch: true }); next.context.notSent(); next.context.end();
+  const other = structuredClone(f.contents);
+  other[0] = user("summary of earlier history");
+  next = prepare(f, other);
+  next.context.begin(next.chat(), next.batch.claim, { atDispatch: true }); next.context.finish([]); next.context.end();
+});
+
+test("reordering confirmed parallel receipts cannot dispatch the same user turn again", t => {
+  const f = fixture(t);
+  const calls = ["read_file", "search_files"].map((name, i) => ({ id: `parallel-${i}`, name, args: { path: "fixture" } }));
+  const issue = prepare(f);
+  issue.context.begin(issue.chat()); issue.context.finish(calls); issue.context.end();
+  f.contents.push({ role: "model", parts: calls.map(functionCall => ({ functionCall })) },
+    { role: "user", parts: calls.map(({ id, name }) => ({ functionResponse: { id, name, response: { id } } })) });
+  const commit = contents => {
+    const { context, batch, chat } = prepare(f, contents);
+    context.begin(chat(), batch.claim, { atDispatch: true }); context.finish([]); context.end();
+  };
+  commit(f.contents);
+  f.contents.push({ role: "model", parts: [{ text: "confirmed reply" }] }, user("follow up"));
+  commit(f.contents);
+  const reordered = structuredClone(f.contents);
+  reordered[2].parts.reverse();
+  assert.throws(() => commit(reordered), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
+test("legacy explicit checkpoints still recover when Antigravity later omits earlier IDs", t => {
+  const f = fixture(t);
+  const commit = contents => {
+    const { context, batch, chat } = prepare(f, contents);
+    const value = chat();
+    context.begin(value, batch.claim, { atDispatch: true }); context.finish([]); context.end();
+    return value;
+  };
+  const distinct = { id: "earlier", name: "read_file", args: { path: "fixture" } };
+  for (const [call, result] of [[distinct,"file"], [statusCall("first"), "running"], [statusCall("second"), "done"]]) {
+    issue(f, call);
+    append(f.contents, call, result);
+    f.contents.at(-2).parts[0].functionCall.id = call.id;
+    f.contents.at(-1).parts[0].functionResponse.id = call.id;
+  }
+  commit(f.contents);
+  f.contents.push({ role: "model", parts: [{ text: "confirmed reply" }] }, user("continue"));
+  commit(f.contents);
+  f.store.change(scope, owner, db => {
+    for (const record of db.list("attempt-index")) db.remove("attempt-index", record.id);
+  });
+  Object.assign(f, f.reopen());
+
+  for (const omitted of [["functionCall"], ["functionResponse"], ["functionCall", "functionResponse"]]) {
+    const idless = structuredClone(f.contents);
+    for (const item of idless) for (const part of item.parts) for (const type of omitted) {
+      if (part[type]) delete part[type].id;
+    }
+    assert.deepEqual(ids(prepare(f, idless).chat()), ["earlier", "first", "second"]);
+    assert.throws(() => commit(idless), { code: "ccdx_antigravity_continuation_already_sent" });
+  }
+  const next = structuredClone(f.contents);
+  for (const item of next) for (const part of item.parts) {
+    if (part.functionCall) delete part.functionCall.id;
+    if (part.functionResponse) delete part.functionResponse.id;
+  }
+  next[next.length - 1] = user("actually new input");
+  assert.deepEqual(ids(commit(next)), ["earlier", "first", "second"]);
+  next.push({ role: "model", parts: [{ text: "new reply" }] }, user("another input"));
+  const pending = prepare(f, next), converted = pending.chat();
+  f.store.change(scope, owner, db => db.remove("submitted", f.store.fingerprint("submitted-call", "earlier")));
+  assert.throws(() => pending.context.begin(converted, pending.batch.claim, { atDispatch: true }), {
+    code: "ccdx_antigravity_continuation_tool_receipt_missing",
+  });
+});

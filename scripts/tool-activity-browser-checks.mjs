@@ -13,7 +13,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     });
   });
   const baselineStyles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
-  const styles = [...baselineStyles, "loader"];
+  const styles = [...baselineStyles, "loader", "robot"];
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
   assert.equal(await page.locator("#tool-style").inputValue(), "production");
   assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
@@ -93,6 +93,15 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
   await page.waitForFunction(() => typeof globalThis.ccdxToolLoader === "function" &&
     document.getElementById("tool-stage").dataset.style === "loader");
   assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
+  assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
+    .some(entry => new URL(entry.name).pathname === "/tool-activity-robot.webp")), false);
+  await page.selectOption("#tool-style", "robot");
+  await page.waitForFunction(() => {
+    const canvas = document.getElementById("tool-canvas");
+    return typeof globalThis.ccdxToolRobot === "function" &&
+      canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data.some((alpha, index) => index % 4 === 3 && alpha > 0);
+  });
+  assert.equal(await page.locator("#tool-stage").getAttribute("data-style"), "robot");
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
   await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);

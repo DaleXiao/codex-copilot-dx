@@ -1,7 +1,7 @@
-# CCDX 1.5.16
+# CCDX 1.5.17
 
-- Codex input suggestions stay available after a cold launch when the desktop App reuses parts of its startup configuration.
-- Antigravity keeps the output-limit or safety status of a Copilot turn and discards unissued tool calls. The standalone App sees a broken stream if the signed-in Copilot account changes before the gateway can settle the turn.
-- Custom Gemini streams can finish when the first of several candidates omits its default index.
+- Antigravity can restore repeated tool calls when the verified history and original receipts identify their issued IDs. Replaying a turn with the same verified receipt and following input is blocked even if the earlier history changes.
+- The WebUI tool activity panel offers a robot typing animation.
+- Copilot prompt-limit errors use the existing context-limit diagnostics.
 
-Unverified: Windows desktop cold launch and the original Copilot stalls in affected conversations.
+Unverified: real App replay of the older affected conversations and recovery after compaction removes the original tool checkpoint.

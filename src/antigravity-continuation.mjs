@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
 import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
-import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, restoreSettledToolGroups } from "./antigravity-history.mjs";
+import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, restoreSettledToolGroups, restoreSubmittedToolIds } from "./antigravity-history.mjs";
 import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./antigravity-tool-ids.mjs";
 import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 
@@ -49,6 +49,28 @@ function dispatchIsAlive(record) {
   catch (error) { return error.code !== "ESRCH"; }
 }
 
+function appendHistoryDigest(digest, item) {
+  if (item?.role !== "model" || !Array.isArray(item.parts)) {
+    digest.update(canonical(item) ?? "null").update("\0");
+    return;
+  }
+  const parts = [];
+  for (const part of item.parts) {
+    if (!part || typeof part !== "object") { parts.push(part);continue; }
+    const { thoughtSignature, thought_signature, ...payload } = part;
+    const fields = Object.keys(payload);
+    if (!fields.length && (thoughtSignature || thought_signature)) continue;
+    if (typeof payload.text === "string" && fields.every(key => key === "text" || key === "thought")) {
+      if (!payload.text) continue;
+      const previous = parts.at(-1), thought = payload.thought === true;
+      if (previous && Object.keys(previous).every(key => key === "text" || key === "thought") && typeof previous.text === "string" && Boolean(previous.thought) === thought)
+        previous.text += payload.text;
+      else parts.push({ text: payload.text, ...(thought ? { thought } : {}) });
+    } else parts.push(payload);
+  }
+  digest.update(canonical({ ...item, parts })).update("\0");
+}
+
 // 1.5.7's digest is still used to read old checkpoint and batch positions.
 export function antigravityHistoryDigests(contents, lengths) {
   const digest = createHash("sha256");
@@ -56,26 +78,7 @@ export function antigravityHistoryDigests(contents, lengths) {
   let position = 0;
   for (const length of [...new Set(lengths)].filter(length => length <= contents.length).sort((a, b) => a - b)) {
     while (position < length) {
-      const item = contents[position++];
-      if (item?.role !== "model" || !Array.isArray(item.parts)) {
-        digest.update(canonical(item) ?? "null").update("\0");
-        continue;
-      }
-      const parts = [];
-      for (const part of item.parts) {
-        if (!part || typeof part !== "object") { parts.push(part);continue; }
-        const { thoughtSignature, thought_signature, ...payload } = part;
-        const fields = Object.keys(payload);
-        if (!fields.length && (thoughtSignature || thought_signature)) continue;
-        if (typeof payload.text === "string" && fields.every(key => key === "text" || key === "thought")) {
-          if (!payload.text) continue;
-          const previous = parts.at(-1), thought = payload.thought === true;
-          if (previous && Object.keys(previous).every(key => key === "text" || key === "thought") && typeof previous.text === "string" && Boolean(previous.thought) === thought)
-            previous.text += payload.text;
-          else parts.push({ text: payload.text, ...(thought ? { thought } : {}) });
-        } else parts.push(payload);
-      }
-      digest.update(canonical({ ...item, parts })).update("\0");
+      appendHistoryDigest(digest, contents[position++]);
     }
     result.set(length, digest.copy().digest("hex"));
   }
@@ -130,6 +133,20 @@ function nativeRecoveryMatches(request, record) {
     if (nativeHistoryDigest(request.contents.slice(end - count, end)) === digest && ++matches > 1) return false;
   }
   return matches === 1;
+}
+
+function verifiedReceiptTail(messages, boundary, results, previousResults) {
+  let first = boundary, end = boundary + 1;
+  while (messages[first - 1]?.role === "tool") first--;
+  while (messages[end]?.role === "tool") end++;
+  const receipts = [];
+  for (let position = first; position < end; position++) {
+    const call = messages[position].tool_call_id;
+    const saved = previousResults.get(results.get(call)?.id);
+    if (saved?.state !== "sent") return null;
+    receipts.push(call);
+  }
+  return canonical([receipts.sort(), messages.slice(end)]);
 }
 
 function compactedBoundary(contents, end, checkpoint, toolProof) {
@@ -387,7 +404,37 @@ export function createAntigravityContinuation(store) {
 
     let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
     const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
-    let historicalToolAnchors, historicalReceipts;
+    let historicalToolAnchors, historicalReceipts, verifiedToolGroups, verifiedPayloads, omittedIds, repeatedPayload = false;
+    const hasOmittedIds = () => omittedIds ??= contents.some(item => Array.isArray(item?.parts) && item.parts.some(part =>
+      part?.functionCall && !part.functionCall.id || part?.functionResponse && !part.functionResponse.id));
+    let restoredDigest, restoredPosition = 0, restoredIds = false;
+    function restoredPrefix(db, end, submitted) {
+      if (!verifiedToolGroups || end < restoredPosition) return null;
+      restoredDigest ??= createHash("sha256");
+      while (restoredPosition < end) {
+        const item = contents[restoredPosition];
+        const group = verifiedToolGroups.get(item?.parts);
+        const verified = group && restoredPosition + 1 < end && restoreSubmittedToolIds(item, contents[restoredPosition + 1], group,
+          ids => {
+            const keys = ids.map(id => index("submitted-call", id));
+            const rows = submitted ?? db.getMany("submitted", keys);
+            return new Map(ids.flatMap((id, i) => {
+              const row = rows.get(keys[i]);
+              return row?.state === "sent" ? [[id, row.value.digest]] : [];
+            }));
+          }, value => index("tool-result", canonical(value)));
+        if (verified) {
+          if (!submitted) for (const call of group.calls) (historicalReceipts ??= new Set()).add(call.id || group.recovered.get(call));
+          for (const restored of verified) appendHistoryDigest(restoredDigest, restored);
+          restoredPosition += verified.length;
+          restoredIds = true;
+        } else {
+          appendHistoryDigest(restoredDigest, item);
+          restoredPosition++;
+        }
+      }
+      return restoredIds ? restoredDigest.copy().digest("hex") : null;
+    }
     function historicalToolProof(db, parts) {
       if (!historicalToolAnchors) {
         const checkpoints = [];
@@ -401,10 +448,15 @@ export function createAntigravityContinuation(store) {
       }
       const anchor = historicalToolAnchors.get(parts);
       if (!anchor) return null;
-      const { checkpoint, fingerprint } = anchor;
+      const { checkpoint } = anchor;
+      let fingerprint = anchor.fingerprint;
       // Canonical attempts are already keyed by the exact history before the
       // tool group. Open only that record within the current conversation.
-      const attempt = db.get("attempt", ticket(scope, "canonical\0" + fingerprint));
+      let attempt = db.get("attempt", ticket(scope, "canonical\0" + fingerprint));
+      if (!attempt) {
+        fingerprint = restoredPrefix(db, checkpoint);
+        if (fingerprint) attempt = db.get("attempt", ticket(scope, "canonical\0" + fingerprint));
+      }
       if (attempt?.state !== "complete" && attempt?.state !== "tool_wait") return null;
       const saved = attempt.value;
       if (saved.canonical !== true || saved.checkpoint !== checkpoint || saved.fingerprint !== fingerprint
@@ -442,6 +494,15 @@ export function createAntigravityContinuation(store) {
         }
         const tools = matchDurableToolTurn(proof, calls);
         if (tools) {
+          if (hasOmittedIds()) {
+            (verifiedToolGroups ??= new WeakMap()).set(parts, { calls, recovered: tools });
+            if (!repeatedPayload) {
+              const payload = proof.issued.length === 1 ? proof.issued[0].payload : JSON.stringify(proof.issued.map(call => call.payload).sort());
+              verifiedPayloads ??= new Set();
+              repeatedPayload = verifiedPayloads.has(payload);
+              verifiedPayloads.add(payload);
+            }
+          }
           for (const call of proof.issued) {
             verifiedCalls.add(call.id);
             if (fromHistory) (historicalReceipts ??= new Set()).add(call.id);
@@ -523,6 +584,7 @@ export function createAntigravityContinuation(store) {
       },
       begin(chat, claim, { atDispatch = false, requestId } = {}) {
         const results = new Map(), waitingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
+        const hasNewUserInput = isAntigravityUserInput(contents.at(-1));
         let trailing = true;
         for (let position = chat.messages.length - 1; position >= 0; position--) {
           const message = chat.messages[position];
@@ -532,7 +594,7 @@ export function createAntigravityContinuation(store) {
             throw continuationError("tool_origin", "CCDX could not verify that this tool was issued by the selected Antigravity conversation.");
           if (results.has(call))
             throw continuationError("tool_result_conflict", "Antigravity reported the same tool result more than once in its history.");
-          results.set(call, { id: index("submitted-call", call), content: message.content, trailing });
+          results.set(call, { id: index("submitted-call", call), content: message.content, position, trailing });
         }
         let idless = false, submitted = [];
         const tail = checkpointTail(contents);
@@ -547,6 +609,7 @@ export function createAntigravityContinuation(store) {
             throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
           }
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
+          let receiptBoundary;
           for (const [call, result] of results) {
             const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
           if (historicalReceipts?.has(call) && prior?.state !== "sent")
@@ -557,9 +620,25 @@ export function createAntigravityContinuation(store) {
               if (prior.value.digest !== digest)
                 throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
               if (result.trailing) throw replay();
+              if (prior.state === "sent") receiptBoundary ??= result.position;
             } else submitted.push({ id: result.id, digest });
           }
           if (!recovering && ![...waitingIds].every(call => results.has(call))) throw unresolved(latest?.id);
+          // A verified, previously submitted result identifies a concrete
+          // occurrence even when the App replaces the history before it.
+          const suffix = hasNewUserInput && receiptBoundary !== undefined
+            && verifiedReceiptTail(chat.messages, receiptBoundary, results, previousResults);
+          const receiptTail = suffix && ticket(scope, "receipt-tail\0" + suffix);
+          const indexed = receiptTail && db.get("attempt-index", receiptTail);
+          if (indexed) {
+            const earlier = db.get("attempt", indexed.value.id);
+            if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) throw replay();
+          }
+          const restored = receiptTail && (restoredIds || repeatedPayload) && restoredPrefix(db, contents.length, previousResults);
+          if (restored && restored !== digest) {
+            const earlier = db.get("attempt", ticket(scope, "canonical\0" + restored));
+            if (earlier && earlier.state !== "rejected") throw replay();
+          }
           // A definitive source refusal can unwind only this dispatch's changes.
           const previousRows = atDispatch && (latest || claim || results.size) ? new Map() : null;
           function remember(kind, record) {
@@ -598,6 +677,7 @@ export function createAntigravityContinuation(store) {
           db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, tail, at: Date.now(), workerPid: process.pid,
             ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
             ...(dispatchIdentity ? { awaitingHeaders: trackResponseHeaders, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
+          if (receiptTail) put("attempt-index", receiptTail, "verified", { id });
           db.bindAliases(aliases);
           for (const result of submitted) put("submitted", result.id, "sent", { digest: result.digest });
           reversible = previousRows;

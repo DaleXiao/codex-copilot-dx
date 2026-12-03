@@ -76,6 +76,40 @@ function settledToolPair(contents, index) {
   return { call, result, callPart, resultPart };
 }
 
+export function restoreSubmittedToolIds(item, following, { calls, recovered }, receipts, resultDigest) {
+  if (following?.role !== "user" || !Array.isArray(following.parts) || following.parts.length !== calls.length ||
+      !following.parts.every(part => isObject(part?.functionResponse?.response))) return null;
+  const missing = id => id === undefined || id === "";
+  if (!calls.some(call => missing(call.id)) &&
+      !following.parts.some(part => missing(part.functionResponse.id))) return null;
+
+  const ids = new Map(calls.map(call => [call, call.id || recovered.get(call)]));
+  const members = new Map([...ids].map(([call, id]) => [id, call.name]));
+  const saved = receipts([...members.keys()]);
+  const assigned = new Map();
+  for (const { functionResponse: response } of following.parts) {
+    if (missing(response.id)) continue;
+    if (members.get(response.id) !== response.name || saved.get(response.id) !== resultDigest(response.response)) return null;
+    assigned.set(response, response.id);
+    members.delete(response.id);
+  }
+  for (const { functionResponse: response } of following.parts) {
+    if (!missing(response.id)) continue;
+    const digest = resultDigest(response.response);
+    const matches = [...members].filter(([id, name]) => response.name === name && saved.get(id) === digest);
+    if (matches.length !== 1) return null;
+    const [[id]] = matches;
+    assigned.set(response, id);
+    members.delete(id);
+  }
+  return [
+    { ...item, parts: item.parts.map(part => ids.has(part.functionCall) && missing(part.functionCall.id)
+      ? { ...part, functionCall: { ...part.functionCall, id: ids.get(part.functionCall) } } : part) },
+    { ...following, parts: following.parts.map(part => missing(part.functionResponse.id)
+      ? { ...part, functionResponse: { ...part.functionResponse, id: assigned.get(part.functionResponse) } } : part) },
+  ];
+}
+
 // This changes only the wire history. The caller must attest the full original
 // batch and every result, so pending calls never become historical evidence.
 export function restoreSettledToolGroups(request, findSize, verifies) {

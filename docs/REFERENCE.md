@@ -735,6 +735,8 @@ permission, rate-limit and server errors are returned unchanged. Full and live
 refresh schemas are supported; delta requests ask for complete values to avoid
 merging upstream checksums with locally changed fields. Configuration bodies are
 bounded at 16 MiB; larger or unknown bodies pass through without an overlay.
+For a segmented desktop bootstrap, the request refreshes its four feature-gate
+parts while retaining the other cache hints.
 No extra inference or bridge exists for users who leave the feature disabled.
 When enabled, prediction requests consume Copilot usage; the setting does not
 provide a separate prediction-model picker.

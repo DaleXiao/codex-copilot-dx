@@ -1,4 +1,9 @@
 export const NATIVE_PREDICTION_GATE = "4290031608";
+export const BOOTSTRAP_CACHE_HINT_HEADER = "x-codex-statsig-cache-v1";
+
+const BOOTSTRAP_PART_COUNT = 32;
+const BOOTSTRAP_GATE_PART_COUNT = 4;
+const UNCACHED_PART_HASH = "0".repeat(64);
 
 const LOCAL_PREDICTION_CONFIG = Object.freeze({
   is_enabled: true,
@@ -31,7 +36,7 @@ export function classifyNativePredictionPath({ hostname, pathname } = {}) {
   return null;
 }
 
-function enablePredictionGate(payload) {
+function enablePredictionGate(payload, allowInsert = true) {
   if (!isObject(payload) || (payload.response_mode === "live_overlay" ? payload.has_updates === false : payload.has_updates !== true) ||
       (payload.is_delta !== undefined && payload.is_delta !== false) ||
       (payload.response_mode !== undefined && !["full", "live_overlay"].includes(payload.response_mode)) ||
@@ -43,6 +48,7 @@ function enablePredictionGate(payload) {
   const key = Object.hasOwn(payload.feature_gates, NATIVE_PREDICTION_GATE) ? NATIVE_PREDICTION_GATE
     : Object.hasOwn(payload.feature_gates, hashedKey) ? hashedKey : NATIVE_PREDICTION_GATE;
   const gate = payload.feature_gates[key];
+  if (gate === undefined && !allowInsert) return false;
   if (gate !== undefined && (!isObject(gate) || typeof gate.value !== "boolean" || gate.value === true)) return false;
   if (payload.response_mode === "live_overlay" && !Array.isArray(payload.live_entity_names?.feature_gates)) return false;
   if (gate) gate.value = true;
@@ -50,7 +56,35 @@ function enablePredictionGate(payload) {
   if (payload.response_mode === "live_overlay" && !payload.live_entity_names.feature_gates.includes(key)) {
     payload.live_entity_names.feature_gates.push(key);
   }
+  return key;
+}
+
+function enableBootstrapPredictionGate(payload) {
+  if (!isObject(payload) || !Object.hasOwn(payload, "codexEvaluationPartsV1")) return enablePredictionGate(payload);
+  const { codexEvaluationPartsV1: parts, metadata } = payload;
+  if (!isObject(metadata) || !Array.isArray(parts) || parts.length !== BOOTSTRAP_PART_COUNT ||
+      !parts.every(part => part === null || typeof part === "string" && part.startsWith("{") && part.endsWith("}"))) return false;
+  // The desktop reconstructs feature gates from the first four parts. Null parts
+  // come from its local cache and must stay null.
+  const gateParts = parts.slice(0, BOOTSTRAP_GATE_PART_COUNT).map(part => part === null ? null : parseBody(part));
+  if (gateParts.some((part, index) => !isObject(part) && parts[index] !== null)) return false;
+  const featureGates = Object.assign(Object.create(null), ...gateParts);
+  const key = enablePredictionGate({ ...metadata, feature_gates: featureGates }, gateParts.every(Boolean));
+  if (!key) return false;
+  const existing = gateParts.findLastIndex(part => part && Object.hasOwn(part, key));
+  const index = existing < 0 ? gateParts.length - 1 : existing;
+  parts[index] = JSON.stringify({ ...gateParts[index], [key]: featureGates[key] });
   return true;
+}
+
+export function normalizeBootstrapCacheHint(hint) {
+  if (typeof hint !== "string") return hint;
+  const parts = hint.split(",");
+  if (parts.length !== BOOTSTRAP_PART_COUNT || !parts.every(part => /^[0-9a-f]{64}$/.test(part))) return hint;
+  // Ask the server for feature gates even when the App cached their upstream
+  // values. A missing part would use those values without passing the overlay.
+  parts.fill(UNCACHED_PART_HASH, 0, BOOTSTRAP_GATE_PART_COUNT);
+  return parts.join(",");
 }
 
 // No-op results retain the original bytes; callers own HTTP headers and decoding.
@@ -71,7 +105,7 @@ export function applyNativePredictionOverlay({ hostname, pathname, statusCode, b
   } else if (kind === "bootstrap") {
     const stringPayload = typeof parsed.statsigPayload === "string";
     const payload = stringPayload ? parseBody(parsed.statsigPayload) : parsed.statsigPayload;
-    if (!enablePredictionGate(payload)) return result;
+    if (!enableBootstrapPredictionGate(payload)) return result;
     if (stringPayload) parsed.statsigPayload = JSON.stringify(payload);
   } else if (!enablePredictionGate(parsed)) return result;
   return { ...result, body: encodeBody(parsed, body), changed: true };

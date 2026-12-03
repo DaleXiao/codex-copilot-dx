@@ -74,6 +74,57 @@ function journalFor(journal, owner, model, ids) {
   }));
 }
 
+test("known incomplete Copilot turns preserve their terminal without issuing partial tools", async t => {
+  const token = "fixture-copilot-incomplete", dispatched = [];
+  const partial = { id: "partial-tool", type: "function", function: { name: "lookup", arguments: '{"unfinished":' } };
+  const f = fixture(t, { readToken: () => token, chat: async (body, options) => {
+    await options.onUpstreamStart();dispatched.push(body);
+    const finish_reason = body.messages.at(-1).content;
+    if (finish_reason === "continue") return body.stream
+      ? new Response(frame({ choices: [{ delta: { content: "continued" }, finish_reason: "stop" }] }) + "data: [DONE]\n\n")
+      : cpReply("continued");
+    if (!body.stream) return Response.json({ choices: [{ message: { content: "partial answer", tool_calls: [partial] }, finish_reason }] });
+    return new Response(frame({ choices: [{ delta: { content: "partial answer", tool_calls: [{ ...partial, index: 0 }] }, finish_reason }] })
+      + "data: [DONE]\n\n");
+  } });
+  const gateway = await f.boot();
+  for (const stream of [false, true]) for (const [reason, terminal] of [["length", "MAX_TOKENS"], ["content_filter", "SAFETY"]]) {
+    const sessionId = `${reason}-${stream}`, ids = ["session:" + sessionId];
+    const request = { sessionId, contents: [user(reason)], tools: tools(["lookup"]) };
+    const before = dispatched.length;
+    const first = await gateway.copilot(request, stream);
+    assert.equal(first.status, 200, first.text);
+    assert.equal(first.interrupted, false);
+    assert.match(first.text, new RegExp(`"finishReason":"${terminal}"`));
+    assert.match(first.text, /partial answer/);
+    assert.doesNotMatch(first.text, /functionCall|partial-tool/);
+    assert.equal((await gateway.copilot(request, stream)).status, 409);
+    assert.equal(dispatched.length, before + 1);
+    const next = await gateway.copilot({ ...request, contents: [...request.contents, assistant("partial answer"), user("continue")] }, stream);
+    assert.equal(next.status, 200, next.text);
+    assert.match(next.text, /continued/);
+    assert.equal(dispatched.length, before + 2);
+    const state = journalFor(f.journal, credential(token), copilotModel, ids);
+    assert.deepEqual(state.attempts, ["complete", "complete"]);
+    assert.deepEqual(state.receipts, []);
+  }
+});
+
+test("Gemini's omitted candidate index counts as zero when both candidates finish", async t => {
+  const f = fixture(t, { gemini: async (_body, options) => {
+    await options.onUpstreamStart();
+    return new Response(frame(candidate(undefined, "first candidate", "STOP")) + frame(candidate(1, "second candidate", "STOP")),
+      { headers: { "content-type": "text/event-stream" } });
+  } });
+  const gateway = await f.boot(), sessionId = "default-candidate-index";
+  const reply = await gateway.gemini({ sessionId, contents: [user("two answers")], generationConfig: { candidateCount: 2 } }, true);
+  assert.equal(reply.status, 200);
+  assert.equal(reply.interrupted, false);
+  assert.match(reply.text, /first candidate/);
+  assert.match(reply.text, /second candidate/);
+  assert.deepEqual(journalFor(f.journal, nativeProfile, nativeAlias, ["session:" + sessionId]).attempts, ["complete"]);
+});
+
 test("pre-dispatch queue refusal frees source selection, and a dispatched request establishes it", async t => {
   const admission = createSourceAdmission({ initialLimit: 1, maxQueued: 0 });
   const descriptor = () => ({ source: "github", account: "fixture" });

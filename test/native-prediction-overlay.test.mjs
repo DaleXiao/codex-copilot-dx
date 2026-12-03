@@ -109,6 +109,45 @@ test("bootstrap changes only the prediction gate and keeps identity and all othe
   }
 });
 
+test("segmented cold bootstrap enables predictions and preserves the other parts", () => {
+  const parts = Array(32).fill("{}");
+  const gate = { name: NATIVE_PREDICTION_GATE, value: false, rule_id: "keep" };
+  parts[1] = JSON.stringify({ other: { value: false }, [NATIVE_PREDICTION_GATE]: gate });
+  parts[11] = '{"not-used": true}';
+  const metadata = { has_updates: true, user: { userID: "fixture" }, full_checksum: "keep" };
+  const original = { metadata, codexEvaluationPartsV1: parts };
+  const expected = [...parts];
+  expected[1] = JSON.stringify({ other: { value: false }, [NATIVE_PREDICTION_GATE]: { ...gate, value: true } });
+  const result = apply("bootstrap", { statsigPayload: JSON.stringify(original), other: "keep" });
+  const response = JSON.parse(result.body);
+  assert.equal(result.changed, true);
+  assert.equal(typeof response.statsigPayload, "string");
+  assert.equal(response.other, "keep");
+  assert.deepEqual(JSON.parse(response.statsigPayload), { metadata, codexEvaluationPartsV1: expected });
+  assert.equal(JSON.parse(parts[1])[NATIVE_PREDICTION_GATE].value, false);
+
+  const absent = [...parts];absent[1] = "{}";
+  const inserted = apply("bootstrap", { statsigPayload: { metadata, codexEvaluationPartsV1: absent } });
+  const returned = JSON.parse(inserted.body).statsigPayload.codexEvaluationPartsV1;
+  assert.equal(JSON.parse(returned[3])[NATIVE_PREDICTION_GATE].value, true);
+  assert.deepEqual(returned.slice(4), absent.slice(4));
+});
+
+test("segmented bootstrap preserves cached and unknown parts", () => {
+  const metadata = { has_updates: true };
+  const parts = Array(32).fill(null);
+  parts[2] = '{"4117046725":{"value":false,"rule_id":"keep"}}';
+  const payload = { metadata, codexEvaluationPartsV1: parts };
+  const result = apply("bootstrap", { statsigPayload: payload });
+  const expected = [...parts];expected[2] = '{"4117046725":{"value":true,"rule_id":"keep"}}';
+  assert.deepEqual(JSON.parse(result.body).statsigPayload, { metadata, codexEvaluationPartsV1: expected });
+
+  for (const candidate of [Array(32).fill(null), parts.slice(1), ["{invalid}", ...parts.slice(1)], expected]) {
+    const body = JSON.stringify({ statsigPayload: { metadata, codexEvaluationPartsV1: candidate } });
+    assert.equal(apply("bootstrap", null, { body }).body, body);
+  }
+});
+
 test("full and live Statsig responses alter only the prediction gate value", () => {
   for (const extra of [{}, { response_mode: "full", is_delta: false }, { response_mode: "live_overlay", live_entity_names: { feature_gates: [NATIVE_PREDICTION_GATE], dynamic_configs: [], experiments: [], layer_configs: [] } }]) {
     const original = statsig(extra), expected = structuredClone(original);

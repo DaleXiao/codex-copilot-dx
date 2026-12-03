@@ -443,8 +443,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           const visible=candidates.some(candidate=>candidate.content?.parts?.some(visibleGeminiPart));
           const blocked=geminiPromptBlocked(reply), terminal=geminiFinish(candidates);
           if(terminal&&candidateTerminals)for(const candidate of candidates){
-            if(candidate.finishReason&&Number.isInteger(candidate.index)&&candidate.index>=0&&candidate.index<candidateCount)
-              candidateTerminals.set(candidate.index,candidate.finishReason);
+            const index=candidate.index??0;
+            if(candidate.finishReason&&Number.isInteger(index)&&index>=0&&index<candidateCount)
+              candidateTerminals.set(index,candidate.finishReason);
           }
           const allCandidatesFinished=candidateTerminals?.size===candidateCount;
           const hasTerminal=blocked||terminal&&(!candidateTerminals||allCandidatesFinished);
@@ -896,7 +897,6 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }
         if(gateway&&candidate?.content?.parts?.some(part=>part.functionCall)){gatewayToolChunks.push(chunk);continue}
         if(candidate?.finishReason){
-          interruptedGatewayStream=false;
           const tail=text.finish();if(tail)await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:tail}]}}]}});
           if(gatewayToolChunks.length){gatewayTerminal=chunk;continue}
           finishContinuation([],undefined,false);
@@ -910,6 +910,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         // A detached flight may finish while the new listener is still
         // waiting for its App. Bind the recipient before staging its tools.
         if(reconnectKey&&!outputStarted&&!await startOutput())throw httpError("Antigravity client disconnected",499);
+        // An unscoped turn that sent no reply can still report why no tools
+        // were issued. After text delivery, a clean EOF can look like success.
+        if(continuation&&!batchScope&&!deliveredContent)interruptedGatewayStream=false;
         const serial=hasRepeatedToolName(emittedCalls);
         finishContinuation(emittedCalls,opaque,serial);
         if(serial)gatewayToolChunks.length=1;

@@ -274,18 +274,22 @@ function geminiUsage(usage) {
   return { usageMetadata: result };
 }
 
+const geminiChatFinish = new Map([["stop", "STOP"], ["tool_calls", "STOP"], ["length", "MAX_TOKENS"], ["content_filter", "SAFETY"]]);
+
 export function chatToAntigravity(response, originalNames, usage = mergeChatUsage(null, response?.usage)) {
   const choice = response?.choices?.[0], message = choice?.message;
   if (!object(message)) throw invalid("Invalid upstream Chat response", 502);
-  const finish = { stop: "STOP", tool_calls: "STOP", length: "MAX_TOKENS", content_filter: "SAFETY" }[choice.finish_reason];
+  const reason = choice.finish_reason, finish = geminiChatFinish.get(reason);
   if (!finish) throw invalid("Upstream Chat response did not complete", 502);
   const tools = message.tool_calls ?? [];
-  if (!Array.isArray(tools) || (choice.finish_reason === "tool_calls") !== (tools.length > 0))
+  if (!Array.isArray(tools) || reason === "tool_calls" && !tools.length || reason === "stop" && tools.length)
     throw invalid("Invalid upstream Chat tool completion", 502);
   const parts = [];
   if (typeof message.reasoning_content === "string" && message.reasoning_content) parts.push({ text: message.reasoning_content, thought: true });
   for (const { text, thought } of chatOutputParts(message.content)) parts.push({ text, ...(thought ? { thought: true } : {}) });
-  for (const call of tools) parts.push(chatFunctionPart(call, originalNames));
+  // A truncated or filtered turn may have unfinished tool arguments. It did
+  // not authorize a tool call, even if some of those arguments are parseable.
+  if (reason === "tool_calls") for (const call of tools) parts.push(chatFunctionPart(call, originalNames));
   if (finish === "STOP" && !parts.some(part => !part.thought)) throw emptyChatReply(usage);
   return { candidates: [{ content: { role: "model", parts }, finishReason: finish, index: 0 }],
     ...geminiUsage(usage) };
@@ -367,11 +371,11 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     if (!visible && !calls.size && validCount(usage?.completion_tokens) && usage.completion_tokens > 0) throw emptyChatReply(usage);
     throw invalid("Upstream Chat stream ended before completion", 502);
   }
-  const finishReason = { stop: "STOP", tool_calls: "STOP", length: "MAX_TOKENS", content_filter: "SAFETY" }[finish];
+  const finishReason = geminiChatFinish.get(finish);
   if (finish === "stop" && !visible && !calls.size) throw emptyChatReply(usage);
-  if (!finishReason || finish === "tool_calls" && !calls.size || finish !== "tool_calls" && calls.size)
+  if (!finishReason || finish === "tool_calls" && !calls.size || finish === "stop" && calls.size)
     throw invalid("Invalid upstream Chat stream completion", 502);
-  for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
+  if (finish === "tool_calls") for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
     yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [chatFunctionPart(call, originalNames)] } }] } };
   }
   yield { response: { candidates: [{ index: 0, finishReason }],

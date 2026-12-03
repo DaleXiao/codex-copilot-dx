@@ -589,7 +589,7 @@ test("a known rejection of tool results releases only their submission, preservi
 
 test("Copilot JSON with contradictory tool completion never issues a tool or a successful reply",async()=>{
   const tool={id:"unexpected",function:{name:"lookup",arguments:"{}"}};
-  for(const [finish,message] of [["stop",{tool_calls:[tool]}],["length",{tool_calls:[tool]}],["tool_calls",{content:"text only"}]]){
+  for(const [finish,message] of [["stop",{tool_calls:[tool]}],["tool_calls",{content:"text only"}]]){
     const {handler}=fixture({client:{async chatCompletions(){
       return Response.json({choices:[{message,finish_reason:finish}]});
     }}});
@@ -1152,6 +1152,25 @@ test("gateway observes tool argument progress before delivering the completed to
   assert.equal(timing.upstream_first_bytes,18000);
   assert.equal(timing.upstream_first_content,18000);
   assert.equal(timing.downstream_first_content,77200);
+});
+
+test("gateway interrupts an open stream if its Copilot account changes before committing the terminal", async t => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-terminal-owner-"));
+  const store=createAntigravityContinuationStore({home,env:{}});
+  t.after(()=>{store.close();fs.rmSync(home,{recursive:true,force:true});});
+  let profile="original-profile", dispatched=0;
+  const f=fixture({continuationStore:store,continuationOwner:()=>profile,sourceProfile:()=>profile,guardSource:()=>profile,
+    client:{async chatCompletions(_body,options){options.onUpstreamStart();dispatched++;return sse("first approved bytes");}}});
+  const request={sessionId:"terminal-owner-change",contents:[{role:"user",parts:[{text:"fixture"}]}]};
+  const result=await invoke(f.handler,request,{gateway:{model:alias,launch:{},method:"streamGenerateContent"},onWrite(value){
+    if(String(value).includes("first approved bytes"))profile="different-profile";
+  }}).done;
+  assert.equal(result.status,200);
+  assert.match(result.text,/first approved bytes/);
+  assert.doesNotMatch(result.text,/finishReason|"error"/);
+  assert.equal(result.res.destroyed,true);
+  assert.equal(result.res.writableEnded,false);
+  assert.equal(dispatched,1);
 });
 
 test("standalone gateway safely accepts a new message during a serial tool batch", async t => {

@@ -9,8 +9,10 @@ import tls from "node:tls";
 import vm from "node:vm";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { startPredictionTransport, predictionPac } from "../src/native-prediction-transport.mjs";
+import { applyNativePredictionOverlay, BOOTSTRAP_CACHE_HINT_HEADER, NATIVE_PREDICTION_GATE } from "../src/native-prediction-overlay.mjs";
 import { supervisePrediction } from "../src/native-prediction-recovery.mjs";
 import { createPredictionState } from "../src/native-prediction-state.mjs";
 
@@ -259,6 +261,43 @@ test("disabled configuration is byte-identical without request normalization", {
   assert.deepEqual(result.body, response);assert.equal(result.headers["content-encoding"], "gzip");assert.equal(result.headers.etag, "original");
   const incoming = await received.promise;
   assert.equal(incoming.body.toString(), body);assert.equal(incoming.headers["accept-encoding"], "gzip");
+});
+
+test("cold bootstrap refreshes cached feature gates and keeps the remaining cached parts", { timeout: 10_000 }, async t => {
+  const cachedParts = Array.from({ length: 32 }, (_, index) => JSON.stringify({ [`fixture-${index}`]: { value: false } }));
+  const hashes = cachedParts.map(part => createHash("sha256").update(part).digest("hex"));
+  const cacheHint = hashes.join(",");
+  const seen = [];
+  let enabled = true;
+  const f = await fixture(t, (req, res) => {
+    const hint = req.headers[BOOTSTRAP_CACHE_HINT_HEADER];
+    seen.push(hint);
+    const cached = hint.split(",");
+    const codexEvaluationPartsV1 = cachedParts.map((part, index) => cached[index] === hashes[index] ? null : part);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ statsigPayload: JSON.stringify({ metadata: { has_updates: true }, codexEvaluationPartsV1 }) }));
+  }, {
+    enabled: () => enabled,
+    overlay: ({ host, pathname, status, body }) => {
+      const result = applyNativePredictionOverlay({ hostname: host, pathname, statusCode: status, body, enabled: true });
+      return result.changed ? { body: result.body, status: result.statusCode } : null;
+    },
+  });
+  const bootstrap = hint => f.send("chatgpt.com", "/backend-api/wham/statsig/bootstrap", { body: "{}", headers: { [BOOTSTRAP_CACHE_HINT_HEADER]: hint } });
+  const response = await bootstrap(cacheHint);
+  assert.equal(response.status, 200);
+  const parts = JSON.parse(JSON.parse(response.body).statsigPayload).codexEvaluationPartsV1;
+  assert.deepEqual(parts.slice(0, 3), cachedParts.slice(0, 3));
+  assert.deepEqual(JSON.parse(parts[3]), { ...JSON.parse(cachedParts[3]), [NATIVE_PREDICTION_GATE]: {
+    name: NATIVE_PREDICTION_GATE, value: true, rule_id: "ccdx-local-compatibility", secondary_exposures: [],
+  } });
+  assert.deepEqual(parts.slice(4), Array(28).fill(null));
+  assert.deepEqual(seen, [[...Array(4).fill("0".repeat(64)), ...hashes.slice(4)].join(",")]);
+
+  await bootstrap("seed");
+  enabled = false;
+  await bootstrap(cacheHint);
+  assert.deepEqual(seen.slice(1), ["seed", cacheHint]);
 });
 
 test("gzip configuration decoding preserves unknown payloads and rewrites only changed JSON", { timeout: 10_000 }, async t => {

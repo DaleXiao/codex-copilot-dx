@@ -5,6 +5,7 @@ import { gunzip, inflate, brotliDecompress } from "node:zlib";
 import { networkPredictionPac } from "./network-route.mjs";
 import { operationErrorDetails } from "./operation-error.mjs";
 import { PREDICTION_PAC_PATH, predictionProxyExpression } from "./prediction-pac.mjs";
+import { BOOTSTRAP_CACHE_HINT_HEADER, normalizeBootstrapCacheHint } from "./native-prediction-overlay.mjs";
 
 export const PREDICTION_HOSTS = Object.freeze(["chatgpt.com", "ab.chatgpt.com"]);
 const CONFIG_LIMIT = 16 * 1024 * 1024;
@@ -80,8 +81,13 @@ export async function startPredictionTransport({
     }
     const route = predictionRoute(target.hostname, target.pathname);
     const headers = cleanHeaders(req.headers);
-    // No decoding/re-encoding on pass-through paths.
-    if (route && enabled()) headers["accept-encoding"] = "identity";
+    // Keep pass-through requests untouched.
+    if (route && enabled()) {
+      headers["accept-encoding"] = "identity";
+      if (route === "bootstrap" && req.method === "POST" && headers[BOOTSTRAP_CACHE_HINT_HEADER] !== undefined) {
+        headers[BOOTSTRAP_CACHE_HINT_HEADER] = normalizeBootstrapCacheHint(headers[BOOTSTRAP_CACHE_HINT_HEADER]);
+      }
+    }
     let upstream;
     const fail = (error, phase = error?.code === "HPE_HEADER_OVERFLOW" ? "response_headers" : "upstream_request") => {
       onEvent({ type: "upstream_error", error: operationErrorDetails(error), phase,

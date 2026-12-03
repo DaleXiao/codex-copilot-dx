@@ -2017,3 +2017,42 @@ test("a structured SSE rate rejection records safe upstream evidence without rep
   assert.equal(result.status,200);assert.equal(calls,1);assert.match(result.text,/partial/);assert.doesNotMatch(result.text,/private fixture text|finishReason/);
   assert.equal(observed[0].origin,"upstream_event");assert.equal(observed[0].upstream_code,"rate_limit_exceeded");assert.equal(observed[0].headers.get("retry-after"),"5");
 });
+
+test("gateway retries a sent pre-header reset without blocking the journal or delivering tools twice", async t => {
+  const { createServer } = await import('node:http');
+  const { fetchCopilotUpstream } = await import('../src/copilot.mjs');
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'ccdx-agy-reset-'));
+  const store=createAntigravityContinuationStore({home,env:{}}), requests=[], sockets=new Set();
+  const server=createServer((req,res)=>{
+    let body='';req.setEncoding('utf8');req.on('data',chunk=>{body+=chunk;});
+    req.on('end',()=>{
+      requests.push(body);
+      if(requests.length===1){res.destroy();return;}
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      if(requests.length===2)res.end('data: '+JSON.stringify({choices:[{delta:{tool_calls:[{index:0,id:'call-reset',type:'function',function:{name:'lookup',arguments:'{"value":"fixture"}'}}]},finish_reason:'tool_calls'}]})+'\n\ndata: [DONE]\n\n');
+      else res.end('data: '+JSON.stringify({choices:[{delta:{content:'completed once'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+    });
+  });
+  server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>sockets.delete(socket));});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));store.close();fs.rmSync(home,{recursive:true,force:true});});
+  const f=fixture({continuationStore:store,continuationOwner:()=> 'owner',sourceProfile:()=> 'profile',client:{
+    async chatCompletions(body,options){
+      assert.equal(options.retryOptions.retryUnconfirmedInference,true);
+      options.onUpstreamStart();
+      return fetchCopilotUpstream(`http://127.0.0.1:${server.address().port}/chat/completions`,
+        {method:'POST',body:JSON.stringify(body),signal:options.signal},
+        {...options.retryOptions,retryDelayMs:1,observeBodyWrite:options.observeBodyWrite,onBodySent:options.onBodySent});
+    }
+  }});
+  const gateway={model:alias,launch:{},method:'streamGenerateContent'};
+  const input={sessionId:'reset-fixture',contents:[{role:'user',parts:[{text:'fixture'}]}],tools:[{functionDeclarations:[{name:'lookup',parameters:{type:'object',properties:{value:{type:'string'}}}}]}]};
+  const first=await invoke(f.handler,input,{gateway}).done;
+  assert.equal(first.status,200,first.text);assert.equal(requests.length,2);assert.equal(requests[0],requests[1]);
+  assert.equal((first.text.match(/"functionCall"/g)||[]).length,1);assert.doesNotMatch(first.text,/CCDX recovery/);
+  const next=await invoke(f.handler,{...input,contents:[...input.contents,
+    {role:'model',parts:[{functionCall:{name:'lookup',args:{value:'fixture'}}}]},
+    {role:'user',parts:[{functionResponse:{name:'lookup',response:{value:'verified'}}}]}]},{gateway}).done;
+  assert.equal(next.status,200,next.text);assert.match(next.text,/completed once/);assert.equal(requests.length,3);
+  assert.deepEqual(f.handler.continuation.recoveryRows('owner'),[]);
+});

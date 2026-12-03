@@ -155,7 +155,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
         return new Response('data: {"choices":[{"delta":{"content":"partial text"}}]}\n\ndata: {"error":{"code":"unavailable"}}\n\n');
       }
       if(body.messages.at(-1)?.role==="tool"&&JSON.parse(body.messages.at(-1).content).value==="fixture cut"){
-        assert.deepEqual(options.retryOptions,{retries:2,requireUnsent:true});
+        assert.deepEqual(options.retryOptions,{retries:2,requireUnsent:true,retryUnconfirmedInference:true});
         return new Response('data: {"choices":[{"delta":{"content":"accepted partial continuation"}}]}\n\n');
       }
       return options.signal&&!body.stream

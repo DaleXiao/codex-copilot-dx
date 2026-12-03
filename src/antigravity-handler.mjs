@@ -742,7 +742,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         routing_reason:bound?"conversation_model":target.model==="gemini-4-carbon"&&target.effort==="low"?"background_default":"background_available"});
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
-      const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true},
+      const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,
+        retryOptions:{retries:2,requireUnsent:true,...(gateway&&stream&&!compacting?{retryUnconfirmedInference:true}:{})},
         ...(compacting?{}:{onBodySent:releaseInput}),
         onUpstreamStart:()=>bindAndDispatch("github",profile,()=>{
           abort.signal.throwIfAborted();

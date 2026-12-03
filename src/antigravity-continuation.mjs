@@ -387,6 +387,32 @@ export function createAntigravityContinuation(store) {
 
     let interruptionHistory = waiting?.state === "tool_wait" ? { contents, recoveryRequest } : null;
     const reasoning = new Map(), inspected = new WeakMap(), verifiedCalls = new Set(), sourceIds = new Map();
+    let historicalToolAnchors;
+    function historicalToolProof(db, parts, calls) {
+      const position = contents.findIndex(item => item?.parts === parts);
+      if (position < 0) return null;
+      if (!historicalToolAnchors) {
+        const attempts = db.list("attempt", ["complete", "tool_wait"]).map(row => row.value).filter(value =>
+          value.canonical === true && Array.isArray(value.ids) && value.ids.length
+          && Number.isSafeInteger(value.checkpoint) && value.checkpoint >= 0 && value.checkpoint < contents.length);
+        const prefixes = antigravityHistoryDigests(contents, attempts.map(value => value.checkpoint));
+        historicalToolAnchors = new Map();
+        for (const value of attempts) {
+          if (prefixes.get(value.checkpoint) !== value.fingerprint) continue;
+          let keys = historicalToolAnchors.get(value.checkpoint);
+          if (!keys) historicalToolAnchors.set(value.checkpoint, keys = new Set());
+          keys.add(toolKey(value.ids));
+        }
+      }
+      let found;
+      for (const key of historicalToolAnchors.get(position) || []) {
+        const proof = readToolProof(db, key);
+        if (!matchDurableToolTurn(proof, calls)) continue;
+        if (found) return null;
+        found = proof;
+      }
+      return found || null;
+    }
     const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
     let finished = false, pendingRefusal = false, reversible;
     function verifyTools(parts, verifiedBatch = false) {
@@ -411,6 +437,8 @@ export function createAntigravityContinuation(store) {
             const ref = payloads && db.get("tool-index", index("call-payload", payloads))?.value?.ref;
             if (ref) proof = readToolProof(db, ref);
           }
+          // Identical idless calls in different turns need their recorded history anchor.
+          if (!proof) proof = historicalToolProof(db, parts, calls);
         }
         const tools = matchDurableToolTurn(proof, calls);
         if (tools) {

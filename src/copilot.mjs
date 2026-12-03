@@ -167,6 +167,7 @@ export async function fetchCopilotUpstream(
     onBodySent,
     requireUnsent = false,
     observeStream = false,
+    retryUnconfirmedInference = false,
   } = {},
 ) {
   const retryCount = parseUpstreamRetries(retries);
@@ -175,17 +176,23 @@ export async function fetchCopilotUpstream(
   const signal = init.signal;
   const target = upstreamTarget(url);
   const totalStart = Date.now();
+  // This opt-in is for generation with client-executed tools, before any response is returned.
+  const retryInference = retryUnconfirmedInference === true && method === "POST"
+    && typeof init.body === "string" && /\/chat\/completions$/.test(new URL(url).pathname);
+  if (retryInference) init = { ...init, redirect: "error" };
   const managedNetwork = fetchImpl === fetch && method === "POST" && /^https:\/\//i.test(String(url))
     && (requireUnsent || /\/(?:chat\/completions|responses(?:\/compact)?)$/.test(target));
   const transport = managedNetwork ? (await import("./copilot-network.mjs")).fetchCopilotNetwork : fetchImpl;
+  let unconfirmedError;
 
   for (let attempt = 0; ; attempt += 1) {
+    let responseReceived = false;
     const attemptStart = Date.now();
     debugLog(`upstream ${method} ${target} attempt=${attempt + 1}/${retryCount + 1}`);
     try {
       const observedPost = observeBodyWrite && method === "POST" && fetchImpl === fetch;
       const observe = observedPost ? observeUpstreamBodyWrite(init.headers?.["X-Request-Id"]) : undefined;
-      const releaseInput = observedPost && (retryCount === 0 || managedNetwork) && typeof onBodySent === "function";
+      const releaseInput = observedPost && !retryInference && (retryCount === 0 || managedNetwork) && typeof onBodySent === "function";
       const report = releaseInput ? (kind, value) => {
         if (observe) observe(kind, value);
         if (kind === "sent" && !signal?.aborted) {
@@ -202,6 +209,8 @@ export async function fetchCopilotUpstream(
       });
       const resp = await (managedNetwork ? transport(url, { ...init, onBodySent: reportBodySent })
         : report ? fetchWithBodyWriteTiming(url, init, report) : transport(url, init));
+      responseReceived = true;
+      if (retryInference && observedPost && typeof onBodySent === "function") { delete init.body; onBodySent(); }
       debugLog(`upstream ${method} ${target} status=${resp.status} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
       if (attempt < retryCount && isRetryableUpstreamStatus(resp.status, method)) {
         await discardBoundedResponseBody(resp);
@@ -213,11 +222,20 @@ export async function fetchCopilotUpstream(
       return resp;
     } catch (e) {
       debugLog(`upstream ${method} ${target} error=${describeUpstreamError(e)} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
-      if (attempt >= retryCount || (requireUnsent || managedNetwork) && !upstreamProvenNotSent(e) || !isRetryableUpstreamError(e, { signal, method })) throw e;
+      if (retryInference && !upstreamProvenNotSent(e)) unconfirmedError ||= e;
+      const transientInferenceReset = retryInference && !responseReceived && !isAbortError(e, signal)
+        && ["ECONNRESET", "EPIPE", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT"].includes(upstreamErrorCode(e));
+      const retryableUnsent = (!(requireUnsent || managedNetwork) || upstreamProvenNotSent(e))
+        && isRetryableUpstreamError(e, { signal, method });
+      if (retryInference && responseReceived || attempt >= retryCount || !transientInferenceReset
+        && !retryableUnsent) {
+        // A later connect failure cannot prove that all previous attempts were unsent.
+        throw upstreamProvenNotSent(e) && unconfirmedError ? unconfirmedError : e;
+      }
       const delay = upstreamRetryDelay(attempt, baseDelay);
       console.warn(status("warn", `upstream ${target} ${describeUpstreamError(e)}; retry ${attempt + 1}/${retryCount} in ${delay}ms`));
       await sleep(delay, { signal });
-      if (managedNetwork || requireUnsent) markUpstreamStarted(observeStream);
+      if (managedNetwork || requireUnsent || retryInference) markUpstreamStarted(observeStream);
     }
   }
 }

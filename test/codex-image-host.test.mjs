@@ -7,6 +7,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { execFileSync } from "node:child_process";
 import { addImageHostTool, createImageHostBridge, imageHostBaseUrl, runCodexImageHost } from "../src/codex-image-host.mjs";
 import { prepareImageHostLaunch } from "../src/codex-image-host-launch.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
@@ -81,6 +82,26 @@ test("launch files contain only executable paths and keep custom Codex routes", 
   assert.match(source, /'\/node path\/node'/);assert.match(source, /http:\/\/127\.0\.0\.1:2026\/v1/);assert.doesNotMatch(source, /auth\.json|token|ephemeral/);
   await assert.rejects(() => prepareImageHostLaunch({ ...options, env: { CODEX_CLI_PATH: "/user/custom-codex" } }), /custom Codex/);
   assert.equal((await prepareImageHostLaunch({ ...options, env: { CCDX_AUTO_LAUNCH: "0" } })).env.CODEX_CLI_PATH, launch.env.CODEX_CLI_PATH, "Explicit preparation is independent of automatic App launch");
+});
+
+test("the supervised launcher survives deleting a worker snapshot or the optional host entry", async t => {
+  if (process.platform !== "darwin") return t.skip("macOS App wrapper");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-stable-launch-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const app = path.join(root, "ChatGPT.app");
+  const codex = path.join(app, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+  const entry = path.join(root, "installed/bin/codex-image-host.mjs");
+  const worker = path.join(root, "runtime/current-old");
+  await Promise.all([path.dirname(codex), path.dirname(entry), worker].map(folder => fs.mkdir(folder,{recursive:true})));
+  await fs.writeFile(codex, '#!/bin/sh\nprintf "native:%s\\n" "$1"\n', {mode:0o700});
+  await fs.writeFile(entry, 'console.log("stable:"+process.argv.at(-1));\n');
+  const env = { CCDX_SUPERVISED_SERVICE:"1", CCDX_SUPERVISED_IMAGE_HOST_ENTRY:entry };
+  const launch = await prepareImageHostLaunch({env,home:root,discoverApp:async()=>({app}),
+    exec:async()=>({stdout:"codex-cli 0.166.0"})});
+  await fs.rm(worker,{recursive:true});
+  assert.equal(execFileSync(launch.env.CODEX_CLI_PATH,["fixture"],{encoding:"utf8"}).trim(),"stable:fixture");
+  await fs.rm(entry);
+  assert.equal(execFileSync(launch.env.CODEX_CLI_PATH,["fixture"],{encoding:"utf8"}).trim(),"native:fixture");
 });
 
 test("stdio pass-through preserves credential frames and stops reading when Codex exits", async t => {

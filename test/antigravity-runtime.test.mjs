@@ -521,10 +521,10 @@ test("signed text from a synced Code Assist history resumes only on its recorded
   }},antigravityOptions:{readToken:()=>token}};
   const model="ccdx-copilot-gemini-4-carbon-high";
   const send=(contents,root="fixture-synced",requested=model)=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",
-    headers:{host:"127.0.0.1:2026"},body:{model:requested,requestType:"agent",request:{labels:{root_cascade_id:root},contents}}});
+    headers:{host:"127.0.0.1:2026",authorization:"Bearer synthetic-google"},body:{model:requested,requestType:"agent",request:{labels:{root_cascade_id:root},contents}}});
   const user=text=>({role:"user",parts:[{text}]});
   const initial=user("start fixture");
-  assert.equal((await send([initial])).status,200);
+  assert.equal((await send([initial,{role:"model",parts:[{text:"existing unsigned answer"}]},user("continue legacy")])).status,200);
   const synced=[initial,{role:"model",parts:[{text:"fixture answer",thoughtSignature:"fixture-sync-signature"},
     {thought_signature:"fixture-meta"}]},user("continue fixture")];
   const accepted=await send(synced);
@@ -544,6 +544,34 @@ test("signed text from a synced Code Assist history resumes only on its recorded
   token="different-synthetic-account";
   assert.equal((await send(synced)).status,400);
   assert.equal(calls.length,2);
+});
+test("new Copilot Code Assist tool history survives runtime replacement and blocks a submitted result replay",async t=>{
+  const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
+  const sent=[];
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{async chatCompletions(value,dispatch){
+    await dispatch.onUpstreamStart();sent.push(value);
+    const choice=sent.length===1?{delta:{tool_calls:[{index:0,id:"issued-fixture",type:"function",
+      function:{name:"read_file",arguments:'{"path":"fixture-note"}'}}]},finish_reason:"tool_calls"}:
+      {delta:{content:"confirmed after restart"},finish_reason:"stop"};
+    return new Response('data: '+JSON.stringify({choices:[choice]})+'\n\ndata: [DONE]\n\n');
+  }},antigravityOptions:{readToken:()=>"synthetic-durable-code-assist"}};
+  const send=contents=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",
+    headers:{host:"127.0.0.1:2026",authorization:"Bearer synthetic-google"},body:{model:"ccdx-copilot-gemini-4-carbon-high",requestType:"agent",request:{
+      labels:{root_cascade_id:"fixture-new-durable-code-assist"},tools:[{functionDeclarations:[{name:"read_file"}]}],contents}}});
+  const user={role:"user",parts:[{text:"fixture start"}]};
+  const receipt=[user,{role:"model",parts:[{functionCall:{name:"read_file",args:{path:"fixture-note"}},thoughtSignature:"client-added"}]},
+    {role:"user",parts:[{functionResponse:{name:"read_file",response:{value:"confirmed"}}}]}];
+  const first=await send([user]);
+  assert.equal(first.status,200,first.text);assert.match(first.text,/issued-fixture/);
+  const next=await send(receipt);
+  assert.equal(next.status,200,next.text);assert.match(next.text,/confirmed after restart/);
+  assert.deepEqual(sent.at(-1).messages.filter(item=>item.role==="tool").map(item=>item.tool_call_id),["issued-fixture"]);
+  assert.equal((await send(receipt)).status,409);
+  const changed=structuredClone(receipt);
+  changed.at(-1).parts[0].functionResponse.response.value="forged";
+  changed.push({role:"model",parts:[{text:"confirmed after restart"}]}, {role:"user",parts:[{text:"next turn"}]});
+  assert.equal((await send(changed)).status,409);
+  assert.equal(sent.length,2);
 });
 test("switching a Copilot conversation to Google explains how to continue on its original model",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");

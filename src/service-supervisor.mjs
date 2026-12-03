@@ -133,7 +133,8 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
  retain=retainCurrentRuntime,verify=verifyNightlyRuntime,timers={setInterval,clearInterval}}={}) {
  let current=retain(environment),version=JSON.parse(fs.readFileSync(path.join(current.target,'package.json'))).version;
  let stopping=false,worker,pendingWorker,timer,scheduler,manualFlight=null,manualController=null,requestManualUpdate;const retired=new Set();
- const start=(target,options={})=>pendingWorker=launch(target,{args,env,...options,onPreference:enabled=>{if(!enabled)scheduler?.cancel();},onManualUpdate:()=>{void requestManualUpdate?.();}});
+ const imageHostEntry=path.join(environment.target,'bin/codex-image-host.mjs');
+ const start=(target,options={})=>pendingWorker=launch(target,{args,env:{...env,CCDX_SUPERVISED_IMAGE_HOST_ENTRY:imageHostEntry},...options,onPreference:enabled=>{if(!enabled)scheduler?.cancel();},onManualUpdate:()=>{void requestManualUpdate?.();}});
  const stop=()=>{if(stopping)return;stopping=true;timers.clearInterval(timer);scheduler?.cancel();manualController?.abort();void worker?.stop().catch(()=>{});if(pendingWorker!==worker)void pendingWorker?.stop().catch(()=>{});for(const item of retired)void item.worker.stop().catch(()=>{});};
  processObj.once('SIGINT',stop);processObj.once('SIGTERM',stop);
  try{

@@ -621,7 +621,7 @@ export function createAntigravityContinuation(store) {
         }) : chat.messages;
         return { ...chat, messages: restoreAntigravityToolIds(messages, sourceIds) };
       },
-      begin(chat, claim, { atDispatch = false, requestId } = {}) {
+      begin(chat, claim, { atDispatch = false, requestId, codeAssist = false } = {}) {
         const results = new Map(), waitingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
         const hasNewUserInput = isAntigravityUserInput(contents.at(-1));
         let trailing = true;
@@ -735,6 +735,7 @@ export function createAntigravityContinuation(store) {
             ...(dispatchIdentity ? { awaitingHeaders: trackResponseHeaders, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
           if (receiptTail) put("attempt-index", receiptTail, "verified", { id });
           db.bindAliases(aliases);
+          if (codeAssist && !db.get("surface", "code-assist")) db.put("surface", "code-assist", "verified", {});
           for (const result of submitted) put("submitted", result.id, "sent", { digest: result.digest });
           reversible = previousRows;
         });

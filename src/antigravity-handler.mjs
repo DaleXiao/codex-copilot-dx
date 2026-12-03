@@ -8,7 +8,7 @@ import {antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsa
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
 import {createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
-import {appendsAntigravityUserMessage,createAntigravityContinuation,isAntigravitySourceRejection,prepareAntigravityCopilotHistory} from "./antigravity-continuation.mjs";
+import {appendsAntigravityUserMessage,createAntigravityContinuation,isAntigravitySourceRejection,isAntigravityUserInput,prepareAntigravityCopilotHistory} from "./antigravity-continuation.mjs";
 import {antigravityReconnectKey, antigravityReconnectBusy, createAntigravityHeaderReconnect} from "./antigravity-header-reconnect.mjs";
 import {createSseKeepalive} from "./sse-keepalive.mjs";
 import {copilotGatewayHistory} from "./antigravity-history.mjs";
@@ -625,15 +625,23 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const stream=method==="streamGenerateContent";usageModel=target.model;usageMode=stream?"sse":"json";usageProvider="github";
       if(gateway&&!Array.isArray(request.contents))throw httpError("Invalid Antigravity conversation history",400);
       const gatewaySession=gatewayIds?.[0];
-      const gatewayProfile=gatewaySession&&sourceProfile?.("github");
+      const signedInCodeAssist=!gateway&&/^Bearer \S+$/i.test(req.headers.authorization||"");
+      const newCodeAssist=signedInCodeAssist&&Array.isArray(request.contents)&&request.contents.length===1&&isAntigravityUserInput(request.contents[0]);
+      const codeAssistIds=signedInCodeAssist&&hasConversation&&body.requestType==="agent"&&!compacting&&
+        (newCodeAssist||continuationStore?.exists?.())?gatewayConversationIds(request).filter(id=>id.startsWith("cascade:")):[];
+      const journalIds=gatewayIds?.length?gatewayIds:codeAssistIds;
+      const gatewayProfile=journalIds.length&&sourceProfile?.("github");
       const ownerInfo=gatewayProfile&&continuation?continuationIdentity():null;
       const owner=ownerInfo?ownerInfo.owner:gatewayProfile;
       const ownsCopilotTurn=()=>{
         const current=continuationIdentity();
         return current.owner===owner||current.previousOwner===owner;
       };
-      const identity=owner&&continuationStore?.conversation(owner,target.id,gatewayIds,ownerInfo?.previousOwner);
-      const batchScope=identity?.scope||(owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null);
+      const identity=owner&&continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner);
+      const codeAssistJournal=Boolean(codeAssistIds.length&&identity&&(newCodeAssist||
+        continuationStore.view(identity.scope,owner,db=>db.get("surface","code-assist")?.state==="verified")));
+      const batchScope=codeAssistJournal?identity.scope:gatewaySession&&
+        (identity?.scope||(owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null));
       const allowInterruption = body.requestType==="agent"&&!compacting;
       const reconnectable=handoff&&allowInterruption&&batchScope;
       if(reconnectable&&!stream)preparedHistory=prepareAntigravityCopilotHistory(request.contents);
@@ -689,7 +697,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       let proofProfile;
       const opaqueTurns = new Map();
       const opaqueKey = ids => JSON.stringify(ids.sort());
-      const acceptSignedToolTurn=!gateway&&canIdentifyToolTurn&&sourceProfile&&opaqueReasoning.hasToolTurns()?parts=>{
+      const acceptSignedToolTurn=!gateway&&!codeAssistJournal&&canIdentifyToolTurn&&sourceProfile&&opaqueReasoning.hasToolTurns()?parts=>{
         proofProfile??=sourceProfile("github");
         if(!proofProfile)return null;
         const calls=parts.flatMap(part=>part?.functionCall?[part.functionCall]:[]);
@@ -701,7 +709,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }
         return matched;
       }:undefined;
-      const verifyGatewayTools=gateway?parts=>{
+      const verifyGatewayTools=gateway||codeAssistJournal?parts=>{
         const verifiedBatch=verifies?.(parts)===true;
         return continued?.verifyTools?.(parts,verifiedBatch)||verifiedBatch;
       }:undefined;
@@ -758,7 +766,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           if(signedTextProfile&&sourceProfile?.("github")!==signedTextProfile)throw httpError("The Copilot account changed during Antigravity continuation",409);
           if(continued?.begin&&!dispatchStarted){
             if(!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
-            if(continued.begin(converted.chat,claim,{atDispatch:true,requestId:reconnectIdentity?.requestId}))counts.gateway_tool_idless_batches++;
+            if(continued.begin(converted.chat,claim,{atDispatch:true,requestId:reconnectIdentity?.requestId,codeAssist:codeAssistJournal}))counts.gateway_tool_idless_batches++;
             dispatchStarted=true;
           }
           if(reconnectKey)handoff.dispatched();
@@ -895,7 +903,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const candidate=chunk.response?.candidates?.[0];
         for(const part of candidate?.content?.parts||[]){
           if(part.functionCall){
-            if(!gateway)markFirstOutput("delta");
+            if(!gateway&&!continued)markFirstOutput("delta");
             const tail=text.finish();if(tail)await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:tail}]}}]}});
             Object.assign(part,session.restoreToolValue(part));
             if((scope||gateway)&&(!emittedCalls||emittedCalls.length<=256))(emittedCalls||=[]).push(part.functionCall);
@@ -905,7 +913,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             if(part.text)markFirstOutput("delta");
           }
         }
-        if(gateway&&candidate?.content?.parts?.some(part=>part.functionCall)){gatewayToolChunks.push(chunk);continue}
+        if((gateway||continued)&&candidate?.content?.parts?.some(part=>part.functionCall)){gatewayToolChunks.push(chunk);continue}
         if(candidate?.finishReason){
           const tail=text.finish();if(tail)await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:tail}]}}]}});
           if(gatewayToolChunks.length){gatewayTerminal=chunk;continue}
@@ -923,7 +931,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         // An unscoped turn that sent no reply can still report why no tools
         // were issued. After text delivery, a clean EOF can look like success.
         if(continuation&&!batchScope&&!deliveredContent)interruptedGatewayStream=false;
-        const serial=hasRepeatedToolName(emittedCalls);
+        const serial=Boolean(gateway)&&hasRepeatedToolName(emittedCalls);
         finishContinuation(emittedCalls,opaque,serial);
         if(serial)gatewayToolChunks.length=1;
         const terminal=gatewayTerminal.response.candidates[0].finishReason;

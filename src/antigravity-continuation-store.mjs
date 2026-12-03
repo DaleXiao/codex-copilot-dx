@@ -225,6 +225,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   }
 
   return {
+    exists() { return fs.existsSync(file); },
     fingerprint(label, value) { return guarded(() => hash(label, value)); },
     conversation(owner, model, ids, previousOwner) {
       return guarded(() => {

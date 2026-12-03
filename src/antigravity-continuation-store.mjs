@@ -26,7 +26,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, findRecord, findAlias, insertAlias, accountLinks, closed = false, prunedAt = null;
+  let db, key, findRecord, findAlias, insertAlias, accountLinks, recoveryQuery, closed = false, prunedAt = null;
   const recordQueries = new Map();
   const recentProofs = new Map();
 
@@ -98,6 +98,10 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       findAlias = handle.prepare("SELECT scope, conversation FROM aliases WHERE id=?");
       insertAlias = handle.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)");
       accountLinks = handle.prepare("SELECT credential, body FROM account_links WHERE owner=?");
+      // Node 22 iterators need their statement to stay reachable until the read ends.
+      recoveryQuery = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+        WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+        ORDER BY records.rowid DESC`);
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -278,10 +282,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
         const recoveries = [];
-        const rows = db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
-          WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
-          ORDER BY records.rowid DESC`).iterate(ownerId(owner));
-        for (const row of rows) {
+        for (const row of recoveryQuery.iterate(ownerId(owner))) {
           const record = read(row);
           if (!visible(record)) continue;
           recoveries.push({ record, scope: row.scope, kind: row.kind });
@@ -304,6 +305,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
       }));
     },
-    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = accountLinks = undefined;recordQueries.clear();recentProofs.clear(); },
+    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = accountLinks = recoveryQuery = undefined;recordQueries.clear();recentProofs.clear(); },
   };
 }

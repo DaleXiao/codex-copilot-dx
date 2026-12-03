@@ -567,9 +567,11 @@ test("new Copilot Code Assist tool history survives runtime replacement and bloc
   const next=await send(receipt);
   assert.equal(next.status,200,next.text);assert.match(next.text,/confirmed after restart/);
   assert.deepEqual(sent.at(-1).messages.filter(item=>item.role==="tool").map(item=>item.tool_call_id),["issued-fixture"]);
-  const journal=new DatabaseSync(path.join(path.dirname(f.file),"antigravity-continuation.sqlite"),{readOnly:true});
-  t.after(()=>journal.close());
-  const journalRecords=()=>journal.prepare("SELECT * FROM records ORDER BY rowid").all();
+  const journalRecords=()=>{
+    const journal=new DatabaseSync(path.join(path.dirname(f.file),"antigravity-continuation.sqlite"),{readOnly:true});
+    try{return journal.prepare("SELECT * FROM records ORDER BY rowid").all();}
+    finally{journal.close();}
+  };
   const beforeCompaction=journalRecords();
   assert.ok(beforeCompaction.length);
   const compacted=await send([...receipt,{role:"model",parts:[{text:"confirmed after restart"}]},user],"summarization");

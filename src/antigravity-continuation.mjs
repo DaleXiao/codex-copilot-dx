@@ -270,7 +270,7 @@ export function createAntigravityContinuation(store) {
     };
   }
 
-  function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity, { trackResponseHeaders = true, history, previousDispatchKey } = {}) {
+  function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity, { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false } = {}) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
     const { contents, boundaries, digest } = history ?? prepareAntigravityCopilotHistory(raw);
@@ -285,6 +285,7 @@ export function createAntigravityContinuation(store) {
     const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = attempts => attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
     const { existing, waiting, rewrites, batch, refused, refusedKey } = store.view(scope, owner, db => {
+      if (inspectOnly) return { rewrites: db.list("rewrite") };
       const attempts = db.getMany("attempt", attemptKeys);
       const current = attempts.get(id);
       const refused = sourceRejection(current, "Copilot", dispatchIdentity) ||
@@ -570,7 +571,7 @@ export function createAntigravityContinuation(store) {
       finished = true;reversible = null;
     }
 
-    return {
+    const prepared = {
       id, request: value, recovering, verifyTools, turn: { count: checkpoint, digest },
       legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
       anchor: { start: value.contents.length, prefix: value.contents === contents ? digest : historyDigest(value.contents),
@@ -817,6 +818,26 @@ export function createAntigravityContinuation(store) {
         store.change(scope, owner, db => {
           const entry = db.get("attempt", id);
           if (entry?.state === "sent") db.put("attempt", id, "unknown", entry.value);
+        });
+      },
+    };
+    if (!inspectOnly) return prepared;
+    return {
+      request: value, verifyTools, restoreSettledHistory: prepared.restoreSettledHistory, attachReasoning: prepared.attachReasoning,
+      verifyReceipts(chat) {
+        const receipts = chat.messages.filter(message => message.role === "tool");
+        if (!receipts.length) return;
+        const keys = receipts.map(message => index("submitted-call", message.tool_call_id));
+        store.view(scope, owner, db => {
+          const submitted = db.getMany("submitted", keys);
+          if (new Set(keys).size !== keys.length) throw continuationError("tool_result_conflict", "Antigravity reported the same tool result more than once in its history.");
+          for (const [position, message] of receipts.entries()) {
+            const receipt = submitted.get(keys[position]);
+            if (!verifiedCalls.has(message.tool_call_id) || receipt?.state !== "sent")
+              throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
+            if (receipt.value.digest !== index("tool-result", canonical(parseAntigravityJSON(message.content))))
+              throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
+          }
         });
       },
     };

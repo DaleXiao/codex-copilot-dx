@@ -143,7 +143,7 @@ The standalone gateway converts Gemini history to the Copilot Chat format before
 
 In Google sign-in mode, synced Copilot text history can continue with the same recorded GitHub account and Copilot model. CCDX checks the conversation binding and keeps the original tool-call verification rules.
 
-New Copilot conversations in Google sign-in mode persist their issued tools and submitted results. The same account and model can use those records after a CCDX restart, with the original replay guard. Older conversations keep the verification evidence already available to them.
+New Copilot conversations in Google sign-in mode persist their issued tools and submitted results. The same account and model can use those records after a CCDX restart, with the original replay guard. Automatic checkpoints and summaries read those records without issuing tools or resubmitting results. Older conversations keep the verification evidence already available to them.
 
 After canceling a turn or losing the stream, send a new message in the original Antigravity conversation. If CCDX can match its confirmed history, it keeps confirmed results and continues with tools disabled for the first reply. Retrying the interrupted request is blocked to prevent duplicate work. If the error shows a recovery code, open **CCDX WebUI → Antigravity → Interrupted conversations**, select **Continue from confirmed progress** for that code, then send a new message in the original conversation. If CCDX cannot match the history, start a new conversation.
 

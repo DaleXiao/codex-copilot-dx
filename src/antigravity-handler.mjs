@@ -626,8 +626,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(gateway&&!Array.isArray(request.contents))throw httpError("Invalid Antigravity conversation history",400);
       const gatewaySession=gatewayIds?.[0];
       const signedInCodeAssist=!gateway&&/^Bearer \S+$/i.test(req.headers.authorization||"");
-      const newCodeAssist=signedInCodeAssist&&Array.isArray(request.contents)&&request.contents.length===1&&isAntigravityUserInput(request.contents[0]);
-      const codeAssistIds=signedInCodeAssist&&hasConversation&&body.requestType==="agent"&&!compacting&&
+      const codeAssistCompaction=signedInCodeAssist&&compacting&&compactBinding?.source==="github"&&compactBinding.model===target.id;
+      const newCodeAssist=signedInCodeAssist&&body.requestType==="agent"&&Array.isArray(request.contents)&&request.contents.length===1&&isAntigravityUserInput(request.contents[0]);
+      const codeAssistIds=signedInCodeAssist&&hasConversation&&(body.requestType==="agent"||codeAssistCompaction)&&
         (newCodeAssist||continuationStore?.exists?.())?gatewayConversationIds(request).filter(id=>id.startsWith("cascade:")):[];
       const journalIds=gatewayIds?.length?gatewayIds:codeAssistIds;
       const gatewayProfile=journalIds.length&&sourceProfile?.("github");
@@ -640,7 +641,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const identity=owner&&continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner);
       const codeAssistJournal=Boolean(codeAssistIds.length&&identity&&(newCodeAssist||
         continuationStore.view(identity.scope,owner,db=>db.get("surface","code-assist")?.state==="verified")));
-      const batchScope=codeAssistJournal?identity.scope:gatewaySession&&
+      const batchScope=codeAssistJournal&&!codeAssistCompaction?identity.scope:gatewaySession&&
         (identity?.scope||(owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null));
       const allowInterruption = body.requestType==="agent"&&!compacting;
       const reconnectable=handoff&&allowInterruption&&batchScope;
@@ -657,8 +658,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey,
         {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey});
       preparedHistory=null;
-      if(continued){request=continued.request;continued.request=null;}
+      const inspection=codeAssistJournal&&codeAssistCompaction&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,{inspectOnly:true});
+      const toolHistory=continued||inspection;
+      if(toolHistory){request=toolHistory.request;toolHistory.request=null;}
       else if(gateway&&Array.isArray(request.contents))request={...request,contents:copilotGatewayHistory(request.contents).contents};
+      if(codeAssistCompaction)request={...request,tools:[],toolConfig:{functionCallingConfig:{mode:"NONE"}}};
       let batch=toolBatches.resume(gateway?.launch,batchScope,request,continued&&owner,continued?.recovering,continued?.legacyHistory,
         allowInterruption);
       if(batch.interruption){
@@ -689,11 +693,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }
         return;
       }
-      request=continued?.restoreSettledHistory?.(batch.request)||batch.request;
+      request=toolHistory?.restoreSettledHistory?.(batch.request)||batch.request;
       const {verifies,attachReasoning,claim}=batch;
       batch=null;
       const conversation=gatewaySession||request.labels?.root_cascade_id||request.labels?.cascade_id;
-      const canIdentifyToolTurn=body.requestType==="agent"&&typeof conversation==="string"&&conversation.length>0&&(gatewaySession||conversation.length<=160);
+      const canIdentifyToolTurn=(body.requestType==="agent"||codeAssistCompaction)&&typeof conversation==="string"&&conversation.length>0&&(gatewaySession||conversation.length<=160);
       let proofProfile;
       const opaqueTurns = new Map();
       const opaqueKey = ids => JSON.stringify(ids.sort());
@@ -711,7 +715,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }:undefined;
       const verifyGatewayTools=gateway||codeAssistJournal?parts=>{
         const verifiedBatch=verifies?.(parts)===true;
-        return continued?.verifyTools?.(parts,verifiedBatch)||verifiedBatch;
+        return toolHistory?.verifyTools?.(parts,verifiedBatch)||verifiedBatch;
       }:undefined;
       const chatOptions={model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
         stream,acceptSignedToolTurn,verifyGatewayTools};
@@ -723,6 +727,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!signedTextProfile)throw error;
         converted=antigravityToChat(request,{...chatOptions,acceptBoundSignedText:true});
       }
+      inspection?.verifyReceipts?.(converted.chat);
       if(continued?.recovering)converted.chat.messages.unshift({
         role:"system",content:continued.recovering.toolMayHaveRun===false
           ?"Continue from the confirmed history and answer the user's new message."
@@ -732,7 +737,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         ?await checkSource("github"):undefined;
       const verifiedProfile=profile||(gatewaySession&&sourceProfile?.("github"));
       if(proofProfile&&proofProfile!==verifiedProfile||signedTextProfile&&signedTextProfile!==verifiedProfile
-        ||batchScope&&gatewayProfile!==verifiedProfile||continued&&!ownsCopilotTurn())
+        ||(batchScope||inspection)&&gatewayProfile!==verifiedProfile||toolHistory&&!ownsCopilotTurn())
         throw httpError("The Copilot account changed during Antigravity continuation",409);
       if(body.requestType==="agent"&&(!gateway||hasConversation))commitBinding=prepareConversationBinding(
         body.model===target.id?body:{...body,model:target.id},"github",profile,startedAt);
@@ -742,7 +747,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const chatCompletions=(input,options)=>{
         const restored=attachReasoning?.(input)??input;
         const approved=ids=>opaqueTurns.get(opaqueKey(ids))===true;
-        return client.chatCompletions(continued?continued.attachReasoning(restored):scope?opaqueReasoning.attach(scope,restored,approved):restored,options);
+        return client.chatCompletions(toolHistory?toolHistory.attachReasoning(restored):scope?opaqueReasoning.attach(scope,restored,approved):restored,options);
       };
       const finishContinuation=(calls,opaque,serial)=>{
         if(gateway&&continuation&&!batchScope&&calls.length)
@@ -763,7 +768,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         ...(compacting?{}:{onBodySent:releaseInput}),
         onUpstreamStart:()=>bindAndDispatch("github",profile,()=>{
           abort.signal.throwIfAborted();
-          if(signedTextProfile&&sourceProfile?.("github")!==signedTextProfile)throw httpError("The Copilot account changed during Antigravity continuation",409);
+          if((signedTextProfile||codeAssistCompaction)&&sourceProfile?.("github")!==verifiedProfile||inspection&&!ownsCopilotTurn())
+            throw httpError("The Copilot account changed during Antigravity continuation",409);
           if(continued?.begin&&!dispatchStarted){
             if(!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
             if(continued.begin(converted.chat,claim,{atDispatch:true,requestId:reconnectIdentity?.requestId,codeAssist:codeAssistJournal}))counts.gateway_tool_idless_batches++;

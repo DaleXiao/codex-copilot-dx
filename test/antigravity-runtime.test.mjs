@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {request as httpsRequest} from "node:https";
 import {Readable} from "node:stream";
+import {DatabaseSync} from "node:sqlite";
 import {createAntigravityRuntime} from "../src/antigravity-runtime.mjs";
 import {mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {writeGithubTokenMetadata} from "../src/auth-credentials.mjs";
@@ -555,8 +556,8 @@ test("new Copilot Code Assist tool history survives runtime replacement and bloc
       {delta:{content:"confirmed after restart"},finish_reason:"stop"};
     return new Response('data: '+JSON.stringify({choices:[choice]})+'\n\ndata: [DONE]\n\n');
   }},antigravityOptions:{readToken:()=>"synthetic-durable-code-assist"}};
-  const send=contents=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",
-    headers:{host:"127.0.0.1:2026",authorization:"Bearer synthetic-google"},body:{model:"ccdx-copilot-gemini-4-carbon-high",requestType:"agent",request:{
+  const send=(contents,requestType="agent")=>invokeAdapter(options,{url:"/antigravity/v1internal:streamGenerateContent",
+    headers:{host:"127.0.0.1:2026",authorization:"Bearer synthetic-google"},body:{model:requestType==="agent"?"ccdx-copilot-gemini-4-carbon-high":"discovery-model",requestType,request:{
       labels:{root_cascade_id:"fixture-new-durable-code-assist"},tools:[{functionDeclarations:[{name:"read_file"}]}],contents}}});
   const user={role:"user",parts:[{text:"fixture start"}]};
   const receipt=[user,{role:"model",parts:[{functionCall:{name:"read_file",args:{path:"fixture-note"}},thoughtSignature:"client-added"}]},
@@ -566,11 +567,52 @@ test("new Copilot Code Assist tool history survives runtime replacement and bloc
   const next=await send(receipt);
   assert.equal(next.status,200,next.text);assert.match(next.text,/confirmed after restart/);
   assert.deepEqual(sent.at(-1).messages.filter(item=>item.role==="tool").map(item=>item.tool_call_id),["issued-fixture"]);
+  const journal=new DatabaseSync(path.join(path.dirname(f.file),"antigravity-continuation.sqlite"),{readOnly:true});
+  t.after(()=>journal.close());
+  const journalRecords=()=>journal.prepare("SELECT * FROM records ORDER BY rowid").all();
+  const beforeCompaction=journalRecords();
+  assert.ok(beforeCompaction.length);
+  const compacted=await send([...receipt,{role:"model",parts:[{text:"confirmed after restart"}]},user],"summarization");
+  assert.equal(compacted.status,200,compacted.text);
+  assert.deepEqual(sent.at(-1).messages.filter(item=>item.role==="tool").map(item=>item.tool_call_id),["issued-fixture"]);
+  assert.equal(sent.at(-1).reasoning_effort,"high");
+  assert.equal(sent.at(-1).tools,undefined);
   assert.equal((await send(receipt)).status,409);
   const changed=structuredClone(receipt);
   changed.at(-1).parts[0].functionResponse.response.value="forged";
   changed.push({role:"model",parts:[{text:"confirmed after restart"}]}, {role:"user",parts:[{text:"next turn"}]});
+  assert.equal((await send(changed,"checkpoint")).status,409);
   assert.equal((await send(changed)).status,409);
+  assert.deepEqual(journalRecords(),beforeCompaction);
+  assert.equal(sent.length,3);
+});
+test("a same-process Code Assist checkpoint uses a verified legacy tool in the pinned conversation",async t=>{
+  const f=fixture(t),sent=[];
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",client:{async chatCompletions(value,dispatch){
+    await dispatch.onUpstreamStart();sent.push(value);
+    const choice=sent.length===1?{message:{tool_calls:[{id:"legacy-issue",type:"function",function:{name:"read_file",arguments:"{}"}}]},finish_reason:"tool_calls"}:
+      {message:{content:"compacted"},finish_reason:"stop"};
+    return Response.json({choices:[choice]});
+  }}});
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  const model="ccdx-copilot-gemini-4-carbon-high", user={role:"user",parts:[{text:"fixture"}]};
+  const send=(contents,requestType="agent",root="fixture-legacy")=>{
+    const req=Readable.from([JSON.stringify({model:requestType==="agent"?model:"discovery-model",requestType,request:{
+      labels:{root_cascade_id:root},tools:[{functionDeclarations:[{name:"read_file"}]}],contents}})]);
+    Object.assign(req,{method:"POST",url:"/antigravity/v1internal:generateContent",socket:{remoteAddress:"127.0.0.1"},
+      headers:{host:"127.0.0.1:2026","content-type":"application/json",...(requestType==="agent"?{}:{authorization:"Bearer fixture-google"})}});
+    return invokeAdapterRequest({},req,runtime.handle);
+  };
+  assert.equal((await send([user])).status,200);
+  const history=[user,{role:"model",parts:[{thoughtSignature:"client-added",functionCall:{name:"read_file",args:{}}}]},
+    {role:"user",parts:[{functionResponse:{name:"read_file",response:{value:"confirmed"}}}]},user];
+  const valid=await send(history,"checkpoint");
+  assert.equal(valid.status,200,valid.text);
+  assert.equal(sent[1].messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
+  assert.equal(sent[1].tools,undefined);
+  assert.equal((await send(history,"checkpoint","another-scope")).status,400);
+  history[1].parts[0].functionCall.args={changed:true};
+  assert.equal((await send(history,"checkpoint")).status,400);
   assert.equal(sent.length,2);
 });
 test("switching a Copilot conversation to Google explains how to continue on its original model",async t=>{

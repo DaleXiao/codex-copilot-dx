@@ -169,6 +169,12 @@ function durableRecoveryCut(contents, from, through) {
       next: historyDigest(contents.slice(through, through + 1)) } };
 }
 
+function recoveryInputStart(contents, from, end) {
+  // The App can split one user turn into the user's message and follow-up context.
+  while (end > from && isAntigravityUserInput(contents[end - 1])) end--;
+  return end;
+}
+
 function locateRecoveryCut(contents, cut, window) {
   const size = cut.through - cut.from;
   if (!window || size <= 0) return null;
@@ -449,7 +455,8 @@ export function createAntigravityContinuation(store) {
       boundary = compactedBoundary(contents, through, waiting.value, proof);
     }
     const userInterrupted = boundary !== undefined && through >= boundary && newUserInput;
-    const recoveryCut = from => durableRecoveryCut(contents, from, through);
+    const inputStart = userInterrupted ? recoveryInputStart(contents, boundary, through) : through;
+    const recoveryCut = from => durableRecoveryCut(contents, from, Math.max(from, inputStart));
     let recovering, value = legacy?.initial
       ? { ...request, contents, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } }
       : { ...request, contents };
@@ -457,7 +464,7 @@ export function createAntigravityContinuation(store) {
     const parallel = userInterrupted && (waiting?.state === "recovery" || waiting?.state === "tool_wait" && allowInterruption)
       && waiting.value.ids?.length && store.view(scope, owner, db => {
         if (db.get("batch", waiting.id)) return null;
-        return inspectParallelInterruption(contents, boundary, through, readToolProof(db, toolKey(waiting.value.ids)),
+        return inspectParallelInterruption(contents, boundary, inputStart, readToolProof(db, toolKey(waiting.value.ids)),
           { allowComplete: waiting.state === "recovery" });
       });
     if (parallel) {
@@ -661,7 +668,7 @@ export function createAntigravityContinuation(store) {
         const history = interruptionHistory.contents;
         const from = history.indexOf(fromItem), through = history.length - 1;
         if (from < 0 || from > through || !isAntigravityUserInput(history[through])) throw unresolved(waiting.id);
-        const cut = durableRecoveryCut(history, from, through);
+        const cut = durableRecoveryCut(history, from, recoveryInputStart(history, from, through));
         this.recovering = recovering = { ...decision, cut };
         return interruptionHistory.recoveryRequest(cut);
       },

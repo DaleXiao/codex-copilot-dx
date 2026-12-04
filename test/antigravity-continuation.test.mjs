@@ -136,10 +136,21 @@ test("an interrupted legacy recovery requires confirmation before another dispat
   const [interrupted] = engine.recoveryRows(owner, { legacyOnly: true });
   assert.equal(interrupted.id, first.id);
   engine.arm(owner, interrupted.id, { legacyOnly: true });
-  const resumed = prepare([...contents, user("explicit recovery after confirmation")]);
-  resumed.begin(antigravityToChat(resumed.request, { model: "fixture" }).chat, undefined, { atDispatch: true });
+  const pendingReply = modelText("unconfirmed reply from the interrupted request");
+  const recoveryInput = [user("explicit recovery after confirmation"), user("context appended by the App")];
+  const history = [...contents, pendingReply, ...recoveryInput];
+  const resumed = prepare(history);
+  assert.deepEqual(resumed.request.contents.slice(-2), recoveryInput);
+  assert.ok(!resumed.request.contents.some(item => item.parts[0]?.text === pendingReply.parts[0].text));
+  assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+  const { chat } = antigravityToChat(resumed.request, { model: "fixture" });
+  assert.deepEqual(chat.messages.slice(-2).map(item => item.content), recoveryInput.map(item => item.parts[0].text));
+  resumed.begin(chat, undefined, { atDispatch: true });
   resumed.finish([]);resumed.end();
-  const next = prepare([...contents, user("explicit recovery after confirmation"), modelText("confirmed"), user("use a new tool")]);
+  assert.throws(() => prepare(history), { code: "ccdx_antigravity_continuation_already_sent" });
+  const next = prepare([...history, modelText("confirmed"), user("use a new tool")]);
+  assert.deepEqual(next.request.contents.slice(-4, -2), recoveryInput);
+  assert.ok(!next.request.contents.some(item => item.parts[0]?.text === pendingReply.parts[0].text));
   assert.equal(next.request.toolConfig, undefined);
 });
 

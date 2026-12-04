@@ -56,3 +56,21 @@ test("a live launch can complete 26 batches and restore IDs and reasoning from i
   assert.equal(batches.resume(launch, scope, rewritten).request, rewritten);
   assert.equal(batches.resume(launch, scope, { contents }).request.contents[1].parts[0].functionCall.id, "call-0-0");
 });
+
+test("staging a large same-name tool batch above 64 KiB succeeds within the 2 MiB limit", () => {
+  const batches = createAntigravityToolBatches(), launch = {}, scope = "large-batch";
+  const initial = { contents: [{ role: "user", parts: [{ text: "write two large files" }] }] };
+  const largeText = "x".repeat(40 * 1024);
+  const calls = [
+    { id: "call-large-1", name: "write_file", args: { path: "a.tsx", content: largeText } },
+    { id: "call-large-2", name: "write_file", args: { path: "b.tsx", content: largeText } },
+  ];
+  const first = batches.stage(launch, scope, gatewayToolBatchAnchor(initial), calls);
+  assert.equal(first.id, "call-large-1");
+  const next = batches.resume(launch, scope, { contents: [
+    ...initial.contents,
+    { role: "model", parts: [{ functionCall: { name: "write_file", args: calls[0].args } }] },
+    { role: "user", parts: [{ functionResponse: { name: "write_file", response: { ok: true } } }] },
+  ] });
+  assert.equal(next.call.id, "call-large-2");
+});

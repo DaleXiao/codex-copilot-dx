@@ -371,7 +371,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(recovered.status,200,recovered.text);
   assert.match(recovered.text,/copilot stream/);
   const recoveredChat=calls.at(-1);
-  assert.equal(recoveredChat.tools,undefined);
+  assert.equal(recoveredChat.tool_choice,"none");
   assert.deepEqual(recoveredChat.messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one","tool-two"]);
   assert.doesNotMatch(JSON.stringify(recoveredChat),/accepted partial continuation|unsigned-data/);
   const afterRecovery={...recoveringInput,contents:[...recoveringInput.contents,
@@ -389,7 +389,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   ]};
   const checkpointReply=await request(toolRoute,{value:checkpoint});
   assert.equal(checkpointReply.status,200,checkpointReply.text);
-  assert.equal(calls.at(-1).tools,undefined);
+  assert.equal(calls.at(-1).tool_choice,"none");
   assert.deepEqual(calls.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one"]);
   assert.equal((await request(toolRoute,{value:pendingResult})).status,409);
 

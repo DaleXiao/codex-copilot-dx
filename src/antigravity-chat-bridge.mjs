@@ -269,7 +269,9 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
   if (!Array.isArray(tools) || reason === "tool_calls" && !tools.length || reason === "stop" && tools.length)
     throw invalid("Invalid upstream Chat tool completion", 502);
   const parts = [];
-  if (typeof message.reasoning_content === "string" && message.reasoning_content) parts.push({ text: message.reasoning_content, thought: true });
+  for (const key of ["reasoning_content", "reasoning_text"]) {
+    if (typeof message[key] === "string" && message[key]) parts.push({ text: message[key], thought: true });
+  }
   for (const { text, thought } of chatOutputParts(message.content)) parts.push({ text, ...(thought ? { thought: true } : {}) });
   // A truncated or filtered turn may have unfinished tool arguments. It did
   // not authorize a tool call, even if some of those arguments are parseable.
@@ -306,7 +308,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       opaque = next;
     }
     const parts = [];
-    for (const [key, thought] of [["reasoning_content", true], ["refusal", false]]) {
+    for (const [key, thought] of [["reasoning_content", true], ["reasoning_text", true], ["refusal", false]]) {
       if (delta[key] === undefined || delta[key] === null || delta[key] === "") continue;
       if (typeof delta[key] !== "string") throw invalid("Unsupported upstream Chat stream content", 502);
       parts.push({ text: delta[key], thought });
@@ -323,7 +325,9 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     if (delta.function_call) throw invalid("Unsupported upstream Chat function call", 502);
     if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) throw invalid("Invalid upstream Chat tool calls", 502);
     let toolProgress = false;
+    const declaredToolNames = originalNames?.size ? [...originalNames.keys()] : null;
     for (const call of delta.tool_calls || []) {
+      if (!declaredToolNames) throw invalid("Upstream emitted a tool call when tools are disabled", 502);
       if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 255) throw invalid("Invalid upstream Chat tool index", 502);
       let state = calls.get(call.index);
       if (!state) { state = { id: "", function: { name: "", arguments: "" } };calls.set(call.index, state); }
@@ -336,8 +340,12 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       if (call.function?.name) {
         if (typeof call.function.name !== "string") throw invalid("Invalid upstream Chat tool name", 502);
         const name = call.function.name, duplicate = name === state.function.name && originalNames.has(name)
-          && ![...originalNames.keys()].some(declared => declared.startsWith(state.function.name + name));
-        if (!duplicate) { state.function.name += name;toolProgress = true; }
+          && !declaredToolNames.some(declared => declared.startsWith(state.function.name + name));
+        if (!duplicate) {
+          state.function.name += name;toolProgress = true;
+          if (!declaredToolNames.some(declared => declared.startsWith(state.function.name)))
+            throw invalid("Invalid upstream Chat function call", 502);
+        }
       }
       if (call.function?.arguments) {
         if (typeof call.function.arguments !== "string") throw invalid("Invalid upstream Chat tool arguments", 502);

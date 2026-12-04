@@ -8,6 +8,7 @@ import { inspectParallelInterruption, projectParallelToolResults } from "./antig
 import { legacyHistoryAttempts, matchCompactedToolAttempt, compactedDispatchStatus } from "./antigravity-legacy-history.mjs";
 
 const blockers = ["sent", "unknown", "recovery", "tool_wait"];
+const MAX_ZERO_DELIVERY_RETRIES = 2;
 const replay = () => continuationError("already_sent", "CCDX already received this request. Send a new message in the original Antigravity conversation to continue.");
 const unresolved = id => continuationError("outcome_unknown", "CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
   + (id ? " and choose Continue from confirmed progress for recovery code " + id.slice(0, 8) : "")
@@ -359,7 +360,7 @@ export function createAntigravityContinuation(store) {
       }
       return projected;
     };
-    const recoveryRequest = cut => ({ ...request, contents: project(cut), tools: [],
+    const recoveryRequest = cut => ({ ...request, contents: project(cut),
       toolConfig: { functionCallingConfig: { mode: "NONE" } } });
     const through = contents.length - 1;
     const newUserInput = Boolean(waiting && isAntigravityUserInput(contents[through]));
@@ -728,8 +729,11 @@ export function createAntigravityContinuation(store) {
             }
           }
           idless = claim?.(previousRows ? { ...db, put } : db) === true;
-          const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
+          const priorRow = db.get("attempt", id);
+          const zeroDeliveryRetries = Number.isSafeInteger(priorRow?.value?.zeroDeliveryRetries) ? priorRow.value.zeroDeliveryRetries : 0;
+          const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!priorRow?.value.dispatchIdentity;
           db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, tail, at: Date.now(), workerPid: process.pid,
+            ...(zeroDeliveryRetries > 0 ? { zeroDeliveryRetries } : {}),
             ...(compactedMatches ? { compactedHistoryShift } : {}),
             ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
             ...(dispatchIdentity ? { awaitingHeaders: trackResponseHeaders, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
@@ -811,6 +815,24 @@ export function createAntigravityContinuation(store) {
       },
       rejectionDelivered() { if (pendingRefusal) acknowledgeRefusal(scope, owner, id, dispatchIdentity); },
       notSent() { unwindDispatch({}); },
+      zeroDeliveryFailed() {
+        if (finished || !active.has(id)) return false;
+        let allowed = false;
+        store.change(scope, owner, db => {
+          const attempt = db.get("attempt", id);
+          if (attempt?.state !== "sent") throw turnChanged();
+          const retries = Number.isSafeInteger(attempt.value?.zeroDeliveryRetries) ? attempt.value.zeroDeliveryRetries : 0;
+          if (retries >= MAX_ZERO_DELIVERY_RETRIES) return;
+          for (const { kind, record, before } of reversible?.values() || []) {
+            if (before) db.put(kind, record, before.state, before.value);
+            else db.remove(kind, record);
+          }
+          db.put("attempt", id, "rejected", { ...attempt.value, awaitingHeaders: false, zeroDeliveryRetries: retries + 1 });
+          allowed = true;
+        });
+        if (allowed) { finished = true;reversible = null; }
+        return allowed;
+      },
       end() {
         if (!active.delete(id) || finished) return;
         store.change(scope, owner, db => {

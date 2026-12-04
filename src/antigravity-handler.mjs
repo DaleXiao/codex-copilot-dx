@@ -14,6 +14,8 @@ import {createSseKeepalive} from "./sse-keepalive.mjs";
 import {copilotGatewayHistory} from "./antigravity-history.mjs";
 import {continuationError} from "./antigravity-continuation-store.mjs";
 import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,isAntigravityGroupVariant,mergeAntigravityModels} from "./antigravity-models.mjs";
+import {isGeminiModelId} from "./models.mjs";
+import {RUNTIME_DEFAULTS} from "./runtime-config.mjs";
 import {createPrivacyTextFragments} from "./privacy-stream.mjs";
 import {createGoogleResponseObserver,googleUsageEvent} from "./antigravity-usage.mjs";
 import {currentRequestContext,observeRequestedModel} from "./request-context.mjs";
@@ -104,7 +106,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
   checkCopilotModelSwitch=()=>null,
-  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,keepaliveIntervalMs,
+  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,geminiToolStreamIdleTimeoutMs=RUNTIME_DEFAULTS.geminiToolStreamIdleTimeoutMs,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
   generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
@@ -125,7 +127,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
     const handoff=gateway&&continuation?reconnect.channel(res):null;
     if(handoff)res=handoff.response;
     const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,releaseModelSwitch,release=()=>{},releaseControl,session,body,request,preparedHistory,converted,finish,continued,keepalive,recordDeliveryLoss,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
-    let interruptedGatewayStream=false, failedStreamResponse;
+    let interruptedGatewayStream=false, failedStreamResponse, deliveredStateDownstream=false;
     const releaseInput=()=>{
       body=null;request=null;preparedHistory=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -716,8 +718,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       inspection?.verifyReceipts?.(converted.chat);
       if(continued?.recovering)converted.chat.messages.unshift({
         role:"system",content:continued.recovering.toolMayHaveRun===false
-          ?"Continue from the confirmed history and answer the user's new message."
-          :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action.",
+          ?"Continue from the confirmed history and answer the user's new message. Tools are disabled on this recovery turn: do not call any tools, reply in plain text only."
+          :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action. Tools are disabled on this recovery turn: do not call any tools, reply in plain text only.",
       });
       if((batchScope||inspection)&&gatewayProfile!==verifiedProfile||toolHistory&&!ownsCopilotTurn())
         throw httpError("The Copilot account changed during Antigravity continuation",409);
@@ -810,7 +812,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         try{continued?.rejectionDelivered?.();}catch{/* The recorded refusal remains available to a retry. */}
         return;
       }
-      abort.setTimeout(stream?streamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
+      // Copilot buffers an entire Gemini functionCall payload into one SSE chunk.
+      // Give large tool-enabled Gemini turns more idle headroom unless the caller configured an explicit idle timeout.
+      const copilotStreamIdleTimeoutMs=stream&&!streamIdleTimeoutConfigured&&streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs&&isGeminiModelId(target.model)&&converted.originalNames.size>0
+        ?Math.max(streamIdleTimeoutMs,geminiToolStreamIdleTimeoutMs):streamIdleTimeoutMs;
+      abort.setTimeout(stream?copilotStreamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
       if(reconnectKey)recordDeliveryLoss=()=>continued?.deliveryLost?.();
       if(!stream){
         const data=JSON.parse(await readBoundedResponseText(upstream,{maxBytes:MAX_REPLY,signal:abort.signal,label:"Copilot response"}));
@@ -867,6 +873,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         keepalive.activity();
         const writing=writeOrDrain(res,wire,{signal:abort.signal});
         const written=await writing;
+        if(written&&(candidate?.finishReason||candidate?.content?.parts?.some(part=>part?.functionCall||!part?.thought&&part?.text)))deliveredStateDownstream=true;
         if(written&&!deliveredContent&&candidate?.content?.parts?.some(part=>part.functionCall||!part.thought&&part.text)){
           deliveredContent=true;markFirstOutput("delta");markAntigravityProgress("downstream_first_content");
         }
@@ -878,7 +885,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         onChunk:()=>{
           if(!receivedBytes){receivedBytes=true;markAntigravityProgress("upstream_first_bytes");}
           markUpstreamActivity();
-        },onProgress:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),
+        },onProgress:()=>abort.setTimeout(copilotStreamIdleTimeoutMs,"stream_idle_timeout"),
         onContent:()=>markAntigravityProgress("upstream_first_content"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
         markResponseErrorOrigin("upstream_event");
         const reason=safeUpstreamReason(detail?.code,200,{stream:true})||safeUpstreamReason(detail?.type,200,{stream:true});
@@ -934,8 +941,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       res.end();
     }catch(error){
       keepalive?.stop();
+      const clientDisconnected=error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason);
       if(upstreamProvenNotSent(error)){
         try{continued?.notSent?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
+      }else if(phase==="upstream_event"&&!deliveredStateDownstream&&!clientDisconnected){
+        try{continued?.zeroDeliveryFailed?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
       }
       if(recordDeliveryLoss&&(error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason))){
         try{recordDeliveryLoss();}catch{/* Preserve the original transport error and the prior replay fence. */}
@@ -952,7 +962,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const origin=outcome==="cancelled"?"client_disconnect":currentRequestContext()?.errorOrigin||(abort.reason||phase==="admission"?"transport":["privacy","source_admission","upstream_http"].includes(error.origin)?error.origin:error.statusCode<500?"client_validation":phase==="upstream_event"?"upstream_event":"transport");
       markResponseErrorOrigin(origin);markResponseTerminal(outcome,{origin});
       if(res.headersSent&&outcome==="failed")currentRequestContext()?.onHttpError?.({
-        code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:origin==="upstream_event"||Boolean(abort.reason),
+        code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:true,
       });
       const recoveryCode=continued?.recoveryCode?.()||(recoverableToolErrors.has(error.code)?continued?.waitingRecoveryCode:null);
       if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode+": open CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress, then send a new message in the original conversation.";

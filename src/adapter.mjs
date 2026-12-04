@@ -141,6 +141,7 @@ export function createAdapterHandler(options = {}) {
           if(!result)throw httpError("GitHub model catalog refresh is unavailable",503);
         }}:{}),
         env: options.env, home: options.dashboardOptions?.home, requestBodyTimeoutMs, upstreamTimeoutMs, streamIdleTimeoutMs,
+        streamIdleTimeoutConfigured: Boolean((options.env || process.env)?.CCDX_STREAM_IDLE_TIMEOUT_MS),
         copilotTimeoutMs: runtimeConfig.antigravityCopilotTimeoutMs,
         ...options.antigravityOptions });
       return antigravity;

@@ -1246,7 +1246,8 @@ test("standalone gateway safely accepts a new message during a serial tool batch
     const interrupted = await request(resume);
     assert.equal(interrupted.status, 200, interrupted.text);
     assert.equal(upstream.length, before + 1);
-    assert.equal(upstream.at(-1).tools, undefined);
+    assert.equal(upstream.at(-1).tools.length, 1);
+    assert.equal(upstream.at(-1).tool_choice, "none");
     assert.equal(upstream.at(-1).messages.at(-1).content, "new request");
     assert.deepEqual(upstream.at(-1).messages.filter(item => item.role === "tool").map(item => item.tool_call_id), keep);
     assert.equal((await request(resume)).status, 409);
@@ -2029,4 +2030,122 @@ test("a structured SSE rate rejection records safe upstream evidence without rep
   const result=await runWithRequestContext({onHttpError:value=>observed.push(value)},()=>invoke(f.handler,body()).done);
   assert.equal(result.status,200);assert.equal(calls,1);assert.match(result.text,/partial/);assert.doesNotMatch(result.text,/private fixture text|finishReason/);
   assert.equal(observed[0].origin,"upstream_event");assert.equal(observed[0].upstream_code,"rate_limit_exceeded");assert.equal(observed[0].headers.get("retry-after"),"5");
+});
+
+test("zero-delivery upstream stream failure unwinds continuation so automatic retry succeeds without 409", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-zero-delivery-retry-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let attempts = 0;
+  const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    client: { async chatCompletions(_body, options) {
+      attempts++;
+      options.onUpstreamStart();
+      if (attempts === 1) {
+        const encoder = new TextEncoder();
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "c1", function: { name: "lookup", arguments: "{\"a\":" } }] } }] })}\n\n`));
+            controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return sse("recovered on automatic retry");
+    } },
+  });
+  const gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const input = { sessionId: "zero-delivery-econnreset", tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+    contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  const first = await invoke(f.handler, input, { gateway }).done;
+  assert.equal(first.status, 200);
+  assert.equal(first.res.destroyed, true);
+  assert.equal(attempts, 1);
+
+  // Automatic retry with identical history should succeed instead of 409
+  const retry = await invoke(f.handler, input, { gateway }).done;
+  assert.equal(retry.status, 200, retry.text);
+  assert.match(retry.text, /recovered on automatic retry/);
+  assert.equal(attempts, 2);
+});
+
+test("tool-enabled Gemini Copilot streams get 5-minute idle headroom by default unless explicitly configured", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reading = Promise.withResolvers();
+  const f = fixture({
+    streamIdleTimeoutMs: 120_000,
+    client: { chatCompletions: async (_, { signal, onUpstreamStart }) => {
+      onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) { signal.addEventListener("abort", () => controller.error(signal.reason), { once: true }); },
+        pull() { reading.resolve(signal); },
+      }));
+    } },
+  });
+  const reqWithTools = body();
+  reqWithTools.request.tools = [{ functionDeclarations: [{ name: "write_file", parameters: { type: "OBJECT", properties: {} } }] }];
+  const done = invoke(f.handler, reqWithTools).done;
+  const signal = await reading.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  // Survives past 120s (standard default) while Gemini buffers a large atomic functionCall
+  t.mock.timers.tick(299_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  const result = await done;
+  assert.equal(result.status, 200);
+  assert.match(result.text, /"code":504/);
+
+  // Explicit streamIdleTimeoutConfigured keeps the caller-configured 120s deadline
+  const readingExplicit = Promise.withResolvers();
+  const fExplicit = fixture({
+    streamIdleTimeoutMs: 120_000,
+    streamIdleTimeoutConfigured: true,
+    client: { chatCompletions: async (_, { signal: sig, onUpstreamStart }) => {
+      onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) { sig.addEventListener("abort", () => controller.error(sig.reason), { once: true }); },
+        pull() { readingExplicit.resolve(sig); },
+      }));
+    } },
+  });
+  const doneExplicit = invoke(fExplicit.handler, reqWithTools).done;
+  const sigExplicit = await readingExplicit.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(119_999);
+  assert.equal(sigExplicit.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(sigExplicit.aborted, true);
+  await doneExplicit;
+});
+
+test("zero-delivery upstream stream failures stop unwinding after the bounded retry cap", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-zero-delivery-cap-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let attempts = 0;
+  const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    client: { async chatCompletions(_body, options) {
+      attempts++;
+      options.onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    } },
+  });
+  const gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const input = { sessionId: "zero-delivery-cap", tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+    contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  // Initial + 2 bounded retries = 3 upstream attempts
+  for (let i = 1; i <= 3; i++) {
+    const res = await invoke(f.handler, input, { gateway }).done;
+    assert.equal(res.status, 200);
+    assert.equal(res.res.destroyed, true);
+    assert.equal(attempts, i);
+  }
+  // 4th attempt is fenced with 409 instead of retrying indefinitely
+  const blocked = await invoke(f.handler, input, { gateway }).done;
+  assert.equal(blocked.status, 409, blocked.text);
+  assert.equal(attempts, 3);
 });

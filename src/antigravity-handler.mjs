@@ -714,8 +714,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(matched)opaqueTurns.set(opaqueKey(calls.map(call=>call.id||matched.get(call))),true);
         return matched;
       };
-      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],stream,verifyTools});
-      inspection?.verifyReceipts?.(converted.chat);
+      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
+        stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
+      const checkpoint=inspection?.checkpointChat?.(converted.chat,compacting);
+      if(checkpoint)converted.chat=checkpoint.chat;
+      if(continued?.resumeCheckpoint)converted.chat=continued.resumeCheckpoint(converted.chat);
       if(toolHistory?.legacyProjection)converted.chat.messages.unshift({role:"system",
         content:"Some older tool calls and results could not be verified and were omitted. Continue from the remaining conversation. Do not assume the omitted actions were completed or repeat them unless the user explicitly requests them."});
       if(continued?.recovering)converted.chat.messages.unshift({
@@ -741,6 +744,10 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         abort.signal.throwIfAborted();
         if(sourceProfile?.("github")!==gatewayProfile||!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
         return continued.finish(calls,opaque,serial?(db,id,issued,reasoning)=>startToolBatch(issued,reasoning,db,id):undefined);
+      };
+      const savePendingCheckpoint=()=>{
+        if(sourceProfile?.("github")!==gatewayProfile||!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
+        return inspection.saveCheckpoint(checkpoint.pending);
       };
       const reasoningEffort=converted.chat.reasoning_effort;
       markResponseModel(target.model);markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
@@ -832,6 +839,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           restored.candidates[0].content.parts=parts.filter(part=>!part.functionCall||part.functionCall.id===first.id);
         }
         outcome=result.candidates[0].finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(result.candidates[0].finishReason));
+        if(checkpoint?.pending&&outcome==="completed")parts.push({text:savePendingCheckpoint()});
         markToolActivity(restored,"gemini");
         const response=JSON.stringify(generationReply(restored));
         if(commitBinding)await confirmBinding();
@@ -909,6 +917,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           const tail=text.finish();if(tail)await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:tail}]}}]}});
           if(gatewayToolChunks.length){gatewayTerminal=chunk;continue}
           finishContinuation([],undefined,false);
+          if(checkpoint?.pending&&candidate.finishReason==="STOP")
+            await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:savePendingCheckpoint()}]}}]}});
           outcome=candidate.finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
         }
         if(candidate?.finishReason&&commitBinding)await confirmBinding();

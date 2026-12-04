@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
 import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
@@ -105,6 +105,29 @@ const legacyRecoveryPending = id => continuationError("legacy_recovery_pending",
   "The old conversation recovery was interrupted. In CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress for recovery code "
   + id.slice(0, 8) + ". Then send a new message in the original conversation.");
 
+const checkpointMarker = /<!--ccdx-pending:([a-f0-9]{32})-->/g;
+const checkpointMarkerStart = "<!--ccdx-pending:";
+
+function readCheckpointMarker(history) {
+  let marker, changed = false;
+  const contents = history.contents.map((item, position) => {
+    if (item?.role !== "user" || !Array.isArray(item.parts)) return item;
+    let replaced = false;
+    const parts = item.parts.map(part => {
+      if (typeof part?.text !== "string" || !part.text.includes(checkpointMarkerStart)) return part;
+      const text = part.text.replace(checkpointMarker, (_full, id) => {
+        if (position === history.contents.length - 1) marker = id;
+        return "";
+      });
+      if (text === part.text) return part;
+      changed = replaced = true;
+      return { ...part, text };
+    });
+    return replaced ? { ...item, parts } : item;
+  });
+  return { marker, history: changed ? { ...history, contents, digest: historyDigest(contents) } : history };
+}
+
 function recoverLegacyToolHistory(history, saved, inspectOnly) {
   const { contents } = history, last = contents.length - 1;
   if (!saved) {
@@ -202,7 +225,7 @@ function compactedBoundary(contents, end, checkpoint, toolProof) {
   // Legacy checkpoints may lack the tail proof. A uniquely placed, explicitly
   // identified issued group can anchor its own partial result recovery.
   if (!toolProof) return undefined;
-  for (let at = 0; at < end; at++) {
+  for (let at = 0; at <= end; at++) {
     const item = contents[at];
     if (item?.role !== "model" || !Array.isArray(item.parts)) continue;
     const calls = item.parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
@@ -321,7 +344,8 @@ export function createAntigravityContinuation(store) {
       return { saved, projection: recoverLegacyToolHistory(history, saved, inspectOnly) };
     });
     const legacy = legacyState?.projection;
-    const { contents, boundaries, digest } = legacy?.history ?? history;
+    const checkpointInput = readCheckpointMarker(legacy?.history ?? history);
+    const { contents, boundaries, digest } = checkpointInput.history;
     const checkpoint = contents.length, id = ticket(scope, "canonical\0" + digest);
     const legacyId = ticket(scope, digest);
     const rawLegacy = raw.length !== contents.length || raw.some((item, i) => item?.role !== contents[i]?.role)
@@ -332,8 +356,8 @@ export function createAntigravityContinuation(store) {
       && (row.state === "unknown" || row.state === "sent" && dispatchIsAlive(row) === false);
     const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = attempts => attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
-    const { existing, waiting, rewrites, batch, refused, refusedKey } = store.view(scope, owner, db => {
-      if (inspectOnly) return { rewrites: db.list("rewrite") };
+    const { existing, waiting, rewrites, batch, refused, refusedKey, savedCheckpoint } = store.view(scope, owner, db => {
+      if (inspectOnly) return { waiting: waitingAttempt(db), rewrites: db.list("rewrite") };
       const attempts = db.getMany("attempt", attemptKeys);
       const current = attempts.get(id);
       const refused = sourceRejection(current, "Copilot", dispatchIdentity) ||
@@ -345,6 +369,7 @@ export function createAntigravityContinuation(store) {
         existing: priorAttempt(attempts), waiting,
         rewrites: db.list("rewrite"),
         batch: waiting?.state === "recovery" ? db.get("batch", waiting.id)?.value : null,
+        savedCheckpoint: waiting?.state === "tool_wait" ? db.get("checkpoint", waiting.id)?.value : null,
       };
     });
     if (refused) {
@@ -368,12 +393,12 @@ export function createAntigravityContinuation(store) {
     }
     const running = dispatchIsAlive(waiting);
     const unconfirmed = waiting?.state === "unknown" || waiting?.state === "sent" && running !== true && !active.has(waiting.id);
-    const continuingLegacy = isLegacyRecoveryAttempt(waiting, legacyState?.saved);
+    const continuingLegacy = !inspectOnly && isLegacyRecoveryAttempt(waiting, legacyState?.saved);
     // Code Assist can append a retry instruction without a new user action.
     // A changed history is not consent to dispatch an interrupted migration.
     if (continuingLegacy && unconfirmed) throw legacyRecoveryPending(waiting.id);
-    const canRecover = allowInterruption && unconfirmed;
-    const manualRecovery = waiting?.state === "recovery";
+    const canRecover = !inspectOnly && allowInterruption && unconfirmed;
+    const manualRecovery = !inspectOnly && waiting?.state === "recovery";
     const locations = rewrites.map(({value:cut}) => cut.through);
     if (manualRecovery || canRecover || waiting?.state === "tool_wait") locations.push(waiting.value.checkpoint);
     const canonicalPrefixes = antigravityHistoryDigests(contents, locations);
@@ -415,9 +440,10 @@ export function createAntigravityContinuation(store) {
     const recoveryRequest = cut => ({ ...request, contents: project(cut), tools: [],
       toolConfig: { functionCallingConfig: { mode: "NONE" } } });
     const through = contents.length - 1;
-    const newUserInput = Boolean(waiting && isAntigravityUserInput(contents[through]));
+    const checkpointResume = Boolean(!inspectOnly && checkpointInput.marker && checkpointInput.marker === savedCheckpoint?.marker);
+    const newUserInput = Boolean(!inspectOnly && !checkpointResume && waiting && isAntigravityUserInput(contents[through]));
     let boundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
-    if (boundary === undefined && newUserInput && allowInterruption && (manualRecovery || canRecover || waiting.state === "tool_wait")) {
+    if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
       const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null
         : readToolProof(db, toolKey(waiting.value.ids)));
       boundary = compactedBoundary(contents, through, waiting.value, proof);
@@ -454,7 +480,7 @@ export function createAntigravityContinuation(store) {
         value = recoveryRequest(cut);
       }
     } else {
-      if (waiting && waiting.state !== "tool_wait") throw running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id);
+      if (!inspectOnly && waiting && waiting.state !== "tool_wait") throw running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id);
       if (!recovering && rewrites.length) value.contents = project();
     }
 
@@ -676,6 +702,17 @@ export function createAntigravityContinuation(store) {
         }) : chat.messages;
         return { ...chat, messages: restoreAntigravityToolIds(messages, sourceIds) };
       },
+      resumeCheckpoint(chat) {
+        if (!checkpointResume || chat.messages.some(message => message.tool_calls?.some(call => waiting.value.ids.includes(call.id)))) return chat;
+        const proof = store.view(scope, owner, db => readToolProof(db, toolKey(waiting.value.ids)));
+        if (!proof) throw historyUnverified();
+        for (const call of proof.issued) {
+          verifiedCalls.add(call.id);
+          if (call.sourceId) sourceIds.set(call.id, call.sourceId);
+        }
+        if (proof.value) reasoning.set(JSON.stringify([...waiting.value.ids].sort()), proof.value);
+        return { ...chat, messages: [...chat.messages, ...savedCheckpoint.messages] };
+      },
       begin(chat, claim, { atDispatch = false, requestId } = {}) {
         const results = new Map(), waitingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
         const hasNewUserInput = isAntigravityUserInput(contents.at(-1));
@@ -704,6 +741,9 @@ export function createAntigravityContinuation(store) {
             throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
           }
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
+          const staged = latest?.state === "tool_wait" && db.get("checkpoint", latest.id)?.value;
+          const pendingResults = new Map((staged?.messages || []).filter(message => message.role === "tool")
+            .map(message => [message.tool_call_id, index("tool-result", canonical(parseAntigravityJSON(message.content)))]));
           let receiptBoundary;
           for (const [call, result] of results) {
             const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
@@ -711,6 +751,8 @@ export function createAntigravityContinuation(store) {
             throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
             if (!prior && !fresh) continue;
             const digest = index("tool-result", canonical(parseAntigravityJSON(result.content)));
+            if (pendingResults.has(call) && pendingResults.get(call) !== digest)
+              throw continuationError("tool_result_conflict", "Antigravity changed a tool result retained by the checkpoint.");
             if (prior) {
               if (prior.value.digest !== digest)
                 throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
@@ -764,6 +806,7 @@ export function createAntigravityContinuation(store) {
           if (legacy?.migration) put("migration", legacyToolHistory, "verified", { ...legacy.migration, confirmationGuard: true });
           if (latest) {
             put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
+            if (staged) { remember("checkpoint", latest.id);db.remove("checkpoint", latest.id); }
             if (recovering) {
               if (latest.value.ids?.some(id => !results.has(id))) {
                 const key = toolKey(latest.value.ids);
@@ -878,22 +921,47 @@ export function createAntigravityContinuation(store) {
       },
     };
     if (!inspectOnly) return prepared;
+    const pendingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
     return {
       request: value, legacyProjection: Boolean(legacy), verifyTools, restoreSettledHistory: prepared.restoreSettledHistory, attachReasoning: prepared.attachReasoning,
-      verifyReceipts(chat) {
+      allowsUnansweredTool(id) { return pendingIds.has(id) && verifiedCalls.has(id); },
+      checkpointChat(chat, compacting) {
         const receipts = chat.messages.filter(message => message.role === "tool");
-        if (!receipts.length) return;
-        const keys = receipts.map(message => index("submitted-call", message.tool_call_id));
-        store.view(scope, owner, db => {
+        if (receipts.length) store.view(scope, owner, db => {
+          const keys = receipts.map(message => index("submitted-call", message.tool_call_id));
           const submitted = db.getMany("submitted", keys);
+          const stillPending = pendingIds.size && db.get("attempt", waiting.id)?.state === "tool_wait";
           if (new Set(keys).size !== keys.length) throw continuationError("tool_result_conflict", "Antigravity reported the same tool result more than once in its history.");
           for (const [position, message] of receipts.entries()) {
             const receipt = submitted.get(keys[position]);
-            if (!verifiedCalls.has(message.tool_call_id) || receipt?.state !== "sent")
+            const currentResult = stillPending && pendingIds.has(message.tool_call_id) && !receipt;
+            if (!verifiedCalls.has(message.tool_call_id) || !currentResult && receipt?.state !== "sent")
               throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
-            if (receipt.value.digest !== index("tool-result", canonical(parseAntigravityJSON(message.content))))
+            if (!currentResult && receipt.value.digest !== index("tool-result", canonical(parseAntigravityJSON(message.content))))
               throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
           }
+        });
+        if (!pendingIds.size) return { chat };
+        const completed = [], pending = [];
+        for (const message of chat.messages) {
+          const belongs = pendingIds.has(message.tool_call_id) || message.tool_calls?.some(call => pendingIds.has(call.id));
+          (belongs ? pending : completed).push(message);
+        }
+        if (!compacting) return { chat: { ...chat, messages: completed } };
+        if ([...pendingIds].some(id => !verifiedCalls.has(id) || !receipts.some(message => message.tool_call_id === id)))
+          throw continuationError("checkpoint_pending_tools", "Wait for the issued tools to return their results before compressing this conversation.");
+        return { chat: { ...chat, messages: completed }, pending };
+      },
+      saveCheckpoint(messages) {
+        return store.change(scope, owner, db => {
+          const current = db.get("attempt", waiting.id);
+          if (current?.state !== "tool_wait") throw turnChanged();
+          const previous = db.get("checkpoint", waiting.id)?.value;
+          if (previous && canonical(previous.messages) !== canonical(messages))
+            throw continuationError("tool_result_conflict", "Antigravity changed a tool result retained by the checkpoint.");
+          const marker = previous?.marker ?? randomUUID().replaceAll("-", "");
+          if (!previous) db.put("checkpoint", waiting.id, "verified", { marker, messages });
+          return `\n${checkpointMarkerStart}${marker}-->`;
         });
       },
     };

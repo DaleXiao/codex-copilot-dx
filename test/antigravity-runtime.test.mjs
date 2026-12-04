@@ -588,7 +588,7 @@ test("new Copilot Code Assist tool history survives runtime replacement and bloc
   assert.deepEqual(journalRecords(),beforeCompaction);
   assert.equal(sent.length,3);
 });
-test("a Code Assist checkpoint uses only submitted receipts in the pinned conversation",async t=>{
+test("a Code Assist checkpoint leaves the verified pending batch for ordinary submission",async t=>{
   const f=fixture(t),sent=[];
   const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-token",client:{async chatCompletions(value,dispatch){
     await dispatch.onUpstreamStart();sent.push(value);
@@ -608,17 +608,36 @@ test("a Code Assist checkpoint uses only submitted receipts in the pinned conver
   assert.equal((await send([user])).status,200);
   const history=[user,{role:"model",parts:[{thoughtSignature:"client-added",functionCall:{name:"read_file",args:{}}}]},
     {role:"user",parts:[{functionResponse:{name:"read_file",response:{value:"confirmed"}}}]}];
-  assert.equal((await send(history,"checkpoint")).status,409);
-  assert.equal((await send(history)).status,200);
+  const journalRecords=()=>{
+    const journal=new DatabaseSync(path.join(path.dirname(f.file),"antigravity-continuation.sqlite"),{readOnly:true});
+    try{return journal.prepare("SELECT * FROM records WHERE kind IN ('attempt','submitted') ORDER BY rowid").all();}finally{journal.close();}
+  };
+  const before=journalRecords();
+  const command={role:"user",parts:[{text:"summarize the settled prefix"}]};
+  const incomplete=await send([...history.slice(0,2),command],"checkpoint");
+  assert.equal(incomplete.status,409,incomplete.text);
+  const checkpoint=await send([...history,command],"checkpoint");
+  assert.equal(checkpoint.status,200,checkpoint.text);
+  assert.deepEqual(sent.at(-1).messages,[{role:"user",content:"fixture"},{role:"user",content:"summarize the settled prefix"}]);
+  assert.equal(sent.at(-1).tools,undefined);
+  assert.deepEqual(journalRecords(),before);
+  const wrapped=JSON.parse(checkpoint.text).response.candidates[0].content.parts.map(part=>part.text).join("");
+  assert.match(wrapped,/<!--ccdx-pending:[a-f0-9]{32}-->/);
+  const continuation=[{role:"user",parts:[{text:wrapped}]}];
+  const resumed=await send(continuation);
+  assert.equal(resumed.status,200,resumed.text);
+  assert.equal(sent.at(-1).messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
+  assert.doesNotMatch(JSON.stringify(sent.at(-1)),/ccdx-pending/);
+  assert.equal((await send(continuation)).status,409);
   history.push({role:"model",parts:[{text:"compacted"}]},user);
   const valid=await send(history,"checkpoint");
   assert.equal(valid.status,200,valid.text);
-  assert.equal(sent[2].messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
-  assert.equal(sent[2].tools,undefined);
+  assert.equal(sent.at(-1).messages.find(item=>item.role==="tool").tool_call_id,"legacy-issue");
+  assert.equal(sent.at(-1).tools,undefined);
   assert.equal((await send(history,"checkpoint","another-scope")).status,400);
   history[1].parts[0].functionCall.args={changed:true};
   assert.equal((await send(history,"checkpoint")).status,400);
-  assert.equal(sent.length,3);
+  assert.equal(sent.length,4);
 });
 test("an already bound legacy Code Assist conversation keeps its text while skipping unrecorded tools",async t=>{
   const f=fixture(t),sent=[];

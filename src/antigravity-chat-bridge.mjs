@@ -86,7 +86,7 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], verifyTools } = {}) {
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], verifyTools, allowsUnansweredTool } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -185,7 +185,8 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     }
     flush();
   }
-  if (pending.size) throw invalid("Gemini function call has no matching response", 400, "ccdx_antigravity_incomplete_tool_turn");
+  if (pending.size && (!allowsUnansweredTool || [...pending.keys()].some(id => !allowsUnansweredTool(id))))
+    throw invalid("Gemini function call has no matching response", 400, "ccdx_antigravity_incomplete_tool_turn");
   const generation = request.generationConfig || {};
   if (!object(generation)) throw invalid("Invalid Gemini generation configuration");
   const supported = new Set(["maxOutputTokens", "temperature", "topP", "stopSequences", "thinkingConfig", "candidateCount"]);

@@ -54,6 +54,27 @@ test("repeated idless task-status calls retain distinct issued IDs across restar
   assert.deepEqual(ids(prepare(f).chat()), ["call-first", "call-second"]);
 });
 
+test("a retained pending boundary identifies the second idless call after a left prefix rewrite", t => {
+  const f = fixture(t);
+  f.contents.push({ role: "model", parts: [{ text: "earlier answer" }] }, user("check the current status"));
+  const first = statusCall("call-first");
+  issue(f, first);
+  f.contents.push({ role: "model", parts: [{ functionCall: first }] },
+    { role: "user", parts: [{ functionResponse: { id: first.id, name: first.name, response: { result: "running" } } }] });
+  const second = statusCall("call-second");
+  issue(f, second); append(f.contents, second, "completed");
+  const rewritten = [user("summary of earlier history"), ...structuredClone(f.contents.slice(2))];
+  const checkpoint = f.engine.prepare(scope, owner, { contents: [...rewritten, user("summarize committed work")] },
+    [], false, undefined, { inspectOnly: true });
+  const body = antigravityToChat(checkpoint.request, { model: "fixture", verifyTools: checkpoint.verifyTools }).chat;
+  assert.deepEqual(ids(checkpoint.checkpointChat(body, true).chat), ["call-first"]);
+  const { context, batch, chat } = prepare(f, rewritten);
+  const next = chat();
+  assert.deepEqual(ids(next), ["call-first", "call-second"]);
+  context.begin(next, batch.claim, { atDispatch: true }); context.finish([]); context.end();
+  assert.throws(() => prepare(f, rewritten), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
 test("repeated idless calls still match original positions after serial batches are collapsed", t => {
   const f = fixture(t);
   const root = f.engine.prepare(scope, owner, { contents: f.contents });

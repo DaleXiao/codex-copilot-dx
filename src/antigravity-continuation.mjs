@@ -128,7 +128,7 @@ function readCheckpointMarker(history) {
   return { marker, history: changed ? { ...history, contents, digest: historyDigest(contents) } : history };
 }
 
-function recoverLegacyToolHistory(history, saved, inspectOnly) {
+function recoverLegacyToolHistory(history, saved, inspectOnly, confirmsProjection) {
   const { contents } = history, last = contents.length - 1;
   if (!saved) {
     if (contents.length > maxLegacyMessages) return null;
@@ -150,6 +150,12 @@ function recoverLegacyToolHistory(history, saved, inspectOnly) {
     end = anchors.length === 1 ? anchors[0] : -1;
     from = end;
     for (let i = prefix.length - 1; i >= 0 && from > 0 && itemDigest(contents[from - 1]) === prefix[i]; i--) from--;
+    if (from > 0) {
+      // Another entry point can omit tool IDs from the legacy prefix. Verify
+      // the history that this migration actually retained, through its anchor.
+      const projected = omitLegacyAntigravityTools(contents.slice(0, end + 1), 0, end);
+      if (projected && confirmsProjection(prepareAntigravityCopilotHistory(projected))) from = 0;
+    }
   }
   if (!inspectOnly && userDigest(contents[last]) === anchor && (end === -1 || end === last)) throw replay();
   if (end < 0) return null;
@@ -347,7 +353,12 @@ export function createAntigravityContinuation(store) {
     const legacyState = legacyRecovery && (containsTools || !inspectOnly) && store.view(scope, owner, db => {
       const saved = db.get("migration", legacyToolHistory)?.value;
       if (!saved && (!containsTools || db.hasHistory())) return null;
-      return { saved, projection: recoverLegacyToolHistory(history, saved, inspectOnly) };
+      const projection = recoverLegacyToolHistory(history, saved, inspectOnly, prefix => {
+        const attempt = db.get("attempt", ticket(scope, "canonical\0" + prefix.digest));
+        return attempt && attempt.state !== "rejected" && attempt.value.canonical === true
+          && attempt.value.checkpoint === prefix.contents.length && attempt.value.fingerprint === prefix.digest;
+      });
+      return { saved, projection };
     });
     const legacy = legacyState?.projection;
     const checkpointInput = readCheckpointMarker(legacy?.history ?? history);

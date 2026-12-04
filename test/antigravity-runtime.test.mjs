@@ -703,6 +703,27 @@ test("an already bound legacy Code Assist conversation keeps its text while skip
   forged.push(modelText("the confirmed text was retained"),user("continue"));
   assert.equal((await send(forged)).status,409);
   assert.equal(sent.length,5);
+
+  const intact=[...old,...newReceipt.slice(old.length),modelText("the confirmed text was retained"),user("Continue with the recorded result.")];
+  const idless=structuredClone(intact);
+  for(const part of idless.flatMap(item=>item.parts)){
+    if(part.functionCall)delete part.functionCall.id;
+    if(part.functionResponse)delete part.functionResponse.id;
+  }
+  const changedText=structuredClone(idless);
+  changedText[0].parts[0].text="changed old user instruction";
+  assert.equal((await send(changedText)).status,400);
+  assert.equal(sent.length,5);
+  const afterSwitch=await send(idless);
+  assert.equal(afterSwitch.status,200,afterSwitch.text);
+  assert.deepEqual(sent.at(-1).messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["new-verified-call"]);
+  assert.doesNotMatch(JSON.stringify(sent.at(-1)),/old-unverified/);
+  assert.equal((await send(intact)).status,409);
+  const changedResult=structuredClone(idless);
+  changedResult.at(-3).parts[0].functionResponse.response.ok=false;
+  changedResult[changedResult.length-1]=user("Continue with this altered result.");
+  assert.equal((await send(changedResult)).status,409);
+  assert.equal(sent.length,6);
 });
 test("the three Antigravity entry points share Copilot receipts and dispatch decisions in all six directions",async t=>{
   const f=fixture(t,"stopped"), sent=[];

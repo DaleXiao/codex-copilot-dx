@@ -1,7 +1,7 @@
-# CCDX 1.5.18
+# CCDX 1.5.19
 
-- Antigravity removes Gemini thought signatures before sending verified Copilot history to Chat Completions. Google sign-in in the standalone App, CCDX gateway mode, and Antigravity in the Gemini App can reuse the same local tool receipts when the original account, model, and conversation match.
-- Antigravity can compact verified Copilot tool history and continue in the same conversation. Compaction reads the original receipts. Equivalent tool-result replays are blocked before dispatch.
-- The Codex native tool launcher uses the installed CCDX path across service updates. Codex can start when its optional tool host is missing.
+- Older Antigravity Copilot conversations can continue from their confirmed text when earlier tool records are unavailable. Recovery preserves the entire new user message and blocks automatic retries of interrupted recovery turns.
+- The Gemini App, standalone Antigravity with Google sign-in, and standalone gateway mode can reuse verified tool receipts in the same conversation even when the App omits historical tool IDs. Equivalent replays are blocked before dispatch.
+- Automatic checkpoints preserve verified tool results for the next ordinary continuation. Copilot stream errors are reported as upstream failures.
 
-Unverified: continuation of original affected conversations whose tool records are no longer available.
+Unverified: automatic compaction initiated by the standalone App in gateway mode.

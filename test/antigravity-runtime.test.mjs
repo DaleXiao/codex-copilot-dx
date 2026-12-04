@@ -6,6 +6,7 @@ import path from "node:path";
 import {request as httpsRequest} from "node:https";
 import {Readable} from "node:stream";
 import {DatabaseSync} from "node:sqlite";
+import {createAdapterHandler} from "../src/adapter.mjs";
 import {createAntigravityRuntime} from "../src/antigravity-runtime.mjs";
 import {mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {writeGithubTokenMetadata} from "../src/auth-credentials.mjs";
@@ -47,6 +48,41 @@ test("first Copilot enablement prefers Carbon High and re-enable honors explicit
   const other = fixture(t);
   const noHigh = other.createRuntime({ ...other.options, models: () => ({ data: [] }) });
   assert.equal((await noHigh.action(enable)).default_model, null);
+});
+
+test("Copilot error finishes keep the upstream request ID in Antigravity diagnostics",async t=>{
+  const f=fixture(t),model="ccdx-copilot-gemini-4-carbon-high";
+  await f.runtime.action({action:"enable",accept_background_copilot:true});
+  let dispatches=0;
+  const handler=createAdapterHandler({env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},
+    antigravityOptions:{readToken:()=>"synthetic-copilot-error-account"},codexClient:{async chatCompletions(body,dispatch){
+      await dispatch.onUpstreamStart();dispatches++;
+      const requestId=body.stream?"fixture-copilot-stream-id":"fixture-copilot-json-id";
+      const error={choices:[{finish_reason:"error"}]};
+      const headers={"x-github-request-id":requestId};
+      return body.stream?new Response('data: '+JSON.stringify(error)+'\n\ndata: [DONE]\n\n',{headers}):Response.json(error,{headers});
+    }}});
+  t.after(()=>handler.cleanup());
+  for(const [method,status,id] of [["streamGenerateContent",200,"fixture-copilot-stream-id"],["generateContent",502,"fixture-copilot-json-id"]]){
+    const body={model,requestType:"agent",request:{labels:{root_cascade_id:method},contents:[{role:"user",parts:[{text:"fixture"}]}]}};
+    const send=()=>{
+      const req=Readable.from([JSON.stringify(body)]);
+      Object.assign(req,{method:"POST",url:`/antigravity/v1internal:${method}`,socket:{remoteAddress:"127.0.0.1"},
+        headers:{host:"127.0.0.1","content-type":"application/json",authorization:"Bearer synthetic-native-app"}});
+      return invokeAdapterRequest({},req,handler);
+    };
+    const response=await send();
+    assert.equal(response.status,status,response.text);
+    assert.match(response.text,/Copilot reported an upstream failure/);
+    const failure=handler.snapshot().http_errors.recent.find(row=>row.request_id===response.headers["X-Request-Id"]);
+    assert.equal(failure?.code,"ccdx_antigravity_upstream_finish_error");
+    assert.equal(failure?.origin,"upstream_event");
+    assert.equal(failure?.upstream_request_id,id);
+    assert.equal(failure?.upstream_code,undefined);
+    const before=dispatches;
+    assert.equal((await send()).status,409);
+    assert.equal(dispatches,before);
+  }
 });
 
 test("a fresh native-only TLS gateway isolates token counts and recovers a signed compacted suffix",async t=>{

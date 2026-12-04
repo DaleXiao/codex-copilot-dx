@@ -125,7 +125,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
     const handoff=gateway&&continuation?reconnect.channel(res):null;
     if(handoff)res=handoff.response;
     const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,releaseModelSwitch,release=()=>{},releaseControl,session,body,request,preparedHistory,converted,finish,continued,keepalive,recordDeliveryLoss,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
-    let interruptedGatewayStream=false, failedStreamResponse;
+    let interruptedGatewayStream=false, failedStreamResponse, copilotResponseHeaders;
     const releaseInput=()=>{
       body=null;request=null;preparedHistory=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -781,6 +781,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const upstream=compacting&&compaction?await compaction.run({body:session.body,protocol:"chat",scope:JSON.stringify(["gemini","github",compactionProfile()]),source:"github",client:"gemini",
         inputLimit:target.maxTokens,outputAllowance:session.body.max_completion_tokens||session.body.max_tokens||0,native:chatCompletions,options:callOptions,
         summarize:compactionSummarizer(session.body,"chat",client.chatCompletions,{requireChatDone:true}),onActivity:()=>abort.setTimeout(streamIdleTimeoutMs,"compaction_idle_timeout")}):await chatCompletions(session.body,callOptions);
+      copilotResponseHeaders=upstream.headers;
       releaseInput();
       markUpstreamHeaders(upstream.status);
       if(reconnectKey)abort.clearTimeout();
@@ -965,8 +966,10 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(!cancelled||!["completed","incomplete"].includes(outcome))outcome=cancelled?"cancelled":"failed";
       const origin=outcome==="cancelled"?"client_disconnect":currentRequestContext()?.errorOrigin||(abort.reason||phase==="admission"?"transport":["privacy","source_admission","upstream_http","upstream_event"].includes(error.origin)?error.origin:error.statusCode<500?"client_validation":phase==="upstream_event"?"upstream_event":"transport");
       markResponseErrorOrigin(origin);markResponseTerminal(outcome,{origin});
-      if(res.headersSent&&outcome==="failed")currentRequestContext()?.onHttpError?.({
+      const sourceHeaders=origin==="upstream_event"?copilotResponseHeaders:undefined;
+      if((res.headersSent||sourceHeaders)&&outcome==="failed")currentRequestContext()?.onHttpError?.({
         code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:origin==="upstream_event"||Boolean(abort.reason),
+        ...(sourceHeaders?{headers:sourceHeaders}:{}),
       });
       const recoveryCode=continued?.recoveryCode?.()||(recoverableToolErrors.has(error.code)?continued?.waitingRecoveryCode:null);
       if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode+": open CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress, then send a new message in the original conversation.";

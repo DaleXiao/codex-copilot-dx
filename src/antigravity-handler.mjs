@@ -125,7 +125,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
     const handoff=gateway&&continuation?reconnect.channel(res):null;
     if(handoff)res=handoff.response;
     const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,releaseModelSwitch,release=()=>{},releaseControl,session,body,request,preparedHistory,converted,finish,continued,keepalive,recordDeliveryLoss,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
-    let interruptedGatewayStream=false, failedStreamResponse;
+    let interruptedGatewayStream=false, failedStreamResponse, deliveredStateDownstream=false;
     const releaseInput=()=>{
       body=null;request=null;preparedHistory=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -716,8 +716,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       inspection?.verifyReceipts?.(converted.chat);
       if(continued?.recovering)converted.chat.messages.unshift({
         role:"system",content:continued.recovering.toolMayHaveRun===false
-          ?"Continue from the confirmed history and answer the user's new message."
-          :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action.",
+          ?"Continue from the confirmed history and answer the user's new message. Tools are disabled on this recovery turn: do not call any tools, reply in plain text only."
+          :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action. Tools are disabled on this recovery turn: do not call any tools, reply in plain text only.",
       });
       if((batchScope||inspection)&&gatewayProfile!==verifiedProfile||toolHistory&&!ownsCopilotTurn())
         throw httpError("The Copilot account changed during Antigravity continuation",409);
@@ -867,6 +867,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         keepalive.activity();
         const writing=writeOrDrain(res,wire,{signal:abort.signal});
         const written=await writing;
+        if(written&&(candidate?.finishReason||candidate?.content?.parts?.some(part=>part?.functionCall||!part?.thought&&part?.text)))deliveredStateDownstream=true;
         if(written&&!deliveredContent&&candidate?.content?.parts?.some(part=>part.functionCall||!part.thought&&part.text)){
           deliveredContent=true;markFirstOutput("delta");markAntigravityProgress("downstream_first_content");
         }
@@ -934,7 +935,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       res.end();
     }catch(error){
       keepalive?.stop();
-      if(upstreamProvenNotSent(error)){
+      const clientDisconnected=error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason);
+      if(upstreamProvenNotSent(error)||(phase==="upstream_event"&&!deliveredStateDownstream&&!clientDisconnected)){
         try{continued?.notSent?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
       }
       if(recordDeliveryLoss&&(error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason))){

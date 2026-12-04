@@ -321,3 +321,28 @@ test("thinking-only success is not reported as a completed answer", async () => 
   assert.throws(() => chatToAntigravity({ choices: [{ finish_reason: "stop", message: { reasoning_content: "thinking" } }],
     usage: { completion_tokens: 9, reasoning_tokens: 8 } }, new Map()), diagnostic);
 });
+
+test("delta.reasoning_text and message.reasoning_text project as thought parts and advance stream progress", async () => {
+  const nonStream = chatToAntigravity({ choices: [{ finish_reason: "stop", message: { reasoning_text: "thinking...", content: "answer" } }] }, new Map());
+  assert.deepEqual(nonStream.candidates[0].content.parts, [{ text: "thinking...", thought: true }, { text: "answer" }]);
+
+  const event = (delta, finish_reason) => "data: " + JSON.stringify({ choices: [{ delta, finish_reason }] }) + "\n\n";
+  const source = event({ content: null, role: "assistant", reasoning_text: "step 1" }) +
+    event({ content: "done", role: "assistant" }, "stop") + "data: [DONE]\n\n";
+  let progress = 0;
+  const parts = [];
+  for await (const chunk of chatStreamToAntigravity(new Response(source), new Map(), { onProgress: () => { progress++; } })) {
+    if (chunk.response.candidates[0].content?.parts) parts.push(...chunk.response.candidates[0].content.parts);
+  }
+  assert.equal(progress, 2);
+  assert.deepEqual(parts, [{ text: "step 1", thought: true }, { text: "done" }]);
+});
+
+test("stream fails fast when an upstream tool call arrives while tools are disabled", async () => {
+  const encoder = new TextEncoder();
+  let controller;
+  const response = new Response(new ReadableStream({ start(c) { controller = c; } }));
+  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call-1", function: { name: "read_file", arguments: "{}" } }] } }] })}\n\n`));
+  const iterator = chatStreamToAntigravity(response, new Map());
+  await assert.rejects(() => iterator.next(), { code: "ccdx_antigravity_protocol", statusCode: 502 });
+});

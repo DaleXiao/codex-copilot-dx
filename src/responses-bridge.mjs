@@ -630,7 +630,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       const delta = choice?.delta;
       if (!delta) continue;
       const parts = messageParts(delta);
-      if (parts.length || delta.reasoning_content ||
+      if (parts.length || delta.reasoning_content || delta.reasoning_text ||
         Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => call?.function?.arguments))
         abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
       if (isGeminiModelId(requestModel) || isGeminiModelId(actualModel)) {

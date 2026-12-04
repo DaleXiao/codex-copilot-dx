@@ -359,7 +359,7 @@ export function createAntigravityContinuation(store) {
       }
       return projected;
     };
-    const recoveryRequest = cut => ({ ...request, contents: project(cut), tools: [],
+    const recoveryRequest = cut => ({ ...request, contents: project(cut),
       toolConfig: { functionCallingConfig: { mode: "NONE" } } });
     const through = contents.length - 1;
     const newUserInput = Boolean(waiting && isAntigravityUserInput(contents[through]));

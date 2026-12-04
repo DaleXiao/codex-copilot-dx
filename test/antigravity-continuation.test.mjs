@@ -154,6 +154,30 @@ test("an interrupted legacy recovery requires confirmation before another dispat
   assert.equal(next.request.toolConfig, undefined);
 });
 
+test("recovery keeps the latest framed App turn with its attached context", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const engine = createAntigravityContinuation(open());
+  const initial = [user("confirmed question"), modelText("confirmed answer"), user("interrupted request")];
+  const prepare = contents => engine.prepare(scope, owner, { contents }, [], true);
+  const earlier = prepare(initial);
+  earlier.begin({ messages: [] });
+  earlier.end();
+  engine.arm(owner, earlier.id);
+  const authored = model => user(`<USER_REQUEST>\nRepeated question\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nApp metadata\n</ADDITIONAL_METADATA>\n\n<USER_SETTINGS_CHANGE>\n${model}\n</USER_SETTINGS_CHANGE>`);
+  const old = [authored("Select Argon Low"), user("<SYSTEM_MESSAGE>Context for the old attempt</SYSTEM_MESSAGE>")];
+  const current = [authored("Select Carbon High"), user("<SYSTEM_MESSAGE>Context for the latest request</SYSTEM_MESSAGE>")];
+  const history = [...initial, modelText("unfinished reply"), ...old, ...current];
+  const resumed = prepare(history);
+  assert.deepEqual(resumed.request.contents, [...initial, ...current]);
+  assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+  resumed.begin(antigravityToChat(resumed.request, { model: "fixture" }).chat);
+  resumed.finish([]);
+  resumed.end();
+  assert.throws(() => prepare(history), { code: "ccdx_antigravity_continuation_already_sent" });
+  const next = [modelText("confirmed reply"), user("next user turn")];
+  assert.deepEqual(prepare([...history, ...next]).request.contents, [...initial, ...current, ...next]);
+});
+
 test("an interrupted turn resumes only from a new supported message and an exact checkpoint", t => {
   const { open } = fixture(t), owner = "owner", scope = "scope";
   const engine = createAntigravityContinuation(open());

@@ -175,9 +175,18 @@ function durableRecoveryCut(contents, from, through) {
       next: historyDigest(contents.slice(through, through + 1)) } };
 }
 
+function hasNativeUserRequest(item) {
+  const text = item.parts.length === 1 && typeof item.parts[0].text === "string" && item.parts[0].text.trimStart();
+  if (!text || !text.startsWith("<USER_REQUEST>")) return false;
+  const close = text.lastIndexOf("</USER_REQUEST>");
+  if (close <= "<USER_REQUEST>".length || !text.slice("<USER_REQUEST>".length, close).trim()) return false;
+  const metadata = text.slice(close + "</USER_REQUEST>".length).trimStart();
+  return metadata.startsWith("<ADDITIONAL_METADATA>") && metadata.includes("</ADDITIONAL_METADATA>");
+}
+
 function recoveryInputStart(contents, from, end) {
   // The App can split one user turn into the user's message and follow-up context.
-  while (end > from && isAntigravityUserInput(contents[end - 1])) end--;
+  while (end > from && isAntigravityUserInput(contents[end - 1]) && !hasNativeUserRequest(contents[end])) end--;
   return end;
 }
 

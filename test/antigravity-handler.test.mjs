@@ -1751,7 +1751,9 @@ test("large tool integers survive the incoming request and outgoing function cal
 });
 test("a truncated upstream stream reports an error without a successful finish",async()=>{
   const f=fixture({client:{chatCompletions:async()=>new Response('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')}}),result=await invoke(f.handler,body()).done;
-  assert.match(result.text,/partial/);assert.match(result.text,/ended before completion/);assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+  assert.equal(result.status,200);assert.match(result.text,/partial/);
+  assert.match(result.text,/ended before completion\. Missing finish_reason and \[DONE\]/);
+  assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
 });
 test("a malformed Copilot event after output fails the same stream without replay", async()=>{
   let calls=0;

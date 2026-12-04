@@ -353,12 +353,14 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
   for await (const data of webSseData(response, { onChunk })) { yield* frame(data);if (done) break; }
   if (!done || !finish) {
     if (!visible && !calls.size && validCount(usage?.completion_tokens) && usage.completion_tokens > 0) throw emptyChatReply(usage);
-    throw invalid("Upstream Chat stream ended before completion", 502);
+    const missing = done ? "finish_reason" : finish ? "[DONE]" : "finish_reason and [DONE]";
+    throw invalid(`Upstream Chat stream ended before completion. Missing ${missing}.`, 502);
   }
   const finishReason = geminiChatFinish.get(finish);
   if (finish === "stop" && !visible && !calls.size) throw emptyChatReply(usage);
-  if (!finishReason || finish === "tool_calls" && !calls.size || finish === "stop" && calls.size)
-    throw invalid("Invalid upstream Chat stream completion", 502);
+  if (!finishReason) throw invalid("Unsupported upstream Chat finish reason", 502);
+  if (finish === "tool_calls" && !calls.size || finish === "stop" && calls.size)
+    throw invalid("Upstream Chat tool calls conflict with the finish reason", 502);
   if (finish === "tool_calls") for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
     yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [chatFunctionPart(call, originalNames)] } }] } };
   }

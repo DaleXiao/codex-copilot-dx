@@ -101,6 +101,8 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       // Node 22 iterators need their statement to stay reachable until the read ends.
       recoveryQuery = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
         WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM records migration WHERE migration.scope=records.scope
+          AND migration.kind='migration' AND migration.id=?))
         ORDER BY records.rowid DESC`);
     } catch (error) { handle.close();throw error; }
     key = secret;
@@ -281,13 +283,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         return transaction(() => fn(scoped(scope, owner)));
       });
     },
-    recoveryRows(owner, visible = () => true) {
+    recoveryRows(owner, visible = () => true, migrationId = null) {
       if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
         const recoveries = [];
-        for (const row of recoveryQuery.iterate(ownerId(owner))) {
+        for (const row of recoveryQuery.iterate(ownerId(owner), migrationId, migrationId)) {
           const record = read(row);
-          if (!visible(record)) continue;
+          if (!visible(record, (kind, id) => read(findRecord.get(row.scope, kind, id)))) continue;
           recoveries.push({ record, scope: row.scope, kind: row.kind });
           if (recoveries.length === 20) break;
         }
@@ -300,7 +302,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`).get(ownerId(owner), ticket);
         if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
         const record = read(row), state = "recovery";
-        validate?.(record);
+        validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
         const value = { ...record.value };
         const body = sealContextCompaction(JSON.stringify(value), {
           key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,

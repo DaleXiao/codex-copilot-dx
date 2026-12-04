@@ -115,6 +115,34 @@ test("committed pre-dispatch state survives abrupt process exit and fences late 
   assert.throws(() => engine.prepare(scope, owner, request), { code: "ccdx_antigravity_continuation_already_sent" });
 });
 
+test("an interrupted legacy recovery requires confirmation before another dispatch", t => {
+  const { open } = fixture(t), owner = "legacy-owner", scope = "verified-bound-scope";
+  const engine = createAntigravityContinuation(open()), args = { legacyRecovery: true };
+  const contents = [user("old user text"), { role: "model", parts: [{ functionCall: { id: "old-call", name: "read_file", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "old-call", name: "read_file", response: { ok: true } } }] },
+    modelText("old visible response"), user("continue in this conversation")];
+  const prepare = history => engine.prepare(scope, owner, { contents: history }, [], true, undefined, args);
+  const first = prepare(contents);
+  assert.equal(first.request.toolConfig.functionCallingConfig.mode, "NONE");
+  first.begin(antigravityToChat(first.request, { model: "fixture" }).chat, undefined, { atDispatch: true });
+  first.end();
+  assert.throws(() => prepare([...contents, user("App retry after the interrupted stream")]),
+    { code: "ccdx_antigravity_continuation_legacy_recovery_pending" });
+  const normal = engine.prepare("unrelated-scope", owner, { contents: [user("unrelated input")] });
+  normal.begin({ messages: [] });normal.end();
+  assert.throws(() => engine.arm(owner, normal.id, { legacyOnly: true }),
+    { code: "ccdx_antigravity_continuation_recovery_expired" });
+  assert.equal(engine.recoveryRows(owner, { legacyOnly: true }).length, 1);
+  const [interrupted] = engine.recoveryRows(owner, { legacyOnly: true });
+  assert.equal(interrupted.id, first.id);
+  engine.arm(owner, interrupted.id, { legacyOnly: true });
+  const resumed = prepare([...contents, user("explicit recovery after confirmation")]);
+  resumed.begin(antigravityToChat(resumed.request, { model: "fixture" }).chat, undefined, { atDispatch: true });
+  resumed.finish([]);resumed.end();
+  const next = prepare([...contents, user("explicit recovery after confirmation"), modelText("confirmed"), user("use a new tool")]);
+  assert.equal(next.request.toolConfig, undefined);
+});
+
 test("an interrupted turn resumes only from a new supported message and an exact checkpoint", t => {
   const { open } = fixture(t), owner = "owner", scope = "scope";
   const engine = createAntigravityContinuation(open());

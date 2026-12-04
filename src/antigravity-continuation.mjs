@@ -99,6 +99,11 @@ const legacyToolHistory = "legacy-tool-history";
 const maxLegacyMessages = 16_384;
 const itemDigest = item => historyDigest([item]);
 const userDigest = item => isAntigravityUserInput(item) ? itemDigest(item) : null;
+const isLegacyRecoveryAttempt = (attempt, migration) => Boolean(attempt &&
+  (attempt.value.legacyRecovery === true || migration && migration.confirmationGuard !== true));
+const legacyRecoveryPending = id => continuationError("legacy_recovery_pending",
+  "The old conversation recovery was interrupted. In CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress for recovery code "
+  + id.slice(0, 8) + ". Then send a new message in the original conversation.");
 
 function recoverLegacyToolHistory(history, saved, inspectOnly) {
   const { contents } = history, last = contents.length - 1;
@@ -310,11 +315,12 @@ export function createAntigravityContinuation(store) {
     const raw = request.contents;
     history ??= prepareAntigravityCopilotHistory(raw);
     const containsTools = legacyRecovery && hasAntigravityToolHistory(history.contents);
-    const legacy = legacyRecovery && (containsTools || !inspectOnly) && store.view(scope, owner, db => {
+    const legacyState = legacyRecovery && (containsTools || !inspectOnly) && store.view(scope, owner, db => {
       const saved = db.get("migration", legacyToolHistory)?.value;
       if (!saved && (!containsTools || db.hasHistory())) return null;
-      return recoverLegacyToolHistory(history, saved, inspectOnly);
+      return { saved, projection: recoverLegacyToolHistory(history, saved, inspectOnly) };
     });
+    const legacy = legacyState?.projection;
     const { contents, boundaries, digest } = legacy?.history ?? history;
     const checkpoint = contents.length, id = ticket(scope, "canonical\0" + digest);
     const legacyId = ticket(scope, digest);
@@ -361,8 +367,12 @@ export function createAntigravityContinuation(store) {
       throw replay();
     }
     const running = dispatchIsAlive(waiting);
-    const canRecover = allowInterruption && (waiting?.state === "unknown"
-      || waiting?.state === "sent" && running !== true && !active.has(waiting.id));
+    const unconfirmed = waiting?.state === "unknown" || waiting?.state === "sent" && running !== true && !active.has(waiting.id);
+    const continuingLegacy = isLegacyRecoveryAttempt(waiting, legacyState?.saved);
+    // Code Assist can append a retry instruction without a new user action.
+    // A changed history is not consent to dispatch an interrupted migration.
+    if (continuingLegacy && unconfirmed) throw legacyRecoveryPending(waiting.id);
+    const canRecover = allowInterruption && unconfirmed;
     const manualRecovery = waiting?.state === "recovery";
     const locations = rewrites.map(({value:cut}) => cut.through);
     if (manualRecovery || canRecover || waiting?.state === "tool_wait") locations.push(waiting.value.checkpoint);
@@ -751,7 +761,7 @@ export function createAntigravityContinuation(store) {
             remember(kind, record);
             db.put(kind, record, state, value);
           };
-          if (legacy?.migration) put("migration", legacyToolHistory, "verified", legacy.migration);
+          if (legacy?.migration) put("migration", legacyToolHistory, "verified", { ...legacy.migration, confirmationGuard: true });
           if (latest) {
             put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
             if (recovering) {
@@ -777,6 +787,7 @@ export function createAntigravityContinuation(store) {
           idless = claim?.(previousRows ? { ...db, put } : db) === true;
           const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
           db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, tail, at: Date.now(), workerPid: process.pid,
+            ...(legacy?.migration || continuingLegacy && recovering ? { legacyRecovery: true } : {}),
             ...(compactedMatches ? { compactedHistoryShift } : {}),
             ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
             ...(dispatchIdentity ? { awaitingHeaders: trackResponseHeaders, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}) });
@@ -891,14 +902,19 @@ export function createAntigravityContinuation(store) {
   return {
     prepare,
     prepareNative,
-    recoveryRows(owner) {
-      return store.recoveryRows(owner, record => !active.has(record.id) && dispatchIsAlive(record) !== true).map(({ record }) => ({
+    recoveryRows(owner, { legacyOnly = false } = {}) {
+      return store.recoveryRows(owner, (record, readScope) => !active.has(record.id) && dispatchIsAlive(record) !== true
+        && (!legacyOnly || isLegacyRecoveryAttempt(record, readScope("migration", legacyToolHistory)?.value)), legacyOnly ? legacyToolHistory : null).map(({ record }) => ({
         id: record.id, at: record.value.at, state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",
       }));
     },
-    arm(owner, id) {
+    arm(owner, id, { legacyOnly = false } = {}) {
       if (active.has(id)) throw stillRunning();
-      store.arm(owner, id, record => { if (dispatchIsAlive(record) === true) throw stillRunning(); });
+      store.arm(owner, id, (record, readScope) => {
+        if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", legacyToolHistory)?.value))
+          throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
+        if (dispatchIsAlive(record) === true) throw stillRunning();
+      });
     },
   };
 }

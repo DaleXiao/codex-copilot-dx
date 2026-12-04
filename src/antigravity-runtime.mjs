@@ -293,9 +293,9 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(wire.method!=="countTokens")res.once("finish",()=>{if(res.statusCode>=200&&res.statusCode<300)listener.observe?.("inference");});
     return handler(req,res,{...wire,launch:listener});
   }
-  function recoveryOwners(saved, sourceEnabled){
+  function recoveryOwners(saved, sourceEnabled, legacyOnly=false){
     const copilot=saved.enabled&&sourceEnabled?continuationIdentity():null;
-    const native=saved.native_source&&profileFor(saved.native_source);
+    const native=!legacyOnly&&saved.native_source&&profileFor(saved.native_source);
     return [...new Set([copilot?.owner,copilot?.previousOwner,native].filter(Boolean))];
   }
   function snapshot(){
@@ -318,8 +318,9 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const reload=current?.launch_mode==="gateway"||(!current?.launch_mode&&gatewayActive)?gatewayReload:googleReload;
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
     let recoveries=[],continuationUnavailable=false;
-    if(gatewayActive)try{
-      recoveries=recoveryOwners(config,sourceEnabled).flatMap(owner=>handler.continuation.recoveryRows(owner))
+    if(gatewayActive||config.enabled&&sourceEnabled)try{
+      const legacyOnly=!gatewayActive;
+      recoveries=recoveryOwners(config,sourceEnabled,legacyOnly).flatMap(owner=>handler.continuation.recoveryRows(owner,{legacyOnly}))
         .sort((a,b)=>b.at-a.at).slice(0,20);
     }catch{continuationUnavailable=true;}
     const model_switches=config.enabled&&sourceEnabled&&modelSwitches.size?modelSwitches.pending(continuationOwner(),modelSwitchRevision(config)):[];
@@ -348,10 +349,11 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     if(operation==="recover"){
       if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Choose Continue from confirmed progress next to the recovery code in the CCDX WebUI",400);
-      const owners=gateway?.active()?recoveryOwners(settings(),access().providers.github):[];
-      if(!owners.length)throw httpError("Antigravity gateway recovery is unavailable",409);
+      const legacyOnly=gateway?.active()!==true;
+      const owners=recoveryOwners(settings(),access().providers.github,legacyOnly);
+      if(!owners.length)throw httpError("Antigravity recovery is unavailable",409);
       for(const [index,owner] of owners.entries()){
-        try{handler.continuation.arm(owner,input.recovery_id);break;}
+        try{handler.continuation.arm(owner,input.recovery_id,{legacyOnly});break;}
         catch(error){if(error.code!=="ccdx_antigravity_continuation_recovery_expired"||index===owners.length-1)throw error;}
       }
       lastOperation={action:operation,status:"recovery_ready"};

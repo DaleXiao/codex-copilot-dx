@@ -7,6 +7,7 @@ import { normalizeCallLessToolOutputs, regroupImageToolOutputs } from "./respons
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { chatUsageForResponses } from "./usage-normalization.mjs";
 import { isGeminiModelId } from "./models.mjs";
+import { RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import {
   abortErrorStatusCode,
   isAbortLikeError,
@@ -440,7 +441,12 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     return false;
   }
   onUpstreamResponse?.(resp);
-  abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+  const effectiveIdleTimeoutMs = !process.env.CCDX_STREAM_IDLE_TIMEOUT_MS
+    && streamIdleTimeoutMs === RUNTIME_DEFAULTS.streamIdleTimeoutMs
+    && isGeminiModelId(requestModel) && declaredToolNames.size > 0
+    ? Math.max(streamIdleTimeoutMs, RUNTIME_DEFAULTS.geminiToolStreamIdleTimeoutMs)
+    : streamIdleTimeoutMs;
+  abort?.setTimeout(effectiveIdleTimeoutMs, "stream_idle_timeout");
   const respId = `resp_${uid()}`;
   const createdAt = Math.floor(Date.now() / 1000);
   let actualModel = requestModel;
@@ -625,14 +631,14 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
         markOutputTokens(usage?.output_tokens);
       }
       const choice = parsed.choices?.[0];
-      if (choice?.finish_reason && choice.finish_reason !== finishReason) abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+      if (choice?.finish_reason && choice.finish_reason !== finishReason) abort?.setTimeout(effectiveIdleTimeoutMs, "stream_idle_timeout");
       if (choice?.finish_reason) finishReason = choice.finish_reason;
       const delta = choice?.delta;
       if (!delta) continue;
       const parts = messageParts(delta);
       if (parts.length || delta.reasoning_content || delta.reasoning_text ||
         Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => call?.function?.arguments))
-        abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+        abort?.setTimeout(effectiveIdleTimeoutMs, "stream_idle_timeout");
       if (isGeminiModelId(requestModel) || isGeminiModelId(actualModel)) {
         if (parts.some(part => !part.thought && part.text.trim())) markPerformanceOutput();
       } else if (parts.length || isChatOutputDelta(delta)) markPerformanceOutput();

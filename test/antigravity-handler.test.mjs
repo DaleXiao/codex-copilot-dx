@@ -2067,3 +2067,53 @@ test("zero-delivery upstream stream failure unwinds continuation so automatic re
   assert.match(retry.text, /recovered on automatic retry/);
   assert.equal(attempts, 2);
 });
+
+test("tool-enabled Gemini Copilot streams get 5-minute idle headroom by default unless explicitly configured", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reading = Promise.withResolvers();
+  const f = fixture({
+    streamIdleTimeoutMs: 120_000,
+    client: { chatCompletions: async (_, { signal, onUpstreamStart }) => {
+      onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) { signal.addEventListener("abort", () => controller.error(signal.reason), { once: true }); },
+        pull() { reading.resolve(signal); },
+      }));
+    } },
+  });
+  const reqWithTools = body();
+  reqWithTools.request.tools = [{ functionDeclarations: [{ name: "write_file", parameters: { type: "OBJECT", properties: {} } }] }];
+  const done = invoke(f.handler, reqWithTools).done;
+  const signal = await reading.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  // Survives past 120s (standard default) while Gemini buffers a large atomic functionCall
+  t.mock.timers.tick(299_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  const result = await done;
+  assert.equal(result.status, 200);
+  assert.match(result.text, /"code":504/);
+
+  // Explicit streamIdleTimeoutConfigured keeps the caller-configured 120s deadline
+  const readingExplicit = Promise.withResolvers();
+  const fExplicit = fixture({
+    streamIdleTimeoutMs: 120_000,
+    streamIdleTimeoutConfigured: true,
+    client: { chatCompletions: async (_, { signal: sig, onUpstreamStart }) => {
+      onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) { sig.addEventListener("abort", () => controller.error(sig.reason), { once: true }); },
+        pull() { readingExplicit.resolve(sig); },
+      }));
+    } },
+  });
+  const doneExplicit = invoke(fExplicit.handler, reqWithTools).done;
+  const sigExplicit = await readingExplicit.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(119_999);
+  assert.equal(sigExplicit.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(sigExplicit.aborted, true);
+  await doneExplicit;
+});

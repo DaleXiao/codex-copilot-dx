@@ -14,6 +14,8 @@ import {createSseKeepalive} from "./sse-keepalive.mjs";
 import {copilotGatewayHistory} from "./antigravity-history.mjs";
 import {continuationError} from "./antigravity-continuation-store.mjs";
 import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,isAntigravityGroupVariant,mergeAntigravityModels} from "./antigravity-models.mjs";
+import {isGeminiModelId} from "./models.mjs";
+import {RUNTIME_DEFAULTS} from "./runtime-config.mjs";
 import {createPrivacyTextFragments} from "./privacy-stream.mjs";
 import {createGoogleResponseObserver,googleUsageEvent} from "./antigravity-usage.mjs";
 import {currentRequestContext,observeRequestedModel} from "./request-context.mjs";
@@ -104,7 +106,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
   checkCopilotModelSwitch=()=>null,
-  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,keepaliveIntervalMs,
+  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,geminiToolStreamIdleTimeoutMs=RUNTIME_DEFAULTS.geminiToolStreamIdleTimeoutMs,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
   generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
@@ -810,7 +812,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         try{continued?.rejectionDelivered?.();}catch{/* The recorded refusal remains available to a retry. */}
         return;
       }
-      abort.setTimeout(stream?streamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
+      // Copilot buffers an entire Gemini functionCall payload into one SSE chunk.
+      // Give large tool-enabled Gemini turns more idle headroom unless the caller configured an explicit idle timeout.
+      const copilotStreamIdleTimeoutMs=stream&&!streamIdleTimeoutConfigured&&streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs&&isGeminiModelId(target.model)&&converted.originalNames.size>0
+        ?Math.max(streamIdleTimeoutMs,geminiToolStreamIdleTimeoutMs):streamIdleTimeoutMs;
+      abort.setTimeout(stream?copilotStreamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
       if(reconnectKey)recordDeliveryLoss=()=>continued?.deliveryLost?.();
       if(!stream){
         const data=JSON.parse(await readBoundedResponseText(upstream,{maxBytes:MAX_REPLY,signal:abort.signal,label:"Copilot response"}));
@@ -879,7 +885,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         onChunk:()=>{
           if(!receivedBytes){receivedBytes=true;markAntigravityProgress("upstream_first_bytes");}
           markUpstreamActivity();
-        },onProgress:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),
+        },onProgress:()=>abort.setTimeout(copilotStreamIdleTimeoutMs,"stream_idle_timeout"),
         onContent:()=>markAntigravityProgress("upstream_first_content"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
         markResponseErrorOrigin("upstream_event");
         const reason=safeUpstreamReason(detail?.code,200,{stream:true})||safeUpstreamReason(detail?.type,200,{stream:true});

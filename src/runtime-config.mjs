@@ -2,6 +2,7 @@ export const RUNTIME_DEFAULTS = Object.freeze({
   upstreamTimeoutMs: 120 * 1000,
   streamHandshakeTimeoutMs: 120 * 1000,
   streamIdleTimeoutMs: 120 * 1000,
+  geminiToolStreamIdleTimeoutMs: 300 * 1000,
   requestBodyTimeoutMs: 120 * 1000,
   maxSseBufferBytes: 8 * 1024 * 1024,
   maxBodyBytes: 64 * 1024 * 1024,

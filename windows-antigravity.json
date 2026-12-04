@@ -2,6 +2,19 @@
   "schema": 1,
   "releases": [
     {
+      "version": "2.38.0",
+      "arm64": [
+        "50cb0a04af9fd0d83b11999a67fa29098916e8aabbd1ca52a3621efa31ac34bd",
+        "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+        "aeb6f3dd0220054226da07c1294a169033a2cb1034cdda4ebd48d1a5fb0b99bf"
+      ],
+      "x64": [
+        "a2cfe25aa124735d61eade534e78968863bb1608849c533ba51e673c28cd148b",
+        "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+        "4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4"
+      ]
+    },
+    {
       "version": "2.37.0",
       "x64": [
         "924dd2271ef753c736c416b0d33ad3a179f7fc995511ffbf4b658b7db9258cfb",

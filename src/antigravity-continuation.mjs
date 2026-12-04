@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
 import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
-import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, restoreSettledToolGroups, restoreSubmittedToolIds } from "./antigravity-history.mjs";
+import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, hasAntigravityToolHistory, omitLegacyAntigravityTools,
+  restoreSettledToolGroups, restoreSubmittedToolIds } from "./antigravity-history.mjs";
 import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./antigravity-tool-ids.mjs";
 import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 import { legacyHistoryAttempts, matchCompactedToolAttempt, compactedDispatchStatus } from "./antigravity-legacy-history.mjs";
@@ -92,6 +93,40 @@ const nativeHistoryDigest = (contents, length = contents.length) =>
 
 export function prepareAntigravityCopilotHistory(raw, projected = copilotGatewayHistory(raw)) {
   return { ...projected, digest: historyDigest(projected.contents) };
+}
+
+const legacyToolHistory = "legacy-tool-history";
+const maxLegacyMessages = 16_384;
+const itemDigest = item => historyDigest([item]);
+const userDigest = item => isAntigravityUserInput(item) ? itemDigest(item) : null;
+
+function recoverLegacyToolHistory(history, saved, inspectOnly) {
+  const { contents } = history, last = contents.length - 1;
+  if (!saved) {
+    if (contents.length > maxLegacyMessages) return null;
+    const anchor = inspectOnly ? null : userDigest(contents[last]);
+    if (!inspectOnly && !anchor) return null;
+    const end = inspectOnly ? contents.length : last;
+    const kept = omitLegacyAntigravityTools(contents, 0, end);
+    if (!kept) return null;
+    return { history: prepareAntigravityCopilotHistory(kept), initial: true,
+      migration: inspectOnly ? null : { anchor, digest: historyDigest(contents, end), prefix: contents.slice(0, end).map(itemDigest) } };
+  }
+
+  const { prefix, anchor } = saved;
+  let end = prefix.length, from = 0;
+  // An exact prefix also distinguishes a later, deliberate repetition of the
+  // recovery message. After compaction, accept only an unambiguous saved suffix.
+  if (userDigest(contents[end]) !== anchor || historyDigest(contents, end) !== saved.digest) {
+    const anchors = contents.flatMap((item, i) => userDigest(item) === anchor ? [i] : []);
+    end = anchors.length === 1 ? anchors[0] : -1;
+    from = end;
+    for (let i = prefix.length - 1; i >= 0 && from > 0 && itemDigest(contents[from - 1]) === prefix[i]; i--) from--;
+  }
+  if (!inspectOnly && userDigest(contents[last]) === anchor && (end === -1 || end === last)) throw replay();
+  if (end < 0) return null;
+  const kept = omitLegacyAntigravityTools(contents, from, end);
+  return kept ? { history: prepareAntigravityCopilotHistory(kept) } : null;
 }
 
 function checkpointTail(contents, digest = historyDigest) {
@@ -269,15 +304,23 @@ export function createAntigravityContinuation(store) {
     };
   }
 
-  function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity, { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false } = {}) {
+  function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity,
+    { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false, legacyRecovery = false } = {}) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
-    const { contents, boundaries, digest } = history ?? prepareAntigravityCopilotHistory(raw);
+    history ??= prepareAntigravityCopilotHistory(raw);
+    const containsTools = legacyRecovery && hasAntigravityToolHistory(history.contents);
+    const legacy = legacyRecovery && (containsTools || !inspectOnly) && store.view(scope, owner, db => {
+      const saved = db.get("migration", legacyToolHistory)?.value;
+      if (!saved && (!containsTools || db.hasHistory())) return null;
+      return recoverLegacyToolHistory(history, saved, inspectOnly);
+    });
+    const { contents, boundaries, digest } = legacy?.history ?? history;
     const checkpoint = contents.length, id = ticket(scope, "canonical\0" + digest);
-    const legacy = ticket(scope, digest);
+    const legacyId = ticket(scope, digest);
     const rawLegacy = raw.length !== contents.length || raw.some((item, i) => item?.role !== contents[i]?.role)
       ? ticket(scope, historyDigest(raw)) : null;
-    const attemptKeys = rawLegacy ? [id, legacy, rawLegacy] : [id, legacy];
+    const attemptKeys = rawLegacy ? [id, legacyId, rawLegacy] : [id, legacyId];
     const retryUnsent = row => dispatchIdentity && row?.value.dispatchIdentity === dispatchIdentity
       && row.value.beforeDispatch && row.value.replayAllowed && attemptKeys.includes(row.id) && !active.has(row.id)
       && (row.state === "unknown" || row.state === "sent" && dispatchIsAlive(row) === false);
@@ -371,7 +414,9 @@ export function createAntigravityContinuation(store) {
     }
     const userInterrupted = boundary !== undefined && through >= boundary && newUserInput;
     const recoveryCut = from => durableRecoveryCut(contents, from, through);
-    let recovering, value = { ...request, contents };
+    let recovering, value = legacy?.initial
+      ? { ...request, contents, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } }
+      : { ...request, contents };
     let parallelProof, parallelParts;
     const parallel = userInterrupted && (waiting?.state === "recovery" || waiting?.state === "tool_wait" && allowInterruption)
       && waiting.value.ids?.length && store.view(scope, owner, db => {
@@ -571,7 +616,7 @@ export function createAntigravityContinuation(store) {
     }
 
     const prepared = {
-      id, request: value, recovering, verifyTools, turn: { count: checkpoint, digest },
+      id, request: value, recovering, legacyProjection: Boolean(legacy), verifyTools, turn: { count: checkpoint, digest },
       legacyHistory: value.contents === contents ? { contents: raw, boundaries } : null,
       anchor: { start: value.contents.length, prefix: value.contents === contents ? digest : historyDigest(value.contents),
         canonical: true, get tail() { return checkpointTail(value.contents); } },
@@ -643,6 +688,7 @@ export function createAntigravityContinuation(store) {
           if (refused) throw refused;
           const previous = priorAttempt(attempts);
           if (previous) throw replay();
+          if (legacy?.migration && db.hasHistory()) throw turnChanged();
           const latest = waitingAttempt(db);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
             throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
@@ -695,7 +741,7 @@ export function createAntigravityContinuation(store) {
             if (state !== "new") throw historyUnverified();
           }
           // A definitive source refusal can unwind only this dispatch's changes.
-          const previousRows = atDispatch && (latest || claim || results.size) ? new Map() : null;
+          const previousRows = atDispatch && (latest || claim || results.size || legacy?.migration) ? new Map() : null;
           function remember(kind, record) {
             if (!previousRows) return;
             const key = kind + "\0" + record;
@@ -705,6 +751,7 @@ export function createAntigravityContinuation(store) {
             remember(kind, record);
             db.put(kind, record, state, value);
           };
+          if (legacy?.migration) put("migration", legacyToolHistory, "verified", legacy.migration);
           if (latest) {
             put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
             if (recovering) {
@@ -821,7 +868,7 @@ export function createAntigravityContinuation(store) {
     };
     if (!inspectOnly) return prepared;
     return {
-      request: value, verifyTools, restoreSettledHistory: prepared.restoreSettledHistory, attachReasoning: prepared.attachReasoning,
+      request: value, legacyProjection: Boolean(legacy), verifyTools, restoreSettledHistory: prepared.restoreSettledHistory, attachReasoning: prepared.attachReasoning,
       verifyReceipts(chat) {
         const receipts = chat.messages.filter(message => message.role === "tool");
         if (!receipts.length) return;

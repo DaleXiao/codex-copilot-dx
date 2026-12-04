@@ -657,9 +657,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const profile=await guardSource?.(body,"github",abort.signal,gatewayIds);
         if(profile&&profile!==gatewayProfile)throw httpError("The Copilot account changed during Antigravity continuation",409);
       },previousDispatchKey))return;
+      const legacyRecovery=Boolean(identity&&preparedHistory&&await resolveCopilotConversationModel(body)===target.id);
       continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey,
-        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey});
-      const inspection=readOnly&&identity&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,{history:preparedHistory,inspectOnly:true});
+        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery});
+      const inspection=readOnly&&identity&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,
+        {history:preparedHistory,inspectOnly:true,legacyRecovery});
       const toolHistory=continued||inspection;
       if(toolHistory){request=toolHistory.request;toolHistory.request=null;}
       else if(preparedHistory)request={...request,contents:preparedHistory.contents};
@@ -714,6 +716,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],stream,verifyTools});
       inspection?.verifyReceipts?.(converted.chat);
+      if(toolHistory?.legacyProjection)converted.chat.messages.unshift({role:"system",
+        content:"Some older tool calls and results could not be verified and were omitted. Continue from the remaining conversation. Do not assume the omitted actions were completed or repeat them unless the user explicitly requests them."});
       if(continued?.recovering)converted.chat.messages.unshift({
         role:"system",content:continued.recovering.toolMayHaveRun===false
           ?"Continue from the confirmed history and answer the user's new message."

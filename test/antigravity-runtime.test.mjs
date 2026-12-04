@@ -620,6 +620,71 @@ test("a Code Assist checkpoint uses only submitted receipts in the pinned conver
   assert.equal((await send(history,"checkpoint")).status,400);
   assert.equal(sent.length,3);
 });
+test("an already bound legacy Code Assist conversation keeps its text while skipping unrecorded tools",async t=>{
+  const f=fixture(t),sent=[];
+  await f.runtime.action({action:"enable",accept_background_copilot:true});
+  const home={home:f.home,env:{}},model="ccdx-copilot-gemini-4-carbon-high",root="bound-before-tool-journal";
+  const token="fixture-legacy-conversation-owner",profile="codex:"+githubTokenFingerprint(token);
+  const label={root_cascade_id:root},guard=createConversationSourceGuard(home),signal=new AbortController().signal;
+  const salt=readClientGatewayKeys({...home,create:false}).codex;
+  await guard("gemini",profile,{messages:[]},{session_id:root},salt);
+  await createAntigravityBindings(home,guard).prepare({model,request:{labels:label}},profile,1)(signal);
+  let refuseFirstRecovery=true;
+  const options={env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},codexClient:{async chatCompletions(body,dispatch){
+    await dispatch.onUpstreamStart();sent.push(body);
+    if(refuseFirstRecovery&&body.messages.at(-1)?.content==="Continue in this conversation."){
+      refuseFirstRecovery=false;return Response.json({error:{message:"fixture rejection"}},{status:422});
+    }
+    const tool=body.messages.at(-1)?.content==="Read a new file now.";
+    const message=tool?{tool_calls:[{id:"new-verified-call",type:"function",function:{name:"read_file",arguments:"{}"}}]}:
+      {content:"the confirmed text was retained"};
+    return Response.json({choices:[{message,finish_reason:tool?"tool_calls":"stop"}]});
+  }},antigravityOptions:{readToken:()=>token}};
+  const send=(contents,requestType="agent",id=root)=>invokeAdapter(options,{url:"/antigravity/v1internal:generateContent",
+    headers:{host:"127.0.0.1:2026",authorization:"Bearer fixture-google"},body:{model,requestType,request:{labels:{root_cascade_id:id},
+      tools:[{functionDeclarations:[{name:"read_file"}]}],contents}}});
+  const user=text=>({role:"user",parts:[{text}]});
+  const modelText=text=>({role:"model",parts:[{text}]});
+  const old=[user("old user instruction"),{role:"model",parts:[{text:"old confirmed response"},
+    {functionCall:{id:"unrecorded-call",name:"read_file",args:{path:"old-unverified-argument"}},thoughtSignature:"client metadata"}]},
+    {role:"user",parts:[{functionResponse:{id:"unrecorded-call",name:"read_file",response:{result:"old-unverified-result"}}}]},modelText("old confirmed conclusion")];
+  const recovery=user("Continue in this conversation."),start=[...old,recovery];
+  assert.equal((await send(start,"agent","unknown-root")).status,400);
+  assert.equal((await send(old.slice(0,-1))).status,400);
+  assert.equal(sent.length,0);
+  const compact=await send([...old,user("Summarize the confirmed history.")],"checkpoint");
+  assert.equal(compact.status,200,compact.text);
+  assert.equal((await send(start)).status,422);
+  const recovered=await send(start);
+  assert.equal(recovered.status,200,recovered.text);
+  assert.match(recovered.text,/confirmed text was retained/);
+  for(const body of sent){
+    assert.equal(body.tools,undefined);
+    assert.match(JSON.stringify(body.messages),/old user instruction.*old confirmed response.*old confirmed conclusion/);
+    assert.doesNotMatch(JSON.stringify(body),/unrecorded-call|old-unverified/);
+  }
+  assert.equal((await send(start)).status,409);
+  assert.equal((await send([recovery])).status,409);
+  assert.equal(sent.length,3);
+
+  // The App replaced the leftmost prefix, while retaining the old tool group
+  // and the new confirmed turn. Only that saved legacy suffix is omitted.
+  const next=[user("summary of the older prefix"),...old.slice(1),recovery,modelText("the confirmed text was retained"),user("Read a new file now.")];
+  const tool=await send(next);
+  assert.equal(tool.status,200,tool.text);assert.match(tool.text,/new-verified-call/);
+  assert.equal(sent.at(-1).tools[0].function.name,"read_file");
+  assert.doesNotMatch(JSON.stringify(sent.at(-1)),/unrecorded-call|old-unverified/);
+  const newReceipt=[...next,{role:"model",parts:[{functionCall:{id:"new-verified-call",name:"read_file",args:{}}}]},
+    {role:"user",parts:[{functionResponse:{id:"new-verified-call",name:"read_file",response:{ok:true}}}]}];
+  assert.equal((await send(newReceipt)).status,200);
+  assert.equal(sent.at(-1).messages.find(message=>message.role==="tool").tool_call_id,"new-verified-call");
+  assert.equal((await send(newReceipt)).status,409);
+  const forged=structuredClone(newReceipt);
+  forged.at(-1).parts[0].functionResponse.response.ok=false;
+  forged.push(modelText("the confirmed text was retained"),user("continue"));
+  assert.equal((await send(forged)).status,409);
+  assert.equal(sent.length,5);
+});
 test("the three Antigravity entry points share Copilot receipts and dispatch decisions in all six directions",async t=>{
   const f=fixture(t,"stopped"), sent=[];
   const model="ccdx-copilot-gemini-4-carbon-high";

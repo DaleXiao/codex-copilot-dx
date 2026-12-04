@@ -4,6 +4,27 @@ const hasSignature = part => isObject(part) && signatureKeys.some(key => Object.
 const textPart = part => isObject(part) && typeof part.text === "string"
   && Object.keys(part).every(key => key === "text" || key === "thought")
   && (part.thought === undefined || typeof part.thought === "boolean");
+const toolPart = part => isObject(part) && (Object.hasOwn(part, "functionCall") || Object.hasOwn(part, "functionResponse"));
+
+export const hasAntigravityToolHistory = contents => Array.isArray(contents) && contents.some(item =>
+  Array.isArray(item?.parts) && item.parts.some(toolPart));
+
+// Only an authenticated legacy prefix reaches this projection. Leave everything
+// outside that prefix on the normal tool proof and receipt path.
+export function omitLegacyAntigravityTools(contents, from, through) {
+  const kept = [];
+  let omitted = false;
+  for (const [position, item] of contents.entries()) {
+    if (position < from || position >= through || !Array.isArray(item?.parts) || !item.parts.some(toolPart)) {
+      kept.push(item);
+      continue;
+    }
+    omitted = true;
+    const parts = item.parts.filter(part => !toolPart(part));
+    if (parts.length) kept.push({ ...item, parts });
+  }
+  return omitted ? kept : null;
+}
 
 export function canonicalAntigravityJSON(input) {
   return JSON.stringify(input, (_key, value) => {

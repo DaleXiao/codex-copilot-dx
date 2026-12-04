@@ -160,6 +160,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const id = scopeId(scope);
     return {
       get(kind, record) { return read(findRecord.get(id, kind, record)); },
+      hasHistory() {
+        return Boolean(db.prepare("SELECT 1 FROM records WHERE scope=? AND (kind<>'attempt' OR state<>'rejected') LIMIT 1").get(id));
+      },
       getMany(kind, records) {
         const keys = [...new Set(records)], matches = new Map();
         for (let i = 0; i < keys.length; i += 80) {

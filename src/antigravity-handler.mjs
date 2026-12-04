@@ -942,8 +942,10 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
     }catch(error){
       keepalive?.stop();
       const clientDisconnected=error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason);
-      if(upstreamProvenNotSent(error)||(phase==="upstream_event"&&!deliveredStateDownstream&&!clientDisconnected)){
+      if(upstreamProvenNotSent(error)){
         try{continued?.notSent?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
+      }else if(phase==="upstream_event"&&!deliveredStateDownstream&&!clientDisconnected){
+        try{continued?.zeroDeliveryFailed?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
       }
       if(recordDeliveryLoss&&(error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason))){
         try{recordDeliveryLoss();}catch{/* Preserve the original transport error and the prior replay fence. */}

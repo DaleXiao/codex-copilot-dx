@@ -2117,3 +2117,35 @@ test("tool-enabled Gemini Copilot streams get 5-minute idle headroom by default 
   assert.equal(sigExplicit.aborted, true);
   await doneExplicit;
 });
+
+test("zero-delivery upstream stream failures stop unwinding after the bounded retry cap", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-zero-delivery-cap-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let attempts = 0;
+  const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    client: { async chatCompletions(_body, options) {
+      attempts++;
+      options.onUpstreamStart();
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    } },
+  });
+  const gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const input = { sessionId: "zero-delivery-cap", tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+    contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  // Initial + 2 bounded retries = 3 upstream attempts
+  for (let i = 1; i <= 3; i++) {
+    const res = await invoke(f.handler, input, { gateway }).done;
+    assert.equal(res.status, 200);
+    assert.equal(res.res.destroyed, true);
+    assert.equal(attempts, i);
+  }
+  // 4th attempt is fenced with 409 instead of retrying indefinitely
+  const blocked = await invoke(f.handler, input, { gateway }).done;
+  assert.equal(blocked.status, 409, blocked.text);
+  assert.equal(attempts, 3);
+});

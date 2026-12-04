@@ -3,7 +3,7 @@ import { webSseData } from "./stream.mjs";
 import { MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES } from "./http-transport.mjs";
 import { ToolArgumentDeltaGuard, upstreamChatStreamError } from "./stream-contract.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
-import { sourceResponseAccepted } from "./source-response.mjs";
+import { sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
 
@@ -18,6 +18,9 @@ const chatPartFields = new Set(["text", "thought", "inlineData", "inline_data", 
 function invalid(message, statusCode = 400, code = "ccdx_antigravity_protocol") {
   return Object.assign(new Error(message), { code, statusCode });
 }
+
+const upstreamFinishError = () => Object.assign(invalid("Copilot reported an upstream failure while generating the reply.", 502,
+  "ccdx_antigravity_upstream_finish_error"), { origin: "upstream_event" });
 
 function unsupportedPart(part, messageIndex, partIndex) {
   const location = "Message " + (messageIndex + 1) + ", part " + (partIndex + 1) + ". ";
@@ -262,8 +265,10 @@ const geminiChatFinish = new Map([["stop", "STOP"], ["tool_calls", "STOP"], ["le
 
 export function chatToAntigravity(response, originalNames, usage = mergeChatUsage(null, response?.usage)) {
   const choice = response?.choices?.[0], message = choice?.message;
+  const reason = choice?.finish_reason;
+  if (reason === "error") throw upstreamFinishError();
   if (!object(message)) throw invalid("Invalid upstream Chat response", 502);
-  const reason = choice.finish_reason, finish = geminiChatFinish.get(reason);
+  const finish = geminiChatFinish.get(reason);
   if (!finish) throw invalid("Upstream Chat response did not complete", 502);
   const tools = message.tool_calls ?? [];
   if (!Array.isArray(tools) || reason === "tool_calls" && !tools.length || reason === "stop" && tools.length)
@@ -296,6 +301,10 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     }
     const choice = event?.choices?.[0];
     if (!choice) return;
+    if (choice.finish_reason === "error") {
+      sourceResponseFailed(response);
+      throw upstreamFinishError();
+    }
     let progressed = Boolean(choice.finish_reason && choice.finish_reason !== finish);
     if (choice.finish_reason) { finish = choice.finish_reason;sourceResponseAccepted(response); }
     const delta = choice.delta || {};

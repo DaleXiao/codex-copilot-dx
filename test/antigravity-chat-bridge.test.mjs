@@ -251,6 +251,17 @@ test("signed same-name results reserve later explicit IDs before pairing a missi
   assert.throws(convert,{code:"ccdx_antigravity_ambiguous_tool_result"});
 });
 
+test("an HTTP 200 Chat response with an error finish is classified as an upstream failure", async () => {
+  const error = { code: "ccdx_antigravity_upstream_finish_error", statusCode: 502, origin: "upstream_event" };
+  const choice = { finish_reason: "error" };
+  assert.throws(() => chatToAntigravity({ choices: [choice] }, new Map()), error);
+  const response = new Response('data: '+JSON.stringify({ choices: [choice] })+'\n\ndata: [DONE]\n\n');
+  const frames = [];
+  await assert.rejects(async () => { for await (const event of chatStreamToAntigravity(response, new Map())) frames.push(event); }, error);
+  assert.equal(response.status, 200);
+  assert.deepEqual(frames, []);
+});
+
 test("stream emits text promptly and reconstructs split tool arguments without losing integers", async () => {
   const { originalNames } = antigravityToChat({ contents: [{ role: "user", parts: [{ text: "hi" }] }], tools: [{ functionDeclarations: [declaration] }] }, { model: "fixture" });
   const events = [

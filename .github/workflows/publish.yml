@@ -90,12 +90,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
-        run: gh release edit "v$RELEASE_VERSION" --draft=false --latest=false
+        run: |
+          draft="$(gh release view "v$RELEASE_VERSION" --json isDraft --jq .isDraft)"
+          if [ "$draft" = true ]; then
+            gh release edit "v$RELEASE_VERSION" --draft=false --latest=false
+          fi
       - name: Publish the verified source tarball to npm
         if: ${{ inputs.resume_run == '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-packed.mjs "$RUNNER_TEMP/ccdx-release"
+      - name: Check out the shipping verifier for this workflow
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ccdx-release-workflow
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/verify-release-assets.mjs
+            scripts/release-targets.mjs
+          sparse-checkout-cone-mode: false
+      - name: Verify GitHub shipping assets and set GitHub Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node .ccdx-release-workflow/scripts/verify-release-assets.mjs "$RUNNER_TEMP/ccdx-release" shipping
+          if ! latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>"$RUNNER_TEMP/ccdx-latest-error")"; then
+            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/ccdx-latest-error"; then
+              cat "$RUNNER_TEMP/ccdx-latest-error" >&2
+              exit 1
+            fi
+            latest=
+          fi
+          promote="$(node --input-type=module -e 'import { githubReleaseVersion, isVersionGreater } from "./src/version.mjs"; const [latest, release] = process.argv.slice(1); if (!githubReleaseVersion(release) || (latest && !githubReleaseVersion(latest))) throw Error("GitHub Latest cannot be safely compared"); console.log(!latest || isVersionGreater(release, latest));' "$latest" "v$RELEASE_VERSION")"
+          if [ "$promote" = true ]; then
+            gh release edit "v$RELEASE_VERSION" --latest
+          fi
       - name: Verify public npm bytes and fresh native install
         run: node scripts/verify-public-package.mjs "$RUNNER_TEMP/ccdx-release"
       - name: Verify the public receipt and all shipping assets before latest promotion
@@ -110,7 +141,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/promote-public-package.mjs "$RUNNER_TEMP/ccdx-release"
-      - name: Finalize the truthful receipt and GitHub latest pointer
+      - name: Finalize the verified npm receipt
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -118,7 +149,6 @@ jobs:
           node scripts/release-receipt.mjs "$RUNNER_TEMP/ccdx-release"
           gh release upload "v$RELEASE_VERSION" "$RUNNER_TEMP/ccdx-release/release-receipt.json" --clobber
           node scripts/verify-release-assets.mjs "$RUNNER_TEMP/ccdx-release" receipt
-          gh release edit "v$RELEASE_VERSION" --draft=false --latest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

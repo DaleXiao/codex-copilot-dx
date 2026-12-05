@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { RELEASE_TARGETS } from "./release-targets.mjs";
 const directory = process.argv[2], mode = process.argv[3] || "draft";
-if (!path.isAbsolute(directory || "") || !["draft", "public", "receipt"].includes(mode)) throw Error("Supply an absolute release directory and draft/public/receipt mode");
+if (!path.isAbsolute(directory || "") || !["draft", "shipping", "public", "receipt"].includes(mode)) throw Error("Supply an absolute release directory and draft/shipping/public/receipt mode");
 const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package-manifest.json"))), version = manifest.version;
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error("Invalid release version");
 const targets = RELEASE_TARGETS;
@@ -21,8 +21,9 @@ for (const target of targets) {
 const repository = process.env.GITHUB_REPOSITORY;
 if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "")) throw Error("Missing release repository");
 const release = JSON.parse(execFileSync("gh", ["release", "view", `v${version}`, "--repo", repository, "--json", "assets,isDraft"], { encoding: "utf8" }));
-const expected = [...names, ...(mode !== "draft" ? ["release-receipt.json"] : [])];
-const optionalReceipt = mode === "draft" && release.assets.some(asset => asset.name === "release-receipt.json") ? 1 : 0;
+const hasRequiredReceipt = mode === "public" || mode === "receipt";
+const expected = hasRequiredReceipt ? [...names, "release-receipt.json"] : names;
+const optionalReceipt = !hasRequiredReceipt && release.assets.some(asset => asset.name === "release-receipt.json") ? 1 : 0;
 if (release.assets.length !== expected.length + optionalReceipt || expected.some(name => !release.assets.some(asset => asset.name === name)) || mode !== "draft" && release.isDraft) throw Error("GitHub release asset set or visibility differs");
 const downloaded = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-release-download-")), assets = [];
 try {
@@ -51,6 +52,6 @@ try {
     assets.push({ name, bytes: actual.length, sha256: sha(actual) });
   }
   if (mode === "draft") fs.writeFileSync(path.join(directory, "verified-assets.json"), JSON.stringify(assets, null, 2) + "\n");
-  else fs.writeFileSync(path.join(directory, "public-assets-receipt.json"), JSON.stringify({ version, assets, verified: true }, null, 2) + "\n");
+  else if (mode !== "shipping") fs.writeFileSync(path.join(directory, "public-assets-receipt.json"), JSON.stringify({ version, assets, verified: true }, null, 2) + "\n");
   console.log(mode === "receipt" ? `Verified updated receipt with ${names.length} preserved public shipping assets` : `Verified ${expected.length} ${mode} assets byte-for-byte`);
 } finally { fs.rmSync(downloaded, { recursive: true, force: true, maxRetries: 3 }); }

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-test("latest promotion can amend its receipt after every public shipping asset was byte-verified", t => {
+test("GitHub shipping is verified before an npm receipt exists, and the final receipt can be amended", t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-public-receipt-"));t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const version = "1.3.10", targets = ["darwin-arm64", "win32-arm64", "win32-x64"];
   const names = [`codex-copilot-dx-${version}.tgz`, "ccdx-install.mjs", "install.sh", "install.ps1",
@@ -25,12 +25,24 @@ test("latest promotion can amend its receipt after every public shipping asset w
   const preload = path.join(directory, "public.cjs"), calls = path.join(directory, "calls.json");
   fs.writeFileSync(preload, `const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto');
     const directory=process.env.ASSET_FIXTURE;
-    cp.execFileSync=()=>JSON.stringify({isDraft:false,assets:fs.readdirSync(directory).filter(name=>name==='SHA256SUMS'||name==='release-receipt.json'||name.endsWith('.tgz')||name.startsWith('ccdx-privacy-guard-1-')||['ccdx-install.mjs','install.sh','install.ps1'].includes(name)).map(name=>{const bytes=fs.readFileSync(path.join(directory,name));return{name,size:bytes.length,digest:'sha256:'+crypto.createHash('sha256').update(bytes).digest('hex')};})});
+    cp.execFileSync=()=>JSON.stringify({isDraft:process.env.ASSET_DRAFT==='1',assets:fs.readdirSync(directory).filter(name=>name==='SHA256SUMS'||name==='release-receipt.json'||name.endsWith('.tgz')||name.startsWith('ccdx-privacy-guard-1-')||['ccdx-install.mjs','install.sh','install.ps1'].includes(name)).map(name=>{const bytes=fs.readFileSync(path.join(directory,name));return{name,size:bytes.length,digest:'sha256:'+crypto.createHash('sha256').update(bytes).digest('hex')};})});
     globalThis.fetch=async url=>{const parsed=new URL(url),name=parsed.pathname.split('/').pop(),file=path.join(directory,'calls.json'),calls=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):[];calls.push(name);fs.writeFileSync(file,JSON.stringify(calls));let bytes=fs.readFileSync(path.join(directory,name));
+      if(name===process.env.CORRUPT_PUBLIC_ASSET)bytes=Buffer.from('wrong asset');
       if(name==='release-receipt.json'){const cached=path.join(directory,'cdn-receipt.bin');if(!fs.existsSync(cached))fs.writeFileSync(cached,bytes);const sha=crypto.createHash('sha256').update(bytes).digest('hex');if(parsed.searchParams.get('ccdx_sha256')!==sha)bytes=fs.readFileSync(cached);}
       return new Response(bytes);};require('node:module').syncBuiltinESMExports();`);
-  const run = mode => spawnSync(process.execPath, ["--require", preload, fileURLToPath(new URL("../scripts/verify-release-assets.mjs", import.meta.url)), directory, mode],
-    { env: { ...process.env, ASSET_FIXTURE: directory, GITHUB_REPOSITORY: "fixture/repo" }, encoding: "utf8" });
+  const run = (mode, env = {}) => spawnSync(process.execPath, ["--require", preload, fileURLToPath(new URL("../scripts/verify-release-assets.mjs", import.meta.url)), directory, mode],
+    { env: { ...process.env, ASSET_FIXTURE: directory, GITHUB_REPOSITORY: "fixture/repo", ...env }, encoding: "utf8" });
+  fs.rmSync(path.join(directory, "release-receipt.json"));
+  const shipping = run("shipping");assert.equal(shipping.status, 0, shipping.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(calls)), [...names, "SHA256SUMS"]);
+  assert.equal(fs.existsSync(path.join(directory, "public-assets-receipt.json")), false);
+  assert.notEqual(run("shipping", { ASSET_DRAFT: "1" }).status, 0);
+  assert.notEqual(run("shipping", { CORRUPT_PUBLIC_ASSET: names[0] }).status, 0);
+  fs.writeFileSync(path.join(directory, "release-receipt.json"), '{"npm":{"latest":null}}');
+  fs.writeFileSync(calls, "[]");
+  assert.equal(run("shipping").status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(calls)), [...names, "SHA256SUMS"]);
+  fs.writeFileSync(calls, "[]");
   const first = run("public");assert.equal(first.status, 0, first.stderr);assert.equal(JSON.parse(fs.readFileSync(calls)).length, 12);
   const before = JSON.parse(fs.readFileSync(path.join(directory, "public-assets-receipt.json")));
   fs.writeFileSync(path.join(directory, "release-receipt.json"), '{"npm":{"latest":"1.3.10"}}');fs.writeFileSync(calls, "[]");

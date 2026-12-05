@@ -265,6 +265,78 @@ function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateConten
   const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
 
+test("Code Assist resumes an interrupted legacy conversation only for a new authored turn", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-legacy-resume-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", root = "legacy-code-assist";
+  const { scope } = store.conversation(owner, alias, ["cascade:" + root]);
+  const sent = [];
+  const { handler } = fixture({
+    continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
+    guardSource: () => "profile", resolveCopilotConversationModel: () => alias,
+    client: { async chatCompletions(value, options) {
+      await options.onUpstreamStart();
+      sent.push(value);
+      if (sent.length === 1) return new Response('data: {"choices":[{"delta":{},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n');
+      return sse("complete");
+    } },
+  });
+  const user = text => ({ role: "user", parts: [{ text }] });
+  const reply = text => ({ role: "model", parts: [{ text }] });
+  const framed = (text, time, context = "") => user(
+    "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: " + time
+    + "\n</ADDITIONAL_METADATA>" + context);
+  const input = (contents) => invoke(handler, { model: alias, requestType: "agent", request: {
+    contents, labels: { root_cascade_id: root }, tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+  } }).done;
+  const history = [user("initial request"),
+    { role: "model", parts: [{ functionCall: { id: "predates-ledger", name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "predates-ledger", name: "lookup", response: { data: "old" } } }] },
+    reply("confirmed reply")];
+  const settings = "\n\n<USER_SETTINGS_CHANGE>old setting</USER_SETTINGS_CHANGE>";
+  const old = framed("continue this conversation", "16:24", settings);
+  const first = [...history, old];
+  const automatic = [...first, user("The generation failed. Try again.")];
+  const repackaged = [...history, framed("continue this conversation", "16:24")];
+  const current = framed("continue this conversation", "16:31");
+  const next = [...repackaged, automatic.at(-1), current, user("context for the new user message")];
+
+  const failed = await input(first);
+  assert.equal(failed.status, 200);
+  assert.match(failed.text, /CCDX recovery/);
+  assert.equal(sent.length, 1);
+  const [interrupted] = handler.continuation.recoveryRows(owner, { legacyOnly: true });
+  // Exercise a journal with an equivalent history digest but without a replay index.
+  store.change(scope, owner, db => {
+    for (const { id } of db.list("attempt-index")) db.remove("attempt-index", id);
+  });
+  for (const replay of [first, automatic, repackaged]) assert.equal((await input(replay)).status, 409);
+  assert.equal(sent.length, 1);
+  assert.equal(handler.continuation.recoveryRows(owner, { legacyOnly: true })[0].id, interrupted.id);
+
+  const resumed = await input(next);
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /"finishReason":"STOP"/);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].tools, undefined);
+  assert.deepEqual(sent[1].messages.slice(-2).map(item => item.content),
+    [current.parts[0].text, "context for the new user message"]);
+  assert.ok(sent[1].messages.some(item => item.content === "confirmed reply"));
+  assert.ok(!sent[1].messages.some(item => item.role === "tool" || item.content.includes("Try again")));
+  for (const replay of [first, automatic, repackaged, next, [...next, user("Retry.")]])
+    assert.equal((await input(replay)).status, 409);
+  assert.equal(sent.length, 2);
+
+  const historyWithNewNotice = [...first, ...next.slice(first.length)];
+  const later = await input([...historyWithNewNotice, reply("complete"), framed("use a new tool", "16:32")]);
+  assert.equal(later.status, 200, later.text);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].tools[0].function.name, "lookup");
+  assert.ok(!sent[2].messages.some(item => item.content.includes("Try again")));
+  assert.deepEqual(handler.continuation.recoveryRows(owner, { legacyOnly: true }), []);
+});
+
 test("a disconnected pre-header gateway attempt gives its single upstream response to the retry",async t=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-agy-reconnect-"));
   const store=createAntigravityContinuationStore({home,env:{}});

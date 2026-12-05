@@ -268,6 +268,52 @@ test("old signed output and tool receipts survive many turns and a reopened stor
   for (const file of files) assert.equal(fs.readFileSync(path.join(options.home, file)).includes("private-fixture-reasoning-0"), false);
 });
 
+test("an older recovery with changed App settings can resume from its confirmed cut", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const engine = createAntigravityContinuation(open());
+  const prepare = (contents, codeAssist = true) => engine.prepare(scope, owner, { contents }, [], true, null,
+    { legacyRecovery: true, codeAssist });
+  const interrupted = contents => {
+    const request = prepare(contents, false);
+    request.begin(antigravityToChat(request.request, { model: "fixture" }).chat, undefined, { atDispatch: true });
+    request.end();
+    return request.id;
+  };
+  const framed = (message, metadata, notice = "") => user(
+    `<USER_REQUEST>${message}</USER_REQUEST>\n<ADDITIONAL_METADATA>${metadata}</ADDITIONAL_METADATA>${notice}`);
+  const initial = [user("initial request"),
+    { role: "model", parts: [{ functionCall: { id: "legacy", name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "legacy", name: "lookup", response: { data: "old" } } }] },
+    { role: "model", parts: [{ text: "confirmed answer" }] }, user("first recovery anchor")];
+  const first = interrupted(initial);
+  engine.arm(owner, first, { legacyOnly: true });
+  const hint = user("Retry the first recovery.");
+  const previous = framed("prior recovery", "16:30", "\n<USER_SETTINGS_CHANGE>previous notice</USER_SETTINGS_CHANGE>");
+  const second = interrupted([...initial, hint, previous]);
+  const refreshed = [...initial, hint, framed("prior recovery", "16:30")];
+  const replay = [...refreshed, user("Retry the previous recovery.")];
+  const incoming = [...replay, framed("a new real message", "16:41"), user("new user context")];
+
+  assert.throws(() => prepare(incoming), { code: "ccdx_antigravity_continuation_legacy_recovery_pending" });
+  engine.arm(owner, second, { legacyOnly: true });
+  assert.throws(() => prepare(replay), { code: "ccdx_antigravity_continuation_outcome_unknown" });
+  const changedPrefix = [...incoming];
+  changedPrefix[initial.length] = user("unverified old context");
+  assert.throws(() => prepare(changedPrefix), { code: "ccdx_antigravity_continuation_history_unverified" });
+
+  const resumed = prepare(incoming);
+  const { chat } = antigravityToChat(resumed.request, { model: "fixture" });
+  assert.equal(chat.tools, undefined);
+  assert.deepEqual(chat.messages.map(message => message.content), [
+    "initial request", "confirmed answer", "first recovery anchor", incoming.at(-2).parts[0].text, "new user context",
+  ]);
+  resumed.begin(chat, undefined, { atDispatch: true });
+  resumed.finish([]);
+  resumed.end();
+  assert.throws(() => prepare(incoming), { code: "ccdx_antigravity_continuation_already_sent" });
+  assert.throws(() => prepare([...incoming, user("Retry.")]), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
 test("a completed serial batch can be restored after 26 batches, compaction, and reopen", t => {
   const { open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   let storage = open(), engine = createAntigravityContinuation(storage), batches = createAntigravityToolBatches(storage);

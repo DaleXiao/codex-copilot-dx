@@ -659,9 +659,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       },previousDispatchKey))return;
       const legacyRecovery=Boolean(identity&&preparedHistory&&await resolveCopilotConversationModel(body)===target.id);
       continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey,
-        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery});
+        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery,codeAssist:!gateway});
       const inspection=readOnly&&identity&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,
-        {history:preparedHistory,inspectOnly:true,legacyRecovery});
+        {history:preparedHistory,inspectOnly:true,legacyRecovery,codeAssist:!gateway});
       const toolHistory=continued||inspection;
       if(toolHistory){request=toolHistory.request;toolHistory.request=null;}
       else if(preparedHistory)request={...request,contents:preparedHistory.contents};

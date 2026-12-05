@@ -23,7 +23,7 @@ const catalog={data:[{id:"gemini-4-carbon",supported_endpoints:["/chat/completio
 function fixture(t,state="running"){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"ccdx-gemini-")),env={},file=userSettingsPath({home,env});fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify({future:"keep",terminal_color_theme:"pink"}));
   const calls=[],options={home,env,client:{},models:()=>catalog,platform:"darwin",inspect:async()=>({status:state,app:"/Applications/Gemini.app",version:"1.135.1.1291",pids:state==="running"?[38378]:[]}),exec:async(...args)=>{calls.push(args)},guardSource:()=>{}};
-  const runtimes=[];
+  const runtimes=[],handlers=[];
   const createRuntime=(runtimeOptions=options)=>{
     const runtime=createAntigravityRuntime(runtimeOptions);
     runtimes.push(runtime);
@@ -31,10 +31,16 @@ function fixture(t,state="running"){
   };
   const runtime=createRuntime();
   t.after(()=>{
+    for(const handler of handlers)handler.cleanup();
     for(const instance of runtimes)instance.close();
     fs.rmSync(home,{recursive:true,force:true});
   });
-  return {runtime,options,calls,file,home,createRuntime};
+  const createHandler=handlerOptions=>{
+    const handler=createAdapterHandler(handlerOptions);
+    handlers.push(handler);
+    return handler;
+  };
+  return {runtime,options,calls,file,home,createRuntime,createHandler};
 }
 
 test("first Copilot enablement prefers Carbon High and re-enable honors explicit clearing", async t => {
@@ -54,7 +60,7 @@ test("Copilot error finishes keep the upstream request ID in Antigravity diagnos
   const f=fixture(t),model="ccdx-copilot-gemini-4-carbon-high";
   await f.runtime.action({action:"enable",accept_background_copilot:true});
   let dispatches=0;
-  const handler=createAdapterHandler({env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},
+  const handler=f.createHandler({env:{},dashboardOptions:{home:f.home},codexModelRegistry:{models:catalog},
     antigravityOptions:{readToken:()=>"synthetic-copilot-error-account"},codexClient:{async chatCompletions(body,dispatch){
       await dispatch.onUpstreamStart();dispatches++;
       const requestId=body.stream?"fixture-copilot-stream-id":"fixture-copilot-json-id";
@@ -62,7 +68,6 @@ test("Copilot error finishes keep the upstream request ID in Antigravity diagnos
       const headers={"x-github-request-id":requestId};
       return body.stream?new Response('data: '+JSON.stringify(error)+'\n\ndata: [DONE]\n\n',{headers}):Response.json(error,{headers});
     }}});
-  t.after(()=>handler.cleanup());
   for(const [method,status,id] of [["streamGenerateContent",200,"fixture-copilot-stream-id"],["generateContent",502,"fixture-copilot-json-id"]]){
     const body={model,requestType:"agent",request:{labels:{root_cascade_id:method},contents:[{role:"user",parts:[{text:"fixture"}]}]}};
     const send=()=>{

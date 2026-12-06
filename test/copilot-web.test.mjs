@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCopilotWeb } from "../src/copilot-web.mjs";
-import { copilotPagePermission } from "../src/copilot-web-fetch.mjs";
+import { createCopilotPageReader } from "../src/copilot-web-fetch.mjs";
 import { githubTokenFingerprint } from "../src/github-identity.mjs";
 
 const credential = "fixture-github-token";
@@ -11,14 +11,19 @@ const searchResults = { search_result_groups: [{ search_result_type: "webResults
   { title: "Other site", url: "https://other.example.test/page", snippets: ["Another result."] },
 ] }] };
 
-test("Copilot page reader honors managed decisions and the requested origin", () => {
-  const allowed = new Set(["https://docs.example.test"]);
-  const request = { kind: "url", url: "https://docs.example.test/guide" };
-  assert.equal(copilotPagePermission(request, allowed).kind, "approve-once");
-  assert.equal(copilotPagePermission({ ...request, managedApprovalRequired: true }, allowed).kind, "reject");
-  assert.equal(copilotPagePermission({ ...request, requestSandboxBypass: true }, allowed).kind, "reject");
-  assert.equal(copilotPagePermission({ ...request, url: "https://other.example.test/" }, allowed).kind, "reject");
-  assert.equal(copilotPagePermission({ kind: "shell", url: request.url }, allowed).kind, "reject");
+test("the page reader passes the verified address for each redirect without forwarding credentials", async t => {
+  const initial = "https://docs.example.test/guide", redirected = "https://other.example.test/page", selected = [];
+  const resolve = async host => [{ address: host === "docs.example.test" ? "8.8.8.8" : "1.1.1.1", family: 4 }];
+  const reader = await createCopilotPageReader({ urls: [initial], env: { HTTPS_PROXY: "http://proxy.example.test:8080", HTTP_PROXY: "http://proxy.example.test:8080" },
+    resolve, async request({ url, address }) {
+      selected.push([url.href, address]);
+      return url.href === initial ? Response.redirect(redirected) : new Response('<h1>Public &amp; safe</h1><a href="/next">Next</a>',
+        { headers: { "Content-Type": "text/html" } });
+    } });
+  t.after(() => reader.close());
+  assert.match(await reader.read(initial), /Public & safe\n\[Next\]\(\/next\)/);
+  assert.deepEqual(selected, [[initial, "8.8.8.8"], [redirected, "1.1.1.1"]]);
+  await assert.rejects(reader.read(redirected), /outside the approved request/);
 });
 
 test("Copilot search returns source references, preserves domain filters and scopes references to a session", async () => {

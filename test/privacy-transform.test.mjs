@@ -249,6 +249,41 @@ test("invalid stream restoration detaches before the handler sends its terminal 
   protectPrivacyResponse(res, other);res.writeHead(403, { "Content-Type": "text/plain" });res.end("Access denied");assert.equal(written.join(""), "Access denied");
 });
 
+test("Chat masking clones exact schema numbers without converting them to doubles", async () => {
+  const input = body(key);
+  input.tools = [{ type: "function", function: { name: "lookup", parameters: {
+    properties: { count: { type: "integer", minimum: JSON.rawJSON("9007199254740993") } },
+  } } }];
+  const session = await maskPrivacyRequest(input, { ...options, protocol: "chat" });
+  assert.equal(session.count, 1);
+  assert.match(JSON.stringify(session.body.tools), /9007199254740993/);
+  assert.equal(input.messages[0].content, key);
+  session.release();
+});
+
+test("source declarations retain calls while quoted credential values remain masked", async () => {
+  const source = "const password = Buffer.from(decodeURIComponent(proxy.password));";
+  const labeled = 'const api_key = "synthetic-sensitive-value";';
+  const session = await maskPrivacyRequest(body(source + "\n" + labeled), options);
+  assert.ok(session.body.messages[0].content.startsWith(source));
+  assert.equal(session.count, 1);
+  assert.ok(!session.body.messages[0].content.includes("synthetic-sensitive-value"));
+  session.release();
+});
+
+test("buffered privacy writes settle their callbacks once", async () => {
+  const session = await maskPrivacyRequest(body(key), options);
+  const callbacks = [];
+  const res = { write(_value, done) { done?.();return true; }, end(_value, done) { done?.(); },
+    writeHead() {}, removeHeader() {}, getHeader() {}, once() {} };
+  protectPrivacyResponse(res, session);
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  await new Promise(resolve => res.write('data: {"choices":[', () => { callbacks.push("write");resolve(); }));
+  await new Promise(resolve => res.end(']}\n\n', () => { callbacks.push("end");resolve(); }));
+  assert.deepEqual(callbacks, ["write", "end"]);
+  session.release();
+});
+
 test("numeric tool secrets remain protected independently of model false-positive filtering", async () => {
   const input = { model: "model", messages: [{ role: "assistant", content: [{ type: "tool_use", id: "call", name: "example", input: { secret: "123456" } }] }] };
   const session = await maskPrivacyRequest(input, options);assert.equal(session.count, 1);

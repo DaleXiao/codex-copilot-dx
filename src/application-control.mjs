@@ -83,11 +83,11 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     const currentMode = operation === "restart" && (state.launch_mode || (embedded ? "google" : null));
     const mode = webLaunch && (webLaunch.mode || currentMode || webLaunch.preference || (embedded ? "google" : null));
     if (webLaunch && !mode) return { status: "launch_choice_required", app: state };
-    const gateway = mode === "gateway" ? webLaunch : null;
+    const gateway = mode === "gateway" || mode === "gateway_chat" ? webLaunch : null;
     if (gateway) {
       if (embedded && state.status === "running") return { status: "needs_app_relaunch", app: state };
       if (gatewayConflict() || await managedGeminiGateway(options)) return { status: "route_conflict", app: state };
-      if (!gateway.available()) return { status: "gateway_models_required", app: state };
+      if (!gateway.available(mode)) return { status: "gateway_models_required", app: state };
     }
     if (state.status === "running") {
       if (id === "antigravity" && !gateway && antigravityBridgeEnabled() && await managedGeminiGateway(options)) return { status: "route_conflict", app: state };
@@ -117,7 +117,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
       const verified = await inspectGemini({ ...options, standalone: true });
       if (verified.status !== "stopped") return { status: verified.status === "running" ? "app_changed" : verified.status, app: states[id] };
       if (verified.wsl) return { status: "route_conflict", app: states[id] };
-      launched = await startVerifiedGateway(verified, gateway.prepare);
+      launched = await startVerifiedGateway(verified, app => gateway.prepare(app, mode));
     } else if (!handled && id === "antigravity") {
       const target = webLaunch ? originalApp : app;
       const plan = await antigravityPlan(target);
@@ -139,7 +139,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
   }
   async function startVerifiedGateway(verified,prepare) {
     const gateway=await prepare(verified);
-    try { return {app:verified.app,mode:"gateway",gateway,pid:await launchGatewayApp(verified,gateway,options)}; }
+    try { return {app:verified.app,mode:gateway.protocol==="openai"?"gateway_chat":"gateway",gateway,pid:await launchGatewayApp(verified,gateway,options)}; }
     catch(error) { gateway.close();throw error; }
   }
   function antigravityBridgeEnabled() {
@@ -186,7 +186,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
         }
         if(verified.wsl)return {status:"route_conflict"};
         antigravityLaunch=await startVerifiedGateway(verified,prepareGateway);
-        return {status:"opened",mode:"gateway"};
+        return {status:"opened",mode:antigravityLaunch.mode};
       });
     },
     openAntigravityFromWeb(input, launch) {

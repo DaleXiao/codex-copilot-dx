@@ -9,8 +9,10 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1000, staleMs = 60_
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const started = Date.now(), owner = randomUUID();
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const guardPath = reclaimGuardPath(lockPath);
   while (true) {
-    if (lockPathExists(reclaimGuardPath(lockPath), fs)) {
+    if (lockPathExists(guardPath, fs)) {
+      if (maybeRemoveAbandonedGuard(guardPath, staleMs, Date.now(), fs, processIsAlive)) continue;
       if (Date.now() - started >= timeoutMs) throw new Error("Configuration lock recovery is in progress; retry shortly");
       Atomics.wait(sleeper, 0, 0, 10);
       continue;
@@ -18,7 +20,7 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1000, staleMs = 60_
     try {
       const fd = writeLockRecord(lockPath, { pid: process.pid, owner, created_at: new Date().toISOString() }, fs);
       fs.closeSync(fd);
-      if (lockPathExists(reclaimGuardPath(lockPath), fs)) { removeOwnedLock(lockPath, owner, fs); continue; }
+      if (lockPathExists(guardPath, fs)) { removeOwnedLock(lockPath, owner, fs); continue; }
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
@@ -269,7 +271,7 @@ export async function withFileLock(lockPath, fn, {
   processAlive = processIsAlive,
   signal,
 } = {}) {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fsImpl.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const started = now();
   const owner = randomUUID();
   let fd = null;
@@ -293,9 +295,9 @@ export async function withFileLock(lockPath, fn, {
         created_at: new Date().toISOString(),
       }, fsImpl);
       if (lockPathExists(guardPath, fsImpl)) {
-        fs.closeSync(fd);
+        fsImpl.closeSync(fd);
         fd = null;
-        removeOwnedLock(lockPath, owner, fs);
+        removeOwnedLock(lockPath, owner, fsImpl);
         continue;
       }
       break;
@@ -321,21 +323,9 @@ export async function withFileLock(lockPath, fn, {
     return await fn();
   } finally {
     try {
-      if (fd !== null) fs.closeSync(fd);
+      if (fd !== null) fsImpl.closeSync(fd);
     } finally {
-      let currentOwner = "";
-      try {
-        currentOwner = readLockSnapshot(lockPath).owner;
-      } catch (e) {
-        if (e?.code !== "ENOENT") throw e;
-      }
-      if (currentOwner === owner) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch (e) {
-          if (e?.code !== "ENOENT") throw e;
-        }
-      }
+      removeOwnedLock(lockPath, owner, fsImpl);
     }
   }
 }

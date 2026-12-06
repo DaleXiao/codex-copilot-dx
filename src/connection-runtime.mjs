@@ -462,7 +462,7 @@ export function createConnectionRuntime({
             auto_review_model:
               plan("codex").routes.get(c.auto_review_model)?.upstreamModel || c.auto_review_model,
           }
-        : legacy.selection().m365;
+        : id === "m365" ? legacy.selection().m365 : null;
     },
     snapshot: view.methods.snapshot,
     ...routing,

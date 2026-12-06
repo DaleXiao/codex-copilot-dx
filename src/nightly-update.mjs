@@ -8,7 +8,8 @@ import { downloadRelease, createNpmReleaseFetch, protectInstallation, stableVers
 import { inspectWindowsCommand } from './windows-command.mjs';
 import { isVersionGreater } from './version.mjs';
 import { readBoundedResponseText } from './upstream-body.mjs';
-import { readBoundedFileSync } from './bounded-file.mjs';
+import { readBoundedFile, readBoundedFileSync } from './bounded-file.mjs';
+import { atomicWriteFileSync } from './atomic-file.mjs';
 
 const run = promisify(execFile);
 export const NIGHTLY_IDLE_MS = 10 * 60 * 1000;
@@ -57,10 +58,45 @@ export async function verifyNightlyRuntime(target, version, { signal, brokerRequ
   if (!stdout.includes(`ccdx v${version} `)) throw new Error('command_version_invalid');
 }
 export function nightlyRuntimeRoot({home=os.homedir()}={}) { return path.join(home,'.local/share/codex-copilot-dx/runtime'); }
+
+const RUNTIME_LEASE = '.ccdx-runtime-owner.json';
+
+function processPresent(pid) {
+  try { process.kill(pid, 0);return true; }
+  catch (error) { return error.code !== 'ESRCH'; }
+}
+
+async function pruneNightlyRuntimes(root) {
+  for (const entry of await fs.promises.readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
+    const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
+    try {
+      const stat = await fs.promises.lstat(file);
+      if (!stat.isFile() || Date.now() - stat.mtimeMs < 300_000) continue;
+      const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 512 }));
+      const pids = [lease.owner, ...(lease.worker === undefined ? [] : [lease.worker])];
+      if (pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && !processPresent(pid)))
+        await fs.promises.rm(directory, { recursive: true, force: true });
+    } catch { /* Unowned or concurrently removed runtime. */ }
+  }
+}
+
+function ownNightlyRuntime(root, prefix) {
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const directory = fs.mkdtempSync(path.join(root, prefix));
+  const file = path.join(directory, RUNTIME_LEASE), owner = process.pid;
+  const cleanup = () => fs.rmSync(directory, { recursive: true, force: true });
+  try { fs.writeFileSync(file, JSON.stringify({ owner }), { mode: 0o600, flag: 'wx' }); }
+  catch (error) { cleanup();throw error; }
+  return { directory, cleanup, setWorker(worker) {
+    if (Number.isSafeInteger(worker) && worker > 0) atomicWriteFileSync(file, JSON.stringify({ owner, worker }));
+  } };
+}
+
 export async function prepareNightlyRelease(release, { environment, root=nightlyRuntimeRoot(), env=process.env, signal,
   fetchImpl=createNpmReleaseFetch(environment.npmCli,{env}), execute=run, verify=verifyNightlyRuntime }={}) {
   const version=stableVersion(release?.version);if(!version)throw new Error('release_invalid');
-  fs.mkdirSync(root,{recursive:true,mode:0o700});const directory=fs.mkdtempSync(path.join(root,'candidate-'));
+  const runtime=ownNightlyRuntime(root,'candidate-'),{directory}=runtime;
   const target=path.join(directory,...(process.platform==='win32'?[]:['lib']),'node_modules/codex-copilot-dx');
   const brokerRequired=fs.existsSync(path.join(environment.target,'node_modules/@azure/msal-node-runtime'));
   try {
@@ -75,7 +111,7 @@ export async function prepareNightlyRelease(release, { environment, root=nightly
       await execute(process.execPath,[environment.npmCli,...installArgs(),'--prefix',directory,artifact.file],{env,signal,timeout:300000,maxBuffer:128*1024,windowsHide:true});
     }
     await verify(target,version,{signal,brokerRequired});
-    return { version, target, directory,
+    return { ...runtime, version, target,
       async install() {
         signal?.throwIfAborted();const transaction=protectInstallation(environment);
         try {
@@ -90,17 +126,18 @@ export async function prepareNightlyRelease(release, { environment, root=nightly
           return transaction;
         }catch(error){transaction.rollback();throw error;}
       },
-      cleanup(){fs.rmSync(directory,{recursive:true,force:true});},
     };
-  }catch(error){fs.rmSync(directory,{recursive:true,force:true});throw error;}
+  }catch(error){runtime.cleanup();throw error;}
 }
 // The foreground supervisor keeps its workers on immutable package trees, so a
 // global npm install cannot replace modules under an in-flight request.
 export function retainCurrentRuntime(environment,{root=nightlyRuntimeRoot(),copy=fs.cpSync}={}) {
-  fs.mkdirSync(root,{recursive:true,mode:0o700});const directory=fs.mkdtempSync(path.join(root,'current-'));
-  const target=path.join(directory,'codex-copilot-dx');
-  try {copy(environment.package_root,target,{recursive:true,verbatimSymlinks:true,mode:fs.constants.COPYFILE_FICLONE});return {target,directory,cleanup(){fs.rmSync(directory,{recursive:true,force:true});}};}
-  catch(error){fs.rmSync(directory,{recursive:true,force:true});throw error;}
+  const runtime=ownNightlyRuntime(root,'current-'),target=path.join(runtime.directory,'codex-copilot-dx');
+  try {
+    copy(environment.package_root,target,{recursive:true,verbatimSymlinks:true,mode:fs.constants.COPYFILE_FICLONE});
+    void pruneNightlyRuntimes(root).catch(()=>{});
+    return { ...runtime,target };
+  } catch(error){runtime.cleanup();throw error;}
 }
 
 export function readNightlyState(file) {

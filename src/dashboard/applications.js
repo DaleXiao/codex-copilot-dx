@@ -3,7 +3,7 @@
     let data, pending = false, sequence = 0, confirmation = null, claudeApp = true, note = null, autoError = false, antigravityCatalogPending = false;
     let launchPreference = null;
     const launch = el("application-launch"), toggle = el("application-launch-options"), menu = el("antigravity-launch-menu");
-    const modes = ["google", "gateway"], options = modes.map(mode => el("antigravity-open-" + mode));
+    const modes = ["google", "gateway", "gateway_chat"], options = modes.map(mode => el("antigravity-open-" + mode));
     const route = () => ({ codex: "codex", claude: claudeApp ? "claude_app" : null, gemini: "antigravity" })[location.hash.slice(1)] || null;
     const label = (id, key) => localize(el(id), key);
     const needsReload = state => state?.needs_reload || route() === "antigravity" && antigravityCatalogPending;
@@ -37,7 +37,7 @@
       el("application-open").disabled = launchDisabled;
       el("application-open").setAttribute("aria-busy", String(pending || isBusy() || state?.status === "starting"));
       label("application-state", note || (state?.status === "running" ? needsReload(state) ? id === "antigravity" ? "gemini_settings_saved" : "application_reload_pending" :
-        state.launch_mode === "gateway" ? state.connection === "observed" ? "antigravity_gateway_connected" : "antigravity_gateway_pending" :
+        ["gateway", "gateway_chat"].includes(state.launch_mode) ? state.connection === "observed" ? "antigravity_gateway_connected" : "antigravity_gateway_pending" :
         state.connection === "observed" ? "application_connected" : "application_pending"
         : state?.status === "stopped" ? "application_stopped" : state?.status === "starting" ? "application_opening" : "application_" + (state?.status || "unknown")));
       if (!pending) {

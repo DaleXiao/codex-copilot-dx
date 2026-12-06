@@ -89,7 +89,10 @@ export function createPrivacyModel(options = {}) {
   async function download({ background = false } = {}) {
     if (install) return install;
     stopped = false;downloadAbort = new AbortController();const signal = downloadAbort.signal;
-    const report = next => background && child ? set({ component_update: next.state, component_update_error: next.error || null }) : set(next);
+    const report = next => {
+      if (!background || !child) return set(next);
+      if (next.state !== undefined) set({ component_update: next.state, component_update_error: next.error || null });
+    };
     install = (async () => {
       report({ state: "downloading", error: null, downloaded_bytes: 0 });
       const fetchImpl = options.fetchImpl || await downloader(env);
@@ -140,7 +143,8 @@ export function createPrivacyModel(options = {}) {
     ready = (async () => {
       if (!await installed()) { set({ state: "not_downloaded" });throw privacyFailure("not_downloaded"); }
       if (stopped) throw privacyFailure("cancelled");
-      set({ state: "loading", error: null, ...(componentRelease === PRIVACY_COMPONENT_RELEASE ? { component_update: null, component_update_error: null } : {}) });
+      set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
+        ...(componentRelease === PRIVACY_COMPONENT_RELEASE ? { component_update: null, component_update_error: null } : {}) });
       return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { reject(privacyFailure("load_timeout"));fail(); }, 60000);
       const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));

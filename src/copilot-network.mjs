@@ -13,15 +13,23 @@ export function createCopilotNetwork({ env = process.env, now = Date.now, create
     init.signal?.throwIfAborted();
     let entry = entries.get(url);
     if (!entry || now() >= entry.expires || entry.network && !entry.network.healthy()) {
-      retire(entry);
+      const previous = entry;
       entries.delete(url);
       if (entries.size >= MAX_TARGETS) {
         const [key, oldest] = entries.entries().next().value;
         entries.delete(key); retire(oldest);
       }
       const current = { expires: now() + PROXY_REVISION_MS };
-      current.ready = Promise.resolve().then(() => create({ targets: [url], env, platform, connectTimeoutMs,
-        signal: AbortSignal.timeout(3500) })).then(network => {
+      current.ready = Promise.resolve().then(async () => {
+        const old = previous?.network;
+        if (old?.healthy() && old.routeUnchanged) {
+          try {
+            if (await old.routeUnchanged({ signal: AbortSignal.timeout(3500) }) && old.healthy()) return old;
+          } catch { /* Re-read the route before accepting any new traffic. */ }
+        }
+        retire(previous);
+        return create({ targets: [url], env, platform, connectTimeoutMs, signal: AbortSignal.timeout(3500) });
+      }).then(network => {
         current.network = network;return network;
       }, error => {
         if (entries.get(url) === current) entries.delete(url);

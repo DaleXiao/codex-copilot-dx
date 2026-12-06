@@ -115,7 +115,9 @@ export function createClientVersionMonitor({ home = os.homedir(), env = process.
     if (closed) return snapshot();
     const modified = JSON.stringify(next) !== JSON.stringify(baseline);
     saved = next;
-    const observed = { checked_at: at, ...groups, claude_unrecognized: Boolean(next.claude_system_claude?.version && !/^[34]\./.test(next.claude_system_claude.version)) };
+    const claude = groups.claude.length ? groups.claude : Object.entries(next)
+      .filter(([id]) => id.startsWith("claude_")).map(([, entry]) => entry);
+    const observed = { checked_at: at, ...groups, claude_unrecognized: claude.some(entry => !/^[34]\./.test(entry.version)) };
     state = { ...observed, persistence: persist ? writable && modified ? "pending" : writable ? "saved" : "unavailable" : "read_only" };
     if (updates.length) try { onChange([...new Set(updates)], snapshot()); } catch { /* Display only. */ }
     if (persist && writable && modified) try {

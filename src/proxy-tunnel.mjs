@@ -26,7 +26,7 @@ function readSocket(socket, ready, maxBytes = 16 * 1024) {
 
 async function connectProxy(target, route, timeoutMs, pending) {
   const proxy = route.url;
-  const targetPort = Number(target.port || 443);
+  const targetPort = Number(target.port || (target.protocol === "http:" ? 80 : 443));
   const proxyHost = proxy.hostname.replace(/^\[|\]$/g, "");
   const socket = proxy.protocol === "https:"
     ? tls.connect({ host: proxyHost, port: Number(proxy.port || 443), servername: net.isIP(proxyHost) ? undefined : proxyHost, rejectUnauthorized: true })
@@ -77,7 +77,7 @@ async function connectProxy(target, route, timeoutMs, pending) {
   } catch (error) { clearTimeout(timer); socket.destroy(); throw error; }
 }
 
-export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs = 0 } = {}) {
+export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs = 0, targetAddress } = {}) {
   const pending = new Set();
   let closed = false;
   const agent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 4 });
@@ -104,7 +104,8 @@ export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs
     const target = new URL(`https://${net.isIP(host) === 6 ? `[${host}]` : host}:${options.port || 443}`), route = networkProxyFor(target, plan);
     if (!route) return direct(options, callback);
     const deadline = Date.now() + timeoutMs;
-    void connectProxy(target, route, timeoutMs, pending).then(socket => {
+    const tunnelTarget = targetAddress ? new URL(`https://${net.isIP(targetAddress) === 6 ? `[${targetAddress}]` : targetAddress}:${options.port || 443}`) : target;
+    void connectProxy(tunnelTarget, route, timeoutMs, pending).then(socket => {
       if (closed) { socket.destroy(); callback(new Error("Proxy agent is closed")); return; }
       const secure = tls.connect({ ...options, socket, rejectUnauthorized: true });
       pending.add(secure);

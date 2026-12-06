@@ -277,7 +277,7 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
           },
         },
         ...Object.fromEntries(
-          getSettings().apis.map(api => [api.id, { preference: this.providerPreference(binding("codex").source) }])
+          getSettings().apis.map(api => [api.id, { preference: this.providerPreference(api.id) }])
         ),
       };
     },

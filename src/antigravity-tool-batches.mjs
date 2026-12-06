@@ -61,10 +61,19 @@ function interruptedBatch(record, fromItem, proofs) {
   };
 }
 
+const validConversationId = value => typeof value === "string" && value.trim() && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
+
+export function antigravityCascadeId(labels) {
+  return [labels?.cascade_id, labels?.root_cascade_id].find(validConversationId);
+}
+
 export function gatewayConversationIds(request) {
-  const valid = value => typeof value === "string" && value.trim() && value.length <= 160 && !/[\u0000-\u001f\u007f]/.test(value);
-  const label = [request?.labels?.root_cascade_id, request?.labels?.cascade_id].find(valid);
-  return [["cascade", label], ["session", request?.sessionId]].filter(([, value]) => valid(value)).map(([type, value]) => type + ":" + value);
+  const labels = request?.labels;
+  const cascade = antigravityCascadeId(labels);
+  // A child can share the launch's session ID with its parent and siblings.
+  const child = validConversationId(labels?.root_cascade_id) && cascade !== labels.root_cascade_id;
+  return [["cascade", cascade], ["session", child ? undefined : request?.sessionId]]
+    .filter(([, value]) => validConversationId(value)).map(([type, value]) => type + ":" + value);
 }
 
 export function gatewayConversationId(request) {

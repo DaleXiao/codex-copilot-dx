@@ -63,6 +63,7 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
     if(before.busy||before.fingerprint!==baseline.fingerprint||JSON.stringify(before.business)!==JSON.stringify(baseline.business))throw new Error('service_changed');
     const sources=[...new Set(baseline.business.flatMap(client=>client.models?.map(model=>model[0])||[]))];
     next=launch(candidate.target,{preserve:true,warm:true,sources});
+    candidate.setWorker?.(next.child?.pid);
     const ready=await next.ready;
     if(ready.version!==candidate.version||!matches(ready))throw new Error('candidate_state_changed');
     if(!healthy(ready))throw new Error('candidate_unavailable');
@@ -137,10 +138,11 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
  const start=(target,options={})=>pendingWorker=launch(target,{args,env:{...env,CCDX_SUPERVISED_IMAGE_HOST_ENTRY:imageHostEntry},...options,onPreference:enabled=>{if(!enabled)scheduler?.cancel();},onManualUpdate:()=>{void requestManualUpdate?.();}});
  const stop=()=>{if(stopping)return;stopping=true;timers.clearInterval(timer);scheduler?.cancel();manualController?.abort();void worker?.stop().catch(()=>{});if(pendingWorker!==worker)void pendingWorker?.stop().catch(()=>{});for(const item of retired)void item.worker.stop().catch(()=>{});};
  processObj.once('SIGINT',stop);processObj.once('SIGTERM',stop);
+ if(processObj.platform!=='win32')processObj.once('SIGHUP',stop);
  try{
   await verify(current.target,version,{brokerRequired:fs.existsSync(path.join(current.target,'node_modules/@azure/msal-node-runtime'))});
   if(stopping)return 0;
-  worker=start(current.target);const boot=await worker.ready;
+  worker=start(current.target);current.setWorker?.(worker.child?.pid);const boot=await worker.ready;
   if(boot.reused){await worker.exited;return 0;}
   const stateFile=path.join(path.dirname(userSettingsPath({env})),'nightly-update-state.json');let state;
   try{state=readNightlyState(stateFile);}catch{state=null;worker.status({phase:'unavailable'});worker.notice('update_records_unreadable');}
@@ -186,5 +188,5 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
   while(!stopping){const observed=worker;await observed.exited;if(manualFlight)await manualFlight;if(scheduler.busy)await scheduler.wait();if(worker!==observed)continue;break;}
   const deliberate=stopping;stop();await scheduler.close();await worker.stop();return deliberate?0:1;
  }catch(error){if(!worker&&!stopping)throw error;if(!stopping)log('[WARN] Nightly supervisor could not continue; run ccdx again.');const deliberate=stopping;stop();return deliberate?0:1;}
- finally{timers.clearInterval(timer);processObj.off('SIGINT',stop);processObj.off('SIGTERM',stop);if(stopping)await worker?.stop();if(manualFlight)await manualFlight;for(const item of retired){try{await item.worker.stop();item.current.cleanup();}catch{}}current.cleanup();}
+ finally{timers.clearInterval(timer);processObj.off('SIGINT',stop);processObj.off('SIGTERM',stop);if(processObj.platform!=='win32')processObj.off('SIGHUP',stop);if(stopping)await worker?.stop();if(manualFlight)await manualFlight;for(const item of retired){try{await item.worker.stop();item.current.cleanup();}catch{}}current.cleanup();}
 }

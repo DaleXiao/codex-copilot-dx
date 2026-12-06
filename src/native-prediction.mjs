@@ -10,7 +10,7 @@ import { windowsProxyText, windowsPredictionAppProcesses } from "./native-predic
 import { updatePredictionRoute } from "./native-prediction-route.mjs";
 import { inspectPredictionEnvironment } from "./native-prediction-environment.mjs";
 import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
-import { servicePreferences, writeServicePreference } from "./user-settings.mjs";
+import { servicePreferences, userSettingsPath, writeServicePreference } from "./user-settings.mjs";
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
@@ -210,10 +210,20 @@ export async function startNativePrediction({ env = process.env, platform = proc
   ]);
   // An in-memory switch is refreshed independently of request bodies and never
   // touches the model path. A failed read turns off this optional overlay.
-  let enabled = servicePreferences(opts).prediction_enabled;
+  let enabled = servicePreferences(opts).prediction_enabled, preferenceRevision;
+  const preferenceFiles = [paths.settings, userSettingsPath(opts)];
   const timer = setInterval(() => {
-    try { const configured = readPredictionSettings(opts).enabled;enabled = configured && servicePreferences(opts).prediction_enabled;state?.configure(configured); }
-    catch { enabled = false; }
+    try {
+      const revision = preferenceFiles.map(file => {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":") : "missing";
+      }).join(";");
+      if (revision === preferenceRevision) return;
+      const configured = readPredictionSettings(opts).enabled;
+      enabled = configured && servicePreferences(opts).prediction_enabled;
+      state?.configure(configured);
+      preferenceRevision = revision;
+    } catch { enabled = false;preferenceRevision = undefined; }
   }, 1000);
   timer.unref();
   let transport;

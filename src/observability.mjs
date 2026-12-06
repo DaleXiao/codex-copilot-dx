@@ -16,6 +16,7 @@ const OBSERVABILITY_DECODED_BODY_BYTES = decodedBodyLimitPreference().bytes;
 
 const ROUTE_NAMES = Object.freeze([
   "antigravity",
+  "antigravity_control",
   "responses",
   "responses_compact",
   "search",
@@ -76,7 +77,7 @@ export function createRequestMetrics({ now = Date.now } = {}) {
     changes.changed();
     let completed = false;
 
-    return ({ statusCode = 0, aborted = false } = {}) => {
+    return ({ statusCode = 0, aborted = false, modelError = false } = {}) => {
       if (completed) return;
       completed = true;
       const durationMs = Math.max(0, now() - startedAt);
@@ -86,7 +87,7 @@ export function createRequestMetrics({ now = Date.now } = {}) {
         counter.duration_ms_total += durationMs;
         counter.duration_ms_max = Math.max(counter.duration_ms_max, durationMs);
         if (aborted) counter.aborted += 1;
-        if (statusCode >= 400) counter.errors += 1;
+        if (statusCode >= 400 || modelError) counter.errors += 1;
         const bucket = statusBucket(statusCode);
         if (bucket) counter[bucket] += 1;
       }
@@ -118,7 +119,8 @@ export function classifyAdapterRoute(method, pathname) {
   if (pathname === "/mcp/image") return "image_mcp";
   if (pathname.startsWith("/antigravity/")) {
     const codeAssist = /^\/antigravity\/v1internal[:/](?:streamGenerateContent|generateContent)$/.test(pathname);
-    const gateway = method === "POST" && /^\/antigravity\/gateway\/v1beta1?\/.+:(?:streamGenerateContent|generateContent)$/.test(pathname);
+    const gateway = method === "POST" && (pathname === "/antigravity/gateway/v1/chat/completions"
+      || /^\/antigravity\/gateway\/v1beta1?\/.+:(?:streamGenerateContent|generateContent)$/.test(pathname));
     return codeAssist || gateway ? "antigravity" : "antigravity_control";
   }
   return "not_found";

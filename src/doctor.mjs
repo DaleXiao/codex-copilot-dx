@@ -286,7 +286,10 @@ export async function collectDoctorChecks({
         });
     }
     const inspectClient = inspectCodexClientFn || (await import("./codex-client-doctor.mjs")).inspectCodexClient;
-    checks.push(...await inspectClient({ home, host, port, fetchImpl, running }));
+    for (const check of await inspectClient({ home, host, port, fetchImpl, running })) {
+      if (!check.message?.startsWith("Prediction environment:") || !checks.some(previous =>
+        previous.kind === check.kind && previous.message === check.message)) checks.push(check);
+    }
   }
 
   if (compat) {

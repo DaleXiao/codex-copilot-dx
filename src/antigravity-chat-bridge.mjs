@@ -39,6 +39,8 @@ export function parseAntigravityJSON(text) {
     ? JSON.rawJSON(context.source) : value);
 }
 
+const generationNumber = value => JSON.isRawJSON(value) ? Number(value.rawJSON) : value;
+
 function schemaForChat(schema) {
   if (!object(schema)) throw invalid("Invalid Gemini function schema");
   const result = {};
@@ -190,13 +192,18 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
   const generation = request.generationConfig || {};
   if (!object(generation)) throw invalid("Invalid Gemini generation configuration");
   const supported = new Set(["maxOutputTokens", "temperature", "topP", "stopSequences", "thinkingConfig", "candidateCount"]);
-  if (Object.keys(generation).some(key => !supported.has(key)) || generation.candidateCount !== undefined && generation.candidateCount !== 1)
+  const { candidateCount, thinkingConfig } = generation;
+  const maxTokens = generationNumber(generation.maxOutputTokens);
+  const temperature = generationNumber(generation.temperature);
+  const topP = generationNumber(generation.topP);
+  if (Object.keys(generation).some(key => !supported.has(key)) || candidateCount !== undefined && generationNumber(candidateCount) !== 1
+    || maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 0)
+    || temperature !== undefined && !Number.isFinite(temperature) || topP !== undefined && !Number.isFinite(topP))
     throw invalid("Unsupported Gemini generation configuration");
-  if (generation.thinkingConfig && (!object(generation.thinkingConfig)
-    || Object.keys(generation.thinkingConfig).some(key => !["includeThoughts", "thinkingBudget", "thinkingLevel"].includes(key))
-    || generation.thinkingConfig.thinkingBudget !== undefined && (!Number.isSafeInteger(generation.thinkingConfig.thinkingBudget)
-      || generation.thinkingConfig.thinkingBudget < -1
-      || !effort && ![0, -1].includes(generation.thinkingConfig.thinkingBudget))))
+  const budget = generationNumber(thinkingConfig?.thinkingBudget);
+  if (thinkingConfig && (!object(thinkingConfig)
+    || Object.keys(thinkingConfig).some(key => !["includeThoughts", "thinkingBudget", "thinkingLevel"].includes(key))
+    || budget !== undefined && (!Number.isSafeInteger(budget) || budget < -1 || !effort && ![0, -1].includes(budget))))
     throw invalid("Unsupported Gemini reasoning configuration");
   // A CCDX model alias advertises the Copilot effort selected in the App.
   // Its explicit effort takes precedence over Google's internal token budget.
@@ -205,9 +212,9 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
   const chat = { model, messages, stream,
     ...(stream ? { stream_options: { include_usage: true } } : {}),
     ...(tools.length ? { tools, tool_choice: choices[mode] } : {}),
-    ...(generation.maxOutputTokens !== undefined ? { max_completion_tokens: generation.maxOutputTokens } : {}),
-    ...(generation.temperature !== undefined ? { temperature: generation.temperature } : {}),
-    ...(generation.topP !== undefined ? { top_p: generation.topP } : {}),
+    ...(maxTokens !== undefined ? { max_completion_tokens: maxTokens } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(topP !== undefined ? { top_p: topP } : {}),
     ...(generation.stopSequences !== undefined ? { stop: generation.stopSequences } : {}),
     ...(level ? { reasoning_effort: level } : {}) };
   const allowedNames = mode === "NONE" ? new Map() : new Map(tools.map(tool => [tool.function.name, originalNames.get(tool.function.name)]));
@@ -263,6 +270,11 @@ function geminiUsage(usage) {
 }
 
 const geminiChatFinish = new Map([["stop", "STOP"], ["tool_calls", "STOP"], ["length", "MAX_TOKENS"], ["content_filter", "SAFETY"]]);
+function chatThinking(value) {
+  if (value.reasoning_content != null && value.reasoning_content !== "") return value.reasoning_content;
+  if (typeof value.reasoning_text === "string" && value.reasoning_text) return value.reasoning_text;
+  return typeof value.reasoning === "string" ? value.reasoning : "";
+}
 
 export function chatToAntigravity(response, originalNames, usage = mergeChatUsage(null, response?.usage)) {
   const choice = response?.choices?.[0], message = choice?.message;
@@ -275,7 +287,8 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
   if (!Array.isArray(tools) || reason === "tool_calls" && !tools.length || reason === "stop" && tools.length)
     throw invalid("Invalid upstream Chat tool completion", 502);
   const parts = [];
-  if (typeof message.reasoning_content === "string" && message.reasoning_content) parts.push({ text: message.reasoning_content, thought: true });
+  const thinking = chatThinking(message);
+  if (typeof thinking === "string" && thinking) parts.push({ text: thinking, thought: true });
   for (const { text, thought } of chatOutputParts(message.content)) parts.push({ text, ...(thought ? { thought: true } : {}) });
   // A truncated or filtered turn may have unfinished tool arguments. It did
   // not authorize a tool call, even if some of those arguments are parseable.
@@ -285,7 +298,7 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
     ...geminiUsage(usage) };
 }
 
-export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress } = {}) {
+export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress, onFrame, onFinish } = {}) {
   if (!response?.body) throw invalid("Upstream Chat stream has no body", 502);
   const calls = new Map(), guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
   const frame = async function* (raw) {
@@ -301,7 +314,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       throw upstreamError;
     }
     const choice = event?.choices?.[0];
-    if (!choice) return;
+    if (!choice) { onFrame?.(event);return; }
     if (choice.finish_reason === "error") {
       sourceResponseFailed(response);
       throw upstreamFinishError();
@@ -316,16 +329,17 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       opaque = next;
     }
     const parts = [];
-    for (const [key, thought] of [["reasoning_content", true], ["refusal", false]]) {
-      if (delta[key] === undefined || delta[key] === null || delta[key] === "") continue;
-      if (typeof delta[key] !== "string") throw invalid("Unsupported upstream Chat stream content", 502);
-      parts.push({ text: delta[key], thought });
+    for (const [value, thought] of [[chatThinking(delta), true], [delta.refusal, false]]) {
+      if (value === undefined || value === null || value === "") continue;
+      if (typeof value !== "string") throw invalid("Unsupported upstream Chat stream content", 502);
+      parts.push({ text: value, thought });
     }
     const reasoning = parts.filter(part => part.thought);
     const refusal = parts.filter(part => !part.thought);
     const output = [...reasoning, ...chatOutputParts(delta.content), ...refusal];
     progressed ||= output.length > 0;
     if (progressed) onProgress?.();
+    onFrame?.(event);
     for (const { text, thought } of output) {
       if (!thought) { visible = true;onContent?.();onContent = undefined; }
       yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text, ...(thought ? { thought: true } : {}) }] } }] } };
@@ -371,10 +385,11 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
   if (!finishReason) throw invalid("Unsupported upstream Chat finish reason", 502);
   if (finish === "tool_calls" && !calls.size || finish === "stop" && calls.size)
     throw invalid("Upstream Chat tool calls conflict with the finish reason", 502);
+  onFinish?.(finish);
+  if (opaque && finish === "tool_calls") onOpaque(opaque, [...calls.values()].map(call => call.id));
   if (finish === "tool_calls") for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
     yield { response: { candidates: [{ index: 0, content: { role: "model", parts: [chatFunctionPart(call, originalNames)] } }] } };
   }
   yield { response: { candidates: [{ index: 0, finishReason }],
     ...geminiUsage(usage) } };
-  if (opaque && finish === "tool_calls") onOpaque(opaque, [...calls.values()].map(call => call.id));
 }

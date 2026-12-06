@@ -4,10 +4,11 @@ import {buildResponsesUsageRecord,recordUsage} from "./usage-store.mjs";
 import {createRequestAbort,abortErrorStatusCode,readJsonBody,readBoundedResponseText,writeOrDrain,httpError,sendJsonError,sendUpstreamError} from "./http-transport.mjs";
 import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-headers.mjs";
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
+import {antigravityChatRequest,chatCheckpoint,chatCheckpointPattern,nativeChatReply,retainAntigravityChatMessages} from "./antigravity-chat-request.mjs";
 import {antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
-import {createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
+import {antigravityCascadeId,createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
 import {appendsAntigravityUserMessage,createAntigravityContinuation,isAntigravitySourceRejection,prepareAntigravityCopilotHistory} from "./antigravity-continuation.mjs";
 import {antigravityReconnectKey, antigravityReconnectBusy, createAntigravityHeaderReconnect} from "./antigravity-header-reconnect.mjs";
 import {createSseKeepalive} from "./sse-keepalive.mjs";
@@ -114,18 +115,19 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   const toolBatches=createAntigravityToolBatches(continuationStore);
   const continuation=continuationStore&&createAntigravityContinuation(continuationStore);
   const reconnect=createAntigravityHeaderReconnect();
-  let active=0,observed=false,catalogModels=null,catalogDefaultSupported=null,catalogDefaultModel=null;
+  let active=0,observedAt=null,catalogModels=null,catalogDefaultSupported=null,catalogDefaultModel=null;
   let catalogOmitted=[];
   let catalogRequest = 0, catalogPublished = 0;
   const nativeWindows=new Map();
   let catalogGroupCount=null, groupedDefaults=new Map();
   const counts={total:0,google:0,copilot:0,search:0,images:0,failed:0,generation:0,catalog:0,google_generation:0,copilot_generation:0,custom_generation:0,gateway_generation:0,gateway_tool_batches:0,gateway_tool_steps:0,gateway_tool_idless_batches:0};
   const handler=async(req,res,gateway)=>{
+    const chatGateway=gateway?.method==="chat-completions";
     const physicalResponse=res;
     const handoff=gateway&&continuation?reconnect.channel(res):null;
     if(handoff)res=handoff.response;
     const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,releaseModelSwitch,release=()=>{},releaseControl,session,body,request,preparedHistory,converted,finish,continued,keepalive,recordDeliveryLoss,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
-    let interruptedGatewayStream=false, failedStreamResponse, copilotResponseHeaders;
+    let interruptedGatewayStream=false, deliveredChatContent=false, failedStreamResponse, copilotResponseHeaders;
     const releaseInput=()=>{
       body=null;request=null;preparedHistory=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
@@ -157,9 +159,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const local=new URL(req.url,"http://localhost"),route=local.pathname.slice(PREFIX.length);
       const match=/^\/v1internal(?::|\/)([A-Za-z][A-Za-z0-9]*)$/.exec(route);
       if(!local.pathname.startsWith(PREFIX+"/")||(!gateway&&!match))throw httpError("Unknown Antigravity endpoint",404);
-      const method=gateway?.method??match[1];
+      let method=gateway?.method??match[1];
       const catalogSequence=method==="fetchAvailableModels"?++catalogRequest:0;
-      const generation=["streamGenerateContent","generateContent"].includes(method);
+      const generation=chatGateway||["streamGenerateContent","generateContent"].includes(method);
       if(generation){counts.generation++;if(gateway)counts.gateway_generation++;}
       if(controlMethods.has(method))applicationEvidence?.notice(req,res,"antigravity","control");
       if(req.method==="POST"&&!/^application\/json(?:;|$)/i.test(req.headers["content-type"]||""))throw httpError("Antigravity requires JSON",415);
@@ -175,16 +177,37 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       phase="body";abort.setTimeout(requestBodyTimeoutMs,"request_body_timeout");
       body=req.method==="POST"?await measureRequestStageAsync("body",()=>readJsonBody(req,{signal:abort.signal,parse:parseBody,
         ...(smallControl?{maxBodyBytes:CONTROL_BODY_BYTES,maxDecodedBodyBytes:CONTROL_BODY_BYTES}:{admission:release})})):null;
-      let counterEnvelope;
+      let counterEnvelope,chatInput,chatIdentity;
       if(gateway){
         if(!body||typeof body!=="object"||Array.isArray(body))throw httpError("Invalid Antigravity gateway body",400);
-        if(method==="countTokens"&&body.generateContentRequest)counterEnvelope=body;
-        body={model:gateway.model,requestType:"agent",request:method==="countTokens"?body.generateContentRequest??body:body};
+        if(chatGateway){
+          chatInput={body,...antigravityChatRequest(body)};
+          method=body.stream===true?"streamGenerateContent":"generateContent";
+          body={model:body.model,requestType:"agent",request:chatInput.request};
+        }else{
+          if(method==="countTokens"&&body.generateContentRequest)counterEnvelope=body;
+          body={model:gateway.model,requestType:"agent",request:method==="countTokens"?body.generateContentRequest??body:body};
+        }
       }
       const generationReply=reply=>gateway?reply:{response:reply};
-      let gatewayIds=gateway?.launch&&gatewayConversationIds(body?.request);
+      const checkpointRef=chatInput&&chatCheckpoint(chatInput.body.messages);
+      if(chatInput&&continuationStore&&(chatInput.anchor||chatInput.groups.length||checkpointRef)){
+        const {owner,previousOwner}=continuationIdentity();
+        if(!owner)throw httpError("The Copilot account is unavailable for the Chat gateway",503);
+        const fromTools=continuation.scopeForChat(owner,body.model,chatInput.groups);
+        const fromCheckpoint=checkpointRef&&continuationStore.conversation(owner,body.model,["chat-checkpoint:"+checkpointRef],previousOwner);
+        if(fromCheckpoint?.aliases.length)throw continuationError("history_unverified","Antigravity could not verify this Chat checkpoint.");
+        const chatId="chat:"+continuationStore.fingerprint(chatInput.anchor?"chat-conversation-anchor":"chat-tool-scope",chatInput.anchor||fromTools||fromCheckpoint.scope);
+        const anchored=continuationStore.conversation(owner,body.model,[chatId],previousOwner);
+        const known=[fromTools,fromCheckpoint?.scope,anchored.aliases.length?null:anchored.scope].filter(Boolean);
+        if(new Set(known).size>1)throw continuationError("conversation_conflict","The Chat history contains conflicting conversation evidence.");
+        chatIdentity={scope:known[0]??anchored.scope,aliases:anchored.aliases,owner};
+        body.request.sessionId=chatId;
+      }else if(chatInput?.groups.length)throw continuationError("conversation_missing","Antigravity could not verify the conversation of these Chat tool results.");
+      let gatewayIds=gateway?.launch&&(chatGateway&&body.request.sessionId?[body.request.sessionId]:gatewayConversationIds(body?.request));
       if(counterEnvelope&&gatewayIds)gatewayIds=[...new Set([...gatewayIds,...gatewayConversationIds(counterEnvelope)])];
-      const hasConversation=Boolean(body?.request?.labels?.root_cascade_id||body?.request?.labels?.cascade_id||gatewayIds?.length);
+      const cascadeId=antigravityCascadeId(body?.request?.labels);
+      const hasConversation=Boolean(cascadeId||gatewayIds?.length);
       const deferredBinding=bindGatewaySource&&gatewayIds?.length;
       const checkSource=source=>guardSource?.(body,source,abort.signal,gatewayIds,deferredBinding?{checkOnly:true,deferBind:true}:undefined);
       const bindAndDispatch=(source,expected,dispatch,ids=gatewayIds)=>{
@@ -223,7 +246,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       phase="preparation";
       const context=currentRequestContext();if(context)context.application="gemini_app";
-      const compacting=isCompactionRequest("gemini",body);
+      const compacting=chatInput?.compacting===true||isCompactionRequest("gemini",body);
       if(compacting&&context){context.purpose=requestPurpose(req.headers["x-ccdx-purpose"],"compaction");context.streamPerformance?.setPurpose(context.purpose)}
       if(compacting)markRequestObservation({compaction:1});
       if(body?.model)observeRequestedModel(body);
@@ -239,7 +262,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(generation){
           usageModel=body.model;usageProvider="google";usageMode=method==="streamGenerateContent"?"sse":"json";
           if(context){context.provider="google";context.streamPerformance?.setProvider?.("google")}
-          observeContextSession(null,{session_id:body.request?.labels?.root_cascade_id||body.request?.labels?.cascade_id},{profileId:()=>"google:gemini-native"},"gemini");
+          observeContextSession(null,{session_id:cascadeId},{profileId:()=>"google:gemini-native"},"gemini");
           context?.streamPerformance?.observeToolInput?.(body.request,"gemini");
           markRequestObservation({usage_state:"pending"});
         }
@@ -336,7 +359,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!selected)throw httpError("The selected Gemini source is unavailable",503);
         if(!body.request)throw httpError("Invalid Gemini token count request",400);
         if(gatewayIds?.length)await guardSource?.(body,selected.source,abort.signal,gatewayIds,{checkOnly:true});
-        else if(body.request.labels?.root_cascade_id||body.request.labels?.cascade_id)await guardSource?.(body,selected.source,abort.signal);
+        else if(cascadeId)await guardSource?.(body,selected.source,abort.signal);
         const input={model:selected.model,request:body.request};
         session=privacy?.prepareSession?await privacy.prepareSession(input,{protocol:"gemini",client:"gemini",signal:abort.signal}):passthrough(input);
         phase="upstream";
@@ -354,7 +377,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(!generation){
         if(!controlMethods.has(method)||body?.requestType||body?.request?.contents||body?.contents)throw httpError("Unsupported Antigravity control endpoint",400);
         if(method==="writeTrajectoryAcls"&&(!body||Object.keys(body).some(key=>key!=="trajectoryId")||typeof body.trajectoryId!=="string"||body.trajectoryId.length>160))throw httpError("Unsupported Antigravity trajectory permission request",400);
-        observed=true;return await native();
+        observedAt=Date.now();return await native();
       }
       if(req.method!=="POST"||!body||typeof body.model!=="string"||!body.request)throw httpError("Invalid Antigravity generation request",400);
       if(isGatewayPlaceholder(body.model))throw httpError("Stored Antigravity model identifier is no longer usable.",409);
@@ -371,7 +394,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const candidateTerminals=boundedTrailer&&candidateCount>1?new Map():null;
         usageProvider=selected.source;usageModel=selected.model;usageMode=stream?"sse":"json";
         if(context){context.provider=selected.source;context.streamPerformance?.setProvider?.(selected.source)}
-        observeContextSession(null,{session_id:body.request.labels?.root_cascade_id||body.request.labels?.cascade_id},source,"gemini");
+        observeContextSession(null,{session_id:cascadeId},source,"gemini");
         context?.streamPerformance?.observeToolInput?.(body.request,"gemini");
         markResponseModel(selected.model,{configured:true});
         markRequestObservation({usage_state:"pending",context_window_tokens:selected.maxTokens});
@@ -582,15 +605,15 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if((body.requestType==="agent"||compactBinding?.source==="google")&&!selected){
         if(gateway)throw httpError("The selected Antigravity gateway model is unavailable",503);
         if(body.model.startsWith(ANTIGRAVITY_MODEL_PREFIX))throw httpError("The selected Copilot model is unavailable",503);
-        const hasSession=body.requestType==="agent"||body.request?.labels?.root_cascade_id||body.request?.labels?.cascade_id;
+        const hasSession=body.requestType==="agent"||cascadeId;
         const profile=hasSession?await guardSource?.(body,"google",abort.signal):undefined;
         if(body.requestType==="agent")commitBinding=prepareConversationBinding(body,"google",profile,startedAt);
         return await native();
       }
       if(!copilotModels.length)throw httpError("Copilot access for Antigravity is paused or unavailable",503);
-      observed=true;counts.copilot++;
+      observedAt=Date.now();counts.copilot++;
       if(context){context.provider="github";context.streamPerformance?.setProvider?.("github")}
-      observeContextSession(null,{session_id:body.request?.labels?.root_cascade_id||body.request?.labels?.cascade_id},{profileId:()=>"github:codex"},"chat");
+      observeContextSession(null,{session_id:cascadeId},{profileId:()=>"github:codex"},"chat");
       context?.streamPerformance?.observeToolInput?.(body.request,"gemini");
       request=body.request;
       if(body.requestType==="web_search"){
@@ -625,8 +648,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const stream=method==="streamGenerateContent";usageModel=target.model;usageMode=stream?"sse":"json";usageProvider="github";
       if(gateway&&!Array.isArray(request.contents))throw httpError("Invalid Antigravity conversation history",400);
       const gatewaySession=gatewayIds?.[0];
-      const agent=body.requestType==="agent";
-      const readOnly=!agent&&compactBinding?.source==="github";
+      const agent=body.requestType==="agent"&&!(chatGateway&&compacting);
+      const readOnly=!agent&&(chatGateway&&compacting||compactBinding?.source==="github");
       const bindingIds=gatewayIds?.length?gatewayIds:!gateway&&hasConversation?gatewayConversationIds(request).filter(id=>id.startsWith("cascade:")):[];
       const journalIds=gateway||/^Bearer \S+$/i.test(req.headers.authorization||"")?bindingIds:[];
       const profile=agent&&(!gateway||hasConversation)||readOnly
@@ -639,7 +662,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const current=continuationIdentity();
         return current.owner===owner||current.previousOwner===owner;
       };
-      const identity=owner&&continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner);
+      const identity=owner&&(chatIdentity??continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner));
+      if(chatIdentity&&chatIdentity.owner!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
       const batchScope=agent&&(identity?.scope||(gatewaySession&&owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null));
       const allowInterruption = agent;
       const reconnectable=handoff&&allowInterruption&&batchScope;
@@ -659,7 +683,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       },previousDispatchKey))return;
       const legacyRecovery=Boolean(identity&&preparedHistory&&await resolveCopilotConversationModel(body)===target.id);
       continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey,
-        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery,codeAssist:!gateway});
+        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery,codeAssist:!gateway||chatGateway,model:target.id});
       const inspection=readOnly&&identity&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,
         {history:preparedHistory,inspectOnly:true,legacyRecovery,codeAssist:!gateway});
       const toolHistory=continued||inspection;
@@ -667,7 +691,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       else if(preparedHistory)request={...request,contents:preparedHistory.contents};
       preparedHistory=null;
       if(readOnly||compacting)request={...request,tools:[],toolConfig:{functionCallingConfig:{mode:"NONE"}}};
-      let batch=toolBatches.resume(gateway?.launch,batchScope,request,continued&&owner,continued?.recovering,continued?.legacyHistory,
+      let batch=chatGateway?{request}:toolBatches.resume(gateway?.launch,batchScope,request,continued&&owner,continued?.recovering,continued?.legacyHistory,
         allowInterruption);
       if(batch.interruption){
         request=continued.interruptSerialBatch(batch.interruption);
@@ -697,10 +721,10 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         }
         return;
       }
-      request=toolHistory?.restoreSettledHistory?.(batch.request)||batch.request;
+      request=chatGateway?batch.request:toolHistory?.restoreSettledHistory?.(batch.request)||batch.request;
       const {verifies,attachReasoning,claim}=batch;
       batch=null;
-      const conversation=gatewaySession||request.labels?.root_cascade_id||request.labels?.cascade_id;
+      const conversation=gatewaySession||cascadeId;
       const scope=!toolHistory&&!gateway&&agent&&typeof verifiedProfile==="string"&&verifiedProfile&&typeof conversation==="string"
         &&conversation.length>0&&conversation.length<=160?[verifiedProfile,target.model,conversation]:null;
       const opaqueTurns = new Map();
@@ -716,6 +740,24 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
         stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
+      if(chatInput){
+        const retained=retainAntigravityChatMessages(chatInput.body,chatInput.request.contents,request.contents);
+        const {messages,model:_model,reasoning_effort:_effort,user:_user,metadata:_metadata,...wire}=retained;
+        const permitted=request.tools?.length!==0 ? wire.tools : undefined;
+        if(permitted!==undefined&&!Array.isArray(permitted))throw httpError("Invalid Chat tool list",400);
+        converted.originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
+        const names=converted.originalNames;
+        if(permitted?.some(tool=>!names.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
+        converted.chat={...wire,messages:messages.map(message=>{
+          const marker=typeof message.content==="string"&&message.content.includes("<!--ccdx-chat:");
+          if(!marker&&!Object.hasOwn(message,"reasoning_opaque"))return message;
+          const {reasoning_opaque,...value}=message;
+          if(marker)value.content=value.content.replace(chatCheckpointPattern,"");
+          return value;
+        }),model:target.model,...(target.effort?{reasoning_effort:target.effort}:{})};
+        if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
+        chatInput=null;
+      }
       const checkpoint=inspection?.checkpointChat?.(converted.chat,compacting);
       if(checkpoint)converted.chat=checkpoint.chat;
       if(continued?.resumeCheckpoint)converted.chat=continued.resumeCheckpoint(converted.chat);
@@ -726,6 +768,14 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           ?"Continue from the confirmed history and answer the user's new message."
           :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action.",
       });
+      if((continued?.recovering||toolHistory?.legacyProjection)&&!converted.chat.tools?.length){
+        const prompt=converted.chat.messages.findLastIndex(message=>message.role==="system"&&typeof message.content==="string");
+        if(prompt!==-1){
+          const current=converted.chat.messages[prompt];
+          converted.chat.messages[prompt]={...current,content:current.content+
+            "\n\nFor this recovery turn, answer in text using the confirmed history because no tools are available."};
+        }
+      }
       if((batchScope||inspection)&&gatewayProfile!==verifiedProfile||toolHistory&&!ownsCopilotTurn())
         throw httpError("The Copilot account changed during Antigravity continuation",409);
       if(body.requestType==="agent"&&(!gateway||hasConversation))commitBinding=prepareConversationBinding(
@@ -749,6 +799,14 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(sourceProfile?.("github")!==gatewayProfile||!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
         return inspection.saveCheckpoint(checkpoint.pending);
       };
+      const saveChatCheckpoint=completion=>{
+        if(!chatGateway||!compacting||!identity||!ownsCopilotTurn()||typeof completion!=="string"||!completion)return "";
+        const marker=continuationStore.fingerprint("chat-checkpoint",JSON.stringify([identity.scope,completion]));
+        const proof=continuationStore.conversation(owner,target.id,["chat-checkpoint:"+marker]);
+        if(!proof.aliases.length&&proof.scope!==identity.scope)throw continuationError("conversation_conflict","This summary belongs to another conversation.");
+        continuationStore.change(identity.scope,owner,db=>db.bindAliases(proof.aliases));
+        return "\n<!--ccdx-chat:"+marker+"-->";
+      };
       const reasoningEffort=converted.chat.reasoning_effort;
       markResponseModel(target.model);markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,
@@ -764,7 +822,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             throw httpError("The Copilot account changed during Antigravity continuation",409);
           if(continued?.begin&&!dispatchStarted){
             if(!ownsCopilotTurn())throw httpError("The Copilot account changed during Antigravity continuation",409);
-            if(continued.begin(converted.chat,claim,{atDispatch:true,requestId:reconnectIdentity?.requestId}))counts.gateway_tool_idless_batches++;
+            if(continued.begin(converted.chat,claim,{atDispatch:true,requestId:currentRequestContext()?.requestId}))counts.gateway_tool_idless_batches++;
             dispatchStarted=true;
           }
           if(reconnectKey)handoff.dispatched();
@@ -835,14 +893,19 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const opaque=choice.finish_reason==="tool_calls"&&calls.length&&Array.isArray(choice.message.tool_calls)
           ?{value:choice.message.reasoning_opaque,ids:choice.message.tool_calls.map(call=>call.id)}:undefined;
         if(reconnectKey&&!await handoff.deliver(abort.signal))throw httpError("The Antigravity reply delivery window ended",499);
-        const first=finishContinuation(calls,opaque,gateway&&hasRepeatedToolName(calls));
+        const first=finishContinuation(calls,opaque,gateway&&!chatGateway&&hasRepeatedToolName(calls));
         if(first){
           restored.candidates[0].content.parts=parts.filter(part=>!part.functionCall||part.functionCall.id===first.id);
         }
         outcome=result.candidates[0].finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(result.candidates[0].finishReason));
         if(checkpoint?.pending&&outcome==="completed")parts.push({text:savePendingCheckpoint()});
         markToolActivity(restored,"gemini");
-        const response=JSON.stringify(generationReply(restored));
+        const chatReply=chatGateway&&session.restoreValue(data);
+        if(chatReply&&choice.finish_reason==="stop"&&compacting&&typeof chatReply.choices[0].message.content==="string")
+          chatReply.choices[0].message.content+=saveChatCheckpoint(chatReply.choices[0].message.content)+(checkpoint?.pending?savePendingCheckpoint():"");
+        if(chatReply&&calls.length)chatReply.choices[0].message.tool_calls=nativeChatReply(chatReply.id,target.id,calls,null).choices[0].delta.tool_calls
+          .map(({index,...call})=>call);
+        const response=JSON.stringify(chatGateway?{...chatReply,model:target.id}:generationReply(restored));
         if(commitBinding)await confirmBinding();
         if(!continued&&scope&&opaque&&!abort.signal.aborted)opaqueReasoning.remember(scope,calls,opaque);
         res.writeHead(200,{"Content-Type":"application/json"});res.end(response);return;
@@ -881,17 +944,26 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const writing=writeOrDrain(res,wire,{signal:abort.signal});
         const written=await writing;
         if(written&&!deliveredContent&&candidate?.content?.parts?.some(part=>part.functionCall||!part.thought&&part.text)){
-          deliveredContent=true;markFirstOutput("delta");markAntigravityProgress("downstream_first_content");
+          deliveredContent=true;deliveredChatContent=true;markFirstOutput("delta");markAntigravityProgress("downstream_first_content");
         }
         return written;
       };
       const gatewayToolChunks=[];
-      let gatewayTerminal;
+      const chatFrames=[];
+      let gatewayTerminal,chatFinish,chatId,summaryText="";
       for await(const chunk of chatStreamToAntigravity(upstream,converted.originalNames,{
         onChunk:()=>{
           if(!receivedBytes){receivedBytes=true;markAntigravityProgress("upstream_first_bytes");}
           markUpstreamActivity();
         },onProgress:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),
+        ...(chatGateway?{onFinish:value=>{chatFinish=value;},onFrame:value=>{
+          chatId ||= typeof value.id==="string"?value.id:undefined;
+          if(usageEvent&&value.usage&&value.choices?.length===0)return;
+          const choice=value.choices?.[0];
+          if(choice?.delta?.tool_calls?.length&&!choice.delta.content&&!choice.delta.refusal&&!choice.delta.reasoning_content)return;
+          if(value.choices?.length===0&&!value.usage)return;
+          if(chatFrames.length<16)chatFrames.push(value);
+        }}:{}),
         onContent:()=>markAntigravityProgress("upstream_first_content"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
         markResponseErrorOrigin("upstream_event");
         const reason=safeUpstreamReason(detail?.code,200,{stream:true})||safeUpstreamReason(detail?.type,200,{stream:true});
@@ -912,6 +984,44 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             part.text=text.push(part.text);
             if(part.text)markFirstOutput("delta");
           }
+        }
+        if(chatGateway){
+          for(const frame of chatFrames.splice(0)){
+            if(reconnectKey&&!outputStarted&&!await startOutput())throw httpError("Antigravity client disconnected",499);
+            keepalive.activity();
+            const restored=structuredClone(frame);
+            for(const choice of restored.choices||[]){
+              if(!choice.delta)continue;
+              delete choice.delta.reasoning_opaque;
+              delete choice.delta.tool_calls;
+              if(choice.finish_reason)choice.finish_reason=null;
+              if(typeof choice.delta.content==="string")choice.delta.content=text.push(choice.delta.content);
+              if(typeof choice.delta.refusal==="string")choice.delta.refusal=text.push(choice.delta.refusal);
+            }
+            if(compacting&&typeof restored.choices?.[0]?.delta?.content==="string"&&summaryText.length<1024*1024)
+              summaryText+=restored.choices[0].delta.content;
+            if(!await writeOrDrain(res,"data: "+JSON.stringify({...restored,model:target.id})+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            if(frame.choices?.some(choice=>choice.delta?.content||choice.delta?.refusal))deliveredChatContent=true;
+          }
+          if(candidate?.finishReason){
+            const calls=emittedCalls||[];
+            finishContinuation(calls,opaque,false);
+            outcome=candidate.finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
+            const id=chatId??"chatcmpl-"+randomUUID();
+            if(reconnectKey&&!outputStarted&&!await startOutput())throw httpError("Antigravity client disconnected",499);
+            let tail=text.finish();
+            if(chatFinish==="stop"&&compacting)tail+=saveChatCheckpoint(summaryText+tail)+(checkpoint?.pending?savePendingCheckpoint():"");
+            if(tail){
+              const frame=nativeChatReply(id,target.id,[],null);
+              frame.choices[0].delta.content=tail;
+              if(!await writeOrDrain(res,"data: "+JSON.stringify(frame)+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            }
+            if(calls.length&&!await writeOrDrain(res,"data: "+JSON.stringify(nativeChatReply(id,target.id,calls,null))+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            const terminal=nativeChatReply(id,target.id,[],chatFinish);
+            const usage=usageEvent?.usage?"data: "+JSON.stringify({...terminal,choices:[],usage:usageEvent.usage})+"\n\n":"";
+            if(!await writeOrDrain(res,"data: "+JSON.stringify(terminal)+"\n\n"+usage+"data: [DONE]\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+          }
+          continue;
         }
         if((gateway||continued)&&candidate?.content?.parts?.some(part=>part.functionCall)){gatewayToolChunks.push(chunk);continue}
         if(candidate?.finishReason){
@@ -951,6 +1061,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       keepalive?.stop();
       if(upstreamProvenNotSent(error)){
         try{continued?.notSent?.();}catch{/* Retain the prior replay fence if storage is unavailable. */}
+      }
+      if(error.code==="ccdx_antigravity_upstream_finish_error"&&!deliveredChatContent&&!abort.signal.aborted){
+        try{continued?.generationFailed?.();}catch{/* Leave the outcome unknown if the ledger cannot be updated. */}
       }
       if(recordDeliveryLoss&&(error.statusCode===499||["client_closed","client_aborted"].includes(abort.reason))){
         try{recordDeliveryLoss();}catch{/* Preserve the original transport error and the prior replay fence. */}
@@ -1006,7 +1119,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   handler.continuation=continuation;
   handler.snapshot=(config)=>{
     const queue=acquireControl.diagnostics();
-    return {enabled:enabled(config),observed,catalog_models:catalogModels,catalog_omitted:catalogOmitted,catalog_group_count:catalogGroupCount,
+    return {enabled:enabled(config),observed:observedAt!==null,observed_at:observedAt===null?null:new Date(observedAt).toISOString(),catalog_models:catalogModels,catalog_omitted:catalogOmitted,catalog_group_count:catalogGroupCount,
       catalog_default_supported:catalogDefaultSupported,catalog_default_model:catalogDefaultModel,active,...counts,
       short_control_queue:{active:queue.activeRequests,waiting:queue.queued,queued_total:queue.queuedTotal,rejected:queue.rejected,timed_out:queue.timedOut,wait_ms_max:queue.waitMsMax}};
   };

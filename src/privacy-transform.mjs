@@ -121,12 +121,24 @@ function ruleSpans(text, personal) {
       && /^[A-Za-z_][\w.-]*=(?=\S)/.test(text.slice(at[0], at[1]))) {
       secretField.lastIndex = at[0];continue;
     }
+    if (match.indices[3] && hasSourceCallExpression(text, match.index, at)) continue;
     spans.push({ start: at[0], end: at[1], kind: "secret" });
   }
   if (personal) for (const m of text.matchAll(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi)) {
     if (!/@(?:example\.(?:com|org|net)|[^@]*\.(?:test|invalid))$/i.test(m[0])) spans.push({ start: m.index, end: m.index + m[0].length, kind: "email" });
   }
   return spans;
+}
+
+function hasSourceCallExpression(text, field, [start, end]) {
+  // Only skip unquoted calls in source declarations. Credential-bearing
+  // literals and provider-specific tokens still use the normal rules.
+  const expression = text.slice(start, end);
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([\w$.()]*\)$/.test(expression)
+    || !/[;,)]/.test(text[end] || "")) return false;
+  const prefix = text.slice(Math.max(0, field - 200), field);
+  const linePrefix = prefix.slice(prefix.lastIndexOf("\n") + 1);
+  return /^\s*(?:const|let|var)\s/.test(linePrefix);
 }
 export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 2048 } = {}) {
   const entries = new Map();let bytes = 0, hits = 0, scans = 0;
@@ -161,9 +173,19 @@ function modelSpanFits(text, start, end, label) {
   return true;
 }
 // JSON.rawJSON values are immutable and may hold exact tool numbers.
-function cloneGemini(value) {
+function cloneExactJSON(value) {
   if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-  return Array.isArray(value) ? value.map(cloneGemini) : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneGemini(item)]));
+  return Array.isArray(value) ? value.map(cloneExactJSON) : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneExactJSON(item)]));
+}
+
+function clonePrivacyRequest(body, protocol) {
+  if (protocol === "gemini") return cloneExactJSON(body);
+  try { return structuredClone(body); }
+  catch (error) {
+    if (protocol !== "chat" || error.name !== "DataCloneError") throw error;
+    // Gemini tool schemas can retain exact numeric literals in a Chat request.
+    return cloneExactJSON(body);
+  }
 }
 export async function maskPrivacyRequest(body, { protocol, client = "api", personal = false, secret, find, signal, onPlan, onTiming, rules = ruleSpans, seedMappings }) {
   const started=onTiming&&performance.now();
@@ -200,7 +222,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     }
     if(end){
       if(!target){
-        copy=protocol==="gemini"?cloneGemini(body):structuredClone(body);
+        copy=clonePrivacyRequest(body,protocol);
         target=requestTexts(copy,protocol);
       }
       const field=target.items[i];
@@ -260,7 +282,11 @@ export function protectPrivacyResponse(res, session, { onFailure, onComplete } =
   session = observePrivacyDelivery(session);
   const write = res.write.bind(res), end = res.end.bind(res), writeHead = res.writeHead.bind(res), stream = createPrivacyStream(session);
   let mode = null, parts = [], size = 0, released = false;
-  const detach = () => { res.write = write;res.end = end;res.writeHead = writeHead;parts = [];session.release(); };
+  const release = () => {
+    if (released) return;released = true;
+    session.release();parts = [];
+  };
+  const detach = () => { res.write = write;res.end = end;res.writeHead = writeHead;release(); };
   const failed = error => {
     const details = error.privacyDiagnostic || { privacy_error: error.code || "ccdx_privacy_response_invalid" };
     markRequestObservation(details);markResponseTerminal("failed", { origin: "privacy" });
@@ -275,22 +301,28 @@ export function protectPrivacyResponse(res, session, { onFailure, onComplete } =
   };
   res.write = (value, encoding, callback) => {
     const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value, typeof encoding === "string" ? encoding : undefined);
+    const written = typeof encoding === "function" ? encoding : callback;
     if (mode === "stream") {
       let output;try { output = stream.push(bytes); } catch (error) { failed(error);throw error; }
-      return output ? write(output, typeof encoding === "function" ? encoding : callback) : true;
+      if (output) return write(output, written);
+    } else {
+      size += bytes.length;
+      if (size > 16 * 1024 * 1024) {
+        const error = privacyFailure("response_limit", "response");
+        failed(error);throw error;
+      }
+      parts.push(bytes);
     }
-    size += bytes.length;if (size > 16 * 1024 * 1024) throw privacyFailure("response_limit", "response");parts.push(bytes);return true;
+    if (typeof written === "function") queueMicrotask(written);
+    return true;
   };
   res.end = (value, encoding, callback) => {
-    if (value !== undefined && value !== null) res.write(value, encoding);
+    if (typeof value === "function") return res.end(undefined, value);
+    if (value !== undefined && value !== null) res.write(value, typeof encoding === "string" ? encoding : undefined);
     let output;
     if (mode === "stream") { try { output = stream.finish(); }catch (error) { failed(error);throw error; } }
     else if (parts.length) { const text = Buffer.concat(parts).toString("utf8");try { output = JSON.stringify(session.restoreValue(JSON.parse(text))); }catch { output = session.restoreText(text); }parts = []; }
     return end(output || undefined, typeof encoding === "function" ? encoding : callback);
-  };
-  const release = () => {
-    if (released) return;released = true;
-    session.release();parts = [];
   };
   res.once("finish", () => {
     if (!released && mode === "stream" && stream.completed() && res.statusCode >= 200 && res.statusCode < 300) {

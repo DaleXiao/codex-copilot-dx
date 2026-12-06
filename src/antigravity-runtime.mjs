@@ -24,6 +24,7 @@ import {boundedDiagnosticText} from "./diagnostic-text.mjs";
 import {sendJsonError} from "./http-transport.mjs";
 import {ANTIGRAVITY_GATEWAY_PREFIX,antigravityGatewayRoute,startAntigravityGateway} from "./antigravity-gateway.mjs";
 import {createAntigravityBindings, validModel} from "./antigravity-bindings.mjs";
+import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
 import {antigravityCatalogKeys, readAntigravityCatalogChoices, writeAntigravityCatalogChoice,
   sameAntigravityCatalogChoice, createAntigravityCatalogIdentifiers, antigravityCatalogIdentifiersPath} from "./antigravity-catalog-state.mjs";
 import {parseTimerMs} from "./runtime-config.mjs";
@@ -34,7 +35,7 @@ const { models:modelKey, defaultModel:defaultKey, pending:pendingKey, seed:seedK
 const initialDefaultModel=ANTIGRAVITY_MODEL_PREFIX+"gemini-4-carbon-high";
 const timeoutKey="gemini_antigravity_copilot_timeout_seconds";
 const launchModeKey="gemini_antigravity_launch_mode";
-const validLaunchMode=value=>value==="google"||value==="gateway";
+const validLaunchMode=value=>["google","gateway","gateway_chat"].includes(value);
 const validTimeout=value=>Number.isSafeInteger(value)&&value>=1&&value<=600;
 const validAlias=id=>typeof id==="string"&&/^ccdx-copilot-[a-z0-9._-]{1,140}$/.test(id);
 const gatewayNativeAlias=row=>ANTIGRAVITY_NATIVE_PREFIX+createHash("sha256").update(JSON.stringify([row.source,row.model])).digest("hex").slice(0,32);
@@ -78,19 +79,20 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       displayName:`${model.display_name||model.id} (${source.name})`,maxTokens:model.capability?.values.context_window,
       maxOutputTokens:model.capability?.values.max_output_tokens,supportsImages:model.capability?.values.input_modalities?.includes("image")===true}));
   };
-  function gatewayModels(saved=settings()){
+  function gatewayModels(saved=settings(),protocol=gateway?.protocol){
     const variants=antigravityCopilotModels(available(saved)).filter(row=>saved.selected_models===null||saved.selected_models.includes(row.id));
+    if(protocol==="openai")return variants;
     return [...variants,...nativeModels(saved.native_source).map(row=>({...row,id:gatewayNativeAlias(row)}))];
   }
-  const gatewayCatalog=(saved=settings(),limit=gatewayDiscoversCatalog?32:Infinity)=>
-    planAntigravityGatewayMenu(gatewayModels(saved),saved.default_model,limit);
+  const gatewayCatalog=(saved=settings(),limit=gatewayDiscoversCatalog?32:Infinity,protocol=gateway?.protocol)=>
+    planAntigravityGatewayMenu(gatewayModels(saved,protocol),saved.default_model,limit);
   const catalogRevision=rows=>JSON.stringify(rows.map(row=>[row.id,row.displayName,row.maxTokens,row.maxOutputTokens,row.supportsImages,row.effort]));
-  async function prepareGateway(verified){
-    const discovery=antigravityGroupingClient(verified?.version);
-    const {menu}=gatewayCatalog(settings(),discovery?32:Infinity);
-    if(!menu.length)throw httpError("Select an available Copilot or custom Gemini model before opening the gateway",409);
+  async function prepareGateway(verified,protocol="genai"){
+    const discovery=protocol==="genai"&&antigravityGroupingClient(verified?.version);
+    const {menu}=gatewayCatalog(settings(),discovery||protocol==="openai"?32:Infinity,protocol);
+    if(!menu.length)throw httpError(protocol==="openai"?"Select an available Copilot model before opening the Chat gateway":"Select an available Copilot or custom Gemini model before opening the gateway",409);
     readClientGatewayKeys(options);
-    const listener=await startGateway({handle:handleGatewayRequest||handle,models:discovery?undefined:menu.map(row=>row.id)});
+    const listener=await startGateway({handle:handleGatewayRequest||handle,models:discovery?undefined:menu.map(row=>row.id),...(protocol==="openai"?{protocol}:{})});
     if(gateway){
       handler.replaceGatewayLaunch(gateway,listener);
       gateway.close();
@@ -146,7 +148,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const binding=await resolveBinding(body);
     signal.throwIfAborted();
     if(!binding||!isCopilotOwner(binding.owner))return null;
-    const labels=body.request.labels, session=labels.root_cascade_id||labels.cascade_id;
+    const session=antigravityCascadeId(body.request.labels);
     const owner=continuationOwner();
     if(!owner)return null;
     if(binding.pinned===target.id){modelSwitches.keep(owner,session);return null;}
@@ -190,7 +192,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     return null;
   }
   const sourceGuard=guardSource||(async(body,source,signal,gatewayIds,check)=>{
-    const labels=body.request?.labels||{},id=labels.root_cascade_id||labels.cascade_id;
+    const id=antigravityCascadeId(body.request?.labels);
     if(!gatewayIds?.length&&(typeof id!=="string"||!id||id.length>160))throw httpError("Antigravity request has no stable conversation identifier",400);
     const github=source==="github"?githubProfiles():null;
     const profile=github?.transport||profileFor(source);
@@ -271,8 +273,15 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(!gateway?.owns(req))return sendJsonError(res,httpError("Antigravity gateway authentication is required",403));
     const wire=antigravityGatewayRoute(pathname);
     if(!wire)return sendJsonError(res,httpError("Unknown Antigravity gateway endpoint",404));
-    if(wire.method==="catalog"&&req.method==="GET"){
+    const chat=wire.method.startsWith("chat-");
+    if(chat!==(gateway.protocol==="openai")&&wire.method!=="metrics")return sendJsonError(res,httpError("This Antigravity gateway uses a different protocol",404));
+    if((wire.method==="catalog"||wire.method==="chat-catalog")&&req.method==="GET"){
       const {menu:entries}=gatewayCatalog();
+      if(chat){
+        const data=entries.map(row=>({id:row.id,name:row.displayName,object:"model",owned_by:"github-copilot"}));
+        gateway.observe?.("catalog");res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});
+        res.end(JSON.stringify({object:"list",data}));return;
+      }
       const models=entries.map(row=>({name:"models/"+row.id,displayName:row.displayName.replace(/ \(Xhigh\)$/," (XHigh)"),inputTokenLimit:row.maxTokens,
         outputTokenLimit:row.maxOutputTokens,supportedGenerationMethods:["generateContent","streamGenerateContent",
           ...(row.source?["countTokens"]:[])]}));
@@ -283,8 +292,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(wire.method==="metrics"&&req.method==="POST"){
       req.resume();res.writeHead(200,{"Content-Type":"application/json"});res.end("{}");return;
     }
-    if(!wire.model||req.method!=="POST")return sendJsonError(res,httpError("Unsupported Antigravity gateway method",405));
-    if(wire.model.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
+    if((!wire.model&&wire.method!=="chat-completions")||req.method!=="POST")return sendJsonError(res,httpError("Unsupported Antigravity gateway method",405));
+    if(wire.model?.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
       const native=nativeModels().find(row=>gatewayNativeAlias(row)===wire.model);
       if(!native)return sendJsonError(res,httpError("The selected Antigravity gateway model is unavailable",503));
       wire.model=native.id;
@@ -315,7 +324,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const gatewayActive=gateway?.active()===true;
     const gatewayMenu=gatewayActive?gatewayCatalog(config):null;
     const gatewayReload=gatewayMenu?(gatewayRevision===null?null:gatewayRevision!==catalogRevision(gatewayMenu.menu)):false;
-    const reload=current?.launch_mode==="gateway"||(!current?.launch_mode&&gatewayActive)?gatewayReload:googleReload;
+    const reload=["gateway","gateway_chat"].includes(current?.launch_mode)||(!current?.launch_mode&&gatewayActive)?gatewayReload:googleReload;
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
     let recoveries=[],continuationUnavailable=false;
     if(gatewayActive||config.enabled&&sourceEnabled)try{
@@ -333,8 +342,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       models:listed,model_groups:groups,activity,last_operation:lastOperation};
   }
   async function action(input={},baseUrl){
-    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","native_source","launch_mode","confirmed","expected_pid","expected_started","recovery_id","model_switch_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
+    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id","model_switch_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
     const operation=input.action||"status";
+    const protocol=input.wire_protocol;
+    if(protocol!==undefined&&(operation!=="gateway-open"||!["genai","openai"].includes(protocol)))throw httpError("Choose genai or openai when opening the Antigravity gateway",400);
     const timeout=input.copilot_timeout_seconds;
     const nativeSource=input.native_source;
     if(!["status","summary","refresh","models","save-models","sync-models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover","confirm-model-switch"].includes(operation))throw httpError("Unknown Gemini operation",400);
@@ -372,14 +383,16 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       if(!applicationControl?.openAntigravityFromWeb)throw httpError("Antigravity launch is unavailable",503);
       const result=await applicationControl.openAntigravityFromWeb({operation:operation==="web-open"?"open":"restart",confirmed:input.confirmed,
         expected_pid:input.expected_pid,expected_started:input.expected_started},
-      {mode,preference:settings().launch_preference,available:()=>gatewayModels().length>0,prepare:prepareGateway});
+      {mode,preference:settings().launch_preference,
+        available:value=>gatewayModels(settings(),value==="gateway_chat"?"openai":"genai").length>0,
+        prepare:(verified,value)=>prepareGateway(verified,value==="gateway_chat"?"openai":"genai")});
       if(result.status==="opened"&&mode)saveLaunchPreference(mode);
       lastOperation={action:operation,...result};
       return snapshot();
     }
     if(operation==="gateway-open"||operation==="standalone-open"){
       if(!applicationControl?.openStandaloneAntigravity)throw httpError("Standalone Antigravity launch is unavailable",503);
-      const result=await applicationControl.openStandaloneAntigravity(operation==="gateway-open"?prepareGateway:undefined);
+      const result=await applicationControl.openStandaloneAntigravity(operation==="gateway-open"?verified=>prepareGateway(verified,protocol):undefined);
       lastOperation={action:operation,...result};
       return snapshot();
     }

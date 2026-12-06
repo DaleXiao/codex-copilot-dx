@@ -15,21 +15,25 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
   const urls = new Set(targets.map(raw => new URL(apiUrl(raw)).href));if (!urls.size || urls.size > 8) throw accessError("ccdx_api_url_invalid");
   const first = new URL([...urls][0]);
   if (geminiModelsUrl && !urls.has(new URL(apiUrl(geminiModelsUrl)).href)) throw accessError("ccdx_api_url_invalid");
-  let plan = resolveNetworkRoute({ env, checkApi: false }), worker;
-  if (!networkProxyFor(first, plan) && !bypassNetworkProxy(first.hostname, first.port || 443, plan)) {
-    if (platform === "darwin") {
-      const { stdout } = await exec("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal });
-      plan = resolveNetworkRoute({ env, systemProxy: stdout, checkApi: false });
-    } else if (platform === "win32") {
+  async function readRoute(routeSignal) {
+    const plan = resolveNetworkRoute({ env, checkApi: false });
+    if (platform !== "darwin" || networkProxyFor(first, plan) || bypassNetworkProxy(first.hostname, first.port || 443, plan)) return plan;
+    const { stdout } = await exec("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal: routeSignal });
+    return resolveNetworkRoute({ env, systemProxy: stdout, checkApi: false });
+  }
+  const plan = await readRoute(signal);
+  let worker;
+  if (platform === "win32" && !networkProxyFor(first, plan) && !bypassNetworkProxy(first.hostname, first.port || 443, plan)) {
       const start = startWindowsNetwork || (await import("../windows-http-network.mjs")).startWindowsHttpNetwork;
       worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs: 120000 });
       requestImpl = worker.requestImpl;
-    }
   }
   const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;
   const close = () => { if (closed) return;closed = true;agent?.destroy();worker?.close();finishRetiring?.(); };
   return {
     healthy: () => !closed && !broken && !retiring && (!worker || worker.healthy()),
+    routeUnchanged: worker ? undefined : async ({ signal } = {}) =>
+      JSON.stringify(plan) === JSON.stringify(await readRoute(signal)),
     fetch(raw, init = {}) {
       return new Promise((resolve, reject) => {
         let url;try { url = new URL(raw); } catch { reject(accessError("ccdx_api_url_invalid"));return; }

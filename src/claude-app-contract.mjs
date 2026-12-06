@@ -43,9 +43,11 @@ export function parseClaudeAppContract(source) {
     if (values?.length && values.join(",") === match[2].replaceAll('"', "").replaceAll(" ", "") && new Set(values).size === values.length)
       profiles.push({ model: match[1], efforts: values });
   }
+  const providerPicker = /key:"inferenceModels",kind:"model"/.test(source)
+    && /falling back to inferenceModels/.test(source);
   const fields = {
-    models: /flatKey:"inferenceModels"/.test(source) && /readers:\["desktop","m365","code"\]/.test(source),
-    discovery: /flatKey:"modelDiscoveryEnabled"/.test(source),
+    models: providerPicker || /flatKey:"inferenceModels"/.test(source) && /readers:\["desktop","m365","code"\]/.test(source),
+    discovery: /flatKey:"modelDiscoveryEnabled"/.test(source) || providerPicker && /\bmodelDiscoveryEnabled===!1/.test(source),
     behaves_as: /\.find\(\(\w+=>\w+\.behavesAs\)\)\?\.behavesAs/.test(source),
     effort_cap: /maxEffortLevel/.test(source) && /\.effort_options/.test(source) && /\.maxEffort/.test(source),
     context: /autoCompactWindow/.test(source) && /1000000/.test(source),

@@ -188,101 +188,105 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
         void catalogRefresh.refresh(input.id).catch(() => {});
       return input.operation === "save_api" ? snapshot() : result;
     },
-    async action(input) {
-      if (isManaged() && input.action === "auto-review" && Array.isArray(binding("codex").deployments)) {
-        const c = binding("codex"),
-          compiled = plan("codex");
-        if (!c.enabled || input.provider !== c.source) throw accessError("ccdx_client_source_mismatch", 409);
-        if (c.source === "github" && String(env.CCDX_AUTO_REVIEW_MODEL || "").trim())
-          throw accessError("ccdx_review_environment_override", 409);
-        const follow = input.model === "";
-        const record = follow ? compiled.routes.get(compiled.defaultModel) : [...compiled.routes.values()].find(
-          record => record.source === input.provider && record.upstreamModel === input.model
-        );
-        if (!record) throw accessError("ccdx_api_model_unavailable");
-        if (input.effort && !record.model.capability.values.reasoning_efforts?.includes(input.effort))
-          throw accessError("ccdx_api_effort_unavailable");
-        const next = editable();
-        if(follow)delete next.clients.codex.auto_review_model;
-        else next.clients.codex.auto_review_model = record.model.route_id;
-        next.clients.codex.auto_review_effort = input.effort || null;
-        save(next);
-        return this.snapshot();
-      }
-      if (
-        isManaged() &&
-        input.action === "auto-review" &&
-        input.provider &&
-        input.provider !== this.selection().codex
-      )
-        throw accessError("ccdx_client_source_mismatch", 409);
-      if (
-        isManaged() &&
-        input.action === "auto-review" &&
-        (!binding("codex").enabled || !binding("codex").source)
-      )
-        throw accessError("ccdx_client_source_disabled", 503);
-      if (isManaged() && ["on", "off", "remove"].includes(input.action)) {
-        if (input.action === "remove" && legacy.snapshot().m365.active_requests > 0)
-          throw accessError("ccdx_source_busy", 409);
-        const replacements = Object.fromEntries(
-          CLIENT_IDS.filter(id => binding(id).source === "m365" && binding(id).enabled).map(id => [id, null])
-        );
-        await this.manageConnections({
-          operation: "provider",
-          id: "m365",
-          enabled: input.action === "on",
-          replacements,
-        });
-        if (input.action === "remove") legacy.removeM365SavedProfile();
-        return this.snapshot();
-      }
-      if (isManaged() && input.action === "switch" && !binding("codex").enabled)
-        throw accessError("ccdx_client_source_disabled", 503);
-      const { history_isolation, ...clientInput } = binding("codex");
-      if (input.action === "switch" && input.provider?.startsWith("api_")) {
-        await this.manageConnections({
-          operation: "client",
-          id: "codex",
-          ...clientInput,
-          deployments: null,
-          default_model: null,
-          source: input.provider,
-          model: input.model,
-          auto_review_model: input.auto_review_model,
-          auto_review_effort: input.auto_review_effort,
-        });
-        return this.snapshot();
-      }
-      if (input.action === "auto-review" && isManaged() && binding("codex").source !== "github") {
-        await this.manageConnections({
-          operation: "client",
-          id: "codex",
-          ...clientInput,
-          auto_review_model: input.model,
-          auto_review_effort: input.effort,
-        });
-        return this.snapshot();
-      }
-      if (input.action === "auto-review" && isManaged() && legacy.selection().codex !== "github")
-        await legacy.action({ action: "switch", provider: "github" });
-      if (isManaged() && input.action === "switch" && !enabled(input.provider))
-        throw accessError("ccdx_client_source_disabled", 503);
-      const result = await legacy.action(input);
-      if (isManaged() && input.action === "switch") {
-        const next = editable();
-        if (next.clients.codex.source !== input.provider) next.clients.codex.history_isolation = true;
-        next.clients.codex.allowed = [...new Set([...next.clients.codex.allowed, input.provider])];
-        next.clients.codex.source = input.provider;
-        next.clients.codex.deployments = null;
-        next.clients.codex.default_model = null;
-        for (const key of ["model", "auto_review_model", "auto_review_effort"])
-          delete next.clients.codex[key];
-        if (input.provider === "m365") Object.assign(next.clients.codex, legacy.selection().m365);
-        save(next);
-        await syncClients(["codex"]);
-      }
-      return result;
+    action(input) {
+      const mutate = ["switch", "auto-review", "on", "off", "remove"].includes(input?.action);
+      return mutate ? enqueue(() => action(input)) : action(input);
     },
   };
+  async function action(input) {
+    if (isManaged() && input.action === "auto-review" && Array.isArray(binding("codex").deployments)) {
+      const c = binding("codex"),
+        compiled = plan("codex");
+      if (!c.enabled || input.provider !== c.source) throw accessError("ccdx_client_source_mismatch", 409);
+      if (c.source === "github" && String(env.CCDX_AUTO_REVIEW_MODEL || "").trim())
+        throw accessError("ccdx_review_environment_override", 409);
+      const follow = input.model === "";
+      const record = follow ? compiled.routes.get(compiled.defaultModel) : [...compiled.routes.values()].find(
+        record => record.source === input.provider && record.upstreamModel === input.model
+      );
+      if (!record) throw accessError("ccdx_api_model_unavailable");
+      if (input.effort && !record.model.capability.values.reasoning_efforts?.includes(input.effort))
+        throw accessError("ccdx_api_effort_unavailable");
+      const next = editable();
+      if(follow)delete next.clients.codex.auto_review_model;
+      else next.clients.codex.auto_review_model = record.model.route_id;
+      next.clients.codex.auto_review_effort = input.effort || null;
+      save(next);
+      return snapshot();
+    }
+    if (
+      isManaged() &&
+      input.action === "auto-review" &&
+      input.provider &&
+      input.provider !== (binding("codex").enabled ? binding("codex").source : null)
+    )
+      throw accessError("ccdx_client_source_mismatch", 409);
+    if (
+      isManaged() &&
+      input.action === "auto-review" &&
+      (!binding("codex").enabled || !binding("codex").source)
+    )
+      throw accessError("ccdx_client_source_disabled", 503);
+    if (isManaged() && ["on", "off", "remove"].includes(input.action)) {
+      if (input.action === "remove" && legacy.snapshot().m365.active_requests > 0)
+        throw accessError("ccdx_source_busy", 409);
+      const replacements = Object.fromEntries(
+        CLIENT_IDS.filter(id => binding(id).source === "m365" && binding(id).enabled).map(id => [id, null])
+      );
+      await change({
+        operation: "provider",
+        id: "m365",
+        enabled: input.action === "on",
+        replacements,
+      });
+      if (input.action === "remove") legacy.removeM365SavedProfile();
+      return snapshot();
+    }
+    if (isManaged() && input.action === "switch" && !binding("codex").enabled)
+      throw accessError("ccdx_client_source_disabled", 503);
+    const { history_isolation, ...clientInput } = binding("codex");
+    if (input.action === "switch" && input.provider?.startsWith("api_")) {
+      await change({
+        operation: "client",
+        id: "codex",
+        ...clientInput,
+        deployments: null,
+        default_model: null,
+        source: input.provider,
+        model: input.model,
+        auto_review_model: input.auto_review_model,
+        auto_review_effort: input.auto_review_effort,
+      });
+      return snapshot();
+    }
+    if (input.action === "auto-review" && isManaged() && binding("codex").source !== "github") {
+      await change({
+        operation: "client",
+        id: "codex",
+        ...clientInput,
+        auto_review_model: input.model,
+        auto_review_effort: input.effort,
+      });
+      return snapshot();
+    }
+    if (input.action === "auto-review" && isManaged() && legacy.selection().codex !== "github")
+      await legacy.action({ action: "switch", provider: "github" });
+    if (isManaged() && input.action === "switch" && !enabled(input.provider))
+      throw accessError("ccdx_client_source_disabled", 503);
+    const result = await legacy.action(input);
+    if (isManaged() && input.action === "switch") {
+      const next = editable();
+      if (next.clients.codex.source !== input.provider) next.clients.codex.history_isolation = true;
+      next.clients.codex.allowed = [...new Set([...next.clients.codex.allowed, input.provider])];
+      next.clients.codex.source = input.provider;
+      next.clients.codex.deployments = null;
+      next.clients.codex.default_model = null;
+      for (const key of ["model", "auto_review_model", "auto_review_effort"])
+        delete next.clients.codex[key];
+      if (input.provider === "m365") Object.assign(next.clients.codex, legacy.selection().m365);
+      save(next);
+      await syncClients(["codex"]);
+    }
+    return result;
+  }
 }

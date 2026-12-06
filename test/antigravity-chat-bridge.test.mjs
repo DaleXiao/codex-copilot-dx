@@ -4,6 +4,16 @@ import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, parseAnt
 import { createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
 import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
 
+test("Gemini generation controls accept equivalent JSON number spellings", () => {
+  const request = parseAntigravityJSON('{"contents":[{"role":"user","parts":[{"text":"fixture"}]}],"generationConfig":{"candidateCount":1.0,"temperature":1.0,"topP":0.50,"maxOutputTokens":1e3,"thinkingConfig":{"thinkingBudget":1e3}}}');
+  const { chat } = antigravityToChat(request, { model: "fixture", effort: "high" });
+  assert.equal(chat.temperature, 1);
+  assert.equal(chat.top_p, 0.5);
+  assert.equal(chat.max_completion_tokens, 1000);
+  request.generationConfig.candidateCount = JSON.rawJSON("2.0");
+  assert.throws(() => antigravityToChat(request, { model: "fixture", effort: "high" }), { statusCode: 400 });
+});
+
 test("chunked Chat content projects thinking and visible text in order", async () => {
   const content = [{ type: "thinking", thinking: [{ type: "text", text: "fixture thought" }] },
     { type: "text", text: "fixture answer" }];

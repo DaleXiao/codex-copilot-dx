@@ -311,6 +311,11 @@ export function createAdapterHandler(options = {}) {
       catch (error) { return sendJsonError(res, error, error.statusCode || 502); }
       finally { req.url = original; }
     }
+    if (["/v1/responses", "/v1/responses/compact", "/v1/models"].includes(pathname)
+      && isLoopbackAddress(req.socket?.remoteAddress) && !isLoopbackHostHeader(req.headers?.host)) {
+      sendJsonError(res, httpError("Invalid local gateway host", 403), 403);
+      return;
+    }
     if (req.method === "POST" && ["/v1/responses", "/v1/responses/compact"].includes(pathname)
       && Object.hasOwn(req.headers || {}, "origin")) {
       const error = httpError("Browser origins are not allowed for inference", 403);
@@ -431,8 +436,9 @@ export function createAdapterHandler(options = {}) {
           capability_cached: context?.countObservation?.cached, shared_upstream: context?.countObservation?.shared || context?.claudeHealthProbe?.reused,
         })); } catch {}
       }
-      try { complete({ statusCode, aborted }); } catch {}
-      try { streamPerformance?.finish({ failed: aborted || statusCode >= 400, aborted, statusCode,
+      const modelError = httpEvidence.model_error === true;
+      try { complete({ statusCode, aborted, modelError }); } catch {}
+      try { streamPerformance?.finish({ failed: aborted || statusCode >= 400 || modelError, aborted, statusCode,
         rejectionReason: httpEvidence.reason || (httpEvidence.code === "ccdx_client_source_disabled" ? httpEvidence.code : undefined) }); } catch {}
       try { finishTerminalActivity(); } catch {}
       try { context?.finishProvider?.(); } catch {}

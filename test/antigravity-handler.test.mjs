@@ -304,8 +304,12 @@ test("Code Assist resumes an interrupted legacy conversation only for a new auth
 
   const failed = await input(first);
   assert.equal(failed.status, 200);
-  assert.match(failed.text, /CCDX recovery/);
+  assert.match(failed.text, /Copilot reported an upstream failure/);
   assert.equal(sent.length, 1);
+  assert.match(sent[0].messages.findLast(message => message.role === "system").content, /no tools are available/);
+  const retried = await input(automatic);
+  assert.equal(retried.status, 409);
+  assert.match(retried.text, /Copilot reported a generation failure/);
   const [interrupted] = handler.continuation.recoveryRows(owner, { legacyOnly: true });
   // Exercise a journal with an equivalent history digest but without a replay index.
   store.change(scope, owner, db => {
@@ -319,7 +323,8 @@ test("Code Assist resumes an interrupted legacy conversation only for a new auth
   assert.equal(resumed.status, 200, resumed.text);
   assert.match(resumed.text, /"finishReason":"STOP"/);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].tools, undefined);
+  assert.equal(sent[1].tools[0].function.name, "lookup");
+  assert.ok(!sent[1].messages.some(message => message.role === "system" && message.content.includes("no tools are available")));
   assert.deepEqual(sent[1].messages.slice(-2).map(item => item.content),
     [current.parts[0].text, "context for the new user message"]);
   assert.ok(sent[1].messages.some(item => item.content === "confirmed reply"));
@@ -2062,6 +2067,44 @@ test("Copilot sends downstream SSE headers before waiting over a minute for the 
   upstream.enqueue(Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
   upstream.close();
   assert.match((await call.done).text, /"finishReason":"STOP"/);
+});
+
+test("Neon xhigh resets the stream idle timer for reasoning progress and expires on empty frames", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const neon = { ...catalog.data[0], id: "gemini-4-neon", capabilities: { ...catalog.data[0].capabilities,
+    supports: { reasoning_effort: ["high", "xhigh"] } } };
+  for (const field of ["reasoning_content", "reasoning_text", "reasoning", null]) {
+    let stream, signal;
+    const f = fixture({ models: () => ({ data: [neon] }), streamIdleTimeoutMs: 120_000,
+      client: { async chatCompletions(body, options) {
+        assert.equal(body.model, "gemini-4-neon");
+        assert.equal(body.reasoning_effort, "xhigh");
+        signal = options.signal;
+        options.onUpstreamStart();
+        return new Response(new ReadableStream({ start(controller) {
+          stream = controller;
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        } }), { headers: { "content-type": "text/event-stream" } });
+      } } });
+    const call = invoke(f.handler, body("ccdx-copilot-gemini-4-neon-xhigh"));
+    await bounded(new Promise(resolve => call.res.once("headers-flushed", resolve)));
+    t.mock.timers.tick(30_500);
+    const delta = field ? { [field]: "working" } : {};
+    stream.enqueue(Buffer.from("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n"));
+    await new Promise(setImmediate);
+    t.mock.timers.tick(89_500);
+    assert.equal(signal.aborted, !field);
+    if (field) {
+      stream.enqueue(Buffer.from('data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+      stream.close();
+      assert.match((await call.done).text, /"finishReason":"STOP"/);
+    } else {
+      const result = await call.done;
+      assert.equal(result.status, 200);
+      assert.match(result.text, /"code":504/);
+      assert.doesNotMatch(result.text, /"finishReason":"STOP"/);
+    }
+  }
 });
 
 test("upstream rate rejection stays an HTTP 429 even after a long wait for headers", async t => {

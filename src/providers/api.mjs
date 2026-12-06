@@ -140,7 +140,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           && !options.compatibilityRetried && hasRootToolSchema(body);
         if (!adapted && !schemaCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
         const context = currentRequestContext();
-        const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, body?.model, api, result.status, context?.requestId);
+        const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, requestModel, api, result.status, context?.requestId);
         let reason, sourceLimit;
         try {
           reason = await readSafeUpstreamReason(result, { signal: options.signal, missingCallId: Boolean(adapted), rootToolSchema: schemaCandidate,
@@ -177,7 +177,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
         else if (retry && Number.isFinite(Date.parse(retry))) safeHeaders["Retry-After"] = new Date(retry).toUTCString();
         const requestId=currentRequestContext()?.requestId;
         const contextOverflow = api === "messages" && ["context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
-        const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(body?.model||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
+        const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(requestModel||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
         const errorType = messagesRateLimit ? "rate_limit_error"
           : api === "messages" && ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code) ? "invalid_request_error" : "api_error";
         const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,

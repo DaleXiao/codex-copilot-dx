@@ -458,6 +458,7 @@
     "antigravity_launch_options": ["Launch mode", "启动方式"],
     "antigravity_google_mode": ["Google sign-in", "Google 登录"],
     "antigravity_gateway_mode": ["CCDX gateway", "CCDX 网关"],
+    "antigravity_chat_gateway_mode": ["CCDX Chat gateway", "CCDX Chat 网关"],
     "antigravity_launch_choice": ["Choose how to open Antigravity.", "请选择 Antigravity 的启动方式。"],
     "antigravity_gateway_models_required": ["Select a model before opening the gateway.", "请先选择一个模型，再打开网关。"],
     "antigravity_gateway_connected": ["CCDX gateway connected", "CCDX 网关已连接"],

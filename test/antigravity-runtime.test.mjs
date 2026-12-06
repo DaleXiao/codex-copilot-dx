@@ -176,6 +176,63 @@ test("a fresh native-only TLS gateway isolates token counts and recovers a signe
   assert.deepEqual(counts,[sources[1]]);
 });
 
+test("the Chat gateway keeps original tool IDs and fences repeated receipts across TLS listeners", async t => {
+  const f = fixture(t, "stopped"), alias = "ccdx-copilot-gemini-4-carbon-high", dispatched = [];
+  let gateway;
+  const runtime = f.createRuntime({ ...f.options, guardSource: undefined, readToken: () => "synthetic-chat-account",
+    applicationControl: { snapshot: () => ({}), check: async () => {}, openStandaloneAntigravity: async prepare => {
+      gateway = await prepare({ version: "2.38.0" });return { status: "opened" };
+    } }, client: { async chatCompletions(body, options) {
+      await options.onUpstreamStart();dispatched.push(body);
+      const choice = dispatched.length === 1 ? { delta: { tool_calls: [{ index: 0, id: "call_fixture", type: "function",
+        function: { name: "lookup", arguments: '{"count":9007199254740993}' } }] }, finish_reason: "tool_calls" }
+        : { delta: { content: "complete" }, finish_reason: "stop" };
+      return new Response('data: '+JSON.stringify({id:"fixture",choices:[choice]})+'\n\ndata: [DONE]\n\n');
+    } } });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  const open = () => runtime.action({ action: "gateway-open", wire_protocol: "openai" });
+  await open();
+  assert.equal(gateway.environment.AGY_LLM_GATEWAY_WIRE_PROTOCOL, "openai");
+  const send = (route, body, key = gateway.environment.AGY_LLM_GATEWAY_API_KEY) => new Promise((resolve, reject) => {
+    const env = gateway.environment;
+    const req = httpsRequest(new URL(route, env.AGY_LLM_GATEWAY_URL), { ca: fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),
+      method: body ? "POST" : "GET", agent: false, signal: AbortSignal.timeout(5000),
+      headers: { authorization: "Bearer " + key, "content-type": "application/json" } }, reply => {
+      let text = "";reply.setEncoding("utf8");reply.on("data", value => { text += value; });
+      reply.once("aborted", () => resolve({ status: reply.statusCode, text, interrupted: true }));
+      reply.once("end", () => resolve({ status: reply.statusCode, text }));
+    });
+    req.once("error", reject);req.end(body ? JSON.stringify(body) : undefined);
+  });
+  assert.equal((await send("/v1/models", undefined, "incorrect")).status, 403);
+  assert.ok(JSON.parse((await send("/v1/models")).text).data.some(model => model.id === alias));
+  const lead = [{ role: "system", content: "fixture" }, { role: "user", content: "<USER_REQUEST>question</USER_REQUEST><ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>" }];
+  const request = messages => send("/v1/chat/completions", { model: alias, stream: true, messages,
+    tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] });
+  const first = await request(lead);
+  assert.match(first.text, /9007199254740993/);
+  assert.match(first.text, /"finish_reason":"tool_calls"/);
+  const follow = [...lead, { role: "assistant", content: null, tool_calls: [{ id: "call_fixture", type: "function",
+    function: { name: "lookup", arguments: '{"count":9007199254740993}' } }] },
+    { role: "tool", tool_call_id: "call_fixture", content: '{"output":"checked"}' }];
+  assert.match((await request(follow)).text, /complete/);
+  assert.equal(dispatched[1].messages.at(-1).content, follow.at(-1).content);
+  await open();
+  assert.equal((await request(follow)).status, 409);
+  assert.equal(dispatched.length, 2);
+  const compact = await send("/v1/chat/completions", { model: alias, stream: true, messages: [
+    { role: "system", content: "Summarize this conversation" }, ...follow.slice(1),
+    { role: "assistant", content: "complete" }, { role: "user", content: "Create the continuation summary" },
+  ] });
+  const events = compact.text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+  const summary = events.map(event => event.choices?.[0]?.delta?.content ?? "").join("");
+  assert.match(summary, /<!--ccdx-chat:[0-9a-f]{64}-->/);
+  const after = await request([{ role: "assistant", content: summary },
+    { role: "user", content: "<USER_REQUEST>next question</USER_REQUEST><ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>" }]);
+  assert.match(after.text, /complete/);
+  assert.ok(dispatched.every(body => !body.messages.some(message => typeof message.content === "string" && message.content.includes("<!--ccdx-chat:"))));
+});
+
 test("the standalone Antigravity gateway serves the Gemini protocol over authenticated loopback TLS",async t=>{
   const f=fixture(t,"stopped");
   await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
@@ -587,6 +644,41 @@ test("synced Code Assist history ignores signatures while retaining the Copilot 
   assert.equal((await send(synced)).status,409);
   assert.equal(calls.length,2);
 });
+test("Code Assist children can run while their parent waits for a verified tool result", async t => {
+  const f = fixture(t);
+  await f.runtime.action({ action: "enable", accept_background_copilot: true }, "http://127.0.0.1:2026");
+  const sent = [];
+  const options = { env: {}, dashboardOptions: { home: f.home }, codexModelRegistry: { models: catalog },
+    antigravityOptions: { readToken: () => "synthetic-child-isolation" }, codexClient: {
+      async chatCompletions(body, dispatch) {
+        await dispatch.onUpstreamStart();
+        sent.push(body);
+        const choice = sent.length === 1 ? { delta: { tool_calls: [{ index: 0, id: "parent-call", type: "function",
+          function: { name: "lookup", arguments: "{}" } }] }, finish_reason: "tool_calls" }
+          : { delta: { content: "completed" }, finish_reason: "stop" };
+        return new Response('data: ' + JSON.stringify({ choices: [choice] }) + '\n\ndata: [DONE]\n\n');
+      },
+    } };
+  const send = (cascade_id, contents) => invokeAdapter(options, { url: "/antigravity/v1internal:streamGenerateContent",
+    headers: { host: "127.0.0.1:2026", authorization: "Bearer synthetic-google" }, body: {
+      model: "ccdx-copilot-gemini-4-carbon-high", requestType: "agent", request: {
+        sessionId: "shared-launch", labels: { root_cascade_id: "parent", cascade_id }, contents,
+        tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+      },
+    } });
+  const user = text => ({ role: "user", parts: [{ text }] });
+  const first = user("parent input");
+  assert.match((await send("parent", [first])).text, /parent-call/);
+  const children = await Promise.all(['left', 'right'].map(id => send(id, [user(id + " input")])));
+  for (const child of children) assert.match(child.text, /"finishReason":"STOP"/);
+  const follow = [first, { role: "model", parts: [{ functionCall: { id: "parent-call", name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "parent-call", name: "lookup", response: { value: 1 } } }] }];
+  assert.match((await send("parent", follow)).text, /"finishReason":"STOP"/);
+  assert.equal((await send("parent", follow)).status, 409);
+  assert.equal(sent.length, 4);
+  assert.equal(sent.at(-1).messages.at(-1).tool_call_id, "parent-call");
+});
+
 test("new Copilot Code Assist tool history survives runtime replacement and blocks a submitted result replay",async t=>{
   const f=fixture(t);await f.runtime.action({action:"enable",accept_background_copilot:true},"http://127.0.0.1:2026");
   const sent=[];

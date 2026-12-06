@@ -5,6 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "../src/lock.mjs";
 
+test("a synchronous writer can recover a dead stale reclaim guard", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-lock-sync-guard-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lock = path.join(dir, "state.lock"), guard = lock + ".reclaim";
+  fs.writeFileSync(guard, JSON.stringify({ pid: 2147483647, owner: "dead" }));
+  fs.utimesSync(guard, new Date(0), new Date(0));
+  assert.equal(withFileLockSync(lock, () => "acquired", { staleMs: 10, timeoutMs: 100 }), "acquired");
+  assert.equal(fs.existsSync(guard), false);
+  assert.equal(fs.existsSync(lock), false);
+});
+
 test("missing path device metadata is checked through a second descriptor for release and stale recovery", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-lock-device-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

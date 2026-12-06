@@ -10,10 +10,10 @@ import { createToolActivity, isToolActivityOutput } from "./tool-activity.mjs";
 const PERFORMANCE_ROUTES = Object.freeze(["responses", "responses_compact"]);
 const PREPARATION_STAGES = Object.freeze(["admission", "body", "history", "images", "serialization"]);
 const TERMINAL_OUTCOMES = Object.freeze(["completed", "incomplete", "failed", "cancelled", "unknown"]);
-const INCOMPLETE_REASONS = new Set(["max_output_tokens", "max_messages", "content_filter", "steered"]);
+const INCOMPLETE_REASONS = new Set(["max_output_tokens", "max_messages", "content_filter", "steered", "invalid_tool_call"]);
 const TERMINAL_ORIGINS = new Set([
   "upstream_response", "upstream_event", "chat_completion", "client_validation",
-  "upstream_http", "transport", "privacy", "source_admission", "client_disconnect", "unclassified",
+  "upstream_http", "transport", "privacy", "source_admission", "client_disconnect", "carbon_tool_validation", "unclassified",
 ]);
 const MAX_MODEL_OUTCOME_LABELS = 32;
 const MAX_RECENT_REQUESTS = 20;
@@ -120,6 +120,8 @@ function observe(histogram, value) {
 }
 
 function histogramSnapshot(histogram, unit) {
+  if (!histogram.samples) return { unit, samples: 0, avg: 0, max: 0, p50: null, p95: null,
+    percentiles_estimated: true, buckets: [] };
   let lower = 0;
   const buckets = histogram.edges.map((upper, index) => {
     const bucket = { lower, upper, count: histogram.counts[index] };
@@ -128,7 +130,6 @@ function histogramSnapshot(histogram, unit) {
   });
   buckets.push({ lower, upper: null, count: histogram.counts.at(-1) });
   const percentile = fraction => {
-    if (!histogram.samples) return null;
     const rank = Math.ceil(histogram.samples * fraction);
     let count = 0;
     for (const bucket of buckets) {
@@ -140,7 +141,7 @@ function histogramSnapshot(histogram, unit) {
   return {
     unit,
     samples: histogram.samples,
-    avg: histogram.samples > 0 ? Number((histogram.total / histogram.samples).toFixed(1)) : 0,
+    avg: Number((histogram.total / histogram.samples).toFixed(1)),
     max: histogram.max,
     p50: percentile(0.5),
     p95: percentile(0.95),

@@ -7,6 +7,7 @@ import {withFileLock} from "./lock.mjs";
 import {readBoundedFile} from "./bounded-file.mjs";
 import {redactDiagnosticText} from "./diagnostic-text.mjs";
 import {httpError} from "./http-errors.mjs";
+import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
 
 export const validModel=id=>typeof id==="string"&&/^[\w][\w./:@+-]{0,159}$/.test(id)&&redactDiagnosticText(id)===id;
 
@@ -24,8 +25,8 @@ export function createAntigravityBindings(options,guard){
     return value;
   };
   const conversationKey=body=>{
-    const id=body?.request?.labels?.root_cascade_id||body?.request?.labels?.cascade_id;
-    if(typeof id!=="string"||!id||id.length>160||/[\u0000-\u001f\u007f]/.test(id))return null;
+    const id=antigravityCascadeId(body?.request?.labels);
+    if(!id)return null;
     compactionSalt||=readClientGatewayKeys({...options,create:false}).codex;
     return createHmac("sha256",compactionSalt).update("antigravity-compression\0"+id).digest("hex");
   };
@@ -72,7 +73,7 @@ export function createAntigravityBindings(options,guard){
     },
     async resolve(body,compatibleProfiles=[]){
       const key=conversationKey(body);if(!key)return null;
-      const id=body.request.labels.root_cascade_id||body.request.labels.cascade_id;
+      const id=antigravityCascadeId(body.request.labels);
       const owner=await guard.owner("gemini",id,compactionSalt);
       if(!owner)return null;
       conversationRoutes ||= await readRoutes();

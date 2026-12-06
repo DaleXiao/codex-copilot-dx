@@ -120,7 +120,7 @@
     el('gemini-use-app-default').hidden=currentDefault()===null;
     el('gemini-default-note').hidden=!!state.pending_catalog||!state.default_model_unavailable||currentDefault()!==savedDefault();
     if(!el('gemini-default-note').hidden)words('gemini-default-note','gemini_default_unavailable');
-    const gatewayMode=state.application?.launch_mode==='gateway'||(!state.application?.launch_mode&&state.enterprise_gateway_running);
+    const gatewayMode=['gateway','gateway_chat'].includes(state.application?.launch_mode)||(!state.application?.launch_mode&&state.enterprise_gateway_running);
     const omitted=(gatewayMode?state.gateway_models_omitted:state.google_models_omitted)||0;
     el('gemini-gateway-limit').hidden=!omitted;
     if(omitted)el('gemini-gateway-limit').textContent=language.format(gatewayMode?'gemini_gateway_limit':'gemini_catalog_omitted',{count:omitted});

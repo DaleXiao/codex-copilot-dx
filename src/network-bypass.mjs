@@ -50,6 +50,7 @@ export function compileBypassRules(values) {
     const address = literalAddress(host);
     if (bracket && address?.length !== 16) throw Object.assign(new Error("Invalid proxy bypass IPv6 literal; existing routes were preserved"), { code: "proxy_bypass_invalid" });
     if (host.includes(":") && !address) throw Object.assign(new Error("Invalid proxy bypass IP literal; existing routes were preserved"), { code: "proxy_bypass_invalid" });
+    host = host.toLowerCase();
     return address ? { address, prefix: address.length * 8, port }
       : { host, port, ...(host.includes("*") ? { expression: "^" + host.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*") + "$" } : {}) };
   });

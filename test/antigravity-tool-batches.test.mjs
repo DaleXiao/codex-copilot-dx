@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createAntigravityToolBatches, gatewayConversationId, gatewayToolBatchAnchor } from "../src/antigravity-tool-batches.mjs";
+import { createAntigravityToolBatches, gatewayConversationId, gatewayConversationIds, gatewayToolBatchAnchor } from "../src/antigravity-tool-batches.mjs";
+
+test("child cascades do not share their parent's ledger aliases", () => {
+  const root = { root_cascade_id: "parent" }, sessionId = "launch-session";
+  const ids = labels => gatewayConversationIds({ sessionId, labels });
+  assert.deepEqual(ids(root), ["cascade:parent", "session:launch-session"]);
+  assert.deepEqual(ids({ ...root, cascade_id: "left" }), ["cascade:left"]);
+  assert.deepEqual(ids({ ...root, cascade_id: "right" }), ["cascade:right"]);
+  assert.deepEqual(ids({ ...root, cascade_id: "parent" }), ids(root));
+});
 
 test("pending calls stay inside their authenticated launch and conversation", () => {
   const batches = createAntigravityToolBatches(), launch = {}, otherLaunch = {};

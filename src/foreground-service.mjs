@@ -372,6 +372,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     };
     process.once("SIGINT", () => { void shutdown("SIGINT"); });
     process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
+    if (process.platform !== "win32") process.once("SIGHUP", () => { void shutdown("SIGHUP"); });
     await compressionSetup;
     if (serviceWorker) {
       const { clientStateFingerprint, serviceBusinessState } = await import("./service-worker.mjs");
@@ -409,7 +410,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
             busy: !fingerprint || activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || data.models.refresh_in_flight === true || data.model_activity.active === null,
             health: { github: profileRuntime.codexClient.runtimeStatus().token_cached === true && !profileModels.codexRegistry.lastError,
               m365: data.providers?.m365?.state === "ready", prediction: earlyIntegration.bridgeHealthy() },
-            activity: { active: data.model_activity.active || 0, total: ["responses", "responses_compact", "messages"].reduce((n, key) => n + (routes[key]?.total || 0), data.image_generation?.total || 0) } };
+            activity: { active: data.model_activity.active || 0, total: ["responses", "responses_compact", "messages", "antigravity", "search"].reduce((n, key) => n + (routes[key]?.total || 0), data.image_generation?.total || 0) } };
         },
       });
     }

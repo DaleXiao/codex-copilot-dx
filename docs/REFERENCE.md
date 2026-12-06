@@ -181,11 +181,14 @@ From a terminal, use:
 
 ```sh
 ccdx app antigravity gateway-open
+ccdx app antigravity gateway-open --protocol openai
 ```
 
 On macOS and Windows, the gateway launches the verified standalone App in its official Enterprise Gateway mode. The newer native picker reads model names and groups reasoning levels. CCDX keeps the default model and whole groups within the picker limit, and the WebUI reports omitted entries. Older builds can still use the explicit ID list. Check the response and its provider in **Requests**. In `ccdx app antigravity status --format json`, `enterprise_gateway_running` reports a listening gateway and `catalog_reload` reports each mode. Under `activity`, `gateway_generation` counts authenticated requests, `gateway_tool_batches` counts serial batches issued, `gateway_tool_steps` counts locally served steps, and `gateway_tool_idless_batches` counts submitted batches with every result ID missing. [Google gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
 
 The App authenticates to a loopback HTTPS listener with a key scoped to that launch. CCDX uses its existing credentials for the selected model source. Google Cloud seat usage applies in the Google sign-in mode. Existing administrator gateways take precedence and CCDX reports a route conflict. To return to ordinary Google sign-in, quit the App, run `ccdx app antigravity open --standalone` and sign in. The Gemini App on macOS continues to use its regular Google sign-in.
+
+In the Antigravity menu, **CCDX Chat gateway** enables Chat Completions with the selected Copilot models. The regular **CCDX gateway** uses the Gemini protocol and also supports configured native Gemini sources. Both modes verify tool call IDs and results. A Chat continuation can reuse a recorded scope when its history, calls or checkpoint establish that scope for the same Copilot account and model. Unknown tool history prompts a fresh conversation or verified recovery before dispatch.
 
 `disable` removes Copilot model access and refuses later Copilot/background
 requests without sending them to Google. Quit and reopen Gemini through CCDX
@@ -1045,8 +1048,9 @@ On the existing Responses-to-Chat route, per-model catalog flags under `capabili
 Carbon's standalone web search uses the current GitHub Copilot account. Only
 search queries and requested constraints are sent to its search endpoint; the
 conversation input and ChatGPT credentials are not forwarded. With live web
-access, opening a page uses the installed macOS Copilot runtime and contacts the
-page from the local machine. Cached mode returns indexed excerpts. Page reads
+access, CCDX reads public documents from the local machine using a verified
+connection address for each redirect. Page reads use the configured proxy when
+applicable and carry no Copilot credentials. Cached mode returns indexed excerpts. Page reads
 are limited to the first 20,000 characters, and image/literature search, PDF
 screenshots, finance, weather and sports are not supported. Search references
 are process-local and may expire; date restrictions are not guaranteed. A

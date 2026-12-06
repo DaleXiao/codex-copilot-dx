@@ -7,8 +7,10 @@ export async function runAppCommand({ path, ids, flags, output, request, readSta
   choose, connection, requireManagement, save, getClient, clientBody, readFile }) {
   const action = path.at(-1);
   if(path[1]==="antigravity"&&(action==="gateway-open"||action==="open"&&flags.standalone)){
-    if(flags.preview)return print({action:"standalone-open",performed:false});
-    const state=await request({path:"gemini",body:{action:action==="gateway-open"?action:"standalone-open"},timeoutMs:65000});
+    if(flags.protocol!==undefined&&!['genai','openai'].includes(flags.protocol))throw new Error("Choose genai or openai for the gateway protocol.");
+    const body={action:action==="gateway-open"?action:"standalone-open",...(flags.protocol?{wire_protocol:flags.protocol}:{})};
+    if(flags.preview)return print({...body,performed:false});
+    const state=await request({path:"gemini",body,timeoutMs:65000});
     return print(state.last_operation);
   }
   if (path.length === 3 && ["open", "focus", "restart", "check"].includes(action)) {

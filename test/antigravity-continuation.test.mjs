@@ -314,6 +314,47 @@ test("an older recovery with changed App settings can resume from its confirmed 
   assert.throws(() => prepare([...incoming, user("Retry.")]), { code: "ccdx_antigravity_continuation_already_sent" });
 });
 
+test("Code Assist recovery does not carry earlier failed recovery inputs into a fresh turn", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const engine = createAntigravityContinuation(open());
+  const prepare = (contents, codeAssist = true) => engine.prepare(scope, owner, { contents }, [], true, null,
+    { legacyRecovery: true, codeAssist });
+  const dispatch = (turn, complete = false) => {
+    turn.begin(antigravityToChat(turn.request, { model: "fixture" }).chat, undefined, { atDispatch: true });
+    if (complete) turn.finish([]);
+    turn.end();
+  };
+  const authored = (text, time) => user(`<USER_REQUEST>${text}</USER_REQUEST><ADDITIONAL_METADATA>${time}</ADDITIONAL_METADATA>`);
+  const oldTool = { functionCall: { id: "legacy", name: "lookup", args: {} } };
+  const oldResult = { functionResponse: { id: "legacy", name: "lookup", response: { result: "old" } } };
+  const firstInput = [user("Earlier question"), { role: "model", parts: [oldTool] },
+    { role: "user", parts: [oldResult] }, modelText("Confirmed answer"),
+    authored("First recovery", "16:10")];
+  const first = prepare(firstInput, false);
+  dispatch(first);
+  engine.arm(owner, first.id, { legacyOnly: true });
+
+  const secondInput = [...firstInput, modelText("Partial reply"), authored("Second recovery", "16:20"), user("App context")];
+  const second = prepare(secondInput, false);
+  dispatch(second);
+  engine.arm(owner, second.id, { legacyOnly: true });
+
+  const stale = authored("Rejected before dispatch", "16:25");
+  const thirdInput = [...secondInput, user("App retry"), stale, authored("Third recovery", "16:30")];
+  const third = prepare(thirdInput, false);
+  dispatch(third);
+  const fresh = authored("Continue from confirmed progress", "16:40"), attached = user("Current App context");
+  const current = [...thirdInput, user("App retry"), fresh, attached];
+  const resumed = prepare(current);
+  assert.deepEqual(resumed.request.contents, [firstInput[0], firstInput[3], firstInput[4], fresh, attached]);
+  dispatch(resumed, true);
+  assert.throws(() => prepare([...current, user("App retry")]),
+    { code: "ccdx_antigravity_continuation_already_sent" });
+
+  const later = [modelText("Confirmed recovery reply"), authored("Next question", "16:45")];
+  assert.deepEqual(prepare([...current, ...later]).request.contents, [...resumed.request.contents, ...later]);
+});
+
 test("a completed serial batch can be restored after 26 batches, compaction, and reopen", t => {
   const { open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   let storage = open(), engine = createAntigravityContinuation(storage), batches = createAntigravityToolBatches(storage);

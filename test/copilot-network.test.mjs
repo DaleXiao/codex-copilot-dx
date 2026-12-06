@@ -6,6 +6,26 @@ import { createApiNetwork } from "../src/providers/api-network.mjs";
 import { fetchCopilotUpstream } from "../src/copilot.mjs";
 import { proveUpstreamNotSent, upstreamProvenNotSent } from "../src/source-transport.mjs";
 
+test("rechecking the same proxy route reuses its Copilot connection pool", async () => {
+  let clock = 0, builds = 0, retires = 0, unchanged = true;
+  const fetch = createCopilotNetwork({ now: () => clock, env: {}, create: async () => {
+    builds++;
+    return { healthy: () => true, routeUnchanged: async () => unchanged,
+      fetch: async () => Response.json({ reused: true }), retire: () => { retires++; } };
+  } });
+  const request = () => fetch("https://example.test/chat/completions", { method: "POST", body: "fixture" });
+  await request();
+  clock = 31000;
+  await Promise.all([request(), request()]);
+  assert.equal(builds, 1);
+  assert.equal(retires, 0);
+  unchanged = false;
+  clock += 31000;
+  await request();
+  assert.equal(builds, 2);
+  assert.equal(retires, 1);
+});
+
 test("the HTTP dispatcher requires positive local evidence before repeating a Copilot POST", async () => {
   const method = { method: "POST", body: "synthetic input" };
   let calls = 0;

@@ -19,6 +19,14 @@ test("installation hints combine repeated events and stop after close", async ()
 import { inspectClaudeCapabilitySupport, claudeSupportForSync } from "../src/claude-capability-config.mjs";
 
 const source = 'flatKey:"inferenceModels",readers:["desktop","m365","code"];flatKey:"modelDiscoveryEnabled";list.find((entry=>entry.behavesAs))?.behavesAs;modelSettings.maxEffortLevel;row.effort_options;row.maxEffort;autoCompactWindow 1000000;CLAUDE_CODE_MAX_OUTPUT_TOKENS;"claude-sonnet-4-6":{effortLevels:["low","medium","high","max"]}';
+test("the current provider picker verifies its model fallback and retains capability checks", () => {
+  const modern = source.replace('flatKey:"inferenceModels",readers:["desktop","m365","code"];flatKey:"modelDiscoveryEnabled";',
+    'key:"inferenceModels",kind:"model";falling back to inferenceModels;settings.modelDiscoveryEnabled===!1;');
+  const contract = parseClaudeAppContract(modern);
+  assert.equal(contract.status, "verified");
+  assert.equal(contract.fields.discovery, true);
+  assert.equal(parseClaudeAppContract(modern.replace("falling back to inferenceModels", "disabled")).status, "unverified");
+});
 test("a validated contract enables capabilities independently of a major-version allowlist",()=>{
   const contract={...parseClaudeAppContract(source),app_version:"5.11492.0"};assert.equal(contract.status,"verified");
   const support=inspectClaudeCapabilitySupport({platform:"linux",env:{PATH:""},appContract:contract});

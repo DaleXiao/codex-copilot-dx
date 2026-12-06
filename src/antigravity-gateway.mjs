@@ -11,6 +11,8 @@ const keyPair = promisify(generateKeyPair);
 const modelCall = /^\/(?:v1beta\/models|v1beta1\/projects\/[A-Za-z0-9_-]+\/locations\/[a-z0-9-]+\/publishers\/google\/models)\/(ccdx-(?:copilot|gemini)-[A-Za-z0-9._-]{1,160}):(generateContent|streamGenerateContent|countTokens)$/;
 export function antigravityGatewayRoute(pathname) {
   const route = pathname.slice(ANTIGRAVITY_GATEWAY_PREFIX.length);
+  if (route === "/v1/models") return { method: "chat-catalog" };
+  if (route === "/v1/chat/completions") return { method: "chat-completions" };
   if (route === "/v1beta/models") return { method: "catalog" };
   if (/^\/v1beta:(?:recordMetrics|reportMetrics|recordCodeAssistMetrics)$/.test(route)) return { method: "metrics" };
   const result = modelCall.exec(route);
@@ -51,7 +53,8 @@ async function loopbackCertificate() {
   };
 }
 
-export async function startAntigravityGateway({ handle, models }) {
+export async function startAntigravityGateway({ handle, models, protocol = "genai" }) {
+  if (protocol !== "genai" && protocol !== "openai") throw new Error("Unknown Antigravity gateway protocol");
   const credentials = await loopbackCertificate();
   const environment = { AGY_LLM_GATEWAY_API_KEY: randomBytes(32).toString("hex") };
   const expected = Buffer.from("Bearer " + environment.AGY_LLM_GATEWAY_API_KEY);
@@ -101,6 +104,7 @@ export async function startAntigravityGateway({ handle, models }) {
     process.once("exit", close);
     server.unref();
     return {
+      protocol,
       owns: req => !closed && requests.has(req),
       active: () => !closed,
       observation: () => closed ? null : seen,
@@ -110,7 +114,7 @@ export async function startAntigravityGateway({ handle, models }) {
       environment: Object.assign(environment, {
         AGY_LLM_GATEWAY_URL: "https://127.0.0.1:" + server.address().port,
         AGY_LLM_GATEWAY_CA_CERT: ca,
-        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+        AGY_LLM_GATEWAY_WIRE_PROTOCOL: protocol,
         ...(models?.length ? { AGY_LLM_GATEWAY_MODELS: models.join(",") } : {}),
       }),
       close,

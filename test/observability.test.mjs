@@ -89,6 +89,7 @@ test("request metrics use fixed protocol route buckets and complete exactly once
   assert.equal(snapshot.by_route.not_found.status_5xx, 1);
   assert.deepEqual(Object.keys(snapshot.by_route), [
     "antigravity",
+    "antigravity_control",
     "responses",
     "responses_compact",
     "search",
@@ -100,6 +101,15 @@ test("request metrics use fixed protocol route buckets and complete exactly once
     "images",
     "not_found",
   ]);
+});
+
+test("a failed Antigravity model stream retains its HTTP status and counts as an error", () => {
+  const metrics = createRequestMetrics();
+  metrics.begin("antigravity")({ statusCode: 200, modelError: true });
+  const snapshot = metrics.snapshot();
+  assert.equal(snapshot.errors, 1);
+  assert.equal(snapshot.by_route.antigravity.status_2xx, 1);
+  assert.equal(snapshot.by_route.antigravity.errors, 1);
 });
 
 test("model activity excludes catalogs, token counting and image tool discovery and ends once", () => {

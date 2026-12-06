@@ -26,7 +26,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, findRecord, findAlias, insertAlias, accountLinks, recoveryQuery, closed = false, prunedAt = null;
+  let db, key, findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery, closed = false, prunedAt = null;
   const recordQueries = new Map();
   const recentProofs = new Map();
 
@@ -78,6 +78,8 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           PRIMARY KEY(owner, credential)
         );
         CREATE INDEX IF NOT EXISTS records_state ON records(kind, state, scope);
+        CREATE INDEX IF NOT EXISTS records_kind_id ON records(kind, id, scope);
+        CREATE INDEX IF NOT EXISTS aliases_scope ON aliases(scope);
         CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL);
         INSERT OR IGNORE INTO storage VALUES (1, 0);
         CREATE TRIGGER IF NOT EXISTS record_insert AFTER INSERT ON records BEGIN
@@ -97,6 +99,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       findRecord = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?");
       findAlias = handle.prepare("SELECT scope, conversation FROM aliases WHERE id=?");
       insertAlias = handle.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)");
+      toolScopes = handle.prepare(`SELECT DISTINCT aliases.conversation FROM records
+        JOIN scopes ON scopes.id=records.scope JOIN aliases ON aliases.scope=scopes.id
+        WHERE records.kind='issued' AND records.id=? AND scopes.owner=? LIMIT 3`);
       accountLinks = handle.prepare("SELECT credential, body FROM account_links WHERE owner=?");
       // Node 22 iterators need their statement to stay reachable until the read ends.
       recoveryQuery = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
@@ -235,6 +240,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
 
   return {
     fingerprint(label, value) { return guarded(() => hash(label, value)); },
+    issuedScopes(owner, id) {
+      return guarded(() => toolScopes.all(hash("issued-call", id), ownerId(owner)).map(row => row.conversation));
+    },
     conversation(owner, model, ids, previousOwner) {
       return guarded(() => {
         const keyFor = (identity, id) => hash("conversation-alias", JSON.stringify([identity, model, id]));
@@ -310,6 +318,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
       }));
     },
-    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = accountLinks = recoveryQuery = undefined;recordQueries.clear();recentProofs.clear(); },
+    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = undefined;recordQueries.clear();recentProofs.clear(); },
   };
 }

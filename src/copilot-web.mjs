@@ -198,7 +198,7 @@ export function createCopilotWeb({ client, query = copilotQuery, readToken = rea
           + "\n" + snippet);
       }
     } else if (pages.length) {
-      const reader = await pageReader({ credential, urls: pages.map(page => page.href), signal });
+      const reader = await pageReader({ urls: pages.map(page => page.href), signal });
       try {
         for (const page of pages) {
           const text = await reader.read(page.href);

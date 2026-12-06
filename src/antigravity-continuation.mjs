@@ -10,6 +10,9 @@ import { legacyHistoryAttempts, matchCompactedToolAttempt, compactedDispatchStat
 
 const blockers = ["sent", "unknown", "recovery", "tool_wait"];
 const replay = () => continuationError("already_sent", "CCDX already received this request. Send a new message in the original Antigravity conversation to continue.");
+const previousGenerationFailure = attempt => Object.assign(continuationError("previous_generation_failed",
+  "Copilot reported a generation failure for this request. Send a new message to continue from confirmed history."),
+  { reconnectRequestId: attempt.value.requestId });
 const unresolved = id => continuationError("outcome_unknown", "CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
   + (id ? " and choose Continue from confirmed progress for recovery code " + id.slice(0, 8) : "")
   + ". Then send a new message in the original conversation.");
@@ -391,7 +394,7 @@ export function createAntigravityContinuation(store) {
   }
 
   function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity,
-    { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false, legacyRecovery = false, codeAssist = false } = {}) {
+    { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false, legacyRecovery = false, codeAssist = false, model } = {}) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
     history ??= prepareAntigravityCopilotHistory(raw);
@@ -399,6 +402,12 @@ export function createAntigravityContinuation(store) {
     const legacyState = legacyRecovery && (containsTools || !inspectOnly) && store.view(scope, owner, db => {
       const saved = db.get("migration", legacyToolHistory)?.value;
       if (!saved && (!containsTools || db.hasHistory())) return null;
+      if (saved && codeAssist && !inspectOnly) {
+        const authored = authoredRecoveryInput(history.contents, history.contents.length - 1);
+        const indexed = authored && db.get("attempt-index", authored.key);
+        const prior = indexed && db.get("attempt", indexed.value.id);
+        if (prior?.value.generationFailed) throw previousGenerationFailure(prior);
+      }
       const projection = recoverLegacyToolHistory(history, saved, inspectOnly, prefix => {
         const attempt = db.get("attempt", ticket(scope, "canonical\0" + prefix.digest));
         return attempt && attempt.state !== "rejected" && attempt.value.canonical === true
@@ -410,7 +419,7 @@ export function createAntigravityContinuation(store) {
     const checkpointInput = readCheckpointMarker(legacy?.history ?? history);
     const { contents, boundaries, digest } = checkpointInput.history;
     const checkpoint = contents.length, id = ticket(scope, "canonical\0" + digest);
-    const recoveryInput = codeAssist && !inspectOnly && legacyState ? authoredRecoveryInput(contents, checkpoint - 1) : null;
+    const recoveryInput = codeAssist && !inspectOnly ? authoredRecoveryInput(contents, checkpoint - 1) : null;
     const legacyId = ticket(scope, digest);
     const rawLegacy = raw.length !== contents.length || raw.some((item, i) => item?.role !== contents[i]?.role)
       ? ticket(scope, historyDigest(raw)) : null;
@@ -422,7 +431,8 @@ export function createAntigravityContinuation(store) {
       const indexed = recoveryInput && db.get("attempt-index", recoveryInput.key);
       if (!indexed) return;
       const earlier = db.get("attempt", indexed.value.id);
-      if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) throw replay();
+      if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier))
+        throw earlier?.value.generationFailed ? previousGenerationFailure(earlier) : replay();
     }
     const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = attempts => attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
@@ -449,6 +459,7 @@ export function createAntigravityContinuation(store) {
       throw refused;
     }
     if (existing) {
+      if (existing.value.generationFailed) throw previousGenerationFailure(existing);
       if (existing.value.replyNotDelivered && ["unknown", "tool_wait"].includes(existing.state)) {
         const error = undeliveredReply();
         error.reconnectRequestId = existing.value.requestId;
@@ -478,35 +489,41 @@ export function createAntigravityContinuation(store) {
       ...(waiting && !waiting.value.canonical ? [waiting.value.checkpoint] : []),
     ]);
     function positions(from, through, proof) {
-      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through, parallel: proof.parallel };
+      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through, parallel: proof.parallel, coalesced: proof.coalesced };
       if (codeAssist && proof.recoveryFingerprint && recoveryPrefix(through) === proof.recoveryFingerprint)
-        return { from, through, parallel: proof.parallel };
+        return { from, through, parallel: proof.parallel, coalesced: proof.coalesced };
       if (!proof.canonical && legacyPrefixes.get(through) === proof.fingerprint)
         return { from: boundaries[from], through: boundaries[through] };
       return null;
     }
+    let locatedCuts;
+    const locateCuts = () => locatedCuts ??= rewrites.map(({id,value:cut}) => {
+      const exact = positions(cut.from, cut.through, cut);
+      if (exact) return exact;
+      // Older records can use the recovery attempt's existing tail only
+      // when it authenticates the whole removed segment and the new input.
+      const window = cut.window ?? (cut.canonical && store.view(scope, owner, db => {
+        const checkpoint = db.get("attempt", id)?.value;
+        const span = cut.through - cut.from + 1;
+        if (checkpoint?.canonical && checkpoint.checkpoint === cut.through + 1 && checkpoint.tail?.count >= span)
+          return { before: checkpoint.tail.count - span, digest: checkpoint.tail.digest };
+      }));
+      const located = locateRecoveryCut(contents, cut, window);
+      return located && { ...located, coalesced: cut.coalesced };
+    }).filter(Boolean);
     const project = extra => {
-      const cuts = rewrites.map(({id,value:cut}) => {
-        const exact = positions(cut.from, cut.through, cut);
-        if (exact) return exact;
-        // Older records can use the recovery attempt's existing tail only
-        // when it authenticates the whole removed segment and the new input.
-        const window = cut.window ?? (cut.canonical && store.view(scope, owner, db => {
-          const checkpoint = db.get("attempt", id)?.value;
-          const span = cut.through - cut.from + 1;
-          if (checkpoint?.canonical && checkpoint.checkpoint === cut.through + 1 && checkpoint.tail?.count >= span)
-            return { before: checkpoint.tail.count - span, digest: checkpoint.tail.digest };
-        }));
-        return locateRecoveryCut(contents, cut, window);
-      }).filter(Boolean);
-      if (extra) cuts.push(extra);
+      const cuts = extra ? [...locateCuts(), extra] : [...locateCuts()];
       if (!cuts.length) return contents;
       const projected = contents.slice();
-      let next = contents.length;
-      for (const cut of cuts.sort((a,b)=>b.from-a.from)) {
-        if (cut.through > next) throw historyUnverified();
+      let next = contents.length, containingCut;
+      for (const cut of cuts.sort((a,b)=>b.through-a.through||a.from-b.from)) {
+        if (cut.through > next) {
+          if (!cut.parallel && containingCut?.coalesced && cut.from >= next) continue;
+          throw historyUnverified();
+        }
         projected.splice(cut.from, cut.through - cut.from, ...projectParallelToolResults(contents, cut.from, cut.parallel));
         next = cut.from;
+        containingCut = cut;
       }
       return projected;
     };
@@ -516,8 +533,8 @@ export function createAntigravityContinuation(store) {
     const checkpointResume = Boolean(!inspectOnly && checkpointInput.marker && checkpointInput.marker === savedCheckpoint?.marker);
     const newUserInput = Boolean(!inspectOnly && !checkpointResume && waiting && isAntigravityUserInput(contents[through]));
     const savedBoundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
-    const authoredRecovery = codeAssist && continuingLegacy && (manualRecovery || canRecover)
-      && waiting.value.canonical && waiting.value.legacyRecovery && !waiting.value.ids?.length;
+    const authoredRecovery = codeAssist && (manualRecovery || canRecover) && waiting.value.canonical
+      && (continuingLegacy && waiting.value.legacyRecovery || waiting.value.generationFailed) && !waiting.value.ids?.length;
     let confirmedCut;
     if (authoredRecovery && savedBoundary === undefined && manualRecovery && !waiting.value.recoveryFingerprint) {
       const cut = rewrites.find(row => row.id === waiting.id)?.value;
@@ -536,6 +553,8 @@ export function createAntigravityContinuation(store) {
       && recoveryInput.key !== previousRecoveryInput.key;
     if (continuingLegacy && unconfirmed && !(savedBoundary !== undefined && newRecoveryInput))
       throw legacyRecoveryPending(waiting.id);
+    if (waiting?.value.generationFailed && previousRecoveryInput && !newRecoveryInput)
+      throw previousGenerationFailure(waiting);
     if (manualRecovery && previousRecoveryInput && !newRecoveryInput) throw newMessageRequired();
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
     if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
@@ -576,9 +595,33 @@ export function createAntigravityContinuation(store) {
       if (!recovering) {
         const known = batch?.results.length || 0;
         const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
-        const cut = recoveryCut(boundary + keep * 2);
-        recovering = { id: waiting.id, cut, keep, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
-        value = recoveryRequest(cut);
+        // A dispatched text-only recovery proves identity, not a confirmed reply.
+        // Keep the existing cut's start only when the whole old request is proved.
+        let from = boundary + keep * 2, coalesced = false, legacyTextOnly = false;
+        if (newRecoveryInput && savedBoundary !== undefined && !keep) {
+          const prior = rewrites.find(row => row.id === waiting.id)?.value;
+          if (prior?.canonical && !prior.parallel && prior.through <= previousRecoveryInput.position
+            && positions(prior.from, prior.through, prior)
+            && contents.slice(prior.through, boundary).every(isAntigravityUserInput)) {
+            from = prior.from;
+            coalesced = true;
+            legacyTextOnly = prior.coalesced === true && waiting.value.recoveryToolsLive !== true;
+            // Older writers left only user inputs between a previous cut and this one.
+            for (const earlier of [...locateCuts()].sort((a, b) => b.through - a.through)) {
+              if (earlier.through > from || earlier.through === earlier.from) continue;
+              if (earlier.parallel || !contents.slice(earlier.through, from).every(isAntigravityUserInput)) break;
+              from = earlier.from;
+            }
+          }
+        }
+        const cut = recoveryCut(from);
+        if (coalesced) cut.coalesced = true;
+        // Explicit generation failures have no new tool calls. A verified
+        // coalesced legacy cut also proves the previous attempt was text-only.
+        const normalTools = (waiting.value.generationFailed || legacyTextOnly) && savedBoundary !== undefined
+          && !waiting.value.ids?.length && !keep && !batch && (!codeAssist || newRecoveryInput);
+        recovering = { id: waiting.id, cut, keep, normalTools, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
+        value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
       }
     } else {
       if (!inspectOnly && waiting && waiting.state !== "tool_wait") throw running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id);
@@ -905,6 +948,7 @@ export function createAntigravityContinuation(store) {
             remember(kind, record);
             db.put(kind, record, state, value);
           };
+          if (model && !db.get("wire-model", "model")) put("wire-model", "model", "verified", { id: model });
           if (legacy?.migration) put("migration", legacyToolHistory, "verified", { ...legacy.migration, confirmationGuard: true });
           if (latest) {
             put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
@@ -932,6 +976,7 @@ export function createAntigravityContinuation(store) {
           idless = claim?.(previousRows ? { ...db, put } : db) === true;
           const replayAllowed=dispatchIdentity&&!recovering&&!submitted.length&&!db.get("attempt",id)?.value.dispatchIdentity;
           db.put("attempt", id, "sent", { checkpoint, fingerprint: digest, canonical: true, tail, at: Date.now(), workerPid: process.pid,
+            ...(recovering?.normalTools ? { recoveryToolsLive: true } : {}),
             ...(legacy?.migration || continuingLegacy && recovering ? { legacyRecovery: true,
               ...(recoveryInput ? { recoveryFingerprint: recoveryPrefix(checkpoint) } : {}) } : {}),
             ...(compactedMatches ? { compactedHistoryShift } : {}),
@@ -940,8 +985,7 @@ export function createAntigravityContinuation(store) {
           if (receiptTail) put("attempt-index", receiptTail, "verified", { id });
           if (previousRecoveryInput && recovering && savedBoundary !== undefined)
             put("attempt-index", previousRecoveryInput.key, "verified", { id: latest.id });
-          if (recoveryInput && (legacy?.migration || continuingLegacy && recovering))
-            put("attempt-index", recoveryInput.key, "verified", { id });
+          if (recoveryInput) put("attempt-index", recoveryInput.key, "verified", { id });
           db.bindAliases(aliases);
           for (const result of submitted) put("submitted", result.id, "sent", { digest: result.digest });
           reversible = previousRows;
@@ -1019,6 +1063,15 @@ export function createAntigravityContinuation(store) {
       },
       rejectionDelivered() { if (pendingRefusal) acknowledgeRefusal(scope, owner, id, dispatchIdentity); },
       notSent() { unwindDispatch({}); },
+      generationFailed() {
+        if (!active.has(id) || finished) return;
+        store.change(scope, owner, db => {
+          const entry = db.get("attempt", id);
+          if (entry?.state === "sent") db.put("attempt", id, "unknown",
+            { ...entry.value, awaitingHeaders: false, generationFailed: true });
+        });
+        finished = true;
+      },
       end() {
         if (!active.delete(id) || finished) return;
         store.change(scope, owner, db => {
@@ -1077,6 +1130,22 @@ export function createAntigravityContinuation(store) {
   return {
     prepare,
     prepareNative,
+    scopeForChat(owner, model, groups) {
+      if (!groups.length) return null;
+      const first = groups[0][0], issued = index("issued-call", first.id);
+      const candidates = store.issuedScopes(owner, first.id);
+      if (candidates.length > 2) throw historyUnverified();
+      const matches = candidates.filter(scope => store.view(scope, owner, db => {
+        const marker = db.get("wire-model", "model");
+        if (marker?.value.id !== model) return false;
+        return groups.every(calls => {
+          const reference = db.get("issued", calls === groups[0] ? issued : index("issued-call", calls[0].id))?.value.ref;
+          return reference && matchDurableToolTurn(readToolProof(db, reference), calls) === true;
+        });
+      }));
+      if (matches.length !== 1) throw historyUnverified();
+      return matches[0];
+    },
     recoveryRows(owner, { legacyOnly = false } = {}) {
       return store.recoveryRows(owner, (record, readScope) => !active.has(record.id) && dispatchIsAlive(record) !== true
         && (!legacyOnly || isLegacyRecoveryAttempt(record, readScope("migration", legacyToolHistory)?.value)), legacyOnly ? legacyToolHistory : null).map(({ record }) => ({

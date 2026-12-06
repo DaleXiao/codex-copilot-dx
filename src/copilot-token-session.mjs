@@ -342,7 +342,7 @@ export function createCopilotTokenSession({
       flight.promise = refresh({ ...options, home, signal: controller.signal, tokenRetryOptions })
         .catch((error) => {
           const fallbackNow = Date.now();
-          if (error?.transient && canUseCached(sourceKey, fallbackNow)) {
+          if (error?.transient && canUseCached(sourceKey, fallbackNow, allowCurrent)) {
             refreshRetryAt = Math.min(copilotTokenExpiry, fallbackNow + 5000);
             const profileLabel = copilotProfileLabel(profile);
             console.warn(status("warn", `${profileLabel} token refresh failed temporarily; using the existing token until ${new Date(copilotTokenExpiry).toISOString()} (${error.message})`));

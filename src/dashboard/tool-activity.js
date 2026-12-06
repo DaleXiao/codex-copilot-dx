@@ -51,7 +51,7 @@
   function draw(now = performance.now()) {
     const drawMachine = renderers.get(rendererName());
     if (!drawMachine || !box.width || !box.height) return;
-    const dpr = Math.min(devicePixelRatio || 1, 1.5), width = box.width, height = box.height;
+    const dpr = Math.min(devicePixelRatio || 1, currentStyle() === "robot" ? 2 : 1.5), width = box.width, height = box.height;
     const w = Math.round(width * dpr), h = Math.round(height * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w;canvas.height = h; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, w, h);
@@ -61,7 +61,10 @@
 
   function animate(now) {
     raf = 0;
-    if (!shown() || motion.matches || state.style === "off" || !animating()) return;
+    if (!shown() || motion.matches || state.style === "off" || !animating()) {
+      if (rendererName() === "robot") refreshAnimation();
+      return;
+    }
     if (state.style === "random" && styleIndex < order.length - 1 && now - start >= randomIntervalMs) {
       styleIndex++;start = now;drawnTime = null;
       projectStyle();loadMachine();refreshAnimation();
@@ -74,6 +77,7 @@
     cancelAnimationFrame(raf);raf = 0;
     const ready = shown() && state.style !== "off" && renderers.get(rendererName());
     const moving = Boolean(ready && !motion.matches && animating());
+    renderers.get("robot")?.setPlaying?.(moving && rendererName() === "robot");
     root.dataset.paused = String(!moving);
     if (!ready) {
       if (shown() && state.style !== "off" && ctx) {
@@ -201,7 +205,12 @@
     try { localStorage.setItem(storageKey, next); } catch {}render(true);
   });
   document.addEventListener("visibilitychange", () => { if (shown()) render();refreshAnimation(); });
-  globalThis.addEventListener("pagehide", () => { cancelAnimationFrame(raf);raf = 0;root.dataset.paused = "true"; });
+  globalThis.addEventListener("pagehide", () => {
+    cancelAnimationFrame(raf);raf = 0;
+    renderers.get("robot")?.setPlaying?.(false);
+    root.dataset.paused = "true";
+  });
+  globalThis.addEventListener("pageshow", refreshAnimation);
   motion.addEventListener("change", refreshAnimation);
   new ResizeObserver(measure).observe(canvas.parentElement);
   new IntersectionObserver(entries => { visible = entries[0].isIntersecting;refreshAnimation(); }, { threshold: .05 }).observe(canvas);

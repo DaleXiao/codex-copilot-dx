@@ -94,7 +94,14 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     document.getElementById("tool-stage").dataset.style === "loader");
   assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
   assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
-    .some(entry => new URL(entry.name).pathname === "/tool-activity-robot.webp")), false);
+    .some(entry => /\/tool-activity-robot\.(?:webp|mp4)$/.test(new URL(entry.name).pathname))), false);
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (...args) {
+      if (this instanceof HTMLVideoElement && this.src.startsWith("blob:")) window.__robotVideo = this;
+      return play.apply(this, args);
+    };
+  });
   await page.selectOption("#tool-style", "robot");
   await page.waitForFunction(() => {
     const canvas = document.getElementById("tool-canvas");
@@ -102,6 +109,23 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data.some((alpha, index) => index % 4 === 3 && alpha > 0);
   });
   assert.equal(await page.locator("#tool-stage").getAttribute("data-style"), "robot");
+  if (await page.evaluate(() => Boolean(document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"')
+    && document.createElement("canvas").getContext("webgl")))) {
+    await page.waitForFunction(() => window.__robotVideo?.currentTime > 0.12);
+    assert.equal(await page.evaluate(() => window.__robotVideo.videoWidth), 1680);
+    await page.waitForFunction(() => {
+      const canvas = document.getElementById("tool-canvas"), context = canvas.getContext("2d");
+      const scale = Math.min(canvas.width / 1600, canvas.height / 1000);
+      const x = (canvas.width - 1600 * scale) / 2, y = (canvas.height - 1000 * scale) / 2;
+      const alpha = (u, v) => context.getImageData(Math.floor(x + u * scale), Math.floor(y + v * scale), 1, 1).data[3];
+      return alpha(235, 110) <= 8 && alpha(800, 540) >= 240;
+    });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(() => document.getElementById("tool-activity").dataset.paused === "true" && window.__robotVideo.paused,
+      undefined, { polling: 50 });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.waitForFunction(() => !window.__robotVideo.paused, undefined, { polling: 50 });
+  }
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
   await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);

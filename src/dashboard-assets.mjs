@@ -21,6 +21,7 @@ export const DASHBOARD_ASSETS = new Map([
   ["/tool-activity-loader.js", ["./dashboard/tool-activity-loader.js", "text/javascript; charset=utf-8"]],
   ["/tool-activity-robot.js", ["./dashboard/tool-activity-robot.js", "text/javascript; charset=utf-8"]],
   ["/tool-activity-robot.webp", ["./dashboard/tool-activity-robot.webp", "image/webp"]],
+  ["/tool-activity-robot.mp4", ["./dashboard/tool-activity-robot.mp4", "video/mp4"]],
   ["/tool-activity.js", ["./dashboard/tool-activity.js", "text/javascript; charset=utf-8"]],
   ["/usage.js", ["./dashboard/usage.js", "text/javascript; charset=utf-8"]],
   ["/context.js", ["./dashboard/context.js", "text/javascript; charset=utf-8"]],

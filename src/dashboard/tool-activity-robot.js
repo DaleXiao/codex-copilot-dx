@@ -1,26 +1,124 @@
 (() => {
-  const asset = new URL(document.currentScript.src);
-  asset.pathname = "/tool-activity-robot.webp";
-  const frameWidth = 384, frameHeight = 244, columns = 8, frames = 64;
-  const loopSeconds = 3.76;
+  const script = new URL(document.currentScript.src);
+  const sceneWidth = 1600, sceneHeight = 1000;
+  const crop = { x: 224, y: 96, width: 1120, height: 880 };
+  const packedWidth = crop.width * 1.5;
+  function asset(extension) {
+    const url = new URL(script);
+    url.pathname = `/tool-activity-robot.${extension}`;
+    return fetch(url, { redirect: "error" }).then(response => {
+      if (!response.ok) throw new Error("Robot preview unavailable");
+      return response.blob();
+    });
+  }
+
+  function makeCompositor() {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false });
+    if (!gl) return null;
+    const program = gl.createProgram();
+    const shaders = [
+      [gl.VERTEX_SHADER, `
+        attribute vec2 position;
+        varying vec2 uv;
+        void main() {
+          gl_Position = vec4(position, 0.0, 1.0);
+          uv = vec2(position.x + 1.0, 1.0 - position.y) * 0.5;
+        }`],
+      [gl.FRAGMENT_SHADER, `
+        precision highp float;
+        uniform sampler2D movie;
+        varying vec2 uv;
+        void main() {
+          // The source puts premultiplied color beside a smaller opacity plane.
+          vec2 size = vec2(${packedWidth}.0, ${crop.height}.0);
+          vec2 colorPixel = vec2(0.5) + uv * vec2(${crop.width - 1}.0, ${crop.height - 1}.0);
+          vec2 alphaPixel = vec2(${crop.width + 0.5}, 0.5) + uv * vec2(${crop.width / 2 - 1}.0, ${crop.height / 2 - 1}.0);
+          vec3 color = texture2D(movie, colorPixel / size).rgb;
+          float alpha = texture2D(movie, alphaPixel / size).g;
+          gl_FragColor = vec4(min(color, vec3(alpha)), alpha);
+        }`],
+    ];
+    for (const [type, source] of shaders) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const position = gl.getAttribLocation(program, "position");
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    for (const dimension of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
+      gl.texParameteri(gl.TEXTURE_2D, dimension, gl.CLAMP_TO_EDGE);
+    for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
+      gl.texParameteri(gl.TEXTURE_2D, filter, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, packedWidth, crop.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+    return (video, width, height) => {
+      if (gl.isContextLost() || video.videoWidth !== packedWidth || video.videoHeight !== crop.height) return null;
+      const w = Math.min(crop.width, Math.max(1, Math.round(width)));
+      const h = Math.min(crop.height, Math.max(1, Math.round(height)));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        gl.viewport(0, 0, w, h);
+      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return canvas;
+    };
+  }
 
   globalThis.ccdxToolRobot = (context, ready) => {
-    let atlas;
-    // The dashboard allows same-origin fetches and restricts img sources to
-    // data URLs. Decode the lazy asset for canvas without changing that policy.
-    void fetch(asset.href, { redirect: "error" }).then(async response => {
-      if (!response.ok) return;
-      atlas = await createImageBitmap(await response.blob());
+    let poster, clip, compose, loading = false, moving = false;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.loop = true;
+    video.addEventListener("loadeddata", ready);
+    void asset("webp").then(blob => createImageBitmap(blob)).then(image => {
+      poster = image;
       ready();
     }).catch(() => {});
-    return (_style, { time, width, height, dpr }) => {
-      if (!atlas) return;
-      const frame = Math.floor(time * frames / loopSeconds) % frames;
-      const scale = Math.min(width / frameWidth, height / frameHeight);
-      const w = frameWidth * scale, h = frameHeight * scale;
+
+    const draw = (_style, { time, width, height, dpr }) => {
+      const scale = Math.min(width / sceneWidth, height / sceneHeight);
+      const w = crop.width * scale, h = crop.height * scale;
+      const x = (width - sceneWidth * scale) / 2 + crop.x * scale;
+      const y = (height - sceneHeight * scale) / 2 + crop.y * scale;
+      let frame = poster;
+      if (time > 0 && compose && video.readyState >= 2 && !video.error) {
+        const composed = compose(video, w * dpr, h * dpr);
+        if (composed) frame = composed;
+        else { compose = null;video.pause(); }
+      }
+      if (!frame) return;
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      context.drawImage(atlas, (frame % columns) * frameWidth, Math.floor(frame / columns) * frameHeight,
-        frameWidth, frameHeight, (width - w) / 2, (height - h) / 2, w, h);
+      context.drawImage(frame, x, y, w, h);
     };
+
+    function play() {
+      if (!moving || !clip || !compose) return;
+      if (!video.src) video.src = URL.createObjectURL(clip);
+      void video.play().catch(() => {});
+    }
+    draw.setPlaying = value => {
+      if (moving === value) return;
+      moving = value;
+      if (!moving) { video.pause();return; }
+      if (loading) { play();return; }
+      loading = true;
+      compose = makeCompositor();
+      if (!compose) return;
+      void asset("mp4").then(blob => { clip = blob;play(); }).catch(() => {});
+    };
+    return draw;
   };
 })();

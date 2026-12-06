@@ -6,6 +6,55 @@ import { runInNewContext } from "node:vm";
 import { dashboardLanguage } from "../test-support/dashboard-language.mjs";
 
 const script = readFileSync(new URL("../src/dashboard/tool-activity.js", import.meta.url), "utf8");
+const robotScript = readFileSync(new URL("../src/dashboard/tool-activity-robot.js", import.meta.url), "utf8");
+
+test("robot keeps its poster and does not start a late media load after motion stops", async () => {
+  const requests = [], painted = [], poster = { width: 1120, height: 880 };
+  let download, plays = 0, pauses = 0, lost = false;
+  const video = { readyState: 0, addEventListener() {}, play() { plays++;return Promise.resolve(); }, pause() { pauses++; } };
+  const gl = { getProgramParameter: () => true, isContextLost: () => lost };
+  for (const method of ["createProgram", "createShader", "shaderSource", "compileShader", "attachShader", "deleteShader", "linkProgram", "useProgram",
+    "bindBuffer", "createBuffer", "bufferData", "getAttribLocation", "enableVertexAttribArray", "vertexAttribPointer", "bindTexture", "createTexture",
+    "texParameteri", "viewport", "texImage2D", "texSubImage2D", "drawArrays"]) gl[method] = () => {};
+  const surface = { getContext: () => gl };
+  class BlobURL extends URL { static createObjectURL() { return "blob:fixture"; } }
+  const context = {
+    document: { currentScript: { src: "http://127.0.0.1/tool-activity-robot.js?v=fixture" }, createElement: tag => tag === "video" ? video : surface },
+    URL: BlobURL, createImageBitmap: async () => poster,
+    fetch(url) {
+      requests.push(url.href);
+      const response = { ok: true, blob: async () => ({}) };
+      return url.pathname.endsWith(".mp4") ? new Promise(resolve => { download = () => resolve(response); }) : Promise.resolve(response);
+    },
+  };
+  runInNewContext(robotScript, context);
+  const draw = context.ccdxToolRobot({ setTransform() {}, drawImage(frame) { painted.push(frame); } }, () => {});
+  await new Promise(resolve => setImmediate(resolve));
+  const paint = time => draw("robot", { time, width: 576, height: 360, dpr: 2 });
+  paint(0);
+  assert.equal(painted.at(-1), poster);
+  assert.deepEqual(requests, ["http://127.0.0.1/tool-activity-robot.webp?v=fixture"]);
+  draw.setPlaying(true);
+  draw.setPlaying(false);
+  download();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(plays, 0);
+  assert.equal(pauses, 1);
+  assert.equal(video.src, undefined);
+  draw.setPlaying(true);
+  Object.assign(video, { readyState: 2, videoWidth: 1680, videoHeight: 880 });
+  assert.equal(plays, 1);
+  paint(1);
+  assert.equal(painted.at(-1), surface);
+  lost = true;
+  paint(1);
+  assert.equal(painted.at(-1), poster);
+  draw.setPlaying(false);
+  paint(0);
+  assert.equal(painted.at(-1), poster);
+  assert.equal(requests.length, 2);
+});
+
 function fixture(saved, { deferLoad = false } = {}) {
   const elements = new Map(), frames = new Map(), timers = new Map(), listeners = new Map();
   const downloads = [];

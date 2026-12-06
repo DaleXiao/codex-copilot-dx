@@ -53,7 +53,7 @@ for (const [mode, executable] of [["new", cli], ["current", cli], ["offline", cl
         run.child.kill("SIGTERM");
         await bounded(run.done);
       }
-      await fs.rm(home, { recursive: true, force: true });
+      await fs.rm(home, { recursive: true, force: true, maxRetries: 3 });
     });
     const token = path.join(home, ".local", "share", "copilot-api", "github_token");
     await fs.mkdir(path.dirname(token), { recursive: true });

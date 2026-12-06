@@ -220,16 +220,39 @@ test("the Chat gateway keeps original tool IDs and fences repeated receipts acro
   await open();
   assert.equal((await request(follow)).status, 409);
   assert.equal(dispatched.length, 2);
-  const compact = await send("/v1/chat/completions", { model: alias, stream: true, messages: [
-    { role: "system", content: "Summarize this conversation" }, ...follow.slice(1),
-    { role: "assistant", content: "complete" }, { role: "user", content: "Create the continuation summary" },
-  ] });
+  const receipts = () => {
+    const journal = new DatabaseSync(path.join(path.dirname(f.file), "antigravity-continuation.sqlite"), { readOnly: true });
+    try { return journal.prepare("SELECT * FROM records WHERE kind IN ('issued', 'submitted') ORDER BY scope, kind, id").all(); }
+    finally { journal.close(); }
+  };
+  const originalReceipts = receipts();
+  assert.equal(originalReceipts.length, 2);
+  const summaryPrompt = "You have been working on the task described above but have not yet completed\nit. Write a continuation summary that will allow you (or another instance of\nyourself) to resume work efficiently in a future context window where the\nfull conversation history will NOT be available—only this summary.\n\nWrap your response in <summary></summary> tags.";
+  const compactHistory = [
+    { role: "system", content: [{ type: "text", text: "fixture" }] }, ...follow.slice(1),
+    { role: "assistant", content: "complete" },
+    { role: "user", content: "<USER_REQUEST>\n/compact \n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>" },
+    { role: "user", content: summaryPrompt + "\n\n\nON-DEMAND COMPACTION:\nThe user triggered this compaction." },
+  ];
+  const conflicting = structuredClone(compactHistory);
+  conflicting.find(message => message.role === "tool").content = '{"output":"changed"}';
+  assert.equal((await request(conflicting)).status, 409);
+  assert.equal(dispatched.length, 2);
+  const compact = await request(compactHistory);
+  assert.equal(compact.status, 200);
+  assert.equal(dispatched[2].tools, undefined);
   const events = compact.text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
   const summary = events.map(event => event.choices?.[0]?.delta?.content ?? "").join("");
   assert.match(summary, /<!--ccdx-chat:[0-9a-f]{64}-->/);
-  const after = await request([{ role: "assistant", content: summary },
-    { role: "user", content: "<USER_REQUEST>next question</USER_REQUEST><ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>" }]);
+  const recovered = [
+    compactHistory[0], { role: "user", content: "<CONTEXT_SUMMARY>\n" + summary + "\n</CONTEXT_SUMMARY>" },
+    { role: "user", content: "<USER_REQUEST>next question</USER_REQUEST><ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>" },
+  ];
+  const after = await request(recovered);
   assert.match(after.text, /complete/);
+  assert.ok(dispatched[3].tools?.length);
+  assert.equal((await request(recovered)).status, 409);
+  assert.deepEqual(receipts(), originalReceipts);
   assert.ok(dispatched.every(body => !body.messages.some(message => typeof message.content === "string" && message.content.includes("<!--ccdx-chat:"))));
   const translate = await import("../src/antigravity-chat-request.mjs");
   const { request: projected } = translate.antigravityChatRequest({ model: alias, messages: follow });

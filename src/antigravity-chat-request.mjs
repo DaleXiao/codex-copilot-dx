@@ -61,10 +61,15 @@ export function antigravityChatRequest(body) {
   }
   const system = body.messages.find(message => message.role === "system")?.content;
   const last = body.messages.at(-1);
-  const compacting = typeof system === "string" && /\b(?:conversation|context)\b/i.test(system)
-    && /\b(?:summari[sz](?:e|ing|ation)|compact(?:ion|ing)?)\b/i.test(system)
-    && last?.role === "user" && typeof last.content === "string"
-    && !last.content.trimStart().startsWith("<USER_REQUEST>") && body.tools === undefined;
+  // The App's Chat gateway adds a terminal summary instruction outside the
+  // authored user envelope and retains its normal tool declarations.
+  const summary = last?.role === "user" && typeof last.content === "string" ? last.content.trimStart() : "";
+  const compacting = summary !== "" && !summary.startsWith("<USER_REQUEST>") && (
+    summary.startsWith("You have been working on the task described above but have not yet completed\nit. Write a continuation summary ")
+      && summary.includes("\nWrap your response in <summary></summary> tags.")
+    || typeof system === "string" && /\b(?:conversation|context)\b/i.test(system)
+      && /\b(?:summari[sz](?:e|ing|ation)|compact(?:ion|ing)?)\b/i.test(system) && body.tools === undefined
+  );
   return { request: { contents }, anchor, groups, compacting };
 }
 

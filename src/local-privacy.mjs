@@ -58,7 +58,7 @@ export function createLocalPrivacy(options = {}) {
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
     const start = performance.now();
-    const deadline = new AbortController();let session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
+    let deadline, session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
     const arm = () => {
       clearTimeout(timer);timer = setTimeout(() => deadline.abort(privacyFailure("check_timeout", "waiting")), Math.max(1, budget - (performance.now() - start)));
       timer.unref?.();
@@ -71,11 +71,14 @@ export function createLocalPrivacy(options = {}) {
         ...(Number.isSafeInteger(plan.pending_windows) ? { privacy_pending_windows: plan.pending_windows } : {}), privacy_wait_budget_ms: budget });
     };
     try { session = await maskPrivacyRequest(body, { protocol, client, personal: saved.personal, secret,
-      find: (texts, context) => detection.find(texts, { ...context, onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
+      find: (texts, context) => detection.find(texts, { ...context, createSignal() {
+        deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+      },
+        onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },
-      signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal }); }
+      signal }); }
     catch (error) {
-      const failure = deadline.signal.aborted && !signal?.aborted ? privacyFailure("check_timeout", "waiting") : error;
+      const failure = deadline?.signal.aborted && !signal?.aborted ? privacyFailure("check_timeout", "waiting") : error;
       const elapsed = Math.round(performance.now() - start), cancelled = signal?.aborted === true;
       lastCheck = { state: cancelled ? "cancelled" : "failed", at: new Date().toISOString(), elapsed_ms: elapsed,
         code: /^ccdx_privacy_[a-z_]+$/.test(failure?.code || "") ? failure.code : cancelled ? "ccdx_privacy_cancelled" : "ccdx_privacy_unavailable", continuing: !cancelled && failure?.retryAfter === 5, wait_budget_ms: budget };

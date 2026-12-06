@@ -190,7 +190,7 @@ test("the Chat gateway keeps original tool IDs and fences repeated receipts acro
       return new Response('data: '+JSON.stringify({id:"fixture",choices:[choice]})+'\n\ndata: [DONE]\n\n');
     } } });
   await runtime.action({ action: "enable", accept_background_copilot: true });
-  const open = () => runtime.action({ action: "gateway-open", wire_protocol: "openai" });
+  const open = (wire_protocol = "openai") => runtime.action({ action: "gateway-open", wire_protocol });
   await open();
   assert.equal(gateway.environment.AGY_LLM_GATEWAY_WIRE_PROTOCOL, "openai");
   const send = (route, body, key = gateway.environment.AGY_LLM_GATEWAY_API_KEY) => new Promise((resolve, reject) => {
@@ -231,6 +231,12 @@ test("the Chat gateway keeps original tool IDs and fences repeated receipts acro
     { role: "user", content: "<USER_REQUEST>next question</USER_REQUEST><ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>" }]);
   assert.match(after.text, /complete/);
   assert.ok(dispatched.every(body => !body.messages.some(message => typeof message.content === "string" && message.content.includes("<!--ccdx-chat:"))));
+  const translate = await import("../src/antigravity-chat-request.mjs");
+  const { request: projected } = translate.antigravityChatRequest({ model: alias, messages: follow });
+  await open("genai");
+  const replay = await send(`/v1beta/models/${alias}:streamGenerateContent`, { sessionId: "same-fixture", contents: projected.contents });
+  assert.equal(replay.status, 409);
+  assert.equal(dispatched.length, 4);
 });
 
 test("the standalone Antigravity gateway serves the Gemini protocol over authenticated loopback TLS",async t=>{

@@ -1130,10 +1130,11 @@ export function createAntigravityContinuation(store) {
   return {
     prepare,
     prepareNative,
-    scopeForChat(owner, model, groups) {
+    scopeForChat(owner, model, groups, { missingAllowed = false } = {}) {
       if (!groups.length) return null;
       const first = groups[0][0], issued = index("issued-call", first.id);
       const candidates = store.issuedScopes(owner, first.id);
+      if (!candidates.length && missingAllowed) return null;
       if (candidates.length > 2) throw historyUnverified();
       const matches = candidates.filter(scope => store.view(scope, owner, db => {
         const marker = db.get("wire-model", "model");

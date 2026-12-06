@@ -662,7 +662,17 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const current=continuationIdentity();
         return current.owner===owner||current.previousOwner===owner;
       };
-      const identity=owner&&(chatIdentity??continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner));
+      let identity=owner&&(chatIdentity??continuationStore?.conversation(owner,target.id,journalIds,ownerInfo?.previousOwner));
+      if(!chatGateway&&gateway&&identity&&identity.aliases.length===journalIds.length){
+        const groups=request.contents.flatMap(item=>{
+          const calls=item?.parts?.flatMap(part=>part?.functionCall?[part.functionCall]:[])??[];
+          return calls.length&&calls.every(call=>typeof call.id==="string"&&call.id)?[calls]:[];
+        });
+        if(groups.length){
+          const shared=continuation.scopeForChat(owner,target.id,groups,{missingAllowed:true});
+          if(shared)identity={...identity,scope:shared};
+        }
+      }
       if(chatIdentity&&chatIdentity.owner!==owner)throw httpError("The Copilot account changed during Antigravity continuation",409);
       const batchScope=agent&&(identity?.scope||(gatewaySession&&owner&&gatewayProfile!=="codex:"?JSON.stringify([owner,target.id,gatewaySession]):null));
       const allowInterruption = agent;

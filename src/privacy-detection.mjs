@@ -77,7 +77,7 @@ export function createPrivacyDetection(model, {
       if (!closed && turns.length) setImmediate(() => { for (let worker = running; worker < maxConcurrent && turns.length; worker++) void pump(); });
     }
   }
-  async function find(texts, { signal, onPlan, onKey } = {}) {
+  async function find(texts, { signal, createSignal, onPlan, onKey } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     let staged, waiters;
     const results = [];let newBytes = 0, waitingBytes = 0;
@@ -95,6 +95,7 @@ export function createPrivacyDetection(model, {
       waiters.add(entry);results.push(entry.promise);
     }
     if (pendingBytes + newBytes > maxPendingBytes || flights.size + (staged?.size ?? 0) > maxPendingEntries) throw privacyFailure("busy");
+    if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
     if (!waiters) {
       if (signal) await Promise.resolve();

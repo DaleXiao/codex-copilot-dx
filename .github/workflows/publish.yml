@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       ci_run:
-        description: Successful full CI run on the exact release commit
+        description: Successful full CI run on the exact release commit and channel branch
         required: true
         type: string
       resume_run:
@@ -96,7 +96,7 @@ jobs:
             gh release edit "v$RELEASE_VERSION" --draft=false --latest=false
           fi
       - name: Publish the verified source tarball to npm
-        if: ${{ inputs.resume_run == '' }}
+        if: ${{ inputs.version != '1.6.0-a' && inputs.resume_run == '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-packed.mjs "$RUNNER_TEMP/ccdx-release"
@@ -111,6 +111,7 @@ jobs:
             scripts/release-targets.mjs
           sparse-checkout-cone-mode: false
       - name: Verify GitHub shipping assets and set GitHub Latest
+        if: ${{ inputs.version != '1.6.0-a' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -127,9 +128,16 @@ jobs:
           if [ "$promote" = true ]; then
             gh release edit "v$RELEASE_VERSION" --latest
           fi
+      - name: Verify GitHub prerelease assets without promotion
+        if: ${{ inputs.version == '1.6.0-a' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release-assets.mjs "$RUNNER_TEMP/ccdx-release" shipping
       - name: Verify public npm bytes and fresh native install
+        if: ${{ inputs.version != '1.6.0-a' }}
         run: node scripts/verify-public-package.mjs "$RUNNER_TEMP/ccdx-release"
       - name: Verify the public receipt and all shipping assets before latest promotion
+        if: ${{ inputs.version != '1.6.0-a' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -138,10 +146,12 @@ jobs:
           gh release upload "v$RELEASE_VERSION" "$RUNNER_TEMP/ccdx-release/release-receipt.json" --clobber
           node scripts/verify-release-assets.mjs "$RUNNER_TEMP/ccdx-release" public
       - name: Promote the verified npm version without publishing again
+        if: ${{ inputs.version != '1.6.0-a' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/promote-public-package.mjs "$RUNNER_TEMP/ccdx-release"
       - name: Finalize the verified npm receipt
+        if: ${{ inputs.version != '1.6.0-a' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}

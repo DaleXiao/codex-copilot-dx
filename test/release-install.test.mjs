@@ -20,6 +20,16 @@ test("release download verifies SHA256, package identity and tag before writing"
   assert.equal(calls.length, 2);assert.ok(calls.every(url => url.startsWith("https://github.com/DaleXiao/codex-copilot-dx/releases/download/v1.2.1/")));
   assert.equal(result.version, "1.2.1");assert.deepEqual(fs.readFileSync(result.file), bytes);
 });
+test("the special edition is available only through explicit prerelease installation", async t => {
+  const root = directory(t), tag = "v1.6.0-a", version = tag.slice(1), bytes = artifact(version);
+  const name = `codex-copilot-dx-${version}.tgz`;
+  const fetchImpl = async url => new Response(url.endsWith("SHA256SUMS") ? `${createHash("sha256").update(bytes).digest("hex")}  ${name}\n` : bytes);
+  await assert.rejects(downloadRelease(tag, { directory: root, fetchImpl() { assert.fail("No stable download for a prerelease"); } }), /stable GitHub/);
+  assert.throws(() => packageMetadata(bytes), /identity is invalid/);
+  const result = await downloadRelease(tag, { directory: root, preview: true, fetchImpl });
+  assert.equal(result.version, version);
+  assert.deepEqual(fs.readFileSync(result.file), bytes);
+});
 test("complete releases require the selected platform and bundled runtime dependencies", async t => {
   const target = "win32-arm64", name = `codex-copilot-dx-1.2.1-${target}.tgz`, root = directory(t);
   const extra = { ccdx_runtime: { schema: 1, target }, bundleDependencies: ["sharp", "smol-toml", "@azure/msal-node-runtime"] };

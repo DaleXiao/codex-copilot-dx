@@ -14,7 +14,8 @@ const npm = process.argv[process.argv.indexOf("--npm") + 1];
 if (!process.argv.includes("--npm") || !path.isAbsolute(npm || "")) throw Error("Supply --npm /absolute/npm-12.0.1/bin/npm-cli.js");
 const run = promisify(execFile), tar = createRequire(npm)("tar");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-npm12-registry-"));
-const version = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url))).version;
+// This fixture models the stable Latest endpoint, including on prerelease branches.
+const version = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url))).version.split("-")[0];
 const oldVersion = "0.9.31", registryToken = "synthetic-registry-token";
 const artifacts = new Map(), servers = [], records = [];
 let mirror = false, corrupt = false;

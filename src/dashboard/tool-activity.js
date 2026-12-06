@@ -51,7 +51,7 @@
   function draw(now = performance.now()) {
     const drawMachine = renderers.get(rendererName());
     if (!drawMachine || !box.width || !box.height) return;
-    const dpr = Math.min(devicePixelRatio || 1, 1.5), width = box.width, height = box.height;
+    const dpr = Math.min(devicePixelRatio || 1, currentStyle() === "robot" ? 2 : 1.5), width = box.width, height = box.height;
     const w = Math.round(width * dpr), h = Math.round(height * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w;canvas.height = h; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, w, h);
@@ -74,6 +74,7 @@
     cancelAnimationFrame(raf);raf = 0;
     const ready = shown() && state.style !== "off" && renderers.get(rendererName());
     const moving = Boolean(ready && !motion.matches && animating());
+    renderers.get("robot")?.setPlaying?.(moving && rendererName() === "robot");
     root.dataset.paused = String(!moving);
     if (!ready) {
       if (shown() && state.style !== "off" && ctx) {

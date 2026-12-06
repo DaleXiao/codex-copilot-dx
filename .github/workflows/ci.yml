@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "codex/windows-*"]
+    branches: [main, "codex/windows-*", "codex/1.6.0a"]
   pull_request:
   workflow_dispatch:
 

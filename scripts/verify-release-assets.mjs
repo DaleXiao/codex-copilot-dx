@@ -7,7 +7,8 @@ import { RELEASE_TARGETS } from "./release-targets.mjs";
 const directory = process.argv[2], mode = process.argv[3] || "draft";
 if (!path.isAbsolute(directory || "") || !["draft", "shipping", "public", "receipt"].includes(mode)) throw Error("Supply an absolute release directory and draft/shipping/public/receipt mode");
 const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package-manifest.json"))), version = manifest.version;
-if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error("Invalid release version");
+const preview = version === "1.6.0-a";
+if (!(preview || /^\d+\.\d+\.\d+$/.test(version)) || preview && !["draft", "shipping"].includes(mode)) throw Error("Invalid release version or verification mode");
 const targets = RELEASE_TARGETS;
 const names = [`codex-copilot-dx-${version}.tgz`, "ccdx-install.mjs", "install.sh", "install.ps1", ...targets.map(target => `codex-copilot-dx-${version}-${target}.tgz`), ...targets.map(target => `ccdx-privacy-guard-1-${target}${target.startsWith("win32") ? ".exe" : ""}`), "SHA256SUMS"];
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -20,11 +21,11 @@ for (const target of targets) {
 }
 const repository = process.env.GITHUB_REPOSITORY;
 if (!/^[\w.-]+\/[\w.-]+$/.test(repository || "")) throw Error("Missing release repository");
-const release = JSON.parse(execFileSync("gh", ["release", "view", `v${version}`, "--repo", repository, "--json", "assets,isDraft"], { encoding: "utf8" }));
+const release = JSON.parse(execFileSync("gh", ["release", "view", `v${version}`, "--repo", repository, "--json", "assets,isDraft,isPrerelease"], { encoding: "utf8" }));
 const hasRequiredReceipt = mode === "public" || mode === "receipt";
 const expected = hasRequiredReceipt ? [...names, "release-receipt.json"] : names;
 const optionalReceipt = !hasRequiredReceipt && release.assets.some(asset => asset.name === "release-receipt.json") ? 1 : 0;
-if (release.assets.length !== expected.length + optionalReceipt || expected.some(name => !release.assets.some(asset => asset.name === name)) || mode !== "draft" && release.isDraft) throw Error("GitHub release asset set or visibility differs");
+if (Boolean(release.isPrerelease) !== preview || release.assets.length !== expected.length + optionalReceipt || expected.some(name => !release.assets.some(asset => asset.name === name)) || mode !== "draft" && release.isDraft) throw Error("GitHub release asset set or visibility differs");
 const downloaded = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-release-download-")), assets = [];
 try {
   if (mode === "receipt") {

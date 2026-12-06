@@ -9,7 +9,8 @@ export function stageReleaseAssets({ directory, repository, run = execFileSync, 
   if (!path.isAbsolute(directory || "") || !/^[\w.-]+\/[\w.-]+$/.test(repository || "")) throw Error("Supply the release directory and repository");
   const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package-manifest.json"))), version = manifest.version;
   const commit = run("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  if (!/^\d+\.\d+\.\d+$/.test(version) || !/^\d+$/.test(ciRun || "") || manifest.commit !== commit || manifest.ci_run !== ciRun) throw Error("Release artifact provenance differs from the verified checkout or CI run");
+  const preview = version === "1.6.0-a";
+  if (!(preview || /^\d+\.\d+\.\d+$/.test(version)) || !/^\d+$/.test(ciRun || "") || manifest.commit !== commit || manifest.ci_run !== ciRun) throw Error("Release artifact provenance differs from the verified checkout or CI run");
   const sha = bytes => createHash("sha256").update(bytes).digest("hex"), expected = new Map();
   for (const line of fs.readFileSync(path.join(directory, "SHA256SUMS"), "utf8").trim().split("\n")) {
     const match = /^([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9._-]{0,180})$/.exec(line);
@@ -21,9 +22,12 @@ export function stageReleaseAssets({ directory, repository, run = execFileSync, 
   try { release = JSON.parse(run("gh", ["api", `repos/${repository}/releases/tags/${tag}`], { encoding: "utf8" })); }
   catch (error) {
     if (!/HTTP 404|release not found/i.test(String(error.stderr || error.message))) throw error;
-    run("gh", ["release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", `CCDX ${version}`, "--notes-file", "docs/RELEASE.md"], { stdio: "inherit" });
-    release = { draft: true, assets: [] };
+    run("gh", ["release", "create", tag, "--repo", repository, "--draft", "--verify-tag",
+      ...(preview ? ["--prerelease", "--latest=false"] : []), "--title", preview ? "CCDX 1.6.0a" : `CCDX ${version}`,
+      "--notes-file", "docs/RELEASE.md"], { stdio: "inherit" });
+    release = { draft: true, prerelease: preview, assets: [] };
   }
+  if (Boolean(release.prerelease) !== preview) throw Error("Existing release has a different release channel");
   if (!release.draft && !/^\d+$/.test(resumeRun || "")) throw Error("This release is already public. Use the original publication run's verification-only recovery; do not publish npm again.");
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-stage-check-")), missing = [];
   try {

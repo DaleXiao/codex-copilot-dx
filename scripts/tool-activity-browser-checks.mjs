@@ -94,7 +94,15 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     document.getElementById("tool-stage").dataset.style === "loader");
   assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
   assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
-    .some(entry => new URL(entry.name).pathname === "/tool-activity-robot.webp")), false);
+    .some(entry => /\/tool-activity-robot\.(?:webp|mp4)$/.test(new URL(entry.name).pathname))), false);
+  await page.evaluate(() => {
+    const context = document.getElementById("tool-canvas").getContext("2d");
+    const draw = context.drawImage;
+    context.drawImage = function (frame, ...args) {
+      if (frame instanceof HTMLVideoElement) window.__robotVideo = frame;
+      return draw.call(this, frame, ...args);
+    };
+  });
   await page.selectOption("#tool-style", "robot");
   await page.waitForFunction(() => {
     const canvas = document.getElementById("tool-canvas");
@@ -102,6 +110,14 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data.some((alpha, index) => index % 4 === 3 && alpha > 0);
   });
   assert.equal(await page.locator("#tool-stage").getAttribute("data-style"), "robot");
+  if (await page.evaluate(() => Boolean(document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"')))) {
+    await page.waitForFunction(() => window.__robotVideo?.currentTime > 0.12);
+    assert.equal(await page.evaluate(() => window.__robotVideo.videoWidth), 1600);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(() => window.__robotVideo.paused);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.waitForFunction(() => !window.__robotVideo.paused);
+  }
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
   await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);

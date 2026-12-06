@@ -3,7 +3,8 @@ const runId = process.env.CCDX_CI_RUN, repository = process.env.GITHUB_REPOSITOR
 if (!/^\d+$/.test(runId || "") || !/^[\w.-]+\/[\w.-]+$/.test(repository || "")) throw Error("Supply the complete CI run and repository");
 const api = route => JSON.parse(execFileSync("gh", ["api", `repos/${repository}/${route}`], { encoding: "utf8" }));
 const run = api(`actions/runs/${runId}`), sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-if (run.head_sha !== sha || run.event !== "push" || run.head_branch !== "main" || run.path !== ".github/workflows/ci.yml" || run.status !== "completed" || run.conclusion !== "success") throw Error("Release requires successful full CI on these exact source bytes");
+const releaseBranch = process.env.RELEASE_VERSION === "1.6.0-a" ? "codex/1.6.0a" : "main";
+if (run.head_sha !== sha || run.event !== "push" || run.head_branch !== releaseBranch || run.path !== ".github/workflows/ci.yml" || run.status !== "completed" || run.conclusion !== "success") throw Error("Release requires successful full CI on these exact source bytes");
 const jobs = api(`actions/runs/${runId}/jobs?per_page=100`);
 if (jobs.total_count !== jobs.jobs.length || jobs.jobs.some(job => job.conclusion !== "success")) throw Error("CI jobs are incomplete or did not all succeed");
 const required = ["codex-client", "privacy-native-windows",

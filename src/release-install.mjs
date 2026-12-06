@@ -14,6 +14,9 @@ export function stableVersion(tag) {
   const match = typeof tag === "string" && tag.length <= 64 && /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(tag);
   return match && match.slice(1).every(part => Number.isSafeInteger(Number(part))) ? match.slice(1).join(".") : null;
 }
+export function previewVersion(tag) {
+  return tag === "v1.6.0-a" || tag === "1.6.0-a" ? "1.6.0-a" : null;
+}
 // Use the downloader already shipped with the selected npm, rather than adding
 // a second runtime dependency or bypassing its proxy/CA/offline settings.
 export function createNpmReleaseFetch(npmCli, { env = process.env, exec = execFileSync } = {}) {
@@ -66,7 +69,7 @@ export function releaseChecksum(manifest, name) {
   if (lines.length !== 1 || !/^[a-f0-9]{64}  [\w.-]+$/.test(lines[0])) throw new Error("Release checksum is missing or invalid");
   return lines[0].slice(0, 64);
 }
-export function packageMetadata(bytes, { complete = false } = {}) {
+export function packageMetadata(bytes, { complete = false, preview = false } = {}) {
   const tar = gunzipSync(bytes, { maxOutputLength: (complete ? 256 : 64) * 1024 * 1024 });
   let metadata;
   for (let offset = 0; offset + 512 <= tar.length;) {
@@ -82,7 +85,7 @@ export function packageMetadata(bytes, { complete = false } = {}) {
     }
     offset += 512 + Math.ceil(size / 512) * 512;
   }
-  if (metadata?.name !== "codex-copilot-dx" || !stableVersion(metadata.version)) throw new Error("Release package identity is invalid");
+  if (metadata?.name !== "codex-copilot-dx" || !(preview ? previewVersion(metadata.version) : stableVersion(metadata.version))) throw new Error("Release package identity is invalid");
   return metadata;
 }
 export function runtimeReleaseTarget({ platform = process.platform, arch = process.arch } = {}) {
@@ -94,9 +97,10 @@ export function runtimeReleaseTarget({ platform = process.platform, arch = proce
 export function remoteDownloadDenied(error) {
   return error?.npmCode === "EALLOWREMOTE" || /(?:^|\n)npm (?:error|ERR!) code EALLOWREMOTE(?:\r?\n|$)/.test(String(error?.stderr || ""));
 }
-export async function downloadRelease(tag, { fetchImpl = fetch, directory, signal, complete = false, preferComplete = false, platform, arch } = {}) {
+export async function downloadRelease(tag, { fetchImpl = fetch, directory, signal, complete = false, preferComplete = false, platform, arch, preview = false } = {}) {
   const target = runtimeReleaseTarget({ platform, arch });
-  const version = stableVersion(tag);if (!version) throw new Error("A valid stable GitHub release tag is required");
+  const version = preview ? previewVersion(tag) : stableVersion(tag);
+  if (!version) throw new Error(preview ? "A valid preview GitHub release tag is required" : "A valid stable GitHub release tag is required");
   const base = `${RELEASE_BASE}/v${version}`;
   const manifest = await releaseBytes(`${base}/SHA256SUMS`, { fetchImpl, maxBytes: 65536, signal });
   let name = `codex-copilot-dx-${version}.tgz`;
@@ -109,7 +113,7 @@ export async function downloadRelease(tag, { fetchImpl = fetch, directory, signa
   const expected = releaseChecksum(manifest, name);
   const bytes = await releaseBytes(`${base}/${name}`, { fetchImpl, maxBytes: (complete ? 64 : 16) * 1024 * 1024, signal });
   if (createHash("sha256").update(bytes).digest("hex") !== expected) throw new Error("Release checksum mismatch; no installation was started");
-  const metadata = packageMetadata(bytes, { complete });
+  const metadata = packageMetadata(bytes, { complete, preview });
   if (metadata.version !== version) throw new Error("Release package version does not match its tag");
   if (complete && (metadata.ccdx_runtime?.schema !== 1 || metadata.ccdx_runtime.target !== target
     || !Array.isArray(metadata.bundleDependencies) || !["sharp", "smol-toml", "@azure/msal-node-runtime"].every(name => metadata.bundleDependencies.includes(name)))) {
@@ -208,11 +212,12 @@ export async function writePrivateLaunchers({ prefix, target }) {
 async function bootstrap() {
   const [tag, prefix, npmCli, ...flags] = process.argv.slice(2);
   const permission = flags.includes("--allow-remote"), privateRuntime = flags.includes("--private-runtime");
-  if (!stableVersion(tag) || !prefix || !path.isAbsolute(prefix) || !npmCli || !path.isAbsolute(npmCli) || flags.some(flag => !["--allow-remote", "--private-runtime"].includes(flag))) throw new Error("Use: node ccdx-install.mjs vVERSION /absolute/prefix /absolute/npm-cli.js [--allow-remote]");
+  const preview = Boolean(previewVersion(tag));
+  if (!(preview || stableVersion(tag)) || !prefix || !path.isAbsolute(prefix) || !npmCli || !path.isAbsolute(npmCli) || flags.some(flag => !["--allow-remote", "--private-runtime"].includes(flag))) throw new Error("Use: node ccdx-install.mjs vVERSION /absolute/prefix /absolute/npm-cli.js [--allow-remote]");
   const target = path.join(prefix, ...(process.platform === "win32" ? [] : ["lib"]), "node_modules", "codex-copilot-dx");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-install-"));let transaction;
   try {
-    const release = await downloadRelease(tag, { directory, fetchImpl: createNpmReleaseFetch(npmCli), preferComplete: true });
+    const release = await downloadRelease(tag, { directory, fetchImpl: createNpmReleaseFetch(npmCli), preferComplete: true, preview });
     transaction = protectInstallation({ target, prefix });
     const npmVersion = execFileSync(process.execPath, [npmCli, "--version"], { encoding: "utf8", timeout: 10000 }).trim();
     const args = [npmCli, "install", "--global", "--prefix", prefix, "--ignore-scripts", "--no-audit", "--no-fund"];

@@ -202,7 +202,12 @@
     try { localStorage.setItem(storageKey, next); } catch {}render(true);
   });
   document.addEventListener("visibilitychange", () => { if (shown()) render();refreshAnimation(); });
-  globalThis.addEventListener("pagehide", () => { cancelAnimationFrame(raf);raf = 0;root.dataset.paused = "true"; });
+  globalThis.addEventListener("pagehide", () => {
+    cancelAnimationFrame(raf);raf = 0;
+    renderers.get("robot")?.setPlaying?.(false);
+    root.dataset.paused = "true";
+  });
+  globalThis.addEventListener("pageshow", refreshAnimation);
   motion.addEventListener("change", refreshAnimation);
   new ResizeObserver(measure).observe(canvas.parentElement);
   new IntersectionObserver(entries => { visible = entries[0].isIntersecting;refreshAnimation(); }, { threshold: .05 }).observe(canvas);

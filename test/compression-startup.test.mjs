@@ -36,7 +36,7 @@ for (const mode of ["pending", "default-on", "removed", "timeout", "write-failur
         run.child.kill("SIGTERM");
         await run.done;
       }
-      await fs.rm(home, { recursive: true, force: true });
+      await fs.rm(home, { recursive: true, force: true, maxRetries: 3 });
     });
     const reservation = net.createServer();
     await new Promise(resolve => reservation.listen(0, "127.0.0.1", resolve));

@@ -61,7 +61,10 @@
 
   function animate(now) {
     raf = 0;
-    if (!shown() || motion.matches || state.style === "off" || !animating()) return;
+    if (!shown() || motion.matches || state.style === "off" || !animating()) {
+      if (rendererName() === "robot") refreshAnimation();
+      return;
+    }
     if (state.style === "random" && styleIndex < order.length - 1 && now - start >= randomIntervalMs) {
       styleIndex++;start = now;drawnTime = null;
       projectStyle();loadMachine();refreshAnimation();

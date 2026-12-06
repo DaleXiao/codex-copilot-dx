@@ -19,7 +19,7 @@ const prefix=path.join(root,'global prefix'),target=path.join(prefix,...(process
 try{
  const values=JSON.parse((await run(['pack','--ignore-scripts','--json','--pack-destination',root])).stdout),packed=(Array.isArray(values)?values:Object.values(values))[0];
  const version=JSON.parse(fs.readFileSync(path.join(repo,'package.json'))).version;
- const candidateVersion=version.replace(/\d+$/,patch=>String(Number(patch)+1));
+ const candidateVersion=version.split('-')[0].replace(/\d+$/,patch=>String(Number(patch)+1));
  await run(['install','--global','--prefix',prefix,'--ignore-scripts','--no-audit','--no-fund',path.join(root,packed.filename)]);
  if(process.platform==='win32')assert.equal(inspectWindowsCommand({packageRoot:target,repair:true}).status,'ready');
  const future=path.join(root,'future');fs.mkdirSync(future);for(const folder of ['src','bin'])fs.cpSync(path.join(repo,folder),path.join(future,folder),{recursive:true});

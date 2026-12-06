@@ -114,9 +114,10 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     await page.waitForFunction(() => window.__robotVideo?.currentTime > 0.12);
     assert.equal(await page.evaluate(() => window.__robotVideo.videoWidth), 1600);
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.waitForFunction(() => window.__robotVideo.paused);
+    await page.waitForFunction(() => document.getElementById("tool-activity").dataset.paused === "true" && window.__robotVideo.paused,
+      undefined, { polling: 50 });
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    await page.waitForFunction(() => !window.__robotVideo.paused);
+    await page.waitForFunction(() => !window.__robotVideo.paused, undefined, { polling: 50 });
   }
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");

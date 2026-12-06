@@ -79,11 +79,13 @@ export function createPrivacyDetection(model, {
   }
   async function find(texts, { signal, onPlan, onKey } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
-    const staged = new Map(), waiters = new Set(), results = [];let newBytes = 0, waitingBytes = 0;
+    let staged, waiters;
+    const results = [];let newBytes = 0, waitingBytes = 0;
     for (const text of texts) {
       const key = hash("sha256", text, "hex"), known = get(key);
       onKey?.(text, key);
-      if (known !== undefined) { results.push(Promise.resolve(known));continue; }
+      if (known !== undefined) { results.push(known);continue; }
+      staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
         entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null });
@@ -92,12 +94,12 @@ export function createPrivacyDetection(model, {
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
       waiters.add(entry);results.push(entry.promise);
     }
-    if (pendingBytes + newBytes > maxPendingBytes || flights.size + staged.size > maxPendingEntries) throw privacyFailure("busy");
-    onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters.size });
-    if (!waiters.size) {
-      const found = await Promise.all(results);
+    if (pendingBytes + newBytes > maxPendingBytes || flights.size + (staged?.size ?? 0) > maxPendingEntries) throw privacyFailure("busy");
+    onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
+    if (!waiters) {
+      if (signal) await Promise.resolve();
       if (signal?.aborted) throw signal.reason;
-      return found;
+      return results;
     }
     for (const entry of staged.values()) { flights.set(entry.key, entry);pendingBytes += entry.bytes; }
     for (const entry of waiters) {

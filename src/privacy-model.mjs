@@ -193,8 +193,11 @@ export function createPrivacyModel(options = {}) {
     if (jobs.size >= 8) throw privacyFailure("busy");
     const id = ++serial, input = JSON.stringify({ id, texts, ...(cacheWindows === false ? { cache_windows: false } : {}),
       ...(state.window_plan && onPlan ? { plan_windows: true } : {}) }) + "\n";
-    if (Buffer.byteLength(input) > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
-    if ([...jobs.values()].reduce((n, job) => n + job.bytes, Buffer.byteLength(input)) > 16 * 1024 * 1024) throw privacyFailure("busy");
+    const bytes = Buffer.byteLength(input);
+    if (bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
+    let pendingBytes = bytes;
+    for (const job of jobs.values()) pendingBytes += job.bytes;
+    if (pendingBytes > 16 * 1024 * 1024) throw privacyFailure("busy");
     return new Promise((resolve, reject) => {
       // The helper may still be executing after a waiter leaves. Keep its slot
       // and byte budget until its actual reply or deadline, never admit an
@@ -208,7 +211,7 @@ export function createPrivacyModel(options = {}) {
       };
       const finish = fn => value => { signal?.removeEventListener("abort", cancelled);workSignal?.removeEventListener("abort", cancelWork);fn(value); };
       const timer = setTimeout(() => { reject(privacyFailure("check_timeout"));fail(); }, 300000);
-      jobs.set(id, { resolve: finish(resolve), reject: finish(reject), timer, bytes: Buffer.byteLength(input), texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
+      jobs.set(id, { resolve: finish(resolve), reject: finish(reject), timer, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
       try { onSubmitted?.(); } catch { /* Submission diagnostics do not own the native job. */ }
       child.stdin.write(input, error => { if (error) fail(); });
       workSignal?.addEventListener("abort", cancelWork, { once: true });if (workSignal?.aborted) cancelWork();

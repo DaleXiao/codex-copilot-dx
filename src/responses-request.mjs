@@ -454,7 +454,7 @@ export function dropMaterializedResponseHistory(reqContext) {
   return true;
 }
 
-export function restoreMaterializedResponseHistoryForRetry(reqContext, { assertActive, historySnapshot } = {}) {
+export function restoreMaterializedResponseHistoryForRetry(reqContext, { assertActive, historySnapshot, resolveCompaction } = {}) {
   assertActive?.();
   if (!reqContext?.[RELEASED_MATERIALIZED_HISTORY] || !reqContext.historyParentId) return reqContext;
   const body = cloneJson(reqContext.body);
@@ -465,8 +465,11 @@ export function restoreMaterializedResponseHistoryForRetry(reqContext, { assertA
     copilotBoundary: false,
     historySnapshot,
     mutate: true,
+    resolveCompaction,
   });
   restored.surface = reqContext.surface;
+  restored.privacyRestore = reqContext.privacyRestore;
+  restored.protectCompactionResult = reqContext.protectCompactionResult;
   if (reqContext.routePlan) {
     restored = applyResponseHistoryRoutePlan(restored, reqContext.routePlan);
   }

@@ -1,7 +1,21 @@
-export async function closeHttpServer(server, { timeoutMs = 5000 } = {}) {
-  server?.ccdxCloseActivity?.();
+export async function closeHttpServer(server, { timeoutMs = 5000, rebind = false } = {}) {
+  const cleanup = async () => {
+    if (rebind) return;
+    try { await server?.ccdxDrainBackground?.(); }
+    finally {
+      const dispose = server?.ccdxCleanup;
+      if (dispose) {
+        delete server.ccdxCleanup;
+        dispose();
+      }
+    }
+  };
+  if (rebind) {
+    if (!server?.ccdxCleanup) throw new Error("The adapter listener does not support rebinding");
+    server.ccdxDisconnectActivityStreams();
+  } else server?.ccdxCloseActivity?.();
   if (!server?.listening) {
-    await server?.ccdxDrainBackground?.();
+    await cleanup();
     return { forced: false };
   }
 
@@ -29,5 +43,5 @@ export async function closeHttpServer(server, { timeoutMs = 5000 } = {}) {
       if (e?.code === "ERR_SERVER_NOT_RUNNING") finish(null);
       else finish(e);
     }
-  }).finally(() => server.ccdxDrainBackground?.());
+  }).finally(cleanup);
 }

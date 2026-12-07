@@ -112,7 +112,9 @@ async function selectStreamFailureRetry(reqContext, failure, usedRetryPolicies, 
     const restored = restoreMaterializedResponseHistoryForRetry(reqContext, {
       assertActive: options.assertPrepareActive,
       historySnapshot: preparation?.historySnapshot,
+      resolveCompaction: options.resolveCompaction,
     });
+    await options.importCompactionMappings?.();
     const retry = await (options.compatibility?.selectRetry || selectCopilotResponseRetryWithHistory)(restored, 400, errorText, usedRetryPolicies, {
       ...options, reserveHistory: preparation?.reserveHistory || options.reserveHistory,
     });
@@ -175,6 +177,13 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       res.writeHead(resp.status, headers);
     };
     const reader = sourceResponseReader(resp);
+    let readerClosed = false;
+    const closeReader = async () => {
+      if (readerClosed) return;
+      readerClosed = true;
+      await cancelSourceReader(reader).catch(() => {});
+      releaseSourceReader(reader);
+    };
     const streamState = {
       sourceResponse: resp,
       completed: null,
@@ -270,6 +279,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       if (retry) {
         console.warn(status("warn", retry.warning));
         try {
+          await closeReader();
           opened = await (options.compatibility?.openResponse || openCopilotResponse)(retry.reqContext, upstream, {
             ...options,
             usedRetryPolicies: retry.usedPolicies,
@@ -315,8 +325,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       return { successful: false, compacted: false };
     } finally {
       keepalive.stop();
-      await cancelSourceReader(reader).catch(() => {});
-      releaseSourceReader(reader);
+      await closeReader();
     }
   }
 }
@@ -377,7 +386,7 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
       return { successful: true, compacted: true };
     }
     if (resp.ok) {
-      const response = parseSuccessfulResponsesResult(data);
+      let response = parseSuccessfulResponsesResult(data);
       if (response.status === "failed") {
         const failure = { event: { type: "response.failed", response }, eventType: "response.failed" };
         let selected;
@@ -409,6 +418,7 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
           continue;
         }
       }
+      if (reqContext.protectCompactionResult) response = reqContext.protectCompactionResult(response);
       markToolActivity(response);
       rememberResponseHistory(reqContext, reqContext.privacyRestore?.(response) || response);
       if (!reqContext.compactionUsageRecorded) recordResponsesUsage({

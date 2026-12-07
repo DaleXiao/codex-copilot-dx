@@ -300,6 +300,15 @@ test("stream rejects an incomplete upstream response", async () => {
   assert.equal(received[0].response.candidates[0].content.parts[0].text, "partial");
 });
 
+test("a text-only turn rejects source tool calls as soon as they arrive", async () => {
+  const frame = { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "lookup" } }] } }] };
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`)); },
+  }));
+  const stream = chatStreamToAntigravity(response, new Map([["lookup", "lookup"]]), { toolsAllowed: false });
+  await assert.rejects(stream.next(), /tools were disabled/);
+});
+
 test("stream exposes upstream error details and does not invent a successful finish", async () => {
   const response = new Response('data: {"error":{"type":"rate_limit_error","message":"capacity unavailable"}}\n\n');
   await assert.rejects(async () => { for await (const _ of chatStreamToAntigravity(response, new Map())) {} }, /capacity unavailable/);

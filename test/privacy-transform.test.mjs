@@ -20,6 +20,23 @@ test("delivery counts distinct restored and unresolved placeholders without publ
   assert.equal(observations.length,2);
   delivery.release();
 });
+test("ordinary text and supported tool inputs remain scannable alongside existing placeholders and media", async () => {
+  const existing = "{{CCDX_" + "a".repeat(24) + "}}";
+  const media = "data:image/png;base64,AAAA";
+  const input = body("data: text marker " + key);
+  input.messages.push({ role: "assistant", content: [
+    { type: "server_tool_use", input: { credential: "example " + existing } },
+    { type: "mcp_tool_use", input: { query: key } },
+    { type: "tool_use", input: { image: media } },
+  ] });
+  const session = await maskPrivacyRequest(input, options);
+  const blocks = session.body.messages[1].content;
+  assert.doesNotMatch(session.body.messages[0].content, /ghp_/);
+  assert.notEqual(blocks[0].input.credential, input.messages[1].content[0].input.credential);
+  assert.notEqual(blocks[1].input.query, key);
+  assert.equal(blocks[2].input.image, media);
+  assert.deepEqual(session.restoreValue(session.body.messages), input.messages);
+});
 test("privacy masking preserves precise numeric literals in Responses function arguments", async () => {
   const numbers = '"id":9007199254740993,"negative":-9007199254740993,"decimal":0.123456789012345678901,"large":1e400,"small":1e-400,"zero":-0';
   const credential = 'a"b\\c\n中文';

@@ -11,6 +11,22 @@ test("child cascades do not share their parent's ledger aliases", () => {
   assert.deepEqual(ids({ ...root, cascade_id: "parent" }), ids(root));
 });
 
+test("reported large tool batches remain deliverable while oversized batches stay bounded", () => {
+  const batches = createAntigravityToolBatches();
+  const contents = [{ role: "user", parts: [{ text: "fixture" }] }];
+  const anchor = gatewayToolBatchAnchor({ contents });
+  const calls = ["a", "b"].map(id => ({ id, name: "write_file", args: { text: "x".repeat(47 * 1024) } }));
+  const launch = {};
+  batches.stage(launch, "scope", anchor, calls);
+  const next = batches.resume(launch, "scope", { contents: [...contents,
+    { role: "model", parts: [{ functionCall: calls[0] }] },
+    { role: "user", parts: [{ functionResponse: { name: calls[0].name, id: calls[0].id, response: { ok: true } } }] },
+  ] });
+  assert.equal(next.call.id, "b");
+  assert.throws(() => batches.stage({}, "scope", anchor, [{ ...calls[0], args: { text: "x".repeat(129 * 1024) } }]),
+    { code: "ccdx_antigravity_tool_batch_capacity" });
+});
+
 test("pending calls stay inside their authenticated launch and conversation", () => {
   const batches = createAntigravityToolBatches(), launch = {}, otherLaunch = {};
   const initial = { contents: [{ role: "user", parts: [{ text: "fixture" }] }] };

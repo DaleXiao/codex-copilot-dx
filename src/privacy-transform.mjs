@@ -7,6 +7,8 @@ export { validatePrivacyFindings };
 import { markRequestObservation, markResponseTerminal } from "./stream-performance.mjs";
 
 const TOKEN_START = "{{CCDX_", tokenPattern = /\{\{CCDX_[a-f0-9]{24}\}\}/g;
+const wholeTokenPattern = /^\{\{CCDX_[a-f0-9]{24}\}\}$/;
+const embeddedMedia = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,\s]+)*;base64,[a-z0-9+/]+={0,2}$/i;
 const SESSION_MAPPINGS = Symbol("privacy-session-mappings");
 export const privacySessionMappings = session => [...(session?.[SESSION_MAPPINGS] || [])];
 
@@ -58,7 +60,10 @@ function leaves(value, add, inArguments = false) {
 }
 function requestTexts(body, protocol) {
   const items = [], nested = [];
-  const add = (parent, key, text) => { if (text && !text.startsWith("data:")) items.push({ parent, key, text, secret: secretKeyPattern.test(String(key)) }); };
+  const add = (parent, key, text) => {
+    if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
+      items.push({ parent, key, text, secret: secretKeyPattern.test(String(key)) });
+  };
   const text = (parent, key) => { if (typeof parent?.[key] === "string") add(parent, key, parent[key]);else if (Array.isArray(parent?.[key])) for (const block of parent[key]) if (["text", "input_text", "output_text"].includes(block?.type)) add(block, "text", block.text); };
   const args = (parent, key) => {
     if (typeof parent[key] === "string") {
@@ -87,7 +92,7 @@ function requestTexts(body, protocol) {
       text(message, "content");
       for (const call of message.tool_calls || []) if (call?.function?.arguments) args(call.function, "arguments");
       if (Array.isArray(message.content)) for (const block of message.content) {
-        if (block?.type === "tool_use") args(block, "input");
+        if (["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type)) args(block, "input");
         if (block?.type === "tool_result") text(block, "content");
       }
     }
@@ -214,8 +219,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     for (const span of spans) {
       if (span.start < end) continue;
       const value = item.text.slice(span.start, span.end);
-      if (!value || tokenPattern.test(value)) { tokenPattern.lastIndex = 0;continue; }
-      tokenPattern.lastIndex = 0;
+      if (!value || wholeTokenPattern.test(value)) continue;
       const token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
       if (!values.has(token)) { total.bytes += Buffer.byteLength(value);if (values.size >= 8192 || total.bytes > 4 * 1024 * 1024) throw privacyFailure("mapping_limit");values.set(token, value); }
       output += item.text.slice(end, span.start) + token;end = span.end;total.count++;kinds[span.kind] = (kinds[span.kind] || 0) + 1;
@@ -321,7 +325,7 @@ export function protectPrivacyResponse(res, session, { onFailure, onComplete } =
     if (value !== undefined && value !== null) res.write(value, typeof encoding === "string" ? encoding : undefined);
     let output;
     if (mode === "stream") { try { output = stream.finish(); }catch (error) { failed(error);throw error; } }
-    else if (parts.length) { const text = Buffer.concat(parts).toString("utf8");try { output = JSON.stringify(session.restoreValue(JSON.parse(text))); }catch { output = session.restoreText(text); }parts = []; }
+    else if (parts.length) { const text = Buffer.concat(parts).toString("utf8");try { output = JSON.stringify(session.restoreValue(possibleLossyNumber.test(text) ? parseToolArguments(text) : JSON.parse(text))); }catch { output = session.restoreText(text); }parts = []; }
     return end(output || undefined, typeof encoding === "function" ? encoding : callback);
   };
   res.once("finish", () => {

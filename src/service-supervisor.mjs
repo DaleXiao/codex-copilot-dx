@@ -84,11 +84,12 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
     try { await worker.stop();current.cleanup(); } catch { retired = { worker, current };next.notice?.('old_runtime_cleanup_pending'); }
     transfer=null;return {worker:next,current:candidate,version:candidate.version,retired};
   }catch(error){
-    await next?.stop();
     let failure=error;
+    try { await next?.stop(); } catch { failure=new Error('candidate_stop_failed',{cause:failure}); }
     try{transaction?.rollback();}catch{failure=new Error('installation_restore_failed');}
     if(!stopped()){
-      await worker.call('resume').catch(()=>{});
+      try { await worker.call('resume'); }
+      catch { failure=new Error('service_resume_failed',{cause:failure});worker.notice?.('service_resume_failed'); }
     }
     candidate.cleanup();failure.restoredWorker=worker;throw failure;
   } finally { signal?.removeEventListener('abort',abort); }

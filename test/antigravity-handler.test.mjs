@@ -491,7 +491,7 @@ test("headers received before the deadline start a bounded delivery window for a
     const replyBody=reattach?sse("reply retained").body:new ReadableStream({cancel(){cancelled=true;}});
     source.resolve(new Response(replyBody));
     await new Promise(setImmediate);
-    t.mock.timers.tick(13_000);
+    t.mock.timers.tick(58_000);
     assert.equal(signal.aborted,false);
     if(!reattach){
       t.mock.timers.tick(2_000);
@@ -501,6 +501,7 @@ test("headers received before the deadline start a bounded delivery window for a
     const reply=await invoke(f.handler,request,{gateway}).done;
     assert.equal(reply.status,reattach?200:504,reply.text);
     assert.match(reply.text,reattach?/reply retained/:/could not confirm delivery/);
+    assert.equal(reply.res.headers["x-should-retry"],reattach?undefined:"false");
     assert.equal(calls,1);
     await original.done;
   }
@@ -622,15 +623,15 @@ test("a late retry after a detached 429 preserves the original deadline and surv
   old.res.destroyed=true;old.res.emit("close");
   source.resolve(new Response(null,{status:429,headers:{"Retry-After":"198"}}));
   await new Promise(setImmediate);
-  t.mock.timers.tick(16000);
+  t.mock.timers.tick(61000);
   await old.done;
   store.close();store=createAntigravityContinuationStore({home,env:{}});handler=open();
   const renewed={...gateway,launch:{}};
   const retry=await invoke(handler,request,{gateway:renewed}).done;
   assert.equal(retry.status,429,retry.text);
-  assert.equal(Number(retry.res.headers["Retry-After"]),182);
+  assert.equal(Number(retry.res.headers["Retry-After"]),137);
   assert.equal(calls,1);
-  t.mock.timers.tick(183000);
+  t.mock.timers.tick(138000);
   const reply=await invoke(handler,request,{gateway:renewed}).done;
   assert.equal(reply.status,200,reply.text);
   assert.match(reply.text,/cooldown ended/);
@@ -921,7 +922,7 @@ test("a detached definitive refusal releases its body and is reported once after
   reply.resolve(new Response(new ReadableStream({cancel(){cancelled=true;}}),{status:403}));
   await new Promise(setImmediate);
   assert.equal(cancelled,true);
-  t.mock.timers.tick(16000);
+  t.mock.timers.tick(61000);
   await original.done;
   store.close();store=createAntigravityContinuationStore({home,env:{}});
   const handler=open(),renewed={...gateway,launch:{}};
@@ -971,7 +972,7 @@ test("a detached HTTP refusal remains available when the same credential becomes
   original.res.destroyed=true;original.res.emit("close");
   reply.resolve(new Response(null,{status:403}));
   await new Promise(setImmediate);
-  t.mock.timers.tick(16000);
+  t.mock.timers.tick(61000);
   await original.done;
   identity={owner:"account",previousOwner:"credential"};
   const cached=await invoke(handler,request,{gateway}).done;
@@ -2146,4 +2147,117 @@ test("a structured SSE rate rejection records safe upstream evidence without rep
   const result=await runWithRequestContext({onHttpError:value=>observed.push(value)},()=>invoke(f.handler,body()).done);
   assert.equal(result.status,200);assert.equal(calls,1);assert.match(result.text,/partial/);assert.doesNotMatch(result.text,/private fixture text|finishReason/);
   assert.equal(observed[0].origin,"upstream_event");assert.equal(observed[0].upstream_code,"rate_limit_exceeded");assert.equal(observed[0].headers.get("retry-after"),"5");
+});
+
+test("detaching between writeHead and flushHeaders does not crash a streaming gateway flight", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-flush-detach-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close();fs.rmSync(home, { recursive: true, force: true }); });
+  const started = Promise.withResolvers(), source = Promise.withResolvers();
+  let calls = 0;
+  const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    client: { async chatCompletions(_body, options) {
+      options.onUpstreamStart();calls++;started.resolve();return source.promise;
+    } } });
+  const gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const request = { sessionId: "flush-detach", contents: [{ role: "user", parts: [{ text: "fixture" }] }] };
+  const original = invoke(f.handler, request, { gateway });
+  const writeHead = original.res.writeHead.bind(original.res);
+  original.res.writeHead = (...args) => {
+    writeHead(...args);
+    original.res.destroyed = true;
+    original.res.emit("close");
+  };
+  await started.promise;
+  source.resolve(sse("survived flushHeaders detach"));
+  await new Promise(setImmediate);
+  const retry = await invoke(f.handler, request, { gateway }).done;
+  assert.equal(retry.status, 200, retry.text);
+  assert.match(retry.text, /survived flushHeaders detach/);
+  assert.equal(calls, 1);
+  await original.done;
+});
+
+test("Chat gateway streaming with privacy placeholders restores split text once and keeps OpenAI SSE framing", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-chat-privacy-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close();fs.rmSync(home, { recursive: true, force: true }); });
+  const placeholder = "{{CCDX_0123456789abcdef01234567}}";
+  const secret = "restored-secret";
+  const restore = value => typeof value === "string" ? value.replaceAll(placeholder, secret) : value;
+  const restoreDeep = value => Array.isArray(value) ? value.map(restoreDeep)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, restoreDeep(v)]))
+    : restore(value);
+  const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    privacy: { async prepareSession(input) {
+      return { body: input, count: 1, restoreText: restore, restoreValue: restoreDeep, restoreToolValue: restoreDeep, release() {} };
+    } },
+    client: { async chatCompletions(_body, options) {
+      options.onUpstreamStart();
+      const frames = [
+        { id: "chatcmpl-privacy", choices: [{ delta: { content: "Hi " + placeholder.slice(0, 12) } }] },
+        { id: "chatcmpl-privacy", choices: [{ delta: { content: placeholder.slice(12) + "!" } }] },
+        { id: "chatcmpl-privacy", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", type: "function",
+          function: { name: "lookup", arguments: JSON.stringify({ token: placeholder }) } }] }, finish_reason: "tool_calls" }] },
+      ];
+      return new Response(frames.map(frame => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+    } } });
+  const gateway = { launch: {}, method: "chat-completions" };
+  const request = { model: alias, stream: true,
+    messages: [{ role: "system", content: "fixture" }, { role: "user", content: "<USER_REQUEST>hello</USER_REQUEST>" }],
+    tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: { token: { type: "string" } } } } }] };
+  const result = await invoke(f.handler, request, { gateway }).done;
+  assert.equal(result.status, 200, result.text);
+  const payloads = result.text.split("\n\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+    .map(line => JSON.parse(line.slice(6)));
+  assert.ok(payloads.every(frame => !Object.hasOwn(frame, "candidates")), "no Gemini frames leak into OpenAI SSE");
+  const text = payloads.map(frame => frame.choices?.[0]?.delta?.content || "").join("");
+  assert.equal(text, "Hi restored-secret!");
+  const toolCall = payloads.flatMap(frame => frame.choices?.[0]?.delta?.tool_calls || [])[0];
+  assert.equal(toolCall?.function?.name, "lookup");
+  assert.deepEqual(JSON.parse(toolCall.function.arguments), { token: secret });
+});
+
+test("detached Chat tool-only and GenAI thought-only terminals require a recipient before committing continuation", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-terminal-detach-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close();fs.rmSync(home, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+
+  for (const mode of ["chat-tools", "genai-thought-only"]) {
+    const started = Promise.withResolvers();
+    let calls = 0, controller;
+    const f = fixture({ continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+      client: { async chatCompletions(_body, options) {
+        options.onUpstreamStart();calls++;started.resolve();
+        return new Response(new ReadableStream({ start(c) { controller = c; } }),
+          { headers: { "content-type": "text/event-stream" } });
+      } } });
+    const gateway = mode === "chat-tools"
+      ? { launch: {}, method: "chat-completions" }
+      : { model: alias, launch: {}, method: "streamGenerateContent" };
+    const request = mode === "chat-tools"
+      ? { model: alias, stream: true,
+        messages: [{ role: "system", content: "fixture" }, { role: "user", content: "<USER_REQUEST>detached tool</USER_REQUEST>" }],
+        tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] }
+      : { sessionId: "detached-thought-only", contents: [{ role: "user", parts: [{ text: "fixture" }] }] };
+    const original = invoke(f.handler, request, { gateway });
+    const headersFlushed = new Promise(resolve => original.res.once("headers-flushed", resolve));
+    await started.promise;
+    await headersFlushed;
+    original.res.destroyed = true;original.res.emit("close");
+    const payload = mode === "chat-tools"
+      ? 'data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+      : 'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+    controller.enqueue(Buffer.from(payload));
+    controller.close();
+    await new Promise(setImmediate);
+    t.mock.timers.tick(61_000);
+    await original.done;
+    const retry = await invoke(f.handler, request, { gateway }).done;
+    assert.equal(retry.status, 504, `${mode}: ${retry.text}`);
+    assert.match(retry.text, /could not confirm delivery/, mode);
+    assert.equal(calls, 1, mode);
+  }
 });

@@ -333,6 +333,8 @@ export function createResponsesHandler(options) {
           releaseRequest: releaseUpstreamPayload,
           responseFailures,
           restorePlaintextHistory,
+          resolveCompaction: compactionContext?.resolve,
+          importCompactionMappings: compactionContext?.importMappings,
           reserveHistory: releaseRequest.reserveResponseHistory,
           streamIdleTimeoutMs,
           keepaliveIntervalMs,

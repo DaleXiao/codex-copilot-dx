@@ -74,6 +74,7 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
+        onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },
       signal }); }

@@ -79,6 +79,20 @@ test("retired image route cannot block the following inference or management req
   }
 });
 
+test("health accepts configured clients and rejects foreign Host values from the local listener", async () => {
+  for (const [host, remoteAddress, expected] of [
+    ["127.0.0.1:2026", "127.0.0.1", 200],
+    ["foreign.invalid", "127.0.0.1", 403],
+    ["192.168.2.1:2026", "192.168.2.2", 200],
+  ]) {
+    const req = Object.assign(Readable.from([]), {
+      url: "/_ccdx/health", method: "GET", headers: { host }, socket: { remoteAddress },
+    });
+    const result = await invokeAdapterRequest({}, req);
+    assert.equal(result.status, expected);
+  }
+});
+
 test("inference rejects browser origins before reading bodies while native and LAN clients remain usable", async () => {
   for (const url of ["/v1/responses", "/v1/responses/compact"]) {
     for (const origin of ["https://untrusted.invalid", "null", "http://127.0.0.1:2026", ""]) {

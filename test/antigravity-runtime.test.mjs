@@ -1476,3 +1476,125 @@ test("explicit reasoning families group the API and TUI choices without replacin
   assert.deepEqual(state.model_groups.map(row => row.id), ["gemini-4-carbon", "gemini-4-carbon-preview", "gemini-4-independent-high"]);
   assert.deepEqual(state.model_groups[0].efforts.map(row => [row.effort, row.selected]), [["low", false], ["high", true]]);
 });
+
+test("detached gateway flights retain post-detach lifecycle and link 504 failures to the original request", async t => {
+  const f = fixture(t);
+  const model = "ccdx-copilot-gemini-4-carbon-high";
+  await f.runtime.action({ action: "enable", accept_background_copilot: true });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
+  const { EventEmitter } = await import("node:events");
+  const owned = new WeakSet();
+  let dispatch, started, source;
+  const handler = f.createHandler({
+    env: {}, dashboardOptions: { home: f.home }, codexModelRegistry: { models: catalog },
+    antigravityOptions: {
+      readToken: () => "synthetic-detached-observability",
+      applicationControl: {
+        snapshot: () => ({}),
+        check: async () => {},
+        openStandaloneAntigravity: async prepare => { await prepare({ version: "2.37.0" });return { status: "opened" }; },
+      },
+      startGateway: async ({ handle, protocol }) => {
+        dispatch = handle;
+        return {
+          protocol,
+          environment: { AGY_LLM_GATEWAY_URL: "https://127.0.0.1:4444" },
+          owns: req => owned.has(req),
+          active: () => true,
+          observe() {},
+          snapshot: () => ({ active: true, protocol }),
+          close() {},
+        };
+      },
+    },
+    codexClient: {
+      async chatCompletions(_body, options) {
+        await options.onUpstreamStart();
+        started.resolve();
+        return source.promise;
+      },
+    },
+  });
+  const openReq = Readable.from([JSON.stringify({ action: "gateway-open" })]);
+  Object.assign(openReq, { method: "POST", url: "/_ccdx/ui/gemini", socket: { remoteAddress: "127.0.0.1" },
+    headers: { host: "127.0.0.1:2026", origin: "http://127.0.0.1:2026", "content-type": "application/json", "x-ccdx-dashboard": "1" } });
+  const openRes = await invokeAdapterRequest({}, openReq, handler);
+  assert.equal(openRes.status, 200, openRes.text);
+
+  const callGateway = payload => {
+    const req = Readable.from([JSON.stringify(payload)]);
+    Object.assign(req, { method: "POST", url: `/antigravity/gateway/v1beta/models/${model}:streamGenerateContent`,
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
+    owned.add(req);
+    const res = new EventEmitter();
+    res.destroyed = false;res.writableEnded = false;res.writableFinished = false;res.headersSent = false;
+    res.statusCode = 200;res.headers = {};
+    const chunks = [];
+    res.setHeader = (name, value) => { res.headers[name] = value; };
+    res.writeHead = (code, hdrs = {}) => { res.statusCode = code;res.headers = { ...res.headers, ...hdrs };res.headersSent = true;return res; };
+    res.flushHeaders = () => { res.headersSent = true; };
+    res.write = chunk => { chunks.push(Buffer.from(chunk));return true; };
+    res.end = chunk => {
+      if (chunk !== undefined) chunks.push(Buffer.from(chunk));
+      res.writableEnded = true;res.writableFinished = true;res.emit("finish");return res;
+    };
+    const done = Promise.resolve(dispatch(req, res)).then(() => ({
+      status: res.statusCode,
+      headers: res.headers,
+      requestId: res.headers["X-Request-Id"],
+      text: Buffer.concat(chunks).toString("utf8"),
+    }));
+    return { req, res, done };
+  };
+
+  // Case 1: detached flight reattaches -> original completes with full timings; retry keeps resolved model and link.
+  started = Promise.withResolvers();source = Promise.withResolvers();
+  const turn1 = { sessionId: "obs-reattach", contents: [{ role: "user", parts: [{ text: "fixture" }] }] };
+  const first = callGateway(turn1);
+  await started.promise;
+  first.res.destroyed = true;first.res.emit("close");
+  await new Promise(setImmediate);
+  assert.equal(handler.snapshot().stream_performance.recent_requests.some(row => row.request_id === first.res.headers["X-Request-Id"]), false,
+    "detached flight must not freeze as cancelled while still waiting for upstream");
+  const retry = callGateway(turn1);
+  for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+  source.resolve(new Response('data: {"choices":[{"delta":{"content":"reattached ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { headers: { "content-type": "text/event-stream" } }));
+  const [firstResult, retryResult] = await Promise.all([first.done, retry.done]);
+  assert.equal(retryResult.status, 200, retryResult.text);
+  assert.match(retryResult.text, /reattached ok/);
+  const recent1 = handler.snapshot().stream_performance.recent_requests;
+  const firstRecord = recent1.find(row => row.request_id === firstResult.requestId);
+  const retryRecord = recent1.find(row => row.request_id === retryResult.requestId);
+  assert.equal(firstRecord?.outcome, "completed");
+  assert.notEqual(firstRecord?.timings_ms?.upstream_headers, null);
+  assert.notEqual(firstRecord?.timings_ms?.first_output, null);
+  assert.equal(retryRecord?.model, "gemini-4-carbon");
+  assert.equal(retryRecord?.context?.reconnect_request_id, firstResult.requestId);
+
+  // Case 2: detached flight expires delivery window -> original retains upstream_headers + delivery_cancelled without 499 http_error;
+  // subsequent 504 retry retains reconnect_request_id and resolved model in http_errors.
+  started = Promise.withResolvers();source = Promise.withResolvers();
+  const turn2 = { sessionId: "obs-expired", contents: [{ role: "user", parts: [{ text: "fixture" }] }] };
+  const expired = callGateway(turn2);
+  await started.promise;
+  expired.res.destroyed = true;expired.res.emit("close");
+  source.resolve(new Response(new ReadableStream({}), { headers: { "content-type": "text/event-stream" } }));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(61_000);
+  const expiredResult = await expired.done;
+  const afterExpiry = handler.snapshot();
+  const expiredRecord = afterExpiry.stream_performance.recent_requests.find(row => row.request_id === expiredResult.requestId);
+  assert.equal(expiredRecord?.outcome, "cancelled");
+  assert.equal(expiredRecord?.context?.delivery_cancelled, 1);
+  assert.notEqual(expiredRecord?.timings_ms?.upstream_headers, null);
+  assert.equal(afterExpiry.http_errors.recent.some(row => row.request_id === expiredResult.requestId), false);
+
+  const failedRetry = await callGateway(turn2).done;
+  assert.equal(failedRetry.status, 504, failedRetry.text);
+  const httpFailure = handler.snapshot().http_errors.recent.find(row => row.request_id === failedRetry.requestId);
+  assert.equal(httpFailure?.code, "ccdx_antigravity_continuation_reply_not_delivered");
+  assert.equal(httpFailure?.model, "gemini-4-carbon");
+  assert.equal(httpFailure?.reconnect_request_id, expiredResult.requestId);
+});

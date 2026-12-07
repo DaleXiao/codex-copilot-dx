@@ -1,4 +1,4 @@
-import { chatFunctionPart, parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
+import { antigravityProtocolNumber, chatFunctionPart, parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { httpError } from "./http-errors.mjs";
 import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
 
@@ -21,7 +21,7 @@ function contentParts(content) {
 
 export function antigravityChatRequest(body) {
   if (!object(body) || typeof body.model !== "string" || !Array.isArray(body.messages) || !body.messages.length
-    || body.n !== undefined && body.n !== 1 || body.stream !== undefined && typeof body.stream !== "boolean") throw invalid();
+    || body.n !== undefined && antigravityProtocolNumber(body.n) !== 1 || body.stream !== undefined && typeof body.stream !== "boolean") throw invalid();
   const contents = [], names = new Map(), groups = [];
   let anchor;
   for (const message of body.messages) {

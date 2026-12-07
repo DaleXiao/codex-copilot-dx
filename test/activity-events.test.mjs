@@ -92,3 +92,34 @@ test('real HTTP SSE excludes itself from work, rejects foreign origins, resyncs 
   assert.equal(resumed.providers.claude.requests.performance.recent_requests[0].request_id,'background-task');assert.equal(fullReads,0);
   const ended=await closeHttpServer(server,{timeoutMs:1000});assert.equal(ended.forced,false);again.close();
 });
+
+test('a temporary listener release disconnects SSE without disposing the adapter', { timeout: 5000 }, async t => {
+  let disposed = 0;
+  const server = await startAdapter(0, '127.0.0.1', {
+    log: () => {}, rebindable: true,
+    dashboardOptions: { accountTools: { snapshot: () => ({}), dispose() { disposed++; } } },
+  });
+  t.after(() => closeHttpServer(server));
+  const port = server.address().port, url = `http://127.0.0.1:${port}/_ccdx/activity`;
+  const updates = [];
+  const unsubscribe = server.ccdxSubscribeActivity(value => updates.push(value));
+  t.after(unsubscribe);
+  const account = await fetch(`http://127.0.0.1:${port}/_ccdx/ui/account`, { headers: { 'x-ccdx-dashboard': '1' } });
+  assert.equal(account.status, 200);
+  await account.text();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const stream = await openStream(url);
+    assert.equal(stream.status, 200);
+    assert.equal((await nextEvent(stream.reader)).model_activity.active, 0);
+    assert.deepEqual(await closeHttpServer(server, { rebind: true }), { forced: false });
+    assert.equal((await stream.reader.read()).done, true);
+    assert.equal(disposed, 0);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => { server.off('error', reject);resolve(); });
+    });
+  }
+  assert.ok(updates.length > 0);
+  await closeHttpServer(server);
+  assert.equal(disposed, 1);
+});

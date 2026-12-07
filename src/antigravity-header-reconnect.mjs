@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
 import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
 
-const replyDeliveryWindowMs = 15_000;
+const replyDeliveryWindowMs = 60_000;
 const transportFields = new Set(["requestId", "request_id", "traceId", "trace_id", "sessionId"]);
 
 export function antigravityReconnectKey(owner, profile, scope, model, input) {
@@ -62,8 +62,8 @@ export function createAntigravityHeaderReconnect() {
           const value = target[property];
           return typeof value === "function" ? value.bind(target) : value;
         }
-        if (!response && (property === "destroyed" || property === "headersSent" || property === "writableEnded")) return false;
-        if (!response && (property === "end" || property === "writeHead" || property === "setHeader")) return () => {};
+        if (!response && (property === "destroyed" || property === "headersSent" || property === "writableEnded" || property === "writableFinished")) return false;
+        if (!response && (property === "end" || property === "writeHead" || property === "setHeader" || property === "flushHeaders")) return () => {};
         const value = response?.[property];
         return typeof value === "function" ? value.bind(response) : value;
       },
@@ -121,6 +121,7 @@ export function createAntigravityHeaderReconnect() {
       saveHeaders(status, values) {
         if (phase === "output") headers = [status, values];
       },
+      clearSavedHeaders() { headers = null; },
       async deliver(signal, waitForFirstFrame = false) {
         if (!attachable()) return phase !== "closed";
         // The source request already has a deadline. Once a response is
@@ -171,9 +172,10 @@ export function createAntigravityHeaderReconnect() {
   };
 }
 
-export function antigravityReconnectBusy() {
+export function antigravityReconnectBusy(requestId) {
   const error = httpError("This Antigravity request is still waiting for its upstream response.", 503);
   error.code = "ccdx_antigravity_reconnect_busy";
   error.retryAfterMs = 1000;
+  if (requestId) error.reconnectRequestId = requestId;
   return error;
 }

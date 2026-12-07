@@ -32,6 +32,7 @@ export function createPrivacyDetection(model, {
   }
   function finish(entry, found, error) {
     if (entry.done) return;
+    if (entry.wait) entry.wait.finishedAt = performance.now();
     entry.done = true;entry.text = null;entry.batch = null;entry.plans.clear();
     if (flights.get(entry.key) === entry) { flights.delete(entry.key);pendingBytes -= entry.bytes; }
     if (error) entry.reject(error);else entry.resolve(found);
@@ -47,6 +48,7 @@ export function createPrivacyDetection(model, {
         if (!entry.waiters) { stats.skipped_texts++;finish(entry, null, privacyFailure("cancelled"));turn.at++;continue; }
         if (batch.length && bytes + entry.bytes > batchBytes) break;
         batch.push(entry);bytes += entry.bytes;entry.submitted = true;entry.batch = lease;turn.at++;
+        if (entry.wait) entry.wait.startedAt = performance.now();
       }
       if (batch.length) {
         let submitted = false;
@@ -68,7 +70,9 @@ export function createPrivacyDetection(model, {
         // A new waiter that joined a canceling native job resumes only after
         // physical acknowledgement; completed native windows remain reusable.
         if (!closed && error.code === "ccdx_privacy_cancelled" && entry.waiters > 0) {
-          entry.submitted = false;entry.batch = null;turn.entries.push(entry);
+          entry.submitted = false;entry.batch = null;
+          if (entry.wait) entry.wait.startedAt = null;
+          turn.entries.push(entry);
         } else finish(entry, null, error);
       }
     } finally {
@@ -77,7 +81,7 @@ export function createPrivacyDetection(model, {
       if (!closed && turns.length) setImmediate(() => { for (let worker = running; worker < maxConcurrent && turns.length; worker++) void pump(); });
     }
   }
-  async function find(texts, { signal, createSignal, onPlan, onKey } = {}) {
+  async function find(texts, { signal, createSignal, onPlan, onKey, onWait } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     let staged, waiters;
     const results = [];let newBytes = 0, waitingBytes = 0;
@@ -88,7 +92,7 @@ export function createPrivacyDetection(model, {
       staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
-        entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null });
+        entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -103,9 +107,11 @@ export function createPrivacyDetection(model, {
       return results;
     }
     for (const entry of staged.values()) { flights.set(entry.key, entry);pendingBytes += entry.bytes; }
+    const startedAt = onWait && performance.now();
     for (const entry of waiters) {
       entry.waiters++;
       if (onPlan) { entry.plans.add(onPlan);if (entry.nativePlan) onPlan(entry.nativePlan); }
+      if (onWait && !entry.wait) entry.wait = { startedAt: entry.submitted ? startedAt : null, finishedAt: null };
     }
     const work = Promise.all(results);
     if (staged.size) { turns.push({ entries: [...staged.values()], at: 0 });void pump(); }
@@ -114,11 +120,20 @@ export function createPrivacyDetection(model, {
     try { return await (signal ? Promise.race([work, aborted]) : work); }
     finally {
       signal?.removeEventListener("abort", listener);
+      let queueMs = 0, engineMs = 0;
+      const now = onWait && performance.now();
       for (const entry of waiters) {
+        if (onWait) {
+          const finished = entry.wait.finishedAt ?? now;
+          const started = Math.max(startedAt, entry.wait.startedAt ?? finished);
+          queueMs = Math.max(queueMs, started - startedAt);
+          engineMs = Math.max(engineMs, finished - started);
+        }
         if (onPlan) entry.plans.delete(onPlan);
         entry.waiters--;const lease = entry.batch;
         if (lease && lease.entries.every(item => !item.waiters)) lease.controller.abort(privacyFailure("cancelled"));
       }
+      onWait?.({ queueMs: Math.round(queueMs), engineMs: Math.round(engineMs) });
     }
   }
   function cancelQueued() {

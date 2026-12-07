@@ -39,7 +39,7 @@ export function parseAntigravityJSON(text) {
     ? JSON.rawJSON(context.source) : value);
 }
 
-const generationNumber = value => JSON.isRawJSON(value) ? Number(value.rawJSON) : value;
+export const antigravityProtocolNumber = value => JSON.isRawJSON(value) ? Number(value.rawJSON) : value;
 
 function schemaForChat(schema) {
   if (!object(schema)) throw invalid("Invalid Gemini function schema");
@@ -193,14 +193,14 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
   if (!object(generation)) throw invalid("Invalid Gemini generation configuration");
   const supported = new Set(["maxOutputTokens", "temperature", "topP", "stopSequences", "thinkingConfig", "candidateCount"]);
   const { candidateCount, thinkingConfig } = generation;
-  const maxTokens = generationNumber(generation.maxOutputTokens);
-  const temperature = generationNumber(generation.temperature);
-  const topP = generationNumber(generation.topP);
-  if (Object.keys(generation).some(key => !supported.has(key)) || candidateCount !== undefined && generationNumber(candidateCount) !== 1
+  const maxTokens = antigravityProtocolNumber(generation.maxOutputTokens);
+  const temperature = antigravityProtocolNumber(generation.temperature);
+  const topP = antigravityProtocolNumber(generation.topP);
+  if (Object.keys(generation).some(key => !supported.has(key)) || candidateCount !== undefined && antigravityProtocolNumber(candidateCount) !== 1
     || maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 0)
     || temperature !== undefined && !Number.isFinite(temperature) || topP !== undefined && !Number.isFinite(topP))
     throw invalid("Unsupported Gemini generation configuration");
-  const budget = generationNumber(thinkingConfig?.thinkingBudget);
+  const budget = antigravityProtocolNumber(thinkingConfig?.thinkingBudget);
   if (thinkingConfig && (!object(thinkingConfig)
     || Object.keys(thinkingConfig).some(key => !["includeThoughts", "thinkingBudget", "thinkingLevel"].includes(key))
     || budget !== undefined && (!Number.isSafeInteger(budget) || budget < -1 || !effort && ![0, -1].includes(budget))))
@@ -298,7 +298,7 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
     ...geminiUsage(usage) };
 }
 
-export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress, onFrame, onFinish } = {}) {
+export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress, onFrame, onFinish, toolsAllowed = originalNames.size > 0 } = {}) {
   if (!response?.body) throw invalid("Upstream Chat stream has no body", 502);
   const calls = new Map(), guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
   const frame = async function* (raw) {
@@ -346,6 +346,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     }
     if (delta.function_call) throw invalid("Unsupported upstream Chat function call", 502);
     if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) throw invalid("Invalid upstream Chat tool calls", 502);
+    if (!toolsAllowed && delta.tool_calls?.length) throw invalid("The source streamed a tool call when tools were disabled", 502);
     let toolProgress = false;
     for (const call of delta.tool_calls || []) {
       if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 255) throw invalid("Invalid upstream Chat tool index", 502);
@@ -361,7 +362,11 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
         if (typeof call.function.name !== "string") throw invalid("Invalid upstream Chat tool name", 502);
         const name = call.function.name, duplicate = name === state.function.name && originalNames.has(name)
           && ![...originalNames.keys()].some(declared => declared.startsWith(state.function.name + name));
-        if (!duplicate) { state.function.name += name;toolProgress = true; }
+        if (!duplicate) {
+          state.function.name += name;toolProgress = true;
+          if (!originalNames.has(state.function.name) && ![...originalNames.keys()].some(declared => declared.startsWith(state.function.name)))
+            throw invalid("The source streamed an undeclared tool call", 502);
+        }
       }
       if (call.function?.arguments) {
         if (typeof call.function.arguments !== "string") throw invalid("Invalid upstream Chat tool arguments", 502);

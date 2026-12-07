@@ -72,9 +72,14 @@ export async function createServiceWorker({ processObj = process } = {}) {
       else if (message.action === 'quiesce') {
         if (handlers.inspect().busy) throw new Error('service_busy');
         draining = true;
-        const state = await handlers.exportState();
-        if (state.history.bytes + state.optional.bytes + (state.providers?.bytes || 0) > HANDOFF_MAX_BYTES || serialize(state).byteLength > HANDOFF_MAX_BYTES) { draining = false;throw new Error('state_too_large'); }
-        value = { ...handlers.inspect(), state };
+        try {
+          const state = await handlers.exportState();
+          if (state.history.bytes + state.optional.bytes + (state.providers?.bytes || 0) > HANDOFF_MAX_BYTES || serialize(state).byteLength > HANDOFF_MAX_BYTES) throw new Error('state_too_large');
+          value = { ...handlers.inspect(), state };
+        } catch (error) {
+          draining = false;
+          throw error;
+        }
       } else throw new Error('unknown_action');
       processObj.send({ type: 'ccdx:reply', id: message.id, value });
     } catch (error) {

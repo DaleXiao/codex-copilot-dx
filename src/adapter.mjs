@@ -311,7 +311,7 @@ export function createAdapterHandler(options = {}) {
       catch (error) { return sendJsonError(res, error, error.statusCode || 502); }
       finally { req.url = original; }
     }
-    if (["/v1/responses", "/v1/responses/compact", "/v1/models"].includes(pathname)
+    if (["/v1/responses", "/v1/responses/compact", "/v1/models", ADAPTER_HEALTH_PATH].includes(pathname)
       && isLoopbackAddress(req.socket?.remoteAddress) && !isLoopbackHostHeader(req.headers?.host)) {
       sendJsonError(res, httpError("Invalid local gateway host", 403), 403);
       return;
@@ -336,16 +336,18 @@ export function createAdapterHandler(options = {}) {
       try { target = options.providerRuntime.current(req); }
       catch (error) { sendJsonError(res, error, 503);return; }
       const context = currentRequestContext();
-      if (context && !(req.method === "POST" && options.providerRuntime.hasModelBindings?.())) {
-        context.provider = target.id;
-        context.streamPerformance?.setProvider?.(target.id);
-        context.finishProvider = options.providerRuntime.track?.(target);
-        Object.assign(context, options.providerRuntime.historyContext?.(req.headers, target));
+      if (context) {
         context.clientHeaders = {
           session_id: typeof req.headers.session_id === "string" ? req.headers.session_id : undefined,
           "session-id": typeof req.headers["session-id"] === "string" ? req.headers["session-id"] : undefined,
           "x-conversation-id": typeof req.headers["x-conversation-id"] === "string" ? req.headers["x-conversation-id"] : undefined,
         };
+        if (!(req.method === "POST" && options.providerRuntime.hasModelBindings?.())) {
+          context.provider = target.id;
+          context.streamPerformance?.setProvider?.(target.id);
+          context.finishProvider = options.providerRuntime.track?.(target);
+          Object.assign(context, options.providerRuntime.historyContext?.(req.headers, target));
+        }
       }
     }
 
@@ -422,9 +424,12 @@ export function createAdapterHandler(options = {}) {
     const applicationEvidenceAt = applicationEvidenceScope ? Date.now() : 0;
     let requestFinished = false;
     let httpEvidence = {}, context;
+    let trackedResponse = res;
+    let detachTrackedResponse = () => {};
     const finishRequest = ({ statusCode = 0, aborted = false } = {}) => {
       if (requestFinished) return;
       requestFinished = true;
+      detachTrackedResponse();
       if (trackRequest && (statusCode >= 400 || httpEvidence.model_error === true)) {
         try { httpErrors.record(buildHttpFailureDetails({ ...httpEvidence, statusCode, route: routeName, requestId, model: context?.model || context?.requestedModel,
           method: ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"].includes(req.method) ? req.method : "OTHER",
@@ -466,13 +471,30 @@ export function createAdapterHandler(options = {}) {
         try { res.destroy?.(); } catch {}
       }
     };
-    if (trackRequest && typeof res.once === "function") {
-      res.once("finish", () => finishRequest({ statusCode: res.statusCode }));
-      res.once("close", () => finishRequest({
-        statusCode: res.statusCode,
-        aborted: !res.writableFinished && !res.writableEnded,
-      }));
-    }
+    const trackResponse = (target) => {
+      if (requestFinished) return;
+      detachTrackedResponse();
+      trackedResponse = target;
+      if (!trackRequest || typeof target?.once !== "function") {
+        detachTrackedResponse = () => {};
+        return;
+      }
+      const onFinish = () => finishRequest({ statusCode: target.statusCode });
+      const onClose = () => {
+        if (target !== res && target.statusCode === undefined) return;
+        finishRequest({
+          statusCode: target.statusCode,
+          aborted: !target.writableFinished && !target.writableEnded,
+        });
+      };
+      target.once("finish", onFinish);
+      target.once("close", onClose);
+      detachTrackedResponse = () => {
+        target.off?.("finish", onFinish);
+        target.off?.("close", onClose);
+      };
+    };
+    trackResponse(res);
 
     try {
       context = {
@@ -491,12 +513,22 @@ export function createAdapterHandler(options = {}) {
         historyTransferNamespace: undefined,
         onHistoryStored: undefined,
         clientHeaders: undefined,
+        trackResponse,
+        finishDetachedResponse: ({ statusCode = 0, aborted = true } = {}) => {
+          if (trackedResponse !== res && trackedResponse.statusCode === undefined) {
+            finishRequest({ statusCode, aborted });
+          }
+        },
         onHttpError: evidence => { httpEvidence = { ...httpEvidence, ...evidence }; },
       };
       const result = runWithRequestContext(context, () => dispatchRequest(req, res, pathname));
       if (result && typeof result.then === "function") {
         return result.catch((error) => {
           containUnexpectedError(error);
+        }).finally(() => {
+          if (trackedResponse !== res && !requestFinished && trackedResponse.statusCode === undefined) {
+            finishRequest({ statusCode: 0, aborted: true });
+          }
         });
       }
       return result;
@@ -507,6 +539,7 @@ export function createAdapterHandler(options = {}) {
   handler.snapshot = statusSnapshot;
   handler.subscribeActivity = activityEvents.subscribe;
   handler.closeActivity = activityEvents.close;
+  handler.disconnectActivityStreams = activityEvents.disconnectStreams;
   handler.busy = () => optionalRoutes.busy() || options.providerRuntime?.busy?.() === true || (antigravity?.snapshot().activity.active || 0) > 0;
   handler.exportState = () => ({ version: 1, history: exportResponseHistory(), optional: optionalRoutes.exportState() });
   handler.importState = async state => {
@@ -530,6 +563,7 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   server.ccdxSnapshot = handler.snapshot;
   server.ccdxSubscribeActivity = handler.subscribeActivity;
   server.ccdxCloseActivity = handler.closeActivity;
+  server.ccdxDisconnectActivityStreams = handler.disconnectActivityStreams;
   server.ccdxDrainBackground = () => options.dashboardOptions?.serviceControl?.closeNotifications?.();
   server.ccdxBusy = handler.busy;
   server.ccdxExportState = handler.exportState;
@@ -539,7 +573,8 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
     if (ownsTerminalActivity) terminalActivity?.cleanup?.();
     handler.cleanup?.();
   };
-  server.on("close", cleanupTerminalActivity);
+  if (options.rebindable) server.ccdxCleanup = cleanupTerminalActivity;
+  else server.on("close", cleanupTerminalActivity);
 
   server.on("upgrade", (req, socket) => {
     // The responses_websockets upgrade expects a server-push protocol that this

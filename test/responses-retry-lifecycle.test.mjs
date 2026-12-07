@@ -10,6 +10,7 @@ import {
   rememberResponseHistory,
 } from "../src/adapter.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
+import { createSourceAdmission } from "../src/source-admission.mjs";
 
 function failureEvent() {
   return {
@@ -95,6 +96,30 @@ function continuation(stream = true) {
     input: "continue",
   };
 }
+
+test("an in-stream failure releases the only source slot before dispatching a retry", async t => {
+  clearResponseHistoryForTests();
+  const admission = createSourceAdmission({ initialLimit: 1, waitTimeoutMs: 100 });
+  t.after(() => { admission.close();clearResponseHistoryForTests(); });
+  rememberParent();
+  let calls = 0, firstCancelled = false;
+  const result = await invoke({ responsesFn: (_body, options) => admission.run({ source: "github", account: "test" }, async () => {
+    if (++calls === 2) {
+      assert.equal(firstCancelled, true);
+      return eventResponse(completedEvent());
+    }
+    return new Response(new ReadableStream({
+      start(controller) {
+        const event = failureEvent();
+        controller.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+      },
+      cancel() { firstCancelled = true; },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }, options) }, continuation());
+  assert.equal(calls, 2);
+  assert.match(result.text, /resp_retry_completed/);
+  assert.equal(admission.snapshot()[0].active, 0);
+});
 
 test("stream failure recovery starts a fresh preparation phase after the original handshake deadline", async () => {
   clearResponseHistoryForTests();

@@ -293,7 +293,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       streamIdleTimeoutMs: RUNTIME.streamIdleTimeoutMs,
       terminalAnimationTheme,
       terminalActivity: terminalConsole,
-      handoffState: serviceWorker?.takeState(), isDraining: () => serviceWorker?.draining === true,
+      handoffState: serviceWorker?.takeState(), isDraining: () => serviceWorker?.draining === true, rebindable: Boolean(serviceWorker),
       dashboardOptions: { serviceControl, clientVersions, host: ADAPTER_HOST, port: ADAPTER_PORT,
         credentialsChanged: () => {
           defaultCopilotClient.invalidateCredentials();
@@ -385,7 +385,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         release: async () => {
           terminalConsole.pause();await flushUsageWrites();await LOGGING.cleanup();
           LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } });LOGGING.setTerminalSink(() => {});
-          await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs });await earlyIntegration.pauseForUpdate();
+          await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });await earlyIntegration.pauseForUpdate();
         },
         resume: async () => {
           if (!activeServer.listening) await new Promise((resolve, reject) => { activeServer.once("error", reject);activeServer.listen(ADAPTER_PORT, ADAPTER_HOST, () => { activeServer.off("error", reject);resolve(); }); });
@@ -393,7 +393,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
           await LOGGING.cleanup();LOGGING = configureLogging();terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
         },
         promote: async () => {
-          await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs });
+          await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });
           await new Promise((resolve, reject) => { activeServer.once("error", reject);activeServer.listen(ADAPTER_PORT, ADAPTER_HOST, () => { activeServer.off("error", reject);resolve(); }); });
           if (codexEnabled) { nativePrediction = await earlyIntegration.start({ autoSetup: false });await nativePrediction?.prepareRoute();earlyIntegration.setPredictionActive(servicePreferences().prediction_enabled); }
         },

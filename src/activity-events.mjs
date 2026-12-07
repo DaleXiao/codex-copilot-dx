@@ -64,10 +64,11 @@ export function createActivityEvents({ snapshot, sources, timers = { setTimeout,
     unsubscribe = subscribe(value => write("activity", value));
     if (disposed) unsubscribe();
   }
+  const disconnectStreams = () => { for (const close of streams) close(); };
   return {
-    subscribe, serve,
+    subscribe, serve, disconnectStreams,
     close() {
-      closed = true;for (const close of streams) close();
+      closed = true;disconnectStreams();
       for (const unsubscribe of subscriptions) unsubscribe();subscriptions = [];listeners.clear();
       if (pending) timers.clearTimeout(pending);pending = null;
     },

@@ -184,3 +184,16 @@ test('count endpoint absence is a separate capability notice while access and se
  const s=d.snapshot();assert.equal(s.by_category.inference,0);assert.equal(s.by_category.capability,6);assert.equal(s.capability_recent.length,6);
  assert.deepEqual(s.actionable_recent.map(x=>x.http_status),[401,403,429,503]);
 });
+
+test("HTTP failure details retain allowlisted reconnect request IDs and omit unsafe values", () => {
+  const valid = buildHttpFailureDetails({ statusCode: 504, route: "antigravity", requestId: "retry-1",
+    model: "gemini-4-carbon", code: "ccdx_antigravity_continuation_reply_not_delivered", origin: "transport",
+    reconnect_request_id: "3d11d67c-61b2-4d5f-a7af-337e2529d910" });
+  assert.equal(valid.reconnect_request_id, "3d11d67c-61b2-4d5f-a7af-337e2529d910");
+  for (const unsafe of ["prompt=secret", "bad space", "x".repeat(81), 123, null]) {
+    const details = buildHttpFailureDetails({ statusCode: 504, route: "antigravity", requestId: "retry-2",
+      model: "gemini-4-carbon", code: "ccdx_antigravity_continuation_reply_not_delivered", origin: "transport",
+      reconnect_request_id: unsafe });
+    assert.equal(details.reconnect_request_id, undefined);
+  }
+});

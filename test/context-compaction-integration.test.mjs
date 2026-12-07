@@ -100,7 +100,7 @@ test("native opaque state retains private mappings across requests without expos
   const restored = await restorePrivacyMappings(mappings);assert.equal(restored.restoreText(placeholder), privateValue);restored.release();
 });
 
-test("inline native compression uses the same protected state in item and terminal events", async t => {
+for (const stream of [true, false]) test(`inline native compression restores protected state on continuation (stream=${stream})`, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-compaction-stream-private-")), file = userSettingsPath({ home, env: {} });
   fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, JSON.stringify({ privacy_enabled: true }));
   const privacy = createLocalPrivacy({ home, env: {}, model: { snapshot: () => ({ state: "ready" }), load: async () => {}, find: async texts => texts.map(() => []), close() {}, stop() {}, busy: () => false } });
@@ -111,6 +111,7 @@ test("inline native compression uses the same protected state in item and termin
     if (body.input.at(-1)?.type === "compaction_trigger") {
       placeholder = JSON.stringify(body).match(/\{\{CCDX_[a-f0-9]{24}\}\}/)?.[0];assert.ok(placeholder);
       const item = { type: "compaction", id: "cmp_source", encrypted_content: vendor }, response = { id: "native_compacted", object: "response", status: "completed", model, output: [item] };
+      if (!body.stream) return Response.json(response);
       return new Response([{ type: "response.created", response: { ...response, output: [], status: "in_progress" } },
         { type: "response.output_item.added", output_index: 0, item: { ...item, encrypted_content: "" } }, { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response }]
         .map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), { headers: { "content-type": "text/event-stream" } });
@@ -119,11 +120,17 @@ test("inline native compression uses the same protected state in item and termin
     return Response.json({ id: "native_followup", object: "response", status: "completed", model, output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: placeholder }] }] });
   } };
   const f = await adapter(t, client, { privacy, env: {}, dashboardOptions: { home } });
-  const response = await f.call("/v1/responses", { model, stream: true, input: [{ type: "message", role: "user", content: "keep requirements" },
+  const response = await f.call("/v1/responses", { model, stream, input: [{ type: "message", role: "user", content: "keep requirements" },
     { type: "message", role: "assistant", content: secret }, { type: "message", role: "user", content: "compact" }, { type: "compaction_trigger" }] });
-  assert.equal(response.status, 200);const wire = await response.text(), events = wire.split(/\r?\n/).filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
-  const item = events.find(event => event.type === "response.output_item.done").item, terminal = events.find(event => event.type === "response.completed").response;
-  assert.ok(item.encrypted_content.startsWith("ccdx-native-compaction-v1:"));assert.equal(terminal.output[0].encrypted_content, item.encrypted_content);assert.ok(!wire.includes(secret));
+  assert.equal(response.status, 200);
+  const wire = await response.text();
+  let terminal;
+  if (stream) {
+    const events = wire.split(/\r?\n/).filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    terminal = events.find(event => event.type === "response.completed").response;
+    assert.equal(terminal.output[0].encrypted_content, events.find(event => event.type === "response.output_item.done").item.encrypted_content);
+  } else terminal = JSON.parse(wire);
+  assert.ok(terminal.output[0].encrypted_content.startsWith("ccdx-native-compaction-v1:"));assert.ok(!wire.includes(secret));
   const continued = await f.call("/v1/responses", { model, stream: false, input: [...terminal.output, { type: "message", role: "user", content: "continue" }] });
   assert.equal(continued.status, 200);assert.ok((await continued.text()).includes(secret));
 });

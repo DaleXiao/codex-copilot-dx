@@ -2,7 +2,7 @@
 # CCDX release bootstrap. No administrator privileges or system package manager.
 set -eu
 [ "$(uname -s)" = Darwin ] || { echo "CCDX supports macOS and Windows. Use install.ps1 on Windows." >&2; exit 1; }
-version=1.6.1
+version=1.6.2
 base="https://github.com/DaleXiao/codex-copilot-dx/releases/download/v$version"
 permission=
 case "${1-}" in '' ) ;; --allow-remote) permission=--allow-remote ;; *) echo 'Use: sh install.sh [--allow-remote]' >&2; exit 2 ;; esac
@@ -43,7 +43,12 @@ fi
 download "$base/SHA256SUMS" "$work/SHA256SUMS"
 download "$base/ccdx-install.mjs" "$work/ccdx-install.mjs"
 expected=$(awk '$2=="ccdx-install.mjs" {print $1}' "$work/SHA256SUMS")
-[ "$(checksum "$work/ccdx-install.mjs")" = "$expected" ] || { echo 'Installer checksum mismatch. Installation stopped.' >&2; exit 1; }
+case "$expected" in
+  *[!0-9a-f]*) echo 'Invalid installer checksum. Installation stopped.' >&2; exit 1 ;;
+esac
+[ "${#expected}" -eq 64 ] && [ "$(checksum "$work/ccdx-install.mjs")" = "$expected" ] || {
+  echo 'Installer checksum mismatch. Installation stopped.' >&2; exit 1;
+}
 if [ "$private" = 1 ]; then
   "$node_bin" "$work/ccdx-install.mjs" "v$version" "$prefix" "$npm_cli" --private-runtime ${permission:+"$permission"}
 else

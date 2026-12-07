@@ -240,26 +240,26 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
     if (response.status === 429 && !observedLimit) {
       try { await readSafeUpstreamReason(response.clone(), { signal: options.signal, maxBytes: MAX_ERROR_BYTES,
         onSourceLimit: value => { bodyObserved = true;lease.observe(response.status, response.headers, value);lease.release(false); } }); }
-      catch (error) { lease.release(false);throw error; }
+      catch (error) { void response.body.cancel(error).catch(() => {});lease.release(false);throw error; }
     }
     if (options.sourceBodyManaged) {
       trackSourceResponse(response, lease, { signal: options.signal, bodyObserved, waitTimeoutMs, captureLimit: response.status === 429 && !bodyObserved ? MAX_ERROR_BYTES : 0 });
       return response;
     }
     let state;
-    const reader = response.body.getReader();let ended = false, errorBytes = 0, fragments = [];
+    const reader = response.body.getReader();let ended = false, cancelled = false, errorBytes = 0, fragments = [];
     const finish = success => {
       if (ended) return;ended = true;options.signal?.removeEventListener("abort", cancel);
       if (fragments.length) { try { lease.observe(response.status, response.headers, JSON.parse(Buffer.concat(fragments).toString())); } catch {}fragments = []; }
       try { reader.releaseLock(); } catch {}if (state) state.finish(success);else lease.release(success);
     };
-    const cancel = () => { void reader.cancel(options.signal?.reason).catch(() => {}).finally(() => finish(false)); };
+    const cancel = () => { cancelled = true;void reader.cancel(options.signal?.reason).catch(() => {}).finally(() => finish(false)); };
     options.signal?.addEventListener("abort", cancel, { once: true });
     const body = new ReadableStream({
       async pull(controller) {
         try {
           const next = await reader.read();
-          if (next.done) { finish(response.ok);controller.close();return; }
+          if (next.done) { finish(response.ok && !cancelled);controller.close();return; }
           if (response.status === 429 && !bodyObserved && errorBytes <= MAX_ERROR_BYTES) {
             errorBytes += next.value.byteLength;
             if (errorBytes <= MAX_ERROR_BYTES) fragments.push(Buffer.from(next.value));else fragments = [];
@@ -267,7 +267,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
           controller.enqueue(next.value);
         } catch (error) { finish(false);controller.error(error); }
       },
-      async cancel(reason) { try { await reader.cancel(reason); } finally { finish(false); } },
+      async cancel(reason) { cancelled = true;try { await reader.cancel(reason); } finally { finish(false); } },
     });
     if (options.signal?.aborted) cancel();
     // Streaming callers need only the observed body. Keep native metadata and

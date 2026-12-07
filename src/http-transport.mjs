@@ -276,7 +276,7 @@ export async function readJsonBody(req, {
   }
 }
 
-export function sendJsonError(res, err, fallbackStatus = 400) {
+export function sendJsonError(res, err, fallbackStatus = 400, { noRetry = false } = {}) {
   if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) {
     res.end();
@@ -285,8 +285,10 @@ export function sendJsonError(res, err, fallbackStatus = 400) {
   const statusCode = err?.statusCode || fallbackStatus;
   const context = currentRequestContext();
   context?.onHttpError?.({ code: err?.code || err?.jsonBody?.error?.code,
-    origin: context.errorOrigin || (statusCode < 500 ? "client_validation" : "local_transport") });
+    origin: context.errorOrigin || (statusCode < 500 ? "client_validation" : "local_transport"),
+    ...(typeof err?.reconnectRequestId === "string" ? { reconnect_request_id: err.reconnectRequestId } : {}) });
   const headers = { "Content-Type": "application/json" };
+  if (noRetry) headers["x-should-retry"] = "false";
   if (Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0) headers["Retry-After"] = String(Math.ceil(err.retryAfterMs / 1000));
   if (err?.origin === "privacy" && Number.isInteger(err.retryAfter) && err.retryAfter > 0) headers["Retry-After"] = String(err.retryAfter);
   if (statusCode === 408 || statusCode === 413) headers.Connection = "close";

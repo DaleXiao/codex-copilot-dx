@@ -190,30 +190,40 @@ function durableRecoveryCut(contents, from, through) {
 }
 
 function nativeUserRequest(item) {
-  const text = item.parts.length === 1 && typeof item.parts[0].text === "string" && item.parts[0].text.trimStart();
-  if (!text || !text.startsWith("<USER_REQUEST>")) return null;
-  const close = text.lastIndexOf("</USER_REQUEST>");
-  const message = close > 0 && text.slice("<USER_REQUEST>".length, close).trim();
-  if (!message) return null;
-  const afterMessage = text.slice(close + "</USER_REQUEST>".length);
-  const metadata = afterMessage.trimStart();
-  const end = metadata.indexOf("</ADDITIONAL_METADATA>");
-  if (!metadata.startsWith("<ADDITIONAL_METADATA>") || end < 0) return null;
-  const suffix = metadata.slice(end + "</ADDITIONAL_METADATA>".length);
-  return { message, metadata: metadata.slice("<ADDITIONAL_METADATA>".length, end).trim(), suffix };
+  if (!Array.isArray(item?.parts) || !item.parts.length) return null;
+  let found = null;
+  for (let index = 0; index < item.parts.length; index++) {
+    const raw = item.parts[index]?.text;
+    if (typeof raw !== "string") continue;
+    const text = raw.trimStart();
+    if (!text.startsWith("<USER_REQUEST>")) continue;
+    if (found) return null;
+    const close = text.lastIndexOf("</USER_REQUEST>");
+    const message = close > 0 && text.slice("<USER_REQUEST>".length, close).trim();
+    if (!message) return null;
+    const afterMessage = text.slice(close + "</USER_REQUEST>".length);
+    const metadata = afterMessage.trimStart();
+    const end = metadata.indexOf("</ADDITIONAL_METADATA>");
+    if (!metadata.startsWith("<ADDITIONAL_METADATA>") || end < 0) return null;
+    const suffix = metadata.slice(end + "</ADDITIONAL_METADATA>".length);
+    found = { index, message, metadata: metadata.slice("<ADDITIONAL_METADATA>".length, end).trim(), suffix };
+  }
+  return found;
 }
 
 function recoveryHistoryItem(item) {
   if (!isAntigravityUserInput(item)) return item;
   const input = nativeUserRequest(item);
-  // Code Assist can regenerate this display notice when a chat reopens.
+  // Antigravity can regenerate this display notice when a chat reopens.
   // Keep the user's request, their metadata and every other part in the proof.
   const notice = input?.suffix.trim();
   const open = "<USER_SETTINGS_CHANGE>", close = "</USER_SETTINGS_CHANGE>";
   if (!notice?.startsWith(open) || !notice.endsWith(close)
     || notice.indexOf(open, open.length) !== -1 || notice.indexOf(close) !== notice.length - close.length) return item;
-  const text = item.parts[0].text;
-  return { ...item, parts: [{ text: text.slice(0, -input.suffix.length) }] };
+  const part = item.parts[input.index];
+  const parts = item.parts.slice();
+  parts[input.index] = { ...part, text: part.text.slice(0, -input.suffix.length) };
+  return { ...item, parts };
 }
 
 const recoveryHistoryDigests = (contents, lengths) => historyDigests(contents, lengths, recoveryHistoryItem);
@@ -551,8 +561,16 @@ export function createAntigravityContinuation(store) {
     // Require a distinct App user message after the recorded checkpoint.
     const newRecoveryInput = previousRecoveryInput && recoveryInput && recoveryInput.position >= priorInputAt
       && recoveryInput.key !== previousRecoveryInput.key;
-    if (continuingLegacy && unconfirmed && !(savedBoundary !== undefined && newRecoveryInput))
-      throw legacyRecoveryPending(waiting.id);
+    if (continuingLegacy && unconfirmed && !(savedBoundary !== undefined && newRecoveryInput)) {
+      if (savedBoundary !== undefined && previousRecoveryInput) {
+        const error = waiting?.value.generationFailed ? previousGenerationFailure(waiting) : newMessageRequired();
+        if (waiting?.value.requestId) error.reconnectRequestId = waiting.value.requestId;
+        throw error;
+      }
+      const error = legacyRecoveryPending(waiting.id);
+      if (waiting?.value.requestId) error.reconnectRequestId = waiting.value.requestId;
+      throw error;
+    }
     if (waiting?.value.generationFailed && previousRecoveryInput && !newRecoveryInput)
       throw previousGenerationFailure(waiting);
     if (manualRecovery && previousRecoveryInput && !newRecoveryInput) throw newMessageRequired();
@@ -619,7 +637,7 @@ export function createAntigravityContinuation(store) {
         // Explicit generation failures have no new tool calls. A verified
         // coalesced legacy cut also proves the previous attempt was text-only.
         const normalTools = (waiting.value.generationFailed || legacyTextOnly) && savedBoundary !== undefined
-          && !waiting.value.ids?.length && !keep && !batch && (!codeAssist || newRecoveryInput);
+          && !waiting.value.ids?.length && !keep && !batch && (!previousRecoveryInput || newRecoveryInput);
         recovering = { id: waiting.id, cut, keep, normalTools, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
         value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
       }

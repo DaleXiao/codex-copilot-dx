@@ -35,7 +35,7 @@ const controlMethods=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminContro
 const smallReadControls=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminControls","fetchAvailableModels","retrieveUserQuotaSummary","listExperiments"]);
 const recoverableToolErrors=new Set(["ccdx_antigravity_incomplete_tool_turn","ccdx_antigravity_ambiguous_tool_result",
   "ccdx_antigravity_tool_batch_issued_step","ccdx_antigravity_tool_batch_issued_call","ccdx_antigravity_tool_batch_advanced"]);
-const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified"]
+const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified","legacy_recovery_pending"]
   .map(reason=>"ccdx_antigravity_continuation_"+reason));
 // Bare picker enums in the gateway's allocation range have no stable source or model identity.
 const isGatewayPlaceholder = model => typeof model === "string" && /^MODEL_PLACEHOLDER_M5\d{2}$/i.test(model);
@@ -697,9 +697,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       },previousDispatchKey))return;
       const legacyRecovery=Boolean(identity&&preparedHistory&&await resolveCopilotConversationModel(body)===target.id);
       continued=batchScope&&continuation?.prepare(batchScope,owner,request,identity?.aliases,allowInterruption,reconnectKey,
-        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery,codeAssist:!gateway||chatGateway,model:target.id});
+        {trackResponseHeaders:stream,history:preparedHistory,previousDispatchKey,legacyRecovery,codeAssist:true,model:target.id});
       const inspection=readOnly&&identity&&continuation.prepare(identity.scope,owner,request,undefined,false,undefined,
-        {history:preparedHistory,inspectOnly:true,legacyRecovery,codeAssist:!gateway});
+        {history:preparedHistory,inspectOnly:true,legacyRecovery,codeAssist:true});
       const toolHistory=continued||inspection;
       if(toolHistory){request=toolHistory.request;toolHistory.request=null;}
       else if(preparedHistory)request={...request,contents:preparedHistory.contents};

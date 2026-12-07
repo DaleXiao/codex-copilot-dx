@@ -10,6 +10,8 @@ import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, cre
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { markRequestObservation } from "./stream-performance.mjs";
 
+const WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS = 45_000;
+
 export function createLocalPrivacy(options = {}) {
   const changes = createChangeSignal(), secret = randomBytes(32), responses = new WeakMap(), policies = new WeakMap();
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
@@ -58,6 +60,8 @@ export function createLocalPrivacy(options = {}) {
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
     const start = performance.now();
+    const windowsAntigravity = client === "gemini" && (options.platform ?? process.platform) === "win32";
+    const largeWaitMs = windowsAntigravity ? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS : 60_000;
     let deadline, session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
     const arm = () => {
       clearTimeout(timer);timer = setTimeout(() => deadline.abort(privacyFailure("check_timeout", "waiting")), Math.max(1, budget - (performance.now() - start)));
@@ -65,7 +69,7 @@ export function createLocalPrivacy(options = {}) {
     };
     const onPlan = plan => {
       const previous = budget;
-      if (options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = 60000;
+      if (options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = largeWaitMs;
       if ((budget !== previous && timer) || (!timer && (plan.texts > 0 || plan.pending_windows > 0))) arm();
       markRequestObservation({ ...(Number.isSafeInteger(plan.pending_bytes) ? { privacy_pending_bytes: plan.pending_bytes, privacy_new_bytes: plan.new_bytes } : {}),
         ...(Number.isSafeInteger(plan.pending_windows) ? { privacy_pending_windows: plan.pending_windows } : {}), privacy_wait_budget_ms: budget });
@@ -74,6 +78,7 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
+        keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted),
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },

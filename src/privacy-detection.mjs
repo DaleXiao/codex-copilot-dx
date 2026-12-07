@@ -81,7 +81,7 @@ export function createPrivacyDetection(model, {
       if (!closed && turns.length) setImmediate(() => { for (let worker = running; worker < maxConcurrent && turns.length; worker++) void pump(); });
     }
   }
-  async function find(texts, { signal, createSignal, onPlan, onKey, onWait } = {}) {
+  async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     let staged, waiters;
     const results = [];let newBytes = 0, waitingBytes = 0;
@@ -120,6 +120,7 @@ export function createPrivacyDetection(model, {
     try { return await (signal ? Promise.race([work, aborted]) : work); }
     finally {
       signal?.removeEventListener("abort", listener);
+      const keepActive = keepActiveAfterTimeout && keepActiveAfterTimeout();
       let queueMs = 0, engineMs = 0;
       const now = onWait && performance.now();
       for (const entry of waiters) {
@@ -131,7 +132,7 @@ export function createPrivacyDetection(model, {
         }
         if (onPlan) entry.plans.delete(onPlan);
         entry.waiters--;const lease = entry.batch;
-        if (lease && lease.entries.every(item => !item.waiters)) lease.controller.abort(privacyFailure("cancelled"));
+        if (!keepActive && lease && lease.entries.every(item => !item.waiters)) lease.controller.abort(privacyFailure("cancelled"));
       }
       onWait?.({ queueMs: Math.round(queueMs), engineMs: Math.round(engineMs) });
     }

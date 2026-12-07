@@ -86,6 +86,40 @@ test("production wait covers uncached texts between one native batch and the old
   jobs[0].resolve([[]]);assert.equal(await result,"ok");assert.equal(forwarded,1);assert.equal(f.privacy.snapshot().last_check.wait_budget_ms,60000);
 });
 
+test("Windows Antigravity returns a retryable privacy timeout and reuses its in-flight work", async t => {
+  const jobs = [];
+  const f = fixture(t, {
+    find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })),
+  }, { platform: "win32" });
+  await enable(f);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const body = { messages: [{ role: "user", content: "synthetic history\n".repeat(1200) }] };
+  let dispatched = 0;
+  const invoke = f.privacy.wrap(async value => { dispatched++;return value; }, { protocol: "chat", client: "gemini" });
+  const check = assert.rejects(invoke(body), { code: "ccdx_privacy_check_timeout", statusCode: 503, retryAfter: 5 });
+  await waitForJobs(jobs, 1);
+  t.mock.timers.tick(45_001);
+  await check;
+  assert.equal(dispatched, 0);
+  assert.equal(f.privacy.snapshot().last_check.wait_budget_ms, 45_000);
+  assert.equal(jobs[0].options.workSignal.aborted, false);
+  const retry = invoke(body);
+  jobs[0].resolve([[]]);
+  assert.equal(await retry, body);
+  assert.equal(jobs.length, 1);
+  assert.equal(dispatched, 1);
+
+  const controller = new AbortController();
+  const other = { messages: [{ role: "user", content: body.messages[0].content + "different" }] };
+  const cancelled = assert.rejects(invoke(other, { signal: controller.signal }), { name: "AbortError" });
+  await waitForJobs(jobs, 2);
+  controller.abort();
+  await cancelled;
+  assert.equal(jobs[1].options.workSignal.aborted, true);
+  assert.equal(dispatched, 1);
+  jobs[1].resolve([[]]);
+});
+
 test("compact multi-window native plans extend the default budget while short checks retain 15 seconds", async t => {
   const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f);
   t.mock.timers.enable({apis:["setTimeout"]});

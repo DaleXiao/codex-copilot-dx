@@ -870,6 +870,15 @@ export function createAntigravityContinuation(store) {
       },
       recoveryCode() { return !finished && active.has(id) ? id.slice(0, 8) : null; },
       waitingRecoveryCode: waiting?.state === "tool_wait" && boundary !== undefined ? waiting.id.slice(0, 8) : null,
+      markToolRecoveryNeeded() {
+        if (waiting?.state !== "tool_wait") return;
+        store.change(scope, owner, db => {
+          const current = db.get("attempt", waiting.id);
+          if (current?.state === "tool_wait" && current.value.toolRecoveryRequested !== true) {
+            db.put("attempt", waiting.id, "tool_wait", { ...current.value, toolRecoveryRequested: true });
+          }
+        });
+      },
       attachReasoning(chat) {
         if (!reasoning.size && !sourceIds.size) return chat;
         const messages = reasoning.size ? chat.messages.map(message => {
@@ -1086,7 +1095,7 @@ export function createAntigravityContinuation(store) {
           }
           const next = stage?.(db, id, issued, issuedOpaque);
           db.put("attempt", id, calls.length ? "tool_wait" : "complete",
-            { ...attempt.value, ...(calls.length ? { ids: issued.map(call => call.id) } : {}) });
+            { ...attempt.value, ...(calls.length ? { ids: issued.map(call => call.id), finishedAt: Date.now() } : {}) });
           return next;
         });
         if (issued !== calls) issued.forEach((call, n) => { if (call !== calls[n]) calls[n].id = call.id; });
@@ -1187,6 +1196,8 @@ export function createAntigravityContinuation(store) {
       return store.recoveryRows(owner, (record, readScope) => !active.has(record.id) && dispatchIsAlive(record) !== true
         && (!legacyOnly || isLegacyRecoveryAttempt(record, readScope("migration", legacyToolHistory)?.value)), legacyOnly ? legacyToolHistory : null).map(({ record }) => ({
         id: record.id, at: record.value.at, state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",
+        interrupted: record.state !== "tool_wait" || record.value.replyNotDelivered === true || record.value.toolRecoveryRequested === true,
+        ...(record.state === "tool_wait" && record.value.finishedAt ? { waiting_since: record.value.finishedAt } : {}),
       }));
     },
     arm(owner, id, { legacyOnly = false } = {}) {

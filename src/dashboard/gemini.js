@@ -42,7 +42,8 @@
     return [...groups.values()];
   };
   function renderRecovery(){
-    const rows=state.recoveries||[], unavailable=state.continuation_unavailable===true;
+    const now=Date.now();
+    const rows=(state.recoveries||[]).filter(row=>row.state!=='tool'||row.interrupted!==false||now-(row.waiting_since??row.at)>=90_000), unavailable=state.continuation_unavailable===true;
     el('gemini-recovery').hidden=!rows.length&&!unavailable;
     const ready=rows.some(row=>row.state==='ready'), note=el('gemini-recovery-note');
     note.hidden=!rows.length&&!unavailable;
@@ -53,7 +54,7 @@
       el('gemini-recovery-list').replaceChildren(...rows.map(row=>{
         const line=document.createElement('div'), label=document.createElement('span');
         line.className='connection-row';
-        const status=language.format(row.state==='ready'?'gemini_recovery_ready':row.state==='tool'?'gemini_recovery_tool':'gemini_recovery_upstream');
+        const status=language.format(row.state==='ready'?'gemini_recovery_ready':row.state==='tool'?(row.interrupted===false?'gemini_recovery_tool_waiting':'gemini_recovery_tool'):'gemini_recovery_upstream');
         label.textContent=[status,row.id.slice(0,8),new Date(row.at).toLocaleString(document.documentElement.lang)].join(' · ');
         line.append(label);
         if(row.state!=='ready'){

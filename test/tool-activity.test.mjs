@@ -111,3 +111,25 @@ test("stream metrics expose actual tool metadata and do not turn a response end 
   next.observeToolInput({ input: [{ type: "function_call_output", call_id: "one" }] }, "responses");
   assert.equal(metrics.snapshot().tool_activity.items[0].state, "returned");next.finish({ aborted: true });
 });
+
+test("Gemini and Chat tool results detect explicit error metadata without inspecting payloads", () => {
+  const activity = createToolActivity(), m = () => meta("c".repeat(64), "gemini_app");
+  const request = activity.request(m);
+  request.output({ candidates: [{ content: { parts: [{ functionCall: { id: "g1", name: "run_command" } }, { functionCall: { id: "g2", name: "read_file" } }] } }] }, "gemini");
+  request.finish("completed");
+  activity.request(m).input({
+    contents: [{ parts: [
+      { functionResponse: { id: "g1", name: "run_command", isError: true, get response() { throw Error("must not inspect tool output"); } } },
+      { functionResponse: { id: "g2", name: "read_file", status: "failed", get response() { throw Error("must not inspect tool output"); } } },
+    ] }],
+  }, "gemini");
+  assert.deepEqual(activity.snapshot().items.map(row => row.state), ["failed", "failed"]);
+
+  const chat = activity.request(m);
+  chat.output({ candidates: [{ content: { parts: [{ functionCall: { id: "c1", name: "write_file" } }] } }] }, "gemini");
+  chat.finish("completed");
+  activity.request(m).input({
+    messages: [{ role: "tool", tool_call_id: "c1", is_error: true, get content() { throw Error("must not inspect tool output"); } }],
+  }, "chat");
+  assert.equal(activity.snapshot().items.find(row => row.name === "write_file").state, "failed");
+});

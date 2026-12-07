@@ -119,6 +119,23 @@ test("formatAdapterStatus: reports model terminal outcomes separately from HTTP 
   assert.match(output, /19\/20 completed, 1 active, 2 4xx/);
 });
 
+test("formatAdapterStatus: aggregates model outcomes across all routes including Antigravity and shows Antigravity stream speed", () => {
+  const payload = statusPayload();
+  payload.stream_performance.by_route.responses.terminal_outcomes = {
+    totals: { completed: 0, incomplete: 0, failed: 0, cancelled: 0, unknown: 0 },
+  };
+  payload.stream_performance.by_route.antigravity = {
+    ttft_ms: { avg: 2400.5, samples: 8 },
+    output_tokens_per_second: { avg: 68.4, samples: 7, unit: "token/s" },
+    terminal_outcomes: {
+      totals: { completed: 18, incomplete: 1, failed: 2, cancelled: 0, unknown: 0 },
+    },
+  };
+  const output = formatAdapterStatus({ baseUrl: "http://127.0.0.1:2026", data: payload });
+  assert.match(output, /Model outcomes: 18 completed, 1 incomplete, 2 failed, 0 cancelled, 0 without terminal/);
+  assert.match(output, /Antigravity stream: TTFT avg 2400\.5ms \(8 samples\), output avg 68\.4token\/s \(7 samples; gateway estimate\)/);
+});
+
 test("formatAdapterStatus: warns about history pressure without calling markers failed requests", () => {
   const output = formatAdapterStatus({ baseUrl: "http://127.0.0.1:2026", data: statusPayload({
     response_history: {

@@ -12,7 +12,7 @@ const PREPARATION_STAGES = Object.freeze(["admission", "body", "history", "image
 const TERMINAL_OUTCOMES = Object.freeze(["completed", "incomplete", "failed", "cancelled", "unknown"]);
 const INCOMPLETE_REASONS = new Set(["max_output_tokens", "max_messages", "content_filter", "steered", "invalid_tool_call"]);
 const TERMINAL_ORIGINS = new Set([
-  "upstream_response", "upstream_event", "chat_completion", "client_validation",
+  "upstream_response", "upstream_event", "chat_completion", "local_replay", "client_validation",
   "upstream_http", "transport", "privacy", "source_admission", "client_disconnect", "carbon_tool_validation", "unclassified",
 ]);
 const MAX_MODEL_OUTCOME_LABELS = 32;
@@ -302,6 +302,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       let firstAttemptAt = null;
       let headersAt = null;
       let lastActivityAt = null;
+      let upstreamFirstContentAt = null;
       let terminalAt = null;
       const context = { payload_bytes: null, images: null, input_tokens: null, context_window_tokens: null, output_tokens: null, max_output_tokens_requested: null, max_output_tokens_sent: null };
       let stopReason = null;
@@ -378,8 +379,11 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (phase !== "upstream_stream") { phase = "upstream_stream";changes.changed(); }
         },
         antigravityProgress(stage) {
-          if (!finished && progress && ANTIGRAVITY_PROGRESS.includes(stage) && progress[stage] === undefined)
-            progress[stage] = elapsed(now());
+          if (!finished && progress && ANTIGRAVITY_PROGRESS.includes(stage) && progress[stage] === undefined) {
+            const time = now();
+            progress[stage] = elapsed(time);
+            if (stage === "upstream_first_content") upstreamFirstContentAt = time;
+          }
         },
         firstOutput(source = "delta") {
           if (firstOutputAt === null) {
@@ -398,7 +402,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (next !== model) { model = next;changes.changed(); }
         },
         setPhase(value) {
-          if (!finished && value === "privacy" && phase !== value) { phase = value;changes.changed(); }
+          if (!finished && (value === "privacy" || value === "local_replay") && phase !== value) { phase = value;changes.changed(); }
         },
         setProvider: assignProvider,
         setPurpose(value) { if (!finished) { purposeLabel = requestPurpose(value);changes.changed(); } },
@@ -424,7 +428,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           }
           if (["codex", "claude_app", "claude_code"].includes(values.verified_application)) context.verified_application = values.verified_application;
           if (Number.isSafeInteger(values.cached_input_tokens) && values.cached_input_tokens >= 0) cachedInput = values.cached_input_tokens;
-          for (const key of [...Object.keys(context), "compaction", "requested_model", "routing_reason", "reasoning_effort_requested", "reasoning_effort_sent", "usage_state", "capability_revision", "capability_constraints", "privacy_count", "privacy_ms", "privacy_queue_ms", "privacy_engine_ms", "privacy_state", "privacy_pending_bytes", "privacy_new_bytes", "privacy_pending_windows", "privacy_wait_budget_ms", "privacy_error", "privacy_event_type", "privacy_channel_type", "privacy_buffered_bytes", "privacy_terminal_seen", "client_tool_errors_received"]) {
+          for (const key of [...Object.keys(context), "compaction", "requested_model", "routing_reason", "reasoning_effort_requested", "reasoning_effort_sent", "usage_state", "capability_revision", "capability_constraints", "privacy_count", "privacy_ms", "privacy_queue_ms", "privacy_engine_ms", "privacy_state", "privacy_pending_bytes", "privacy_new_bytes", "privacy_pending_windows", "privacy_wait_budget_ms", "privacy_error", "privacy_event_type", "privacy_channel_type", "privacy_buffered_bytes", "privacy_terminal_seen", "client_tool_errors_received", "gateway_tool_batch_replay"]) {
             const value = values[key];
             if (["reasoning_effort_requested", "reasoning_effort_sent"].includes(key)) { if (["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value)) context[key] = value;continue; }
             if (key === "requested_model") { if (typeof value === "string" && /^[\w][\w./:@+-]{0,159}$/.test(value) && redactDiagnosticText(value) === value) context[key] = value;continue; }
@@ -460,6 +464,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
         finish({ failed: finishFailed = false, aborted = false, statusCode = 0, rejectionReason } = {}) {
           if (finished) return;
           if (context.usage_state === "pending") context.usage_state = "missing";
+          if (context.output_tokens === null && Number.isSafeInteger(outputTokens) && outputTokens >= 0) context.output_tokens = outputTokens;
           if (!sourceStats) assignProvider("unknown");
           finished = true;
           activeTotal--;activeRequests.delete(activeId);
@@ -471,27 +476,37 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             && firstOutputAt === null && outputTokens === 0;
           if (emptyStreamCompletion) route.empty_stream_completions += 1;
           const origin = terminalOrigin || errorOrigin || (aborted ? "client_disconnect" : "unclassified");
-          route.terminalTotals[outcome] += 1;
-          if (incompleteReason) route.incompleteReasons[incompleteReason] = (route.incompleteReasons[incompleteReason] || 0) + 1;
-          const label = route.terminalByModel.has(model) || route.terminalByModel.size < MAX_MODEL_OUTCOME_LABELS
-            ? model : "other";
-          if (!route.terminalByModel.has(label)) route.terminalByModel.set(label, emptyOutcomes());
-          route.terminalByModel.get(label)[outcome] += 1;
-          route.terminalByOrigin[origin] ||= emptyOutcomes();
-          route.terminalByOrigin[origin][outcome] += 1;
+          const localReplay = context.gateway_tool_batch_replay === 1 || origin === "local_replay";
+          if (!localReplay) {
+            route.terminalTotals[outcome] += 1;
+            if (incompleteReason) route.incompleteReasons[incompleteReason] = (route.incompleteReasons[incompleteReason] || 0) + 1;
+            const label = route.terminalByModel.has(model) || route.terminalByModel.size < MAX_MODEL_OUTCOME_LABELS
+              ? model : "other";
+            if (!route.terminalByModel.has(label)) route.terminalByModel.set(label, emptyOutcomes());
+            route.terminalByModel.get(label)[outcome] += 1;
+            route.terminalByOrigin[origin] ||= emptyOutcomes();
+            route.terminalByOrigin[origin][outcome] += 1;
+          }
           if (sourceStats) {
-            sourceStats.active--;sourceStats.finished++;sourceStats.totals[outcome]++;
-            const sourceModel = sourceStats.models.has(model) || sourceStats.models.size < MAX_MODEL_OUTCOME_LABELS ? model : "other";
-            if (!sourceStats.models.has(sourceModel)) sourceStats.models.set(sourceModel, emptyOutcomes());
-            sourceStats.models.get(sourceModel)[outcome]++;
-            if (firstOutputAt !== null) observe(sourceStats.ttft, Math.max(0, firstOutputAt - requestStartedAt));
-            for (const stage of PREPARATION_STAGES) observe(sourceStats.preparation[stage], preparationMs[stage]);
+            sourceStats.active--;
+            if (localReplay) {
+              if (sourceStats.requests > 0) sourceStats.requests--;
+            } else {
+              sourceStats.finished++;sourceStats.totals[outcome]++;
+              const sourceModel = sourceStats.models.has(model) || sourceStats.models.size < MAX_MODEL_OUTCOME_LABELS ? model : "other";
+              if (!sourceStats.models.has(sourceModel)) sourceStats.models.set(sourceModel, emptyOutcomes());
+              sourceStats.models.get(sourceModel)[outcome]++;
+              if (firstOutputAt !== null) observe(sourceStats.ttft, Math.max(0, firstOutputAt - requestStartedAt));
+              for (const stage of PREPARATION_STAGES) observe(sourceStats.preparation[stage], preparationMs[stage]);
+            }
           }
           const finishedAt = now();
           const usableAt = progress?.downstream_first_content !== undefined ? requestStartedAt + progress.downstream_first_content : firstOutputAt;
-          recentLatency.record(finishedAt, client, provider || "unknown", firstAttemptAt, headersAt, usableAt);
-          contexts.record({ session, application: client, provider, model, route: routeName, at, started: requestStartedAt,
-            finished: finishedAt, request_id: safeRequestId, outcome, context, cached_input_tokens: cachedInput });
+          if (!localReplay) {
+            recentLatency.record(finishedAt, client, provider || "unknown", firstAttemptAt, headersAt, usableAt);
+            contexts.record({ session, application: client, provider, model, route: routeName, at, started: requestStartedAt,
+              finished: finishedAt, request_id: safeRequestId, outcome, context, cached_input_tokens: cachedInput });
+          }
           // Only scalar, allowlisted metadata survives the request; never retain payloads.
           const record = {
             ...attribution,
@@ -522,8 +537,8 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             if (antigravityIncidents.length > MAX_ANTIGRAVITY_INCIDENTS) antigravityIncidents.shift();
           }
           if (recentRequests.length > MAX_RECENT_REQUESTS) recentRequests.shift();
-          if (firstOutputAt !== null) observe(route.requestTtft, Math.max(0, firstOutputAt - requestStartedAt));
-          if (firstOutputSource) route.outputSources[firstOutputSource] += 1;
+          if (!localReplay && firstOutputAt !== null) observe(route.requestTtft, Math.max(0, firstOutputAt - requestStartedAt));
+          if (!localReplay && firstOutputSource) route.outputSources[firstOutputSource] += 1;
           if (upstreamStartedAt === null) {
             route.neutral += 1;
             return;
@@ -535,8 +550,11 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           }
           observe(route.ttft, Math.max(0, firstOutputAt - upstreamStartedAt));
           if (outputTokens !== null && outputTokens >= 2) {
-            observe(route.tpot, Math.max(0, ((finishedAt - firstOutputAt) * 1_000) / (outputTokens - 1)));
-            const milliseconds = finishedAt - firstOutputAt;
+            const bufferedToolTail = upstreamFirstContentAt !== null && lastActivityAt !== null && firstOutputAt >= lastActivityAt;
+            const milliseconds = bufferedToolTail ? lastActivityAt - upstreamFirstContentAt : finishedAt - firstOutputAt;
+            if (!bufferedToolTail || milliseconds > 0) {
+              observe(route.tpot, Math.max(0, (milliseconds * 1_000) / (outputTokens - 1)));
+            }
             if (!failed && !aborted && statusCode < 400 && Number.isSafeInteger(outputTokens) && milliseconds > 0) {
               route.outputRate.intervals += outputTokens - 1;
               route.outputRate.milliseconds += milliseconds;

@@ -285,7 +285,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
         return new Response('data: {"choices":[{"delta":{"content":"partial text"}}]}\n\ndata: {"error":{"code":"unavailable"}}\n\n');
       }
       if(body.messages.at(-1)?.role==="tool"&&JSON.parse(body.messages.at(-1).content).value==="fixture cut"){
-        assert.deepEqual(options.retryOptions,{retries:2,requireUnsent:true});
+        assert.deepEqual(options.retryOptions,{retries:2,requireUnsent:true,windowsRequestTimeoutMs:240000});
         return new Response('data: {"choices":[{"delta":{"content":"accepted partial continuation"}}]}\n\n');
       }
       return options.signal&&!body.stream
@@ -1526,6 +1526,83 @@ test("saving only the Antigravity Copilot timeout preserves models and leaves in
   assert.equal((await save(null)).copilot_timeout.effective_ms, 180000);
   assert.equal(shared.snapshot().copilot_timeout.effective_ms, 210000);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.file)), original);
+});
+
+test("saving only the Antigravity Copilot stream idle timeout preserves models, defaults to 240s, and locks on CCDX_STREAM_IDLE_TIMEOUT_MS", async t => {
+  const f = fixture(t);
+  await f.runtime.action({ action: "enable", accept_background_copilot: true }, "http://127.0.0.1:2026");
+  const googleStarted = Promise.withResolvers(), firstStarted = Promise.withResolvers(), secondStarted = Promise.withResolvers();
+  const copilotStarted = [firstStarted, secondStarted];
+  const openStream = (signal, started, firstChunk) => new Response(new ReadableStream({ start(controller) {
+    if (firstChunk) controller.enqueue(Buffer.from(firstChunk));
+    signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    started.resolve(signal);
+  } }), { headers: { "content-type": "text/event-stream" } });
+  const runtime = f.createRuntime({
+    ...f.options,
+    streamIdleTimeoutMs: 120000,
+    googleFetch: async (_, { signal }) => openStream(signal, googleStarted, 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}}\n\n'),
+    client: {
+      chatCompletions: async (_, { signal, onUpstreamStart }) => {
+        onUpstreamStart();
+        return openStream(signal, copilotStarted.shift());
+      },
+    },
+  });
+  const invoke = model => {
+    const body = { model, requestType: "agent",
+      request: { contents: [{ role: "user", parts: [{ text: "fixture" }] }] } };
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { method: "POST", url: "/antigravity/v1internal:streamGenerateContent",
+      headers: { host: "127.0.0.1:2026", "content-type": "application/json", authorization: "Bearer FIXTURE" },
+      socket: { remoteAddress: "127.0.0.1" } });
+    return invokeAdapterRequest({}, req, runtime.handle);
+  };
+  const save = value => runtime.action({ action: "models", copilot_stream_idle_timeout_seconds: value }, "http://127.0.0.1:2026");
+  const original = JSON.parse(fs.readFileSync(f.file));
+  assert.deepEqual(runtime.snapshot().copilot_stream_idle_timeout, { default_ms: 240000, effective_ms: 240000, locked: false });
+  assert.equal(runtime.snapshot().copilot_stream_idle_timeout_seconds, null);
+  for (const invalid of [0, 601, 2.5, "240"]) await assert.rejects(save(invalid), { statusCode: 400 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const google = invoke("gemini-native"), googleSignal = await googleStarted.promise;
+  const first = invoke("ccdx-copilot-gemini-4-carbon-high"), firstSignal = await firstStarted.promise;
+  for (let i = 0; i < 8; i++) await new Promise(setImmediate);
+  const settings = await save(300);
+  assert.equal(settings.copilot_stream_idle_timeout.effective_ms, 300000);
+  assert.equal(settings.copilot_stream_idle_timeout_seconds, 300);
+  assert.equal(settings.pending_catalog, null);
+  assert.equal(settings.selected_models, null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)), { ...original, gemini_antigravity_copilot_stream_idle_timeout_seconds: 300 });
+  const second = invoke("ccdx-copilot-gemini-4-carbon-high"), secondSignal = await secondStarted.promise;
+  for (let i = 0; i < 8; i++) await new Promise(setImmediate);
+  t.mock.timers.tick(120000);
+  assert.equal(googleSignal.aborted, true);
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(secondSignal.aborted, false);
+  assert.doesNotMatch((await google).text, /"finishReason":"STOP"/);
+  t.mock.timers.tick(119999);
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(secondSignal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(firstSignal.aborted, true);
+  assert.equal(secondSignal.aborted, false);
+  assert.match((await first).text, /"code":504/);
+  t.mock.timers.tick(60000);
+  assert.equal(secondSignal.aborted, true);
+  assert.match((await second).text, /"code":504/);
+  const locked = f.createRuntime({ ...f.options, env: { ...f.options.env, CCDX_STREAM_IDLE_TIMEOUT_MS: "180000" } });
+  assert.deepEqual(locked.snapshot().copilot_stream_idle_timeout, { default_ms: 240000, effective_ms: 180000, locked: true });
+  await assert.rejects(locked.action({ action: "models", copilot_stream_idle_timeout_seconds: 300 }), { statusCode: 409 });
+  const cleared = await save(null);
+  assert.deepEqual(cleared.copilot_stream_idle_timeout, { default_ms: 240000, effective_ms: 240000, locked: false });
+  assert.equal(cleared.copilot_stream_idle_timeout_seconds, null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file)), original);
+  const adapterLocked = await invokeAdapter({ env: { CCDX_STREAM_IDLE_TIMEOUT_MS: "180000" }, dashboardOptions: { home: f.home } },
+    { method: "GET", url: "/_ccdx/ui/gemini?scope=summary", headers: { host: "127.0.0.1:2026", "x-ccdx-dashboard": "1" } });
+  assert.deepEqual(JSON.parse(adapterLocked.text).copilot_stream_idle_timeout, { default_ms: 240000, effective_ms: 180000, locked: true });
+  const adapterBlankEnv = await invokeAdapter({ env: { CCDX_STREAM_IDLE_TIMEOUT_MS: "" }, dashboardOptions: { home: f.home } },
+    { method: "GET", url: "/_ccdx/ui/gemini?scope=summary", headers: { host: "127.0.0.1:2026", "x-ccdx-dashboard": "1" } });
+  assert.deepEqual(JSON.parse(adapterBlankEnv.text).copilot_stream_idle_timeout, { default_ms: 240000, effective_ms: 240000, locked: false });
 });
 
 test("model selection persists without altering other settings and rejects unavailable or duplicate IDs",async t=>{

@@ -27,7 +27,7 @@ import { createResponsesImagePressureController } from "./responses-image-pressu
 import { createResponseFailureDiagnostics, createHttpFailureDiagnostics, buildHttpFailureDetails, isDiscoveryRequest } from "./response-failures.mjs";
 import { createFailureHistory } from "./failure-history.mjs";
 import { ADAPTER_CACHE_PATH } from "./cache-control.mjs";
-import { loadRuntimeConfig, parsePositiveInteger } from "./runtime-config.mjs";
+import { loadRuntimeConfig, parsePositiveInteger, parseTimerMs } from "./runtime-config.mjs";
 import {
   logRequestFailure,
   sendJsonError,
@@ -109,7 +109,7 @@ export function createAdapterHandler(options = {}) {
   const runtimeConfig = options.env ? loadRuntimeConfig(options.env) : ADAPTER_RUNTIME_CONFIG;
   const upstreamTimeoutMs = parsePositiveInteger(options.upstreamTimeoutMs, ADAPTER_RUNTIME_CONFIG.upstreamTimeoutMs);
   const streamHandshakeTimeoutMs = parsePositiveInteger(options.streamHandshakeTimeoutMs, ADAPTER_RUNTIME_CONFIG.streamHandshakeTimeoutMs);
-  const streamIdleTimeoutMs = parsePositiveInteger(options.streamIdleTimeoutMs, ADAPTER_RUNTIME_CONFIG.streamIdleTimeoutMs);
+  const streamIdleTimeoutMs = parsePositiveInteger(options.streamIdleTimeoutMs, runtimeConfig.streamIdleTimeoutMs);
   const requestBodyTimeoutMs = parsePositiveInteger(options.requestBodyTimeoutMs, ADAPTER_RUNTIME_CONFIG.requestBodyTimeoutMs);
   const acquireRequest = options.acquireRequest || createRequestAdmission({
     maxBytes: inflightBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home }).bytes,
@@ -141,7 +141,7 @@ export function createAdapterHandler(options = {}) {
           if(!result)throw httpError("GitHub model catalog refresh is unavailable",503);
         }}:{}),
         env: options.env, home: options.dashboardOptions?.home, requestBodyTimeoutMs, upstreamTimeoutMs, streamIdleTimeoutMs,
-        streamIdleTimeoutConfigured: Boolean((options.env || process.env).CCDX_STREAM_IDLE_TIMEOUT_MS),
+        streamIdleTimeoutConfigured: parseTimerMs((options.env || process.env).CCDX_STREAM_IDLE_TIMEOUT_MS, 0) > 0,
         copilotTimeoutMs: runtimeConfig.antigravityCopilotTimeoutMs,
         ...options.antigravityOptions });
       return antigravity;

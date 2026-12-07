@@ -2145,6 +2145,54 @@ test("only the default Neon gateway stream with enabled tools gets extra idle he
   }
 });
 
+test("Antigravity Copilot stream idle override honors explicit budgets and preserves Neon tool floor only on defaults", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const neon = { ...catalog.data[0], id: "gemini-4-neon" };
+  for (const { id, streamIdleTimeoutMs = 120_000, streamIdleTimeoutConfigured = false, copilotStreamIdleTimeoutMs, explicit = false, expectedMs, expectedWindowsMs } of [
+    { id: "gemini-4-carbon", copilotStreamIdleTimeoutMs: 240_000, explicit: false, expectedMs: 240_000, expectedWindowsMs: 240_000 },
+    { id: "gemini-4-neon", copilotStreamIdleTimeoutMs: 240_000, explicit: false, expectedMs: 300_000, expectedWindowsMs: 300_000 },
+    { id: "gemini-4-neon", copilotStreamIdleTimeoutMs: 180_000, explicit: true, expectedMs: 180_000, expectedWindowsMs: 180_000 },
+    { id: "gemini-4-carbon", copilotStreamIdleTimeoutMs: 360_000, explicit: true, expectedMs: 360_000, expectedWindowsMs: 360_000 },
+    { id: "gemini-4-neon", streamIdleTimeoutMs: 180_000, streamIdleTimeoutConfigured: true, copilotStreamIdleTimeoutMs: 180_000, explicit: false, expectedMs: 180_000, expectedWindowsMs: 180_000 },
+  ]) {
+    let signal;
+    const { handler } = fixture({
+      models: () => ({ data: [neon, catalog.data[0]] }),
+      streamIdleTimeoutMs,
+      streamIdleTimeoutConfigured,
+      generationSettings: () => ({
+        selection: null,
+        copilotTimeoutMs: 180_000,
+        copilotStreamIdleTimeoutMs,
+        copilotStreamIdleTimeoutExplicit: explicit,
+        preferred: null,
+      }),
+      client: {
+        async chatCompletions(_body, options) {
+          await options.onUpstreamStart();
+          assert.equal(options.retryOptions.windowsRequestTimeoutMs, expectedWindowsMs);
+          signal = options.signal;
+          return new Response(new ReadableStream({ start(controller) {
+            signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+          } }), { headers: { "content-type": "text/event-stream" } });
+        },
+      },
+    });
+    const request = { contents: [{ role: "user", parts: [{ text: "fixture" }] }],
+      tools: [{ functionDeclarations: [{ name: "lookup" }] }] };
+    const gateway = { model: "ccdx-copilot-" + id + "-high", launch: {}, method: "streamGenerateContent" };
+    const call = invoke(handler, request, { gateway });
+    await bounded(new Promise(resolve => call.res.once("headers-flushed", resolve)));
+    t.mock.timers.tick(expectedMs - 1);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(signal.aborted, true);
+    const result = await call.done;
+    assert.equal(result.status, 200);
+    assert.doesNotMatch(result.text, /"finishReason":"STOP"/);
+  }
+});
+
 test("upstream rate rejection stays an HTTP 429 even after a long wait for headers", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dispatched=Promise.withResolvers(), source=Promise.withResolvers();

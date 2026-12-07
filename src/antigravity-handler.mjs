@@ -109,10 +109,10 @@ function rejectionRetryAt(upstream) {
 export function createAntigravityHandler({client,models=()=>[],selectedModels=()=>null,defaultModel=()=>null,enabled=()=>false,privacy,searchFn,imageFn,guardSource,sourceProfile,acquireRequest=async()=>()=>{},sourceAdmission,applicationEvidence,
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
-  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
+  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,copilotStreamIdleTimeoutMs,streamIdleTimeoutMs=60000,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
-  generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
+  generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, copilotStreamIdleTimeoutMs, copilotStreamIdleTimeoutExplicit:copilotStreamIdleTimeoutMs!==undefined, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
   const acquireControl=createRequestAdmission({maxBytes:4*CONTROL_BODY_BYTES,maxQueued:8});
   const opaqueReasoning=createAntigravityOpaqueReasoning();
@@ -408,7 +408,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
       if(req.method!=="POST"||!body||typeof body.model!=="string"||!body.request)throw httpError("Invalid Antigravity generation request",400);
       if(isGatewayPlaceholder(body.model))throw httpError("Stored Antigravity model identifier is no longer usable.",409);
-      const { selection, copilotTimeoutMs:requestCopilotTimeoutMs, preferred }=generationSettings(config);
+      const { selection, copilotTimeoutMs:requestCopilotTimeoutMs, copilotStreamIdleTimeoutMs:requestCopilotStreamIdleMs, copilotStreamIdleTimeoutExplicit, preferred }=generationSettings(config);
       if(body.model.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
         const selected=resolveNativeModel(body.model,config);
         if(!selected)throw httpError("The selected Gemini source is unavailable",503);
@@ -865,9 +865,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       const reasoningEffort=converted.chat.reasoning_effort;
       const toolsAllowed=converted.originalNames.size>0&&converted.chat.tool_choice!=="none";
+      const baseCopilotStreamIdleMs=requestCopilotStreamIdleMs??streamIdleTimeoutMs;
       // Neon can return all arguments for a large tool call in one late frame.
       const copilotStreamIdleMs=gateway&&toolsAllowed&&target.model==="gemini-4-neon"&&!streamIdleTimeoutConfigured
-        &&streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs?NEON_TOOL_STREAM_IDLE_MS:streamIdleTimeoutMs;
+        &&!copilotStreamIdleTimeoutExplicit&&baseCopilotStreamIdleMs<NEON_TOOL_STREAM_IDLE_MS
+        &&(requestCopilotStreamIdleMs!==undefined||streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs)
+        ?NEON_TOOL_STREAM_IDLE_MS:baseCopilotStreamIdleMs;
       markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,
         max_output_tokens_sent:converted.chat.max_completion_tokens??converted.chat.max_tokens,
@@ -876,7 +879,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
       const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true,
-        ...(stream&&copilotStreamIdleMs>streamIdleTimeoutMs?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},
+        ...(stream&&copilotStreamIdleMs>Math.min(streamIdleTimeoutMs,RUNTIME_DEFAULTS.streamIdleTimeoutMs)?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},
         ...(compacting?{}:{onBodySent:releaseInput}),
         onUpstreamStart:()=>bindAndDispatch("github",profile,()=>{
           abort.signal.throwIfAborted();

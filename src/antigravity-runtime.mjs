@@ -27,13 +27,14 @@ import {createAntigravityBindings, validModel} from "./antigravity-bindings.mjs"
 import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
 import {antigravityCatalogKeys, readAntigravityCatalogChoices, writeAntigravityCatalogChoice,
   sameAntigravityCatalogChoice, createAntigravityCatalogIdentifiers, antigravityCatalogIdentifiersPath} from "./antigravity-catalog-state.mjs";
-import {parseTimerMs} from "./runtime-config.mjs";
+import {parseTimerMs,RUNTIME_DEFAULTS} from "./runtime-config.mjs";
 import {antigravityCopilotModels,antigravityGroupingClient,groupAntigravityModels,planAntigravityGatewayMenu,ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX} from "./antigravity-models.mjs";
 
 const execute=promisify(execFile),key="gemini_antigravity_enabled";
 const { models:modelKey, defaultModel:defaultKey, pending:pendingKey, seed:seedKey }=antigravityCatalogKeys;
 const initialDefaultModel=ANTIGRAVITY_MODEL_PREFIX+"gemini-4-carbon-high";
 const timeoutKey="gemini_antigravity_copilot_timeout_seconds";
+const streamIdleTimeoutKey="gemini_antigravity_copilot_stream_idle_timeout_seconds";
 const launchModeKey="gemini_antigravity_launch_mode";
 const validLaunchMode=value=>["google","gateway","gateway_chat"].includes(value);
 const validTimeout=value=>Number.isSafeInteger(value)&&value>=1&&value<=600;
@@ -42,7 +43,7 @@ const gatewayNativeAlias=row=>ANTIGRAVITY_NATIVE_PREFIX+createHash("sha256").upd
 
 export function createAntigravityRuntime({client,models=()=>[],refreshModels,privacy,home=os.homedir(),env=process.env,platform=process.platform,inspect=inspectGeminiApp,
   exec=execute,launchWindows=launchWindowsAntigravity,searchFn,imageFn,guardSource,googleFetch,acquireRequest,applicationControl,readToken=()=>readSavedGithubToken(home),
-  upstreamTimeoutMs=180000,copilotTimeoutMs,nativeSources=()=>[],getSource=()=>null,handleGatewayRequest,startGateway=startAntigravityGateway,...timeouts}={}) {
+  upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs,streamIdleTimeoutConfigured=false,nativeSources=()=>[],getSource=()=>null,handleGatewayRequest,startGateway=startAntigravityGateway,...timeouts}={}) {
   const options={home,env},guard=createConversationSourceGuard(options),access=createAccessSettingsReader(options);
   const continuationStore=createAntigravityContinuationStore(options);
   const catalogIdentifiers=createAntigravityCatalogIdentifiers(options);
@@ -63,12 +64,18 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const {active,staged,prior}=readAntigravityCatalogChoices(saved);
     const snapshot={configured:Object.hasOwn(saved,key),enabled:saved[key]===true,...active,pending_catalog:staged,catalog_seed:prior,
       copilot_timeout_seconds:validTimeout(saved[timeoutKey])?saved[timeoutKey]:null,
+      copilot_stream_idle_timeout_seconds:validTimeout(saved[streamIdleTimeoutKey])?saved[streamIdleTimeoutKey]:null,
       launch_preference:validLaunchMode(saved[launchModeKey])?saved[launchModeKey]:null};
     settingsVersion=version;settingsSnapshot=snapshot;
     return snapshot;
   };
   const defaultCopilotTimeoutMs=parseTimerMs(env.CCDX_UPSTREAM_TIMEOUT_MS,180000);
   const effectiveCopilotTimeoutMs=saved=>copilotTimeoutMs??(saved.copilot_timeout_seconds===null?defaultCopilotTimeoutMs:saved.copilot_timeout_seconds*1000);
+  const envStreamIdleTimeoutMs=parseTimerMs(env.CCDX_STREAM_IDLE_TIMEOUT_MS,0)||undefined;
+  const effectiveStreamIdleConfigured=streamIdleTimeoutConfigured===true||envStreamIdleTimeoutMs!==undefined;
+  const lockedCopilotStreamIdleTimeoutMs=effectiveStreamIdleConfigured?(streamIdleTimeoutMs??envStreamIdleTimeoutMs??RUNTIME_DEFAULTS.streamIdleTimeoutMs):undefined;
+  const defaultCopilotStreamIdleTimeoutMs=240000;
+  const effectiveCopilotStreamIdleTimeoutMs=saved=>lockedCopilotStreamIdleTimeoutMs??(saved.copilot_stream_idle_timeout_seconds===null?defaultCopilotStreamIdleTimeoutMs:saved.copilot_stream_idle_timeout_seconds*1000);
   const available=(saved=settings())=>saved.enabled&&access().providers.github?models():[];
   const nativeModels=(sourceId=settings().native_source)=>{
     if(!sourceId)return [];
@@ -236,8 +243,12 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       const model=profile&&owner===bindings.hashProfile(profile)&&nativeModels(selected).find(entry=>entry.id===(pinned||body.model));
       if(model)return{source:selected,model:model.id};
       throw httpError("The conversation belongs to another model source",409);
-    },fetchGoogle:googleFetch,acquireRequest,upstreamTimeoutMs,...timeouts,generationSettings(saved){
-      return { selection:saved.selected_models, copilotTimeoutMs:effectiveCopilotTimeoutMs(saved), preferred:saved.default_model };
+    },fetchGoogle:googleFetch,acquireRequest,upstreamTimeoutMs,...(streamIdleTimeoutMs!==undefined?{streamIdleTimeoutMs}:envStreamIdleTimeoutMs!==undefined?{streamIdleTimeoutMs:envStreamIdleTimeoutMs}:{}),
+    streamIdleTimeoutConfigured:effectiveStreamIdleConfigured,...timeouts,generationSettings(saved){
+      return { selection:saved.selected_models, copilotTimeoutMs:effectiveCopilotTimeoutMs(saved),
+        copilotStreamIdleTimeoutMs:effectiveCopilotStreamIdleTimeoutMs(saved),
+        copilotStreamIdleTimeoutExplicit:lockedCopilotStreamIdleTimeoutMs===undefined&&saved.copilot_stream_idle_timeout_seconds!==null,
+        preferred:saved.default_model };
     }});
   function rejectGateway(res,message,status){
     const origin=status<500?"client_validation":"transport";
@@ -309,7 +320,9 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       recoveries=recoveryOwners(config,sourceEnabled,legacyOnly).flatMap(owner=>handler.continuation.recoveryRows(owner,{legacyOnly}))
         .sort((a,b)=>b.at-a.at).slice(0,20);
     }catch{continuationUnavailable=true;}
-    return {source:"gemini_antigravity",...config,recoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
+    return {source:"gemini_antigravity",...config,recoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),
+      copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
+      copilot_stream_idle_timeout:{effective_ms:effectiveCopilotStreamIdleTimeoutMs(config),default_ms:defaultCopilotStreamIdleTimeoutMs,locked:lockedCopilotStreamIdleTimeoutMs!==undefined},
       source_enabled:sourceEnabled,default_model_unavailable:defaultUnavailable,models_reload_required:reload,app:visibleApp,application:current||null,route_observed:activity.observed,
       enterprise_gateway_running:gatewayActive,gateway_models_omitted:gatewayMenu?.omitted||0,google_models_omitted:expected.length-published.length,
       catalog_reload:{google:googleReload,gateway:gatewayReload},
@@ -318,11 +331,12 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       models:listed,model_groups:groups,activity,last_operation:lastOperation};
   }
   async function action(input={},baseUrl){
-    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
+    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","copilot_stream_idle_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
     const operation=input.action||"status";
     const protocol=input.wire_protocol;
     if(protocol!==undefined&&(operation!=="gateway-open"||!["genai","openai"].includes(protocol)))throw httpError("Choose genai or openai when opening the Antigravity gateway",400);
     const timeout=input.copilot_timeout_seconds;
+    const streamIdleTimeout=input.copilot_stream_idle_timeout_seconds;
     const nativeSource=input.native_source;
     if(!["status","summary","refresh","models","save-models","sync-models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover"].includes(operation))throw httpError("Unknown Gemini operation",400);
     if(input.recovery_id!==undefined&&operation!=="recover")throw httpError("Recovery requires the recover operation",400);
@@ -344,6 +358,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(timeout!==undefined){
       if(!changingModels||timeout!==null&&!validTimeout(timeout))throw httpError("Choose a Copilot timeout from 1 to 600 seconds, or use the default",400);
       if(copilotTimeoutMs!==undefined)throw httpError("Copilot timeout is controlled by the startup environment",409);
+    }
+    if(streamIdleTimeout!==undefined){
+      if(!changingModels||streamIdleTimeout!==null&&!validTimeout(streamIdleTimeout))throw httpError("Choose a Copilot stream idle timeout from 1 to 600 seconds, or use the default",400);
+      if(lockedCopilotStreamIdleTimeoutMs!==undefined)throw httpError("Copilot stream idle timeout is controlled by the startup environment",409);
     }
     if(operation==="web-open"||operation==="web-restart"){
       const mode=input.launch_mode;
@@ -370,7 +388,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     if(changingModels||operation==="sync-models"){
       const ids=input.models;
-      if(ids!==undefined||changingModels&&timeout===undefined&&nativeSource===undefined||input.default_model!==undefined){
+      if(ids!==undefined||changingModels&&timeout===undefined&&streamIdleTimeout===undefined&&nativeSource===undefined||input.default_model!==undefined){
         const known=new Set(antigravityCopilotModels(models()).map(model=>model.id));
         if(!Array.isArray(ids)||ids.length>100||new Set(ids).size!==ids.length||ids.some(id=>!known.has(id)))throw httpError("Choose available Antigravity models",400);
       }
@@ -400,6 +418,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
         }
         if(timeout===null)delete saved[timeoutKey];
         else if(timeout!==undefined)saved[timeoutKey]=timeout;
+        if(streamIdleTimeout===null)delete saved[streamIdleTimeoutKey];
+        else if(streamIdleTimeout!==undefined)saved[streamIdleTimeoutKey]=streamIdleTimeout;
         atomicWriteFileIfChangedSync(file,JSON.stringify(saved,null,2)+"\n",{mode:0o600});
       });
       lastOperation={action:operation,status:operation==="sync-models"?"models_synced":"models_saved"};

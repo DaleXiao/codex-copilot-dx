@@ -1,6 +1,6 @@
 (() => {
   const el=id=>document.getElementById(id),language=globalThis.ccdxLanguage;
-  let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,nativeDraft,notice=null,pendingAction=null;
+  let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,streamIdleTimeoutDraft,nativeDraft,notice=null,pendingAction=null;
   let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false;
   let reading, renderedSources, renderedCatalog, modelRows=[], lastFieldFocus;
   let recoveryKey;
@@ -18,9 +18,11 @@
   };
   const modelsDirty=()=>currentDefault()!==savedDefault()||draft!==null&&JSON.stringify([...draft].sort())!==JSON.stringify(selected().sort());
   const savedTimeout=()=>String(state?.copilot_timeout_seconds??'');
-  const timeoutDirty=()=>timeoutDraft!==undefined&&timeoutDraft!==savedTimeout();
+  const timeoutDirty=()=>!state?.copilot_timeout?.locked&&timeoutDraft!==undefined&&timeoutDraft!==savedTimeout();
+  const savedStreamIdleTimeout=()=>String(state?.copilot_stream_idle_timeout_seconds??'');
+  const streamIdleTimeoutDirty=()=>!state?.copilot_stream_idle_timeout?.locked&&streamIdleTimeoutDraft!==undefined&&streamIdleTimeoutDraft!==savedStreamIdleTimeout();
   const nativeDirty=()=>nativeDraft!==undefined&&nativeDraft!==savedNative();
-  const dirty=()=>modelsDirty()||timeoutDirty()||nativeDirty();
+  const dirty=()=>modelsDirty()||timeoutDirty()||streamIdleTimeoutDirty()||nativeDirty();
   const syncSaveControls=()=>{
     el('gemini-save').disabled=busy||sharedPending||!dirty();
     el('gemini-cancel').disabled=busy||sharedPending||!dirty();
@@ -80,6 +82,14 @@
       const value=limit.locked?String(limit.effective_ms/1000):timeoutDraft??savedTimeout();
       if(timeout.value!==value)timeout.value=value;
       timeout.placeholder=language.format('gemini_timeout_default',{seconds:limit.default_ms/1000});
+    }
+    const streamIdle=el('gemini-copilot-stream-idle-timeout'),streamIdleLimit=state.copilot_stream_idle_timeout;
+    streamIdle.disabled=busy||sharedPending||!streamIdleLimit||streamIdleLimit.locked;
+    el('gemini-stream-idle-timeout-lock').hidden=streamIdleLimit?.locked!==true;
+    if(streamIdleLimit){
+      const value=streamIdleLimit.locked?String(streamIdleLimit.effective_ms/1000):streamIdleTimeoutDraft??savedStreamIdleTimeout();
+      if(streamIdle.value!==value)streamIdle.value=value;
+      streamIdle.placeholder=language.format('gemini_timeout_default',{seconds:streamIdleLimit.default_ms/1000});
     }
     const native=el('gemini-native-source'), sources=state.native_sources||[];
     el('gemini-native-source-field').hidden=!sources.length&&!savedNative();
@@ -182,7 +192,7 @@
       const value=await response.json();if(!response.ok)throw Error(value.error||'Antigravity setup failed');
       if(controller.signal.aborted)return;
       state=value;if(action==='models'||action==='save-models'){
-        draft=null;defaultDraft=undefined;timeoutDraft=undefined;nativeDraft=undefined;showSaved=true;clearTimeout(savedTimer);savedTimer=setTimeout(()=>{showSaved=false;render()},2200);
+        draft=null;defaultDraft=undefined;timeoutDraft=undefined;streamIdleTimeoutDraft=undefined;nativeDraft=undefined;showSaved=true;clearTimeout(savedTimer);savedTimer=setTimeout(()=>{showSaved=false;render()},2200);
       }
       globalThis.ccdxGeminiStatus=state;
       if(action&&action!=='summary'){
@@ -206,12 +216,14 @@
     const preferred=currentDefault();
     void load(modelsDirty()||nativeDirty()?'save-models':'models',{...(modelsDirty()?{models:draft||selected(),...(preferred!==savedDefault()?{default_model:preferred}:{})}:{}),
       ...(timeoutDirty()?{copilot_timeout_seconds:timeoutDraft===''?null:Number(timeoutDraft)}:{}),
+      ...(streamIdleTimeoutDirty()?{copilot_stream_idle_timeout_seconds:streamIdleTimeoutDraft===''?null:Number(streamIdleTimeoutDraft)}:{}),
       ...(nativeDirty()?{native_source:nativeDraft}:{})});
   });
   el('gemini-sync').addEventListener('click',()=>{if(!dirty()&&state?.pending_catalog)void load('sync-models')});
   el('gemini-copilot-timeout').addEventListener('input',event=>{timeoutDraft=event.target.value;notice=null;clear('gemini-note');syncSaveControls()});
+  el('gemini-copilot-stream-idle-timeout').addEventListener('input',event=>{streamIdleTimeoutDraft=event.target.value;notice=null;clear('gemini-note');syncSaveControls()});
   el('gemini-native-source').addEventListener('change',event=>{nativeDraft=event.target.value||null;notice=null;clear('gemini-note');syncSaveControls()});
-  el('gemini-cancel').addEventListener('click',()=>{draft=null;defaultDraft=undefined;timeoutDraft=undefined;nativeDraft=undefined;notice=null;clear('gemini-note');render()});
+  el('gemini-cancel').addEventListener('click',()=>{draft=null;defaultDraft=undefined;timeoutDraft=undefined;streamIdleTimeoutDraft=undefined;nativeDraft=undefined;notice=null;clear('gemini-note');render()});
   el('gemini-use-app-default').addEventListener('click',()=>{defaultDraft=null;render();el('gemini-save').focus();});
   el('gemini-open').addEventListener('click',()=>{if(globalThis.ccdxApplicationControls)globalThis.ccdxApplicationControls.open('antigravity');else void load('open')});
   window.addEventListener('ccdx:application-state',event=>{if(event.detail?.id==='antigravity'){sharedApplication=event.detail.application;sharedPending=event.detail.pending;render()}});

@@ -94,6 +94,7 @@
     gemini_open_sources: ["Model sources", "前往模型来源"],
     gemini_new_chat_default: ["New chat default", "新会话默认"],
     gemini_copilot_timeout: ["Copilot response-header timeout (s)", "Copilot 响应头超时（秒）"],
+    gemini_copilot_stream_idle_timeout: ["Copilot stream idle timeout (s)", "Copilot 流式空闲超时（秒）"],
     gemini_timeout_default: ["Default: {seconds}", "默认：{seconds}"],
     gemini_native_source: ["Custom Gemini source", "自定义 Gemini 来源"],
     gemini_native_source_none: ["None", "不使用"],

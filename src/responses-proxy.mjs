@@ -386,7 +386,8 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
       return { successful: true, compacted: true };
     }
     if (resp.ok) {
-      let response = parseSuccessfulResponsesResult(data);
+      const original = parseSuccessfulResponsesResult(data);
+      let response = original;
       if (response.status === "failed") {
         const failure = { event: { type: "response.failed", response }, eventType: "response.failed" };
         let selected;
@@ -439,7 +440,7 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         contentType: "application/json",
         allowReasoningIncluded: response.status !== "failed",
       }));
-      res.end(data);
+      res.end(response === original ? data : JSON.stringify(response));
       return { successful: response.status !== "failed" && response.status !== "incomplete", compacted: false };
     }
     res.writeHead(resp.status, safeUpstreamResponseHeaders(resp.headers, {

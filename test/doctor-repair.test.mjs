@@ -107,3 +107,30 @@ test("online doctor rejects HTTP 200 error envelopes instead of reporting zero m
     ? { login: "fixture", id: 1 } : url.endsWith("/token") ? { token: "service" } : { error: { message: "business failure" } }) });
   assert.equal(checks.at(-1).kind, "err");assert.match(checks.at(-1).message, /despite HTTP 200/);
 });
+
+test("doctor --fix cleans orphaned runtime snapshots older than 24h while preserving recent ones", async t => {
+  const f = fixture(t);
+  const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
+  const oldOrphan = path.join(root, "current-old999");
+  const recentOrphan = path.join(root, "current-new888");
+  for (const dir of [oldOrphan, recentOrphan]) {
+    fs.mkdirSync(path.join(dir, "codex-copilot-dx"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "codex-copilot-dx", "package.json"), '{"version":"1.6.4"}');
+  }
+  const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(oldOrphan, ancient, ancient);
+  const checks = await repairDoctor({
+    ...f,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  });
+  const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
+  assert.equal(runtimeCheck?.kind, "ok");
+  assert.equal(runtimeCheck?.result, "fixed_verified");
+  assert.match(runtimeCheck.message, /removed 1 stale or orphaned directory/);
+  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.equal(fs.existsSync(recentOrphan), true);
+});

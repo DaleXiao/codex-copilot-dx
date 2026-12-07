@@ -151,6 +151,42 @@ test('pruneNightlyRuntimes preserves complete unowned runtimes and cleans partia
   assert.equal(fs.existsSync(residue), false, 'partial-delete residue must be cleaned');
   assert.equal(fs.existsSync(excluded), true);
 
+  // POSIX EPERM on kill(pid, 0) indicates a foreign-UID reused PID and is pruned, while live PIDs and win32 EPERM are kept.
+  const epermDir = path.join(root, 'current-epm111');
+  const liveDir = path.join(root, 'current-liv222');
+  for (const [dir, owner] of [[epermDir, 424242], [liveDir, 525252]]) {
+    fs.mkdirSync(path.join(dir, 'codex-copilot-dx'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'codex-copilot-dx', 'package.json'), '{"version":"1.6.4"}');
+    fs.writeFileSync(path.join(dir, '.ccdx-runtime-owner.json'), JSON.stringify({ owner }));
+    fs.utimesSync(path.join(dir, '.ccdx-runtime-owner.json'), old, old);
+    fs.utimesSync(dir, old, old);
+  }
+  const fakeKill = pid => {
+    if (pid === 424242) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    if (pid === 525252) return true;
+    throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+  };
+  const winResult = await pruneNightlyRuntimes(root, { exclude: [excluded], platform: 'win32', kill: fakeKill });
+  assert.equal(winResult.removed, 0);
+  assert.equal(fs.existsSync(epermDir), true, 'win32 conservatively retains EPERM leases');
+
+  const macResult = await pruneNightlyRuntimes(root, { exclude: [excluded], platform: 'darwin', kill: fakeKill });
+  assert.equal(macResult.removed, 1);
+  assert.equal(fs.existsSync(epermDir), false, 'POSIX EPERM reused PID lease must be pruned');
+  assert.equal(fs.existsSync(liveDir), true, 'live owner lease must survive');
+  assert.equal(fs.existsSync(complete), true, 'complete unowned runtime still survives default prune');
+
+  // Explicit pruneUnowned (used by doctor --fix) cleans old complete unowned runtimes while honoring unownedMinAgeMs.
+  const tooFresh = await pruneNightlyRuntimes(root, { exclude: [excluded], pruneUnowned: true, unownedMinAgeMs: 24 * 60 * 60 * 1000, platform: 'darwin', kill: fakeKill });
+  assert.equal(tooFresh.removed, 0);
+  assert.equal(fs.existsSync(complete), true);
+  const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(complete, ancient, ancient);
+  const cleaned = await pruneNightlyRuntimes(root, { exclude: [excluded], pruneUnowned: true, unownedMinAgeMs: 24 * 60 * 60 * 1000, platform: 'darwin', kill: fakeKill });
+  assert.equal(cleaned.removed, 1);
+  assert.equal(fs.existsSync(complete), false);
+  assert.equal(fs.existsSync(liveDir), true);
+  assert.equal(fs.existsSync(excluded), true);
 });
 
 test('manual update refreshes the idle baseline after requests finish during preparation', { timeout: 5000 }, async t => {

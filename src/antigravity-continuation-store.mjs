@@ -94,8 +94,38 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         CREATE TRIGGER IF NOT EXISTS account_link_insert AFTER INSERT ON account_links BEGIN
           UPDATE storage SET bytes = bytes + length(new.body) + 256 WHERE id = 1;
         END;
-        COMMIT;
       `);
+      const accountingTriggers = handle.prepare(`SELECT COUNT(*) AS count FROM sqlite_master
+        WHERE type='trigger' AND name IN ('account_link_update','account_link_delete','alias_insert','alias_update','alias_delete')`).get().count;
+      handle.exec(`
+        CREATE TRIGGER IF NOT EXISTS account_link_update AFTER UPDATE OF body ON account_links BEGIN
+          UPDATE storage SET bytes = bytes + length(new.body) - length(old.body) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS account_link_delete AFTER DELETE ON account_links BEGIN
+          UPDATE storage SET bytes = bytes - length(old.body) - 256 WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS alias_insert AFTER INSERT ON aliases BEGIN
+          UPDATE storage SET bytes = bytes + length(new.id) + length(new.scope) + length(new.conversation) + 64 WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS alias_update AFTER UPDATE OF id, scope, conversation ON aliases BEGIN
+          UPDATE storage SET bytes = bytes
+            + (length(new.id) + length(new.scope) + length(new.conversation))
+            - (length(old.id) + length(old.scope) + length(old.conversation)) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS alias_delete AFTER DELETE ON aliases BEGIN
+          UPDATE storage SET bytes = bytes - length(old.id) - length(old.scope) - length(old.conversation) - 64 WHERE id = 1;
+        END;
+      `);
+      if (accountingTriggers < 5 || handle.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes < 0) {
+        handle.exec(`
+          UPDATE storage SET bytes =
+            COALESCE((SELECT SUM(length(body) + 256) FROM records), 0) +
+            COALESCE((SELECT SUM(length(body) + 256) FROM account_links), 0) +
+            COALESCE((SELECT SUM(length(id) + length(scope) + length(conversation) + 64) FROM aliases), 0)
+          WHERE id = 1;
+        `);
+      }
+      handle.exec("COMMIT;");
       findRecord = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? AND id=?");
       findAlias = handle.prepare("SELECT scope, conversation FROM aliases WHERE id=?");
       insertAlias = handle.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?, ?)");
@@ -224,6 +254,8 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           if (findAlias.get(alias)?.scope !== id)
             throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
         }
+        if (keys.length && db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
+          throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
       },
     };
   }

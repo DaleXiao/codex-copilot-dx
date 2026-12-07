@@ -62,9 +62,15 @@ export function nightlyRuntimeRoot({home=os.homedir()}={}) { return path.join(ho
 const RUNTIME_LEASE = '.ccdx-runtime-owner.json';
 const RUNTIME_RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
 
-function processPresent(pid) {
-  try { process.kill(pid, 0);return true; }
-  catch (error) { return error.code !== 'ESRCH'; }
+function processPresent(pid, { platform = process.platform, kill = process.kill } = {}) {
+  try { kill(pid, 0);return true; }
+  catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    // On POSIX, runtime lease directories are per-user (mode 0700). EPERM means
+    // another UID reused the exited PID and cannot be the CCDX lease holder.
+    if (error?.code === 'EPERM' && platform !== 'win32') return false;
+    return true;
+  }
 }
 
 function removeRuntimeDirectorySync(directory) {
@@ -98,29 +104,38 @@ async function hasRuntimePayload(directory) {
   return false;
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, exclude = [] } = {}) {
+export async function pruneNightlyRuntimes(root, { now = Date.now, pruneUnowned = false, minAgeMs = 300_000, unownedMinAgeMs = minAgeMs, exclude = [], platform = process.platform, kill = process.kill } = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
-  for (const entry of await fs.promises.readdir(root, { withFileTypes: true })) {
+  let entries;
+  try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
+  catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0 };throw error; }
+  let removed = 0, kept = 0;
+  for (const entry of entries) {
     if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
-    if (excluded.has(path.resolve(directory))) continue;
+    if (excluded.has(path.resolve(directory))) { kept++;continue; }
     try {
       let stat;
       try { stat = await fs.promises.lstat(file); }
       catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const dirStat = await fs.promises.lstat(directory);
-        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= 300_000 && !await hasRuntimePayload(directory))
-          await removeRuntimeDirectory(directory);
+        const complete = await hasRuntimePayload(directory);
+        const requiredAge = complete ? unownedMinAgeMs : minAgeMs;
+        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= requiredAge && (pruneUnowned || !complete)) {
+          await removeRuntimeDirectory(directory);removed++;
+        } else kept++;
         continue;
       }
-      if (!stat.isFile() || now() - stat.mtimeMs < 300_000) continue;
+      if (!stat.isFile() || now() - stat.mtimeMs < minAgeMs) { kept++;continue; }
       const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 512 }));
       const pids = [lease.owner, ...(lease.worker === undefined ? [] : [lease.worker])];
-      if (pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && !processPresent(pid)))
-        await removeRuntimeDirectory(directory);
-    } catch { /* Unowned or concurrently removed runtime. */ }
+      if (pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && !processPresent(pid, { platform, kill }))) {
+        await removeRuntimeDirectory(directory);removed++;
+      } else kept++;
+    } catch { kept++;/* Unowned or concurrently removed runtime. */ }
   }
+  return { removed, kept };
 }
 
 function ownNightlyRuntime(root, prefix) {

@@ -216,3 +216,24 @@ test("Codex model runtime ignores another credential's cache and redacts refresh
   assert.match(runtime.codexRegistry.lastError, /Bearer <redacted>/);
   assert.doesNotMatch(runtime.codexRegistry.lastError, /ghp_must_not_leak/);
 });
+
+test("long refresh error diagnostics clip cleanly with ellipsis so wrapped notices keep their closing parenthesis", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-runtime-long-err-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const logs = [];
+  const client = clientWithList(async () => {
+    throw new Error("Copilot API upstream failure: " + "detail ".repeat(60));
+  });
+  const runtime = createProfileModelRuntime({
+    codexClient: client,
+    codexCredentialFingerprint: CREDENTIAL_FINGERPRINT,
+    home,
+    log: (kind, message) => logs.push({ kind, message }),
+  });
+  await runtime.initialize();
+  assert.ok(runtime.codexRegistry.lastError.length <= 180);
+  assert.ok(runtime.codexRegistry.lastError.endsWith("…"));
+  const warn = logs.find(entry => entry.kind === "warn");
+  assert.ok(warn?.message.endsWith("…)"), warn?.message);
+  assert.ok(warn.message.length <= 260);
+});

@@ -53,7 +53,8 @@ function safeRefreshError(error, { timedOut = false, timeoutMs } = {}) {
     .replace(/\b(?:github_pat_|gh[pousr]_|copilot_)[A-Za-z0-9._-]+\b/gi, "<redacted>")
     .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
     .trim();
-  return (raw || "Model refresh failed").slice(0, 240);
+  const cleaned = raw || "Model refresh failed";
+  return cleaned.length > 180 ? `${cleaned.slice(0, 179).trimEnd()}…` : cleaned;
 }
 
 export function createProfileModelRuntime({

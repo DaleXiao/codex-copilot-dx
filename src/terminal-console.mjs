@@ -16,7 +16,16 @@ export function createTerminalConsole({ output = process.stdout, errorOutput = p
   timers = { setTimeout, clearTimeout }, now = Date.now } = {}) {
   let running = false, timer = null, lines = 0, frame = 0, lastRead = 0, data = {}, projection = projectTerminalState();
   let imageRuntime = null;
-  let notices = 0, lastNotice = "", lastPrintedNotice = "", previous = [];
+  let notices = 0, lastNotice = "", lastNoticeAt = null, lastPrintedNotice = "", previous = [];
+  const formatNotice = (message, max = 360) => {
+    const normalized = message.replace(/\s+/g, " ").trim();
+    if (normalized.length <= max) return normalized;
+    const cut = normalized.slice(0, max - 1);
+    const boundary = cut.lastIndexOf(" ");
+    return `${boundary >= Math.floor(max * 0.6) ? cut.slice(0, boundary) : cut}…`;
+  };
+  const isModelOrCopilotNotice = text => /Could not refresh model list|Model refresh timed out|Copilot token/i.test(text);
+  const isModelOrCopilotRecovery = text => /^\[OK\]\s+(?:Model catalog refreshed:|.*Copilot token refreshed\b)/.test(text);
   let content = [], styledContent = [], styledTheme, dirty = true, readFailed = false, updatedAt = null, fits = true;
   let current = { theme: DEFAULT_TERMINAL_ANIMATION_THEME, color_theme: "green", terminal_animation_enabled: true };
   let frameDelay = 1000;
@@ -89,7 +98,7 @@ export function createTerminalConsole({ output = process.stdout, errorOutput = p
       const appRows = view.clients.map(client => `${clip(client.name, appSize - 1).padEnd(appSize)}${clip(client.setup, setupSize - 1).padEnd(setupSize)}${String(readFailed || client.active === null ? "—" : client.active).padStart(6)}`);
       const issue = view.issue?.label;
       const notice = issue ? `Last request issue: ${issue}`
-        : notices ? `${notices} ${notices === 1 ? "notice" : "notices"}. Run ccdx status --details.`
+        : lastNotice && notices ? `${notices} ${notices === 1 ? "notice" : "notices"}. Run ccdx status --details.`
           : imageRuntime?.error ? "Image tools need attention. Run ccdx app codex image status." : "";
       content = [clip(heading, width), clip(webAddress, width), sourceHeader,
         ...(view.sources ? wrap(view.sources.map(source => source.name).join(", "), width) : []),
@@ -157,11 +166,16 @@ export function createTerminalConsole({ output = process.stdout, errorOutput = p
     log(method, args) {
       const message = redactDiagnosticText(format(...args));
       if (verbose) { (method === "error" || method === "warn" ? errorOutput : output).write(`${message}\n`);return; }
-      if (method !== "error" && method !== "warn" && !/^\[(WARN|ERR)\]/.test(message.trim())) return;
-      notices++;lastNotice = message.replace(/\s+/g, " ").slice(0, 240);dirty = true;
+      const trimmed = message.trim();
+      if (lastNotice && isModelOrCopilotNotice(lastNotice) && isModelOrCopilotRecovery(trimmed)) {
+        lastNotice = "";lastNoticeAt = null;dirty = true;return;
+      }
+      if (method !== "error" && method !== "warn" && !/^\[(WARN|ERR)\]/.test(trimmed)) return;
+      notices++;lastNotice = formatNotice(message);lastNoticeAt = now();dirty = true;
       if ((!supported() || !fits) && lastNotice !== lastPrintedNotice) { errorOutput.write(`${lastNotice}\n`);lastPrintedNotice = lastNotice; }
     },
-    snapshot() { return { notices, last_notice: lastNotice || null, mode: verbose ? "verbose" : supported() && fits ? "status" : "plain",
+    clearNotice() { lastNotice = "";lastNoticeAt = null;dirty = true; },
+    snapshot() { return { notices, last_notice: lastNotice || null, last_notice_at: lastNoticeAt === null ? null : new Date(lastNoticeAt).toISOString(), mode: verbose ? "verbose" : supported() && fits ? "status" : "plain",
       data_state: readFailed ? updatedAt === null ? "unavailable" : "stale" : updatedAt === null ? "unknown" : "current", updated_at: updatedAt === null ? null : new Date(updatedAt).toISOString() }; },
     apply(value) { if (value.theme && value.theme !== current.theme) frame = 0;current = { ...current, ...value };lastRead = 0; },
     cleanup() { running = false;unsubscribe?.();unsubscribe = null;if (timer) timers.clearTimeout(timer);timer = null;if (lines) output.write("\n");lines = 0;output.off?.("resize", resized); },

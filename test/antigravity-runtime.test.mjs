@@ -1172,12 +1172,13 @@ test("a pre-upgrade Copilot SQLite conversation switches Copilot models seamless
   await createAntigravityBindings(home,legacyGuard).prepare(carbonBody,legacyProfile,1)(new AbortController().signal);
   // Seed a pre-upgrade SQLite conversation bound only under [owner, carbon, "cascade:..."] with no channel alias or proof.model.
   const store=createAntigravityContinuationStore(home);
-  t.after(()=>store.close());
-  const continuation=createAntigravityContinuation(store);
-  const legacyIdentity=store.conversation(owner,carbon,["cascade:"+session]);
-  const turn=continuation.prepare(legacyIdentity.scope,owner,{contents:lead},legacyIdentity.aliases,true,undefined,{codeAssist:true,model:carbon});
-  turn.begin({messages:[{role:"user",content:"before upgrade"}]},undefined,{atDispatch:true});
-  turn.finish([{id:"legacy_call",name:"lookup",args:{q:"old"}}],{value:"legacy-carbon-sealed",ids:["legacy_call"]});
+  try{
+    const continuation=createAntigravityContinuation(store);
+    const legacyIdentity=store.conversation(owner,carbon,["cascade:"+session]);
+    const turn=continuation.prepare(legacyIdentity.scope,owner,{contents:lead},legacyIdentity.aliases,true,undefined,{codeAssist:true,model:carbon});
+    turn.begin({messages:[{role:"user",content:"before upgrade"}]},undefined,{atDispatch:true});
+    turn.finish([{id:"legacy_call",name:"lookup",args:{q:"old"}}],{value:"legacy-carbon-sealed",ids:["legacy_call"]});
+  }finally{store.close();}
   const send=(model,contents)=>{
     const body={model,requestType:"agent",request:{labels:{root_cascade_id:session},
       tools:[{functionDeclarations:[{name:"lookup"}]}],contents}};

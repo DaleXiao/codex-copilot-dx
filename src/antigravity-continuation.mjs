@@ -8,6 +8,10 @@ import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./anti
 import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 import { legacyHistoryAttempts, matchCompactedToolAttempt, compactedDispatchStatus } from "./antigravity-legacy-history.mjs";
 
+const withPriorRequest = (error, attempt) => {
+  if (attempt?.value?.requestId) error.reconnectRequestId = attempt.value.requestId;
+  return error;
+};
 const blockers = ["sent", "unknown", "recovery", "tool_wait"];
 const replay = () => continuationError("already_sent", "CCDX already received this request. Send a new message in the original Antigravity conversation to continue.");
 const previousGenerationFailure = attempt => Object.assign(continuationError("previous_generation_failed",
@@ -340,10 +344,10 @@ export function createAntigravityContinuation(store) {
         throw error;
       }
       if (waiting) {
-        if (active.has(waiting.id) || dispatchIsAlive(waiting) === true) throw stillRunning();
+        if (active.has(waiting.id) || dispatchIsAlive(waiting) === true) throw withPriorRequest(stillRunning(), waiting);
         if (!nativeRecoveryMatches(request, waiting)) {
-          if (waiting.state === "recovery") throw historyUnverified();
-          throw unresolved(waiting.id);
+          if (waiting.state === "recovery") throw withPriorRequest(historyUnverified(), waiting);
+          throw withPriorRequest(unresolved(waiting.id), waiting);
         }
       }
       return waiting;
@@ -432,7 +436,7 @@ export function createAntigravityContinuation(store) {
       if (!indexed) return;
       const earlier = db.get("attempt", indexed.value.id);
       if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier))
-        throw earlier?.value.generationFailed ? previousGenerationFailure(earlier) : replay();
+        throw earlier?.value.generationFailed ? previousGenerationFailure(earlier) : withPriorRequest(replay(), earlier);
     }
     const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = attempts => attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
@@ -461,18 +465,14 @@ export function createAntigravityContinuation(store) {
     if (existing) {
       if (existing.value.generationFailed) throw previousGenerationFailure(existing);
       if (existing.value.replyNotDelivered && ["unknown", "tool_wait"].includes(existing.state)) {
-        const error = undeliveredReply();
-        error.reconnectRequestId = existing.value.requestId;
-        throw error;
+        throw withPriorRequest(undeliveredReply(), existing);
       }
       if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent")) {
-        const error = active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout();
-        error.reconnectRequestId = existing.value.requestId;
-        throw error;
+        throw withPriorRequest(active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout(), existing);
       }
-      if (existing.state === "unknown" || existing.state === "recovery") throw newMessageRequired();
-      if (existing.state === "sent") throw dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired();
-      throw replay();
+      if (existing.state === "unknown" || existing.state === "recovery") throw withPriorRequest(newMessageRequired(), existing);
+      if (existing.state === "sent") throw withPriorRequest(dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired(), existing);
+      throw withPriorRequest(replay(), existing);
     }
     const running = dispatchIsAlive(waiting);
     const unconfirmed = waiting?.state === "unknown" || waiting?.state === "sent" && running !== true && !active.has(waiting.id);
@@ -555,7 +555,7 @@ export function createAntigravityContinuation(store) {
       throw legacyRecoveryPending(waiting.id);
     if (waiting?.value.generationFailed && previousRecoveryInput && !newRecoveryInput)
       throw previousGenerationFailure(waiting);
-    if (manualRecovery && previousRecoveryInput && !newRecoveryInput) throw newMessageRequired();
+    if (manualRecovery && previousRecoveryInput && !newRecoveryInput) throw withPriorRequest(newMessageRequired(), waiting);
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
     if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
       const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null
@@ -591,7 +591,7 @@ export function createAntigravityContinuation(store) {
       }
     }
     if (manualRecovery || canRecover) {
-      if (!userInterrupted) throw newUserInput && boundary === undefined ? historyUnverified() : newMessageRequired();
+      if (!userInterrupted) throw withPriorRequest(newUserInput && boundary === undefined ? historyUnverified() : newMessageRequired(), waiting);
       if (!recovering) {
         const known = batch?.results.length || 0;
         const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
@@ -624,7 +624,7 @@ export function createAntigravityContinuation(store) {
         value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
       }
     } else {
-      if (!inspectOnly && waiting && waiting.state !== "tool_wait") throw running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id);
+      if (!inspectOnly && waiting && waiting.state !== "tool_wait") throw withPriorRequest(running === true || active.has(waiting.id) ? stillRunning() : unresolved(waiting.id), waiting);
       if (!recovering && rewrites.length) value.contents = project();
     }
 
@@ -878,12 +878,12 @@ export function createAntigravityContinuation(store) {
           const refused = sourceRejection(attempts.get(id), "Copilot", dispatchIdentity);
           if (refused) throw refused;
           const previous = priorAttempt(attempts);
-          if (previous) throw replay();
+          if (previous) throw withPriorRequest(replay(), previous);
           checkRecoveryReplay(db);
           if (legacy?.migration && db.hasHistory()) throw turnChanged();
           const latest = waitingAttempt(db);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
-            throw latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged();
+            throw withPriorRequest(latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged(), latest || waiting);
           }
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
           const staged = latest?.state === "tool_wait" && db.get("checkpoint", latest.id)?.value;
@@ -905,7 +905,7 @@ export function createAntigravityContinuation(store) {
               if (prior.state === "sent") receiptBoundary ??= result.position;
             } else submitted.push({ id: result.id, digest });
           }
-          if (!recovering && ![...waitingIds].every(call => results.has(call))) throw unresolved(latest?.id);
+          if (!recovering && ![...waitingIds].every(call => results.has(call))) throw withPriorRequest(unresolved(latest?.id), latest);
           // A verified, previously submitted result identifies a concrete
           // occurrence even when the App replaces the history before it.
           const suffix = hasNewUserInput && receiptBoundary !== undefined
@@ -914,12 +914,12 @@ export function createAntigravityContinuation(store) {
           const indexed = receiptTail && db.get("attempt-index", receiptTail);
           if (indexed) {
             const earlier = db.get("attempt", indexed.value.id);
-            if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) throw replay();
+            if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) throw withPriorRequest(replay(), earlier);
           }
           const restored = receiptTail && (restoredIds || repeatedPayload) && restoredPrefix(db, contents.length, previousResults);
           if (restored && restored !== digest) {
             const earlier = db.get("attempt", ticket(scope, "canonical\0" + restored));
-            if (earlier && earlier.state !== "rejected") throw replay();
+            if (earlier && earlier.state !== "rejected") throw withPriorRequest(replay(), earlier);
           }
           if (compactedMatches) {
             const rows = legacyHistoryAttempts(db);

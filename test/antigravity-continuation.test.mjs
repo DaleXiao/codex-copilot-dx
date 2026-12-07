@@ -587,3 +587,36 @@ test("a compacted conversation can keep verified progress without replaying pend
     resumed.end();
   }
 });
+
+test("continuation conflicts expose the prior request ID for diagnostics", t => {
+  const { open } = fixture(t), storage = open(), engine = createAntigravityContinuation(storage);
+  const owner = "fixture-owner", req = { contents: [user("same turn")] };
+
+  const active = engine.prepare("active-scope", owner, req, [], true, "dispatch-1");
+  active.begin({ messages: [{ role: "user", content: "same turn" }] }, undefined, { requestId: "req-active-1" });
+  assert.throws(
+    () => engine.prepare("active-scope", owner, req, [], true, "dispatch-1"),
+    { code: "ccdx_antigravity_continuation_header_busy", statusCode: 503, reconnectRequestId: "req-active-1" },
+  );
+  active.dispatched();
+  active.headersReceived();
+  assert.throws(
+    () => engine.prepare("active-scope", owner, req, [], true, "dispatch-1"),
+    { code: "ccdx_antigravity_continuation_outcome_unknown", statusCode: 409, reconnectRequestId: "req-active-1" },
+  );
+  active.end();
+  assert.throws(
+    () => engine.prepare("active-scope", owner, req, [], true, "dispatch-1"),
+    { code: "ccdx_antigravity_continuation_outcome_unknown", statusCode: 409, reconnectRequestId: "req-active-1" },
+  );
+
+  const done = engine.prepare("done-scope", owner, req, [], true, "dispatch-2");
+  done.begin({ messages: [{ role: "user", content: "same turn" }] }, undefined, { requestId: "req-done-1" });
+  done.headersReceived();
+  done.finish([]);
+  done.end();
+  assert.throws(
+    () => engine.prepare("done-scope", owner, req, [], true, "dispatch-2"),
+    { code: "ccdx_antigravity_continuation_already_sent", statusCode: 409, reconnectRequestId: "req-done-1" },
+  );
+});

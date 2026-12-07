@@ -24,24 +24,31 @@ export function createAntigravityHeaderReconnect() {
   function channel(initial) {
     const events = new EventEmitter();
     const finishedWork = Promise.withResolvers();
-    let response, deliveryTimer, unregister, waiting, identity, headers, listener;
-    let phase = "initial", dispatched = false;
+    let response, deliveryTimer, unregister, waiting, identity, headers, listener, onTerminal;
+    let phase = "initial", dispatched = false, settled = false;
     const attachable = () => phase === "headers" || phase === "output";
+    const settleEvent = event => {
+      if (settled) return;
+      settled = true;
+      phase = "closed";
+      detach();
+      onTerminal = null;
+      events.emit(event);
+    };
     const closed = () => {
       if (!attachable() || !dispatched || response?.writableEnded) {
-        phase = "closed";
-        events.emit("close");
+        settleEvent("close");
         return;
       }
       detach();
       response = null;
+      onTerminal = null;
     };
     const drain = () => events.emit("drain");
-    const finished = () => events.emit("finish");
+    const finished = () => settleEvent("finish");
     const expire = () => {
       clearTimeout(deliveryTimer);
-      phase = "closed";
-      events.emit("close");
+      settleEvent("close");
       waiting?.resolve(false);
     };
     const attach = target => {
@@ -100,9 +107,10 @@ export function createAntigravityHeaderReconnect() {
         expire();
         return finishedWork.promise;
       },
-      reconnect(target, launch, beforeAttach) {
+      reconnect(target, launch, beforeAttach, terminalObserver) {
         if (!attachable() || response || target.destroyed) return false;
         beforeAttach?.();
+        onTerminal = typeof terminalObserver === "function" ? terminalObserver : null;
         const done = new Promise(resolve => {
           const settle = () => {
             target.off("finish", settle);
@@ -117,6 +125,9 @@ export function createAntigravityHeaderReconnect() {
         if (headers) { target.writeHead(...headers);target.flushHeaders(); }
         waiting?.resolve(true);
         return done;
+      },
+      notifyTerminal(outcome, details) {
+        onTerminal?.(outcome, details);
       },
       saveHeaders(status, values) {
         if (phase === "output") headers = [status, values];
@@ -149,7 +160,13 @@ export function createAntigravityHeaderReconnect() {
       close() {
         clearTimeout(deliveryTimer);
         unregister?.();unregister = null;
-        detach();
+        // Node can emit finish or close after the handler has returned.
+        phase = "closed";
+        response?.off("drain", drain);
+        if (!settled) {
+          if (!response || response.destroyed) settleEvent("close");
+          else if (response.writableFinished) settleEvent("finish");
+        }
         waiting?.resolve(false);
         finishedWork.resolve();
       },

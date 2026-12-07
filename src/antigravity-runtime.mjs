@@ -22,6 +22,7 @@ import {withFileLockSync} from "./lock.mjs";
 import {httpError} from "./http-errors.mjs";
 import {boundedDiagnosticText} from "./diagnostic-text.mjs";
 import {sendJsonError} from "./http-transport.mjs";
+import {markResponseErrorOrigin,markResponseTerminal} from "./stream-performance.mjs";
 import {ANTIGRAVITY_GATEWAY_PREFIX,antigravityGatewayRoute,startAntigravityGateway} from "./antigravity-gateway.mjs";
 import {createAntigravityBindings, validModel} from "./antigravity-bindings.mjs";
 import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
@@ -267,14 +268,19 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     },fetchGoogle:googleFetch,acquireRequest,upstreamTimeoutMs,...timeouts,generationSettings(saved){
       return { selection:saved.selected_models, copilotTimeoutMs:effectiveCopilotTimeoutMs(saved), preferred:saved.default_model };
     }});
+  function rejectGateway(res,message,status){
+    const origin=status<500?"client_validation":"transport";
+    markResponseErrorOrigin(origin);markResponseTerminal("failed",{origin});
+    return sendJsonError(res,httpError(message,status),status);
+  }
   function handle(req,res){
     const pathname=new URL(req.url,"http://localhost").pathname;
     if(!pathname.startsWith(ANTIGRAVITY_GATEWAY_PREFIX+"/"))return handler(req,res);
-    if(!gateway?.owns(req))return sendJsonError(res,httpError("Antigravity gateway authentication is required",403));
+    if(!gateway?.owns(req))return rejectGateway(res,"Antigravity gateway authentication is required",403);
     const wire=antigravityGatewayRoute(pathname);
-    if(!wire)return sendJsonError(res,httpError("Unknown Antigravity gateway endpoint",404));
+    if(!wire)return rejectGateway(res,"Unknown Antigravity gateway endpoint",404);
     const chat=wire.method.startsWith("chat-");
-    if(chat!==(gateway.protocol==="openai")&&wire.method!=="metrics")return sendJsonError(res,httpError("This Antigravity gateway uses a different protocol",404));
+    if(chat!==(gateway.protocol==="openai")&&wire.method!=="metrics")return rejectGateway(res,"This Antigravity gateway uses a different protocol",404);
     if((wire.method==="catalog"||wire.method==="chat-catalog")&&req.method==="GET"){
       const {menu:entries}=gatewayCatalog();
       if(chat){
@@ -292,10 +298,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(wire.method==="metrics"&&req.method==="POST"){
       req.resume();res.writeHead(200,{"Content-Type":"application/json"});res.end("{}");return;
     }
-    if((!wire.model&&wire.method!=="chat-completions")||req.method!=="POST")return sendJsonError(res,httpError("Unsupported Antigravity gateway method",405));
+    if((!wire.model&&wire.method!=="chat-completions")||req.method!=="POST")return rejectGateway(res,"Unsupported Antigravity gateway method",405);
     if(wire.model?.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
       const native=nativeModels().find(row=>gatewayNativeAlias(row)===wire.model);
-      if(!native)return sendJsonError(res,httpError("The selected Antigravity gateway model is unavailable",503));
+      if(!native)return rejectGateway(res,"The selected Antigravity gateway model is unavailable",503);
       wire.model=native.id;
     }
     const listener=gateway;

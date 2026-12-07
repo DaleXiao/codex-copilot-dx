@@ -1537,7 +1537,9 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
     res.write = chunk => { chunks.push(Buffer.from(chunk));return true; };
     res.end = chunk => {
       if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-      res.writableEnded = true;res.writableFinished = true;res.emit("finish");return res;
+      res.writableEnded = true;
+      setImmediate(() => { res.writableFinished = true;res.emit("finish"); });
+      return res;
     };
     const done = Promise.resolve(dispatch(req, res)).then(() => ({
       status: res.statusCode,
@@ -1571,7 +1573,9 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
   assert.notEqual(firstRecord?.timings_ms?.upstream_headers, null);
   assert.notEqual(firstRecord?.timings_ms?.first_output, null);
   assert.equal(retryRecord?.model, "gemini-4-carbon");
+  assert.equal(retryRecord?.outcome, "completed");
   assert.equal(retryRecord?.context?.reconnect_request_id, firstResult.requestId);
+  assert.equal(handler.snapshot().stream_performance.active_requests.length, 0);
 
   // Case 2: detached flight expires delivery window -> original retains upstream_headers + delivery_cancelled without 499 http_error;
   // subsequent 504 retry retains reconnect_request_id and resolved model in http_errors.
@@ -1593,8 +1597,237 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
 
   const failedRetry = await callGateway(turn2).done;
   assert.equal(failedRetry.status, 504, failedRetry.text);
+  await new Promise(setImmediate);
   const httpFailure = handler.snapshot().http_errors.recent.find(row => row.request_id === failedRetry.requestId);
   assert.equal(httpFailure?.code, "ccdx_antigravity_continuation_reply_not_delivered");
   assert.equal(httpFailure?.model, "gemini-4-carbon");
   assert.equal(httpFailure?.reconnect_request_id, expiredResult.requestId);
+
+  // The HTTP response can finish after the gateway handler has returned.
+  started = Promise.withResolvers();source = Promise.withResolvers();
+  const normal = callGateway({ ...turn1, sessionId: "obs-normal-completion" });
+  await started.promise;
+  source.resolve(new Response('data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { headers: { "content-type": "text/event-stream" } }));
+  const normalResult = await normal.done;
+  assert.match(normalResult.text, /complete/);
+  await new Promise(setImmediate);
+  const final = handler.snapshot().stream_performance;
+  assert.equal(final.active_requests.some(row => row.request_id === normalResult.requestId), false);
+  assert.equal(final.recent_requests.find(row => row.request_id === normalResult.requestId)?.outcome, "completed");
+});
+
+test("real loopback TLS gateway settles every completion, reattach, error, and 409 lifecycle cleanly", async t => {
+  const f = fixture(t, "stopped"), model = "ccdx-copilot-gemini-4-carbon-high";
+  const { client: _unusedClient, ...antigravityBase } = f.options;
+  let gateway, nextResponse, dispatches = 0;
+  const handler = f.createHandler({
+    dashboardOptions: { home: f.home, env: f.options.env },
+    codexModelRegistry: { models: catalog },
+    antigravityOptions: {
+      ...antigravityBase,
+      copilotTimeoutMs: 300,
+      guardSource: undefined,
+      readToken: () => "fixture-provider",
+      applicationControl: {
+        snapshot: () => ({}),
+        check: async () => {},
+        openStandaloneAntigravity: async prepare => {
+          gateway = await prepare({ version: "2.38.0" });
+          return { status: "opened" };
+        },
+      },
+    },
+    codexClient: {
+      async chatCompletions(body, options) {
+        await options.onUpstreamStart();
+        dispatches++;
+        return nextResponse(body, options);
+      },
+    },
+  });
+  const postUi = async body => {
+    const req = Readable.from([JSON.stringify(body)]);
+    Object.assign(req, { method: "POST", url: "/_ccdx/ui/gemini", socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: "127.0.0.1:2026", origin: "http://127.0.0.1:2026", "content-type": "application/json", "x-ccdx-dashboard": "1" } });
+    return invokeAdapterRequest({}, req, handler);
+  };
+  assert.equal((await postUi({ action: "enable", accept_background_copilot: true })).status, 200);
+  assert.equal((await postUi({ action: "gateway-open", wire_protocol: "genai" })).status, 200);
+
+  const env = gateway.environment;
+  const ca = fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT);
+  const sendTls = (method, payload, { abortAfterHeaders = false } = {}) => new Promise((resolve, reject) => {
+    const req = httpsRequest(new URL(`/v1beta/models/${model}:${method}`, env.AGY_LLM_GATEWAY_URL), {
+      ca, method: "POST", agent: false, signal: AbortSignal.timeout(5000),
+      headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" },
+    }, reply => {
+      let text = "";
+      reply.setEncoding("utf8");
+      if (abortAfterHeaders) {
+        reply.once("data", () => { req.destroy(); });
+      }
+      reply.on("data", chunk => { text += chunk; });
+      reply.once("aborted", () => resolve({ status: reply.statusCode, headers: reply.headers, requestId: reply.headers["x-request-id"], text, interrupted: true }));
+      reply.once("end", () => resolve({ status: reply.statusCode, headers: reply.headers, requestId: reply.headers["x-request-id"], text, interrupted: false }));
+    });
+    req.once("error", error => {
+      if (abortAfterHeaders) resolve({ status: 0, headers: {}, requestId: null, text: "", interrupted: true });
+      else reject(error);
+    });
+    req.end(JSON.stringify(payload));
+  });
+  const waitIdle = async () => {
+    for (let i = 0; i < 80; i++) {
+      const snap = handler.snapshot();
+      if (snap.stream_performance.active_total === 0 && snap.requests.by_route.antigravity.active === 0) return snap;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return handler.snapshot();
+  };
+
+  // 1. Normal streaming completion over real TLS.
+  nextResponse = () => new Response('data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { headers: { "content-type": "text/event-stream" } });
+  const streamRes = await sendTls("streamGenerateContent", { sessionId: "tls-stream", contents: [{ role: "user", parts: [{ text: "hi" }] }] });
+  assert.equal(streamRes.status, 200);
+  assert.match(streamRes.text, /hello/);
+  let snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  assert.equal(handler.busy(), false);
+  assert.equal(snap.stream_performance.recent_requests.find(row => row.request_id === streamRes.requestId)?.outcome, "completed");
+
+  // 2. Normal non-streaming completion over real TLS.
+  nextResponse = () => Response.json({ id: "cmpl-1", choices: [{ message: { role: "assistant", content: "json ok" }, finish_reason: "stop" }] });
+  const jsonRes = await sendTls("generateContent", { sessionId: "tls-json", contents: [{ role: "user", parts: [{ text: "hi json" }] }] });
+  assert.equal(jsonRes.status, 200);
+  assert.match(jsonRes.text, /json ok/);
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  assert.equal(snap.stream_performance.recent_requests.find(row => row.request_id === jsonRes.requestId)?.outcome, "completed");
+
+  // 3. Disconnect before headers -> reattach #2 -> disconnect #2 -> reattach #3 -> complete with 1 upstream dispatch.
+  const beforeReattach = dispatches;
+  const gate3 = Promise.withResolvers(), started3 = Promise.withResolvers();
+  nextResponse = () => { started3.resolve();return gate3.promise; };
+  const turn3 = { sessionId: "tls-double-reattach", contents: [{ role: "user", parts: [{ text: "retry twice" }] }] };
+  const dropOnce = () => new Promise(resolve => {
+    const req = httpsRequest(new URL(`/v1beta/models/${model}:streamGenerateContent`, env.AGY_LLM_GATEWAY_URL), {
+      ca, method: "POST", agent: false,
+      headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" },
+    });
+    req.on("error", () => {});
+    req.end(JSON.stringify(turn3));
+    resolve(req);
+  });
+  const req3a = await dropOnce();
+  await started3.promise;
+  req3a.destroy();
+  for (let i = 0; i < 20; i++) {
+    if (handler.snapshot().stream_performance.active_total === 1) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const req3b = await dropOnce();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  req3b.destroy();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const res3cPromise = sendTls("streamGenerateContent", turn3);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  gate3.resolve(new Response('data: {"choices":[{"delta":{"content":"third socket ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { headers: { "content-type": "text/event-stream" } }));
+  const res3c = await res3cPromise;
+  assert.equal(res3c.status, 200);
+  assert.match(res3c.text, /third socket ok/);
+  assert.equal(dispatches, beforeReattach + 1);
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  const rec3c = snap.stream_performance.recent_requests.find(row => row.request_id === res3c.requestId);
+  assert.equal(rec3c?.outcome, "completed");
+  assert.ok(rec3c?.context?.reconnect_request_id);
+  const rec3a = snap.stream_performance.recent_requests.find(row => row.request_id === rec3c.context.reconnect_request_id);
+  assert.equal(rec3a?.outcome, "completed");
+
+  // 4. Reattached request receives upstream HTTP 502 -> both settle as failed, single http_errors row, zero unknown.
+  const errorsBefore = handler.snapshot().http_errors.total;
+  const gate4 = Promise.withResolvers(), started4 = Promise.withResolvers();
+  nextResponse = () => { started4.resolve();return gate4.promise; };
+  const turn4 = { sessionId: "tls-reattach-error", contents: [{ role: "user", parts: [{ text: "upstream fail" }] }] };
+  const req4a = httpsRequest(new URL(`/v1beta/models/${model}:streamGenerateContent`, env.AGY_LLM_GATEWAY_URL), {
+    ca, method: "POST", agent: false,
+    headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" },
+  });
+  req4a.on("error", () => {});
+  req4a.end(JSON.stringify(turn4));
+  await started4.promise;
+  req4a.destroy();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const res4bPromise = sendTls("streamGenerateContent", turn4);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  gate4.resolve(new Response("bad gateway", { status: 502, headers: { "content-type": "text/plain" } }));
+  const res4b = await res4bPromise;
+  assert.equal(res4b.status, 502);
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  const rec4b = snap.stream_performance.recent_requests.find(row => row.request_id === res4b.requestId);
+  assert.equal(rec4b?.outcome, "failed");
+  assert.ok(rec4b?.context?.reconnect_request_id);
+  assert.equal(snap.http_errors.total, errorsBefore + 1);
+
+  // 5. Interrupted stream destroys response after headers -> settled as failed; retry gets 409 with x-should-retry: false + reconnect_request_id.
+  const beforeInterrupt = dispatches;
+  nextResponse = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+      setTimeout(() => controller.error(new Error("upstream reset")), 20);
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const turn5 = { sessionId: "tls-interrupted-409", contents: [{ role: "user", parts: [{ text: "break mid stream" }] }] };
+  const interrupted = await sendTls("streamGenerateContent", turn5);
+  assert.equal(interrupted.interrupted, true);
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  assert.equal(snap.stream_performance.recent_requests.find(row => row.request_id === interrupted.requestId)?.outcome, "failed");
+
+  const retry409 = await sendTls("streamGenerateContent", turn5);
+  assert.equal(retry409.status, 409);
+  assert.equal(retry409.headers["x-should-retry"], "false");
+  assert.equal(dispatches, beforeInterrupt + 1);
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  const err409 = snap.http_errors.recent.find(row => row.request_id === retry409.requestId);
+  assert.equal(err409?.code, "ccdx_antigravity_continuation_outcome_unknown");
+  assert.equal(err409?.reconnect_request_id, interrupted.requestId);
+
+  // 6. Client aborts mid-delivery -> settles as cancelled with active_total 0.
+  const hold6 = Promise.withResolvers();
+  nextResponse = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"streaming"}}]}\n\n'));
+      hold6.promise.then(() => controller.close());
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const aborted6 = await sendTls("streamGenerateContent", { sessionId: "tls-client-cancel", contents: [{ role: "user", parts: [{ text: "cancel me" }] }] }, { abortAfterHeaders: true });
+  assert.equal(aborted6.interrupted, true);
+  hold6.resolve();
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+
+  // 7. Detached request fails upstream while no client is attached -> settles cleanly with active_total 0.
+  const gate7 = Promise.withResolvers(), started7 = Promise.withResolvers();
+  nextResponse = () => { started7.resolve(); return gate7.promise; };
+  const req7 = httpsRequest(new URL(`/v1beta/models/${model}:streamGenerateContent`, env.AGY_LLM_GATEWAY_URL), {
+    ca, method: "POST", agent: false,
+    headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" },
+  });
+  req7.on("error", () => {});
+  req7.end(JSON.stringify({ sessionId: "tls-detached-fail", contents: [{ role: "user", parts: [{ text: "fail while detached" }] }] }));
+  await started7.promise;
+  req7.destroy();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  gate7.reject(new Error("upstream socket dropped while detached"));
+  snap = await waitIdle();
+  assert.equal(snap.stream_performance.active_total, 0);
+  assert.equal(snap.requests.by_route.antigravity.active, 0);
+  assert.equal(snap.stream_performance.by_route.antigravity.terminal_outcomes.totals.unknown, 0);
 });

@@ -35,7 +35,7 @@ const controlMethods=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminContro
 const smallReadControls=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminControls","fetchAvailableModels","retrieveUserQuotaSummary","listExperiments"]);
 const recoverableToolErrors=new Set(["ccdx_antigravity_incomplete_tool_turn","ccdx_antigravity_ambiguous_tool_result",
   "ccdx_antigravity_tool_batch_issued_step","ccdx_antigravity_tool_batch_issued_call","ccdx_antigravity_tool_batch_advanced"]);
-const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified"]
+const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified","outcome_unknown"]
   .map(reason=>"ccdx_antigravity_continuation_"+reason));
 // Bare picker enums in the gateway's allocation range have no stable source or model identity.
 const isGatewayPlaceholder = model => typeof model === "string" && /^MODEL_PLACEHOLDER_M5\d{2}$/i.test(model);
@@ -134,10 +134,15 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       body=null;request=null;preparedHistory=null;if(converted)converted.chat=null;if(session)session.body=null;
       const done=release;release=()=>{};done();
     };
-    const confirmBinding=()=>{
+    const recordTerminal=(value,details)=>{
+      markResponseTerminal(value,details);
+      handoff?.notifyTerminal?.(value,details);
+    };
+    const confirmBinding=async(restoreTimeoutMs)=>{
       if(outcome==="completed"&&commitBinding&&!abort.signal.aborted){
         abort.clearTimeout();
-        return commitBinding(abort.signal);
+        try{return await commitBinding(abort.signal);}
+        finally{if(restoreTimeoutMs&&!abort.signal.aborted)abort.setTimeout(restoreTimeoutMs,"stream_idle_timeout");}
       }
     };
     const captureUsage=(event,usage=mergeChatUsage(null,event?.usage))=>{
@@ -231,9 +236,18 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           await authorize?.();
           abort.signal.throwIfAborted();
           markRequestObservation({reconnect_request_id:waiting.requestId});
+          const targetContext=currentRequestContext();
           const attached=waiting.reconnect(physicalResponse,gateway.launch,aliases?.length
-            ?()=>continuationStore.change(identity.scope,identity.journalOwner??identity.owner,db=>db.bindAliases(aliases,{createScope:true})):undefined);
+            ?()=>continuationStore.change(identity.scope,identity.journalOwner??identity.owner,db=>db.bindAliases(aliases,{createScope:true})):undefined,
+            (terminalOutcome,details)=>{
+              if(details?.origin){
+                if(targetContext)targetContext.errorOrigin=details.origin;
+                targetContext?.streamPerformance?.setErrorOrigin?.(details.origin);
+              }
+              targetContext?.streamPerformance?.terminal?.(terminalOutcome,details);
+            });
           if(!attached)throw antigravityReconnectBusy(waiting.requestId);
+          if(targetContext)targetContext.suppressHttpErrorRecord=true;
           abort.clearTimeout();releaseInput();
           await attached;return true;
         }
@@ -353,7 +367,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(generation&&!upstream.ok)outcome="failed";
         if(observedEof&&!unavailable&&commitBinding)await confirmBinding();
         if(outcome==="failed")counts.failed++;
-        if(outcome)markResponseTerminal(outcome,outcome==="failed"?{origin:upstream.ok?"upstream_event":"upstream_http"}:geminiTerminalDetails(finish));
+        if(outcome)recordTerminal(outcome,outcome==="failed"?{origin:upstream.ok?"upstream_event":"upstream_http"}:geminiTerminalDetails(finish));
         res.end();
       };
       if(method==="countTokens"&&req.method==="POST"&&typeof body?.model==="string"&&body.model.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
@@ -442,7 +456,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(!upstream.ok){
           const {status,headers}=upstream;
           abort.signal.throwIfAborted();
-          outcome="failed";counts.failed++;markResponseErrorOrigin("upstream_http");markResponseTerminal(outcome,{origin:"upstream_http"});
+          outcome="failed";counts.failed++;markResponseErrorOrigin("upstream_http");recordTerminal(outcome,{origin:"upstream_http"});
           sendUpstreamError(res,{status,headers:upstreamRejectionHeaders(status,headers)},JSON.stringify({error:"Gemini generation was refused (HTTP "+status+")"}));
           try{nativeTurn?.rejectionDelivered();}catch{/* The recorded refusal remains available to a retry. */}
           return;
@@ -515,9 +529,13 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
               throw httpError("The Antigravity reply delivery window ended",499);
             }
             if(commitBinding)await confirmBinding();
+            markToolActivity(reply,"gemini");
+            if(visible&&!deliveredContent){deliveredContent=true;markAntigravityProgress("downstream_first_content");}
+            recordTerminal(outcome,geminiTerminalDetails(finish));
             res.writeHead(200,safeUpstreamResponseHeaders(upstream.headers,{contentType:"application/json"}));
             markAntigravityProgress("downstream_headers");
             res.end(wrapped);
+            return;
           }
           markToolActivity(reply,"gemini");
           if(visible&&!deliveredContent){deliveredContent=true;markAntigravityProgress("downstream_first_content");}
@@ -573,7 +591,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           if(!outcome)throw httpError("Gemini response ended without a terminal result",502);
           if(outcome==="completed"&&!hasOutput)throw emptyNativeReply();
           if(!terminalDelivered)nativeTurn?.finish();
-          markResponseTerminal(outcome,geminiTerminalDetails(finish));if(stream){if(commitBinding)await confirmBinding();res.end();}
+          if(stream){if(commitBinding)await confirmBinding();recordTerminal(outcome,geminiTerminalDetails(finish));res.end();}
         }catch(error){
           interruptedGatewayStream=Boolean(gateway&&stream&&!terminalDelivered);
           sourceResponseFailed(upstream);await cancelSourceResponse(upstream).catch(()=>{});
@@ -626,13 +644,13 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const response=await searchFn(session.body,{signal:abort.signal});
         if(!response.ok){await cancelSourceResponse(response).catch(()=>{});throw httpError("Copilot search was refused (HTTP "+response.status+")",response.status)}
         const result=session.restoreValue(JSON.parse(await readBoundedResponseText(response,{maxBytes:8*1024*1024,signal:abort.signal,label:"Copilot search"})));
-        markResponseTerminal("completed");
+        recordTerminal("completed");
         res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({response:groundedSearch(result,query)}));return;
       }
       if(body.requestType==="image_gen"){
         counts.images++;if(!imageFn)throw httpError("Copilot image generation is unavailable",503);
         const response=await imageFn(request,{signal:abort.signal});
-        markResponseTerminal("completed");
+        recordTerminal("completed");
         res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({response}));return;
       }
       if(!["agent","checkpoint","summarization","title"].includes(body.requestType))throw httpError("Unsupported Antigravity inference type",400);
@@ -724,7 +742,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         abort.signal.throwIfAborted();batch.claim?.();releaseInput();counts.gateway_tool_steps++;
         const content={candidates:[{index:0,content:{role:"model",parts:[{functionCall:batch.call}]}}]};
         markToolActivity(content,"gemini");markFirstOutput("delta");
-        outcome="completed";markResponseTerminal(outcome,geminiTerminalDetails("STOP"));
+        outcome="completed";recordTerminal(outcome,geminiTerminalDetails("STOP"));
         const terminal={candidates:[{index:0,finishReason:"STOP"}]};
         if(stream){
           res.writeHead(200,{"Content-Type":"text/event-stream","Cache-Control":"no-cache"});
@@ -890,7 +908,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(!upstream.ok){
         const status=upstream.status,headers=upstreamRejectionHeaders(status,upstream.headers);
         markResponseErrorOrigin("upstream_http");
-        abort.signal.throwIfAborted();counts.failed++;outcome="failed";markResponseTerminal(outcome,{origin:"upstream_http"});
+        abort.signal.throwIfAborted();counts.failed++;outcome="failed";recordTerminal(outcome,{origin:"upstream_http"});
         const code=continued?.recoveryCode?.();
         sendUpstreamError(res,{status,headers},JSON.stringify({error:"Copilot generation was refused (HTTP "+status+")"+(code?". CCDX recovery "+code:"")}));
         try{continued?.rejectionDelivered?.();}catch{/* The recorded refusal remains available to a retry. */}
@@ -913,7 +931,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(first){
           restored.candidates[0].content.parts=parts.filter(part=>!part.functionCall||part.functionCall.id===first.id);
         }
-        outcome=result.candidates[0].finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(result.candidates[0].finishReason));
+        outcome=result.candidates[0].finishReason==="STOP"?"completed":"incomplete";recordTerminal(outcome,geminiTerminalDetails(result.candidates[0].finishReason));
         if(checkpoint?.pending&&outcome==="completed")parts.push({text:savePendingCheckpoint()});
         markToolActivity(restored,"gemini");
         const chatReply=chatGateway&&session.restoreValue(data);
@@ -1033,8 +1051,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             if(reconnectKey&&!outputStarted&&!await startOutput())throw httpError("Antigravity client disconnected",499);
             const calls=emittedCalls||[];
             finishContinuation(calls,opaque,false);
-            outcome=candidate.finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
-            if(commitBinding)await confirmBinding();
+            outcome=candidate.finishReason==="STOP"?"completed":"incomplete";
+            if(commitBinding)await confirmBinding(streamIdleTimeoutMs);
             const id=chatId??"chatcmpl-"+randomUUID();
             let tail=text.finish();
             if(chatFinish==="stop"&&compacting)tail+=saveChatCheckpoint(summaryText+tail)+(checkpoint?.pending?savePendingCheckpoint():"");
@@ -1053,6 +1071,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             const terminal=nativeChatReply(id,target.id,[],chatFinish);
             const usage=usageEvent?.usage?"data: "+JSON.stringify({...terminal,choices:[],usage:usageEvent.usage})+"\n\n":"";
             if(!await writeOrDrain(res,"data: "+JSON.stringify(terminal)+"\n\n"+usage+"data: [DONE]\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            recordTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
           }
           continue;
         }
@@ -1066,11 +1085,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           if(checkpoint?.pending&&candidate.finishReason==="STOP"
             &&!await emit({response:{candidates:[{index:0,content:{role:"model",parts:[{text:savePendingCheckpoint()}]}}]}}))
             throw httpError("Antigravity client disconnected",499);
-          outcome=candidate.finishReason==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
+          outcome=candidate.finishReason==="STOP"?"completed":"incomplete";
         }
-        if(candidate?.finishReason&&commitBinding)await confirmBinding();
+        if(candidate?.finishReason&&commitBinding)await confirmBinding(streamIdleTimeoutMs);
         markToolActivity(chunk,"gemini");
         if(!await emit(chunk))throw httpError("Antigravity client disconnected",499);
+        if(candidate?.finishReason)recordTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
       }
       if(gatewayTerminal){
         // A detached flight may finish while the new listener is still
@@ -1083,14 +1103,15 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         finishContinuation(emittedCalls,opaque,serial);
         if(serial)gatewayToolChunks.length=1;
         const terminal=gatewayTerminal.response.candidates[0].finishReason;
-        outcome=terminal==="STOP"?"completed":"incomplete";markResponseTerminal(outcome,geminiTerminalDetails(terminal));
+        outcome=terminal==="STOP"?"completed":"incomplete";
         if(!continued&&scope&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
-        if(commitBinding)await confirmBinding();
+        if(commitBinding)await confirmBinding(streamIdleTimeoutMs);
         markFirstOutput("delta");
         for(const chunk of [...gatewayToolChunks,gatewayTerminal]){
           markToolActivity(chunk,"gemini");
           if(!await emit(chunk))throw httpError("Antigravity client disconnected",499);
         }
+        recordTerminal(outcome,geminiTerminalDetails(terminal));
       }else if(!continued&&scope&&emittedCalls&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
       res.end();
     }catch(error){
@@ -1116,7 +1137,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(cancelled)markRequestObservation({delivery_cancelled:1});
       if(!cancelled||!["completed","incomplete"].includes(outcome))outcome=cancelled?"cancelled":"failed";
       const origin=outcome==="cancelled"?"client_disconnect":currentRequestContext()?.errorOrigin||(abort.reason||phase==="admission"?"transport":["privacy","source_admission","upstream_http","upstream_event"].includes(error.origin)?error.origin:error.statusCode<500?"client_validation":phase==="upstream_event"?"upstream_event":"transport");
-      markResponseErrorOrigin(origin);markResponseTerminal(outcome,{origin});
+      markResponseErrorOrigin(origin);recordTerminal(outcome,{origin});
       const sourceHeaders=origin==="upstream_event"?copilotResponseHeaders:undefined;
       if((res.headersSent||sourceHeaders)&&outcome==="failed")currentRequestContext()?.onHttpError?.({
         code:error.code||(origin==="upstream_event"?"ccdx_antigravity_stream_failed":undefined),origin,model_error:interruptedGatewayStream||origin==="upstream_event"||Boolean(abort.reason),

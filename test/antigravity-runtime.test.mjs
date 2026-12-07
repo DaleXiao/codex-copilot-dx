@@ -1172,12 +1172,13 @@ test("a pre-upgrade Copilot SQLite conversation switches Copilot models seamless
   await createAntigravityBindings(home,legacyGuard).prepare(carbonBody,legacyProfile,1)(new AbortController().signal);
   // Seed a pre-upgrade SQLite conversation bound only under [owner, carbon, "cascade:..."] with no channel alias or proof.model.
   const store=createAntigravityContinuationStore(home);
-  t.after(()=>store.close());
-  const continuation=createAntigravityContinuation(store);
-  const legacyIdentity=store.conversation(owner,carbon,["cascade:"+session]);
-  const turn=continuation.prepare(legacyIdentity.scope,owner,{contents:lead},legacyIdentity.aliases,true,undefined,{codeAssist:true,model:carbon});
-  turn.begin({messages:[{role:"user",content:"before upgrade"}]},undefined,{atDispatch:true});
-  turn.finish([{id:"legacy_call",name:"lookup",args:{q:"old"}}],{value:"legacy-carbon-sealed",ids:["legacy_call"]});
+  try{
+    const continuation=createAntigravityContinuation(store);
+    const legacyIdentity=store.conversation(owner,carbon,["cascade:"+session]);
+    const turn=continuation.prepare(legacyIdentity.scope,owner,{contents:lead},legacyIdentity.aliases,true,undefined,{codeAssist:true,model:carbon});
+    turn.begin({messages:[{role:"user",content:"before upgrade"}]},undefined,{atDispatch:true});
+    turn.finish([{id:"legacy_call",name:"lookup",args:{q:"old"}}],{value:"legacy-carbon-sealed",ids:["legacy_call"]});
+  }finally{store.close();}
   const send=(model,contents)=>{
     const body={model,requestType:"agent",request:{labels:{root_cascade_id:session},
       tools:[{functionDeclarations:[{name:"lookup"}]}],contents}};
@@ -1300,9 +1301,10 @@ test("standalone GenAI and Chat gateways switch Copilot models seamlessly across
   const store=createAntigravityContinuationStore({home:f.home,env:f.options.env});
   const owner="github-credential:"+githubTokenFingerprint("gateway-switch-account");
   const oldMarker=store.fingerprint("chat-checkpoint","pre-upgrade fixture");
-  const oldCheckpoint=store.conversation(owner,hydrogen,["chat-checkpoint:"+oldMarker]);
-  store.change(oldCheckpoint.scope,owner,db=>db.bindAliases(oldCheckpoint.aliases,{createScope:true}));
-  store.close();
+  try{
+    const oldCheckpoint=store.conversation(owner,hydrogen,["chat-checkpoint:"+oldMarker]);
+    store.change(oldCheckpoint.scope,owner,db=>db.bindAliases(oldCheckpoint.aliases,{createScope:true}));
+  }finally{store.close();}
   const cOld=[cLead[0],{role:"user",content:"<CONTEXT_SUMMARY>old summary<!--ccdx-chat:"+oldMarker+"--></CONTEXT_SUMMARY>"},
     {role:"user",content:"<USER_REQUEST>resume after upgrade</USER_REQUEST><ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>"}];
   const upgraded=await send("/v1/chat/completions",{model:carbon,stream:true,messages:cOld,tools:chatTools});

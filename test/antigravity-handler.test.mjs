@@ -2193,6 +2193,34 @@ test("Antigravity Copilot stream idle override honors explicit budgets and prese
   }
 });
 
+test("Copilot summarization retains the shared stream deadline after upstream headers", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let signal;
+  const { handler } = fixture({
+    streamIdleTimeoutMs: 120_000,
+    streamIdleTimeoutConfigured: true,
+    copilotStreamIdleTimeoutMs: 240_000,
+    resolveCompactionSource: () => ({ source: "github", model: alias }),
+    client: {
+      async chatCompletions(_body, options) {
+        await options.onUpstreamStart();
+        assert.equal(options.retryOptions.windowsRequestTimeoutMs, undefined);
+        signal = options.signal;
+        return new Response(new ReadableStream({ start(controller) {
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        } }), { headers: { "content-type": "text/event-stream" } });
+      },
+    },
+  });
+  const call = invoke(handler, body(alias, "summarization"));
+  await bounded(new Promise(resolve => call.res.once("headers-flushed", resolve)));
+  t.mock.timers.tick(119_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  await call.done;
+});
+
 test("upstream rate rejection stays an HTTP 429 even after a long wait for headers", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dispatched=Promise.withResolvers(), source=Promise.withResolvers();

@@ -865,9 +865,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       const reasoningEffort=converted.chat.reasoning_effort;
       const toolsAllowed=converted.originalNames.size>0&&converted.chat.tool_choice!=="none";
-      const baseCopilotStreamIdleMs=requestCopilotStreamIdleMs??streamIdleTimeoutMs;
+      const baseCopilotStreamIdleMs=compacting?streamIdleTimeoutMs:requestCopilotStreamIdleMs??streamIdleTimeoutMs;
       // Neon can return all arguments for a large tool call in one late frame.
-      const copilotStreamIdleMs=gateway&&toolsAllowed&&target.model==="gemini-4-neon"&&!streamIdleTimeoutConfigured
+      const copilotStreamIdleMs=!compacting&&gateway&&toolsAllowed&&target.model==="gemini-4-neon"&&!streamIdleTimeoutConfigured
         &&!copilotStreamIdleTimeoutExplicit&&baseCopilotStreamIdleMs<NEON_TOOL_STREAM_IDLE_MS
         &&(requestCopilotStreamIdleMs!==undefined||streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs)
         ?NEON_TOOL_STREAM_IDLE_MS:baseCopilotStreamIdleMs;
@@ -879,7 +879,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
       const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true,
-        ...(stream&&copilotStreamIdleMs>Math.min(streamIdleTimeoutMs,RUNTIME_DEFAULTS.streamIdleTimeoutMs)?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},
+        ...(stream&&!compacting&&copilotStreamIdleMs>Math.min(streamIdleTimeoutMs,RUNTIME_DEFAULTS.streamIdleTimeoutMs)?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},
         ...(compacting?{}:{onBodySent:releaseInput}),
         onUpstreamStart:()=>bindAndDispatch("github",profile,()=>{
           abort.signal.throwIfAborted();

@@ -1052,6 +1052,7 @@
     "gemini_recovery_help": ["Use the recovery code shown in Antigravity to find the turn. Continue from confirmed progress, then send a new message in the original conversation. The first reply uses confirmed results and runs without tools.", "按 Antigravity 报错中的恢复码找到对应会话。点击「从已确认进度继续」，回到原会话发一条新消息。第一条回复只使用已确认的结果，不调用工具。"],
     "gemini_recovery_ready": ["Return to the original Antigravity conversation and send a new message.", "回到 Antigravity 原会话，发一条新消息。"],
     "gemini_recovery_tool": ["Missing tool results", "缺少工具结果"],
+    "gemini_recovery_tool_waiting": ["Waiting for tool results", "等待工具结果"],
     "gemini_recovery_upstream": ["Reply interrupted", "上一轮回复中断"],
     "gemini_recovery_storage": ["CCDX could not read the conversation records. Start a new Antigravity conversation to continue.", "CCDX 无法读取续轮记录。请在 Antigravity 新建会话后继续。"],
     "gemini_recovery_failed": ["Refresh this page to see whether the turn still needs recovery. You can also send a new message in the original conversation.", "刷新本页查看该轮次是否仍需恢复。你也可回到原会话再发一条新消息。"],

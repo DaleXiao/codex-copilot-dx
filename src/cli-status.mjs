@@ -136,8 +136,14 @@ export async function readAdapterStatus({
 
 export function formatAdapterStatus({ baseUrl, data }, { commandName = "ccdx", cliVersion = data.version, scoped = false } = {}) {
   const requests = data.requests || {};
+  const sourceRoutes = { ...data.stream_performance?.by_route, ...(data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance?.by_route };
   const performance = data.stream_performance?.by_route?.responses || {};
-  const terminalOutcomes = performance.terminal_outcomes?.totals;
+  const antigravityPerformance = data.stream_performance?.by_route?.antigravity;
+  const outcomeRows = Object.values(sourceRoutes).map((route) => route?.terminal_outcomes?.totals).filter(Boolean);
+  const terminalOutcomes = outcomeRows.length ? Object.fromEntries(["completed", "incomplete", "failed", "cancelled", "unknown"].map((key) => [
+    key,
+    outcomeRows.reduce((sum, row) => sum + (Number.isSafeInteger(row[key]) && row[key] >= 0 ? row[key] : 0), 0),
+  ])) : null;
   const admission = data.admission || {};
   const history = data.response_history || {};
   const images = data.image_optimization || {};
@@ -156,6 +162,9 @@ export function formatAdapterStatus({ baseUrl, data }, { commandName = "ccdx", c
     adapterLine,
     status("info", `${scoped ? "HTTP requests" : "Requests"}: ${count(requests.completed)}/${count(requests.total)} completed, ${count(requests.active)} active, ${count(requests.status_4xx)} 4xx, ${count(requests.status_5xx)} 5xx, ${count(requests.aborted)} aborted`),
     status("info", `Responses stream: TTFT avg ${firstOutputLatency(performance.ttft_ms)} (${count(performance.ttft_ms?.samples)} samples), output avg ${outputRate(performance.output_tokens_per_second)} (${count(performance.output_tokens_per_second?.samples)} samples; gateway estimate)`),
+    ...((antigravityPerformance?.ttft_ms?.samples > 0 || antigravityPerformance?.output_tokens_per_second?.samples > 0)
+      ? [status("info", `Antigravity stream: TTFT avg ${firstOutputLatency(antigravityPerformance.ttft_ms)} (${count(antigravityPerformance.ttft_ms?.samples)} samples), output avg ${outputRate(antigravityPerformance.output_tokens_per_second)} (${count(antigravityPerformance.output_tokens_per_second?.samples)} samples; gateway estimate)`)]
+      : []),
     ...(terminalOutcomes ? [status("info", `Model outcomes: ${count(terminalOutcomes.completed)} completed, ${count(terminalOutcomes.incomplete)} incomplete, ${count(terminalOutcomes.failed)} failed, ${count(terminalOutcomes.cancelled)} cancelled, ${count(terminalOutcomes.unknown)} without terminal`)] : []),
     status("info", `Admission: ${count(admission.activeRequests)} active, ${count(admission.queued)} queued, ${count(admission.rejected)} rejected, ${count(admission.timedOut)} timed out, wait avg ${latency(admission.waitMsAvg)}`),
     status("info", `Memory: RSS ${mebibytes(processStats.rss_bytes)}, heap ${mebibytes(processStats.heap_used_bytes)}`),
@@ -167,7 +176,6 @@ export function formatAdapterStatus({ baseUrl, data }, { commandName = "ccdx", c
     const reason = longest.reason === "exclusive_waiter" ? "exclusive request ahead" : "request-body memory budget";
     lines.push(status("info", `Longest local queue: ${latency(longest.wait_ms)} · ${longest.route} · ${reason} · needs ${mebibytes(longest.requested_bytes)}, used ${mebibytes(longest.active_bytes)}/${mebibytes(longest.limit_bytes)}${longest.request_id ? ` · ${longest.request_id}` : ""}`));
   }
-  const sourceRoutes = { ...data.stream_performance?.by_route, ...(data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance?.by_route };
   for (const [route, metrics] of Object.entries(sourceRoutes)) for (const [source, stats] of Object.entries(metrics.by_provider || {})) {
     const totals = stats.terminal_outcomes.totals;
     lines.push(status("info", `Source ${source} / ${route}: ${count(stats.active)} active, ${count(totals.completed)} completed, ${count(totals.incomplete)} incomplete, ${count(totals.failed)} failed, ${count(totals.cancelled)} cancelled, ${count(totals.unknown)} unknown`));

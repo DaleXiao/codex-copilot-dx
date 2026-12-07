@@ -2080,3 +2080,87 @@ test("OpenAI chat gateway restores cross-frame privacy tokens across reasoning f
     `part ${secret}` + Array.from({ length: 14 }, (_, i) => ` c${i}`).join(""));
   assert.equal(released, 1);
 });
+
+test("gateway snapshot avoids hardcoded Google copy, refreshes stale last_operation.app, and separates normal tool_wait from interrupted tool recovery", { timeout: 10_000 }, async t => {
+  const f = fixture(t, "stopped"), alias = "ccdx-copilot-gemini-4-carbon-high";
+  let gateway, appState = { status: "starting", running: false, launch_mode: "gateway", inspection: 1 };
+  const runtime = f.createRuntime({
+    ...f.options, guardSource: undefined, readToken: () => "synthetic-gateway-snapshot",
+    applicationControl: {
+      snapshot: () => ({ antigravity: appState }),
+      check: async () => {},
+      openStandaloneAntigravity: async prepare => {
+        gateway = await prepare({ version: "2.38.0" });
+        return { status: "opened", mode: "gateway", app: { ...appState } };
+      },
+    },
+    client: {
+      async chatCompletions(_body, options) {
+        await options.onUpstreamStart();
+        return new Response(
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_wait_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+          + 'data: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    },
+  });
+
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  const opened = await runtime.action({ action: "gateway-open" });
+
+  // Bug #11b: Gateway mode never claims Google for model_source or ordinary_chat_source
+  assert.doesNotMatch(opened.model_source, /Google/);
+  assert.doesNotMatch(opened.ordinary_chat_source, /Google/);
+  assert.equal(opened.model_source, "GitHub Copilot");
+
+  // Bug #11c: last_operation carries an ISO timestamp and reflects fresher applicationControl.snapshot().antigravity
+  assert.equal(typeof opened.last_operation.at, "string");
+  assert.ok(!Number.isNaN(Date.parse(opened.last_operation.at)));
+  assert.equal(opened.last_operation.app.status, "starting");
+  appState = { status: "managed", running: true, launch_mode: "gateway", inspection: 2 };
+  const refreshed = runtime.snapshot();
+  assert.equal(refreshed.last_operation.app.status, "managed");
+  assert.equal(refreshed.last_operation.app.running, true);
+  assert.equal(refreshed.last_operation.app.inspection, 2);
+
+  // Bug #11a: normal tool_wait has interrupted: false + waiting_since, then flips to interrupted: true after recoverable tool error
+  const env = gateway.environment, ca = fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT);
+  const send = payload => new Promise((resolve, reject) => {
+    let settled = false;
+    const done = value => { if (!settled) { settled = true; resolve(value); } };
+    const req = httpsRequest(new URL(`/v1beta/models/${alias}:streamGenerateContent`, env.AGY_LLM_GATEWAY_URL), {
+      ca, method: "POST", agent: false, signal: AbortSignal.timeout(5000),
+      headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" },
+    }, res => {
+      let text = ""; res.setEncoding("utf8"); res.on("data", chunk => { text += chunk; });
+      res.once("end", () => done({ status: res.statusCode, text }));
+      res.once("close", () => done({ status: res.statusCode, text, interrupted: true }));
+    });
+    req.once("error", error => { if (!settled) { settled = true; reject(error); } });
+    req.end(JSON.stringify(payload));
+  });
+
+  const base = { sessionId: "tool-wait-ux", contents: [{ role: "user", parts: [{ text: "run lookup" }] }], tools: [{ functionDeclarations: [{ name: "lookup" }] }] };
+  const first = await send(base);
+  assert.equal(first.status, 200, first.text);
+  const normalWait = runtime.snapshot().recoveries.find(row => row.state === "tool");
+  assert.ok(normalWait);
+  assert.equal(normalWait.interrupted, false);
+  assert.equal(typeof normalWait.waiting_since, "number");
+
+  // Sending an incomplete tool turn (missing functionResponse) while waiting triggers ccdx_antigravity_incomplete_tool_turn -> marks interrupted: true
+  const broken = await send({
+    ...base,
+    contents: [
+      ...base.contents,
+      { role: "model", parts: [{ functionCall: { id: "call_wait_1", name: "lookup", args: {} } }] },
+    ],
+  });
+  assert.equal(broken.status, 400, broken.text);
+  assert.match(broken.text, /CCDX recovery /);
+  const flaggedWait = runtime.snapshot().recoveries.find(row => row.id === normalWait.id);
+  assert.equal(flaggedWait?.state, "tool");
+  assert.equal(flaggedWait?.interrupted, true);
+  runtime.close();
+});

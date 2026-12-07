@@ -93,15 +93,17 @@ export function createToolActivity({ now = Date.now, changed = () => {} } = {}) 
         input(body, protocol) {
           if (!entries.size || !metadata().session || !body || typeof body !== "object") return;
           const results = [];
+          const errorFlag = value => value?.is_error === true || value?.isError === true || value?.error === true || value?.status === "failed" || value?.status === "error";
           const inspect = part => {
-            if (["function_call_output", "custom_tool_call_output", "computer_call_output", "shell_call_output"].includes(part?.type)) results.push({ id: part.call_id });
+            if (["function_call_output", "custom_tool_call_output", "computer_call_output", "shell_call_output"].includes(part?.type)) results.push({ id: part.call_id, error: errorFlag(part) });
             else if (part?.type === "tool_result") results.push({ id: part.tool_use_id, error: part.is_error === true });
-            else if (part?.role === "tool") results.push({ id: part.tool_call_id });
-            else if (part?.functionResponse) results.push({ id: part.functionResponse.id, name: nameOf(part.functionResponse.name) });
+            else if (part?.role === "tool") results.push({ id: part.tool_call_id, error: errorFlag(part) });
+            else if (part?.functionResponse) results.push({ id: part.functionResponse.id, name: nameOf(part.functionResponse.name), error: errorFlag(part.functionResponse) });
           };
           if (Array.isArray(body.input)) for (const item of body.input.slice(-64)) inspect(item);
-          else if (Array.isArray(body.messages)) for (const message of body.messages.slice(-8)) {
-            inspect(message);if (Array.isArray(message?.content)) for (const part of message.content.slice(-64)) inspect(part);
+          else if (Array.isArray(body.messages)) for (const message of body.messages.slice(-32)) {
+            if (message?.role === "tool") inspect(message);
+            else if (Array.isArray(message?.content)) for (const part of message.content.slice(-64)) inspect(part);
           }
           else if (protocol === "gemini" && Array.isArray(body.contents)) for (const message of body.contents.slice(-8)) {
             for (const part of items(message?.parts)) inspect(part);

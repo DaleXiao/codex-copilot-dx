@@ -10,7 +10,7 @@ import {createAntigravityContinuationStore} from "../src/antigravity-continuatio
 import {antigravityCopilotModels,mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {summarizeUsage} from "../src/usage-store.mjs";
 import {runWithRequestContext} from "../src/request-context.mjs";
-import {createStreamPerformanceMetrics} from "../src/stream-performance.mjs";
+import {createStreamPerformanceMetrics,markUpstreamStarted} from "../src/stream-performance.mjs";
 import {createGoogleResponseObserver} from "../src/antigravity-usage.mjs";
 import {createContextCompactionService} from "../src/context-compaction.mjs";
 import {createRequestAdmission} from "../src/request-admission.mjs";
@@ -2402,4 +2402,229 @@ test(`standalone GenAI gateway resumes a new authored turn on ${model} without W
   assert.equal(blocked.res.headers["x-should-retry"], "false");
   assert.match(blocked.text, /old conversation recovery was interrupted/);
   assert.equal(sent.length, 1);
+});
+
+test("Antigravity metrics record output_tokens, accurate tool_use/end_turn stop reasons, and isolate local tool-batch replays", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-metrics-replay-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  let step = 0;
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const { handler } = fixture({
+    continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveNativeModel: model => model === "ccdx-gemini-api_fixture-native" ? {
+      id: model, model: "gemini-native-custom", source: "api_fixture", maxTokens: 1000000,
+      transport: {
+        profileId: () => "api-fixture-profile",
+        client: {
+          async gemini(_body, options) {
+            markUpstreamStarted(true);
+            options.onUpstreamStart();
+            return new Response('data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"nat_1","name":"lookup","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"totalTokenCount":17}}\n\n',
+              { headers: { "content-type": "text/event-stream" } });
+          },
+        },
+      },
+    } : null,
+    client: {
+      async chatCompletions(_body, options) {
+        markUpstreamStarted(true);
+        options.onUpstreamStart();
+        step++;
+        if (step === 1) {
+          // Two parallel tool calls returned by upstream -> gateway serializes call 2 as local replay.
+          return new Response(
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fc_a","type":"function","function":{"name":"lookup","arguments":"{\\"k\\":1}"}},{"index":1,"id":"fc_b","type":"function","function":{"name":"lookup","arguments":"{\\"k\\":2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":31}}\n\n'
+            + 'data: [DONE]\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"all done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":19}}\n\n'
+          + 'data: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    },
+  });
+
+  const runTracked = async (requestId, payload, options) => {
+    const tracker = metrics.begin("antigravity", { requestId, application: "gemini_app" });
+    const res = await runWithRequestContext({ requestId, streamPerformance: tracker }, () => invoke(handler, payload, options).done);
+    tracker.finish({ statusCode: res.status });
+    return res;
+  };
+  const partsOf = res => res.text.split("\n").filter(line => line.startsWith("data: ")).flatMap(line => {
+    const frame = JSON.parse(line.slice(6));
+    return (frame.response || frame).candidates?.flatMap(c => c.content?.parts || []) || [];
+  });
+
+  const gateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const tools = [{ functionDeclarations: [{ name: "lookup" }] }];
+  const history = [{ role: "user", parts: [{ text: "run two lookups" }] }];
+
+  // Turn 1: upstream emits two tool calls; gateway returns call 1 to client and stages call 2.
+  const turn1 = await runTracked("req-tool-1", { sessionId: "serial-metrics", contents: history, tools }, { gateway });
+  assert.equal(turn1.status, 200, turn1.text);
+  const [call1] = partsOf(turn1).map(p => p.functionCall).filter(Boolean);
+  assert.ok(call1);
+
+  // Turn 2: client returns call 1 result -> gateway serves staged call 2 via local replay (0 upstream calls).
+  history.push(
+    { role: "model", parts: [{ functionCall: call1 }] },
+    { role: "user", parts: [{ functionResponse: { id: call1.id, name: call1.name, response: { ok: 1 } } }] },
+  );
+  const turn2 = await runTracked("req-replay-2", { sessionId: "serial-metrics", contents: history, tools }, { gateway });
+  assert.equal(turn2.status, 200, turn2.text);
+  const [call2] = partsOf(turn2).map(p => p.functionCall).filter(Boolean);
+  assert.ok(call2);
+  assert.equal(step, 1);
+
+  // Turn 3: client returns call 2 result -> upstream returns final text.
+  history.push(
+    { role: "model", parts: [{ functionCall: call2 }] },
+    { role: "user", parts: [{ functionResponse: { id: call2.id, name: call2.name, response: { ok: 2 } } }] },
+  );
+  const turn3 = await runTracked("req-final-3", { sessionId: "serial-metrics", contents: history, tools }, { gateway });
+  assert.equal(turn3.status, 200, turn3.text);
+  assert.equal(step, 2);
+
+  // Turn 4: custom native Gemini tool call -> stop_reason: "tool_use", origin: "upstream_response".
+  const turn4 = await runTracked("req-custom-4", body("ccdx-gemini-api_fixture-native"), {});
+  assert.equal(turn4.status, 200, turn4.text);
+
+  const snap = metrics.snapshot();
+  const byId = id => snap.recent_requests.find(row => row.request_id === id);
+
+  // Bug #6 & #7: output_tokens, stop_reason, origin
+  assert.equal(byId("req-tool-1").context.output_tokens, 31);
+  assert.equal(byId("req-tool-1").stop_reason, "tool_use");
+  assert.equal(byId("req-tool-1").origin, "chat_completion");
+
+  assert.equal(byId("req-final-3").context.output_tokens, 19);
+  assert.equal(byId("req-final-3").stop_reason, "end_turn");
+  assert.equal(byId("req-final-3").origin, "chat_completion");
+
+  assert.equal(byId("req-custom-4").context.output_tokens, 7);
+  assert.equal(byId("req-custom-4").stop_reason, "tool_use");
+  assert.equal(byId("req-custom-4").origin, "upstream_response");
+
+  // Bug #9: local replay stays visible in recent_requests but does not pollute counters, outcomes, or TTFT
+  const replayRow = byId("req-replay-2");
+  assert.equal(replayRow.phase, "local_replay");
+  assert.equal(replayRow.origin, "local_replay");
+  assert.equal(replayRow.stop_reason, "tool_use");
+  assert.equal(replayRow.context.gateway_tool_batch_replay, 1);
+  assert.equal(replayRow.upstream_attempts, 0);
+
+  const route = snap.by_route.antigravity;
+  assert.equal(route.terminal_outcomes.totals.completed, 3);
+  assert.equal(route.by_provider.github.requests, 2);
+  assert.equal(route.by_provider.github.finished, 2);
+  assert.equal(route.by_provider.github.terminal_outcomes.totals.completed, 2);
+  assert.equal(route.ttft_ms.samples, 3);
+  assert.equal(route.request_ttft_ms.samples, 3);
+  assert.equal(route.by_provider.github.request_ttft_ms.samples, 2);
+
+  const handlerSnap = handler.snapshot();
+  assert.equal(handlerSnap.generation, 3);
+  assert.equal(handlerSnap.gateway_generation, 2);
+  assert.equal(handlerSnap.copilot, 2);
+  assert.equal(handlerSnap.gateway_tool_steps, 1);
+});
+
+test("GenAI and OpenAI chat gateways link session_id and transition tool activity across waiting, returned, and failed", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-tool-session-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  let step = 0;
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const { handler } = fixture({
+    continuationStore: store, continuationOwner: () => "owner", sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    client: {
+      async chatCompletions(_body, options) {
+        options.onUpstreamStart();
+        step++;
+        if (step === 1 || step === 3) {
+          return new Response(
+            `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_${step}","type":"function","function":{"name":"run_cmd","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n`
+            + 'data: [DONE]\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n'
+          + 'data: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    },
+  });
+
+  const runTracked = async (requestId, payload, options) => {
+    const tracker = metrics.begin("antigravity", { requestId, application: "gemini_app" });
+    const res = await runWithRequestContext({ requestId, streamPerformance: tracker }, () => invoke(handler, payload, options).done);
+    tracker.finish({ statusCode: res.status });
+    return res;
+  };
+
+  // 1) GenAI gateway: sessionId linked, tool transitions waiting -> failed when functionResponse carries isError
+  const genaiGateway = { model: alias, launch: {}, method: "streamGenerateContent" };
+  const genaiTools = [{ functionDeclarations: [{ name: "run_cmd" }] }];
+  const g1 = await runTracked("genai-1", { sessionId: "genai-sess-1", contents: [{ role: "user", parts: [{ text: "run" }] }], tools: genaiTools }, { gateway: genaiGateway });
+  assert.equal(g1.status, 200, g1.text);
+  const gCall = g1.text.split("\n").filter(l => l.startsWith("data: ")).flatMap(l => JSON.parse(l.slice(6)).candidates?.flatMap(c => c.content?.parts || []) || []).find(p => p.functionCall)?.functionCall;
+  assert.ok(gCall);
+  assert.equal(metrics.snapshot().tool_activity.items[0]?.state, "waiting");
+  assert.ok(metrics.snapshot().recent_requests.find(r => r.request_id === "genai-1").session_id);
+
+  const g2 = await runTracked("genai-2", {
+    sessionId: "genai-sess-1",
+    contents: [
+      { role: "user", parts: [{ text: "run" }] },
+      { role: "model", parts: [{ functionCall: gCall }] },
+      { role: "user", parts: [{ functionResponse: { id: gCall.id, name: gCall.name, isError: true, response: { err: true } } }] },
+    ],
+    tools: genaiTools,
+  }, { gateway: genaiGateway });
+  assert.equal(g2.status, 200, g2.text);
+  assert.equal(metrics.snapshot().tool_activity.items.find(item => item.name === "run_cmd")?.state, "failed");
+  assert.equal(
+    metrics.snapshot().recent_requests.find(r => r.request_id === "genai-2").session_id,
+    metrics.snapshot().recent_requests.find(r => r.request_id === "genai-1").session_id,
+  );
+
+  // 2) OpenAI chat gateway streaming: tool call recorded as waiting, then returned on role:"tool" follow-up
+  const chatGateway = { launch: {}, method: "chat-completions" };
+  const chatTools = [{ type: "function", function: { name: "run_cmd", parameters: { type: "object" } } }];
+  const c1 = await runTracked("chat-1", {
+    model: alias, stream: true,
+    messages: [{ role: "system", content: "sys" }, { role: "user", content: "<USER_REQUEST>run chat tool</USER_REQUEST>" }],
+    tools: chatTools,
+  }, { gateway: chatGateway });
+  assert.equal(c1.status, 200, c1.text);
+  const cCall = c1.text.split("\n\n").filter(l => l.startsWith("data: ") && l !== "data: [DONE]")
+    .flatMap(l => JSON.parse(l.slice(6)).choices?.[0]?.delta?.tool_calls || [])[0];
+  assert.ok(cCall?.id);
+  const chatSession1 = metrics.snapshot().recent_requests.find(r => r.request_id === "chat-1").session_id;
+  assert.ok(chatSession1);
+  assert.equal(metrics.snapshot().tool_activity.items[0]?.state, "waiting");
+
+  const c2 = await runTracked("chat-2", {
+    model: alias, stream: true,
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "<USER_REQUEST>run chat tool</USER_REQUEST>" },
+      { role: "assistant", content: null, tool_calls: [{ id: cCall.id, type: "function", function: { name: "run_cmd", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: cCall.id, content: '{"ok":true}' },
+    ],
+    tools: chatTools,
+  }, { gateway: chatGateway });
+  assert.equal(c2.status, 200, c2.text);
+  assert.equal(metrics.snapshot().recent_requests.find(r => r.request_id === "chat-2").session_id, chatSession1);
+  assert.equal(metrics.snapshot().tool_activity.items[0]?.state, "returned");
 });

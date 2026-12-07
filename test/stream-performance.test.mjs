@@ -597,3 +597,67 @@ test("same-session follow-up identifies the previous tool request without joinin
   assert.equal(rows.find(row => row.request_id === "other").previous_request, null);
   next.finish();other.finish();
 });
+
+test("stream performance backfills context.output_tokens, fixes buffered gateway tool throughput, and isolates local replays from TTFT", () => {
+  let time = 0;
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"], now: () => time });
+
+  // Bug #6 & #8: buffered tool tail (firstOutputAt >= lastActivityAt) uses [upstreamFirstContentAt, lastActivityAt]
+  const buffered = metrics.begin("antigravity", { requestId: "buffered-tool", application: "gemini_app" });
+  buffered.setProvider("github");
+  buffered.setModel("gemini-4-carbon");
+  buffered.upstreamStarted();
+  time = 1000; buffered.upstreamHeaders(200);
+  time = 10_000; buffered.antigravityProgress("upstream_first_content"); buffered.upstreamActivity();
+  time = 12_500; buffered.upstreamActivity();
+  time = 12_505; buffered.firstOutput("delta");
+  buffered.setOutputTokens(101);
+  buffered.terminal("completed", { origin: "chat_completion", stopReason: "tool_use" });
+  time = 12_506; buffered.finish({ statusCode: 200 });
+
+  // Single-chunk buffered tail where upstream_first_content === last_activity must not emit fake ultra-high rate
+  const singleChunk = metrics.begin("antigravity", { requestId: "single-chunk-tool", application: "gemini_app" });
+  singleChunk.setProvider("github");
+  singleChunk.setModel("gemini-4-carbon");
+  singleChunk.upstreamStarted();
+  time = 20_000; singleChunk.upstreamHeaders(200);
+  time = 25_000; singleChunk.antigravityProgress("upstream_first_content"); singleChunk.upstreamActivity();
+  time = 25_002; singleChunk.firstOutput("delta");
+  singleChunk.setOutputTokens(501);
+  singleChunk.terminal("completed", { origin: "chat_completion", stopReason: "tool_use" });
+  time = 25_003; singleChunk.finish({ statusCode: 200 });
+
+  // Bug #9: local serial tool-batch replay (attempts === 0) must not inflate model outcomes, provider completions, or TTFT
+  const replay = metrics.begin("antigravity", { requestId: "local-replay", application: "gemini_app" });
+  replay.setProvider("github");
+  replay.setModel("gemini-4-carbon");
+  replay.setPhase("local_replay");
+  replay.observeContext({ gateway_tool_batch_replay: 1 });
+  time = 30_005; replay.firstOutput("delta");
+  replay.terminal("completed", { origin: "local_replay", stopReason: "tool_use" });
+  time = 30_006; replay.finish({ statusCode: 200 });
+
+  const snapshot = metrics.snapshot();
+  const route = snapshot.by_route.antigravity;
+  assert.equal(route.output_tokens_per_second.samples, 1);
+  assert.equal(route.output_tokens_per_second.avg, 40);
+  assert.equal(route.tpot_us.samples, 1);
+  assert.equal(route.tpot_us.avg, 25_000);
+  assert.equal(route.ttft_ms.samples, 2);
+  assert.equal(route.request_ttft_ms.samples, 2);
+  assert.equal(route.by_provider.github.request_ttft_ms.samples, 2);
+  assert.equal(route.terminal_outcomes.totals.completed, 2);
+  assert.equal(route.by_provider.github.requests, 2);
+  assert.equal(route.by_provider.github.finished, 2);
+  assert.equal(route.by_provider.github.terminal_outcomes.totals.completed, 2);
+  const bufferedRecord = snapshot.recent_requests.find(row => row.request_id === "buffered-tool");
+  assert.equal(bufferedRecord.context.output_tokens, 101);
+  assert.equal(bufferedRecord.stop_reason, "tool_use");
+  assert.equal(bufferedRecord.origin, "chat_completion");
+  const replayRecord = snapshot.recent_requests.find(row => row.request_id === "local-replay");
+  assert.equal(replayRecord.phase, "local_replay");
+  assert.equal(replayRecord.stop_reason, "tool_use");
+  assert.equal(replayRecord.origin, "local_replay");
+  assert.equal(replayRecord.context.gateway_tool_batch_replay, 1);
+  assert.equal(replayRecord.upstream_attempts, 0);
+});

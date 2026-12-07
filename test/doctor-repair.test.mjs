@@ -107,3 +107,91 @@ test("online doctor rejects HTTP 200 error envelopes instead of reporting zero m
     ? { login: "fixture", id: 1 } : url.endsWith("/token") ? { token: "service" } : { error: { message: "business failure" } }) });
   assert.equal(checks.at(-1).kind, "err");assert.match(checks.at(-1).message, /despite HTTP 200/);
 });
+
+test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Antigravity is stopped", async t => {
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const configDir = path.join(f.home, ".config");
+  const env = { XDG_CONFIG_HOME: configDir, APPDATA: configDir };
+  const { userSettingsPath } = await import("../src/user-settings.mjs");
+  const { antigravityCatalogIdentifiersPath } = await import("../src/antigravity-catalog-state.mjs");
+  const settingsPath = userSettingsPath({ home: f.home, env });
+  const slotsPath = antigravityCatalogIdentifiersPath({ home: f.home, env });
+  const dir = path.dirname(slotsPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const routesPath = path.join(dir, "antigravity-conversations.json");
+
+  const entries = {};
+  for (let i = 0; i < 85; i++) entries[`ccdx-copilot-retired-${i}-high`] = `MODEL_PLACEHOLDER_M${500 + i}`;
+  entries["ccdx-copilot-selected-high"] = "MODEL_PLACEHOLDER_M585";
+  entries["ccdx-copilot-default-high"] = "MODEL_PLACEHOLDER_M586";
+  entries["ccdx-copilot-pending-high"] = "MODEL_PLACEHOLDER_M587";
+  entries["ccdx-copilot-seed-high"] = "MODEL_PLACEHOLDER_M588";
+  entries["ccdx-copilot-conversation-high"] = "MODEL_PLACEHOLDER_M589";
+  entries["ccdx-copilot-continuation-high"] = "MODEL_PLACEHOLDER_M590";
+  fs.writeFileSync(slotsPath, JSON.stringify(entries), { mode: 0o600 });
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    gemini_antigravity_models: ["ccdx-copilot-selected-high"],
+    gemini_antigravity_default_model: "ccdx-copilot-default-high",
+    gemini_antigravity_pending_catalog: { selected_models: ["ccdx-copilot-pending-high"], default_model: null, native_source: null },
+    gemini_antigravity_catalog_seed: { selected_models: ["ccdx-copilot-seed-high"], default_model: null, native_source: null },
+  }), { mode: 0o600 });
+  fs.writeFileSync(routesPath, JSON.stringify({
+    ["a".repeat(64)]: { owner: "b".repeat(64), model: "ccdx-copilot-conversation-high", startedAt: 1 },
+  }), { mode: 0o600 });
+
+  const { createAntigravityContinuationStore } = await import("../src/antigravity-continuation-store.mjs");
+  const store = createAntigravityContinuationStore({ home: f.home, env });
+  store.change("scope-1", "owner-1", db => {
+    db.put("wire-model", "model", "verified", { id: "ccdx-copilot-continuation-high" });
+  });
+  store.close();
+
+  const baseRepairOptions = {
+    home: f.home, env,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  };
+
+  // Running Antigravity refuses cleanup and leaves all 91 slots intact.
+  const runningChecks = await repairDoctor({
+    ...baseRepairOptions,
+    inspectAntigravityApp: async () => ({ status: "running", pids: [1234] }),
+  });
+  const runningSlot = runningChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(runningSlot?.kind, "warn");
+  assert.equal(runningSlot?.result, "needs_app_quit");
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(slotsPath, "utf8"))).length, 91);
+
+  // Corrupt conversation routes fail closed without modifying slots.
+  const savedRoutes = fs.readFileSync(routesPath, "utf8");
+  fs.writeFileSync(routesPath, "{corrupt", { mode: 0o600 });
+  const corruptChecks = await repairDoctor({
+    ...baseRepairOptions,
+    inspectAntigravityApp: async () => ({ status: "stopped", pids: [] }),
+  });
+  assert.equal(corruptChecks.find(check => check.id === "antigravity-catalog-slots")?.result, "needs_review");
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(slotsPath, "utf8"))).length, 91);
+  fs.writeFileSync(routesPath, savedRoutes, { mode: 0o600 });
+
+  // Stopped Antigravity safely reclaims only the 85 unreferenced retired slots.
+  const stoppedChecks = await repairDoctor({
+    ...baseRepairOptions,
+    inspectAntigravityApp: async () => ({ status: "stopped", pids: [] }),
+  });
+  const stoppedSlot = stoppedChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(stoppedSlot?.kind, "ok");
+  assert.equal(stoppedSlot?.result, "fixed_verified");
+  assert.match(stoppedSlot?.message, /Reclaimed 85 unreferenced Antigravity model slot\(s\) \(91\/100 -> 6\/100\)/);
+  const remaining = JSON.parse(fs.readFileSync(slotsPath, "utf8"));
+  assert.deepEqual(remaining, {
+    "ccdx-copilot-selected-high": "MODEL_PLACEHOLDER_M585",
+    "ccdx-copilot-default-high": "MODEL_PLACEHOLDER_M586",
+    "ccdx-copilot-pending-high": "MODEL_PLACEHOLDER_M587",
+    "ccdx-copilot-seed-high": "MODEL_PLACEHOLDER_M588",
+    "ccdx-copilot-conversation-high": "MODEL_PLACEHOLDER_M589",
+    "ccdx-copilot-continuation-high": "MODEL_PLACEHOLDER_M590",
+  });
+});

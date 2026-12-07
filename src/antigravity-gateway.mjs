@@ -53,14 +53,14 @@ async function loopbackCertificate() {
   };
 }
 
-export async function startAntigravityGateway({ handle, models, protocol = "genai" }) {
+export async function startAntigravityGateway({ handle, models, protocol = "genai", createServerImpl = createServer }) {
   if (protocol !== "genai" && protocol !== "openai") throw new Error("Unknown Antigravity gateway protocol");
   const credentials = await loopbackCertificate();
   const environment = { AGY_LLM_GATEWAY_API_KEY: randomBytes(32).toString("hex") };
   const expected = Buffer.from("Bearer " + environment.AGY_LLM_GATEWAY_API_KEY);
   const requests = new WeakSet();
   let seen;
-  const server = createServer({ ...credentials, minVersion: "TLSv1.2", headersTimeout: 10_000, requestTimeout: 120_000 }, (req, res) => {
+  const server = createServerImpl({ ...credentials, minVersion: "TLSv1.2", headersTimeout: 10_000, requestTimeout: 0 }, (req, res) => {
     const auth = Buffer.from(typeof req.headers.authorization === "string" ? req.headers.authorization : "");
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected) || !isLoopbackAddress(req.socket.remoteAddress)
       || !req.headers.host || !isLoopbackHostHeader(req.headers.host) || Object.hasOwn(req.headers, "origin")) {

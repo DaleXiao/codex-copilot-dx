@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import {hasManagedAntigravityGateway,inspectGeminiApp,launchAntigravityGatewayApp,planGeminiAppLaunch} from "../src/gemini-app.mjs";
+import {hasManagedAntigravityGateway,inspectGeminiApp,launchAntigravityGatewayApp,macAntigravityEnvironment,planGeminiAppLaunch} from "../src/gemini-app.mjs";
 import {launchWindowsAntigravity} from "../src/windows-antigravity-app.mjs";
 
 const info={CFBundleIdentifier:"com.google.GeminiMacOS",CFBundleExecutable:"Gemini",CFBundleShortVersionString:"1.135.1.1291"};
@@ -129,4 +129,87 @@ test("Windows trusts known official routing payloads and starts a detached local
   assert.equal(planGeminiAppLaunch({...verified,wsl:true},{platform:"win32",cloudCodeUrl:route,env:{}}).status,"route_conflict");
   hashes[1]="0".repeat(64);
   assert.equal((await inspectGeminiApp({platform:"win32",app,env,exec})).status,"unverified_build");
+});
+
+test("macOS gateway allowlist retains SSH, TLS, and desktop context while stripping secrets and injection vars", async () => {
+  const filtered = macAntigravityEnvironment({
+    PATH: "/usr/bin:/bin",
+    HOME: "/Users/fixture",
+    SSH_AUTH_SOCK: "/private/tmp/com.apple.launchd.fixture/Listeners",
+    SSL_CERT_FILE: "/etc/ssl/cert.pem",
+    SSL_CERT_DIR: "/etc/ssl/certs",
+    NODE_EXTRA_CA_CERTS: "/Users/fixture/corp-ca.pem",
+    __CF_USER_TEXT_ENCODING: "0x1F5:0x0:0x0",
+    DISPLAY: ":0",
+    XDG_CONFIG_HOME: "/Users/fixture/.config",
+    TERM_PROGRAM: "Apple_Terminal",
+    TERM_PROGRAM_VERSION: "455",
+    COLORTERM: "truecolor",
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+    GITHUB_TOKEN: "ghp_secret",
+    GH_TOKEN: "ghp_secret2",
+    OPENAI_API_KEY: "sk-secret",
+    CLOUD_CODE_URL: "http://127.0.0.1:2026/antigravity",
+    AGY_LLM_GATEWAY_API_KEY: "stale-key",
+    AGY_LLM_GATEWAY_URL: "https://stale.example",
+    DYLD_INSERT_LIBRARIES: "/tmp/inject.dylib",
+    NODE_OPTIONS: "--require /tmp/inject.js",
+  });
+  assert.deepEqual(filtered, {
+    PATH: "/usr/bin:/bin",
+    HOME: "/Users/fixture",
+    SSH_AUTH_SOCK: "/private/tmp/com.apple.launchd.fixture/Listeners",
+    SSL_CERT_FILE: "/etc/ssl/cert.pem",
+    SSL_CERT_DIR: "/etc/ssl/certs",
+    NODE_EXTRA_CA_CERTS: "/Users/fixture/corp-ca.pem",
+    __CF_USER_TEXT_ENCODING: "0x1F5:0x0:0x0",
+    DISPLAY: ":0",
+    XDG_CONFIG_HOME: "/Users/fixture/.config",
+    TERM_PROGRAM: "Apple_Terminal",
+    TERM_PROGRAM_VERSION: "455",
+    COLORTERM: "truecolor",
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+  });
+
+  const launchctlCalls = [];
+  let spawnedEnv;
+  const runLaunch = async (env, exec) => {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    await launchAntigravityGatewayApp(
+      { executable: "/Applications/Antigravity.app/Contents/MacOS/Antigravity" },
+      { environment: { AGY_LLM_GATEWAY_API_KEY: "fresh-key" }, close() {} },
+      {
+        platform: "darwin",
+        env,
+        exec,
+        spawnImpl(_cmd, _args, options) {
+          spawnedEnv = options.env;
+          queueMicrotask(() => child.emit("spawn"));
+          return child;
+        },
+      },
+    );
+  };
+
+  await runLaunch({ PATH: "/usr/bin" }, async (cmd, args) => {
+    launchctlCalls.push([cmd, args]);
+    return { stdout: "/private/tmp/com.apple.launchd.123/Listeners\n" };
+  });
+  assert.deepEqual(launchctlCalls, [["/bin/launchctl", ["getenv", "SSH_AUTH_SOCK"]]]);
+  assert.equal(spawnedEnv.SSH_AUTH_SOCK, "/private/tmp/com.apple.launchd.123/Listeners");
+
+  launchctlCalls.length = 0;
+  await runLaunch({ PATH: "/usr/bin", SSH_AUTH_SOCK: "/tmp/existing.sock" }, async (cmd, args) => {
+    launchctlCalls.push([cmd, args]);
+    return { stdout: "/tmp/should-not-override.sock\n" };
+  });
+  assert.equal(launchctlCalls.length, 0);
+  assert.equal(spawnedEnv.SSH_AUTH_SOCK, "/tmp/existing.sock");
+
+  await runLaunch({ PATH: "/usr/bin" }, async () => ({ stdout: "/tmp/bad\nline\n" }));
+  assert.equal(spawnedEnv.SSH_AUTH_SOCK, undefined);
+
+  await runLaunch({ PATH: "/usr/bin" }, async () => { throw new Error("launchctl unavailable"); });
+  assert.equal(spawnedEnv.SSH_AUTH_SOCK, undefined);
 });

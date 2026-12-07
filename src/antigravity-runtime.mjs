@@ -26,7 +26,8 @@ import {ANTIGRAVITY_GATEWAY_PREFIX,antigravityGatewayRoute,startAntigravityGatew
 import {createAntigravityBindings, validModel} from "./antigravity-bindings.mjs";
 import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
 import {antigravityCatalogKeys, readAntigravityCatalogChoices, writeAntigravityCatalogChoice,
-  sameAntigravityCatalogChoice, createAntigravityCatalogIdentifiers, antigravityCatalogIdentifiersPath} from "./antigravity-catalog-state.mjs";
+  sameAntigravityCatalogChoice, createAntigravityCatalogIdentifiers, antigravityCatalogIdentifiersPath,
+  inspectAntigravityCatalogIdentifiers} from "./antigravity-catalog-state.mjs";
 import {parseTimerMs,RUNTIME_DEFAULTS} from "./runtime-config.mjs";
 import {antigravityCopilotModels,antigravityGroupingClient,groupAntigravityModels,planAntigravityGatewayMenu,ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX} from "./antigravity-models.mjs";
 
@@ -52,6 +53,21 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   const bindings=createAntigravityBindings(options,guard);
   const settingsFile=userSettingsPath(options);
   let settingsVersion, settingsSnapshot;
+  const identifiersFile=antigravityCatalogIdentifiersPath(options);
+  let identifiersVersion, identifiersSnapshot;
+  const catalogSlots=()=>{
+    let version=null;
+    try {
+      const stat=fs.statSync(identifiersFile,{bigint:true});
+      if(stat.isFile())version=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(":");
+    } catch (error) {
+      if(error.code!=="ENOENT")version=undefined;
+    }
+    if(version!==undefined&&identifiersVersion===version&&identifiersSnapshot)return identifiersSnapshot;
+    const state=inspectAntigravityCatalogIdentifiers(options);
+    identifiersVersion=version;identifiersSnapshot=state;
+    return state;
+  };
   const settings=()=>{
     let version;
     try {
@@ -320,11 +336,14 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       recoveries=recoveryOwners(config,sourceEnabled,legacyOnly).flatMap(owner=>handler.continuation.recoveryRows(owner,{legacyOnly}))
         .sort((a,b)=>b.at-a.at).slice(0,20);
     }catch{continuationUnavailable=true;}
+    const slots=catalogSlots();
+    const googleOmitted=expected.length-published.length;
     return {source:"gemini_antigravity",...config,recoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),
       copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
       copilot_stream_idle_timeout:{effective_ms:effectiveCopilotStreamIdleTimeoutMs(config),default_ms:defaultCopilotStreamIdleTimeoutMs,locked:lockedCopilotStreamIdleTimeoutMs!==undefined},
       source_enabled:sourceEnabled,default_model_unavailable:defaultUnavailable,models_reload_required:reload,app:visibleApp,application:current||null,route_observed:activity.observed,
-      enterprise_gateway_running:gatewayActive,gateway_models_omitted:gatewayMenu?.omitted||0,google_models_omitted:expected.length-published.length,
+      enterprise_gateway_running:gatewayActive,gateway_models_omitted:gatewayMenu?.omitted||0,google_models_omitted:googleOmitted,
+      catalog_slots:{used:slots.count,capacity:slots.capacity,valid:slots.valid,warning:slots.warning||googleOmitted>0},
       catalog_reload:{google:googleReload,gateway:gatewayReload},
       model_source:["Google",...(config.enabled&&sourceEnabled?["GitHub Copilot"]:[]),...(selectedNative?[selectedNative.name]:[])].join(" + "),background_source:"GitHub Copilot",ordinary_chat_source:"Google (unchanged)",
       compaction_source:"Observed conversation source; existing background policy when unassigned",

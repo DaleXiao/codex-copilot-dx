@@ -60,6 +60,7 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
   try {
     if(cancelled())throw new Error('update_cancelled');
     const before=await worker.call('inspect');
+    if(before.antigravity_gateway_active)throw new Error('antigravity_gateway_active');
     if(before.busy||before.activity?.active>0||before.fingerprint!==baseline.fingerprint||JSON.stringify(before.business)!==JSON.stringify(baseline.business)
       ||(baseline.activity&&before.activity&&before.activity.total!==baseline.activity.total))throw new Error('service_changed');
     const sources=[...new Set(baseline.business.flatMap(client=>client.models?.map(model=>model[0])||[]))];
@@ -107,7 +108,7 @@ export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,pr
    if(time-lastTickAt>120000||time<lastTickAt)lastBusyAt=time;
    lastTickAt=time;
    const count=sample.activity.total;
-   if(sample.busy||sample.activity.active>0||lastCount!==count){lastBusyAt=time;lastCount=count;}
+   if(sample.busy||sample.antigravity_gateway_active||sample.activity.active>0||lastCount!==count){lastBusyAt=time;lastCount=count;}
    if(!nightlyWindow(date)||attemptedDay===nightlyDay(date)||time-lastBusyAt<NIGHTLY_IDLE_MS){publish('watching');return;}
    attemptedDay=nightlyDay(date);controller=new AbortController();save();
    try{
@@ -116,13 +117,13 @@ export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,pr
     if(!eligiblePatch(currentVersion(),release,time)||release.version===pausedVersion){publish('watching');return;}
     publish('preparing',{version:release.version});const candidate=await prepare(release,{signal:controller.signal});
     const latest=await inspect();
-    if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.activity.active||latest.activity.total!==count){candidate.cleanup();publish('deferred');return;}
+    if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.antigravity_gateway_active||latest.activity.active||latest.activity.total!==count){candidate.cleanup();publish('deferred');return;}
     try{await apply(candidate,sample,{signal:controller.signal});publish('updated',{version:release.version});}
-    catch(error){if(!controller.signal.aborted&&!['service_busy','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)){pausedVersion=release.version;save();}throw error;}
+    catch(error){if(!controller.signal.aborted&&!['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)){pausedVersion=release.version;save();}throw error;}
    }catch(error){
-    const known=['service_busy','state_too_large','service_changed','update_cancelled','candidate_state_changed','candidate_unavailable','installation_changed','installation_restore_failed','startup_timeout','worker_exited','worker_failed','worker_timeout'];
+    const known=['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_state_changed','candidate_unavailable','installation_changed','installation_restore_failed','startup_timeout','worker_exited','worker_failed','worker_timeout'];
     onFailure(known.includes(error.message)?error.message:'update_failed');
-    publish(controller.signal.aborted?'cancelled':['service_busy','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)?'deferred':'paused');
+    publish(controller.signal.aborted?'cancelled':['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)?'deferred':'paused');
    }
    finally{controller=null;}
   })().catch(()=>publish('unavailable')).finally(()=>{controller=null;flight=null;});
@@ -166,6 +167,7 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
     manualFlight=(async()=>{
       await scheduler?.wait();worker.status({phase:'checking',manual:true});
       const baseline=await worker.call('inspect');
+      if(baseline.antigravity_gateway_active)throw new Error('antigravity_gateway_active');
       if(baseline.busy||baseline.activity.active)throw new Error('service_busy');
       const release=await readRelease({currentVersion:version,signal:manualController.signal});
       if(!release||!isVersionGreater(release.version,version)){worker.status({phase:'current',manual:true});return;}
@@ -173,13 +175,18 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
       const candidate=await prepare(release,{environment,env,fetchImpl,signal:manualController.signal});
       try {
         const latest=await worker.call('inspect');
+        if(latest.antigravity_gateway_active)throw new Error('antigravity_gateway_active');
         if(latest.busy||latest.activity?.active>0)throw new Error('service_busy');
         const effectiveBaseline=latest.fingerprint===baseline.fingerprint&&JSON.stringify(latest.business)===JSON.stringify(baseline.business)?latest:baseline;
         await installCandidate(candidate,effectiveBaseline,{signal:manualController.signal},true);
         worker.status({phase:'updated',version,manual:true});
       }
       catch(error){candidate.cleanup();throw error;}
-    })().catch(error=>{worker.status({phase:error.message==='service_busy'?'deferred':'failed',manual:true});worker.notice('manual_update_failed');}).finally(()=>{manualFlight=null;manualController=null;});
+    })().catch(error=>{
+      const phase=error.message==='antigravity_gateway_active'?'gateway_active':error.message==='service_busy'?'deferred':'failed';
+      worker.status({phase,manual:true});
+      worker.notice(error.message==='antigravity_gateway_active'?'antigravity_gateway_active':'manual_update_failed');
+    }).finally(()=>{manualFlight=null;manualController=null;});
     await manualFlight;
   }
   requestManualUpdate=manualUpdate;

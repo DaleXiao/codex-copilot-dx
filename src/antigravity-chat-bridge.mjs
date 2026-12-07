@@ -10,7 +10,8 @@ import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const names = /^[A-Za-z0-9_-]{1,64}$/;
 const types = new Set(["OBJECT", "ARRAY", "STRING", "NUMBER", "INTEGER", "BOOLEAN", "NULL"]);
-const schemaChildren = new Set(["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"]);
+const schemaChildren = new Set(["items", "additionalProperties", "unevaluatedProperties", "additionalItems",
+  "unevaluatedItems", "not", "if", "then", "else", "contains", "propertyNames", "contentSchema"]);
 const schemaMaps = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
 const schemaLists = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 const chatPartFields = new Set(["text", "thought", "inlineData", "inline_data", "functionCall", "functionResponse"]);
@@ -41,18 +42,60 @@ export function parseAntigravityJSON(text) {
 
 export const antigravityProtocolNumber = value => JSON.isRawJSON(value) ? Number(value.rawJSON) : value;
 
-function schemaForChat(schema) {
+function normalizeSchemaType(value) {
+  if (typeof value === "string") return types.has(value) ? value.toLowerCase() : value;
+  if (Array.isArray(value)) return value.map(item => typeof item === "string" && types.has(item) ? item.toLowerCase() : item);
+  return value;
+}
+
+function applyNullable(schema) {
+  const { nullable, ...rest } = schema;
+  if (nullable !== true) return rest;
+  if (typeof rest.type === "string") {
+    const next = { ...rest, type: rest.type === "null" ? "null" : [rest.type, "null"] };
+    if (Array.isArray(next.enum) && !next.enum.includes(null)) next.enum = [...next.enum, null];
+    return next;
+  }
+  if (Array.isArray(rest.type)) {
+    const next = { ...rest, type: rest.type.includes("null") ? rest.type : [...rest.type, "null"] };
+    if (Array.isArray(next.enum) && !next.enum.includes(null)) next.enum = [...next.enum, null];
+    return next;
+  }
+  if (Array.isArray(rest.anyOf)) {
+    const hasNull = rest.anyOf.some(item => object(item) && (item.type === "null" || Array.isArray(item.type) && item.type.includes("null")));
+    return hasNull ? rest : { ...rest, anyOf: [...rest.anyOf, { type: "null" }] };
+  }
+  if (Array.isArray(rest.oneOf)) {
+    const hasNull = rest.oneOf.some(item => object(item) && (item.type === "null" || Array.isArray(item.type) && item.type.includes("null")));
+    return hasNull ? rest : { ...rest, oneOf: [...rest.oneOf, { type: "null" }] };
+  }
+  const { description, title, ...inner } = rest;
+  if (!Object.keys(inner).length) return rest;
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
+    anyOf: [inner, { type: "null" }],
+  };
+}
+
+function schemaForChat(schema, root = true) {
+  if (!root && typeof schema === "boolean") return schema;
   if (!object(schema)) throw invalid("Invalid Gemini function schema");
   const result = {};
   for (const [key, value] of Object.entries(schema)) {
-    if (key === "type" && typeof value === "string" && types.has(value)) result[key] = value.toLowerCase();
-    else if (schemaChildren.has(key) && object(value)) result[key] = schemaForChat(value);
-    else if (schemaMaps.has(key) && object(value)) result[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, schemaForChat(child)]));
-    else if (schemaLists.has(key) && Array.isArray(value)) result[key] = value.map(schemaForChat);
+    if (key === "type") result[key] = normalizeSchemaType(value);
+    else if (key === "items" && Array.isArray(value)) result[key] = value.map(child => schemaForChat(child, false));
+    else if (schemaChildren.has(key) && (object(value) || typeof value === "boolean")) result[key] = schemaForChat(value, false);
+    else if (schemaMaps.has(key) && object(value)) result[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, schemaForChat(child, false)]));
+    else if (schemaLists.has(key) && Array.isArray(value)) result[key] = value.map(child => schemaForChat(child, false));
+    else if (key === "dependencies" && object(value)) result[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, Array.isArray(child) ? child : schemaForChat(child, false)]));
     else result[key] = value;
   }
-  if (result.type === "object" && !Object.hasOwn(result, "properties")) result.properties = {};
-  return result;
+  if (result.type === "object" && !Object.hasOwn(result, "properties")
+    && !Array.isArray(result.anyOf) && !Array.isArray(result.oneOf) && !Array.isArray(result.allOf)) {
+    result.properties = {};
+  }
+  return Object.hasOwn(result, "nullable") ? applyNullable(result) : result;
 }
 
 function modelToolName(name) {

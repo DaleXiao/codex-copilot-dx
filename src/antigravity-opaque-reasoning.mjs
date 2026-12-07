@@ -70,7 +70,8 @@ export function durableToolTurn(calls, opaque) {
   const value = typeof opaque?.value === "string" && opaque.value.length <= MAX_OPAQUE_LENGTH
     && Array.isArray(opaque.ids) && opaque.ids.length === ids.length && [...opaque.ids].sort().every((id, i) => id === ids[i])
     ? opaque.value : null;
-  return { fingerprint, issued, value };
+  const model = value && typeof opaque?.model === "string" && opaque.model ? opaque.model : undefined;
+  return { fingerprint, issued, value, ...(model ? { model } : {}) };
 }
 
 export function matchDurableToolTurn(proof, calls) {
@@ -119,6 +120,7 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
         const key = keyFor(scope, ids);
         const entry = entries.get(key);
         if (!entry?.value) continue;
+        if (entry.model && body.model && entry.model !== body.model) continue;
         if (entry.expires <= time) { remove(key);continue; }
         messages ||= body.messages.slice();
         messages[index] = { ...message, reasoning_opaque: entry.value };
@@ -150,11 +152,12 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
       const fingerprint = toolTurnFingerprint(calls, callProofs);
       const value = typeof opaque?.value === "string" && opaque.value.length <= MAX_OPAQUE_LENGTH
         && keyFor(scope, opaque.ids) === key ? opaque.value : null;
+      const model = value && typeof opaque?.model === "string" && opaque.model ? opaque.model : null;
       if (entries.has(key)) remove(key);
       if (!value && !fingerprint) return;
       const scopeKey = JSON.stringify(scope);
       const issued = fingerprint ? callProofs : null;
-      const size = Buffer.byteLength(value || "") + Buffer.byteLength(key) + (fingerprint?.length || 0)
+      const size = Buffer.byteLength(value || "") + Buffer.byteLength(model || "") + Buffer.byteLength(key) + (fingerprint?.length || 0)
         + Buffer.byteLength(scopeKey) + (issued?.reduce((total, call) => total + Buffer.byteLength(call.id) + (call.payload?.length || 0), 0) || 0);
       const time = now();
       while (entries.size) {
@@ -162,7 +165,7 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
         if (entry.expires > time && bytes + size <= MAX_CACHE_BYTES && entries.size < 256) break;
         remove(oldest);
       }
-      entries.set(key, { value, fingerprint, scopeKey, issued, bytes: size, expires: time + MAX_AGE_MS });
+      entries.set(key, { value, model, fingerprint, scopeKey, issued, bytes: size, expires: time + MAX_AGE_MS });
       bytes += size;
     },
   };

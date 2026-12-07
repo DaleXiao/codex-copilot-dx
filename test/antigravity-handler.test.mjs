@@ -150,7 +150,7 @@ test("Copilot Antigravity streaming keeps parallel calls distinct across separat
   assert.equal((await call(next)).status,200);assert.ok(performance.snapshot().tool_activity.items.every(row=>row.state==="returned"));
 });
 
-test("Copilot tool reasoning returns to its own account, model and complete tool turn", async () => {
+test("Copilot tool reasoning stays scoped to its account, conversation, and upstream model while allowing Copilot model switches", async () => {
   for (const mode of ["json", "sse", "truncated"]) {
     const calls = [0, 1].map(index => ({
       id: "fixture-call-" + index, type: "function", function: { name: "lookup", arguments: JSON.stringify({ path: "fixture", index }) },
@@ -212,9 +212,11 @@ test("Copilot tool reasoning returns to its own account, model and complete tool
     await replay({changed:true,rejected:true});
     await replay({signed:true,rejected:true,tools:calls.slice(0,1)});
     await replay({signed:true,rejected:true,conversation:"different-conversation"});
-    await replay({signed:true,rejected:true,model:"ccdx-copilot-gemini-4-argon-high"});
+    assert.equal(await replay({signed:true,rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
+    assert.equal(await replay({rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
+    if (mode !== "truncated") assert.equal(await replay({omitCallIds:true,model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
+    if (mode !== "truncated") assert.equal(await replay({model:"ccdx-copilot-gemini-4-carbon-low"}), "fixture-sealed");
     await replay({conversation:"different-conversation",rejected:true});
-    await replay({model:"ccdx-copilot-gemini-4-argon-high",rejected:true});
     await replay({tools:calls.slice(0,1),rejected:true});
     profile = "copilot-account-two";
     await replay({signed:true,rejected:true});

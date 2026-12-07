@@ -20,7 +20,7 @@ export function distinguishAntigravityToolIds(calls, previouslyIssued, opaque) {
   });
   const matchingIds = Array.isArray(opaque?.ids) && opaque.ids.length === calls.length
     && JSON.stringify([...opaque.ids].sort()) === JSON.stringify(calls.map(call => call.id).sort());
-  return { calls: issued, sourceIds, opaque: matchingIds ? { value: opaque.value, ids: issued.map(call => call.id) } : undefined };
+  return { calls: issued, sourceIds, opaque: matchingIds ? { value: opaque.value, ids: issued.map(call => call.id), ...(opaque.model ? { model: opaque.model } : {}) } : undefined };
 }
 
 // The mapping is supplied only by verified complete groups in this request.

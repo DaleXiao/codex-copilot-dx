@@ -279,12 +279,23 @@ test("Chat masking clones exact schema numbers without converting them to double
 });
 
 test("source declarations retain calls while quoted credential values remain masked", async () => {
-  const source = "const password = Buffer.from(decodeURIComponent(proxy.password));";
-  const labeled = 'const api_key = "synthetic-sensitive-value";';
+  const source = [
+    "const password = Buffer.from(decodeURIComponent(proxy.password));",
+    "const apiKey = ensureM365GatewayKey({ ...options });",
+    "await clientLifecycle.sync({ source, apiKey: () => ensureM365GatewayKey(options), current });",
+    "opened = await start({ provider: candidate, apiKey: ensureM365GatewayKey(options), port: corePort });",
+  ].join("\n");
+  const labeled = [
+    'const api_key = "synthetic-sensitive-value";',
+    "password=mySecret(123)",
+    "api_key: literal(secret)\nnext: 1",
+  ].join("\n");
   const session = await maskPrivacyRequest(body(source + "\n" + labeled), options);
   assert.ok(session.body.messages[0].content.startsWith(source));
-  assert.equal(session.count, 1);
+  assert.equal(session.count, 3);
   assert.ok(!session.body.messages[0].content.includes("synthetic-sensitive-value"));
+  assert.ok(!session.body.messages[0].content.includes("mySecret(123)"));
+  assert.ok(!session.body.messages[0].content.includes("literal(secret)"));
   session.release();
 });
 

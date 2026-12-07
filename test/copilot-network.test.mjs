@@ -64,3 +64,59 @@ test("a real CONNECT timeout retains evidence that Copilot inference was never s
     error => upstreamProvenNotSent(error) && error.cause?.code === "ETIMEDOUT");
   assert.equal(connects, 1);
 });
+
+test("Windows system-proxy Copilot transport reuses its healthy WinHTTP worker across revision checks", async t => {
+  let clock = 0, workerStarts = 0, workerCloses = 0, healthy = true;
+  const created = [];
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const requestImpl = (_options, reply) => {
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = () => queueMicrotask(() => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headers = { "content-type": "application/json" };
+      reply(res);
+      res.end('{"ok":true}');
+    });
+    return req;
+  };
+  const fetch = createCopilotNetwork({
+    now: () => clock,
+    env: {},
+    platform: "win32",
+    create: async options => {
+      const network = await createApiNetwork({
+        ...options,
+        startWindowsNetwork: async workerOpts => {
+          workerStarts++;
+          assert.ok(workerOpts.timeoutMs >= 600_000);
+          return { requestImpl, healthy: () => healthy, close() { workerCloses++; } };
+        },
+      });
+      created.push(network);
+      return network;
+    },
+  });
+  t.after(() => { for (const network of created) network.close(); });
+
+  const call = async () => {
+    const res = await fetch("https://api.githubcopilot.com/chat/completions", { method: "POST", body: "{}" });
+    await res.text();
+    return res;
+  };
+  assert.equal((await call()).status, 200);
+  clock = 35_000;
+  assert.equal((await call()).status, 200);
+  clock = 70_000;
+  assert.equal((await call()).status, 200);
+  assert.equal(workerStarts, 1, "healthy Windows WinHTTP worker must not be respawned every 30s");
+  assert.equal(workerCloses, 0);
+
+  healthy = false;
+  assert.equal((await call()).status, 200);
+  await new Promise(setImmediate);
+  assert.equal(workerStarts, 2, "unhealthy Windows WinHTTP worker is still replaced");
+  assert.equal(workerCloses, 1);
+});

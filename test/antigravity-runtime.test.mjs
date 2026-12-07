@@ -1598,3 +1598,117 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
   assert.equal(httpFailure?.model, "gemini-4-carbon");
   assert.equal(httpFailure?.reconnect_request_id, expiredResult.requestId);
 });
+
+test("async-flushing Antigravity gateway responses settle active counters and record errors after handoff closes", async t => {
+  const f = fixture(t);
+  const model = "ccdx-copilot-gemini-4-carbon-high";
+  await f.runtime.action({ action: "enable", accept_background_copilot: true });
+  const { EventEmitter } = await import("node:events");
+  const owned = new WeakSet();
+  let dispatch, mode = "ok";
+  const handler = f.createHandler({
+    env: {}, dashboardOptions: { home: f.home }, codexModelRegistry: { models: catalog },
+    antigravityOptions: {
+      readToken: () => "synthetic-async-finish-observability",
+      applicationControl: {
+        snapshot: () => ({}),
+        check: async () => {},
+        openStandaloneAntigravity: async prepare => { await prepare({ version: "2.37.0" });return { status: "opened" }; },
+      },
+      startGateway: async ({ handle, protocol }) => {
+        dispatch = handle;
+        return {
+          protocol,
+          environment: { AGY_LLM_GATEWAY_URL: "https://127.0.0.1:4445" },
+          owns: req => owned.has(req),
+          active: () => true,
+          observe() {},
+          snapshot: () => ({ active: true, protocol }),
+          close() {},
+        };
+      },
+    },
+    codexClient: {
+      async chatCompletions(_body, options) {
+        await options.onUpstreamStart();
+        if (mode === "stream_error") {
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {"error":{"code":"upstream_error"}}\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response('data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } });
+      },
+    },
+  });
+  const openReq = Readable.from([JSON.stringify({ action: "gateway-open" })]);
+  Object.assign(openReq, { method: "POST", url: "/_ccdx/ui/gemini", socket: { remoteAddress: "127.0.0.1" },
+    headers: { host: "127.0.0.1:2026", origin: "http://127.0.0.1:2026", "content-type": "application/json", "x-ccdx-dashboard": "1" } });
+  assert.equal((await invokeAdapterRequest({}, openReq, handler)).status, 200);
+
+  // Mirror real Node https.ServerResponse: end() marks writableEnded immediately
+  // and emits "finish" asynchronously after the handler's finally block runs.
+  const callAsyncGateway = async payload => {
+    const req = Readable.from([JSON.stringify(payload)]);
+    Object.assign(req, { method: "POST", url: `/antigravity/gateway/v1beta/models/${model}:streamGenerateContent`,
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
+    owned.add(req);
+    const res = new EventEmitter();
+    res.destroyed = false;res.writableEnded = false;res.writableFinished = false;res.headersSent = false;
+    res.statusCode = 200;res.headers = {};
+    const chunks = [];
+    const settled = Promise.withResolvers();
+    res.setHeader = (name, value) => { res.headers[name] = value; };
+    res.writeHead = (code, hdrs = {}) => { res.statusCode = code;res.headers = { ...res.headers, ...hdrs };res.headersSent = true;return res; };
+    res.flushHeaders = () => { res.headersSent = true; };
+    res.write = chunk => { chunks.push(Buffer.from(chunk));return true; };
+    res.destroy = () => {
+      if (res.destroyed) return res;
+      res.destroyed = true;
+      setImmediate(() => { res.emit("close");settled.resolve(); });
+      return res;
+    };
+    res.end = chunk => {
+      if (chunk !== undefined) chunks.push(Buffer.from(chunk));
+      res.writableEnded = true;
+      setImmediate(() => {
+        if (!res.destroyed) { res.writableFinished = true;res.emit("finish"); }
+        res.emit("close");
+        settled.resolve();
+      });
+      return res;
+    };
+    await dispatch(req, res);
+    await settled.promise;
+    return { status: res.statusCode, requestId: res.headers["X-Request-Id"], text: Buffer.concat(chunks).toString("utf8") };
+  };
+
+  // 1. Normal async-flushing completion settles active counters to 0.
+  const turn = { sessionId: "async-finish-ok", contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  const ok = await callAsyncGateway(turn);
+  assert.equal(ok.status, 200, ok.text);
+  let snap = handler.snapshot();
+  assert.equal(snap.requests.active, 0);
+  assert.equal(snap.model_activity.active, 0);
+  assert.equal(snap.requests.by_route.antigravity.active, 0);
+  assert.equal(snap.stream_performance.recent_requests.find(row => row.request_id === ok.requestId)?.outcome, "completed");
+
+  // 2. Duplicate replay rejected with HTTP 409 settles counters and records http_error.
+  const conflict = await callAsyncGateway(turn);
+  assert.equal(conflict.status, 409, conflict.text);
+  snap = handler.snapshot();
+  assert.equal(snap.requests.active, 0);
+  assert.equal(snap.model_activity.active, 0);
+  assert.equal(snap.requests.status_4xx, 1);
+  assert.ok(snap.http_errors.recent.some(row => row.request_id === conflict.requestId && row.http_status === 409));
+
+  // 3. Mid-stream failure destroyed in finally settles counters and records model_error.
+  mode = "stream_error";
+  const failed = await callAsyncGateway({ sessionId: "async-finish-stream-fail", contents: [{ role: "user", parts: [{ text: "fail stream" }] }] });
+  snap = handler.snapshot();
+  assert.equal(snap.requests.active, 0);
+  assert.equal(snap.model_activity.active, 0);
+  assert.ok(snap.http_errors.recent.some(row => row.request_id === failed.requestId && row.event_type === "model.error"));
+});

@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS } from '../src/nightly-update.mjs';
-import { prepareNightlyRelease } from '../src/nightly-update.mjs';
+import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, prepareNightlyRelease, pruneNightlyRuntimes } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -129,4 +128,25 @@ test('worker spawn failure rejects readiness and never waits for a nonexistent p
  const child=new EventEmitter();child.connected=false;child.exitCode=null;child.signalCode=null;
  const worker=launchServiceWorker('/synthetic/missing',{forkImpl:()=>{queueMicrotask(()=>child.emit('error',Error('synthetic denied')));return child;}});
  await assert.rejects(worker.ready,/worker_failed/);await worker.stop();assert.equal((await worker.exited).code,1);
+});
+
+test('pruneNightlyRuntimes reclaims aged orphaned runtime copies missing a lease while preserving fresh and live ones', async t => {
+ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-prune-orphans-'));
+ t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+ const agedOrphan = path.join(root, 'current-Ab12Cd');
+ const freshOrphan = path.join(root, 'current-Ef34Gh');
+ const liveOwned = path.join(root, 'current-Ij56Kl');
+ for (const dir of [agedOrphan, freshOrphan, liveOwned]) {
+  fs.mkdirSync(path.join(dir, 'codex-copilot-dx'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'codex-copilot-dx', 'marker.txt'), 'payload');
+ }
+ const oldTime = new Date(Date.now() - 600_000);
+ fs.utimesSync(agedOrphan, oldTime, oldTime);
+ fs.writeFileSync(path.join(liveOwned, '.ccdx-runtime-owner.json'), JSON.stringify({ owner: process.pid }));
+ fs.utimesSync(path.join(liveOwned, '.ccdx-runtime-owner.json'), oldTime, oldTime);
+
+ await pruneNightlyRuntimes(root);
+ assert.equal(fs.existsSync(agedOrphan), false, 'aged orphan directory without lease must be reclaimed');
+ assert.equal(fs.existsSync(freshOrphan), true, 'fresh directory without lease must not be removed prematurely');
+ assert.equal(fs.existsSync(liveOwned), true, 'live leased runtime must be preserved');
 });

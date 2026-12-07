@@ -136,14 +136,21 @@ function ruleSpans(text, personal) {
 }
 
 function hasSourceCallExpression(text, field, [start, end]) {
-  // Only skip unquoted calls in source declarations. Credential-bearing
+  // Only skip unambiguous unquoted source-code expressions (declarations,
+  // object-literal call values, and arrow-function headers). Credential-bearing
   // literals and provider-specific tokens still use the normal rules.
   const expression = text.slice(start, end);
-  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([\w$.()]*\)$/.test(expression)
-    || !/[;,)]/.test(text[end] || "")) return false;
+  if (/^\((?:[A-Za-z_$][\w$]*)?\)$/.test(expression) && /^\s*=>/.test(text.slice(end, end + 16))) return true;
+  const fullCall = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\((?:[A-Za-z_$][\w$.()]*)?\)$/.test(expression);
+  const openCall = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\((?:\{|\[)?$/.test(expression);
+  if (!fullCall && !openCall) return false;
+  if (fullCall && !/[;,)}]/.test(text[end] || "")) return false;
+  if (openCall && !/[\s\r\n]/.test(text[end] || "")) return false;
   const prefix = text.slice(Math.max(0, field - 200), field);
   const linePrefix = prefix.slice(prefix.lastIndexOf("\n") + 1);
-  return /^\s*(?:const|let|var)\s/.test(linePrefix);
+  if (/^\s*(?:export\s+)?(?:const|let|var)\s/.test(linePrefix)) return true;
+  const separator = text.slice(field, start);
+  return /^[A-Za-z_][\w]*\s*:\s*$/.test(separator) && /(?:^|\s|[{,(])\s*$/.test(linePrefix);
 }
 export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 2048 } = {}) {
   const entries = new Map();let bytes = 0, hits = 0, scans = 0;

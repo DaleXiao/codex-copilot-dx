@@ -4,7 +4,8 @@ import { proveUpstreamNotSent } from "./source-transport.mjs";
 const PROXY_REVISION_MS = 30_000;
 const MAX_TARGETS = 12;
 
-export function createCopilotNetwork({ env = process.env, now = Date.now, create = createApiNetwork, platform = process.platform } = {}) {
+export function createCopilotNetwork({ env = process.env, now = Date.now, create = createApiNetwork, platform = process.platform,
+  initTimeoutMs = platform === "win32" ? 30_000 : 3500 } = {}) {
   const entries = new Map();
   const configured = Number(env.CCDX_COPILOT_CONNECT_TIMEOUT_MS);
   const connectTimeoutMs = Number.isSafeInteger(configured) && configured >= 1000 && configured <= 120_000 ? configured : 30_000;
@@ -28,7 +29,7 @@ export function createCopilotNetwork({ env = process.env, now = Date.now, create
           } catch { /* Re-read the route before accepting any new traffic. */ }
         }
         retire(previous);
-        return create({ targets: [url], env, platform, connectTimeoutMs, signal: AbortSignal.timeout(3500) });
+        return create({ targets: [url], env, platform, connectTimeoutMs, signal: AbortSignal.timeout(initTimeoutMs) });
       }).then(network => {
         current.network = network;return network;
       }, error => {

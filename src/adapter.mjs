@@ -479,6 +479,19 @@ export function createAdapterHandler(options = {}) {
         detachTrackedResponse = () => {};
         return;
       }
+      if (target.writableFinished) {
+        detachTrackedResponse = () => {};
+        finishRequest({ statusCode: target.statusCode });
+        return;
+      }
+      if (target.destroyed) {
+        detachTrackedResponse = () => {};
+        finishRequest({
+          statusCode: target.statusCode,
+          aborted: !target.writableFinished && !target.writableEnded,
+        });
+        return;
+      }
       const onFinish = () => finishRequest({ statusCode: target.statusCode });
       const onClose = () => {
         if (target !== res && target.statusCode === undefined) return;

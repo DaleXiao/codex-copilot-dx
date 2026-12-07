@@ -1136,13 +1136,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         sendJsonError(res,error,detachedStatusCode,{noRetry});
       }
     }finally{
-      const detached=Boolean(handoff&&!handoff.recipient);
+      const finalRecipient=handoff?.recipient||null;
+      const detached=Boolean(handoff&&!finalRecipient);
       try{continued?.end?.()}catch{/* A durable sent marker still prevents another dispatch. */}
       keepalive?.stop();
       releaseModelSwitch?.(outcome==="completed");
-      releaseInput();releaseControl?.();session?.release();abort.cleanup();handoff?.close();active--;
-      // Make the transport failure visible only after settling the replay fence.
-      failedStreamResponse?.destroy();
+      releaseInput();releaseControl?.();session?.release();abort.cleanup();active--;
       if(usageEvent){
         const record=buildResponsesUsageRecord({surface:"antigravity",mode:usageMode,model:usageModel,
           response:{id:usageEvent.id,model:usageEvent.model||usageModel,usage:normalizeChatUsage(usageEvent.usage,{cacheIncluded:usageProvider!=="github"})},
@@ -1154,6 +1153,13 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             outcome:outcome||"unknown",...(outcome!=="completed"||abort.signal.aborted?{partial:true}:{})});
         }
       }
+      // Hand completion tracking directly to the physical response before
+      // handoff.close() detaches its forwarding listeners, so async TLS/socket
+      // finish and close events still settle adapter request accounting.
+      if(finalRecipient)currentRequestContext()?.trackResponse?.(finalRecipient);
+      handoff?.close();
+      // Make the transport failure visible only after settling the replay fence.
+      failedStreamResponse?.destroy();
       if(detached){
         currentRequestContext()?.finishDetachedResponse?.({
           statusCode:outcome==="cancelled"?0:detachedStatusCode,

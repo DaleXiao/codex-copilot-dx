@@ -230,7 +230,9 @@
         label(summary, "message");code.textContent = state.m365.reason;detail.append(summary, code);el("m365-control-note").append(detail);
       }
     }
-    el("process-notice").textContent = data.terminal?.last_notice || "";
+    const noticeText = data.terminal?.last_notice || "";
+    el("process-notice").textContent = noticeText && data.terminal?.last_notice_at
+      ? `${noticeText} (${time(data.terminal.last_notice_at, { date: true })})` : noticeText;
     preferences?.sync(data, meta);bark?.sync(data.bark);
     applications?.sync(data);
   }

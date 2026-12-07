@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { inspectWindowsCommand } from "./windows-command.mjs";
 import { inspectCodexConfig, repairCodexConfig } from "./codex-config-doctor.mjs";
 import { readSavedGithubToken } from "./auth-credentials.mjs";
@@ -7,6 +10,17 @@ import { requestPredictionFix } from "./native-prediction-fix.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
 import { inspectGeminiApp } from "./gemini-app.mjs";
+import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
+
+const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+
+function activeRuntimeExclude(root) {
+  const resolvedRoot = path.resolve(root);
+  const rel = path.relative(resolvedRoot, SELF_MODULE_DIR);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return [];
+  const top = rel.split(path.sep)[0];
+  return top ? [path.join(resolvedRoot, top)] : [];
+}
 
 // Explicit invocation only. One repair and one affected recheck per operation.
 export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
@@ -14,6 +28,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
   inspectAntigravityApp = inspectGeminiApp,
+  pruneRuntimes = pruneNightlyRuntimes,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -69,6 +84,26 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         message: "Antigravity model catalog slots preserved; review Antigravity settings and conversation files" };
     });
   }
+  await run("nightly-runtimes", async () => {
+    const root = nightlyRuntimeRoot({ home });
+    if (!fs.existsSync(root)) return { kind: "info", result: "unchanged", message: "Runtime snapshots: none present" };
+    const result = await pruneRuntimes(root, {
+      pruneUnowned: true,
+      minAgeMs: 300_000,
+      unownedMinAgeMs: 24 * 60 * 60 * 1000,
+      exclude: activeRuntimeExclude(root),
+      platform,
+    });
+    const removed = Number(result?.removed) || 0;
+    const kept = Number(result?.kept) || 0;
+    return {
+      kind: "ok",
+      result: removed > 0 ? "fixed_verified" : "unchanged",
+      message: removed > 0
+        ? `Runtime snapshots: removed ${removed} stale or orphaned ${removed === 1 ? "directory" : "directories"}${kept ? ` (${kept} active or recent preserved)` : ""}`
+        : `Runtime snapshots: unchanged${kept ? ` (${kept} active or recent preserved)` : ""}`,
+    };
+  });
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };
     const result = await fixPrediction({ host, port, fetchImpl });

@@ -143,3 +143,32 @@ test('activity notifications wake the TUI immediately, keep client metadata and 
   time+=2000;const fn=[...timers.keys()][0];timers.delete(fn);fn();assert.equal(reads,1,'no full snapshot per animation or second');
   terminal.pause();assert.equal(unsubscribed,1);assert.equal(timers.size,0);terminal.cleanup();
 });
+
+test("terminal notices preserve closing text, expose last_notice_at, and auto-clear after Copilot recovery", () => {
+  const f = fixture(true);
+  f.terminal.start();
+  const longDetail = "Could not refresh model list; using no cached model list (" + "x".repeat(200) + " end-of-detail)";
+  f.terminal.log("log", [`[WARN]  ${longDetail}`]);
+  const snap1 = f.terminal.snapshot();
+  assert.equal(snap1.notices, 1);
+  assert.ok(snap1.last_notice.endsWith("end-of-detail)"), snap1.last_notice);
+  assert.equal(typeof snap1.last_notice_at, "string");
+  assert.ok(!Number.isNaN(Date.parse(snap1.last_notice_at)));
+
+  // Successful model catalog refresh clears the stale model-refresh notice
+  f.terminal.log("log", ["[OK]    Model catalog refreshed: 12 GPT models"]);
+  const snap2 = f.terminal.snapshot();
+  assert.equal(snap2.last_notice, null);
+  assert.equal(snap2.last_notice_at, null);
+
+  // Unrelated warnings are NOT cleared by Model catalog refreshed
+  f.terminal.log("warn", ["Unrelated disk space notice"]);
+  f.terminal.log("log", ["[OK]    Model catalog refreshed: 12 GPT models"]);
+  assert.equal(f.terminal.snapshot().last_notice, "Unrelated disk space notice");
+
+  // Very long notice truncates cleanly with ellipsis instead of chopping mid-word without indicator
+  f.terminal.log("warn", ["prefix " + "word ".repeat(100)]);
+  assert.ok(f.terminal.snapshot().last_notice.endsWith("…"));
+  assert.ok(f.terminal.snapshot().last_notice.length <= 360);
+  f.terminal.cleanup();
+});

@@ -195,3 +195,30 @@ test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Ant
     "ccdx-copilot-continuation-high": "MODEL_PLACEHOLDER_M590",
   });
 });
+
+test("doctor --fix cleans orphaned runtime snapshots older than 24h while preserving recent ones", async t => {
+  const f = fixture(t);
+  const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
+  const oldOrphan = path.join(root, "current-old999");
+  const recentOrphan = path.join(root, "current-new888");
+  for (const dir of [oldOrphan, recentOrphan]) {
+    fs.mkdirSync(path.join(dir, "codex-copilot-dx"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "codex-copilot-dx", "package.json"), '{"version":"1.6.4"}');
+  }
+  const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(oldOrphan, ancient, ancient);
+  const checks = await repairDoctor({
+    ...f,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  });
+  const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
+  assert.equal(runtimeCheck?.kind, "ok");
+  assert.equal(runtimeCheck?.result, "fixed_verified");
+  assert.match(runtimeCheck.message, /removed 1 stale or orphaned directory/);
+  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.equal(fs.existsSync(recentOrphan), true);
+});

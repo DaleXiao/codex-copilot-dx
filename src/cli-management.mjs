@@ -98,7 +98,8 @@ export async function runManagementCommand(command, options = {}) {
       if (flags.format === "json") return print(data);
       const { formatAdapterStatus } = await import("./cli-status.mjs");const diagnostic = formatAdapterStatus({ data, baseUrl }, { cliVersion: options.version || data.version, scoped: true });
       const settings = await request({ path: "settings" });
-      return diagnostic + (settings.terminal?.last_notice ? `\nLatest terminal notice: ${terminalCell(settings.terminal.last_notice)}` : "");
+      const noticeAt = settings.terminal?.last_notice_at ? ` (${terminalCell(settings.terminal.last_notice_at)})` : "";
+      return diagnostic + (settings.terminal?.last_notice ? `\nLatest terminal notice${noticeAt}: ${terminalCell(settings.terminal.last_notice)}` : "");
     }
     const view = projectTerminalState(data);
     const result = { service: "Listening", address: baseUrl, running_version: data.version, ...(options.version !== data.version ? { installed_version: options.version } : {}),

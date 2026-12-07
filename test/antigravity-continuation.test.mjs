@@ -674,6 +674,66 @@ test("an interrupted 1.6.2 gateway legacy recovery resumes on a new authored tur
   resumed.end();
 });
 
+test("continuation storage.bytes tracks records, account_links, and aliases across updates/deletes and recalibrates legacy DBs on open", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { accessSettingsPath } = await import("../src/access-settings.mjs");
+  const { options, open } = fixture(t);
+  const store = open();
+  const identity = store.conversation("cred-old", "model-a", ["session:s1", "session:s2"]);
+  store.change(identity.scope, "cred-old", db => {
+    db.put("attempt", "a1", "complete", { at: 1 });
+    db.bindAliases(identity.aliases, { createScope: true });
+  });
+  // Trigger owner migration -> creates account_links row and extra aliases
+  store.conversation("acct-new", "model-a", ["session:s1", "session:s3"], "cred-old");
+  store.close();
+
+  const dbPath = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+  const expectedBytes = raw => raw.prepare(`
+    SELECT
+      COALESCE((SELECT SUM(length(body) + 256) FROM records), 0) +
+      COALESCE((SELECT SUM(length(body) + 256) FROM account_links), 0) +
+      COALESCE((SELECT SUM(length(id) + length(scope) + length(conversation) + 64) FROM aliases), 0) AS total
+  `).get().total;
+
+  // Verify live triggers stay exact across UPDATE and DELETE on account_links and aliases
+  const raw = new DatabaseSync(dbPath);
+  try {
+    assert.equal(raw.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, expectedBytes(raw));
+    raw.exec("PRAGMA foreign_keys = ON;");
+    raw.prepare("UPDATE account_links SET body = body || 'extra'").run();
+    assert.equal(raw.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, expectedBytes(raw));
+    raw.prepare("UPDATE aliases SET conversation = conversation || '-updated'").run();
+    assert.equal(raw.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, expectedBytes(raw));
+    raw.prepare("DELETE FROM account_links").run();
+    assert.equal(raw.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, expectedBytes(raw));
+
+    // Simulate pre-fix 1.6.4 database: drop the 5 new triggers and corrupt storage.bytes to a drifted value
+    for (const name of ["account_link_update", "account_link_delete", "alias_insert", "alias_update", "alias_delete"]) {
+      raw.exec(`DROP TRIGGER ${name};`);
+    }
+    raw.prepare("UPDATE storage SET bytes = 99999999 WHERE id=1").run();
+  } finally {
+    raw.close();
+  }
+
+  // Reopening store installs the missing triggers and recalibrates storage.bytes atomically
+  const reopened = open();
+  reopened.view(identity.scope, "acct-new", db => db.get("attempt", "a1"));
+  reopened.close();
+
+  const verified = new DatabaseSync(dbPath);
+  try {
+    assert.equal(verified.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, expectedBytes(verified));
+    // Cascade delete of scope clears both records and aliases -> storage.bytes returns to 0
+    verified.exec("PRAGMA foreign_keys = ON;");
+    verified.prepare("DELETE FROM scopes").run();
+    assert.equal(verified.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes, 0);
+  } finally {
+    verified.close();
+  }
+});
+
 test("unframed Code Assist and Chat retries retain the text-only recovery policy", t => {
   const { open } = fixture(t), engine = createAntigravityContinuation(open()), owner = "owner";
   const input = { contents: [user("Initial text")], tools: [{ functionDeclarations: [{ name: "lookup" }] }] };

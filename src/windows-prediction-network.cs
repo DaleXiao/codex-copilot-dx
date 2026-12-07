@@ -34,7 +34,7 @@ public static class CCDXPredictionNetwork {
   static HashSet<string> apiTargets = new HashSet<string>(StringComparer.Ordinal);
   static Uri geminiModelsUrl;
   static int requestTimeout = 30000;
-  class Work { public IntPtr handle; public ManualResetEventSlim ack = new ManualResetEventSlim(false); public BlockingCollection<byte[]> upload = new BlockingCollection<byte[]>(2); public bool cancelled; }
+  class Work { public IntPtr handle; public ManualResetEventSlim ack = new ManualResetEventSlim(false); public BlockingCollection<byte[]> upload = new BlockingCollection<byte[]>(2); public volatile bool cancelled; }
   static void Check(bool ok) { if(!ok) throw new IOException("winhttp_" + Marshal.GetLastWin32Error()); }
   static void Emit(object value) { lock(outputLock) { Console.Out.WriteLine(json.Serialize(value)); Console.Out.Flush(); } }
   static string Headers(IntPtr request) {
@@ -127,7 +127,8 @@ public static class CCDXPredictionNetwork {
       byte[] buffer=new byte[16384];uint read;
       while(true) {
         Check(WinHttpReadData(request,buffer,(uint)buffer.Length,out read));if(read==0)break;
-        work.ack.Reset();Emit(new {id=id,type="data",body=Convert.ToBase64String(buffer,0,(int)read)});
+        lock(stateLock) { if(work.cancelled)return;work.ack.Reset(); }
+        Emit(new {id=id,type="data",body=Convert.ToBase64String(buffer,0,(int)read)});
         if(!work.ack.Wait(requestTimeout))throw new IOException("winhttp_consumer_timeout");
         if(work.cancelled)return;
       }
@@ -136,7 +137,7 @@ public static class CCDXPredictionNetwork {
       // Native error codes only: no URLs, headers, cookies or account details.
       Emit(new {id=id,type="error",code=error is IOException?error.Message:"winhttp_request_failed"});
     } finally {
-      lock(stateLock) { if(work.handle!=IntPtr.Zero)WinHttpCloseHandle(work.handle);active.Remove(id); }
+      lock(stateLock) { if(work.handle!=IntPtr.Zero){WinHttpCloseHandle(work.handle);work.handle=IntPtr.Zero;}active.Remove(id); }
       if(connection!=IntPtr.Zero)WinHttpCloseHandle(connection);
       work.ack.Dispose();work.upload.Dispose();
     }
@@ -149,7 +150,7 @@ public static class CCDXPredictionNetwork {
       if(target!="prediction"&&target!="m365"&&target!="api")throw new IOException("winhttp_target_invalid");
       if(target=="api") { if(initial["apiTargets"] is string)throw new IOException("winhttp_target_invalid");foreach(object raw in (System.Collections.IEnumerable)initial["apiTargets"]) { var uri=new Uri((string)raw);if(uri.Scheme!="https"||uri.UserInfo.Length!=0||uri.Query.Length!=0||uri.Fragment.Length!=0)throw new IOException("winhttp_target_invalid");apiTargets.Add(uri.AbsoluteUri);if(apiTargets.Count>8)throw new IOException("winhttp_target_invalid"); }if(apiTargets.Count<1)throw new IOException("winhttp_target_invalid"); }
       if(target=="api" && initial.ContainsKey("geminiModelsUrl")) { geminiModelsUrl=new Uri((string)initial["geminiModelsUrl"]);if(!apiTargets.Contains(geminiModelsUrl.AbsoluteUri))throw new IOException("winhttp_target_invalid"); }
-      if(target!="prediction" && initial.ContainsKey("timeoutMs")) requestTimeout=(int)Math.Max(1000,Math.Min(int.MaxValue,Convert.ToInt64(initial["timeoutMs"])));
+      if(initial.ContainsKey("timeoutMs")) requestTimeout=(int)Math.Max(1000,Math.Min(int.MaxValue,Convert.ToInt64(initial["timeoutMs"])));
       session=WinHttpOpen(target=="m365"?"CCDX Microsoft 365":target=="api"?"CCDX API":"CCDX native prediction",4,null,null,0);
       Check(session!=IntPtr.Zero);Check(WinHttpSetTimeouts(session,10000,10000,requestTimeout,requestTimeout));
       uint protocols=0x800;Check(WinHttpSetOption(session,84,ref protocols,4));
@@ -168,7 +169,7 @@ public static class CCDXPredictionNetwork {
           Work existing;
           if(op=="ack") {if(active.TryGetValue(id,out existing))existing.ack.Set();continue;}
           if(op=="cancel") {if(active.TryGetValue(id,out existing)){existing.cancelled=true;existing.ack.Set();existing.upload.CompleteAdding();if(existing.handle!=IntPtr.Zero){WinHttpCloseHandle(existing.handle);existing.handle=IntPtr.Zero;}}continue;}
-          if(op=="upload") {if(active.TryGetValue(id,out existing)){var bytes=Convert.FromBase64String((string)data["body"]);if(bytes.Length>65536||!existing.upload.TryAdd(bytes))throw new IOException("winhttp_upload_limit");}continue;}
+          if(op=="upload") {if(active.TryGetValue(id,out existing)&&!existing.cancelled){var bytes=Convert.FromBase64String((string)data["body"]);if(bytes.Length>65536||!existing.upload.TryAdd(bytes))throw new IOException("winhttp_upload_limit");}continue;}
           if(op=="upload_end") {if(active.TryGetValue(id,out existing))existing.upload.CompleteAdding();continue;}
           if(op!="request"||id<1||active.ContainsKey(id)||active.Count>=32){Emit(new {id=id,type="error",code="winhttp_admission_limit"});continue;}
           var work=new Work();active.Add(id,work);Task.Run(()=>Request(data,id,work));

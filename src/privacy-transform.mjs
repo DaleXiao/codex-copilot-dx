@@ -27,7 +27,7 @@ const secretPatterns = [
   /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
   /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g,
 ];
-const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|([^\s,;\r\n}]+))/gdi;
+const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
 const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
@@ -64,7 +64,18 @@ function requestTexts(body, protocol) {
     if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
       items.push({ parent, key, text, secret: secretKeyPattern.test(String(key)) });
   };
-  const text = (parent, key) => { if (typeof parent?.[key] === "string") add(parent, key, parent[key]);else if (Array.isArray(parent?.[key])) for (const block of parent[key]) if (["text", "input_text", "output_text"].includes(block?.type)) add(block, "text", block.text); };
+  const text = (parent, key) => {
+    if (typeof parent?.[key] === "string") add(parent, key, parent[key]);
+    else if (Array.isArray(parent?.[key])) for (const block of parent[key]) {
+      if (["text", "input_text", "output_text"].includes(block?.type)) add(block, "text", block.text);
+      else if (block?.type === "document") {
+        if (typeof block.title === "string") add(block, "title", block.title);
+        if (typeof block.context === "string") add(block, "context", block.context);
+        if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data);
+        else if (block.source?.type === "content") text(block.source, "content");
+      }
+    }
+  };
   const args = (parent, key) => {
     if (typeof parent[key] === "string") {
       try { const value = JSON.parse(parent[key]);leaves(value, add, true);nested.push({ parent, key, value }); }
@@ -93,7 +104,7 @@ function requestTexts(body, protocol) {
       for (const call of message.tool_calls || []) if (call?.function?.arguments) args(call.function, "arguments");
       if (Array.isArray(message.content)) for (const block of message.content) {
         if (["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type)) args(block, "input");
-        if (block?.type === "tool_result") text(block, "content");
+        if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content");
       }
     }
   } else {
@@ -105,6 +116,20 @@ function requestTexts(body, protocol) {
         for (const tool of item.tools) if (typeof tool?.description === "string") add(tool, "description", tool.description);
       }
       else if (item.type === "function_call") args(item, "arguments");
+      else if (item.type === "mcp_call") {
+        if (typeof item.arguments === "string" && item.arguments) args(item, "arguments");
+        else if (item.arguments && typeof item.arguments === "object") leaves(item.arguments, add, true);
+        if (typeof item.output === "string" || Array.isArray(item.output)) text(item, "output");
+        else if (item.output && typeof item.output === "object") leaves(item.output, add, true);
+        if (typeof item.error === "string") add(item, "error", item.error);
+      }
+      else if (item.type === "shell_call" || item.type === "local_shell_call") {
+        if (item.action && typeof item.action === "object") leaves(item.action, add, false);
+      }
+      else if (item.type === "shell_call_output" || item.type === "local_shell_call_output") {
+        if (typeof item.output === "string") add(item, "output", item.output);
+        else if (item.output && typeof item.output === "object") leaves(item.output, add, false);
+      }
       else if (["function_call_output", "custom_tool_call_output"].includes(item.type)) text(item, "output");
       else if (item.type === "custom_tool_call") text(item, "input");
       else text(item, "content");
@@ -119,15 +144,27 @@ function ruleSpans(text, personal) {
   secretField.lastIndex = 0;
   let match;
   while ((match = secretField.exec(text))) {
-    const at = match.indices[1] || match.indices[2] || match.indices[3];
-    // An empty unquoted value followed by another assignment belongs to the
-    // next field. Restart there so its own secret field is still checked.
-    if (match.indices[3] && /\s/.test(text[at[0] - 1] || "")
-      && /^[A-Za-z_][\w.-]*=(?=\S)/.test(text.slice(at[0], at[1]))) {
-      secretField.lastIndex = at[0];continue;
+    const raw = match.indices[1] || match.indices[2] || match.indices[3] || match.indices[4];
+    if (raw[0] === raw[1]) continue;
+    let [start, end] = raw;
+    if (match.indices[4]) {
+      // Trim trailing unmatched closing parentheses from call wrappers like fn(password=secret).
+      let depth = 0;
+      for (let i = start; i < end; i++) {
+        if (text[i] === "(") depth++;
+        else if (text[i] === ")") depth--;
+      }
+      while (depth < 0 && end > start && text[end - 1] === ")") { end--;depth++; }
+      if (end === start) continue;
+      const expression = text.slice(start, end);
+      // An empty unquoted value followed by another assignment belongs to the
+      // next field. Restart there so its own secret field is still checked.
+      if (/\s/.test(text[start - 1] || "") && /^[A-Za-z_][\w.-]*=(?=\S)/.test(expression)) {
+        secretField.lastIndex = start;continue;
+      }
+      if (hasSourceCallExpression(text, match.index, [start, end])) continue;
     }
-    if (match.indices[3] && hasSourceCallExpression(text, match.index, at)) continue;
-    spans.push({ start: at[0], end: at[1], kind: "secret" });
+    spans.push({ start, end, kind: "secret" });
   }
   if (personal) for (const m of text.matchAll(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi)) {
     if (!/@(?:example\.(?:com|org|net)|[^@]*\.(?:test|invalid))$/i.test(m[0])) spans.push({ start: m.index, end: m.index + m[0].length, kind: "email" });
@@ -136,14 +173,14 @@ function ruleSpans(text, personal) {
 }
 
 function hasSourceCallExpression(text, field, [start, end]) {
-  // Only skip unquoted calls in source declarations. Credential-bearing
-  // literals and provider-specific tokens still use the normal rules.
   const expression = text.slice(start, end);
-  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([\w$.()]*\)$/.test(expression)
-    || !/[;,)]/.test(text[end] || "")) return false;
+  const isCall = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([\w$.()]*\)$/.test(expression)
+    && /[;,)]/.test(text[end] || "");
+  const isLiteral = /^(?:null|undefined|true|false)$/.test(expression);
+  if (!isCall && !isLiteral) return false;
   const prefix = text.slice(Math.max(0, field - 200), field);
   const linePrefix = prefix.slice(prefix.lastIndexOf("\n") + 1);
-  return /^\s*(?:const|let|var)\s/.test(linePrefix);
+  return /^\s*(?:export\s+)?(?:const|let|var)\s+$/.test(linePrefix);
 }
 export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 2048 } = {}) {
   const entries = new Map();let bytes = 0, hits = 0, scans = 0;
@@ -214,10 +251,18 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       if (!modelSpanFits(item.text, start, end, span.label)) continue;
       spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
     }
+    if (!spans.length) continue;
     spans.sort((a, b) => a.start - b.start || b.end - a.end);
-    let end = 0, output = "";
+    const merged = [];
     for (const span of spans) {
-      if (span.start < end) continue;
+      const prev = merged.at(-1);
+      if (prev && span.start < prev.end) {
+        if (span.end > prev.end) prev.end = span.end;
+        if (span.kind === "secret") prev.kind = "secret";
+      } else merged.push({ ...span });
+    }
+    let end = 0, output = "";
+    for (const span of merged) {
       const value = item.text.slice(span.start, span.end);
       if (!value || wholeTokenPattern.test(value)) continue;
       const token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
@@ -252,7 +297,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     if (!inToolData && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, !inToolData && kept.has(key) ? item
       : !inToolData && key === "arguments" && typeof item === "string" && item ? restoreArguments(item, observe)
-        : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || protocol === "gemini" && key === "args", observe)]));
+        : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe)]));
   }
   function restoreArguments(text, observe) {
     if (!text.includes(TOKEN_START) && !text.includes("\\u")) return text;

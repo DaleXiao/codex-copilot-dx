@@ -235,3 +235,20 @@ test("Codex exposes unambiguous names while keeping qualified routes and source-
   assert.deepEqual(mixed.models.map(model => model.display_name), ["Friendly model · GitHub Copilot", "Friendly model · Work API"]);
   binding.deployments.pop();assert.equal(compile().defaultModel, "same");
 });
+
+test("claudeSharedCapabilityPlan and syncClaudeCapabilities deduplicate capability IDs case-insensitively", t => {
+  const options = temporary(t), file = claudeClientPaths(options).code;
+  const appModel = { id: "Shared-Model", public_id: "Shared-Model", client_id: "Shared-Model", capability: { values: { context_window: 200000, max_output_tokens: 16000, reasoning_efforts: ["low", "medium", "high", "max"] } } };
+  const codeModel = { id: "shared-model", public_id: "shared-model", client_id: "shared-model", capability: { values: { context_window: 200000, max_output_tokens: 16000, reasoning_efforts: ["low", "medium", "high", "xhigh"] } } };
+  const plan = claudeSharedCapabilityPlan({ app: [appModel], code: [codeModel], support: { app: true, code: true } });
+  const entries = plan.capabilities.split(";").filter(Boolean);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0], "shared-model=effort,xhigh_effort,max_effort");
+
+  // syncClaudeCapabilities must not re-add preserve_refs that match selected IDs with different casing or duplicate previous entries.
+  syncClaudeCapabilities({ ...plan, capabilities: "SHARED-MODEL=effort;KEEP-ME=effort;keep-me=effort,max_effort", preserve_refs: [] }, options);
+  syncClaudeCapabilities({ ...plan, preserve_refs: ["SHARED-MODEL", "KEEP-ME"] }, options);
+  const saved = JSON.parse(fs.readFileSync(file)).env.CLAUDE_CODE_MODEL_CAPABILITIES.split(";").filter(Boolean);
+  assert.equal(saved.filter(item => item.toLowerCase().startsWith("shared-model=")).length, 1);
+  assert.equal(saved.filter(item => item.toLowerCase().startsWith("keep-me=")).length, 1);
+});

@@ -111,9 +111,20 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
     fingerprint: createHash("sha256").update(bytes).digest("hex"), sizing: "utf8_bytes_not_token_count",
     rewriteItem(summaryItem) {
       const output = [];let inserted = false;
+      const append = item => {
+        const previous = output.at(-1);
+        if (protocol === "gemini" && previous?.role && item?.role && previous.role === item.role) {
+          output.push(previous.role === "user"
+            ? { role: "model", parts: [{ text: "[Earlier assistant response compressed in the summary above.]" }] }
+            : { role: "user", parts: [{ text: "[Conversation continued]" }] });
+        } else if (protocol === "messages" && previous === summaryItem && previous?.role === "assistant" && item?.role === "assistant") {
+          output.push({ role: "user", content: "[Conversation continued]" });
+        }
+        output.push(item);
+      };
       for (const [index, item] of items.entries()) {
-        if (selected.has(index)) { if (!inserted) { output.push(summaryItem);inserted = true; } }
-        else if (item?.type !== "compaction_trigger") output.push(item);
+        if (selected.has(index)) { if (!inserted) { append(summaryItem);inserted = true; } }
+        else if (item?.type !== "compaction_trigger") append(item);
       }
       return replaceCompactionItems(body, protocol, output);
     },

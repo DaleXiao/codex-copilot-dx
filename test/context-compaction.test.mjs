@@ -200,3 +200,25 @@ test("Copilot Chat compression requires its complete SSE terminator",async()=>{
   await assert.rejects(readCompactionSummary(reply(frame),"chat",{requireChatDone:true}),{code:"ccdx_compaction_result_invalid"});
   assert.equal((await readCompactionSummary(reply(frame+"data: [DONE]\n\n"),"chat",{requireChatDone:true})).text,"summary");
 });
+
+test("compaction summary insertion alternates roles for gemini and messages", () => {
+  const gemBody = { model: "m", request: { contents: [
+    { role: "user", parts: [{ text: "first user" }] },
+    { role: "model", parts: [{ functionCall: { name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { name: "lookup", response: { fact: "x".repeat(400) } } }] },
+    { role: "user", parts: [{ text: "second user" }] },
+  ] } };
+  const gemPlan = planContextCompaction(gemBody, { protocol: "gemini", ...limits });
+  const gemOut = compactionItems(gemPlan.rewrite("summary"), "gemini");
+  assert.equal(gemOut.map(item => item.role).join(","), "user,model,user");
+
+  const msgBody = { model: "m", messages: [
+    { role: "user", content: "first user" },
+    { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "lookup", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "y".repeat(400) }] },
+    { role: "user", content: "second user" },
+  ] };
+  const msgPlan = planContextCompaction(msgBody, { protocol: "messages", ...limits });
+  const msgOut = compactionItems(msgPlan.rewrite("summary"), "messages");
+  assert.equal(msgOut.map(item => item.role).join(","), "user,assistant,user");
+});

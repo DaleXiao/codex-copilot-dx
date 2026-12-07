@@ -26,7 +26,8 @@ export async function installedPredictionApp({ exec = execute, platform = proces
       profile: windowsPredictionProfile({ app, env: options.env, preferredProfile: options.preferredProfile }) };
   }
   if (platform !== "darwin") throw new Error("Prediction App discovery supports macOS and Windows only");
-  for (const app of ["/Applications/ChatGPT.app", "/Applications/Codex.app"]) {
+  let unknownIdentity = false;
+  for (const app of ["/Applications/Codex.app", "/Applications/ChatGPT.app"]) {
     const metadata = path.join(app, "Contents", "Info.plist");
     if (!fs.existsSync(metadata)) continue;
     const info = stat(metadata);
@@ -34,7 +35,8 @@ export async function installedPredictionApp({ exec = execute, platform = proces
       { encoding: "utf8", timeout: 3000, maxBuffer: 64 * 1024 });
     const parsed = JSON.parse(String(result?.stdout ?? result));
     if (parsed?.CFBundleIdentifier !== "com.openai.codex" || !["ChatGPT", "Codex"].includes(parsed.CFBundleExecutable)) {
-      throw new Error("Unknown Codex App identity; prediction setup was preserved");
+      unknownIdentity = true;
+      continue;
     }
     const executable = path.join(app, "Contents", "MacOS", parsed.CFBundleExecutable), identity = stat(executable);
     const key = JSON.stringify([app, info, identity]);
@@ -56,6 +58,7 @@ export async function installedPredictionApp({ exec = execute, platform = proces
     }
     return { ...await cache.get(key) };
   }
+  if (unknownIdentity) throw new Error("Unknown Codex App identity; prediction setup was preserved");
   throw new Error("A registered Codex App was not found; prediction setup was preserved");
 }
 

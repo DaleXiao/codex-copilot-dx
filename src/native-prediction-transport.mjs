@@ -198,6 +198,11 @@ export async function startPredictionTransport({
     const host = req.headers.host;
     if (!PREDICTION_HOSTS.includes(host) || req.socket.servername !== host
       || !req.url.startsWith("/") || req.url.startsWith("//")) { socket.destroy(); return; }
+    if (requestImpl.supportsUpgrade === false) {
+      if (socket.writable && !socket.destroyed) socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      else socket.destroy();
+      return;
+    }
     const upstream = requestImpl({
       protocol: "https:", hostname: host, port: 443, servername: host,
       method: req.method, path: req.url, rejectUnauthorized: true,

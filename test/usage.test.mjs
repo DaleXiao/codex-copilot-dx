@@ -699,3 +699,43 @@ test("repeated usage rotation seals complete history and an interrupted rotation
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("summarizeUsageLogs destroys underlying plain and gzipped streams on early abort", async t => {
+  const fsSync = await import("node:fs");
+  const { gzipSync } = await import("node:zlib");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-usage-abort-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "usage.jsonl");
+  const archiveDir = path.join(dir, "usage-archive");
+  await fs.mkdir(archiveDir, { recursive: true });
+  const lines = Array.from({ length: 20 }, (_, i) => JSON.stringify({ ts: "2026-10-01T00:00:00Z", model: `m-${i}`, usage: { total_tokens: 1 } })).join("\n") + "\n";
+  await fs.writeFile(file, lines);
+  await fs.writeFile(path.join(archiveDir, "2026-10-01-0001.jsonl.gz"), gzipSync(Buffer.from(lines)));
+
+  const opened = [];
+  const orig = fsSync.default.createReadStream;
+  t.mock.method(fsSync.default, "createReadStream", (...args) => {
+    const stream = orig.apply(fsSync.default, args);
+    opened.push(stream);
+    return stream;
+  });
+
+  // Abort mid-stream on the gzipped archive first, then on plain file.
+  const ac1 = new AbortController();
+  await assert.rejects(
+    summarizeUsageLogs(file, { signal: ac1.signal, onRecord() { ac1.abort(new Error("stop-archive")); } }),
+    /stop-archive/,
+  );
+  assert.ok(opened.length >= 1);
+  assert.ok(opened.every(stream => stream.destroyed), "aborted gzipped stream must be destroyed");
+
+  await fs.rm(archiveDir, { recursive: true, force: true });
+  opened.length = 0;
+  const ac2 = new AbortController();
+  await assert.rejects(
+    summarizeUsageLogs(file, { signal: ac2.signal, onRecord() { ac2.abort(new Error("stop-plain")); } }),
+    /stop-plain/,
+  );
+  assert.ok(opened.length >= 1);
+  assert.ok(opened.every(stream => stream.destroyed), "aborted plain stream must be destroyed");
+});

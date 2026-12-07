@@ -11,7 +11,7 @@ import { apiTargetAllowed } from "../api-target.mjs";
 import { proveUpstreamNotSent } from "../source-transport.mjs";
 
 export async function createApiNetwork({ targets, geminiModelsUrl, env = process.env, platform = process.platform, signal,
-  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000, windowsRequestTimeoutMs = 120_000 } = {}) {
+  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000, windowsRequestTimeoutMs } = {}) {
   const urls = new Set(targets.map(raw => new URL(apiUrl(raw)).href));if (!urls.size || urls.size > 8) throw accessError("ccdx_api_url_invalid");
   const first = new URL([...urls][0]);
   if (geminiModelsUrl && !urls.has(new URL(apiUrl(geminiModelsUrl)).href)) throw accessError("ccdx_api_url_invalid");
@@ -21,28 +21,37 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
     const { stdout } = await exec("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal: routeSignal });
     return resolveNetworkRoute({ env, systemProxy: stdout, checkApi: false });
   }
+  const usesWindowsWorker = routePlan => platform === "win32" && !networkProxyFor(first, routePlan) && !bypassNetworkProxy(first.hostname, first.port || 443, routePlan);
   const plan = await readRoute(signal);
   let worker;
-  if (platform === "win32" && !networkProxyFor(first, plan) && !bypassNetworkProxy(first.hostname, first.port || 443, plan)) {
+  if (usesWindowsWorker(plan)) {
       const start = startWindowsNetwork || (await import("../windows-http-network.mjs")).startWindowsHttpNetwork;
-      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs: windowsRequestTimeoutMs });
+      const requestTimeoutMs = windowsRequestTimeoutMs ?? 120_000;
+      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, requestTimeoutMs });
       requestImpl = worker.requestImpl;
   }
-  const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;
-  const close = () => { if (closed) return;closed = true;agent?.destroy();worker?.close();finishRetiring?.(); };
+  const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });
+  let closed = false, broken = false, retiring = false, active = 0;
+  const retiringWaiters = [];
+  const close = () => {
+    if (closed) return;closed = true;agent?.destroy();worker?.close();
+    for (const resolve of retiringWaiters.splice(0)) resolve();
+  };
   return {
     healthy: () => !closed && !broken && !retiring && (!worker || worker.healthy()),
-    routeUnchanged: worker ? undefined : async ({ signal } = {}) =>
-      JSON.stringify(plan) === JSON.stringify(await readRoute(signal)),
+    routeUnchanged: async ({ signal } = {}) => {
+      const next = await readRoute(signal);
+      return JSON.stringify(plan) === JSON.stringify(next) && Boolean(worker) === usesWindowsWorker(next);
+    },
     fetch(raw, init = {}) {
       return new Promise((resolve, reject) => {
-        let url;try { url = new URL(raw); } catch { reject(accessError("ccdx_api_url_invalid"));return; }
-        if (closed || retiring || !apiTargetAllowed(url.href, [...urls], init.method || "GET", geminiModelsUrl) || !["GET", "POST"].includes(init.method || "GET")) { reject(accessError("ccdx_api_url_invalid"));return; }
-        if (init.signal?.aborted) { reject(init.signal.reason);return; }
+        let url;try { url = new URL(raw); } catch { reject(proveUpstreamNotSent(accessError("ccdx_api_url_invalid")));return; }
+        if (closed || retiring || !apiTargetAllowed(url.href, [...urls], init.method || "GET", geminiModelsUrl) || !["GET", "POST"].includes(init.method || "GET")) { reject(proveUpstreamNotSent(accessError("ccdx_api_url_invalid")));return; }
+        if (init.signal?.aborted) { reject(proveUpstreamNotSent(init.signal.reason));return; }
         active++;
         let req, incoming, socket, timer, phase = "request", handedOff = false, released = false, bodyFinished = false, reported = false;
         const bodySent = () => {
-          if (!reported && bodyFinished && socket && phase === "request") {
+          if (!reported && bodyFinished && (socket || worker) && phase === "request") {
             reported = true;init.onBodySent?.();
           }
         };
@@ -98,7 +107,7 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
       retiring = true;
       if (closed) return Promise.resolve();
       if (!active) { close();return Promise.resolve(); }
-      return new Promise(resolve => { finishRetiring = resolve; });
+      return new Promise(resolve => { retiringWaiters.push(resolve); });
     },
     close,
   };

@@ -416,10 +416,11 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       releaseRequest?.();
     }
   } catch (e) {
-    markResponseErrorOrigin("transport");
+    const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(e?.origin) ? e.origin : "transport";
+    markResponseErrorOrigin(origin);
     markStreamFailure();
-    const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : 502;
-    await onError(statusCode, e.message);
+    const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
+    await onError(statusCode, e?.message || "Upstream request failed", e);
     return false;
   }
   if (!resp.ok) {
@@ -680,7 +681,8 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       await cancelSourceResponse(resp).catch(() => {});
       return false;
     }
-    markResponseErrorOrigin("transport");
+    const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(e?.origin) ? e.origin : "transport";
+    markResponseErrorOrigin(origin);
     markStreamFailure();
     const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
     await onError(statusCode, e?.message || "upstream stream error", e);

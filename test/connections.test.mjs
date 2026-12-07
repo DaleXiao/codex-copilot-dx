@@ -997,3 +997,36 @@ test("failed catalog discovery leaves the saved provider's generation cooldown u
   await response.text();
   assert.deepEqual(calls, ["GET", "GET", "POST"]);
 });
+
+test("connection management serializes account actions through enqueue alongside switch actions", async () => {
+  const { createConnectionManagement } = await import("../src/connection-management.mjs");
+  const events = [];
+  let queue = Promise.resolve();
+  const enqueue = fn => {
+    const run = queue.then(fn, fn);
+    queue = run.catch(() => {});
+    return run;
+  };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const management = createConnectionManagement({
+    isManaged: () => false,
+    binding: () => ({}),
+    enqueue,
+    legacy: {
+      async action(input) {
+        events.push(`start:${input.action}`);
+        if (input.action === "account") { entered.resolve(); await release.promise; }
+        events.push(`end:${input.action}`);
+        return { ok: true };
+      },
+    },
+  });
+  const first = management.action({ action: "account", account: "acct-1" });
+  await entered.promise;
+  const second = management.action({ action: "switch", provider: "github" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["start:account"]);
+  release.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ["start:account", "end:account", "start:switch", "end:switch"]);
+});

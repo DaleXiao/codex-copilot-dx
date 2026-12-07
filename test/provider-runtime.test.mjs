@@ -254,3 +254,70 @@ test('a memory request keeps its explicit model and new source while an old turn
  assert.equal(s.runtime.selection().m365.model,'gpt-6-sol');
  release();assert.equal((await old).status,200);assert.equal(s.calls[0].provider,'github');
 });
+
+test("selectAccount isolates cleanup errors and close() drains in-flight account switches without leaking resources", async t => {
+  const { accountChoiceId } = await import("../src/providers/m365-accounts.mjs");
+  const acctA = { id: "acct-a", tenant: "tenant-1", login: "fixture-a" };
+  const acctB = { id: "acct-b", tenant: "tenant-1", login: "fixture-b" };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-select-cleanup-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  let providerCloses = 0, gatewayCloses = 0, failFirstGatewayClose = true, failCommit = false;
+  let discoverGate = null, discoverEntered = null;
+  const githubClient = { getCachedModelEndpoints: () => ["/responses"], listModels: async () => ({ status: 200, body: '{"data":[]}' }), runtimeStatus: () => ({}) };
+  const runtime = createProviderRuntime({
+    githubClient, githubRegistry: { models: { data: [] } }, home, env: {}, platform: "darwin",
+    discoverM365: async () => {
+      if (discoverEntered) discoverEntered.resolve();
+      if (discoverGate) await discoverGate.promise;
+      return { accounts: [acctA, acctB], binding: null };
+    },
+    createM365: opts => ({
+      id: "m365",
+      profileId: () => `m365:${opts.account?.id || "initial"}`,
+      refresh: async () => {},
+      models: kind => kind === "claude" ? [{ id: "claude-opus-5.5" }] : [{ id: "gpt-6-sol" }],
+      commitSelection() { if (failCommit) throw new Error("commit boom"); },
+      close() { providerCloses += 1; },
+      snapshot: () => ({ state: "ready" }),
+      health: () => ({}),
+    }),
+    startGateway: async () => ({
+      port: 2027,
+      snapshot: () => ({ active: 0 }),
+      close: async () => {
+        gatewayCloses += 1;
+        if (failFirstGatewayClose) { failFirstGatewayClose = false; throw new Error("gateway close failed"); }
+      },
+    }),
+    configureClients: () => ({ code: "configured", app: "configured" }),
+    restoreClients: () => ({ remaining: 0, preserved: 0 }),
+  });
+  t.after(() => runtime.close());
+
+  await runtime.action({ action: "on" });
+  // Switching when previousGateway.close() rejects must still close the previous provider.
+  await runtime.action({ action: "account", account_id: accountChoiceId(acctA) });
+  assert.equal(providerCloses, 1);
+  assert.equal(gatewayCloses, 1);
+
+  // If commitSelection throws and opened.close() also rejects, candidate.close() must still run and changingAccount resets.
+  failFirstGatewayClose = true;
+  failCommit = true;
+  await assert.rejects(runtime.action({ action: "account", account_id: accountChoiceId(acctB) }), /commit boom/);
+  assert.equal(providerCloses, 2);
+  assert.equal(gatewayCloses, 2);
+
+  // Runtime close() waits for an in-flight serialized account switch and closes the resulting provider and gateway cleanly.
+  failCommit = false;
+  discoverEntered = Promise.withResolvers();
+  discoverGate = Promise.withResolvers();
+  const pendingSelect = runtime.action({ action: "account", account_id: accountChoiceId(acctB) });
+  await discoverEntered.promise;
+  const pendingClose = runtime.close();
+  discoverGate.resolve();
+  await pendingSelect;
+  await pendingClose;
+  assert.equal(providerCloses, 4);
+  assert.equal(gatewayCloses, 4);
+});

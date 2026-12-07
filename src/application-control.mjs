@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inspectApplicationProcesses, processFamily, applicationConnections, controlApplicationProcess } from "./application-process.mjs";
@@ -9,8 +9,15 @@ import { readUserSettings } from "./user-settings.mjs";
 import { launchWindowsAntigravity } from "./windows-antigravity-app.mjs";
 
 const execute = promisify(execFile), ids = ["codex", "claude_app", "antigravity"];
+function spawnDetachedWindowsApp(target, spawnImpl = spawn) {
+  return new Promise((resolve, reject) => {
+    const child = spawnImpl(target, [], { detached: true, stdio: "ignore", windowsHide: false, shell: false });
+    child.once("error", reject);
+    child.once("spawn", () => { child.unref?.();resolve(); });
+  });
+}
 export function createApplicationControl({ providerRuntime, clientIntegration, imageHostState, env = process.env, home,
-  platform = process.platform, port = 2026, host = "127.0.0.1", now = Date.now, exec = execute, wait = sleep,
+  platform = process.platform, port = 2026, host = "127.0.0.1", now = Date.now, exec = execute, spawnApp = spawn, wait = sleep,
   inspect = inspectApplicationProcesses, connections = applicationConnections, control = controlApplicationProcess,
   inspectGemini = inspectGeminiApp, launchWindowsGemini = launchWindowsAntigravity, managedGeminiGateway = hasManagedAntigravityGateway,
   launchGatewayApp = launchAntigravityGatewayApp,
@@ -129,7 +136,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
       await exec("/usr/bin/open", ["-a", app.app], { encoding: "utf8", timeout: 5000, maxBuffer: 4096 });
     } else if (!handled && platform === "win32") {
       if (app.target.startsWith("shell:AppsFolder\\")) await exec("explorer.exe", [app.target], { encoding: "utf8", timeout: 5000, maxBuffer: 4096, windowsHide: true });
-      else await exec(app.target, [], { encoding: "utf8", timeout: 5000, maxBuffer: 4096, windowsHide: true });
+      else await spawnDetachedWindowsApp(app.target, spawnApp);
     } else if (!handled) opened = false;
     if (!opened) return { status: "open_failed", app: states[id] };
     if (id === "antigravity") antigravityLaunch = launched;

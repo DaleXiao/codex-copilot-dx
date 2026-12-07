@@ -267,3 +267,23 @@ test("a fresh request sees external privacy policy edits, replacements and inval
   assert.equal(next(), fn);
   fs.unlinkSync(f.file);assert.equal(next(), fn);
 });
+
+test("restoreToolValue restores masked tokens in kept keys and wrap marks the privacy request phase", async t => {
+  const f = fixture(t);await enable(f);
+  const secret = "ghp_" + "d".repeat(36);
+  const res = { write: () => true, end() {}, writeHead() {}, removeHeader() {}, getHeader() {}, once() {} };
+  const metrics = createStreamPerformanceMetrics(), tracker = metrics.begin("responses", { requestId: "phase-test" });
+  let maskedToken, restoredTool;
+  await runWithRequestContext({ streamPerformance: tracker }, async () => {
+    const wrapped = f.privacy.wrap(async body => {
+      assert.equal(metrics.snapshot().active_requests[0].phase, "privacy");
+      maskedToken = body.messages[0].content;
+      restoredTool = f.privacy.restoreToolValue(res, { url: maskedToken, name: `n ${maskedToken}` });
+      return Response.json({ ok: true });
+    }, { res, protocol: "messages", client: "claude_app" });
+    await wrapped({ messages: [{ role: "user", content: secret }] });
+    tracker.finish({ statusCode: 200 });
+  });
+  assert.notEqual(maskedToken, secret);
+  assert.deepEqual(restoredTool, { url: secret, name: `n ${secret}` });
+});

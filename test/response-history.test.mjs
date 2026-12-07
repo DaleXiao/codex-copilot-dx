@@ -157,3 +157,37 @@ test("response history tree LRU keeps hard limits for a single oversized tree", 
   );
   clearResponseHistoryForTests();
 });
+
+test("response history rejects self-referential and ancestor cycles cleanly", async () => {
+  const { rememberResponseHistoryNode, materializeResponseHistory } = await import("../src/response-history.mjs");
+  clearResponseHistoryForTests();
+  configureResponseHistoryForTests({ maxBytes: 1_000_000, maxEntries: 100 });
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_a",
+    parentId: null,
+    inputItems: [{ type: "message", role: "user", content: "a" }],
+    outputItems: [],
+  }), true);
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_b",
+    parentId: "resp_a",
+    inputItems: [{ type: "message", role: "user", content: "b" }],
+    outputItems: [],
+  }), true);
+  // Self-cycle and ancestor-cycle overwrites must be ignored so history stays acyclic.
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_b",
+    parentId: "resp_b",
+    inputItems: [{ type: "message", role: "user", content: "self" }],
+    outputItems: [],
+  }), false);
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_a",
+    parentId: "resp_b",
+    inputItems: [{ type: "message", role: "user", content: "cycle" }],
+    outputItems: [],
+  }), false);
+  const items = materializeResponseHistory("resp_b");
+  assert.deepEqual(items.map(item => item.content), ["a", "b"]);
+  clearResponseHistoryForTests();
+});

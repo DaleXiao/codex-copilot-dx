@@ -397,6 +397,9 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           const next = modelLabel(value, configured);
           if (next !== model) { model = next;changes.changed(); }
         },
+        setPhase(value) {
+          if (!finished && value === "privacy" && phase !== value) { phase = value;changes.changed(); }
+        },
         setProvider: assignProvider,
         setPurpose(value) { if (!finished) { purposeLabel = requestPurpose(value);changes.changed(); } },
         observeSession(key) { if (!finished && typeof key === "string" && /^[a-f0-9]{64}$/.test(key)) session = key; },
@@ -647,6 +650,10 @@ export function markOutputTokens(value) {
 
 export function markRequestObservation(values) {
   tracker()?.observeContext?.(values);
+}
+
+export function markRequestPhase(value) {
+  tracker()?.setPhase?.(value);
 }
 
 export function markStreamFailure() {

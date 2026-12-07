@@ -60,7 +60,8 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
   try {
     if(cancelled())throw new Error('update_cancelled');
     const before=await worker.call('inspect');
-    if(before.busy||before.fingerprint!==baseline.fingerprint||JSON.stringify(before.business)!==JSON.stringify(baseline.business))throw new Error('service_changed');
+    if(before.busy||before.activity?.active>0||before.fingerprint!==baseline.fingerprint||JSON.stringify(before.business)!==JSON.stringify(baseline.business)
+      ||(baseline.activity&&before.activity&&before.activity.total!==baseline.activity.total))throw new Error('service_changed');
     const sources=[...new Set(baseline.business.flatMap(client=>client.models?.map(model=>model[0])||[]))];
     next=launch(candidate.target,{preserve:true,warm:true,sources});
     candidate.setWorker?.(next.child?.pid);
@@ -170,7 +171,13 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
       if(!release||!isVersionGreater(release.version,version)){worker.status({phase:'current',manual:true});return;}
       worker.status({phase:'preparing',version:release.version,manual:true});
       const candidate=await prepare(release,{environment,env,fetchImpl,signal:manualController.signal});
-      try {await installCandidate(candidate,baseline,{signal:manualController.signal},true);worker.status({phase:'updated',version,manual:true});}
+      try {
+        const latest=await worker.call('inspect');
+        if(latest.busy||latest.activity?.active>0)throw new Error('service_busy');
+        const effectiveBaseline=latest.fingerprint===baseline.fingerprint&&JSON.stringify(latest.business)===JSON.stringify(baseline.business)?latest:baseline;
+        await installCandidate(candidate,effectiveBaseline,{signal:manualController.signal},true);
+        worker.status({phase:'updated',version,manual:true});
+      }
       catch(error){candidate.cleanup();throw error;}
     })().catch(error=>{worker.status({phase:error.message==='service_busy'?'deferred':'failed',manual:true});worker.notice('manual_update_failed');}).finally(()=>{manualFlight=null;manualController=null;});
     await manualFlight;

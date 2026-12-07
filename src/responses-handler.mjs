@@ -408,8 +408,11 @@ export function createResponsesHandler(options) {
                 return;
               }
               const responseError = applyAdaptiveTimeout(error || Object.assign(new Error(errMsg), { statusCode }));
-              markResponseErrorOrigin("transport");
-              sendJsonError(res, responseError, statusCode || 500);
+              const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(responseError?.origin)
+                ? responseError.origin : "transport";
+              markResponseErrorOrigin(origin);
+              logRequestFailure("Responses", responseError, abort);
+              sendJsonError(res, responseError, responseError?.statusCode || statusCode || 500);
               return;
             }
             if (geminiTools && error?.code === "ccdx_carbon_invalid_tool_call") {

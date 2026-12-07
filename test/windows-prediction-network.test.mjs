@@ -127,6 +127,41 @@ test("native source uses Windows automatic routing and keeps credentials, TLS an
   assert.doesNotMatch(source, /WinHttpSetCredentials|WinHttpSetDefaultProxyConfiguration|File\.Write|Console\.Error|SECURITY_FLAG_IGNORE/);
 });
 
+test("Windows HTTP worker separates startup and request timeouts, handles req.setTimeout, response events, frame errors and disables upgrades", async t => {
+  const f = fixture(t, { respond: false, ready: null });
+  const network = await startWindowsHttpNetwork({ target: "api", apiTargets: ["https://api.test/v1/messages"], spawnImpl: f.spawnImpl, timeoutMs: 2_000, requestTimeoutMs: 5_000 });
+  t.after(() => network.close());
+  assert.equal(network.requestImpl.supportsUpgrade, false);
+  assert.equal(f.received[0].timeoutMs, 5_000);
+  // req.setTimeout emits timeout and runs its callback.
+  const timedReq = network.requestImpl({ hostname: "api.test", path: "/v1/messages", method: "POST", headers: {} });
+  const timedOut = new Promise(resolve => timedReq.setTimeout(20, resolve));
+  timedReq.on("error", () => {});
+  timedReq.end();
+  await timedOut;
+  timedReq.destroy();
+  // Without a callback, response event fires; an exception thrown inside req.frame fails only that request.
+  const okReq = network.requestImpl({ hostname: "api.test", path: "/v1/messages", method: "POST", headers: {} });
+  const responsePromise = once(okReq, "response");
+  okReq.end();
+  await new Promise(resolve => setImmediate(resolve));
+  const okId = f.received.filter(event => event.op === "request").at(-1).id;
+  f.child.stdout.write(JSON.stringify({ id: okId, type: "headers", headers: "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n" }) + "\n");
+  f.child.stdout.write(JSON.stringify({ id: okId, type: "data", body: Buffer.from("ok").toString("base64") }) + "\n");
+  f.child.stdout.write(JSON.stringify({ id: okId, type: "end" }) + "\n");
+  const [res] = await responsePromise;
+  let body = "";for await (const chunk of res) body += chunk;
+  assert.equal(body, "ok");
+  const badReq = network.requestImpl({ hostname: "api.test", path: "/v1/messages", method: "POST", headers: {} }, () => { throw new Error("callback boom"); });
+  const badErr = once(badReq, "error");
+  badReq.end();
+  await new Promise(resolve => setImmediate(resolve));
+  const badId = f.received.filter(event => event.op === "request").at(-1).id;
+  f.child.stdout.write(JSON.stringify({ id: badId, type: "headers", headers: "HTTP/1.1 200 OK\r\n\r\n" }) + "\n");
+  assert.match((await badErr)[0].message, /callback boom/);
+  assert.equal(network.healthy(), true);
+});
+
 test("Windows real worker compiles and opens a native session without changing routes", { skip: process.platform !== "win32" }, async t => {
   const network = await startWindowsPredictionNetwork({ settings: { autoDetect: false, pac: "" } });
   t.after(() => network.close());assert.equal(network.script, null);

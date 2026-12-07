@@ -60,3 +60,41 @@ test("foreign identities, signature failures and updates during verification are
   } }), /changed during/);
   assert.equal(predictionAppMatches({ app: f.app, archive: "old-layout", size: 1, mtimeMs: 1 }), false);
 });
+
+test("macOS prediction discovery prefers Codex.app and falls through to ChatGPT.app when Codex.app has a foreign identity", async t => {
+  const codexPlist = path.join("/Applications/Codex.app", "Contents", "Info.plist");
+  const codexBin = path.join("/Applications/Codex.app", "Contents", "MacOS", "Codex");
+  const gptPlist = path.join("/Applications/ChatGPT.app", "Contents", "Info.plist");
+  const gptBin = path.join("/Applications/ChatGPT.app", "Contents", "MacOS", "ChatGPT");
+  t.mock.method(fs, "existsSync", file => file === codexPlist || file === gptPlist);
+  t.mock.method(fs, "statSync", file => {
+    assert.ok([codexPlist, codexBin, gptPlist, gptBin].includes(file));
+    return { isFile: () => true, size: 120, mtimeMs: 42 };
+  });
+
+  // Both valid -> Codex.app is selected first.
+  const validBoth = await installedPredictionApp({
+    platform: "darwin",
+    exec: async (command, args) => {
+      if (command.endsWith("plutil")) {
+        const isCodex = args.includes(codexPlist);
+        return { stdout: JSON.stringify({ CFBundleIdentifier: "com.openai.codex", CFBundleExecutable: isCodex ? "Codex" : "ChatGPT" }) };
+      }
+      return { stdout: "" };
+    },
+  });
+  assert.equal(validBoth.app, "/Applications/Codex.app");
+
+  // Codex.app has foreign bundle ID -> falls through and adopts valid ChatGPT.app.
+  const fallback = await installedPredictionApp({
+    platform: "darwin",
+    exec: async (command, args) => {
+      if (command.endsWith("plutil")) {
+        const isCodex = args.includes(codexPlist);
+        return { stdout: JSON.stringify({ CFBundleIdentifier: isCodex ? "com.example.foreign" : "com.openai.codex", CFBundleExecutable: isCodex ? "Codex" : "ChatGPT" }) };
+      }
+      return { stdout: "" };
+    },
+  });
+  assert.equal(fallback.app, "/Applications/ChatGPT.app");
+});

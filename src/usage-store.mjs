@@ -292,18 +292,24 @@ async function* iterateUsageRecords(filePath, { warn = console.error, compressed
   if (compressed) input.on("error", error => decoded.destroy(error));
   const lines = readline.createInterface({ input: decoded, crlfDelay: Infinity });
   let invalidRecords = 0;
-  for await (const line of lines) {
-    if (!line) continue;
-    try {
-      const record = JSON.parse(line);
-      if (!record || typeof record !== "object" || Array.isArray(record)) {
+  try {
+    for await (const line of lines) {
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line);
+        if (!record || typeof record !== "object" || Array.isArray(record)) {
+          invalidRecords += 1;
+          continue;
+        }
+        yield record;
+      } catch {
         invalidRecords += 1;
-        continue;
       }
-      yield record;
-    } catch {
-      invalidRecords += 1;
     }
+  } finally {
+    lines.close();
+    if (compressed) decoded.destroy();
+    input.destroy();
   }
   if (invalidRecords > 0) {
     try {

@@ -233,3 +233,25 @@ test("coordinated M365 count evidence records one real upstream attempt and zero
   assert.equal(posts, 1);assert.equal(body.system[0].cache_control.ttl, "1h");
   const context = {};await runWithRequestContext(context, () => p.client.messages(body));assert.equal(context.upstreamAttempts, 1);
 });
+
+test("M365 refreshes an unhealthy network after waiting in source admission without tripping preparation timeout semantics", async t => {
+  const { SOURCE_HTTP_CONTEXT } = await import("../src/source-response.mjs");
+  let builds = 0, firstHealthy = true, fetchedFrom = [];
+  const p = createM365Provider({ home: fixture(t), auth: auth(), persist: false, createNetwork: async () => {
+    const id = ++builds;
+    return { healthy: () => id === 1 ? firstHealthy : true, close() {},
+      fetch: async (_url, init) => {
+        fetchedFrom.push(id);
+        return init.method === "GET" ? Response.json(catalog) : Response.json({ type: "message", content: [], stop_reason: "end_turn" });
+      } };
+  } });
+  t.after(() => p.close());
+  await p.refresh();
+  const response = await p.client.messages({ model: "claude-opus-5.5", messages: [] }, {
+    [SOURCE_HTTP_CONTEXT]: { descriptor: () => ({ id: "m365" }),
+      scheduler: { run: async (_descriptor, fn, { args }) => { firstHealthy = false;return fn(args); } } },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(builds, 2);
+  assert.deepEqual(fetchedFrom, [1, 2]);
+});

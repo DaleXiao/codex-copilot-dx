@@ -39,9 +39,17 @@ test("Windows system-proxy API transport keeps its existing worker and request c
     workerOptions = options;return { requestImpl: transport(calls), healthy: () => true, close() { closes++; } };
   } });t.after(() => network.close());
   assert.equal(workerOptions.target, "api");
+  assert.equal(workerOptions.timeoutMs, undefined);
+  assert.equal(workerOptions.requestTimeoutMs, 120_000);
   assert.equal((await (await network.fetch("https://api.test/v1/messages", { method: "POST", body: "{}" })).json()).ok, true);
   assert.equal(calls[0].agent, undefined);
   network.close();assert.equal(closes, 1);
+  let customOptions;
+  const extended = await createApiNetwork({ targets: ["https://api.test/v1/messages"], env: {}, platform: "win32", windowsRequestTimeoutMs: 300_000,
+    startWindowsNetwork: async options => { customOptions = options;return { requestImpl: transport(calls), healthy: () => true, close() {} }; } });
+  extended.close();
+  assert.equal(customOptions.timeoutMs, undefined);
+  assert.equal(customOptions.requestTimeoutMs, 300_000);
 });
 test("private helper environments retain enterprise routing and omit unrelated keys and Node hooks", () => {
   const value = privateHelperEnvironment({ HOME: "/kept", HTTPS_PROXY: "http://company.test:8080", NODE_EXTRA_CA_CERTS: "/company.pem", DBUS_SESSION_BUS_ADDRESS: "unix:test",

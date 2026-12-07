@@ -15,6 +15,11 @@ export function companyPredictionPac(script, port) {
 }
 
 export async function startWindowsPredictionNetwork(options = {}) {
-  const network = await startWindowsHttpNetwork({ ...options, target: "prediction", validatePac: script => companyPredictionPac(script, 1) });
+  const network = await startWindowsHttpNetwork({
+    requestTimeoutMs: options.timeoutMs ?? 30_000,
+    ...options,
+    target: "prediction",
+    validatePac: script => companyPredictionPac(script, 1),
+  });
   return { ...network, pac: port => companyPredictionPac(network.script, port) };
 }

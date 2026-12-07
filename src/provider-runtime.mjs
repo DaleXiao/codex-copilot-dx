@@ -150,6 +150,8 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
     let candidate, opened;
     try {
       const discovered = await discoverAccounts();
+      if (closed) throw unavailable("m365_runtime_closed");
+      if (!enabled) throw unavailable("m365_disabled");
       const chosen = discovered.accounts.find(value => accountChoiceId(value) === id);
       if (!chosen) throw Object.assign(new Error("Account list changed. Check again and select an available account."), { code: "m365_account_selection_stale", statusCode: 409 });
       const switched = discovered.binding && m365AccountKey(discovered.binding) !== m365AccountKey(chosen);
@@ -159,22 +161,31 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
         onCatalog() { if (candidate === m365 && !closed) setImmediate(() => { if (candidate === m365 && !closed) void syncClaudeClients(); }); } }), sourceAdmission);
       await candidate.refresh();
       if (closed) throw unavailable("m365_runtime_closed");
+      if (!enabled) throw unavailable("m365_disabled");
       if (candidate.models("claude").length) {
         const start = startGateway || (await import("./claude-gateway.mjs")).createClaudeGateway;
           opened = await start({ privacy, compaction, provider: candidate, apiKey: ensureM365GatewayKey(options), port: corePort, env, log, performance: claudePerformance,
           onRequest({ client }, req) { lastClients[client] = new Date().toISOString();applicationEvidence?.accept(req, "claude_app", "inference"); } });
       }
+      if (closed) throw unavailable("m365_runtime_closed");
+      if (!enabled) throw unavailable("m365_disabled");
       candidate.commitSelection(discovered.binding);
       const previous = m365, previousGateway = gateway;
       m365 = candidate;gateway = opened || null;sources.set("m365", m365);reason = null;
       candidate = null;opened = null;
-      try { await previousGateway?.close();previous?.close(); }
+      try { await previousGateway?.close(); }
+      catch { log("warn", "Previous Microsoft 365 gateway cleanup failed; the selected account is active"); }
+      try { previous?.close(); }
       catch { log("warn", "Previous Microsoft 365 connection cleanup failed; the selected account is active"); }
       claudeReason = gateway ? null : "m365_no_claude_models";
       await syncClaudeClients();
       changingAccount = false;
       return snapshot();
-    } finally { await opened?.close();candidate?.close();changingAccount = false; }
+    } finally {
+      try { await opened?.close(); } catch {}
+      try { candidate?.close(); } catch {}
+      changingAccount = false;
+    }
   }
   async function switchSource(provider, preference) {
     if (!providerRegistry.get(provider)?.codex) throw new Error("Choose a listed Codex source");
@@ -224,7 +235,7 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
       updateM365Settings({ enabled: false }, options);enabled = false;
       // Existing handlers retain their source until their request finishes.
       const previous = m365, oldGateway = gateway;m365 = null;gateway = null;sources.delete("m365");
-      await pending;await oldGateway?.close();return previous;
+      await pending;await serial;await oldGateway?.close();return previous;
     },
     removeM365SavedProfile() {
       if (activeM365Requests > 0) throw Object.assign(new Error("M365 requests are active; finish them before removing the account"), { code: "m365_profile_busy", statusCode: 409 });
@@ -334,6 +345,6 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
         throw new Error("Unknown M365 action");
       });
     },
-    async close() { closed = true;enabled = false;await gateway?.close();gateway = null;m365?.close();await pending; },
+    async close() { closed = true;enabled = false;await serial;await gateway?.close();gateway = null;m365?.close();m365 = null;await pending; },
   };
 }

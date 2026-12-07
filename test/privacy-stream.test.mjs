@@ -200,6 +200,19 @@ test("the retention budget also accounts for the incremental validator's nesting
   assert.equal(stream.finish(), "");
 });
 
+test("empty Claude input_json_delta keepalives pass through without failing validation", () => {
+  const stream = createPrivacyStream(session(), { protocol: "messages" });
+  let output = "";
+  output += stream.push(wire({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu_1", name: "fetch", input: {} } }));
+  output += stream.push(wire({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "" } }));
+  output += stream.push(wire({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ target: placeholder }) } }));
+  output += stream.push(wire({ type: "content_block_stop", index: 0 }));
+  output += stream.push(wire({ type: "message_stop" }));
+  output += stream.finish();
+  const parsed = events(output).filter(event => event.type === "content_block_delta").map(event => event.delta.partial_json).join("");
+  assert.deepEqual(JSON.parse(parsed), { target: restored });
+});
+
 test("heartbeats preserve split placeholder tool arguments", () => {
   const stream = createPrivacyStream(session()), encoded = JSON.stringify({ value: placeholder });
   let output = stream.push(wire({ type: "response.function_call_arguments.delta", output_index: 0, delta: encoded.slice(0, 20) }));

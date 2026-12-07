@@ -483,9 +483,10 @@ export function createAdapterHandler(options = {}) {
       const onFinish = () => finishRequest({ statusCode: target.statusCode });
       const onClose = () => {
         if (target !== res && target.statusCode === undefined) return;
+        const aborted = !target.writableFinished && !target.writableEnded;
         finishRequest({
-          statusCode: target.statusCode,
-          aborted: !target.writableFinished && !target.writableEnded,
+          statusCode: aborted && target.headersSent === false ? 0 : target.statusCode,
+          aborted,
         });
       };
       target.once("finish", onFinish);
@@ -541,7 +542,16 @@ export function createAdapterHandler(options = {}) {
   handler.subscribeActivity = activityEvents.subscribe;
   handler.closeActivity = activityEvents.close;
   handler.disconnectActivityStreams = activityEvents.disconnectStreams;
-  handler.busy = () => optionalRoutes.busy() || options.providerRuntime?.busy?.() === true || (antigravity?.snapshot().activity.active || 0) > 0;
+  handler.busy = () => {
+    let antigravityBusy = false;
+    if (antigravity) {
+      try { antigravityBusy = (antigravity.snapshot().activity.active || 0) > 0; }
+      catch { antigravityBusy = true; }
+    }
+    const routes = requestMetrics.snapshot().by_route;
+    const activeRequests = ["responses", "responses_compact", "messages", "search", "antigravity"].some(route => (routes[route]?.active || 0) > 0);
+    return optionalRoutes.busy() || options.providerRuntime?.busy?.() === true || nativeImages.stats().active > 0 || activeRequests || antigravityBusy;
+  };
   handler.exportState = () => ({ version: 1, history: exportResponseHistory(), optional: optionalRoutes.exportState() });
   handler.importState = async state => {
     if (state?.version !== 1) throw new Error("Unsupported service-state version");

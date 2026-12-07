@@ -175,7 +175,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
     if (channel.kind === "json") {
       if (typeof snapshot === "string") {
         try { JSON.parse(snapshot); } catch { throw fail("stream_arguments_invalid"); }
-      } else if (!channel.reader.complete()) throw fail("stream_arguments_incomplete");
+      } else if (!(channel.emptyAllowed && channel.rawBytes === 0) && !channel.reader.complete()) throw fail("stream_arguments_incomplete");
     }
     let output = "";
     if (channel.template) {
@@ -210,7 +210,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
       if (typeof target[field] !== "string") throw fail("stream_invalid");
       let channel = channels.get(id);
       if (!channel) {
-        channel = { kind, rawBytes: 0, last: 0, stateBytes: 0 };
+        channel = { kind, rawBytes: 0, last: 0, stateBytes: 0, emptyAllowed: eventType === "content_block_delta" && kind === "json" };
         channel.reader = fragments(session, kind === "json", retained => {
           bufferedBytes += retained - channel.stateBytes;channel.stateBytes = retained;
           if (bufferedBytes > maxBufferedBytes) throw fail("stream_limit");

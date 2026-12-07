@@ -8,7 +8,7 @@ import { createChangeSignal } from "./activity-events.mjs";
 import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
-import { markRequestObservation } from "./stream-performance.mjs";
+import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
 const WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS = 45_000;
 
@@ -59,6 +59,7 @@ export function createLocalPrivacy(options = {}) {
     const saved = policy || settings();if (!saved.enabled) return body;
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
+    markRequestPhase("privacy");
     const start = performance.now();
     const windowsAntigravity = client === "gemini" && (options.platform ?? process.platform) === "win32";
     const largeWaitMs = windowsAntigravity ? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS : 60_000;
@@ -159,6 +160,7 @@ export function createLocalPrivacy(options = {}) {
       };
     },
     restoreResponse: (res, value) => responses.get(res)?.restoreValue(value) || value,
+    restoreToolValue: (res, value) => responses.get(res)?.restoreToolValue(value) || value,
     responseMappings(res) {
       const entries = new Map();for (const session of responses.get(res)?.sessions || []) for (const [token, value] of privacySessionMappings(session)) entries.set(token, value);
       return [...entries];

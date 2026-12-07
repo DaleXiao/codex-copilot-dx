@@ -189,7 +189,7 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
       return input.operation === "save_api" ? snapshot() : result;
     },
     action(input) {
-      const mutate = ["switch", "auto-review", "on", "off", "remove"].includes(input?.action);
+      const mutate = ["account", "switch", "auto-review", "on", "off", "remove"].includes(input?.action);
       return mutate ? enqueue(() => action(input)) : action(input);
     },
   };

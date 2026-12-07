@@ -11,7 +11,7 @@ function failure(code) {
 
 // Private, credit-based WinHTTP transport. Each consumer owns its worker and a
 // fixed target group; prediction and M365 cannot share credentials or requests.
-export async function startWindowsHttpNetwork({ settings = {}, target = "prediction", apiTargets = [], geminiModelsUrl, validatePac = () => {}, env = process.env, spawnImpl = spawn, timeoutMs = 30_000, onFailure = () => {}, signal } = {}) {
+export async function startWindowsHttpNetwork({ settings = {}, target = "prediction", apiTargets = [], geminiModelsUrl, validatePac = () => {}, env = process.env, spawnImpl = spawn, timeoutMs = 30_000, requestTimeoutMs = timeoutMs, onFailure = () => {}, signal } = {}) {
   signal?.throwIfAborted();
   if (!["prediction", "m365", "api"].includes(target)) throw failure("proxy_target_invalid");
   if (target === "api" && (!Array.isArray(apiTargets) || !apiTargets.length || apiTargets.length > 8 || apiTargets.some(raw => {
@@ -56,18 +56,19 @@ export async function startWindowsHttpNetwork({ settings = {}, target = "predict
       }
       const req=requests.get(event.id);
       if(!req){if(event.type==="error"&&!event.id)return stop(failure(/^winhttp_[a-z0-9_]+$/.test(event.code)?event.code:"proxy_worker_failed"));continue;}
-      req.frame(event);
+      try { req.frame(event); }
+      catch (error) { req.destroy(error instanceof Error ? error : failure("proxy_request_failed")); }
     }
   });
-  write({autoDetect:settings.autoDetect===true,pac:settings.pac||"",...(target !== "prediction" ? {target,timeoutMs} : {}),...(target === "api" ? {apiTargets,geminiModelsUrl} : {})});
+  write({autoDetect:settings.autoDetect===true,pac:settings.pac||"",...(target !== "prediction" ? {target,timeoutMs:requestTimeoutMs} : requestTimeoutMs !== timeoutMs ? {timeoutMs:requestTimeoutMs} : {}),...(target === "api" ? {apiTargets,geminiModelsUrl} : {})});
   const timer=setTimeout(()=>stop(failure("proxy_wpad_timeout")),timeoutMs);
   let script;
   try{if(signal?.aborted)cancelled();script=await ready;}catch(error){stop(error);throw error;}finally{clearTimeout(timer);signal?.removeEventListener("abort",cancelled);}
   initialized=true;
   const requestImpl=(options,callback)=>{
-    const id=++sequence;let reply,done=false,started=false,uploadCallback;
-    const finish=()=>{clearTimeout(deadline);requests.delete(id);done=true;};
-    const deadline=setTimeout(()=>req.destroy(failure("proxy_request_timeout")),timeoutMs);
+    const id=++sequence;let reply,done=false,started=false,uploadCallback,reqTimer=null;
+    const finish=()=>{clearTimeout(deadline);clearTimeout(reqTimer);reqTimer=null;requests.delete(id);done=true;};
+    const deadline=setTimeout(()=>req.destroy(failure("proxy_request_timeout")),requestTimeoutMs);
     const start=()=>{
       if(started)return;started=true;
       const host=options.hostname;
@@ -99,11 +100,21 @@ export async function startWindowsHttpNetwork({ settings = {}, target = "predict
           uploadCallback=next;write({op:"upload",id,body:bytes.toString("base64")});};next();
       },
       final(complete){try{start();write({op:"upload_end",id});complete();}catch(error){complete(error);req.destroy(error);}},
-      destroy(error,complete){if(!done){write({op:"cancel",id});finish();reply?.destroy(error);uploadCallback=undefined;}complete(error);},
+      destroy(error,complete){if(!done){write({op:"cancel",id});finish();if(reply)reply.destroy(reply.listenerCount("error")?error:undefined);uploadCallback=undefined;}complete(error);},
     });
-    req.setTimeout=(milliseconds,handler)=>{if(handler)req.once("timeout",handler);return req;};
+    req.setTimeout=(milliseconds,handler)=>{
+      if(handler)req.once("timeout",handler);
+      if(Number.isFinite(milliseconds)&&milliseconds>=0){
+        clearTimeout(reqTimer);reqTimer=null;
+        if(milliseconds>0&&!done){
+          reqTimer=setTimeout(()=>req.emit("timeout"),milliseconds);
+        }
+      }
+      return req;
+    };
     req.frame=event=>{
       deadline.refresh();
+      reqTimer?.refresh?.();
       if(event.type==="headers"){
         if(reply||typeof event.headers!=="string"||event.headers.length>65536)return req.destroy(failure("proxy_worker_protocol_error"));
         const lines=event.headers.split("\r\n"),match=/^HTTP\/\S+ (\d{3})(?: (.*))?$/.exec(lines.shift());
@@ -111,7 +122,8 @@ export async function startWindowsHttpNetwork({ settings = {}, target = "predict
         reply=new PassThrough({highWaterMark:32*1024});reply.statusCode=Number(match[1]);reply.statusMessage=match[2]||"";reply.headers={};
         for(const line of lines){const colon=line.indexOf(":");if(colon<1)continue;const name=line.slice(0,colon).toLowerCase(),value=line.slice(colon+1).trim();
           if(name==="set-cookie")(reply.headers[name]||=[]).push(value);else reply.headers[name]=reply.headers[name]?reply.headers[name]+", "+value:value;}
-        reply.once("close",()=>{if(!done)req.destroy();});callback(reply);
+        reply.once("close",()=>{if(!done)req.destroy();});
+        if(typeof callback==="function")callback(reply);else req.emit("response",reply);
       }else if(event.type==="upload_ack"){if(!uploadCallback)return req.destroy(failure("proxy_worker_protocol_error"));uploadCallback();}
       else if(event.type==="data"){
         if(!reply||typeof event.body!=="string"||event.body.length>22000)return req.destroy(failure("proxy_worker_protocol_error"));
@@ -125,6 +137,7 @@ export async function startWindowsHttpNetwork({ settings = {}, target = "predict
     else if(requests.size>32)queueMicrotask(()=>req.destroy(failure("proxy_admission_limit")));
     return req;
   };
+  requestImpl.supportsUpgrade=false;
   return {script,requestImpl,healthy:()=>!stopped,close(){closing=true;stop(failure("proxy_worker_closed"));}};
 }
 import { apiTargetAllowed } from "./api-target.mjs";

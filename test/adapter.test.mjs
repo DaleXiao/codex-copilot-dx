@@ -500,3 +500,34 @@ test("a slow catalog read cannot replace a newer picker snapshot", async t => {
   assert.equal((await slow).status, 200);
   assert.deepEqual(registry.models.data.map(({ id }) => id), ["new"]);
 });
+
+test("pre-header client abort records status 0 and handler.busy reflects active requests", async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let providerBusy = false;
+  const handler = createAdapterHandler({
+    providerRuntime: { busy: () => providerBusy, snapshot: () => ({}) },
+    dispatchRequestForTests: async (_req, _res) => { entered.resolve(); await release.promise; },
+  });
+  t.after(() => { release.resolve(); handler.cleanup?.(); });
+  assert.equal(handler.busy(), false);
+  providerBusy = true;
+  assert.equal(handler.busy(), true);
+  providerBusy = false;
+  assert.equal(handler.busy(), false);
+
+  const req = jsonRequest(Buffer.alloc(0));
+  Object.assign(req, { url: "/v1/responses", method: "POST", socket: { remoteAddress: "127.0.0.1" } });
+  const res = new EventEmitter();
+  Object.assign(res, { destroyed: false, writableEnded: false, writableFinished: false, headersSent: false, statusCode: 200,
+    writeHead() { res.headersSent = true; return res; }, write() { return true; }, end() { res.writableEnded = true; res.writableFinished = true; res.emit("finish"); return res; } });
+  const pending = handler(req, res);
+  await entered.promise;
+  assert.equal(handler.busy(), true);
+  res.emit("close");
+  release.resolve();
+  await pending;
+  assert.equal(handler.busy(), false);
+  const snap = handler.snapshot();
+  assert.equal(snap.requests.status_2xx, 0);
+  assert.equal(snap.requests.aborted, 1);
+});

@@ -20,7 +20,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
   platform = process.platform, port = 2026, host = "127.0.0.1", now = Date.now, exec = execute, spawnApp = spawn, wait = sleep,
   inspect = inspectApplicationProcesses, connections = applicationConnections, control = controlApplicationProcess,
   inspectGemini = inspectGeminiApp, launchWindowsGemini = launchWindowsAntigravity, managedGeminiGateway = hasManagedAntigravityGateway,
-  launchGatewayApp = launchAntigravityGatewayApp,
+  launchGatewayApp = launchAntigravityGatewayApp, signalProcess = process.kill,
   configuration = inspectApplicationConfiguration, openCodexApp, evidence = providerRuntime?.applicationEvidence || createApplicationEvidence({ now }) } = {}) {
   const options = { env, home, platform, exec };
   const states = Object.fromEntries(ids.map(id => [id, { status: "unknown", connection: "pending" }]));
@@ -169,6 +169,13 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
   }
   const gatewayConflict = () => Object.entries(env).some(([name,value])=>value&&/^(AGY_LLM_GATEWAY_|CLOUD_CODE_URL$|ANTIGRAVITY_WSL_DISTRO$)/i.test(name));
   return { snapshot, evidence, check, busy: () => operations > 0,
+    antigravityGatewayInUse() {
+      const launch = antigravityLaunch;
+      if (!launch?.gateway || launch.gateway.active?.() === false) return false;
+      if (!Number.isSafeInteger(launch.pid) || launch.pid <= 0) return true;
+      try { signalProcess(launch.pid, 0);return true; }
+      catch (error) { return error?.code !== "ESRCH"; }
+    },
     async previewAntigravity() {
       const state = await check("antigravity", true);
       if (state.status !== "stopped") return { status: state.status === "running" ? "needs_app_relaunch" : state.status };

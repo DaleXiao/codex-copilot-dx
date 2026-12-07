@@ -90,7 +90,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   const envStreamIdleTimeoutMs=parseTimerMs(env.CCDX_STREAM_IDLE_TIMEOUT_MS,0)||undefined;
   const effectiveStreamIdleConfigured=streamIdleTimeoutConfigured===true||envStreamIdleTimeoutMs!==undefined;
   const lockedCopilotStreamIdleTimeoutMs=effectiveStreamIdleConfigured?(streamIdleTimeoutMs??envStreamIdleTimeoutMs??RUNTIME_DEFAULTS.streamIdleTimeoutMs):undefined;
-  const defaultCopilotStreamIdleTimeoutMs=240000;
+  const defaultCopilotStreamIdleTimeoutMs=300000;
   const effectiveCopilotStreamIdleTimeoutMs=saved=>lockedCopilotStreamIdleTimeoutMs??(saved.copilot_stream_idle_timeout_seconds===null?defaultCopilotStreamIdleTimeoutMs:saved.copilot_stream_idle_timeout_seconds*1000);
   const available=(saved=settings())=>saved.enabled&&access().providers.github?models():[];
   const nativeModels=(sourceId=settings().native_source)=>{
@@ -263,7 +263,6 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     streamIdleTimeoutConfigured:effectiveStreamIdleConfigured,...timeouts,generationSettings(saved){
       return { selection:saved.selected_models, copilotTimeoutMs:effectiveCopilotTimeoutMs(saved),
         copilotStreamIdleTimeoutMs:effectiveCopilotStreamIdleTimeoutMs(saved),
-        copilotStreamIdleTimeoutExplicit:lockedCopilotStreamIdleTimeoutMs===undefined&&saved.copilot_stream_idle_timeout_seconds!==null,
         preferred:saved.default_model };
     }});
   function rejectGateway(res,message,status){

@@ -115,7 +115,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,copilotStreamIdleTimeoutMs,streamIdleTimeoutMs=60000,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
-  generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, copilotStreamIdleTimeoutMs, copilotStreamIdleTimeoutExplicit:copilotStreamIdleTimeoutMs!==undefined, preferred:defaultModel() })}={}) {
+  generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, copilotStreamIdleTimeoutMs, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
   const acquireControl=createRequestAdmission({maxBytes:4*CONTROL_BODY_BYTES,maxQueued:8});
   const opaqueReasoning=createAntigravityOpaqueReasoning();
@@ -415,7 +415,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
       if(req.method!=="POST"||!body||typeof body.model!=="string"||!body.request)throw httpError("Invalid Antigravity generation request",400);
       if(isGatewayPlaceholder(body.model))throw httpError("Stored Antigravity model identifier is no longer usable.",409);
-      const { selection, copilotTimeoutMs:requestCopilotTimeoutMs, copilotStreamIdleTimeoutMs:requestCopilotStreamIdleMs, copilotStreamIdleTimeoutExplicit, preferred }=generationSettings(config);
+      const { selection, copilotTimeoutMs:requestCopilotTimeoutMs, copilotStreamIdleTimeoutMs:requestCopilotStreamIdleMs, preferred }=generationSettings(config);
       if(body.model.startsWith(ANTIGRAVITY_NATIVE_PREFIX)){
         const selected=resolveNativeModel(body.model,config);
         if(!selected)throw httpError("The selected Gemini source is unavailable",503);
@@ -882,8 +882,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const baseCopilotStreamIdleMs=compacting?streamIdleTimeoutMs:requestCopilotStreamIdleMs??streamIdleTimeoutMs;
       // Neon can return all arguments for a large tool call in one late frame.
       const copilotStreamIdleMs=!compacting&&gateway&&toolsAllowed&&target.model==="gemini-4-neon"&&!streamIdleTimeoutConfigured
-        &&!copilotStreamIdleTimeoutExplicit&&baseCopilotStreamIdleMs<NEON_TOOL_STREAM_IDLE_MS
-        &&(requestCopilotStreamIdleMs!==undefined||streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs)
+        &&requestCopilotStreamIdleMs===undefined&&streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs
         ?NEON_TOOL_STREAM_IDLE_MS:baseCopilotStreamIdleMs;
       markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,

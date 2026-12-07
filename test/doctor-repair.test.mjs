@@ -196,17 +196,20 @@ test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Ant
   });
 });
 
-test("doctor --fix cleans orphaned runtime snapshots older than 24h while preserving recent ones", async t => {
+test("doctor --fix cleans stale partial snapshots and preserves complete runtimes without leases", async t => {
   const f = fixture(t);
   const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
   const oldOrphan = path.join(root, "current-old999");
   const recentOrphan = path.join(root, "current-new888");
+  const incomplete = path.join(root, "current-inc777");
+  fs.mkdirSync(incomplete, { recursive: true });
   for (const dir of [oldOrphan, recentOrphan]) {
     fs.mkdirSync(path.join(dir, "codex-copilot-dx"), { recursive: true });
     fs.writeFileSync(path.join(dir, "codex-copilot-dx", "package.json"), '{"version":"1.6.4"}');
   }
   const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
   fs.utimesSync(oldOrphan, ancient, ancient);
+  fs.utimesSync(incomplete, ancient, ancient);
   const checks = await repairDoctor({
     ...f,
     command: () => ({ status: "not_applicable" }),
@@ -218,7 +221,8 @@ test("doctor --fix cleans orphaned runtime snapshots older than 24h while preser
   const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
   assert.equal(runtimeCheck?.kind, "ok");
   assert.equal(runtimeCheck?.result, "fixed_verified");
-  assert.match(runtimeCheck.message, /removed 1 stale or orphaned directory/);
-  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.match(runtimeCheck.message, /removed 1 stale directory/);
+  assert.equal(fs.existsSync(oldOrphan), true);
+  assert.equal(fs.existsSync(incomplete), false);
   assert.equal(fs.existsSync(recentOrphan), true);
 });

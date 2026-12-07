@@ -122,7 +122,8 @@ export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepMod
     const routes = JSON.parse(await readBoundedFile(routeFile, { encoding: "utf8", maxBytes: 128 * 1024 }));
     if (!routes || typeof routes !== "object" || Array.isArray(routes)) throw new Error("invalid_routes");
     for (const entry of Object.values(routes)) {
-      if (typeof entry?.model === "string" && entry.model) keep.add(entry.model);
+      if (!entry || typeof entry.model !== "string" || !entry.model) throw new Error("invalid_routes");
+      keep.add(entry.model);
     }
   } catch (error) {
     if (error.code !== "ENOENT") {
@@ -155,6 +156,9 @@ export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepMod
     const kept = entries.filter(([id]) => keep.has(id));
     if (kept.length === entries.length) {
       return { status: "unchanged", before: entries.length, after: entries.length, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    }
+    if (typeof isAppStopped === "function" && await isAppStopped() !== true) {
+      return { status: "app_running", before: entries.length, after: entries.length, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
     }
     await atomicWriteFile(file, JSON.stringify(Object.fromEntries(kept)) + "\n", { mode: 0o600 });
     return {

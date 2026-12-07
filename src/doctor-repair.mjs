@@ -71,7 +71,10 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         return { kind: "warn", result: "needs_app_quit",
           message: `Antigravity is running (or its status could not be verified); quit Antigravity before running ccdx doctor --fix to clean retired model slots (${antigravitySlots.count}/${antigravitySlots.capacity} reserved)` };
       }
-      const result = await pruneCatalogSlots({ home, env }, { isAppStopped: () => true });
+      const result = await pruneCatalogSlots({ home, env }, { isAppStopped: async () => {
+        const current = await inspectAntigravityApp({ home, env, platform });
+        return ["stopped", "not_installed"].includes(current?.status);
+      } });
       if (result.status === "fixed_verified") {
         return { kind: "ok", result: "fixed_verified",
           message: `Reclaimed ${result.removed} unreferenced Antigravity model slot(s) (${result.before}/${result.capacity} -> ${result.after}/${result.capacity})` };
@@ -88,11 +91,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
     const root = nightlyRuntimeRoot({ home });
     if (!fs.existsSync(root)) return { kind: "info", result: "unchanged", message: "Runtime snapshots: none present" };
     const result = await pruneRuntimes(root, {
-      pruneUnowned: true,
-      minAgeMs: 300_000,
-      unownedMinAgeMs: 24 * 60 * 60 * 1000,
       exclude: activeRuntimeExclude(root),
-      platform,
     });
     const removed = Number(result?.removed) || 0;
     const kept = Number(result?.kept) || 0;
@@ -100,8 +99,8 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
       kind: "ok",
       result: removed > 0 ? "fixed_verified" : "unchanged",
       message: removed > 0
-        ? `Runtime snapshots: removed ${removed} stale or orphaned ${removed === 1 ? "directory" : "directories"}${kept ? ` (${kept} active or recent preserved)` : ""}`
-        : `Runtime snapshots: unchanged${kept ? ` (${kept} active or recent preserved)` : ""}`,
+        ? `Runtime snapshots: removed ${removed} stale ${removed === 1 ? "directory" : "directories"}${kept ? ` (${kept} preserved)` : ""}`
+        : `Runtime snapshots: unchanged${kept ? ` (${kept} preserved)` : ""}`,
     };
   });
   await run("prediction", async () => {

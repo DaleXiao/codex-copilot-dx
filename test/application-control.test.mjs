@@ -144,7 +144,7 @@ test("an active Antigravity administrator gateway stops a CCDX launch before ope
 test("WebUI opens the standalone gateway from an explicit choice and observes only that launch",async()=>{
   const path=process.platform==="win32"?"C:\\Antigravity\\Antigravity.exe":"/Applications/Antigravity.app";
   const app={status:"stopped",app:path,pid:81};
-  const calls=[];let observed=null;
+  const calls=[];let observed=null, processExited=false;
   const controller=createApplicationControl({platform:process.platform,env:{},
     inspect:async()=>({apps:{antigravity:{...app}},processes:[]}),
     inspectGemini:async()=>({...app,wsl:false,pids:app.status==="running"?[app.pid]:[]}),
@@ -152,12 +152,17 @@ test("WebUI opens the standalone gateway from an explicit choice and observes on
     managedGeminiGateway:async()=>false,
     control:async(_app,action)=>{calls.push(action);return"sent";},
     launchGatewayApp:async()=>{calls.push("gateway");app.status="running";return 81;},
+    signalProcess(pid, signal) {
+      assert.equal(pid, 81);assert.equal(signal, 0);
+      if (processExited) throw Object.assign(new Error("process exited"), { code: "ESRCH" });
+    },
   });
   const launch={available:()=>true,prepare:async()=>({observation:()=>observed})};
   assert.equal((await controller.openAntigravityFromWeb({operation:"open"},launch)).status,"launch_choice_required");
   assert.equal((await controller.openAntigravityFromWeb({operation:"open"},{...launch,mode:"gateway",available:()=>false})).status,"gateway_models_required");
   assert.deepEqual(calls,[]);
   assert.equal((await controller.openAntigravityFromWeb({operation:"open"},{...launch,mode:"gateway"})).mode,"gateway");
+  assert.equal(controller.antigravityGatewayInUse(), true);
   assert.equal((await controller.check("antigravity",true)).connection,"pending");
   observed={scope:"catalog",at:new Date().toISOString()};
   const state=await controller.check("antigravity",true);
@@ -166,6 +171,8 @@ test("WebUI opens the standalone gateway from an explicit choice and observes on
   assert.deepEqual(calls,["gateway","focus"]);
   app.pid=82;
   assert.equal((await controller.check("antigravity",true)).launch_mode,undefined);
+  processExited=true;
+  assert.equal(controller.antigravityGatewayInUse(), false);
 });
 
 test("a saved gateway preference still opens standalone when Gemini is the default macOS bundle",async()=>{

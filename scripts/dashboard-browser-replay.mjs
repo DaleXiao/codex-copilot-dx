@@ -1329,7 +1329,7 @@ try {
         assert.equal(await timeoutSetting.inputValue(), "");
         const streamIdleSetting = page.locator("#gemini-copilot-stream-idle-timeout");
         assert.equal(await streamIdleSetting.inputValue(), "");
-        assert.match(await streamIdleSetting.getAttribute("placeholder") || "", /240/);
+        assert.match(await streamIdleSetting.getAttribute("placeholder") || "", /300/);
         await streamIdleSetting.fill("300");
         const streamIdleSave = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/gemini") && response.request().method() === "POST");
         await page.locator("#gemini-save").click();

@@ -2149,8 +2149,8 @@ test("Antigravity Copilot stream idle override honors explicit budgets and prese
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const neon = { ...catalog.data[0], id: "gemini-4-neon" };
   for (const { id, streamIdleTimeoutMs = 120_000, streamIdleTimeoutConfigured = false, copilotStreamIdleTimeoutMs, explicit = false, expectedMs, expectedWindowsMs } of [
-    { id: "gemini-4-carbon", copilotStreamIdleTimeoutMs: 240_000, explicit: false, expectedMs: 240_000, expectedWindowsMs: 240_000 },
-    { id: "gemini-4-neon", copilotStreamIdleTimeoutMs: 240_000, explicit: false, expectedMs: 300_000, expectedWindowsMs: 300_000 },
+    { id: "gemini-4-carbon", copilotStreamIdleTimeoutMs: 300_000, explicit: false, expectedMs: 300_000, expectedWindowsMs: 300_000 },
+    { id: "gemini-4-neon", copilotStreamIdleTimeoutMs: 300_000, explicit: false, expectedMs: 300_000, expectedWindowsMs: 300_000 },
     { id: "gemini-4-neon", copilotStreamIdleTimeoutMs: 180_000, explicit: true, expectedMs: 180_000, expectedWindowsMs: 180_000 },
     { id: "gemini-4-carbon", copilotStreamIdleTimeoutMs: 360_000, explicit: true, expectedMs: 360_000, expectedWindowsMs: 360_000 },
     { id: "gemini-4-neon", streamIdleTimeoutMs: 180_000, streamIdleTimeoutConfigured: true, copilotStreamIdleTimeoutMs: 180_000, explicit: false, expectedMs: 180_000, expectedWindowsMs: 180_000 },
@@ -2199,7 +2199,7 @@ test("Copilot summarization retains the shared stream deadline after upstream he
   const { handler } = fixture({
     streamIdleTimeoutMs: 120_000,
     streamIdleTimeoutConfigured: true,
-    copilotStreamIdleTimeoutMs: 240_000,
+    copilotStreamIdleTimeoutMs: 300_000,
     resolveCompactionSource: () => ({ source: "github", model: alias }),
     client: {
       async chatCompletions(_body, options) {

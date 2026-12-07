@@ -120,6 +120,34 @@ test("Windows Antigravity returns a retryable privacy timeout and reuses its in-
   jobs[1].resolve([[]]);
 });
 
+test("Windows Copilot masks the entire changed history after reusing long pieces", async t => {
+  const chunks = [];
+  const marker = "synthetic private specimen";
+  const f = fixture(t, { find: async texts => texts.map(text => {
+    chunks.push(text);
+    const start = Buffer.from(text).indexOf(marker);
+    return start < 0 ? [] : [{ start, end: start + Buffer.byteLength(marker), label: "common_secret", score: 0.96 }];
+  }) }, { platform: "win32", env: { CCDX_ANTIGRAVITY_PRIVACY_PIECES: "1" } });
+  await enable(f);
+  const input = marker + Array.from({ length: 2200 }, (_, i) => `\nHistory line ${i} 中文😀 ${"synthetic ".repeat(5)}`).join("");
+  const prepare = content => f.privacy.prepareSession({ messages: [{ role: "user", content }] }, { protocol: "chat", client: "gemini" });
+  for (const content of [input, input.slice(0, -4700)]) {
+    const session = await prepare(content);
+    const masked = session.body.messages[0].content;
+    assert.ok(!masked.includes(marker));
+    assert.equal(session.restoreText(masked), content);
+    session.release();
+  }
+  assert.ok(chunks.length >= 3 && chunks.every(piece => Buffer.byteLength(piece) <= 32 * 1024));
+  assert.equal(chunks.length, new Set(chunks).size, "unchanged native jobs are submitted only once");
+
+  const defaultInputs = [];
+  const defaults = fixture(t, { find: async texts => texts.map(text => { defaultInputs.push(text);return []; }) }, { platform: "win32" });
+  await enable(defaults);
+  await defaults.privacy.prepare({ messages: [{ role: "user", content: input }] }, { protocol: "chat", client: "gemini" });
+  assert.deepEqual(defaultInputs, [input]);
+});
+
 test("compact multi-window native plans extend the default budget while short checks retain 15 seconds", async t => {
   const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f);
   t.mock.timers.enable({apis:["setTimeout"]});

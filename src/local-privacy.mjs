@@ -17,6 +17,7 @@ export function createLocalPrivacy(options = {}) {
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
   const rules = createPrivacyRuleCache();
   const detection = createPrivacyDetection(model, options);
+  const splitWindowsAntigravity = (options.env ?? process.env).CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   let generation = 0, pending = null, disposed = false, lastResponse = null;
   let keyLoaded = false, actionError = null, lastCheck = null;
   const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false };
@@ -79,6 +80,7 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
+        splitLargeTexts: splitWindowsAntigravity && windowsAntigravity && protocol === "chat",
         keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted),
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),

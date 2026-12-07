@@ -15,6 +15,41 @@ test("whole-text hot memoization and shared work retain legacy component behavio
   assert.deepEqual(await detection.find(["ordinary sample"]),[[]]);assert.equal(calls.length,1);
 });
 
+test("large text pieces preserve UTF-8 positions and cache both whole and trimmed inputs", async t => {
+  const tokens = ["DEMO_相邻😀片段", "DEMO_跨界😀片段"];
+  const prefix = "a".repeat(30 * 1024) + tokens[0];
+  const crossing = prefix + "b".repeat(32 * 1024 - Buffer.byteLength(prefix) - 8) + tokens[1];
+  const tail = Array.from({ length: 1600 }, (_, i) => `\ncase ${i} 中文😀 ${"synthetic ".repeat(5)}`).join("");
+  const input = crossing + tail, trimmed = input.slice(0, -9000);
+  const calls = [];
+  const detection = createPrivacyDetection({
+    find: async texts => texts.map(text => {
+      calls.push(text);
+      assert.ok(!text.includes("\uFFFD"));
+      const bytes = Buffer.from(text);
+      return tokens.flatMap(token => {
+        const start = bytes.indexOf(token);
+        return start < 0 ? [] : [{ start, end: start + Buffer.byteLength(token), label: "common_secret", score: 0.9 }];
+      });
+    }),
+  });
+  t.after(() => detection.close());
+  const spans = tokens.map(token => {
+    const start = Buffer.from(input).indexOf(token);
+    return { start, end: start + Buffer.byteLength(token), label: "common_secret", score: 0.9 };
+  });
+  const options = { splitLargeTexts: true };
+  assert.deepEqual(await detection.find([input], options), [spans]);
+  assert.ok(calls.length >= 3 && calls.every(piece => Buffer.byteLength(piece) <= 32 * 1024));
+  const cold = calls.length;
+  assert.deepEqual(await detection.find([input], options), [spans]);
+  assert.equal(calls.length, cold);
+  assert.deepEqual(await detection.find([trimmed], options), [spans]);
+  assert.ok(calls.length > cold && calls.length - cold < cold);
+  assert.deepEqual(await detection.find([input]), [spans]);
+  assert.equal(calls.at(-1), input, "the whole-text route does not reuse piece output");
+});
+
 test("a waiter joining a canceling window job resumes after acknowledgement rather than duplicating physical work", async t => {
   const calls=[];const detection=createPrivacyDetection({find:(texts,options)=>new Promise((resolve,reject)=>calls.push({texts,options,resolve,reject}))});t.after(()=>detection.close());
   const abort=new AbortController(), first=detection.find(["same full text"],{signal:abort.signal});abort.abort(Error("cancelled"));await assert.rejects(first);

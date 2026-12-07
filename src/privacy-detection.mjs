@@ -3,9 +3,46 @@ import { privacyFailure } from "./privacy-model.mjs";
 import { validatePrivacyFindings } from "./privacy-findings.mjs";
 
 export const PRIVACY_BATCH_BYTES = 16 * 1024;
+const LARGE_TEXT_BYTES = 64 * 1024;
+const PIECE_BYTES = 32 * 1024;
+const PIECE_OVERLAP_BYTES = 4 * 1024;
 
-// Whole-text memoization remains compatible with older components. The new
-// component reuses its natural token windows, without extra text overlaps.
+function splitLargeText(text) {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= LARGE_TEXT_BYTES) return null;
+  const pieces = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(start + PIECE_BYTES, bytes.length);
+    if (end < bytes.length) {
+      const line = bytes.subarray(end - 2048, end).lastIndexOf(10);
+      if (line >= 0) end += line + 1 - 2048;
+      else while ((bytes[end] & 0xC0) === 0x80) end--;
+    }
+    pieces.push({ start, text: bytes.toString("utf8", start, end) });
+    if (end === bytes.length) break;
+    const overlap = end - PIECE_OVERLAP_BYTES;
+    const line = bytes.subarray(overlap - 512, overlap).lastIndexOf(10);
+    start = line >= 0 ? overlap + line + 1 - 512 : overlap;
+    while ((bytes[start] & 0xC0) === 0x80) start++;
+  }
+  return pieces;
+}
+
+function joinFindings(pieces, found) {
+  const unique = new Map();
+  for (let index = 0; index < pieces.length; index++) {
+    const offset = pieces[index].start;
+    for (const span of found[index]) {
+      const start = span.start + offset, end = span.end + offset;
+      const key = JSON.stringify([start, end, span.label]);
+      if (!unique.has(key) || unique.get(key).score < span.score) unique.set(key, { ...span, start, end });
+    }
+  }
+  return [...unique.values()].sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+// Other clients keep whole-text memoization and the native window cache.
 export function createPrivacyDetection(model, {
   batchBytes = PRIVACY_BATCH_BYTES, maxCacheBytes = 4 * 1024 * 1024, maxCacheEntries = 5000,
   maxPendingBytes = 16 * 1024 * 1024, maxPendingEntries = 8192, maxConcurrent = 2,
@@ -81,14 +118,12 @@ export function createPrivacyDetection(model, {
       if (!closed && turns.length) setImmediate(() => { for (let worker = running; worker < maxConcurrent && turns.length; worker++) void pump(); });
     }
   }
-  async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout } = {}) {
+  async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout, splitLargeTexts = false } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
-    let staged, waiters;
+    let staged, waiters, assemblies;
     const results = [];let newBytes = 0, waitingBytes = 0;
-    for (const text of texts) {
-      const key = hash("sha256", text, "hex"), known = get(key);
-      onKey?.(text, key);
-      if (known !== undefined) { results.push(known);continue; }
+    const lookup = (text, key, known) => {
+      if (known !== undefined) return known;
       staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
@@ -96,11 +131,35 @@ export function createPrivacyDetection(model, {
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
-      waiters.add(entry);results.push(entry.promise);
+      waiters.add(entry);return entry.promise;
+    };
+    for (const text of texts) {
+      const key = hash("sha256", text, "hex"), known = get(key);
+      onKey?.(text, key);
+      // A UTF-16 code unit encodes to at most three UTF-8 bytes.
+      if (known === undefined && splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
+        const assembledKey = "joined:" + key, complete = get(assembledKey);
+        if (complete !== undefined) { results.push(complete);continue; }
+        const pieces = splitLargeText(text);
+        if (pieces) {
+          const units = pieces.map(piece => {
+            const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
+            return lookup(piece.text, pieceKey, get(pieceKey));
+          });
+          (assemblies ??= []).push({ key: assembledKey, index: results.length, pieces, units });
+          results.push(null);
+          continue;
+        }
+      }
+      results.push(lookup(text, key, known));
     }
     if (pendingBytes + newBytes > maxPendingBytes || flights.size + (staged?.size ?? 0) > maxPendingEntries) throw privacyFailure("busy");
     if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
+    if (assemblies) for (const { key, index, pieces, units } of assemblies) {
+      const join = found => { const spans = joinFindings(pieces, found);put(key, spans);return spans; };
+      results[index] = waiters ? Promise.all(units).then(join) : join(units);
+    }
     if (!waiters) {
       if (signal) await Promise.resolve();
       if (signal?.aborted) throw signal.reason;

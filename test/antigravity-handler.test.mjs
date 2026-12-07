@@ -2261,3 +2261,101 @@ test("detached Chat tool-only and GenAI thought-only terminals require a recipie
     assert.equal(calls, 1, mode);
   }
 });
+
+test("standalone GenAI gateway resumes an interrupted legacy conversation on a new authored turn without WebUI confirmation", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-genai-legacy-resume-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", sessionId = "legacy-genai-session";
+  store.conversation(owner, alias, ["session:" + sessionId]);
+  const sent = [];
+  const { handler } = fixture({
+    continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
+    guardSource: () => "profile", resolveCopilotConversationModel: () => alias,
+    client: { async chatCompletions(value, options) {
+      await options.onUpstreamStart();
+      sent.push(value);
+      if (sent.length === 1) {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+            controller.error(new Error("upstream stream reset"));
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      return sse("recovered cleanly");
+    } },
+  });
+  const gateway = { launch: {}, method: "streamGenerateContent", model: alias };
+  const user = text => ({ role: "user", parts: [{ text }] });
+  const reply = text => ({ role: "model", parts: [{ text }] });
+  const framed = (text, time, context = "") => user(
+    "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nThe current local time is: " + time
+    + "\n</ADDITIONAL_METADATA>" + context);
+  const call = contents => invoke(handler, {
+    sessionId, contents, tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+  }, { gateway }).done;
+
+  const history = [user("initial request"),
+    { role: "model", parts: [{ functionCall: { id: "predates-ledger", name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "predates-ledger", name: "lookup", response: { data: "old" } } }] },
+    reply("confirmed reply")];
+  const settings = "\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>";
+  const first = [...history, framed("continue in gateway", "14:40", settings)];
+  await call(first);
+  assert.equal(sent.length, 1);
+
+  // Automatic App retry after stream interruption tells the user to send a new message instead of opening WebUI.
+  const autoRetry = await call([...first, user("The generation failed. Try again.")]);
+  assert.equal(autoRetry.status, 409);
+  assert.equal(autoRetry.res.headers["x-should-retry"], "false");
+  assert.match(autoRetry.text, /CCDX already received this request\. Send a new message/);
+  assert.doesNotMatch(autoRetry.text, /CCDX WebUI/);
+  assert.equal(sent.length, 1);
+
+  // Even without a replay index (matching pre-fix 1.6.2 records), an automatic retry still asks for a new message instead of WebUI.
+  const { scope } = store.conversation(owner, alias, ["session:" + sessionId]);
+  store.change(scope, owner, db => {
+    for (const { id } of db.list("attempt-index")) db.remove("attempt-index", id);
+  });
+  const preFixAutoRetry = await call([...first, user("The generation failed. Try again.")]);
+  assert.equal(preFixAutoRetry.status, 409);
+  assert.match(preFixAutoRetry.text, /The previous reply was interrupted\. Send a new message/);
+  assert.doesNotMatch(preFixAutoRetry.text, /CCDX WebUI/);
+  assert.equal(sent.length, 1);
+
+  // Even if Antigravity drops the settings-change notice on the prior turn and the new message carries an image attachment,
+  // sending a distinct framed user turn resumes automatically with zero WebUI click.
+  const repackaged = [...history, framed("continue in gateway", "14:40")];
+  const multimodalNewTurn = {
+    role: "user",
+    parts: [
+      { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+      { text: "<USER_REQUEST>\nplease continue\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nThe current local time is: 14:45\n</ADDITIONAL_METADATA>" },
+    ],
+  };
+  const resumed = await call([...repackaged, user("The generation failed. Try again."), multimodalNewTurn]);
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /recovered cleanly/);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].tools, undefined);
+
+  // Subsequent turn restores normal tools.
+  const next = await call([...repackaged, user("The generation failed. Try again."), multimodalNewTurn, reply("recovered cleanly"), framed("run tools now", "14:46")]);
+  assert.equal(next.status, 200, next.text);
+  assert.equal(sent.length, 3);
+  assert.ok(sent[2].tools?.length);
+
+  // Unframed legacy interruption fallback still sets x-should-retry: false when WebUI confirmation is genuinely needed.
+  const unframedSession = "legacy-genai-unframed";
+  store.conversation(owner, alias, ["session:" + unframedSession]);
+  const unframedFirst = [...history, user("unframed legacy prompt")];
+  sent.length = 0;
+  await invoke(handler, { sessionId: unframedSession, contents: unframedFirst }, { gateway }).done;
+  assert.equal(sent.length, 1);
+  const blocked = await invoke(handler, { sessionId: unframedSession, contents: [...unframedFirst, user("App retry")] }, { gateway }).done;
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.res.headers["x-should-retry"], "false");
+  assert.match(blocked.text, /old conversation recovery was interrupted/);
+  assert.equal(sent.length, 1);
+});

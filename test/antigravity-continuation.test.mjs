@@ -621,3 +621,55 @@ test("continuation conflicts expose the prior request ID for diagnostics", t => 
     { code: "ccdx_antigravity_continuation_already_sent", statusCode: 409, reconnectRequestId: "req-done-1" },
   );
 });
+
+test("an interrupted 1.6.2 gateway legacy recovery resumes on a new authored turn without manual arming", t => {
+  const { open } = fixture(t), owner = "gateway-owner", scope = "pre-fix-legacy-scope";
+  const engine = createAntigravityContinuation(open());
+  const framed = (text, time) => user(`<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`);
+  const history = [
+    user("earlier question"),
+    { role: "model", parts: [{ functionCall: { id: "old-call", name: "lookup", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: "old-call", name: "lookup", response: { ok: true } } }] },
+    modelText("earlier answer"),
+  ];
+  // Simulate 1.6.2 standalone GenAI gateway writing the interrupted legacy recovery with codeAssist: false.
+  const firstContents = [...history, framed("continue after upgrade", "14:40")];
+  const first = engine.prepare(scope, owner, { contents: firstContents }, [], true, undefined, { legacyRecovery: true, codeAssist: false });
+  first.begin(antigravityToChat(first.request, { model: "fixture" }).chat, undefined, { atDispatch: true, requestId: "req-bf111360" });
+  first.end();
+
+  // After upgrade (codeAssist: true), an automatic retry still asks for a new message (no WebUI code), carrying reconnectRequestId.
+  assert.throws(
+    () => engine.prepare(scope, owner, { contents: [...firstContents, user("The generation failed. Try again.")] }, [], true, undefined, { legacyRecovery: true, codeAssist: true }),
+    { code: "ccdx_antigravity_continuation_outcome_unknown", reconnectRequestId: "req-bf111360" },
+  );
+
+  // Sending a distinct framed user turn immediately recovers without calling engine.arm().
+  const nextTurn = framed("continue now", "14:44");
+  const resumed = engine.prepare(scope, owner, { contents: [...firstContents, user("The generation failed. Try again."), nextTurn] }, [], true, undefined, { legacyRecovery: true, codeAssist: true });
+  assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+  const { chat } = antigravityToChat(resumed.request, { model: "fixture" });
+  resumed.begin(chat, undefined, { atDispatch: true });
+  resumed.finish([]);
+  resumed.end();
+});
+
+test("unframed Code Assist and Chat retries retain the text-only recovery policy", t => {
+  const { open } = fixture(t), engine = createAntigravityContinuation(open()), owner = "owner";
+  const input = { contents: [user("Initial text")], tools: [{ functionDeclarations: [{ name: "lookup" }] }] };
+  for (const [scope, allowUnframedRecoveryTools] of [["code-assist-or-chat", false], ["standalone-genai", true]]) {
+    const prepare = request => engine.prepare(scope, owner, request, [], true, undefined,
+      { codeAssist: true, allowUnframedRecoveryTools });
+    const initial = prepare(input);
+    initial.begin({ messages: [] }, undefined, { atDispatch: true });
+    initial.generationFailed();
+    initial.end();
+    const retry = prepare({ ...input, contents: [...input.contents, user("The generation failed. Try again.")] });
+    if (allowUnframedRecoveryTools) {
+      assert.deepEqual(retry.request.tools, input.tools);
+    } else {
+      assert.deepEqual(retry.request.tools, []);
+      assert.equal(retry.request.toolConfig.functionCallingConfig.mode, "NONE");
+    }
+  }
+});

@@ -9,12 +9,14 @@ export function createCopilotNetwork({ env = process.env, now = Date.now, create
   const configured = Number(env.CCDX_COPILOT_CONNECT_TIMEOUT_MS);
   const connectTimeoutMs = Number.isSafeInteger(configured) && configured >= 1000 && configured <= 120_000 ? configured : 30_000;
   const retire = entry => { if (entry) void entry.ready.then(network => network.retire(), () => {}); };
-  return async (url, init) => {
+  return async (url, init, { windowsRequestTimeoutMs } = {}) => {
     init.signal?.throwIfAborted();
-    let entry = entries.get(url);
+    const key = platform === "win32" && windowsRequestTimeoutMs !== undefined
+      ? JSON.stringify([url, windowsRequestTimeoutMs]) : url;
+    let entry = entries.get(key);
     if (!entry || now() >= entry.expires || entry.network && !entry.network.healthy()) {
       const previous = entry;
-      entries.delete(url);
+      entries.delete(key);
       if (entries.size >= MAX_TARGETS) {
         const [key, oldest] = entries.entries().next().value;
         entries.delete(key); retire(oldest);
@@ -28,14 +30,14 @@ export function createCopilotNetwork({ env = process.env, now = Date.now, create
           } catch { /* Re-read the route before accepting any new traffic. */ }
         }
         retire(previous);
-        return create({ targets: [url], env, platform, connectTimeoutMs, signal: AbortSignal.timeout(3500) });
+        return create({ targets: [url], env, platform, connectTimeoutMs, signal: AbortSignal.timeout(3500), windowsRequestTimeoutMs });
       }).then(network => {
         current.network = network;return network;
       }, error => {
-        if (entries.get(url) === current) entries.delete(url);
+        if (entries.get(key) === current) entries.delete(key);
         throw proveUpstreamNotSent(error);
       });
-      entries.set(url, current);
+      entries.set(key, current);
       entry = current;
     }
     const network = await entry.ready;

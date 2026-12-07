@@ -15,6 +15,7 @@ import {createSseKeepalive} from "./sse-keepalive.mjs";
 import {copilotGatewayHistory} from "./antigravity-history.mjs";
 import {continuationError} from "./antigravity-continuation-store.mjs";
 import {ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX,antigravityCopilotModels,copilotPickerGroups,groupedAntigravityRoutes,hasAntigravityAgentDefault,isAntigravityGroupVariant,mergeAntigravityModels} from "./antigravity-models.mjs";
+import {RUNTIME_DEFAULTS} from "./runtime-config.mjs";
 import {createPrivacyTextFragments} from "./privacy-stream.mjs";
 import {createGoogleResponseObserver,googleUsageEvent} from "./antigravity-usage.mjs";
 import {currentRequestContext,observeRequestedModel} from "./request-context.mjs";
@@ -30,6 +31,7 @@ import {sourceResponseReader,observeSourceRead,failSourceRead,cancelSourceReader
 const PREFIX="/antigravity";
 const MAX_REPLY=64*1024*1024;
 const NATIVE_USAGE_TRAILER_MS=250;
+const NEON_TOOL_STREAM_IDLE_MS=300_000;
 const GOOGLE_ORIGIN="https://daily-cloudcode-pa.googleapis.com";
 const controlMethods=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminControls","fetchAvailableModels","retrieveUserQuotaSummary","listExperiments","buildWithGooglePlugins","writeTrajectoryAcls","cascadeNuxes"]);
 const smallReadControls=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminControls","fetchAvailableModels","retrieveUserQuotaSummary","listExperiments"]);
@@ -107,7 +109,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
   checkCopilotModelSwitch=()=>null,
-  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,keepaliveIntervalMs,
+  recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,streamIdleTimeoutMs=60000,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
   requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
   generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, preferred:defaultModel() })}={}) {
@@ -755,6 +757,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         return;
       }
       request=chatGateway?batch.request:toolHistory?.restoreSettledHistory?.(batch.request)||batch.request;
+      const neonTextRecovery=gateway&&!chatGateway&&!compacting&&target.model==="gemini-4-neon"&&continued?.recovering
+        &&request.toolConfig?.functionCallingConfig?.mode==="NONE"&&body.request.tools?.length;
+      if(neonTextRecovery)request={...request,tools:body.request.tools};
       const {verifies,attachReasoning,claim}=batch;
       batch=null;
       const conversation=gatewaySession||cascadeId;
@@ -801,7 +806,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           ?"Continue from the confirmed history and answer the user's new message."
           :"Continue from the confirmed history and answer the user's new message. Explain any missing result only if it affects the answer. Do not assume an unconfirmed tool ran or repeat its action.",
       });
-      if((continued?.recovering||toolHistory?.legacyProjection)&&!converted.chat.tools?.length){
+      if((continued?.recovering||toolHistory?.legacyProjection)&&(!converted.chat.tools?.length||converted.chat.tool_choice==="none")){
         const prompt=converted.chat.messages.findLastIndex(message=>message.role==="system"&&typeof message.content==="string");
         if(prompt!==-1){
           const current=converted.chat.messages[prompt];
@@ -842,13 +847,17 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       };
       const reasoningEffort=converted.chat.reasoning_effort;
       const toolsAllowed=converted.originalNames.size>0&&converted.chat.tool_choice!=="none";
+      // Neon can return all arguments for a large tool call in one late frame.
+      const copilotStreamIdleMs=gateway&&toolsAllowed&&target.model==="gemini-4-neon"&&!streamIdleTimeoutConfigured
+        &&streamIdleTimeoutMs===RUNTIME_DEFAULTS.streamIdleTimeoutMs?NEON_TOOL_STREAM_IDLE_MS:streamIdleTimeoutMs;
       markRequestObservation({usage_state:"pending",context_window_tokens:target.maxTokens,
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,
         max_output_tokens_sent:converted.chat.max_completion_tokens??converted.chat.max_tokens,
         routing_reason:bound?"conversation_model":target.model==="gemini-4-carbon"&&target.effort==="low"?"background_default":"background_available"});
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
-      const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true},
+      const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true,
+        ...(stream&&copilotStreamIdleMs>streamIdleTimeoutMs?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},
         ...(compacting?{}:{onBodySent:releaseInput}),
         onUpstreamStart:()=>bindAndDispatch("github",profile,()=>{
           abort.signal.throwIfAborted();
@@ -915,7 +924,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         try{continued?.rejectionDelivered?.();}catch{/* The recorded refusal remains available to a retry. */}
         return;
       }
-      abort.setTimeout(stream?streamIdleTimeoutMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
+      abort.setTimeout(stream?copilotStreamIdleMs:upstreamTimeoutMs,stream?"stream_idle_timeout":"upstream_timeout");
       if(reconnectKey)recordDeliveryLoss=()=>continued?.deliveryLost?.();
       if(!stream){
         const data=JSON.parse(await readBoundedResponseText(upstream,{maxBytes:MAX_REPLY,signal:abort.signal,label:"Copilot response"}));
@@ -992,7 +1001,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         onChunk:()=>{
           if(!receivedBytes){receivedBytes=true;markAntigravityProgress("upstream_first_bytes");}
           markUpstreamActivity();
-        },onProgress:()=>abort.setTimeout(streamIdleTimeoutMs,"stream_idle_timeout"),
+        },onProgress:()=>abort.setTimeout(copilotStreamIdleMs,"stream_idle_timeout"),
         ...(chatGateway?{onFinish:value=>{chatFinish=value;},onFrame:value=>{
           chatId ||= typeof value.id==="string"?value.id:undefined;
           if(usageEvent&&value.usage&&value.choices?.length===0)return;
@@ -1053,7 +1062,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             const calls=emittedCalls||[];
             finishContinuation(calls,opaque,false);
             outcome=candidate.finishReason==="STOP"?"completed":"incomplete";
-            if(commitBinding)await confirmBinding(streamIdleTimeoutMs);
+            if(commitBinding)await confirmBinding(copilotStreamIdleMs);
             const id=chatId??"chatcmpl-"+randomUUID();
             let tail=text.finish();
             if(chatFinish==="stop"&&compacting)tail+=saveChatCheckpoint(summaryText+tail)+(checkpoint?.pending?savePendingCheckpoint():"");
@@ -1088,7 +1097,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             throw httpError("Antigravity client disconnected",499);
           outcome=candidate.finishReason==="STOP"?"completed":"incomplete";
         }
-        if(candidate?.finishReason&&commitBinding)await confirmBinding(streamIdleTimeoutMs);
+        if(candidate?.finishReason&&commitBinding)await confirmBinding(copilotStreamIdleMs);
         markToolActivity(chunk,"gemini");
         if(!await emit(chunk))throw httpError("Antigravity client disconnected",499);
         if(candidate?.finishReason)recordTerminal(outcome,geminiTerminalDetails(candidate.finishReason));
@@ -1106,7 +1115,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const terminal=gatewayTerminal.response.candidates[0].finishReason;
         outcome=terminal==="STOP"?"completed":"incomplete";
         if(!continued&&scope&&outcome==="completed"&&!abort.signal.aborted)opaqueReasoning.remember(scope,emittedCalls,opaque);
-        if(commitBinding)await confirmBinding(streamIdleTimeoutMs);
+        if(commitBinding)await confirmBinding(copilotStreamIdleMs);
         markFirstOutput("delta");
         for(const chunk of [...gatewayToolChunks,gatewayTerminal]){
           markToolActivity(chunk,"gemini");

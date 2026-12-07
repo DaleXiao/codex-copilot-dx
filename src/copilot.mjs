@@ -167,6 +167,7 @@ export async function fetchCopilotUpstream(
     onBodySent,
     requireUnsent = false,
     observeStream = false,
+    windowsRequestTimeoutMs,
   } = {},
 ) {
   const retryCount = parseUpstreamRetries(retries);
@@ -200,7 +201,7 @@ export async function fetchCopilotUpstream(
         if (Number.isSafeInteger(bytes) && bytes > 0) report("chunk", bytes);
         report("sent");
       });
-      const resp = await (managedNetwork ? transport(url, { ...init, onBodySent: reportBodySent })
+      const resp = await (managedNetwork ? transport(url, { ...init, onBodySent: reportBodySent }, { windowsRequestTimeoutMs })
         : report ? fetchWithBodyWriteTiming(url, init, report) : transport(url, init));
       debugLog(`upstream ${method} ${target} status=${resp.status} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
       if (attempt < retryCount && isRetryableUpstreamStatus(resp.status, method)) {

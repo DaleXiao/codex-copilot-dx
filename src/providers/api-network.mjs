@@ -11,7 +11,7 @@ import { apiTargetAllowed } from "../api-target.mjs";
 import { proveUpstreamNotSent } from "../source-transport.mjs";
 
 export async function createApiNetwork({ targets, geminiModelsUrl, env = process.env, platform = process.platform, signal,
-  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000 } = {}) {
+  requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000, windowsRequestTimeoutMs = 120_000 } = {}) {
   const urls = new Set(targets.map(raw => new URL(apiUrl(raw)).href));if (!urls.size || urls.size > 8) throw accessError("ccdx_api_url_invalid");
   const first = new URL([...urls][0]);
   if (geminiModelsUrl && !urls.has(new URL(apiUrl(geminiModelsUrl)).href)) throw accessError("ccdx_api_url_invalid");
@@ -25,7 +25,7 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
   let worker;
   if (platform === "win32" && !networkProxyFor(first, plan) && !bypassNetworkProxy(first.hostname, first.port || 443, plan)) {
       const start = startWindowsNetwork || (await import("../windows-http-network.mjs")).startWindowsHttpNetwork;
-      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs: 120000 });
+      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs: windowsRequestTimeoutMs });
       requestImpl = worker.requestImpl;
   }
   const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;

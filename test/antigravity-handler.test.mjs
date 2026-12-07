@@ -2108,6 +2108,41 @@ test("Neon xhigh resets the stream idle timer for reasoning progress and expires
   }
 });
 
+test("only the default Neon gateway stream with enabled tools gets extra idle headroom", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const neon = { ...catalog.data[0], id: "gemini-4-neon" };
+  for (const [id, tools, streamIdleTimeoutConfigured, survives] of [
+    ["gemini-4-neon", true, false, true],
+    ["gemini-4-neon", true, true, false],
+    ["gemini-4-neon", false, false, false],
+    ["gemini-4-carbon", true, false, false],
+  ]) {
+    let source, signal;
+    const { handler } = fixture({ models: () => ({ data: [neon, catalog.data[0]] }), streamIdleTimeoutMs: 120_000,
+      streamIdleTimeoutConfigured, client: { async chatCompletions(_body, options) {
+        await options.onUpstreamStart();
+        assert.equal(options.retryOptions.windowsRequestTimeoutMs, survives ? 300_000 : undefined);
+        signal = options.signal;
+        return new Response(new ReadableStream({ start(controller) {
+          source = controller;
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        } }), { headers: { "content-type": "text/event-stream" } });
+      } } });
+    const request = { contents: [{ role: "user", parts: [{ text: "fixture" }] }],
+      ...(tools ? { tools: [{ functionDeclarations: [{ name: "lookup" }] }] } : {}) };
+    const gateway = { model: "ccdx-copilot-" + id + "-high", launch: {}, method: "streamGenerateContent" };
+    const call = invoke(handler, request, { gateway });
+    await bounded(new Promise(resolve => call.res.once("headers-flushed", resolve)));
+    t.mock.timers.tick(120_001);
+    assert.equal(signal.aborted, !survives);
+    if (survives) {
+      source.enqueue(Buffer.from('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-call","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'));
+      source.close();
+      assert.match((await call.done).text, /"functionCall":/);
+    } else assert.doesNotMatch((await call.done).text, /"finishReason":"STOP"/);
+  }
+});
+
 test("upstream rate rejection stays an HTTP 429 even after a long wait for headers", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dispatched=Promise.withResolvers(), source=Promise.withResolvers();
@@ -2262,14 +2297,17 @@ test("detached Chat tool-only and GenAI thought-only terminals require a recipie
   }
 });
 
-test("standalone GenAI gateway resumes an interrupted legacy conversation on a new authored turn without WebUI confirmation", async t => {
+for (const model of ["gemini-4-carbon", "gemini-4-neon"])
+test(`standalone GenAI gateway resumes a new authored turn on ${model} without WebUI confirmation`, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-genai-legacy-resume-"));
   const store = createAntigravityContinuationStore({ home, env: {} });
   t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
   const owner = "owner", sessionId = "legacy-genai-session";
+  const alias = "ccdx-copilot-" + model + "-high";
   store.conversation(owner, alias, ["session:" + sessionId]);
   const sent = [];
   const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: model }] }),
     continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
     guardSource: () => "profile", resolveCopilotConversationModel: () => alias,
     client: { async chatCompletions(value, options) {
@@ -2338,7 +2376,11 @@ test("standalone GenAI gateway resumes an interrupted legacy conversation on a n
   assert.equal(resumed.status, 200, resumed.text);
   assert.match(resumed.text, /recovered cleanly/);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].tools, undefined);
+  if (model === "gemini-4-neon") {
+    assert.equal(sent[1].tools?.[0].function.name, "lookup");
+    assert.equal(sent[1].tool_choice, "none");
+    assert.match(sent[1].messages.findLast(message => message.role === "system").content, /no tools are available/);
+  } else assert.equal(sent[1].tools, undefined);
 
   // Subsequent turn restores normal tools.
   const next = await call([...repackaged, user("The generation failed. Try again."), multimodalNewTurn, reply("recovered cleanly"), framed("run tools now", "14:46")]);

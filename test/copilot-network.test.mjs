@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import net from "node:net";
 import { createCopilotNetwork } from "../src/copilot-network.mjs";
 import { createApiNetwork } from "../src/providers/api-network.mjs";
@@ -26,6 +27,20 @@ test("rechecking the same proxy route reuses its Copilot connection pool", async
   assert.equal(retires, 1);
 });
 
+test("Windows Copilot pools keep an extended request deadline separate from the default", async () => {
+  const timeouts = [];
+  const fetch = createCopilotNetwork({ platform: "win32", now: () => 0, env: {}, create: async options => {
+    timeouts.push(options.windowsRequestTimeoutMs);
+    return { healthy: () => true, fetch: async () => Response.json({}), retire() {} };
+  } });
+  const url = "https://example.test/chat/completions";
+  await fetch(url, {});
+  await fetch(url, {}, { windowsRequestTimeoutMs: 300_000 });
+  await fetch(url, {});
+  await fetch(url, {}, { windowsRequestTimeoutMs: 300_000 });
+  assert.deepEqual(timeouts, [undefined, 300_000]);
+});
+
 test("the HTTP dispatcher requires positive local evidence before repeating a Copilot POST", async () => {
   const method = { method: "POST", body: "synthetic input" };
   let calls = 0;
@@ -43,6 +58,22 @@ test("the HTTP dispatcher requires positive local evidence before repeating a Co
   });
   assert.equal(response.status, 200);
   assert.equal(calls, 2);
+});
+
+test("a Copilot POST received before a pre-header reset is never dispatched again", async t => {
+  const received = [];
+  const server = http.createServer(async request => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received.push(Buffer.concat(chunks).toString());
+    request.socket.destroy();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/chat/completions`;
+  await assert.rejects(() => fetchCopilotUpstream(url, { method: "POST", body: "fixture", signal: AbortSignal.timeout(2000) },
+    { requireUnsent: true, retries: 2, retryDelayMs: 1 }), error => !upstreamProvenNotSent(error));
+  assert.deepEqual(received, ["fixture"]);
 });
 
 test("a real CONNECT timeout retains evidence that Copilot inference was never sent", async t => {

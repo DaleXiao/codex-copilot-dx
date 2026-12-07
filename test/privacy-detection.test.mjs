@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPrivacyDetection } from "../src/privacy-detection.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createPrivacyDetection, splitPrivacyPieces } from "../src/privacy-detection.mjs";
 import { validatePrivacyFindings } from "../src/privacy-findings.mjs";
 import { privacyFailure } from "../src/privacy-model.mjs";
 const tick = () => new Promise(setImmediate);
@@ -94,4 +97,87 @@ test("fully cached checks do not submit or attach a waiting listener, but still 
   const original=controller.signal.addEventListener.bind(controller.signal);controller.signal.addEventListener=(...args)=>{listeners++;return original(...args);};
   assert.deepEqual(await detection.find(["hot text"],{signal:controller.signal}),[[]]);assert.equal(listeners,0);assert.equal(calls,1);
   const canceled=detection.find(["hot text"],{signal:controller.signal});controller.abort(Error("caller canceled"));await assert.rejects(canceled,/caller canceled/);
+});
+
+test("oversized texts split into line-aligned overlapping UTF-8 pieces, merge spans, and reuse partial progress", async t => {
+  const lines = Array.from({ length: 1800 }, (_, i) => `line-${String(i).padStart(4, "0")} 中文😀 payload ${"x".repeat(45)}\n`);
+  const secretMarker = "PRIVATE_BOUNDARY_TOKEN";
+  lines[720] = `line-0720 中文😀 ${secretMarker} tail\n`;
+  const fullText = lines.join("");
+  const pieces = splitPrivacyPieces(fullText);
+  assert.ok(pieces && pieces.length >= 3);
+  const fullBuf = Buffer.from(fullText, "utf8");
+  const expectedStart = fullBuf.indexOf(Buffer.from(secretMarker, "utf8"));
+  const expectedEnd = expectedStart + Buffer.byteLength(secretMarker);
+
+  const calls = [];
+  const detection = createPrivacyDetection({
+    find: async texts => {
+      calls.push(...texts);
+      return texts.map(piece => {
+        const buf = Buffer.from(piece, "utf8");
+        const idx = buf.indexOf(Buffer.from(secretMarker, "utf8"));
+        return idx >= 0 ? [{ start: idx, end: idx + Buffer.byteLength(secretMarker), label: "common_secret", score: 0.95 }] : [];
+      });
+    },
+  });
+  t.after(() => detection.close());
+
+  const [found] = await detection.find([fullText]);
+  assert.deepEqual(found, [{ start: expectedStart, end: expectedEnd, label: "common_secret", score: 0.95 }]);
+  const firstRunCalls = calls.length;
+
+  // A trimmed retry (like context summarization dropping tail lines) reuses
+  // every unchanged leading piece instead of rescanning from scratch.
+  const trimmed = lines.slice(0, 1200).join("");
+  const [trimmedFound] = await detection.find([trimmed]);
+  assert.deepEqual(trimmedFound, [{ start: expectedStart, end: expectedEnd, label: "common_secret", score: 0.95 }]);
+  assert.ok(calls.length - firstRunCalls < splitPrivacyPieces(trimmed).length, "unchanged leading pieces must hit piece cache");
+});
+
+test("disk-persisted detection cache survives restarts without storing plaintext", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-disk-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cacheFile = path.join(dir, "detection-cache.json");
+  const sample = "secret-holder-plaintext-never-saved";
+  let calls = 0;
+
+  const first = createPrivacyDetection({
+    find: async texts => {
+      calls++;
+      return texts.map(() => [{ start: 0, end: 6, label: "common_secret", score: 0.92 }]);
+    },
+  }, { cacheFile, cacheSaveDelayMs: 10 });
+  const [res1] = await first.find([sample]);
+  assert.equal(res1.length, 1);
+  first.close();
+
+  const onDisk = fs.readFileSync(cacheFile, "utf8");
+  assert.equal(onDisk.includes(sample), false, "disk cache must never persist plaintext");
+
+  const second = createPrivacyDetection({
+    find: async () => { calls++;return [[]]; },
+  }, { cacheFile });
+  t.after(() => second.close());
+  const [res2] = await second.find([sample]);
+  assert.deepEqual(res2, res1);
+  assert.equal(calls, 1, "restarted detector must hit persisted disk cache");
+});
+
+test("keepRunningOnAbort preserves an active native batch on wait timeout while explicit cancel aborts it", async t => {
+  const calls = [];
+  const detection = createPrivacyDetection({
+    find: (texts, options) => new Promise(resolve => calls.push({ texts, options, resolve })),
+  });
+  t.after(() => detection.close());
+
+  const timeoutAbort = new AbortController();
+  const timed = detection.find(["slow batch"], { signal: timeoutAbort.signal, keepRunningOnAbort: () => true });
+  timeoutAbort.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(timed, { code: "ccdx_privacy_check_timeout" });
+  assert.equal(calls[0].options.workSignal.aborted, false, "timeout should let the in-flight batch finish and warm cache");
+  calls[0].resolve([[]]);
+  await tick();
+  assert.deepEqual(await detection.find(["slow batch"]), [[]]);
+  assert.equal(calls.length, 1);
 });

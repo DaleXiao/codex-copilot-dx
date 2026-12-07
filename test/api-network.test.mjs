@@ -35,10 +35,12 @@ test("Mac proxy exceptions keep the previous short-CIDR fix and unsupported PAC 
 });
 test("Windows system-proxy API transport keeps its existing worker and request contract", async t => {
   const calls = [];let workerOptions, closes = 0;
-  const network = await createApiNetwork({ targets: ["https://api.test/v1/messages"], env: {}, platform: "win32", startWindowsNetwork: async options => {
+  const network = await createApiNetwork({ targets: ["https://api.test/v1/messages"], env: { CCDX_ANTIGRAVITY_COPILOT_TIMEOUT_MS: "720000" }, platform: "win32", startWindowsNetwork: async options => {
     workerOptions = options;return { requestImpl: transport(calls), healthy: () => true, close() { closes++; } };
   } });t.after(() => network.close());
   assert.equal(workerOptions.target, "api");
+  assert.equal(workerOptions.timeoutMs, 720_000);
+  assert.equal(await network.routeUnchanged(), true);
   assert.equal((await (await network.fetch("https://api.test/v1/messages", { method: "POST", body: "{}" })).json()).ok, true);
   assert.equal(calls[0].agent, undefined);
   network.close();assert.equal(closes, 1);

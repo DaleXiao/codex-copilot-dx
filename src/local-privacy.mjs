@@ -5,16 +5,20 @@ import { readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
-import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
+import { createPrivacyModel, privacyFailure, privacyPaths, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
-import { markRequestObservation } from "./stream-performance.mjs";
+import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
+
+const ANTIGRAVITY_PRIVACY_WAIT_BUDGET_MS = 45000;
 
 export function createLocalPrivacy(options = {}) {
   const changes = createChangeSignal(), secret = randomBytes(32), responses = new WeakMap(), policies = new WeakMap();
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
   const rules = createPrivacyRuleCache();
-  const detection = createPrivacyDetection(model, options);
+  const cacheFile = options.persistCache === false ? null
+    : (options.cacheFile ?? path.join(privacyPaths(options).root, `detection-cache-${PRIVACY_MODEL_REVISION.slice(0, 12)}.json`));
+  const detection = createPrivacyDetection(model, { ...options, cacheFile });
   let generation = 0, pending = null, disposed = false, lastResponse = null;
   let keyLoaded = false, actionError = null, lastCheck = null;
   const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false };
@@ -53,11 +57,13 @@ export function createLocalPrivacy(options = {}) {
     });changes.changed();
   }
   const find = (texts, options) => detection.find(texts, options);
-  async function prepare(body, { protocol, client, signal, res, policy, onSession } = {}) {
+  async function prepare(body, { protocol, client, signal, res, policy, onSession, maxWaitBudgetMs } = {}) {
     const saved = policy || settings();if (!saved.enabled) return body;
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
+    markRequestPhase("privacy");
     const start = performance.now();
+    const largeBudget = maxWaitBudgetMs ?? (client === "gemini" ? ANTIGRAVITY_PRIVACY_WAIT_BUDGET_MS : 60000);
     let deadline, session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
     const arm = () => {
       clearTimeout(timer);timer = setTimeout(() => deadline.abort(privacyFailure("check_timeout", "waiting")), Math.max(1, budget - (performance.now() - start)));
@@ -65,7 +71,7 @@ export function createLocalPrivacy(options = {}) {
     };
     const onPlan = plan => {
       const previous = budget;
-      if (options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = 60000;
+      if (options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = largeBudget;
       if ((budget !== previous && timer) || (!timer && (plan.texts > 0 || plan.pending_windows > 0))) arm();
       markRequestObservation({ ...(Number.isSafeInteger(plan.pending_bytes) ? { privacy_pending_bytes: plan.pending_bytes, privacy_new_bytes: plan.new_bytes } : {}),
         ...(Number.isSafeInteger(plan.pending_windows) ? { privacy_pending_windows: plan.pending_windows } : {}), privacy_wait_budget_ms: budget });
@@ -74,6 +80,7 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
+        keepRunningOnAbort: () => Boolean(deadline?.signal.aborted && !signal?.aborted),
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },

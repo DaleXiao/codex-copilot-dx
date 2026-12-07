@@ -430,6 +430,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             if(nativeKey)handoff.dispatched();
             counts.custom_generation++;abort.setTimeout(upstreamTimeoutMs,"upstream_timeout");
           })});
+        phase="privacy";
         session=privacy?.prepareSession?await privacy.prepareSession(original,{protocol:"gemini",client:"gemini",signal:abort.signal}):passthrough(original);
         phase="upstream";
         if(nativeKey&&!handoff.start(gateway.launch,nativeKey,{...nativeFlight,turn:nativeTurn?.turn}))
@@ -845,6 +846,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,
         max_output_tokens_sent:converted.chat.max_completion_tokens??converted.chat.max_tokens,
         routing_reason:bound?"conversation_model":target.model==="gemini-4-carbon"&&target.effort==="low"?"background_default":"background_available"});
+      phase="privacy";
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
       const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true},

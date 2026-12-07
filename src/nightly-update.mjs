@@ -60,23 +60,52 @@ export async function verifyNightlyRuntime(target, version, { signal, brokerRequ
 export function nightlyRuntimeRoot({home=os.homedir()}={}) { return path.join(home,'.local/share/codex-copilot-dx/runtime'); }
 
 const RUNTIME_LEASE = '.ccdx-runtime-owner.json';
+const RUNTIME_RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
 
 function processPresent(pid) {
   try { process.kill(pid, 0);return true; }
   catch (error) { return error.code !== 'ESRCH'; }
 }
 
-async function pruneNightlyRuntimes(root) {
+function removeRuntimeDirectorySync(directory) {
+  try {
+    // Delete payload entries before the lease file so a Windows file lock
+    // cannot leave an unowned directory behind without its lease metadata.
+    for (const entry of fs.readdirSync(directory)) {
+      if (entry === RUNTIME_LEASE) continue;
+      fs.rmSync(path.join(directory, entry), RUNTIME_RM_OPTIONS);
+    }
+    fs.rmSync(directory, RUNTIME_RM_OPTIONS);
+  } catch { /* Retain lease so pruneNightlyRuntimes can retry after locks clear. */ }
+}
+
+async function removeRuntimeDirectory(directory) {
+  for (const entry of await fs.promises.readdir(directory)) {
+    if (entry === RUNTIME_LEASE) continue;
+    await fs.promises.rm(path.join(directory, entry), RUNTIME_RM_OPTIONS);
+  }
+  await fs.promises.rm(directory, RUNTIME_RM_OPTIONS);
+}
+
+export async function pruneNightlyRuntimes(root, { now = Date.now } = {}) {
   for (const entry of await fs.promises.readdir(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
     try {
-      const stat = await fs.promises.lstat(file);
-      if (!stat.isFile() || Date.now() - stat.mtimeMs < 300_000) continue;
+      let stat;
+      try { stat = await fs.promises.lstat(file); }
+      catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+        const dirStat = await fs.promises.lstat(directory);
+        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= 300_000)
+          await removeRuntimeDirectory(directory);
+        continue;
+      }
+      if (!stat.isFile() || now() - stat.mtimeMs < 300_000) continue;
       const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 512 }));
       const pids = [lease.owner, ...(lease.worker === undefined ? [] : [lease.worker])];
       if (pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && !processPresent(pid)))
-        await fs.promises.rm(directory, { recursive: true, force: true });
+        await removeRuntimeDirectory(directory);
     } catch { /* Unowned or concurrently removed runtime. */ }
   }
 }
@@ -85,7 +114,7 @@ function ownNightlyRuntime(root, prefix) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const directory = fs.mkdtempSync(path.join(root, prefix));
   const file = path.join(directory, RUNTIME_LEASE), owner = process.pid;
-  const cleanup = () => fs.rmSync(directory, { recursive: true, force: true });
+  const cleanup = () => removeRuntimeDirectorySync(directory);
   try { fs.writeFileSync(file, JSON.stringify({ owner }), { mode: 0o600, flag: 'wx' }); }
   catch (error) { cleanup();throw error; }
   return { directory, cleanup, setWorker(worker) {

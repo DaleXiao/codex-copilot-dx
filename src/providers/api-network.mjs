@@ -9,6 +9,9 @@ import { privateHelperEnvironment } from "../private-helper-environment.mjs";
 import { transportErrorDetails } from "../operation-error.mjs";
 import { apiTargetAllowed } from "../api-target.mjs";
 import { proveUpstreamNotSent } from "../source-transport.mjs";
+import { loadRuntimeConfig } from "../runtime-config.mjs";
+
+const WINDOWS_WORKER_MIN_TIMEOUT_MS = 600_000;
 
 export async function createApiNetwork({ targets, geminiModelsUrl, env = process.env, platform = process.platform, signal,
   requestImpl = https.request, exec = promisify(execFile), startWindowsNetwork, connectTimeoutMs = 30_000 } = {}) {
@@ -21,19 +24,30 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
     const { stdout } = await exec("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal: routeSignal });
     return resolveNetworkRoute({ env, systemProxy: stdout, checkApi: false });
   }
+  const usesWindowsWorker = routePlan => platform === "win32" && !networkProxyFor(first, routePlan) && !bypassNetworkProxy(first.hostname, first.port || 443, routePlan);
   const plan = await readRoute(signal);
   let worker;
-  if (platform === "win32" && !networkProxyFor(first, plan) && !bypassNetworkProxy(first.hostname, first.port || 443, plan)) {
+  if (usesWindowsWorker(plan)) {
       const start = startWindowsNetwork || (await import("../windows-http-network.mjs")).startWindowsHttpNetwork;
-      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs: 120000 });
+      const runtime = loadRuntimeConfig(env);
+      const timeoutMs = Math.max(
+        WINDOWS_WORKER_MIN_TIMEOUT_MS,
+        runtime.upstreamTimeoutMs,
+        runtime.streamHandshakeTimeoutMs,
+        runtime.streamIdleTimeoutMs,
+        runtime.antigravityCopilotTimeoutMs || 0,
+      );
+      worker = await start({ target: "api", apiTargets: [...urls], geminiModelsUrl, env: privateHelperEnvironment(env), signal, timeoutMs });
       requestImpl = worker.requestImpl;
   }
   const agent = worker ? undefined : createProxyAgent(plan, { timeoutMs: connectTimeoutMs, freeSocketTimeoutMs: 60_000 });let closed = false, broken = false, retiring = false, active = 0, finishRetiring;
   const close = () => { if (closed) return;closed = true;agent?.destroy();worker?.close();finishRetiring?.(); };
   return {
     healthy: () => !closed && !broken && !retiring && (!worker || worker.healthy()),
-    routeUnchanged: worker ? undefined : async ({ signal } = {}) =>
-      JSON.stringify(plan) === JSON.stringify(await readRoute(signal)),
+    routeUnchanged: async ({ signal } = {}) => {
+      const next = await readRoute(signal);
+      return JSON.stringify(plan) === JSON.stringify(next) && Boolean(worker) === usesWindowsWorker(next);
+    },
     fetch(raw, init = {}) {
       return new Promise((resolve, reject) => {
         let url;try { url = new URL(raw); } catch { reject(accessError("ccdx_api_url_invalid"));return; }

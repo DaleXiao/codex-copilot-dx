@@ -233,3 +233,29 @@ test("a fresh request sees external privacy policy edits, replacements and inval
   assert.equal(next(), fn);
   fs.unlinkSync(f.file);assert.equal(next(), fn);
 });
+
+test("Antigravity gemini privacy waits cap below 60s, report privacy phase, and keep the active batch warming on timeout", async t => {
+  const jobs = [];
+  const f = fixture(t, { find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })) });
+  await enable(f);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const tracker = metrics.begin("antigravity", { requestId: "ag-privacy-budget" });
+  const large = Array.from({ length: 480 }, (_, i) => `line ${i} ordinary conversation payload for gemini summarization.\n`).join("");
+  const pending = runWithRequestContext({ streamPerformance: tracker }, () =>
+    f.privacy.prepareSession({ messages: [{ role: "user", content: large }] }, { protocol: "chat", client: "gemini" }),
+  );
+  await waitForJobs(jobs, 1);
+
+  assert.equal(metrics.snapshot().active_requests[0]?.phase, "privacy");
+  const rejected = assert.rejects(pending, error => error.code === "ccdx_privacy_check_timeout" && error.retryAfter === 5);
+  t.mock.timers.tick(45001);
+  await rejected;
+
+  assert.equal(f.privacy.snapshot().last_check.wait_budget_ms, 45000);
+  assert.equal(f.privacy.snapshot().last_check.continuing, true);
+  assert.equal(jobs[0].options.workSignal.aborted, false, "wait-budget timeout must keep active native batch warming");
+  jobs[0].resolve([[]]);
+  tracker.finish({ statusCode: 503, failed: true });
+});

@@ -482,9 +482,10 @@ export function createAdapterHandler(options = {}) {
       const onFinish = () => finishRequest({ statusCode: target.statusCode });
       const onClose = () => {
         if (target !== res && target.statusCode === undefined) return;
+        const aborted = !target.writableFinished && !target.writableEnded;
         finishRequest({
-          statusCode: target.statusCode,
-          aborted: !target.writableFinished && !target.writableEnded,
+          statusCode: aborted && target.headersSent === false ? 0 : target.statusCode,
+          aborted,
         });
       };
       target.once("finish", onFinish);

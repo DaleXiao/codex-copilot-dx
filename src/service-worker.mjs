@@ -70,7 +70,9 @@ export async function createServiceWorker({ processObj = process } = {}) {
       else if (message.action === 'import') { if (!warming) throw new Error('service_busy');await handlers.importState(message.value);value = handlers.inspect(); }
       else if (message.action === 'promote') { if (!warming) throw new Error('service_busy');await handlers.promote();warming = false;value = handlers.inspect(); }
       else if (message.action === 'quiesce') {
-        if (handlers.inspect().busy) throw new Error('service_busy');
+        const current = handlers.inspect();
+        if (current.antigravity_gateway_active) throw new Error('antigravity_gateway_active');
+        if (current.busy) throw new Error('service_busy');
         draining = true;
         try {
           const state = await handlers.exportState();
@@ -83,7 +85,7 @@ export async function createServiceWorker({ processObj = process } = {}) {
       } else throw new Error('unknown_action');
       processObj.send({ type: 'ccdx:reply', id: message.id, value });
     } catch (error) {
-      const code = ['service_busy', 'state_too_large', 'unknown_action'].includes(error.message) ? error.message : 'handoff_unavailable';
+      const code = ['service_busy', 'antigravity_gateway_active', 'state_too_large', 'unknown_action'].includes(error.message) ? error.message : 'handoff_unavailable';
       processObj.send({ type: 'ccdx:reply', id: message.id, error: code });
     }
   });

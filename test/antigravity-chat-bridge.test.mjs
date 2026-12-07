@@ -351,3 +351,57 @@ test("thinking-only success is not reported as a completed answer", async () => 
   assert.throws(() => chatToAntigravity({ choices: [{ finish_reason: "stop", message: { reasoning_content: "thinking" } }],
     usage: { completion_tokens: 9, reasoning_tokens: 8 } }, new Map()), diagnostic);
 });
+
+test("schemaForChat supports boolean sub-schemas, array types, tuple items, nullable, and union object roots", () => {
+  const request = {
+    contents: [{ role: "user", parts: [{ text: "fixture" }] }],
+    tools: [{
+      functionDeclarations: [
+        {
+          name: "union_tool",
+          parameters: {
+            type: "OBJECT",
+            required: ["id"],
+            anyOf: [
+              { properties: { id: { type: "STRING" } }, additionalProperties: false },
+              { properties: { id: { type: "INTEGER" } }, additionalProperties: true },
+            ],
+          },
+        },
+        {
+          name: "rich_schema",
+          parameters: {
+            type: "OBJECT",
+            additionalProperties: false,
+            properties: {
+              tag: { type: ["STRING", "NULL"] },
+              pair: { type: "ARRAY", items: [{ type: "STRING" }, { type: "INTEGER" }] },
+              label: { type: "STRING", enum: ["a", "b"], nullable: true },
+              nonNull: { type: "NUMBER", nullable: false },
+              either: { anyOf: [true, { type: "STRING" }], nullable: true },
+              refField: { description: "ref", $ref: "#/$defs/Item", nullable: true },
+              dep: { type: "OBJECT", properties: { a: { type: "STRING" } }, dependencies: { a: ["b"], b: { type: "OBJECT", properties: { c: { type: "BOOLEAN" } } } } },
+            },
+          },
+        },
+      ],
+    }],
+  };
+  const { chat } = antigravityToChat(request, { model: "gemini-4-carbon", effort: "high" });
+  const unionParams = chat.tools[0].function.parameters;
+  assert.equal(Object.hasOwn(unionParams, "properties"), false);
+  assert.equal(unionParams.type, "object");
+  assert.deepEqual(unionParams.required, ["id"]);
+  assert.equal(unionParams.anyOf[0].additionalProperties, false);
+  assert.equal(unionParams.anyOf[1].additionalProperties, true);
+
+  const richParams = chat.tools[1].function.parameters;
+  assert.equal(richParams.additionalProperties, false);
+  assert.deepEqual(richParams.properties.tag, { type: ["string", "null"] });
+  assert.deepEqual(richParams.properties.pair, { type: "array", items: [{ type: "string" }, { type: "integer" }] });
+  assert.deepEqual(richParams.properties.label, { type: ["string", "null"], enum: ["a", "b", null] });
+  assert.deepEqual(richParams.properties.nonNull, { type: "number" });
+  assert.deepEqual(richParams.properties.either, { anyOf: [true, { type: "string" }, { type: "null" }] });
+  assert.deepEqual(richParams.properties.refField, { description: "ref", anyOf: [{ $ref: "#/$defs/Item" }, { type: "null" }] });
+  assert.deepEqual(richParams.properties.dep.dependencies, { a: ["b"], b: { type: "object", properties: { c: { type: "boolean" } } } });
+});

@@ -546,8 +546,9 @@ export function createAntigravityContinuation(store) {
     const checkpointResume = Boolean(!inspectOnly && checkpointInput.marker && checkpointInput.marker === savedCheckpoint?.marker);
     const newUserInput = Boolean(!inspectOnly && !checkpointResume && waiting && isAntigravityUserInput(contents[through]));
     const savedBoundary = waiting && positions(0, waiting.value.checkpoint, waiting.value)?.through;
+    const noToolIssued = Boolean(waiting?.value.canonical && !continuingLegacy && !waiting.value.legacyRecovery && !waiting.value.ids?.length);
     const authoredRecovery = codeAssist && (manualRecovery || canRecover) && waiting.value.canonical
-      && (continuingLegacy && waiting.value.legacyRecovery || waiting.value.generationFailed) && !waiting.value.ids?.length;
+      && (continuingLegacy && waiting.value.legacyRecovery || waiting.value.generationFailed || noToolIssued) && !waiting.value.ids?.length;
     let confirmedCut;
     if (authoredRecovery && savedBoundary === undefined && manualRecovery && !waiting.value.recoveryFingerprint) {
       const cut = rewrites.find(row => row.id === waiting.id)?.value;
@@ -564,6 +565,8 @@ export function createAntigravityContinuation(store) {
     // Require a distinct App user message after the recorded checkpoint.
     const newRecoveryInput = previousRecoveryInput && recoveryInput && recoveryInput.position >= priorInputAt
       && recoveryInput.key !== previousRecoveryInput.key;
+    const framedNewTurn = Boolean(recoveryInput && savedBoundary !== undefined && recoveryInput.position >= savedBoundary
+      && (!previousRecoveryInput || recoveryInput.key !== previousRecoveryInput.key));
     if (continuingLegacy && unconfirmed && !(savedBoundary !== undefined && newRecoveryInput)) {
       if (savedBoundary !== undefined && previousRecoveryInput) {
         throw waiting.value.generationFailed ? previousGenerationFailure(waiting)
@@ -573,7 +576,8 @@ export function createAntigravityContinuation(store) {
     }
     if (waiting?.value.generationFailed && previousRecoveryInput && !newRecoveryInput)
       throw previousGenerationFailure(waiting);
-    if (manualRecovery && previousRecoveryInput && !newRecoveryInput) throw withPriorRequest(newMessageRequired(), waiting);
+    if ((manualRecovery || canRecover && noToolIssued) && previousRecoveryInput && !newRecoveryInput)
+      throw withPriorRequest(newMessageRequired(), waiting);
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
     if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
       const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null
@@ -634,11 +638,12 @@ export function createAntigravityContinuation(store) {
         }
         const cut = recoveryCut(from);
         if (coalesced) cut.coalesced = true;
-        // Explicit generation failures have no new tool calls. A verified
+        // Explicit generation failures and canonical non-legacy interruptions
+        // without issued tool calls never sent a tool to Antigravity. A verified
         // coalesced legacy cut also proves the previous attempt was text-only.
-        const normalTools = (waiting.value.generationFailed || legacyTextOnly) && savedBoundary !== undefined
+        const normalTools = (waiting.value.generationFailed || legacyTextOnly || noToolIssued) && savedBoundary !== undefined
           && !waiting.value.ids?.length && !keep && !batch
-          && (newRecoveryInput || allowUnframedRecoveryTools && !previousRecoveryInput);
+          && (newRecoveryInput || noToolIssued && framedNewTurn || allowUnframedRecoveryTools && !previousRecoveryInput);
         recovering = { id: waiting.id, cut, keep, normalTools, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
         value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
       }

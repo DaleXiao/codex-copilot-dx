@@ -212,3 +212,41 @@ test('manual update refreshes the idle baseline after requests finish during pre
   processObj.emit('SIGINT');
   assert.equal(await run, 0);
 });
+
+test('nightly scheduler and version transaction defer without pausing while Antigravity gateway is active', async () => {
+  let clock = localDate(), gatewayActive = true, checks = 0, applied = 0;
+  const phases = [], saved = [];
+  const scheduler = createNightlyScheduler({
+    enabled: () => true, now: () => clock, currentVersion: () => '1.6.4',
+    inspect: async () => ({ busy: false, antigravity_gateway_active: gatewayActive, activity: { active: 0, total: 0 } }),
+    lookup: async () => { checks++; return { version: '1.6.5', published_at: new Date(+clock - 90000000).toISOString() }; },
+    prepare: async () => ({ cleanup() {} }),
+    apply: async () => { applied++; },
+    status: value => phases.push(value.phase),
+    persist: value => saved.push(value),
+  });
+  await scheduler.tick();
+  for (let i = 0; i < 12; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
+  assert.equal(checks, 0);
+  assert.equal(applied, 0);
+  assert.equal(saved.length, 0);
+
+  gatewayActive = false;
+  for (let i = 0; i < 10; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
+  assert.equal(checks, 1);
+  assert.equal(applied, 1);
+  assert.equal(phases.at(-1), 'updated');
+  await scheduler.close();
+
+  const f = transactionFixture();
+  f.worker = {
+    ...f.worker,
+    call: async action => {
+      f.events.push('old:' + action);
+      return { ...f.baseline, antigravity_gateway_active: true };
+    },
+  };
+  await assert.rejects(switchServiceVersion(f), { message: 'antigravity_gateway_active' });
+  assert.equal(f.events.includes('old:stop'), false);
+  assert.equal(f.events.includes('install'), false);
+});

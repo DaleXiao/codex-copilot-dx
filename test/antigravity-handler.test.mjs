@@ -2403,3 +2403,165 @@ test(`standalone GenAI gateway resumes a new authored turn on ${model} without W
   assert.match(blocked.text, /old conversation recovery was interrupted/);
   assert.equal(sent.length, 1);
 });
+
+test("gemini-4-carbon normalizes union tool schemas on both GenAI and Chat gateways without altering non-Carbon models", async () => {
+  const unionSchema = {
+    type: "OBJECT",
+    required: ["id"],
+    anyOf: [
+      { properties: { id: { type: "STRING" } }, additionalProperties: false },
+      { properties: { id: { type: "INTEGER", nullable: true } }, additionalProperties: false },
+    ],
+  };
+  const chatUnionSchema = {
+    type: "object",
+    required: ["id"],
+    anyOf: [
+      { properties: { id: { type: "string" } }, additionalProperties: false },
+      { properties: { id: { type: ["integer", "null"] } }, additionalProperties: false },
+    ],
+  };
+  const sent = [];
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }, { ...catalog.data[0], id: "gemini-4-argon" }] }),
+    client: { async chatCompletions(value, options) { await options.onUpstreamStart(); sent.push(value); return sse("ok"); } },
+  });
+
+  // GenAI gateway + Carbon
+  const genaiRes = await invoke(handler, {
+    contents: [{ role: "user", parts: [{ text: "run tool" }] }],
+    tools: [{ functionDeclarations: [{ name: "write_report", parameters: unionSchema }] }],
+  }, { gateway: { launch: {}, method: "streamGenerateContent", model: "ccdx-copilot-gemini-4-carbon-high" } }).done;
+  assert.equal(genaiRes.status, 200, genaiRes.text);
+  const genaiParams = sent.at(-1).tools[0].function.parameters;
+  assert.equal(genaiParams.type, undefined);
+  assert.equal(genaiParams.required, undefined);
+  assert.equal(genaiParams.properties, undefined);
+  assert.deepEqual(genaiParams.anyOf, [
+    { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false },
+    { type: "object", required: ["id"], properties: { id: { type: ["integer", "null"] } }, additionalProperties: false },
+  ]);
+
+  // Chat gateway + Carbon
+  const chatRes = await invoke(handler, {
+    model: "ccdx-copilot-gemini-4-carbon-high",
+    stream: true,
+    messages: [{ role: "user", content: "run tool" }],
+    tools: [{ type: "function", function: { name: "write_report", parameters: chatUnionSchema } }],
+  }, { gateway: { launch: {}, method: "chat-completions" } }).done;
+  assert.equal(chatRes.status, 200, chatRes.text);
+  const chatParams = sent.at(-1).tools[0].function.parameters;
+  assert.equal(chatParams.type, undefined);
+  assert.equal(chatParams.required, undefined);
+  assert.deepEqual(chatParams.anyOf, [
+    { type: "object", required: ["id"], properties: { id: { type: "string" } }, additionalProperties: false },
+    { type: "object", required: ["id"], properties: { id: { type: ["integer", "null"] } }, additionalProperties: false },
+  ]);
+
+  // GenAI gateway + non-Carbon keeps top-level type/required undistributed
+  const argonRes = await invoke(handler, {
+    contents: [{ role: "user", parts: [{ text: "run tool" }] }],
+    tools: [{ functionDeclarations: [{ name: "write_report", parameters: unionSchema }] }],
+  }, { gateway: { launch: {}, method: "streamGenerateContent", model: "ccdx-copilot-gemini-4-argon-high" } }).done;
+  assert.equal(argonRes.status, 200, argonRes.text);
+  const argonParams = sent.at(-1).tools[0].function.parameters;
+  assert.equal(argonParams.type, "object");
+  assert.deepEqual(argonParams.required, ["id"]);
+});
+
+test("stream interruption recovery preserves tools when toolMayHaveRun is false on GenAI and Chat gateways, including post-tool turns", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-recovery-tools-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", alias = "ccdx-copilot-gemini-4-carbon-high";
+  const sent = [];
+  let mode = "tool";
+  const brokenStream = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+      controller.error(new Error("stream_idle_timeout"));
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
+    guardSource: () => "profile", resolveCopilotConversationModel: () => alias,
+    client: { async chatCompletions(value, options) {
+      await options.onUpstreamStart();
+      sent.push(value);
+      if (mode === "tool") {
+        return new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.md\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } });
+      }
+      if (mode === "break") return brokenStream();
+      return sse("done");
+    } },
+  });
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+
+  // 1) GenAI gateway: post-tool-result turn breaks mid-stream -> recovery keeps tools!
+  const genaiSession = "genai-tool-recovery";
+  const genaiGateway = { launch: {}, method: "streamGenerateContent", model: alias };
+  const genaiTools = [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }, { name: "write_to_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }];
+  const g1 = [{ role: "user", parts: [{ text: framed("inspect a.md", "14:00") }] }];
+  mode = "tool";
+  const g1Res = await invoke(handler, { sessionId: genaiSession, contents: g1, tools: genaiTools }, { gateway: genaiGateway }).done;
+  assert.equal(g1Res.status, 200, g1Res.text);
+  const g2 = [
+    ...g1,
+    { role: "model", parts: [{ functionCall: { id: "call-1", name: "read_file", args: { path: "a.md" } } }] },
+    { role: "user", parts: [{ functionResponse: { id: "call-1", name: "read_file", response: { ok: true } } }] },
+  ];
+  mode = "break";
+  await invoke(handler, { sessionId: genaiSession, contents: g2, tools: genaiTools }, { gateway: genaiGateway }).done;
+  mode = "ok";
+  const gRecover = await invoke(handler, {
+    sessionId: genaiSession,
+    contents: [...g2, { role: "user", parts: [{ text: framed("write report.md now", "14:05") }] }],
+    tools: genaiTools,
+  }, { gateway: genaiGateway }).done;
+  assert.equal(gRecover.status, 200, gRecover.text);
+  assert.deepEqual(sent.at(-1).tools?.map(tool => tool.function.name), ["read_file", "write_to_file"]);
+  assert.ok(!sent.at(-1).messages.some(message => message.role === "system" && message.content.includes("no tools are available")));
+
+  // 2) Chat gateway: direct framed turn breaks mid-stream -> automatic retry rejected (409), new framed turn keeps tools!
+  const chatGateway = { launch: {}, method: "chat-completions" };
+  const chatTools = [{ type: "function", function: { name: "write_to_file", parameters: { type: "object", properties: { path: { type: "string" } } } } }];
+  const chatBase = [{ role: "system", content: "fixture" }, { role: "user", content: framed("start report", "15:00") }];
+  mode = "break";
+  await invoke(handler, { model: alias, stream: true, messages: chatBase, tools: chatTools }, { gateway: chatGateway, headers: { "x-session-id": "chat-recovery" } }).done;
+  mode = "ok";
+  const chatRetry = await invoke(handler, {
+    model: alias, stream: true,
+    messages: [...chatBase, { role: "user", content: "The generation failed. Try again." }],
+    tools: chatTools,
+  }, { gateway: chatGateway, headers: { "x-session-id": "chat-recovery" } }).done;
+  assert.equal(chatRetry.status, 409);
+  const chatRecover = await invoke(handler, {
+    model: alias, stream: true,
+    messages: [...chatBase, { role: "user", content: "The generation failed. Try again." }, { role: "user", content: framed("write report.md now", "15:05") }],
+    tools: chatTools,
+  }, { gateway: chatGateway, headers: { "x-session-id": "chat-recovery" } }).done;
+  assert.equal(chatRecover.status, 200, chatRecover.text);
+  assert.deepEqual(sent.at(-1).tools?.map(tool => tool.function.name), ["write_to_file"]);
+  assert.ok(!sent.at(-1).messages.some(message => message.role === "system" && message.content.includes("no tools are available")));
+
+  // 3) Interrupted tool_wait turn (toolMayHaveRun === true) MUST still block tools!
+  const toolWaitSession = "genai-tool-wait";
+  const tw1 = [{ role: "user", parts: [{ text: framed("run tool", "16:00") }] }];
+  mode = "tool";
+  const tw1Res = await invoke(handler, { sessionId: toolWaitSession, contents: tw1, tools: genaiTools }, { gateway: genaiGateway }).done;
+  assert.equal(tw1Res.status, 200, tw1Res.text);
+  const [toolRow] = handler.continuation.recoveryRows(owner).filter(row => row.state === "tool");
+  assert.ok(toolRow);
+  handler.continuation.arm(owner, toolRow.id);
+  mode = "ok";
+  const twRecover = await invoke(handler, {
+    sessionId: toolWaitSession,
+    contents: [...tw1, { role: "model", parts: [{ functionCall: { id: "call-1", name: "read_file", args: { path: "a.md" } } }] }, { role: "user", parts: [{ text: framed("skip tool", "16:05") }] }],
+    tools: genaiTools,
+  }, { gateway: genaiGateway }).done;
+  assert.equal(twRecover.status, 200, twRecover.text);
+  assert.equal(sent.at(-1).tools, undefined);
+  assert.match(sent.at(-1).messages.findLast(message => message.role === "system").content, /no tools are available/);
+});

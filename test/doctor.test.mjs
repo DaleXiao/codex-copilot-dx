@@ -253,3 +253,46 @@ test("runDoctor reports both App observations in a bounded summary", async () =>
   assert.equal(lines.some((line) => /Codex App:/.test(line)), true);
   assert.equal(lines.some((line) => /PM Studio/.test(line)), false);
 });
+
+test("collectDoctorChecks reports Antigravity model catalog slot usage, warnings, and corruption", async () => {
+  const { antigravityCatalogIdentifiersPath } = await import("../src/antigravity-catalog-state.mjs");
+  const home = configuredHome();
+  const configDir = path.join(home, ".config");
+  const env = { XDG_CONFIG_HOME: configDir, APPDATA: configDir };
+  const slotsPath = antigravityCatalogIdentifiersPath({ home, env });
+
+  // Below threshold: info only.
+  const low = Object.fromEntries(Array.from({ length: 22 }, (_, i) => [`ccdx-copilot-model-${i}`, `MODEL_PLACEHOLDER_M${500 + i}`]));
+  writeFile(slotsPath, JSON.stringify(low));
+  const lowChecks = await collectDoctorChecks({ home, env, checkAdapter: false });
+  const lowSlot = lowChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(lowSlot?.kind, "info");
+  assert.match(lowSlot?.message, /22\/100/);
+
+  // Above 80% threshold: warning with doctor --fix hint.
+  const high = Object.fromEntries(Array.from({ length: 85 }, (_, i) => [`ccdx-copilot-model-${i}`, `MODEL_PLACEHOLDER_M${500 + i}`]));
+  writeFile(slotsPath, JSON.stringify(high));
+  const highChecks = await collectDoctorChecks({ home, env, checkAdapter: false });
+  const highSlot = highChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(highSlot?.kind, "warn");
+  assert.match(highSlot?.message, /85\/100/);
+  assert.equal(highSlot?.fix, "ccdx doctor --fix");
+
+  // Running adapter reporting omitted models also warns even below 80.
+  writeFile(slotsPath, JSON.stringify(low));
+  const omittedChecks = await collectDoctorChecks({
+    home, env, checkAdapter: true,
+    checkRunningAdapterFn: async () => ({ ok: true, baseUrl: "http://127.0.0.1:2026", data: { version: "1.6.4", gemini: { google_models_omitted: 2 } } }),
+    inspectCodexClientFn: async () => [],
+  });
+  const omittedSlot = omittedChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(omittedSlot?.kind, "warn");
+  assert.match(omittedSlot?.message, /2 model\(s\) omitted/);
+
+  // Corrupt JSON: warn and preserve.
+  writeFile(slotsPath, "{corrupt");
+  const corruptChecks = await collectDoctorChecks({ home, env, checkAdapter: false });
+  const corruptSlot = corruptChecks.find(check => check.id === "antigravity-catalog-slots");
+  assert.equal(corruptSlot?.kind, "warn");
+  assert.match(corruptSlot?.message, /could not be read/);
+});

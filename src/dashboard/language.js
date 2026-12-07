@@ -191,6 +191,7 @@
     manual_update_updated: ["Update completed.", "更新完成。"],
     manual_update_current: ["Already current.", "已是最新版。"],
     manual_update_deferred: ["Active work postponed this update. Try again when idle.", "执行中的工作推迟了更新。空闲后请重试。"],
+    manual_update_gateway_active: ["Antigravity is connected to the local CCDX gateway. Quit Antigravity before installing the update, then reopen it.", "Antigravity 正在使用本地 CCDX 网关。请先退出 Antigravity 再安装更新，更新后重新打开。"],
     manual_update_failed: ["Update failed; check the diagnostic report.", "更新失败，请查看诊断报告。"],
     api_remove_source: ["Delete API", "删除 API"],
     api_remove_source_confirm: ["Delete this disabled API and its saved key?", "删除此已停用 API 及其保存的密钥？"],

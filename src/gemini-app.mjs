@@ -49,11 +49,24 @@ export async function inspectGeminiApp({platform=process.platform,app,standalone
   return {status:pids.length>1?"multiple":pids.length?"running":"stopped",app,executable,helper,version:info.CFBundleShortVersionString,pids};
 }
 
-export function launchAntigravityGatewayApp(verified, gateway, { platform=process.platform,env=process.env,spawnImpl=spawn }={}) {
+const macGatewayEnvPattern = /^(?:PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_.*|TZ|(?:HTTP|HTTPS|ALL|NO)_PROXY|SSH_AUTH_SOCK|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|__CF_USER_TEXT_ENCODING|DISPLAY|XDG_[A-Z0-9_]+|TERM_PROGRAM|TERM_PROGRAM_VERSION|COLORTERM)$/i;
+
+export function macAntigravityEnvironment(env = {}) {
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === "string" && macGatewayEnvPattern.test(name)));
+}
+
+export async function launchAntigravityGatewayApp(verified, gateway, { platform=process.platform,env=process.env,spawnImpl=spawn,exec }={}) {
   const executable=verified.executable;
   const directory=platform==="win32"?path.win32.dirname(executable):path.dirname(executable);
-  const inherited=platform==="win32"?windowsAntigravityEnvironment(env):
-    Object.fromEntries(Object.entries(env).filter(([name])=>/^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_.*|TZ|(?:HTTP|HTTPS|ALL|NO)_PROXY)$/i.test(name)));
+  const inherited=platform==="win32"?windowsAntigravityEnvironment(env):macAntigravityEnvironment(env);
+  const lookupExec=exec??(env===process.env?execute:null);
+  if(platform==="darwin"&&!inherited.SSH_AUTH_SOCK&&lookupExec){
+    try {
+      const result=await lookupExec("/bin/launchctl",["getenv","SSH_AUTH_SOCK"],{encoding:"utf8",timeout:1000,maxBuffer:4096});
+      const sock=String(result?.stdout??result??"").trim();
+      if(sock&&!/[\0\r\n]/.test(sock))inherited.SSH_AUTH_SOCK=sock;
+    } catch { /* Non-fatal: launch proceeds without an inherited SSH agent socket. */ }
+  }
   return new Promise((resolve,reject)=>{
     const child=spawnImpl(executable,[],{cwd:directory,env:{...inherited,...gateway.environment},detached:true,stdio:"ignore",shell:false});
     child.once("error",reject);

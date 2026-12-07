@@ -500,7 +500,7 @@ test("the standalone Antigravity gateway serves the Gemini protocol over authent
   assert.equal(recovered.status,200,recovered.text);
   assert.match(recovered.text,/copilot stream/);
   const recoveredChat=calls.at(-1);
-  assert.equal(recoveredChat.tools,undefined);
+  assert.equal(recoveredChat.tools?.[0]?.function?.name,"lookup");
   assert.deepEqual(recoveredChat.messages.filter(message=>message.role==="tool").map(message=>message.tool_call_id),["tool-one","tool-two"]);
   assert.doesNotMatch(JSON.stringify(recoveredChat),/accepted partial continuation|unsigned-data/);
   const afterRecovery={...recoveringInput,contents:[...recoveringInput.contents,
@@ -1056,6 +1056,7 @@ test("saving model choices leaves the App catalog unchanged until sync and keeps
   assert.deepEqual(bounded.models["gemini-4-neon-high"],native.models["gemini-4-neon-high"]);
   assert.equal(Object.hasOwn(bounded.models,unassigned),false);
   assert.equal(runtime.snapshot().google_models_omitted,1);
+  assert.deepEqual(runtime.snapshot().catalog_slots,{used:100,capacity:100,valid:true,warning:true});
   assert.equal(runtime.snapshot().default_model_unavailable,true);
   assert.equal(runtime.snapshot().catalog_reload.google,false);
 });
@@ -2079,4 +2080,21 @@ test("OpenAI chat gateway restores cross-frame privacy tokens across reasoning f
   assert.equal(parsed.map(p => Array.isArray(p.choices?.[0]?.delta?.content) ? p.choices[0].delta.content.map(c => c.text).join("") : p.choices?.[0]?.delta?.content || "").join(""),
     `part ${secret}` + Array.from({ length: 14 }, (_, i) => ` c${i}`).join(""));
   assert.equal(released, 1);
+});
+
+test("startAntigravityGateway disables Node requestTimeout while preserving headersTimeout", async t => {
+  const { startAntigravityGateway } = await import("../src/antigravity-gateway.mjs");
+  const { createServer } = await import("node:https");
+  let capturedOptions;
+  const gateway = await startAntigravityGateway({
+    handle(_req, res) { res.writeHead(200); res.end("ok"); },
+    createServerImpl(options, listener) {
+      capturedOptions = options;
+      return createServer(options, listener);
+    },
+  });
+  t.after(() => gateway.close());
+  assert.equal(capturedOptions.headersTimeout, 10_000);
+  assert.equal(capturedOptions.requestTimeout, 0);
+  assert.equal(capturedOptions.minVersion, "TLSv1.2");
 });

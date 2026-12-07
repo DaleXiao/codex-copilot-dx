@@ -1,9 +1,15 @@
+import fs from "node:fs";
 import path from "node:path";
 import { accessSettingsPath } from "./access-settings.mjs";
 import { atomicWriteFile } from "./atomic-file.mjs";
-import { readBoundedFile } from "./bounded-file.mjs";
+import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { httpError } from "./http-errors.mjs";
 import { withFileLock } from "./lock.mjs";
+import { readUserSettings } from "./user-settings.mjs";
+import { createAntigravityContinuationStore } from "./antigravity-continuation-store.mjs";
+
+export const ANTIGRAVITY_CATALOG_SLOT_CAPACITY = 100;
+export const ANTIGRAVITY_CATALOG_SLOT_WARN_THRESHOLD = 80;
 
 export const antigravityCatalogKeys = {
   models: "gemini_antigravity_models",
@@ -51,17 +57,124 @@ export function sameAntigravityCatalogChoice(a, b) {
 // retired alias keeps its reservation so no later model inherits that identity.
 export const antigravityCatalogIdentifiersPath = options => path.join(path.dirname(accessSettingsPath(options)), "antigravity-catalog-identifiers.json");
 
+function validateCatalogIdentifiers(saved) {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
+  const entries = Object.entries(saved), assigned = new Set(entries.map(([, value]) => value));
+  if (entries.length > ANTIGRAVITY_CATALOG_SLOT_CAPACITY || entries.length !== assigned.size || entries.some(([id, value]) => (
+    !/^ccdx-(?:copilot|gemini)-[\w./:@+-]{1,275}$/.test(id) || typeof value !== "string" || !/^MODEL_PLACEHOLDER_M5\d{2}$/.test(value)
+  ))) return null;
+  return entries;
+}
+
+export function inspectAntigravityCatalogIdentifiers(options = {}) {
+  const file = antigravityCatalogIdentifiersPath(options);
+  let raw;
+  try { raw = readBoundedFileSync(file, { maxBytes: 32 * 1024, encoding: "utf8" }); }
+  catch (error) {
+    if (error.code === "ENOENT") {
+      return { exists: false, valid: true, count: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY, warning: false, identifiers: {} };
+    }
+    return { exists: true, valid: false, count: null, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY, warning: true, identifiers: null };
+  }
+  try {
+    const saved = JSON.parse(raw);
+    const entries = validateCatalogIdentifiers(saved);
+    if (!entries) return { exists: true, valid: false, count: null, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY, warning: true, identifiers: null };
+    return {
+      exists: true,
+      valid: true,
+      count: entries.length,
+      capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY,
+      warning: entries.length >= ANTIGRAVITY_CATALOG_SLOT_WARN_THRESHOLD,
+      identifiers: saved,
+    };
+  } catch {
+    return { exists: true, valid: false, count: null, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY, warning: true, identifiers: null };
+  }
+}
+
+export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepModels = [], isAppStopped, signal } = {}) {
+  const file = antigravityCatalogIdentifiersPath(options);
+  if (!fs.existsSync(file)) {
+    return { status: "not_applicable", before: 0, after: 0, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+  }
+  const stopped = typeof isAppStopped === "function" ? await isAppStopped() : isAppStopped === true;
+  if (stopped !== true) {
+    const state = inspectAntigravityCatalogIdentifiers(options);
+    return { status: "app_running", before: state.count, after: state.count, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+  }
+  const keep = new Set(Array.isArray(keepModels) || keepModels instanceof Set ? [...keepModels].filter(id => typeof id === "string" && id) : []);
+  try {
+    const saved = readUserSettings({ ...options, strict: true });
+    const { active, staged, prior } = readAntigravityCatalogChoices(saved);
+    for (const choice of [active, staged, prior]) {
+      if (!choice) continue;
+      if (Array.isArray(choice.selected_models)) for (const id of choice.selected_models) keep.add(id);
+      if (choice.default_model) keep.add(choice.default_model);
+    }
+  } catch {
+    const state = inspectAntigravityCatalogIdentifiers(options);
+    return { status: "needs_review", before: state.count, after: state.count, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+  }
+  const directory = path.dirname(file);
+  const routeFile = path.join(directory, "antigravity-conversations.json");
+  try {
+    const routes = JSON.parse(await readBoundedFile(routeFile, { encoding: "utf8", maxBytes: 128 * 1024 }));
+    if (!routes || typeof routes !== "object" || Array.isArray(routes)) throw new Error("invalid_routes");
+    for (const entry of Object.values(routes)) {
+      if (typeof entry?.model === "string" && entry.model) keep.add(entry.model);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      const state = inspectAntigravityCatalogIdentifiers(options);
+      return { status: "needs_review", before: state.count, after: state.count, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    }
+  }
+  const continuationFile = path.join(directory, "antigravity-continuation.sqlite");
+  const continuationKey = path.join(directory, "antigravity-continuation.key");
+  if (fs.existsSync(continuationFile) || fs.existsSync(continuationKey)) {
+    const store = createAntigravityContinuationStore(options);
+    try {
+      for (const id of store.referencedModels()) keep.add(id);
+    } catch {
+      const state = inspectAntigravityCatalogIdentifiers(options);
+      return { status: "needs_review", before: state.count, after: state.count, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    } finally {
+      store.close();
+    }
+  }
+  return withFileLock(file + ".lock", async () => {
+    let saved = {};
+    try { saved = JSON.parse(await readBoundedFile(file, { maxBytes: 32 * 1024, encoding: "utf8" })); }
+    catch (error) {
+      if (error.code === "ENOENT") return { status: "not_applicable", before: 0, after: 0, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+      return { status: "needs_review", before: null, after: null, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    }
+    const entries = validateCatalogIdentifiers(saved);
+    if (!entries) return { status: "preserved", before: null, after: null, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    const kept = entries.filter(([id]) => keep.has(id));
+    if (kept.length === entries.length) {
+      return { status: "unchanged", before: entries.length, after: entries.length, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
+    }
+    await atomicWriteFile(file, JSON.stringify(Object.fromEntries(kept)) + "\n", { mode: 0o600 });
+    return {
+      status: "fixed_verified",
+      before: entries.length,
+      after: kept.length,
+      removed: entries.length - kept.length,
+      capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY,
+    };
+  }, { timeoutMs: 1000, signal });
+}
+
 export function createAntigravityCatalogIdentifiers(options) {
   const file = antigravityCatalogIdentifiersPath(options);
   return (merge, signal) => withFileLock(file + ".lock", async () => {
     let saved = {};
     try { saved = JSON.parse(await readBoundedFile(file, { maxBytes: 32 * 1024, encoding: "utf8" })); }
     catch (error) { if (error.code !== "ENOENT") throw httpError("Antigravity catalog identifiers could not be read", 409); }
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw httpError("Invalid Antigravity catalog identifiers", 409);
-    const entries = Object.entries(saved), assigned = new Set(entries.map(([, value]) => value));
-    if (entries.length > 100 || entries.length !== assigned.size || entries.some(([id, value]) => (
-      !/^ccdx-(?:copilot|gemini)-[\w./:@+-]{1,275}$/.test(id) || typeof value !== "string" || !/^MODEL_PLACEHOLDER_M5\d{2}$/.test(value)
-    ))) throw httpError("Invalid Antigravity catalog identifiers", 409);
+    const entries = validateCatalogIdentifiers(saved);
+    if (!entries) throw httpError("Invalid Antigravity catalog identifiers", 409);
     const identifiers = new Map(entries), catalog = merge(identifiers);
     if (identifiers.size !== entries.length) await atomicWriteFile(file, JSON.stringify(Object.fromEntries(identifiers)) + "\n", { mode: 0o600 });
     return catalog;

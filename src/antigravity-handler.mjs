@@ -6,6 +6,7 @@ import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-h
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
 import {antigravityChatRequest,chatCheckpoint,chatCheckpointPattern,nativeChatReply,retainAntigravityChatMessages} from "./antigravity-chat-request.mjs";
 import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {normalizeCarbonToolSchemas} from "./carbon-tool-schema.mjs";
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
 import {antigravityCascadeId,createAntigravityToolBatches,gatewayConversationIds,gatewayToolBatchAnchor,hasRepeatedToolName} from "./antigravity-tool-batches.mjs";
@@ -813,6 +814,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(neonChatTextRecovery){converted.chat.tools=wire.tools;converted.chat.tool_choice="none";}
         else if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
         chatInput=null;
+      }
+      if(target.model==="gemini-4-carbon"&&Array.isArray(converted.chat?.tools)&&converted.chat.tools.length){
+        converted.chat=normalizeCarbonToolSchemas(converted.chat);
       }
       const checkpoint=inspection?.checkpointChat?.(converted.chat,compacting);
       if(checkpoint)converted.chat=checkpoint.chat;

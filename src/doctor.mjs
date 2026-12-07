@@ -22,6 +22,7 @@ import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
+import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
 export { selectCompatibilityModels, inspectAdapterCompatibility } from "./doctor-compat.mjs";
 
 export { inspectCodexConfig };
@@ -197,6 +198,7 @@ export async function collectDoctorChecks({
   readPredictionSettingsFn = readPredictionSettings,
   inspectPredictionEnvironmentFn = inspectPredictionEnvironment,
   readImageProviderConfigFn = imageSetupSummary,
+  inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
   providerControlFn,
 } = {}) {
   if (configOnly) return inspectCodexConfig({ home, env, host, port });
@@ -290,6 +292,21 @@ export async function collectDoctorChecks({
       if (!check.message?.startsWith("Prediction environment:") || !checks.some(previous =>
         previous.kind === check.kind && previous.message === check.message)) checks.push(check);
     }
+  }
+
+  const antigravitySlots = inspectAntigravityCatalogIdentifiersFn({ home, env });
+  const omittedGoogleModels = running?.ok && Number.isFinite(running.data?.gemini?.google_models_omitted)
+    ? running.data.gemini.google_models_omitted : 0;
+  if (!antigravitySlots.valid) {
+    checks.push({ id: "antigravity-catalog-slots", kind: "warn",
+      message: "Antigravity model catalog identifiers file could not be read; existing file preserved" });
+  } else if (antigravitySlots.warning || omittedGoogleModels > 0) {
+    checks.push({ id: "antigravity-catalog-slots", kind: "warn",
+      message: `Antigravity model catalog slots: ${antigravitySlots.count}/${antigravitySlots.capacity} reserved${omittedGoogleModels > 0 ? ` (${omittedGoogleModels} model(s) omitted from Antigravity)` : ""}. Quit Antigravity and run ccdx doctor --fix to reclaim unreferenced retired slots`,
+      fix: "ccdx doctor --fix" });
+  } else if (antigravitySlots.exists && antigravitySlots.count > 0) {
+    checks.push({ id: "antigravity-catalog-slots", kind: "info",
+      message: `Antigravity model catalog slots: ${antigravitySlots.count}/${antigravitySlots.capacity} reserved` });
   }
 
   if (compat) {

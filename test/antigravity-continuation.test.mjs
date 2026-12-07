@@ -120,7 +120,8 @@ test("committed pre-dispatch state survives abrupt process exit and fences late 
   assert.throws(() => engine.prepare(scope, owner, request), /Send a new message/);
   const fresh = engine.prepare(scope, owner, { contents: [...request.contents, user("continue safely")] }, [], true);
   const concurrent = engine.prepare(scope, owner, { contents: [...request.contents, user("a competing continuation")] }, [], true);
-  assert.equal(fresh.request.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.equal(fresh.recovering.toolMayHaveRun, false);
+  assert.equal(fresh.request.toolConfig, undefined);
   fresh.begin({ messages: [] });
   assert.throws(() => concurrent.begin({ messages: [] }), { code: "ccdx_antigravity_continuation_outcome_unknown" });
   const peer = createAntigravityContinuation(storage);
@@ -186,7 +187,8 @@ test("recovery keeps the latest framed App turn with its attached context", t =>
   const history = [...initial, modelText("unfinished reply"), ...old, ...current];
   const resumed = prepare(history);
   assert.deepEqual(resumed.request.contents, [...initial, ...current]);
-  assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.equal(resumed.recovering.toolMayHaveRun, false);
+  assert.equal(resumed.request.toolConfig, undefined);
   resumed.begin(antigravityToChat(resumed.request, { model: "fixture" }).chat);
   resumed.finish([]);
   resumed.end();
@@ -212,7 +214,8 @@ test("an interrupted turn resumes only from a new supported message and an exact
   const context = engine.prepare(scope, owner, { contents: [initial,
     { role: "model", parts: [{ text: "unfinished reply", thoughtSignature: "metadata" }] }, image] }, [], true);
   assert.deepEqual(context.request.contents, [initial, image]);
-  assert.equal(context.request.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.equal(context.recovering.toolMayHaveRun, false);
+  assert.equal(context.request.toolConfig, undefined);
   const { chat } = antigravityToChat(context.request, { model: "fixture-chat" });
   assert.equal(chat.messages.at(-1).content[0].type, "image_url");
   context.begin(chat);

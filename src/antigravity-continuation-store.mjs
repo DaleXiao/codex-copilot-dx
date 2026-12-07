@@ -315,6 +315,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => linkedCredentials(owner));
     },
+    referencedModels() {
+      if (!fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      return guarded(() => {
+        const models = new Set();
+        for (const row of db.prepare("SELECT * FROM records WHERE kind='wire-model'").all()) {
+          const decoded = read(row);
+          if (typeof decoded?.value?.id === "string" && decoded.value.id) models.add(decoded.value.id);
+        }
+        return [...models];
+      });
+    },
     view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },
     change(scope, owner, fn) {
       return guarded(() => {

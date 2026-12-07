@@ -5,11 +5,15 @@ import { importDiscoveredGithubToken } from "./auth.mjs";
 import { readPredictionSettings } from "./native-prediction-profile.mjs";
 import { requestPredictionFix } from "./native-prediction-fix.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
+import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
+import { inspectGeminiApp } from "./gemini-app.mjs";
 
 // Explicit invocation only. One repair and one affected recheck per operation.
 export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
   command = inspectWindowsCommand, config = repairCodexConfig, inspectConfig = inspectCodexConfig,
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
+  inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
+  inspectAntigravityApp = inspectGeminiApp,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -39,6 +43,32 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
     return { kind: verified ? "ok" : "warn", result: verified ? "fixed_verified" : "needs_login",
       message: verified ? "Existing GitHub Copilot credential imported and verified" : "No usable existing credential found; run ccdx to log in" };
   });
+  const antigravitySlots = inspectCatalogSlots({ home, env });
+  if (antigravitySlots.exists && (antigravitySlots.warning || !antigravitySlots.valid)) {
+    await run("antigravity-catalog-slots", async () => {
+      if (!antigravitySlots.valid) {
+        return { kind: "warn", result: "preserved", message: "Antigravity model catalog identifiers could not be verified; existing file preserved" };
+      }
+      let appState;
+      try { appState = await inspectAntigravityApp({ home, env, platform }); } catch { appState = { status: "unknown" }; }
+      const stopped = ["stopped", "not_installed"].includes(appState?.status);
+      if (!stopped) {
+        return { kind: "warn", result: "needs_app_quit",
+          message: `Antigravity is running (or its status could not be verified); quit Antigravity before running ccdx doctor --fix to clean retired model slots (${antigravitySlots.count}/${antigravitySlots.capacity} reserved)` };
+      }
+      const result = await pruneCatalogSlots({ home, env }, { isAppStopped: () => true });
+      if (result.status === "fixed_verified") {
+        return { kind: "ok", result: "fixed_verified",
+          message: `Reclaimed ${result.removed} unreferenced Antigravity model slot(s) (${result.before}/${result.capacity} -> ${result.after}/${result.capacity})` };
+      }
+      if (result.status === "unchanged") {
+        return { kind: "warn", result: "unchanged",
+          message: `Antigravity model catalog slots remain ${result.after}/${result.capacity}; all reserved slots are referenced by settings or saved conversations` };
+      }
+      return { kind: "warn", result: result.status || "needs_review",
+        message: "Antigravity model catalog slots preserved; review Antigravity settings and conversation files" };
+    });
+  }
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };
     const result = await fixPrediction({ host, port, fetchImpl });

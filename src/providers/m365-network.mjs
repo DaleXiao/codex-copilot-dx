@@ -56,7 +56,7 @@ export async function createM365Network({ env = process.env, platform = process.
   if (platform === "win32" && !environmentRoute && !bypass) {
     const start = startWindowsNetwork || (await import("../windows-http-network.mjs")).startWindowsHttpNetwork;
     const worker = await start({ target: "m365", settings: { autoDetect: false, pac: "" }, env: m365HelperEnvironment(env), signal,
-      timeoutMs: Math.max(runtime.upstreamTimeoutMs, runtime.streamIdleTimeoutMs) });
+      timeoutMs: Math.max(runtime.upstreamTimeoutMs, runtime.streamHandshakeTimeoutMs, runtime.streamIdleTimeoutMs) });
     return { fetch: requestFetch(worker.requestImpl), snapshot: () => ({ source: "system", type: "winhttp", healthy: worker.healthy() }),
       healthy: worker.healthy, close: worker.close };
   }

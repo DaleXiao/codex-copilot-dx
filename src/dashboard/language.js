@@ -1870,7 +1870,7 @@
   try { if (localStorage.getItem(storageKey) === "zh") language = "zh"; } catch {}
   document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
   const messages = upgrade || new WeakMap();
-  const attributes = { textContent: "data-i18n", title: "data-i18n-title", "aria-label": "data-i18n-label", placeholder: "data-i18n-placeholder" };
+  const attributes = { textContent: "data-i18n", title: "data-i18n-title", "aria-label": "data-i18n-label", placeholder: "data-i18n-placeholder", "data-field": "data-i18n-field" };
 
   function format(key, values = {}) {
     const id = Object.hasOwn(translations, key) ? key : Object.hasOwn(legacyMessages, key) ? legacyMessages[key] : key;
@@ -1895,7 +1895,7 @@
 
   function apply() {
     document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
-    for (const target of document.querySelectorAll("[data-i18n], [data-i18n-title], [data-i18n-label], [data-i18n-placeholder]")) {
+    for (const target of document.querySelectorAll("[data-i18n], [data-i18n-title], [data-i18n-label], [data-i18n-placeholder], [data-i18n-field]")) {
       for (const [attribute, marker] of Object.entries(attributes)) {
         if (!target.hasAttribute(marker)) continue;
         const saved = messages.get(target)?.[attribute];

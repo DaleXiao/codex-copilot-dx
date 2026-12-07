@@ -431,3 +431,19 @@ test("forwardToChat: streaming length and content_filter finish reasons remain i
     assert.equal(terminal?.output[0]?.status, "incomplete");
   }
 });
+
+test("forwardToChat preserves error statusCode and origin from upstream transport or privacy", async () => {
+  let failed;
+  await forwardToChat(
+    { model: "gpt-4o", messages: [] },
+    async () => {},
+    () => {},
+    (statusCode, message, detail) => { failed = { statusCode, message, detail }; },
+    { chatCompletionsFn: async () => {
+      throw Object.assign(new Error("Local privacy check timed out"), { statusCode: 503, origin: "privacy", code: "ccdx_privacy_check_timeout" });
+    } },
+  );
+  assert.equal(failed.statusCode, 503);
+  assert.equal(failed.detail?.origin, "privacy");
+  assert.match(failed.message, /privacy/i);
+});

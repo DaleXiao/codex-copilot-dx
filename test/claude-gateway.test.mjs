@@ -590,3 +590,31 @@ test('Messages output waits for checkpoint commit in JSON and SSE delivery', { t
     if (failed) assert.doesNotMatch(delivered, /ALPHA/);else assert.match(delivered, /ALPHA/);assert.equal(released, true);
   }
 });
+
+test("Claude gateway restores masked tokens inside tool_use input kept keys via restoreToolValue", async t => {
+  const placeholder = "{{CCDX_" + "b".repeat(24) + "}}", restoredUrl = "https://private.internal/secret";
+  let usedRestoreToolValue = 0;
+  const privacy = {
+    wrap: fn => fn,
+    restoreToolValue: (_res, value) => { usedRestoreToolValue++;return JSON.parse(JSON.stringify(value).replaceAll(placeholder, restoredUrl)); },
+    restoreResponse: (_res, value) => value,
+  };
+  const { MESSAGES_TOOL_GUARD } = await import("../src/messages-tool-schema.mjs");
+  const payload = { ...message, content: [{ type: "tool_use", id: "tu_1", name: "fetch", input: { url: placeholder } }], stop_reason: "tool_use" };
+  const g = await gateway(t, async () => {
+    const response = Response.json(payload);
+    Object.defineProperty(response, MESSAGES_TOOL_GUARD, { value: {
+      validateMessage(raw, restore) {
+        const parsed = JSON.parse(raw);
+        const restored = restore(parsed.content[0].input);
+        assert.equal(restored.url, restoredUrl);
+        return parsed;
+      },
+    } });
+    return response;
+  }, { privacy });
+  const response = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: false });
+  assert.equal(response.status, 200);
+  await response.json();
+  assert.equal(usedRestoreToolValue, 1);
+});

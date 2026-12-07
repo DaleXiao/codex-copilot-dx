@@ -181,3 +181,33 @@ test("a saved gateway preference still opens standalone when Gemini is the defau
     {preference:"gateway",available:()=>true,prepare:async()=>({})});
   assert.equal(result.mode,"gateway");
 });
+
+test("Windows executable launch spawns detached without shell and unrefs the child",async()=>{
+  const { EventEmitter } = await import("node:events");
+  const spawns = [], execs = [];
+  let unrefCalled = 0;
+  const controller = createApplicationControl({
+    platform: "win32", env: {},
+    inspect: async () => ({ apps: { claude_app: { status: "stopped", target: "C:\\Program Files\\Claude\\Claude.exe" } }, processes: [] }),
+    configuration: () => ({ state: "configured", revision: "fixture" }),
+    connections: async () => [],
+    exec: async (...args) => { execs.push(args); return { stdout: "" }; },
+    spawnApp: (target, args, options) => {
+      spawns.push({ target, args, options });
+      const child = new EventEmitter();
+      child.unref = () => { unrefCalled += 1; };
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    },
+  });
+  const result = await controller.action({ id: "claude_app", operation: "open" });
+  assert.equal(result.status, "opened");
+  assert.equal(execs.length, 0);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].target, "C:\\Program Files\\Claude\\Claude.exe");
+  assert.deepEqual(spawns[0].args, []);
+  assert.equal(spawns[0].options.detached, true);
+  assert.equal(spawns[0].options.stdio, "ignore");
+  assert.equal(spawns[0].options.shell, false);
+  assert.equal(unrefCalled, 1);
+});

@@ -8,7 +8,7 @@ import { createChangeSignal } from "./activity-events.mjs";
 import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
-import { markRequestObservation } from "./stream-performance.mjs";
+import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
 export function createLocalPrivacy(options = {}) {
   const changes = createChangeSignal(), secret = randomBytes(32), responses = new WeakMap(), policies = new WeakMap();
@@ -57,6 +57,7 @@ export function createLocalPrivacy(options = {}) {
     const saved = policy || settings();if (!saved.enabled) return body;
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
+    markRequestPhase("privacy");
     const start = performance.now();
     let deadline, session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
     const arm = () => {
@@ -154,6 +155,7 @@ export function createLocalPrivacy(options = {}) {
       };
     },
     restoreResponse: (res, value) => responses.get(res)?.restoreValue(value) || value,
+    restoreToolValue: (res, value) => responses.get(res)?.restoreToolValue(value) || value,
     responseMappings(res) {
       const entries = new Map();for (const session of responses.get(res)?.sessions || []) for (const [token, value] of privacySessionMappings(session)) entries.set(token, value);
       return [...entries];

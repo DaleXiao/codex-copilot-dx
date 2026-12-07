@@ -365,7 +365,9 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
           upstream = await counter.count(body, { ...callOptions, perform: call });
         } else upstream = await call(body, callOptions);
         const toolGuard = upstream[MESSAGES_TOOL_GUARD];
-        const restoreToolInput = toolGuard && privacy?.restoreResponse ? value => privacy.restoreResponse(res, value) : null;
+        const restoreToolInput = toolGuard && (privacy?.restoreToolValue || privacy?.restoreResponse)
+          ? value => (privacy.restoreToolValue ? privacy.restoreToolValue(res, value) : privacy.restoreResponse(res, value))
+          : null;
         body = null;
         terminalOrigin = upstream.ok ? "upstream_response" : "upstream_http";
         if (!upstreamHeadersObserved) tracker?.upstreamHeaders(upstream.status);

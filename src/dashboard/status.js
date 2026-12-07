@@ -189,7 +189,7 @@
         const app = failure.application || timeline?.application;
         const row = tableRow([at, "", notModelRequest ? "" : failure.model || "", ""]);
         row.className = "failure-summary-row";
-        ["time", "client", "model", "failure_reason"].forEach((key, index) => { row.children[index].dataset.field = phrase(key); });
+        ["time", "client", "model", "failure_reason"].forEach((key, index) => { localize(row.children[index], key, {}, "data-field"); });
         localize(row.children[1], app ? `flow_app_${app}` : "unknown");
         if (notModelRequest || !failure.model) localize(row.children[2], notModelRequest ? "not_applicable" : "unknown_model");
         const retryWait = seconds && cause === "issue_source_rate";

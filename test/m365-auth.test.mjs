@@ -99,3 +99,24 @@ test("M365 backup is opt-in and settings writes reject invalid choices before ch
   updateM365Settings({ enabled: false }, options);
   assert.equal(readProviderSettings(options).codex, "m365", "provider preference is owned by the core, not M365 profile writes");
 });
+
+test("near-expiry M365 tokens throttle proactive refreshes without blocking renewal after expiry", async t => {
+  let now = 1_000_000, calls = 0, lifetimeMs = 60_000;
+  const auth = createM365Auth({ home: fixture(t), now: () => now,
+    acquire: async () => { calls++;return { ...token(), token: `tok_${calls}`, expiresAt: now + lifetimeMs }; } });
+  const first = await auth.getToken();
+  assert.equal(first.token, "tok_1");assert.equal(calls, 1);
+  // Within the 30s throttle window, proactive refresh is suppressed while token remains valid.
+  now += 10_000;
+  assert.equal((await auth.getToken()).token, "tok_1");assert.equal(calls, 1);
+  // After throttle window passes, proactive refresh runs again.
+  now += 25_000;
+  lifetimeMs = 3_000;
+  assert.equal((await auth.getToken()).token, "tok_2");assert.equal(calls, 2);
+  // For a very short-lived token (< 5s), throttle is bounded by expiresAt so expiry never triggers m365_auth_backoff.
+  now += 2_000;
+  assert.equal((await auth.getToken()).token, "tok_2");assert.equal(calls, 2);
+  now += 1_500;
+  lifetimeMs = 300_000;
+  assert.equal((await auth.getToken()).token, "tok_3");assert.equal(calls, 3);
+});

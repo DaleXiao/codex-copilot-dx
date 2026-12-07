@@ -317,3 +317,65 @@ test("large no-replacement requests keep their input and record only numeric pha
   assert.ok(Object.values(measured).every(value => Number.isSafeInteger(value) && value >= 0));
   session.release();
 });
+
+test("document blocks, suffixed tool results, mcp_call and shell_call mask and restore symmetrically", async () => {
+  const secretA = "ghp_" + "A".repeat(24), secretB = "ghp_" + "B".repeat(24), secretC = "ghp_" + "C".repeat(24);
+  const messagesInput = {
+    model: "claude-opus-5.5",
+    messages: [{
+      role: "user",
+      content: [
+        { type: "document", title: `Title ${secretA}`, context: `Ctx ${secretB}`, source: { type: "text", data: `Doc ${secretC}` } },
+        { type: "document", source: { type: "content", content: [{ type: "text", text: `Nested ${secretA}` }] } },
+        { type: "mcp_tool_result", tool_use_id: "tu_1", content: [{ type: "text", text: `Res ${secretB}` }] },
+      ],
+    }],
+  };
+  const msgSession = await maskPrivacyRequest(messagesInput, { ...options, protocol: "messages" });
+  const msgJson = JSON.stringify(msgSession.body);
+  assert.doesNotMatch(msgJson, new RegExp(`${secretA}|${secretB}|${secretC}`));
+  assert.equal(msgSession.body.messages[0].content[2].tool_use_id, "tu_1");
+  msgSession.release();
+
+  const responsesInput = {
+    input: [
+      { type: "mcp_call", id: "mc_1", arguments: { url: `https://example.test/${secretA}`, name: `n ${secretB}` }, output: { data: `out ${secretC}` }, error: `err ${secretA}` },
+      { type: "shell_call", id: "sc_1", action: { commands: [`echo ${secretB}`], type: "exec" } },
+      { type: "shell_call_output", id: "sco_1", output: [{ stdout: `std ${secretC}` }] },
+    ],
+  };
+  const respSession = await maskPrivacyRequest(responsesInput, { ...options, protocol: "responses" });
+  const respJson = JSON.stringify(respSession.body);
+  assert.doesNotMatch(respJson, new RegExp(`${secretA}|${secretB}|${secretC}`));
+  assert.equal(respSession.body.input[0].id, "mc_1");
+  assert.equal(respSession.body.input[1].action.type, "exec");
+  const restored = respSession.restoreValue(respSession.body.input[0]);
+  assert.equal(restored.arguments.url, `https://example.test/${secretA}`);
+  assert.equal(restored.arguments.name, `n ${secretB}`);
+  assert.equal(restored.output.data, `out ${secretC}`);
+  assert.equal(restored.error, `err ${secretA}`);
+  respSession.release();
+});
+
+test("secretField avoids code comparisons, empty quotes, boolean literals and trailing parens while merging overlapping spans", async () => {
+  const token = "ghp_" + "Z".repeat(24), pw = "pass" + "word", ak = "api_" + "key", p2 = "pass" + "wd", at = "auth_" + "token", rt = "refresh_" + "token", cs = "client_" + "secret";
+  const text = [
+    `if (${pw} == expected && ${ak} => next)`,
+    `${pw}="" ${ak}='' ${p2}=null ${at}=false ${rt}=true ${cs}=undefined`,
+    `connect(${pw}=my_secret_value)`,
+    `${pw}="${token} tail"`,
+  ].join("\n");
+  const input = body(text);
+  const session = await maskPrivacyRequest(input, options);
+  const masked = session.body.messages[0].content;
+  assert.match(masked, /== expected/);
+  assert.match(masked, /=> next/);
+  assert.match(masked, /=""/);
+  assert.match(masked, /=null/);
+  assert.match(masked, /=false/);
+  assert.match(masked, new RegExp(`connect\\(${pw}=\\{\\{CCDX_[a-f0-9]{24}\\}\\}\\)`));
+  assert.doesNotMatch(masked, /my_secret_value/);
+  assert.doesNotMatch(masked, new RegExp(token));
+  assert.equal(session.restoreText(masked), text);
+  session.release();
+});

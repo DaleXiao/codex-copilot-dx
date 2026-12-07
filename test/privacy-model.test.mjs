@@ -129,3 +129,25 @@ test("a verified component stages separately and reuses unchanged model weights"
   f.model.stop();await f.model.load();assert.equal(f.spawned(), f.model.paths.runner);assert.equal(f.model.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
   await fs.writeFile(f.model.paths.runner, "corrupt");f.model.stop();assert.equal(await f.model.installed({ current: true }), false);assert.equal(await f.model.installed(), true);
 });
+
+test("destroyed worker stdin fails detection cleanly without hanging", async t => {
+  let childRef;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-stdin-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const model = createPrivacyModel({ home, env: {}, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    spawnImpl: () => {
+      const child = new EventEmitter();child.stdout = new PassThrough();
+      child.stdin = new Writable({ write(_bytes, _enc, done) { done(); } });child.kill = () => {};
+      childRef = child;
+      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n"));
+      return child;
+    } });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+  await model.load();
+  childRef.stdin.destroy();
+  await assert.rejects(model.find(["synthetic"]), { code: "ccdx_privacy_engine_unavailable" });
+});

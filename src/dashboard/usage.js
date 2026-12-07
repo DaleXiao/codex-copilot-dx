@@ -177,7 +177,7 @@
       details.hidden=filtered.length===0;
       const modelRow=row=>{
         const entry=document.createElement("li");
-        entry.textContent=phrase("usage_range_model_detail",{model:modelLabel(row.model),records:number(row.requests),tokens:number(row.total_tokens)});
+        localize(entry,"usage_range_model_detail",{model:modelLabel(row.model),records:number(row.requests),tokens:number(row.total_tokens)});
         return entry;
       };
       details.replaceChildren(...filtered.slice(0,8).map(modelRow));

@@ -1831,3 +1831,62 @@ test("real loopback TLS gateway settles every completion, reattach, error, and 4
   assert.equal(snap.requests.by_route.antigravity.active, 0);
   assert.equal(snap.stream_performance.by_route.antigravity.terminal_outcomes.totals.unknown, 0);
 });
+
+test("OpenAI chat gateway restores cross-frame privacy tokens across reasoning fields and array content with >16 frames", { timeout: 10_000 }, async t => {
+  const f = fixture(t, "stopped"), alias = "ccdx-copilot-gemini-4-carbon-high";
+  const placeholder = "{{CCDX_" + "e".repeat(24) + "}}", secret = "private-reasoning-secret";
+  let gateway, released = 0;
+  const restoreDeep = value => typeof value === "string"
+    ? value.replaceAll(placeholder, secret)
+    : Array.isArray(value) ? value.map(restoreDeep)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, restoreDeep(v)]))
+    : value;
+  const privacy = {
+    prepareSession: async body => ({
+      count: 1, body,
+      restoreText: value => value.replaceAll(placeholder, secret),
+      restoreValue: restoreDeep,
+      release() { released++; },
+    }),
+  };
+  const frames = [
+    { choices: [{ delta: { reasoning_content: "think " + placeholder.slice(0, 12) } }] },
+    { choices: [{ delta: { reasoning_content: placeholder.slice(12) + " end" } }] },
+    { choices: [{ delta: { reasoning_text: "rt " + placeholder.slice(0, 10) } }] },
+    { choices: [{ delta: { reasoning_text: placeholder.slice(10) } }] },
+    { choices: [{ delta: { reasoning: "r " + placeholder.slice(0, 14) } }] },
+    { choices: [{ delta: { reasoning: placeholder.slice(14) } }] },
+    { choices: [{ delta: { content: [{ type: "text", text: "part " + placeholder.slice(0, 9) }] } }] },
+    { choices: [{ delta: { content: [{ type: "text", text: placeholder.slice(9) }] } }] },
+    ...Array.from({ length: 14 }, (_, i) => ({ choices: [{ delta: { content: ` c${i}` } }] })),
+    { choices: [{ delta: {}, finish_reason: "stop" }] },
+  ];
+  const wire = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+  const runtime = f.createRuntime({ ...f.options, guardSource: undefined, privacy, readToken: () => "synthetic-chat-account",
+    applicationControl: { snapshot: () => ({}), check: async () => {}, openStandaloneAntigravity: async prepare => {
+      gateway = await prepare({ version: "2.38.0" });return { status: "opened" };
+    } },
+    client: { async chatCompletions(_body, options) { options.onUpstreamStart();return new Response(wire, { headers: { "content-type": "text/event-stream" } }); } } });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "gateway-open", wire_protocol: "openai" });
+  const env = gateway.environment;
+  const reply = await new Promise((resolve, reject) => {
+    const req = httpsRequest(new URL("/v1/chat/completions", env.AGY_LLM_GATEWAY_URL), { ca: fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),
+      method: "POST", agent: false, signal: AbortSignal.timeout(5000),
+      headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY, "content-type": "application/json" } }, res => {
+      let text = "";res.setEncoding("utf8");res.on("data", chunk => { text += chunk; });
+      res.once("end", () => resolve({ status: res.statusCode, text }));
+    });
+    req.once("error", reject);
+    req.end(JSON.stringify({ model: alias, stream: true, messages: [{ role: "user", content: "hi" }] }));
+  });
+  assert.equal(reply.status, 200, reply.text);
+  assert.doesNotMatch(reply.text, /\{\{CCDX_/);
+  const parsed = reply.text.split("\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]").map(line => JSON.parse(line.slice(6)));
+  assert.equal(parsed.map(p => p.choices?.[0]?.delta?.reasoning_content || "").join(""), `think ${secret} end`);
+  assert.equal(parsed.map(p => p.choices?.[0]?.delta?.reasoning_text || "").join(""), `rt ${secret}`);
+  assert.equal(parsed.map(p => p.choices?.[0]?.delta?.reasoning || "").join(""), `r ${secret}`);
+  assert.equal(parsed.map(p => Array.isArray(p.choices?.[0]?.delta?.content) ? p.choices[0].delta.content.map(c => c.text).join("") : p.choices?.[0]?.delta?.content || "").join(""),
+    `part ${secret}` + Array.from({ length: 14 }, (_, i) => ` c${i}`).join(""));
+  assert.equal(released, 1);
+});

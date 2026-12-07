@@ -404,6 +404,18 @@ export function rememberResponseHistoryNode({
     if (!existing) rememberEvictedId(id);
     return false;
   }
+  if (parentId) {
+    if (parentId === id) return false;
+    if (existing) {
+      let cursor = parentId;
+      const seen = new Set([id]);
+      while (cursor) {
+        if (seen.has(cursor)) return false;
+        seen.add(cursor);
+        cursor = histories.get(cursor)?.parentId || null;
+      }
+    }
+  }
   clearResponsesToolOutputPartsCache(inputItems);
   clearResponsesToolOutputPartsCache(outputItems);
   const historyValue = routeAffinity

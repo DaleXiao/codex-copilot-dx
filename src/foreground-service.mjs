@@ -407,7 +407,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
           const data = activeServer.ccdxSnapshot(), routes = data.requests.by_route;
           let fingerprint = null;try { fingerprint = clientStateFingerprint(); } catch {}
           return { version: LOCAL_VERSION, fingerprint, business: serviceBusinessState(providerRuntime),
-            busy: !fingerprint || activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || data.models.refresh_in_flight === true || data.model_activity.active === null,
+            busy: !fingerprint || activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || data.models.refresh_in_flight === true || data.model_activity.active === null || data.model_activity.active > 0,
             health: { github: profileRuntime.codexClient.runtimeStatus().token_cached === true && !profileModels.codexRegistry.lastError,
               m365: data.providers?.m365?.state === "ready", prediction: earlyIntegration.bridgeHealthy() },
             activity: { active: data.model_activity.active || 0, total: ["responses", "responses_compact", "messages", "antigravity", "search"].reduce((n, key) => n + (routes[key]?.total || 0), data.image_generation?.total || 0) } };

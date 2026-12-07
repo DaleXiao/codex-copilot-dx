@@ -74,9 +74,14 @@ export function createM365Auth({ home, env = process.env, account, acquire = req
     account: cached ? { login: cached.account.login } : null });
   function getToken({ signal } = {}) {
     if (signal?.aborted) return Promise.reject(abortError(signal));
-    if (cached && cached.expiresAt - now() > 120000) return Promise.resolve(cached);
+    const currentNow = now();
+    if (cached && cached.expiresAt - currentNow > 120000) return Promise.resolve(cached);
+    const usableCached = cached && cached.expiresAt > currentNow ? cached : null;
     if (flight?.controller.signal.aborted) flight = null;
-    if (!flight && retryAt > now()) return Promise.reject(m365Error(lastError || "m365_auth_backoff"));
+    if (!flight && retryAt > currentNow) {
+      if (usableCached) return Promise.resolve(usableCached);
+      return Promise.reject(m365Error(lastError || "m365_auth_backoff"));
+    }
     if (!flight) {
       const controller = new AbortController(), current = generation;
       const entry = { controller, waiters: 0, settled: false, promise: null };
@@ -84,11 +89,17 @@ export function createM365Auth({ home, env = process.env, account, acquire = req
         .then(result => {
           if (current !== generation || controller.signal.aborted) throw abortError(controller.signal);
           m365AccountKey(result.account);
-          cached = result;lastError = null;retryAt = 0;checkedAt = new Date(now()).toISOString();return result;
+          const refreshedAt = now();
+          cached = result;lastError = null;
+          const remaining = result.expiresAt - refreshedAt;
+          // If the broker returns an already near-expiry token, throttle proactive refreshes instead of respawning per request.
+          retryAt = remaining <= 120000 ? refreshedAt + Math.min(Math.max(0, remaining), Math.min(30000, Math.max(5000, Math.floor(remaining / 2)))) : 0;
+          checkedAt = new Date(refreshedAt).toISOString();return result;
         }).catch(error => {
           if (current === generation && !controller.signal.aborted) {
             lastError = /^m365_[a-z_]+$/.test(error?.code || "") ? error.code : "m365_auth_failed";
             retryAt = now() + 60000;
+            if (cached && cached.expiresAt > now()) return cached;
           }
           throw error;
         }).finally(() => { entry.settled = true;if (flight === entry) flight = null; });

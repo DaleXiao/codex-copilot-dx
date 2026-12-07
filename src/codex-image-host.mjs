@@ -57,11 +57,37 @@ function imageType(bytes) {
 
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
 
+const MAX_THREADS = 64;
+const MAX_PENDING_REQUESTS = 256;
+const MAX_GENERATED_PER_THREAD = 64;
+
 export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchImpl = fetch, imageEnabled,
   now = Date.now, onEvent = () => {} } = {}) {
   baseUrl = imageHostBaseUrl(baseUrl);
   const requests = new Map(), threads = new Map(), active = new Map();
   let experimental = false, sequence = 0;
+  const rememberRequest = (id, entry) => {
+    if (id === undefined) return;
+    const key = JSON.stringify(id);
+    requests.delete(key);
+    while (requests.size >= MAX_PENDING_REQUESTS) requests.delete(requests.keys().next().value);
+    requests.set(key, entry);
+  };
+  const rememberThread = (id, context) => {
+    threads.delete(id);
+    threads.set(id, context);
+    if (threads.size <= MAX_THREADS) return;
+    const busy = new Set([...active.values()].map(item => item.threadId));
+    for (const candidate of threads.keys()) {
+      if (threads.size <= MAX_THREADS) break;
+      if (candidate !== id && !busy.has(candidate)) threads.delete(candidate);
+    }
+  };
+  const recordGenerated = (context, savedPath) => {
+    if (!context) return;
+    context.generated.push(savedPath);
+    if (context.generated.length > MAX_GENERATED_PER_THREAD) context.generated.splice(0, context.generated.length - MAX_GENERATED_PER_THREAD);
+  };
   const observe = (event, thread) => { try { onEvent({ event, ...(thread ? { thread: createHash("sha256").update(thread).digest("hex").slice(0, 32) } : {}) }); } catch {} };
   const root = path.join(codexHome, "generated_images", "ccdx");
   const folder = id => path.join(root, createHash("sha256").update(id).digest("hex").slice(0, 32));
@@ -134,7 +160,7 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
     const savedPath = path.join(directory, String(now()).padStart(16, "0") + "-" + String(sequence++).padStart(6, "0") + "-" + randomUUID() + "." + ext);
     await fs.writeFile(savedPath, bytes, { mode: 0o600, flag: "wx" });
     if (signal.aborted) { await fs.unlink(savedPath);signal.throwIfAborted(); }
-    context.generated.push(savedPath);
+    recordGenerated(context, savedPath);
     return { success: true, contentItems: [{ type: "inputImage", imageUrl: "data:" + mime + ";base64," + pixels },
       { type: "inputText", text: JSON.stringify({ savedPath, model: response.headers.get("x-ccdx-image-model") || "selected GitHub image model" }) }] };
   }
@@ -143,11 +169,11 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
     client(message) {
       if (message.method === "initialize") {
         experimental = message.params?.capabilities?.experimentalApi === true;
-        requests.set(JSON.stringify(message.id), { method: "initialize" });
+        rememberRequest(message.id, { method: "initialize" });
       }
       if (["thread/start", "thread/resume", "thread/fork"].includes(message.method)) {
         const remember = registered => {
-          requests.set(JSON.stringify(message.id), { method: message.method, params: message.params || {}, registered });
+          rememberRequest(message.id, { method: message.method, params: message.params || {}, registered });
           return registered ? { ...message, params: addImageHostTool(message.params || {}) } : message;
         };
         if (message.method === "thread/start" && experimental) return Promise.resolve(enabled()).then(remember);
@@ -155,22 +181,25 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
       }
       if (message.method === "turn/start") {
         const context = threads.get(message.params?.threadId);
-        if (context) context.attachments = (message.params.input || []).flatMap(value => value.type === "localImage" ? [path.resolve(context.cwd, value.path)]
-          : value.type === "image" && typeof value.url === "string" && value.url.startsWith("data:image/") ? [value.url] : []);
+        if (context) {
+          rememberThread(message.params.threadId, context);
+          context.attachments = (message.params.input || []).flatMap(value => value.type === "localImage" ? [path.resolve(context.cwd, value.path)]
+            : value.type === "image" && typeof value.url === "string" && value.url.startsWith("data:image/") ? [value.url] : []);
+        }
       }
       if (message.method === "turn/interrupt") for (const value of active.values()) if (value.threadId === message.params?.threadId) value.controller.abort(new Error("Image request cancelled"));
       return message;
     },
     codex(message) {
-      const pending = requests.get(JSON.stringify(message.id));
+      const pending = message.id === undefined ? undefined : requests.get(JSON.stringify(message.id));
       if (pending && !message.method) {
         requests.delete(JSON.stringify(message.id));const thread = message.result?.thread;
         if (!message.error && message.result && pending.method === "initialize") observe("connected");
         if (thread?.id && pending.registered) observe("registered", thread.id);
-        if (thread?.id && thread.cwd) threads.set(thread.id, { cwd: thread.cwd, roots: pending.params.runtimeWorkspaceRoots || [], attachments: [], generated: [] });
+        if (thread?.id && thread.cwd) rememberThread(thread.id, { cwd: thread.cwd, roots: pending.params.runtimeWorkspaceRoots || [], attachments: [], generated: [] });
       }
       if (message.method === "item/completed" && message.params?.item?.type === "imageGeneration" && message.params.item.savedPath) {
-        threads.get(message.params.threadId)?.generated.push(message.params.item.savedPath);
+        recordGenerated(threads.get(message.params.threadId), message.params.item.savedPath);
       }
     if (message.id === undefined || message.method !== "item/tool/call" || message.params?.namespace !== IMAGE_HOST_NAMESPACE || message.params?.tool !== "imagegen") return false;
       const controller = new AbortController(), key = JSON.stringify(message.id);
@@ -181,7 +210,7 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
         .finally(() => active.delete(key));
       return true;
     },
-    close() { observe("closed");for (const value of active.values()) value.controller.abort(new Error("Image host closed")); },
+    close() { observe("closed");for (const value of active.values()) value.controller.abort(new Error("Image host closed"));requests.clear();threads.clear(); },
   };
 }
 

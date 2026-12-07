@@ -29,7 +29,7 @@ export function claudeSupportForSync(support, observations) {
 }
 
 export function claudeSharedCapabilityPlan({ app = [], code = [], support = {} } = {}) {
-  const limitations = [], budgets = {}, caps = [], preserveRefs = [], consumers = [...app.map(model => ({ model, app: true })), ...code.map(model => ({ model, app: false }))];
+  const limitations = [], budgets = {}, caps = new Map(), preserveRefs = [], consumers = [...app.map(model => ({ model, app: true })), ...code.map(model => ({ model, app: false }))];
   let context = 0, output = 0, safeContext = consumers.length > 0, knownAdapters = true;
   for (const { model, app: desktop } of consumers) {
     const entry = claudeModelEntries([model], { desktopAliases: desktop })[0], values = model.capability?.values || {};
@@ -46,12 +46,21 @@ export function claudeSharedCapabilityPlan({ app = [], code = [], support = {} }
     const limited=desktop&&/^mythos-ccdx-\d+$/.test(id)?claudeEffortPrefix(values).length!==efforts.length:!claudeEffortsExpressible(values);
     if (efforts.length && !hint && limited) limitations.push({ model: model.id, code: "reasoning_levels_limited" });
     const visibleEfforts = hint ? efforts : desktop && /^mythos-ccdx-\d+$/.test(id) ? claudeEffortPrefix(values) : claudeEffortsExpressible(values) ? efforts : [];
-    if (visibleEfforts.length) caps.push(`${id.toLowerCase()}=${["effort", ...(visibleEfforts.includes("xhigh") ? ["xhigh_effort"] : []), ...(visibleEfforts.includes("max") ? ["max_effort"] : [])].join(",")}`);
+    if (visibleEfforts.length) {
+      const capId = id.toLowerCase();
+      const flags = caps.get(capId) || new Set();
+      flags.add("effort");
+      if (visibleEfforts.includes("xhigh")) flags.add("xhigh_effort");
+      if (visibleEfforts.includes("max")) flags.add("max_effort");
+      caps.set(capId, flags);
+    }
     else if(efforts.length)preserveRefs.push(id,...(model.route_id?claudeRouteAliases(model,model.route_id,desktop):[]));
     if (values.web_search && !values.web_search.includes("messages")) limitations.push({ model: model.id, code: "search_messages_unavailable" });
   }
   if (!safeContext) context = 0;
-  const capabilities = caps.join(";");
+  const capabilities = [...caps].map(([capId, flags]) =>
+    `${capId}=${["effort", "xhigh_effort", "max_effort"].filter(flag => flags.has(flag)).join(",")}`
+  ).join(";");
   if (capabilities.length > 8000) limitations.push({ code: "capability_list_limited" });
   return { state: consumers.length ? "planned" : "not_configured", context_tokens: context || null,
     preserve_refs: preserveRefs,
@@ -78,7 +87,13 @@ export function syncClaudeCapabilities(plan, options = {}) {
     for (const [key, value] of [["CLAUDE_CODE_MAX_CONTEXT_TOKENS", plan.context_tokens], ["CLAUDE_CODE_MAX_OUTPUT_TOKENS", plan.output_tokens], ["CLAUDE_CODE_MODEL_CAPABILITIES", plan.capabilities]]) {
       let selected=value;
       if(key==="CLAUDE_CODE_MODEL_CAPABILITIES"&&selected){
-        const keep=new Set(plan.preserve_refs||[]),previous=String(current.env?.[key]||"").split(";").filter(item=>keep.has(item.split("=")[0]));
+        const selectedIds=new Set(selected.split(";").filter(Boolean).map(item=>item.split("=")[0].toLowerCase()));
+        const keep=new Set((plan.preserve_refs||[]).map(ref=>String(ref).toLowerCase()));
+        const previous=[];
+        for(const item of String(current.env?.[key]||"").split(";").filter(Boolean)){
+          const itemId=item.split("=")[0].toLowerCase();
+          if(keep.has(itemId)&&!selectedIds.has(itemId)){selectedIds.add(itemId);previous.push(item);}
+        }
         selected=[selected,...previous].join(";");
       }
       if (selected && env[key] === undefined) operations.push({file:paths.code,keys:["env",key],value:String(selected),...(key==="CLAUDE_CODE_MODEL_CAPABILITIES"?{mergeCapabilities:true}:{})});

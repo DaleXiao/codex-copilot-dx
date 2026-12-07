@@ -190,6 +190,7 @@ export function createPrivacyModel(options = {}) {
   async function find(texts, { signal, isNeeded, onSubmitted, workSignal, cacheWindows, onWindowWork, onPlan } = {}) {
     if (signal?.aborted) throw signal.reason;await load();if (signal?.aborted) throw signal.reason;
     if (isNeeded && !isNeeded()) throw privacyFailure("cancelled");
+    if (stopped || !child || !child.stdin || child.stdin.destroyed) throw privacyFailure("engine_unavailable");
     if (jobs.size >= 8) throw privacyFailure("busy");
     const id = ++serial, input = JSON.stringify({ id, texts, ...(cacheWindows === false ? { cache_windows: false } : {}),
       ...(state.window_plan && onPlan ? { plan_windows: true } : {}) }) + "\n";
@@ -199,21 +200,35 @@ export function createPrivacyModel(options = {}) {
     for (const job of jobs.values()) pendingBytes += job.bytes;
     if (pendingBytes > 16 * 1024 * 1024) throw privacyFailure("busy");
     return new Promise((resolve, reject) => {
+      const target = child;
+      if (stopped || !target || !target.stdin || target.stdin.destroyed) { reject(privacyFailure("engine_unavailable"));return; }
       // The helper may still be executing after a waiter leaves. Keep its slot
       // and byte budget until its actual reply or deadline, never admit an
       // unbounded queue by reporting cancelled native work as already idle.
       const cancelled = () => { if (jobs.has(id)) { jobs.get(id).cancelled = true;signal?.removeEventListener("abort", cancelled);reject(signal?.reason || privacyFailure("cancelled"));changed(); } };
       const cancelWork = () => {
         const job = jobs.get(id);
-        if (!job || !state.cancel_between_windows || job.cancelRequested) return;
+        if (!job || !state.cancel_between_windows || job.cancelRequested || !target.stdin || target.stdin.destroyed) return;
         job.cancelRequested = true;changed();
-        child.stdin.write(JSON.stringify({ cancel_id: id }) + "\n", error => { if (error) fail(); });
+        try { target.stdin.write(JSON.stringify({ cancel_id: id }) + "\n", error => { if (error) fail(); }); }
+        catch { fail(); }
       };
       const finish = fn => value => { signal?.removeEventListener("abort", cancelled);workSignal?.removeEventListener("abort", cancelWork);fn(value); };
       const timer = setTimeout(() => { reject(privacyFailure("check_timeout"));fail(); }, 300000);
+      timer.unref?.();
       jobs.set(id, { resolve: finish(resolve), reject: finish(reject), timer, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
       try { onSubmitted?.(); } catch { /* Submission diagnostics do not own the native job. */ }
-      child.stdin.write(input, error => { if (error) fail(); });
+      try { target.stdin.write(input, error => { if (error) fail(); }); }
+      catch {
+        clearTimeout(timer);
+        jobs.delete(id);
+        signal?.removeEventListener("abort", cancelled);
+        workSignal?.removeEventListener("abort", cancelWork);
+        changed();
+        fail();
+        reject(privacyFailure("engine_unavailable"));
+        return;
+      }
       workSignal?.addEventListener("abort", cancelWork, { once: true });if (workSignal?.aborted) cancelWork();
     });
   }

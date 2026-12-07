@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS } from '../src/nightly-update.mjs';
+import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -129,4 +129,90 @@ test('worker spawn failure rejects readiness and never waits for a nonexistent p
  const child=new EventEmitter();child.connected=false;child.exitCode=null;child.signalCode=null;
  const worker=launchServiceWorker('/synthetic/missing',{forkImpl:()=>{queueMicrotask(()=>child.emit('error',Error('synthetic denied')));return child;}});
  await assert.rejects(worker.ready,/worker_failed/);await worker.stop();assert.equal((await worker.exited).code,1);
+});
+
+test('pruneNightlyRuntimes preserves complete unowned runtimes unless pruneUnowned is enabled and cleans partial residue', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-prune-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const complete = path.join(root, 'current-abc123');
+  const residue = path.join(root, 'candidate-def456');
+  const excluded = path.join(root, 'current-ghi789');
+  fs.mkdirSync(path.join(complete, 'codex-copilot-dx'), { recursive: true });
+  fs.writeFileSync(path.join(complete, 'codex-copilot-dx', 'package.json'), '{"version":"1.5.0"}');
+  fs.mkdirSync(residue, { recursive: true });
+  fs.writeFileSync(path.join(residue, 'leftover.tmp'), 'partial');
+  fs.mkdirSync(path.join(excluded, 'codex-copilot-dx'), { recursive: true });
+  fs.writeFileSync(path.join(excluded, 'codex-copilot-dx', 'package.json'), '{"version":"1.6.0"}');
+  const old = new Date(Date.now() - 600_000);
+  for (const dir of [complete, residue, excluded]) fs.utimesSync(dir, old, old);
+
+  await pruneNightlyRuntimes(root, { exclude: [excluded] });
+  assert.equal(fs.existsSync(complete), true, 'complete lease-less runtime must survive default prune');
+  assert.equal(fs.existsSync(residue), false, 'partial-delete residue must be cleaned');
+  assert.equal(fs.existsSync(excluded), true);
+
+  await pruneNightlyRuntimes(root, { pruneUnowned: true, exclude: [excluded] });
+  assert.equal(fs.existsSync(complete), false, 'unowned runtime is cleaned once default port is owned');
+  assert.equal(fs.existsSync(excluded), true, 'excluded active runtime must never be pruned');
+});
+
+test('supervisor prunes unowned runtimes only when taking port ownership and manual update refreshes idle baseline', { timeout: 5000 }, async t => {
+  const { EventEmitter } = await import('node:events');
+  const { runServiceSupervisor } = await import('../src/service-supervisor.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-sup-manual-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const runtimeRoot = path.join(root, 'runtimes'), globalTarget = path.join(root, 'global');
+  const oldUnowned = path.join(runtimeRoot, 'current-old111'), curDir = path.join(runtimeRoot, 'current-new222');
+  const curTarget = path.join(curDir, 'codex-copilot-dx');
+  for (const dir of [path.join(oldUnowned, 'codex-copilot-dx'), curTarget, globalTarget]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '1.2.22' }));
+  }
+  const stale = new Date(Date.now() - 600_000);
+  fs.utimesSync(oldUnowned, stale, stale);
+  const env = { XDG_CONFIG_HOME: path.join(root, 'config') };
+
+  // Reused boot must NOT prune unowned runtimes.
+  const reusedExit = await runServiceSupervisor({
+    environment: { target: globalTarget, package_root: curTarget }, env, processObj: new EventEmitter(),
+    retain: () => ({ directory: curDir, target: curTarget, cleanup() {} }), verify: async () => {},
+    launch: () => ({ ready: Promise.resolve({ reused: true, version: '1.2.22' }), exited: Promise.resolve({ code: 0 }), stop: async () => {} }), log() {},
+  });
+  assert.equal(reusedExit, 0);
+  assert.equal(fs.existsSync(oldUnowned), true);
+
+  // Owned default-port boot prunes stale unowned runtime, and manualUpdate refreshes baseline when activity total rose while idle.
+  const processObj = new EventEmitter(), phases = [];
+  let triggerManual, total = 3, active = 0;
+  const business = [{ id: 'codex', models: [['github', 'gpt-probe']] }];
+  const launch = (target, options) => {
+    if (target === curTarget) triggerManual = options.onManualUpdate;
+    let finish, closed = false; const exited = new Promise(resolve => { finish = resolve; });
+    const snap = () => ({ version: target === curTarget ? '1.2.22' : '1.2.23', fingerprint: 'same', business, busy: false, activity: { active, total } });
+    return {
+      ready: Promise.resolve(snap()), exited,
+      call: async action => ({ ...snap(), ...(action === 'quiesce' ? { state: { version: 1 } } : {}) }),
+      status: value => phases.push(value.phase), notice() {},
+      stop: async () => { if (!closed) { closed = true; finish({ code: 0 }); } },
+    };
+  };
+  const run = runServiceSupervisor({
+    environment: { target: globalTarget, package_root: curTarget }, env, processObj, launch,
+    retain: () => ({ directory: curDir, target: curTarget, cleanup() {} }), verify: async () => {},
+    timers: { setInterval: () => ({ unref() {} }), clearInterval() {} },
+    lookup: async () => ({ version: '1.2.23' }),
+    prepare: async () => {
+      total += 1; // A request finished while preparing; worker is idle again.
+      return { target: 'candidate', version: '1.2.23', cleanup() {}, install: async () => ({ commit() {}, rollback() {} }) };
+    },
+    log() {},
+  });
+  while (!triggerManual) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fs.existsSync(oldUnowned), false, 'owned default-port supervisor should prune stale unowned runtime');
+  triggerManual();
+  while (!phases.includes('updated') && !phases.includes('failed') && !phases.includes('deferred')) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(phases.includes('updated'), true, `expected updated phase, got ${JSON.stringify(phases)}`);
+  processObj.emit('SIGINT');
+  assert.equal(await run, 0);
 });

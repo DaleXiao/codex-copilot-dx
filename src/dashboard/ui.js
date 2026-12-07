@@ -23,6 +23,10 @@ const english = (key, values = {}) => String(key).replace(/\{(\w+)\}/g, (match, 
   return value && typeof value === "object" && typeof value.key === "string" ? english(value.key, value.values) : String(value ?? "");
 });
 const localize = (target, key, values = {}, attribute = "textContent") => {
+  if (key && typeof key === "object" && typeof key.key === "string") {
+    values = key.values || {};
+    key = key.key;
+  }
   if (globalThis.ccdxLanguage) return globalThis.ccdxLanguage.set(target, key, values, attribute);
   const value = english(key, values);
   if (attribute === "textContent") target.textContent = value;
@@ -154,7 +158,7 @@ function tableRow(values, { total = false, labels = [] } = {}) {
   if (total) row.className = "total-row";
   for (const [index, value] of values.entries()) {
     const cell = document.createElement("td");
-    if ((total && index === 0) || labels.includes(index)) localize(cell, value);
+    if ((total && index === 0) || labels.includes(index) || value && typeof value === "object" && typeof value.key === "string") localize(cell, value);
     else cell.textContent = value;
     row.append(cell);
   }
@@ -297,7 +301,10 @@ function catalogReadDetails(data) {
     ["catalog_http_cache", read.http_revalidation_requested ? phrase("catalog_revalidation_requested") : null], ["catalog_filtered", read.filtered],
     ["catalog_response_age", read.response_age_seconds], ["upstream_request_id", read.request_id], ["catalog_correlation", read.client_correlation_id]]) {
     if (value === null || value === undefined || value === "") continue;
-    const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);detail.textContent = String(value);fields.append(term, detail);
+    const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);
+    if (value && typeof value === "object" && typeof value.key === "string") localize(detail, value);
+    else detail.textContent = String(value);
+    fields.append(term, detail);
   }
 }
 const catalogClientName = id => ({ codex: "Codex App", claude_app: "Claude App", claude_code: "Claude Code", antigravity: "Antigravity" })[id] || id;

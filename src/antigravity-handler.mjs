@@ -432,6 +432,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             if(nativeKey)handoff.dispatched();
             counts.custom_generation++;abort.setTimeout(upstreamTimeoutMs,"upstream_timeout");
           })});
+        phase="privacy";
         session=privacy?.prepareSession?await privacy.prepareSession(original,{protocol:"gemini",client:"gemini",signal:abort.signal}):passthrough(original);
         phase="upstream";
         if(nativeKey&&!handoff.start(gateway.launch,nativeKey,{...nativeFlight,turn:nativeTurn?.turn}))
@@ -781,6 +782,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(chatInput){
         const retained=retainAntigravityChatMessages(chatInput.body,chatInput.request.contents,request.contents);
         const {messages,model:_model,reasoning_effort:_effort,user:_user,metadata:_metadata,...wire}=retained;
+        const neonChatTextRecovery=gateway&&chatGateway&&!compacting&&target.model==="gemini-4-neon"&&continued?.recovering
+          &&request.toolConfig?.functionCallingConfig?.mode==="NONE"&&Array.isArray(wire.tools)&&wire.tools.length>0;
         const permitted=request.tools?.length!==0 ? wire.tools : undefined;
         if(permitted!==undefined&&!Array.isArray(permitted))throw httpError("Invalid Chat tool list",400);
         converted.originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
@@ -793,7 +796,8 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           if(marker)value.content=value.content.replace(chatCheckpointPattern,"");
           return value;
         }),model:target.model,...(target.effort?{reasoning_effort:target.effort}:{})};
-        if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
+        if(neonChatTextRecovery){converted.chat.tools=wire.tools;converted.chat.tool_choice="none";}
+        else if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
         chatInput=null;
       }
       const checkpoint=inspection?.checkpointChat?.(converted.chat,compacting);
@@ -854,6 +858,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         max_output_tokens_requested:request.generationConfig?.maxOutputTokens,
         max_output_tokens_sent:converted.chat.max_completion_tokens??converted.chat.max_tokens,
         routing_reason:bound?"conversation_model":target.model==="gemini-4-carbon"&&target.effort==="low"?"background_default":"background_available"});
+      phase="privacy";
       session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
       let dispatchStarted=false;
       const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true,
@@ -961,6 +966,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
       const text=session.count?createPrivacyTextFragments(session):{push:value=>value,finish:()=>""};
       const refusal=session.count&&chatGateway?createPrivacyTextFragments(session):null;
+      const reasoningFragments=session.count&&chatGateway?new Map():null;
+      const reasoningRestorer=field=>{
+        let restorer=reasoningFragments.get(field);
+        if(!restorer){restorer=createPrivacyTextFragments(session);reasoningFragments.set(field,restorer);}
+        return restorer;
+      };
       const headers={"Content-Type":"text/event-stream","Cache-Control":"no-cache"};
       interruptedGatewayStream=Boolean(gateway);
       res.writeHead(200,headers);
@@ -1006,9 +1017,13 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           chatId ||= typeof value.id==="string"?value.id:undefined;
           if(usageEvent&&value.usage&&value.choices?.length===0)return;
           const choice=value.choices?.[0];
-          if(choice?.delta?.tool_calls?.length&&!choice.delta.content&&!choice.delta.refusal&&!choice.delta.reasoning_content)return;
+          const delta=choice?.delta;
+          const hasText=Boolean((typeof delta?.content==="string"?delta.content:Array.isArray(delta?.content)&&delta.content.length)
+            ||delta?.refusal||delta?.reasoning_content||delta?.reasoning_text||delta?.reasoning);
+          if(delta?.tool_calls?.length&&!hasText)return;
           if(value.choices?.length===0&&!value.usage)return;
-          if(chatFrames.length<16)chatFrames.push(value);
+          if(choice&&!hasText&&!value.usage&&!choice.finish_reason&&!delta?.role)return;
+          if(hasText||value.usage||chatFrames.length<16)chatFrames.push(value);
         }}:{}),
         onContent:()=>markAntigravityProgress("upstream_first_content"),onUsage:captureUsage,onOpaque,onError:(error,detail)=>{
         markResponseErrorOrigin("upstream_event");
@@ -1044,10 +1059,20 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
               delete choice.delta.tool_calls;
               if(choice.finish_reason)choice.finish_reason=null;
               if(typeof choice.delta.content==="string")choice.delta.content=text.push(choice.delta.content);
+              else if(Array.isArray(choice.delta.content)&&session.count){
+                choice.delta.content=choice.delta.content.map(part=>part&&typeof part==="object"&&part.type==="text"&&typeof part.text==="string"
+                  ?{...part,text:text.push(part.text)}:session.restoreValue(part));
+              }
               if(refusal&&typeof choice.delta.refusal==="string")choice.delta.refusal=refusal.push(choice.delta.refusal);
+              if(reasoningFragments)for(const field of ["reasoning_content","reasoning_text","reasoning"]){
+                if(typeof choice.delta[field]==="string")choice.delta[field]=reasoningRestorer(field).push(choice.delta[field]);
+              }
             }
-            if(compacting&&typeof restored.choices?.[0]?.delta?.content==="string"&&summaryText.length<1024*1024)
-              summaryText+=restored.choices[0].delta.content;
+            if(compacting&&summaryText.length<1024*1024){
+              const deltaContent=restored.choices?.[0]?.delta?.content;
+              if(typeof deltaContent==="string")summaryText+=deltaContent;
+              else if(Array.isArray(deltaContent))for(const part of deltaContent)if(part?.type==="text"&&typeof part.text==="string")summaryText+=part.text;
+            }
             const hasContent=restored.choices?.some(choice=>choice.delta?.content||choice.delta?.refusal);
             const wire="data: "+JSON.stringify({...restored,model:target.id})+"\n\n";
             if(reconnectKey&&!outputStarted){
@@ -1067,12 +1092,14 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             let tail=text.finish();
             if(chatFinish==="stop"&&compacting)tail+=saveChatCheckpoint(summaryText+tail)+(checkpoint?.pending?savePendingCheckpoint():"");
             const refusalTail=refusal?.finish();
-            if(tail||refusalTail){
+            const reasoningTails=reasoningFragments?[...reasoningFragments].map(([field,restorer])=>[field,restorer.finish()]).filter(([,value])=>value):[];
+            if(tail||refusalTail||reasoningTails.length){
               const frame=nativeChatReply(id,target.id,[],null);
               if(tail)frame.choices[0].delta.content=tail;
               if(refusalTail)frame.choices[0].delta.refusal=refusalTail;
+              for(const [field,value] of reasoningTails)frame.choices[0].delta[field]=value;
               if(!await writeOrDrain(res,"data: "+JSON.stringify(frame)+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
-              deliveredChatContent=true;markFirstOutput("delta");
+              if(tail||refusalTail){deliveredChatContent=true;markFirstOutput("delta");}
             }
             if(calls.length){
               markFirstOutput("delta");

@@ -43,3 +43,24 @@ test("body upload has its own deadline and does not spend the Messages preparati
   let text = "";for await (const chunk of response) text += chunk;
   assert.equal(response.statusCode, 200, text);assert.equal(f.calls(), 1);assert.equal(JSON.parse(text).stop_reason, "end_turn");
 });
+
+test("API transport refreshes if a prepared network becomes unhealthy while waiting in source admission", async t => {
+  const { SOURCE_HTTP_CONTEXT } = await import("../src/source-response.mjs");
+  let builds = 0, firstHealthy = true, fetchedFrom = [];
+  const source = createApiProvider({ config: { id: "api_queued", name: "Queued", enabled: true, base_url: "https://synthetic.test/v1",
+    endpoints: { messages: "https://synthetic.test/v1/messages" }, secret_ref: "a".repeat(32), auth_header: "bearer",
+    models: [{ id: body.model, protocols: ["messages"] }] }, env: {}, secrets: { get: async () => "synthetic-key" },
+    networkFactory: async () => {
+      const id = ++builds;
+      return { healthy: () => id === 1 ? firstHealthy : true, close() {},
+        fetch: async () => { fetchedFrom.push(id);return Response.json({ type: "message", model: body.model, id: "msg_q", content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }); } };
+    } });
+  t.after(() => source.close());
+  const response = await source.client.messages(body, {
+    [SOURCE_HTTP_CONTEXT]: { descriptor: () => ({ id: "api_queued" }),
+      scheduler: { run: async (_descriptor, fn, { args }) => { firstHealthy = false;return fn(args); } } },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(builds, 2);
+  assert.deepEqual(fetchedFrom, [2]);
+});

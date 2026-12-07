@@ -119,10 +119,23 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     const cooldown = body && !options.countTokens ? cooldowns[api] : null;
     const recovery = cooldown?.enter();let observed = false;
     try {
-      const transport = !closed && network && (network.healthy?.() ?? true) ? network : await getNetwork(options.signal);
+      let prepared;
+      try { prepared = !closed && network && (network.healthy?.() ?? true) ? network : await getNetwork(options.signal); }
+      catch (error) { throw proveUpstreamNotSent(error); }
       const generation = api === "gemini" ? body?.generationConfig : undefined;
       const thinkingLevel = generation?.thinkingConfig?.thinkingLevel;
-      const result = await sourceTransport(options, { send: transport.fetch, receiver: transport, args: [url, { method: body ? "POST" : "GET", headers, body: serialized, signal: options.signal }],
+      const dispatchFetch = async (targetUrl, init) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let transport = attempt === 0 ? prepared : null;
+          if (!transport || closed || !(transport.healthy?.() ?? true)) {
+            try { transport = !closed && network && (network.healthy?.() ?? true) ? network : await getNetwork(options.signal); }
+            catch (error) { throw proveUpstreamNotSent(error); }
+          }
+          if (!(transport.healthy?.() ?? true) && attempt === 0) continue;
+          return transport.fetch(targetUrl, init);
+        }
+      };
+      const result = await sourceTransport(options, { send: dispatchFetch, args: [url, { method: body ? "POST" : "GET", headers, body: serialized, signal: options.signal }],
         model: requestModel, bodyText: serialized, stream, observe: Boolean(body && options.observeUpstream !== false),
         evidence: body && !options.countTokens ? { max_output_tokens_sent: api === "messages" ? body.max_tokens : api === "chat" ? body.max_completion_tokens :
           api === "gemini" ? generation?.maxOutputTokens : body.max_output_tokens,

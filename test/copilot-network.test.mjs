@@ -95,3 +95,15 @@ test("a real CONNECT timeout retains evidence that Copilot inference was never s
     error => upstreamProvenNotSent(error) && error.cause?.code === "ETIMEDOUT");
   assert.equal(connects, 1);
 });
+
+test("Copilot network rebuilds when a freshly acquired transport is unhealthy before dispatch", async () => {
+  let builds = 0, used = [];
+  const fetch = createCopilotNetwork({ now: () => 0, env: {}, create: async () => {
+    const id = ++builds;
+    return { healthy: () => id > 1, fetch: async () => { used.push(id);return Response.json({ ok: true }); }, retire() {}, close() {} };
+  } });
+  const response = await fetch("https://example.test/chat/completions", { method: "POST", body: "fixture" });
+  assert.equal(response.status, 200);
+  assert.equal(builds, 2);
+  assert.deepEqual(used, [2]);
+});

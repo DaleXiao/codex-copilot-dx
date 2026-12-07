@@ -761,3 +761,81 @@ test("a usage request keeps the selected purpose that belongs to its refresh key
   assert.ok(h.requests.some(url => String(url).includes("purpose=conversation")));
   assert.ok(!h.requests.some(url => String(url).includes("purpose=compaction")));
 });
+
+test("localized phrase objects render cleanly without [object Object] in catalog details, failure rows, and usage details", async () => {
+  const h = harness({
+    language: true,
+    fetchFn: async url => {
+      if (url.startsWith("/_ccdx/status")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            name: "codex-copilot-dx",
+            stream_performance: {
+              recent_requests: [{
+                request_id: "req-fail-1",
+                at: "2026-10-01T10:00:00Z",
+                model: "gpt-6.1-sol",
+                application: "codex",
+                failed: true,
+                outcome: "failed",
+                origin: "upstream_http",
+                http_status: 503,
+                code: "upstream_unavailable",
+              }],
+            },
+            http_errors: {
+              actionable_recent: [{
+                request_id: "req-fail-1",
+                at: "2026-10-01T10:00:00Z",
+                model: "gpt-6.1-sol",
+                application: "codex",
+                origin: "upstream_http",
+                http_status: 503,
+                code: "upstream_unavailable",
+              }],
+              capability_recent: [],
+            },
+          }),
+        };
+      }
+      if (url.includes("/models/")) {
+        return {
+          ok: true,
+          json: async () => ({
+            source: "live",
+            upstream_host: "api.githubcopilot.com",
+            models: [{ id: "gpt-6.1-sol", vendor: "openai", endpoints: ["/responses"] }],
+            catalog_read: { source: "network", total: 1, claude: 0, gpt: 1, checked_at: "2026-10-01T10:00:00Z", local_cache_used: false, http_revalidation_requested: true, filtered: 0 },
+          }),
+        };
+      }
+      if (url.includes("/usage")) {
+        return {
+          ok: true,
+          json: async () => ({
+            source: "local_usage_log",
+            total: { model: "TOTAL", requests: 2, input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+            rows: [{ model: "gpt-6.1-sol", requests: 2, input_tokens: 100, output_tokens: 20, total_tokens: 120 }],
+            model_count: 1,
+          }),
+        };
+      }
+    },
+  });
+  await flush();
+  await flush();
+  const collectText = root => !root ? "" : [root.textContent || "", ...Object.values(root.attributes || {}), ...Object.values(root.dataset || {}), ...(root.children || []).flatMap(collectText)].join(" ");
+  for (const id of ["failures", "model-check-fields", "usage-body"]) {
+    const node = h.nodes.get(id);
+    assert.ok(node, `expected rendered node ${id}`);
+    const text = collectText(node);
+    assert.ok(text.trim().length > 0, `expected non-empty rendered content in ${id}`);
+    assert.doesNotMatch(text, /\[object Object\]/, `${id} must not contain [object Object]: ${text}`);
+  }
+  const failureRow = h.nodes.get("failures").children[0];
+  assert.equal(failureRow.children[0].getAttribute("data-i18n-field"), "time");
+  assert.ok(failureRow.children[0].getAttribute("data-field"));
+  assert.doesNotMatch(failureRow.children[0].getAttribute("data-field"), /\[object Object\]/);
+});

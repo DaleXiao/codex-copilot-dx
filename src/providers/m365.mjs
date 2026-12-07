@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
 import { sourceTransport } from "../source-transport.mjs";
 import { SOURCE_HTTP_CLIENT } from "../source-response.mjs";
 import { createM365Auth, m365Error } from "./m365-auth.mjs";
@@ -79,24 +80,24 @@ export function createM365Provider({ home, env = process.env, account: accountOv
   const paths = m365Paths({ home });
   const guardConversation = createM365ConversationGuard({ home });
   let catalog = null, account = null, catalogAt = 0, state = "idle", reason = null, flight = null, controller = null, generation = 0;
-  let network = null, networkFlight = null, cacheTtlAdjustments = 0;
+  let network = null, cacheTtlAdjustments = 0;
+  const networkInit = createAbortAwareSingleflight(), lifetime = new AbortController();
   let networkDiagnostic = null, catalogDiagnostic = null, catalogRead = null, lastCatalogResponse = null;
   const registry = { models: null, source: "unavailable", cacheState: "none", cacheSavedAtMs: null,
     refreshInFlight: false, generation: 0, lastError: null, lastErrorAtMs: null };
   const profile = () => account ? `m365:${M365_API_ORIGIN}:${m365AccountKey(account)}` : "m365:unavailable";
   async function transport(signal) {
+    if (state === "disabled") throw m365Error("m365_disabled");
     if (network?.healthy()) return network.fetch;
-    if (!networkFlight) {
-      const pending = (async () => {
-        network?.close();network = null;
-        const start = createNetwork || (await import("./m365-network.mjs")).createM365Network;
-        const opened = await start({ env, signal });
-        if (state === "disabled") { opened.close();throw m365Error("m365_disabled"); }
-        network = opened;networkDiagnostic = null;return opened.fetch;
-      })().finally(() => { if (networkFlight === pending) networkFlight = null; });
-      networkFlight = pending;
-    }
-    return networkFlight;
+    return networkInit.run("network", async sharedSignal => {
+      if (state === "disabled") throw m365Error("m365_disabled");
+      if (network?.healthy()) return network.fetch;
+      network?.close();network = null;
+      const start = createNetwork || (await import("./m365-network.mjs")).createM365Network;
+      const opened = await start({ env, signal: AbortSignal.any([sharedSignal, lifetime.signal]) });
+      if (state === "disabled" || sharedSignal.aborted) { opened.close();throw m365Error("m365_disabled"); }
+      network = opened;networkDiagnostic = null;return opened.fetch;
+    }, { signal });
   }
   function readObservation(value, source, savedAt, evidence = {}) {
     const claude = m365Models(value, "claude").length, gpt = m365Models(value, "gpt").length;
@@ -129,8 +130,12 @@ export function createM365Provider({ home, env = process.env, account: accountOv
     const serialized = body ? options.bodyText ?? JSON.stringify(body) : undefined;
     if (serialized !== undefined) requestHeaders["Content-Length"] = String(Buffer.byteLength(serialized));
     try {
-      const send = fetchImpl || await transport(options.signal);
-      const response = await sourceTransport(options, { send, args: [`${M365_API_BASE}${endpoint}`, { method: body ? "POST" : "GET", headers: requestHeaders,
+      const prepared = fetchImpl || await transport(options.signal);
+      const dispatchFetch = async (targetUrl, init) => {
+        const send = fetchImpl || (state !== "disabled" && network?.healthy() ? network.fetch : await transport(options.signal));
+        return send(targetUrl, init);
+      };
+      const response = await sourceTransport(options, { send: fetchImpl ? prepared : dispatchFetch, args: [`${M365_API_BASE}${endpoint}`, { method: body ? "POST" : "GET", headers: requestHeaders,
         ...(serialized !== undefined ? { body: serialized } : {}), signal: options.signal, redirect: "manual" }],
         model: body?.model, bodyText: serialized, stream: body?.stream === true, observe: Boolean(body && options.observeUpstream !== false),
         evidence: body && !options.countTokens ? { max_output_tokens_sent: endpoint.includes("messages") ? body.max_tokens : body.max_output_tokens } : undefined });
@@ -288,6 +293,6 @@ export function createM365Provider({ home, env = process.env, account: accountOv
       cache_ttl_adjustments: cacheTtlAdjustments,
       models: { total: catalog?.data.length || 0, claude: m365Models(catalog, "claude").length, gpt: m365Models(catalog, "gpt").length,
         source: registry.source, refreshed_at: catalogAt ? new Date(catalogAt).toISOString() : null }, refresh_in_flight: Boolean(flight) }),
-    close() { state = "disabled";generation += 1;controller?.abort();auth.reset();network?.close();network = null; },
+    close() { state = "disabled";generation += 1;lifetime.abort(m365Error("m365_disabled"));controller?.abort();auth.reset();network?.close();network = null; },
   };
 }

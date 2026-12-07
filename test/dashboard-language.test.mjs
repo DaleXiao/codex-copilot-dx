@@ -179,3 +179,18 @@ test("Chinese functional names remain translated and preserve their meaning", ()
   assert.match(reuseHint, /~.*覆盖不完整/);
   assert.match(reuseHint, /—.*未知/);
 });
+
+test("data-i18n-field localizes data-field attribute and updates across language toggles", () => {
+  const page = load();
+  const cell = node();
+  page.nodes.set("field-cell", cell);
+  page.language.set(cell, "time", {}, "data-field");
+  assert.equal(cell.getAttribute("data-i18n-field"), "time");
+  assert.equal(cell.getAttribute("data-field"), page.language.format("time"));
+  const english = cell.getAttribute("data-field");
+  page.toggle();
+  assert.equal(cell.getAttribute("data-field"), page.language.format("time"));
+  assert.notEqual(cell.getAttribute("data-field"), english);
+  page.toggle();
+  assert.equal(cell.getAttribute("data-field"), english);
+});

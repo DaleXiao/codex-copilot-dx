@@ -444,6 +444,32 @@ test("rejected WebSocket upgrades preserve upstream status and response body", {
   assert.equal(result.body, '{"error":"denied"}');
 });
 
+test("WebSocket upgrades return 502 cleanly when the upstream transport does not support upgrades", { timeout: 10_000 }, async t => {
+  let called = 0;
+  const noUpgrade = () => { called++;throw new Error("must not call upstream for unsupported upgrade"); };
+  noUpgrade.supportsUpgrade = false;
+  const bridge = await startPredictionTransport({ key, cert, overlay: () => null, requestImpl: noUpgrade });
+  t.after(() => bridge.close());
+  const secure = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: bridge.port, method: "CONNECT", path: "chatgpt.com:443" });
+    req.once("connect", (res, socket) => {
+      if (res.statusCode !== 200) { socket.destroy();reject(new Error(`CONNECT ${res.statusCode}`));return; }
+      const tlsSocket = tls.connect({ socket, servername: "chatgpt.com", ca: cert });
+      tlsSocket.once("secureConnect", () => resolve(tlsSocket));
+      tlsSocket.once("error", reject);
+    });
+    req.once("error", reject);req.end();
+  });
+  const agent = new https.Agent({ keepAlive: false });agent.createConnection = () => secure;t.after(() => agent.destroy());
+  const status = await new Promise((resolve, reject) => {
+    const req = https.request({ hostname: "chatgpt.com", path: "/ws", agent, headers: { connection: "Upgrade", upgrade: "websocket" } }, res => {
+      res.resume();res.on("end", () => resolve(res.statusCode));
+    });req.on("error", reject);req.end();
+  });
+  assert.equal(status, 502);
+  assert.equal(called, 0);
+});
+
 test("client abort and bridge close terminate active upstream responses", { timeout: 10_000 }, async t => {
   const closed = [];
   const f = await fixture(t, (_req, res) => {

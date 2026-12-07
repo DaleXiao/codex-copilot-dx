@@ -216,3 +216,66 @@ test('closed child stdin does not discard remaining stdout during shutdown', asy
   child.stdout.end('{"method":"final"}');child.stderr.end();child.emit('close', 0, null);
   assert.equal(await pending, 0);assert.equal(text, '{"method":"final"}');
 });
+
+test("image host bridge bounds pending requests, idle threads, generated history, and clears state on close", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-bounds-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "project");
+  await fs.mkdir(workspace);
+  const responses = [], releaseFetch = Promise.withResolvers(), fetchStarted = Promise.withResolvers();
+  const bridge = createImageHostBridge({
+    baseUrl: "http://127.0.0.1:1/v1",
+    codexHome: path.join(root, "profile"),
+    imageEnabled: async () => true,
+    sendToCodex: msg => responses.push(msg),
+    fetchImpl: async () => {
+      fetchStarted.resolve();
+      await releaseFetch.promise;
+      return Response.json({ data: [{ b64_json: png.toString("base64") }] });
+    },
+  });
+  t.after(() => { releaseFetch.resolve(); bridge.close(); });
+
+  await bridge.client({ id: "init-0", method: "initialize", params: { capabilities: { experimentalApi: true } } });
+  // Push >256 unmatched requests so oldest ("init-0") is evicted while the newest remains tracked.
+  for (let i = 1; i <= 260; i++) await bridge.client({ id: `req-${i}`, method: "thread/start", params: { cwd: workspace } });
+  // Register a busy thread ("t-busy") and start an in-flight tool call on it.
+  await bridge.client({ id: "busy-start", method: "thread/start", params: { cwd: workspace } });
+  bridge.codex({ id: "busy-start", result: { thread: { id: "t-busy", cwd: workspace } } });
+  assert.equal(bridge.codex({ id: "call-busy", method: "item/tool/call", params: { namespace: "ccdx_images", tool: "imagegen", threadId: "t-busy", arguments: { mode: "generate", prompt: "busy" } } }), true);
+  await fetchStarted.promise;
+
+  // Register 70 more threads (> MAX_THREADS = 64); idle oldest ("t-1") is evicted, busy thread ("t-busy") is retained.
+  for (let i = 1; i <= 70; i++) {
+    await bridge.client({ id: `treq-${i}`, method: "thread/start", params: { cwd: workspace } });
+    bridge.codex({ id: `treq-${i}`, result: { thread: { id: `t-${i}`, cwd: workspace } } });
+  }
+  // Evicted idle thread "t-1" cannot resolve relative local paths; retained "t-70" can.
+  const imgFile = path.join(workspace, "a.png");
+  await fs.writeFile(imgFile, png);
+  // Bounded generated history (>64) keeps latest path inside t-70.
+  for (let i = 0; i < 70; i++) {
+    bridge.codex({ method: "item/completed", params: { threadId: "t-70", item: { type: "imageGeneration", savedPath: path.join(root, `g-${i}.png`) } } });
+  }
+  releaseFetch.resolve();
+  while (responses.length < 1) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(responses[0].result.success, true);
+
+  // Evicted t-1 fails edit with unknown thread context; busy thread t-busy still has context and can edit its generated image.
+  const before = responses.length;
+  bridge.codex({ id: "call-evicted", method: "item/tool/call", params: { namespace: "ccdx_images", tool: "imagegen", threadId: "t-1", arguments: { mode: "edit", prompt: "x" } } });
+  while (responses.length === before) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(responses.at(-1).result.success, false);
+
+  const beforeBusy = responses.length;
+  bridge.codex({ id: "call-busy-2", method: "item/tool/call", params: { namespace: "ccdx_images", tool: "imagegen", threadId: "t-busy", arguments: { mode: "edit", prompt: "again" } } });
+  while (responses.length === beforeBusy) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(responses.at(-1).result.success, true);
+
+  // close() clears retained thread contexts too.
+  bridge.close();
+  const afterClose = responses.length;
+  bridge.codex({ id: "call-after-close", method: "item/tool/call", params: { namespace: "ccdx_images", tool: "imagegen", threadId: "t-70", arguments: { mode: "edit", prompt: "gone" } } });
+  while (responses.length === afterClose) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(responses.at(-1).result.success, false);
+});

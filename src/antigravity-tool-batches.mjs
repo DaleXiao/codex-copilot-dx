@@ -124,14 +124,15 @@ export function createAntigravityToolBatches(continuation) {
     const reasoning = typeof opaque?.value === "string" && opaque.value.length <= MAX_OPAQUE_LENGTH
       && Array.isArray(opaque.ids) && opaque.ids.length === calls.length
       && new Set(opaque.ids).size === calls.length && calls.every(call => opaque.ids.includes(call.id)) ? opaque.value : null;
+    const reasoningModel = reasoning && typeof opaque?.model === "string" && opaque.model ? opaque.model : null;
     const members = calls.map(({ id, name, args }) => ({ id, name, argumentsDigest: digest(args) }));
     // Reserve room for result digests before delivering any tools.
     const proofBytes = Buffer.byteLength(canonical([scope, anchor, members, ids])) + calls.length * 64
-      + Buffer.byteLength(reasoning || "") + 128;
+      + Buffer.byteLength(reasoning || "") + Buffer.byteLength(reasoningModel || "") + 128;
     if (!durable && state.bytes + proofBytes + bytes > MAX_LAUNCH_BYTES)
       throw conflict("Antigravity launch has reached its tool history limit", "capacity");
     const record = { scope, start, prefix, ...(normalized ? { canonical: true } : {}), ...(tail ? { tail } : {}),
-      members, ids, reasoning, calls, bytes, proofBytes, issued: 1, results: [], at: Date.now() };
+      members, ids, reasoning, ...(reasoningModel ? { reasoningModel } : {}), calls, bytes, proofBytes, issued: 1, results: [], at: Date.now() };
     if (durable) durable.records.put("batch", durable.id, "pending", { ...record, key: durable.id });
     else {
       records.push(record);
@@ -141,18 +142,22 @@ export function createAntigravityToolBatches(continuation) {
     return calls[0];
   }
 
-  function resume(launch, scope, request, owner, recovering, legacy, allowInterruption = false) {
+  function resume(launch, scope, request, owner, recovering, legacy, allowInterruption = false, { model, upstreamModel, previousModel } = {}) {
     if (!launch || !scope) return { request };
     const state = launches.get(launch);
     const durable = Boolean(continuation && owner);
     if (!durable && !state) return { request };
     const sameScope = record => record.scope === scope;
-    const current = durable ? continuation.view(scope, owner, db => db.list("batch", ["pending", "submitted"]).flatMap(row => {
-      if (row.id !== recovering?.id) return [row.value];
-      return recovering.keep ? [{ ...row.value, calls: null, members: row.value.members.slice(0, recovering.keep),
-        results: recovering.proofs ?? row.value.results,
-        reasoning: recovering.keep === row.value.members.length ? row.value.reasoning : null }] : [];
-    })) : state.records.filter(sameScope);
+    let wireModel;
+    const current = durable ? continuation.view(scope, owner, db => {
+      wireModel = db.get("wire-model", "model")?.value;
+      return db.list("batch", ["pending", "submitted"]).flatMap(row => {
+        if (row.id !== recovering?.id) return [row.value];
+        return recovering.keep ? [{ ...row.value, calls: null, members: row.value.members.slice(0, recovering.keep),
+          results: recovering.proofs ?? row.value.results,
+          reasoning: recovering.keep === row.value.members.length ? row.value.reasoning : null }] : [];
+      });
+    }) : state.records.filter(sameScope);
     const records = !durable && state.history ? state.history.filter(sameScope).concat(current) : current;
     if (!records.length) return { request };
     const { contents } = request;
@@ -274,7 +279,12 @@ export function createAntigravityToolBatches(continuation) {
       patches.push({ start, count: end - start, replacement: [
         { role: "model", parts: [...firstModel, ...callParts] }, { role: "user", parts: resultParts },
       ] });
-      if (record.reasoning) reasoningTurns.set(record.ids, record.reasoning);
+      const reasoningMatches = !upstreamModel ? true
+        : record.reasoningModel ? record.reasoningModel === upstreamModel
+        : wireModel?.upstreamModel ? wireModel.upstreamModel === upstreamModel
+        : wireModel?.id ? !model || wireModel.id === model
+        : !previousModel || !model || previousModel === model;
+      if (record.reasoning && reasoningMatches) reasoningTurns.set(record.ids, record.reasoning);
       if (contents.length === end) finalBatch = { record, proofs, allResultIdsMissing };
       else if (calls) throw conflict("Antigravity advanced before the tool batch was submitted", "advanced");
     }

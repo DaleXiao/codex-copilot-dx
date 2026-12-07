@@ -7,6 +7,7 @@ import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, hasAntigr
 import { distinguishAntigravityToolIds, restoreAntigravityToolIds } from "./antigravity-tool-ids.mjs";
 import { inspectParallelInterruption, projectParallelToolResults } from "./antigravity-parallel-recovery.mjs";
 import { legacyHistoryAttempts, matchCompactedToolAttempt, compactedDispatchStatus } from "./antigravity-legacy-history.mjs";
+import { ANTIGRAVITY_MODEL_PREFIX } from "./antigravity-models.mjs";
 
 const withPriorRequest = (error, attempt) => {
   if (attempt?.value?.requestId) error.reconnectRequestId = attempt.value.requestId;
@@ -410,7 +411,7 @@ export function createAntigravityContinuation(store) {
 
   function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity,
     { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false, legacyRecovery = false,
-      codeAssist = false, allowUnframedRecoveryTools = !codeAssist, model } = {}) {
+      codeAssist = false, allowUnframedRecoveryTools = !codeAssist, model, upstreamModel, previousModel } = {}) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
     history ??= prepareAntigravityCopilotHistory(raw);
@@ -747,6 +748,15 @@ export function createAntigravityContinuation(store) {
     }
     const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
     let finished = false, pendingRefusal = false, reversible;
+    function reasoningMatchesModel(db, proof) {
+      if (!proof?.value) return false;
+      if (!upstreamModel) return true;
+      if (proof.model) return proof.model === upstreamModel;
+      const marker = db.get("wire-model", "model")?.value;
+      if (marker?.upstreamModel) return marker.upstreamModel === upstreamModel;
+      if (marker?.id) return !model || marker.id === model;
+      return !previousModel || !model || previousModel === model;
+    }
     function verifyTools(parts, verifiedBatch = false) {
       if (inspected.has(parts)) return inspected.get(parts);
       const calls = parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
@@ -790,7 +800,7 @@ export function createAntigravityContinuation(store) {
             if (fromHistory) (historicalReceipts ??= new Set()).add(call.id);
             if (call.sourceId) sourceIds.set(call.id, call.sourceId);
           }
-          if (proof.value) reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
+          if (reasoningMatchesModel(db, proof)) reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
         }
         if (!tools && verifiedBatch) for (const call of calls) verifiedCalls.add(call.id);
         return tools || verifiedBatch || null;
@@ -866,13 +876,16 @@ export function createAntigravityContinuation(store) {
       },
       resumeCheckpoint(chat) {
         if (!checkpointResume || chat.messages.some(message => message.tool_calls?.some(call => waiting.value.ids.includes(call.id)))) return chat;
-        const proof = store.view(scope, owner, db => readToolProof(db, toolKey(waiting.value.ids)));
+        const { proof, attach } = store.view(scope, owner, db => {
+          const proof = readToolProof(db, toolKey(waiting.value.ids));
+          return { proof, attach: reasoningMatchesModel(db, proof) };
+        });
         if (!proof) throw historyUnverified();
         for (const call of proof.issued) {
           verifiedCalls.add(call.id);
           if (call.sourceId) sourceIds.set(call.id, call.sourceId);
         }
-        if (proof.value) reasoning.set(JSON.stringify([...waiting.value.ids].sort()), proof.value);
+        if (attach) reasoning.set(JSON.stringify([...waiting.value.ids].sort()), proof.value);
         return { ...chat, messages: [...chat.messages, ...savedCheckpoint.messages] };
       },
       begin(chat, claim, { atDispatch = false, requestId } = {}) {
@@ -966,7 +979,7 @@ export function createAntigravityContinuation(store) {
             remember(kind, record);
             db.put(kind, record, state, value);
           };
-          if (model && !db.get("wire-model", "model")) put("wire-model", "model", "verified", { id: model });
+          if (model && !db.get("wire-model", "model")) put("wire-model", "model", "verified", { id: model, ...(upstreamModel ? { upstreamModel } : {}) });
           if (legacy?.migration) put("migration", legacyToolHistory, "verified", { ...legacy.migration, confirmationGuard: true });
           if (latest) {
             put("attempt", latest.id, recovering ? "abandoned" : "complete", latest.value);
@@ -1148,7 +1161,7 @@ export function createAntigravityContinuation(store) {
   return {
     prepare,
     prepareNative,
-    scopeForChat(owner, model, groups, { missingAllowed = false } = {}) {
+    scopeForChat(owner, model, groups, { missingAllowed = false, acceptCopilotModel = false } = {}) {
       if (!groups.length) return null;
       const first = groups[0][0], issued = index("issued-call", first.id);
       const candidates = store.issuedScopes(owner, first.id);
@@ -1156,7 +1169,7 @@ export function createAntigravityContinuation(store) {
       if (candidates.length > 2) throw historyUnverified();
       const matches = candidates.filter(scope => store.view(scope, owner, db => {
         const marker = db.get("wire-model", "model");
-        if (marker?.value.id !== model) return false;
+        if (marker?.value.id !== model && !(acceptCopilotModel && typeof marker?.value.id === "string" && marker.value.id.startsWith(ANTIGRAVITY_MODEL_PREFIX))) return false;
         return groups.every(calls => {
           const reference = db.get("issued", calls === groups[0] ? issued : index("issued-call", calls[0].id))?.value.ref;
           return reference && matchDurableToolTurn(readToolProof(db, reference), calls) === true;

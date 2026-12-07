@@ -78,6 +78,23 @@ test("owner migration preserves the original scope and rejects mixed or already 
   assert.throws(() => store.conversation("other-account", model, ["session:legacy"], "credential"), conflict);
 });
 
+test("a shared Copilot conversation has one new scope and rejects conflicting legacy aliases", t => {
+  const store = fixture(t).open(), owner = "owner", channel = "github-copilot";
+  const ids = ["session:fixture"], carbon = "carbon", hydrogen = "hydrogen";
+  assert.equal(store.conversation(owner, carbon, ids, undefined, { channel }).scope,
+    store.conversation(owner, hydrogen, ids, undefined, { channel }).scope);
+  const save = (model, options) => {
+    const value = store.conversation(owner, model, ids, undefined, options);
+    store.change(value.scope, owner, db => db.bindAliases(value.aliases, { createScope: true }));
+  };
+  save(carbon);
+  save(hydrogen);
+  const conflict = { code: "ccdx_antigravity_continuation_conversation_conflict" };
+  assert.throws(() => store.conversation(owner, "other-model", ids, undefined, { channel, legacyModels: [carbon, hydrogen] }), conflict);
+  save(carbon, { channel });
+  assert.throws(() => store.conversation(owner, hydrogen, ids, undefined, { channel }), conflict);
+});
+
 test("committed pre-dispatch state survives abrupt process exit and fences late output", t => {
   const { options, open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   const moduleUrl = new URL("../src/antigravity-continuation-store.mjs", import.meta.url).href;

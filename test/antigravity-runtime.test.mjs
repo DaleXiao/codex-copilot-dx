@@ -13,6 +13,8 @@ import {writeGithubTokenMetadata} from "../src/auth-credentials.mjs";
 import {githubTokenFingerprint} from "../src/github-identity.mjs";
 import {createConversationSourceGuard} from "../src/conversation-source-guard.mjs";
 import {createAntigravityBindings} from "../src/antigravity-bindings.mjs";
+import {createAntigravityContinuationStore} from "../src/antigravity-continuation-store.mjs";
+import {createAntigravityContinuation} from "../src/antigravity-continuation.mjs";
 import {readClientGatewayKeys} from "../src/client-gateway-keys.mjs";
 import {userSettingsPath} from "../src/user-settings.mjs";
 import {invokeAdapter,invokeAdapterRequest} from "../test-support/adapter.mjs";
@@ -1087,40 +1089,226 @@ test("the first sync after upgrading reserves the previous picker's numbers befo
   assert.deepEqual(appeared.models["gemini-4-neon-high"],native.models["gemini-4-neon-high"]);
 });
 
-test("a legacy native Gemini conversation requires its specific model switch before changing families",async t=>{
-  const f=fixture(t), carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
+test("an existing Copilot conversation switches Copilot models seamlessly while isolating reasoning_opaque and keeping source/account guards",async t=>{
+  const f=fixture(t), carbon="ccdx-copilot-gemini-4-carbon-high", carbonLow="ccdx-copilot-gemini-4-carbon-low", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
   const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
-  const calls=[];
-  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"fixture-credential",
-    models:()=>all,client:{async chatCompletions(value,dispatch){await dispatch.onUpstreamStart();calls.push(value.model);return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});}},
+  const dispatched=[];
+  let token="fixture-credential";
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>token,
+    models:()=>all,client:{async chatCompletions(value,dispatch){
+      await dispatch.onUpstreamStart();
+      dispatched.push(value);
+      if(dispatched.length===1)return Response.json({choices:[{finish_reason:"tool_calls",message:{
+        reasoning_opaque:"carbon-sealed",
+        tool_calls:[{id:"call_carbon",type:"function",function:{name:"lookup",arguments:'{"q":"carbon"}'}}],
+      }}]});
+      if(dispatched.length===2)return Response.json({choices:[{finish_reason:"tool_calls",message:{
+        reasoning_opaque:"hydrogen-sealed",
+        tool_calls:[{id:"call_hydrogen",type:"function",function:{name:"lookup",arguments:'{"q":"hydrogen"}'}}],
+      }}]});
+      return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
+    }},
   });
   await runtime.action({action:"enable",accept_background_copilot:true});
-  const send=(model,id="existing")=>{
-    const body={model,requestType:"agent",request:{labels:{root_cascade_id:id},contents:[{role:"user",parts:[{text:"fixture"}]}]}};
+  assert.equal(Object.hasOwn(runtime.snapshot(),"model_switches"),false);
+  await assert.rejects(runtime.action({action:"confirm-model-switch"}),/Unknown Gemini operation/);
+  await assert.rejects(runtime.action({action:"confirm-model-switch",model_switch_id:"a".repeat(32)}),/Invalid Gemini operation/);
+  const send=(model,contents,id="existing")=>{
+    const body={model,requestType:"agent",request:{labels:{root_cascade_id:id},
+      tools:[{functionDeclarations:[{name:"lookup"}]}],contents}};
     const req=Readable.from([JSON.stringify(body)]);
     Object.assign(req,{method:"POST",url:"/antigravity/v1internal:generateContent",headers:{host:"127.0.0.1:2026",
-      "content-type":"application/json"},socket:{remoteAddress:"127.0.0.1"}});
+      authorization:"Bearer native-client-token","content-type":"application/json"},socket:{remoteAddress:"127.0.0.1"}});
     return invokeAdapterRequest({},req,runtime.handle);
   };
-  assert.equal((await send(carbon)).status,200);
-  const conflict=await send(hydrogen);
-  assert.equal(conflict.status,409,conflict.text);
-  assert.match(conflict.text,/ccdx_antigravity_model_switch_required/);
-  assert.match(conflict.text,/Carbon.*Hydrogen/);
-  assert.deepEqual(calls,["gemini-4-carbon"]);
-  const [request]=runtime.snapshot().model_switches;
-  assert.match(request.fromLabel,/Carbon/);
-  assert.match(request.toLabel,/Hydrogen/);
-  assert.equal((await send(carbon)).status,200);
-  assert.equal(runtime.snapshot().model_switches.length,0);
-  assert.equal((await send(hydrogen)).status,409);
-  const second=runtime.snapshot().model_switches[0];
-  await assert.rejects(runtime.action({action:"confirm-model-switch",model_switch_id:request.id}),/no longer current/);
-  await runtime.action({action:"confirm-model-switch",model_switch_id:second.id});
-  const approved=await send(hydrogen);
-  assert.equal(approved.status,200,approved.text);
-  assert.deepEqual(calls,["gemini-4-carbon","gemini-4-carbon","gemini-4-hydrogen"]);
-  assert.equal(runtime.snapshot().model_switches.length,0);
+  const turn1=[{role:"user",parts:[{text:"start"}]}];
+  assert.equal((await send(carbon,turn1)).status,200);
+  const turn2=[...turn1,
+    {role:"model",parts:[{functionCall:{id:"call_carbon",name:"lookup",args:{q:"carbon"}}}]},
+    {role:"user",parts:[{functionResponse:{id:"call_carbon",name:"lookup",response:{ok:1}}}]}];
+  const switched=await send(hydrogen,turn2);
+  assert.equal(switched.status,200,switched.text);
+  assert.equal(dispatched[1].model,"gemini-4-hydrogen");
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  const turn3=[...turn2,
+    {role:"model",parts:[{functionCall:{id:"call_hydrogen",name:"lookup",args:{q:"hydrogen"}}}]},
+    {role:"user",parts:[{functionResponse:{id:"call_hydrogen",name:"lookup",response:{ok:2}}}]}];
+  const switchedBack=await send(carbonLow,turn3);
+  assert.equal(switchedBack.status,200,switchedBack.text);
+  assert.equal(dispatched[2].model,"gemini-4-carbon");
+  assert.equal(dispatched[2].reasoning_effort,"low");
+  const assistants=dispatched[2].messages.filter(message=>message.role==="assistant");
+  assert.equal(assistants[0]?.reasoning_opaque,"carbon-sealed");
+  assert.equal(assistants[1]?.reasoning_opaque,undefined);
+  const googleSwitch=await send("gemini-3.8-flash-tiered",[...turn3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"google"}]}]);
+  assert.equal(googleSwitch.status,409,googleSwitch.text);
+  assert.match(googleSwitch.text,/ccdx_conversation_source_changed/);
+  token="different-github-account-token";
+  const otherAccount=await send(hydrogen,[...turn3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"other account"}]}]);
+  assert.equal(otherAccount.status,409,otherAccount.text);
+  assert.match(otherAccount.text,/ccdx_conversation_source_changed/);
+});
+
+test("a pre-upgrade Copilot SQLite conversation switches Copilot models seamlessly without leaking prior reasoning_opaque",async t=>{
+  const f=fixture(t), home={home:f.home,env:f.options.env};
+  const carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
+  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
+  const token="pre-upgrade-copilot-token", session="pre-upgrade-session";
+  const dispatched=[];
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>token,
+    models:()=>all,client:{async chatCompletions(value,dispatch){
+      await dispatch.onUpstreamStart();
+      dispatched.push(value);
+      return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
+    }},
+  });
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  const salt=readClientGatewayKeys({...home,create:false}).codex;
+  const legacyGuard=createConversationSourceGuard(home), legacyProfile="codex:"+githubTokenFingerprint(token);
+  const owner="github-credential:"+githubTokenFingerprint(token);
+  const lead=[{role:"user",parts:[{text:"before upgrade"}]}];
+  const carbonBody={model:carbon,requestType:"agent",request:{labels:{root_cascade_id:session},contents:lead}};
+  await legacyGuard("gemini",legacyProfile,{messages:[]},{session_id:session},salt);
+  await createAntigravityBindings(home,legacyGuard).prepare(carbonBody,legacyProfile,1)(new AbortController().signal);
+  // Seed a pre-upgrade SQLite conversation bound only under [owner, carbon, "cascade:..."] with no channel alias or proof.model.
+  const store=createAntigravityContinuationStore(home);
+  t.after(()=>store.close());
+  const continuation=createAntigravityContinuation(store);
+  const legacyIdentity=store.conversation(owner,carbon,["cascade:"+session]);
+  const turn=continuation.prepare(legacyIdentity.scope,owner,{contents:lead},legacyIdentity.aliases,true,undefined,{codeAssist:true,model:carbon});
+  turn.begin({messages:[{role:"user",content:"before upgrade"}]},undefined,{atDispatch:true});
+  turn.finish([{id:"legacy_call",name:"lookup",args:{q:"old"}}],{value:"legacy-carbon-sealed",ids:["legacy_call"]});
+  const send=(model,contents)=>{
+    const body={model,requestType:"agent",request:{labels:{root_cascade_id:session},
+      tools:[{functionDeclarations:[{name:"lookup"}]}],contents}};
+    const req=Readable.from([JSON.stringify(body)]);
+    Object.assign(req,{method:"POST",url:"/antigravity/v1internal:generateContent",headers:{host:"127.0.0.1:2026",
+      authorization:"Bearer native-client-token","content-type":"application/json"},socket:{remoteAddress:"127.0.0.1"}});
+    return invokeAdapterRequest({},req,runtime.handle);
+  };
+  const turn2=[...lead,
+    {role:"model",parts:[{functionCall:{id:"legacy_call",name:"lookup",args:{q:"old"}}}]},
+    {role:"user",parts:[{functionResponse:{id:"legacy_call",name:"lookup",response:{ok:1}}}]}];
+  const switched=await send(hydrogen,turn2);
+  assert.equal(switched.status,200,switched.text);
+  assert.equal(dispatched[0].model,"gemini-4-hydrogen");
+  assert.equal(dispatched[0].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  const turn3=[...turn2,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"back to carbon"}]}];
+  const back=await send(carbon,turn3);
+  assert.equal(back.status,200,back.text);
+  assert.equal(dispatched[1].model,"gemini-4-carbon");
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"legacy-carbon-sealed");
+});
+
+test("standalone GenAI and Chat gateways switch Copilot models seamlessly across tool calls, serial batches, and checkpoints",async t=>{
+  const f=fixture(t,"stopped");
+  const carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
+  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
+  const dispatched=[];
+  let gateway, stage=0;
+  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"gateway-switch-account",models:()=>all,
+    applicationControl:{snapshot:()=>({}),check:async()=>{},openStandaloneAntigravity:async prepare=>{
+      gateway=await prepare({version:"2.38.0"});return {status:"opened"};
+    }},
+    client:{async chatCompletions(value,options){
+      await options.onUpstreamStart();
+      dispatched.push(value);
+      stage++;
+      if(stage===1)return Response.json({choices:[{finish_reason:"tool_calls",message:{
+        reasoning_opaque:"batch-carbon-sealed",
+        tool_calls:[
+          {id:"batch_1",type:"function",function:{name:"lookup",arguments:'{"n":1}'}},
+          {id:"batch_2",type:"function",function:{name:"lookup",arguments:'{"n":2}'}},
+        ],
+      }}]});
+      if(stage===4)return new Response("data: "+JSON.stringify({id:"chat_1",choices:[{delta:{
+        reasoning_opaque:"chat-carbon-sealed",
+        tool_calls:[{index:0,id:"chat_c1",type:"function",function:{name:"lookup",arguments:'{"n":3}'}}],
+      },finish_reason:"tool_calls"}]})+"\n\ndata: [DONE]\n\n");
+      if(value.stream)return new Response("data: "+JSON.stringify({id:"chat_ok",choices:[{delta:{content:"ok"},finish_reason:"stop"}]})+"\n\ndata: [DONE]\n\n");
+      return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
+    }},
+  });
+  await runtime.action({action:"enable",accept_background_copilot:true});
+  const send=(route,body)=>new Promise((resolve,reject)=>{
+    const env=gateway.environment;
+    const req=httpsRequest(new URL(route,env.AGY_LLM_GATEWAY_URL),{ca:fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),
+      method:"POST",agent:false,signal:AbortSignal.timeout(5000),
+      headers:{authorization:"Bearer "+env.AGY_LLM_GATEWAY_API_KEY,"content-type":"application/json"}},reply=>{
+      let text="";reply.setEncoding("utf8");reply.on("data",chunk=>{text+=chunk;});
+      reply.once("end",()=>resolve({status:reply.statusCode,text}));
+    });
+    req.once("error",reject);req.end(JSON.stringify(body));
+  });
+  // 1. Standalone GenAI gateway: serial tool batch issued on Carbon, completed on Hydrogen, then continued back on Carbon.
+  await runtime.action({action:"gateway-open",wire_protocol:"genai"});
+  const tools=[{functionDeclarations:[{name:"lookup"}]}];
+  const gLead=[{role:"user",parts:[{text:"serial batch"}]}];
+  const g1=await send(`/v1beta/models/${carbon}:generateContent`,{sessionId:"genai-switch",tools,contents:gLead});
+  assert.equal(g1.status,200,g1.text);
+  assert.equal(JSON.parse(g1.text).candidates[0].content.parts[0].functionCall.id,"batch_1");
+  const gStep2=[...gLead,
+    {role:"model",parts:[{functionCall:{id:"batch_1",name:"lookup",args:{n:1}}}]},
+    {role:"user",parts:[{functionResponse:{id:"batch_1",name:"lookup",response:{v:1}}}]}];
+  const g2=await send(`/v1beta/models/${carbon}:generateContent`,{sessionId:"genai-switch",tools,contents:gStep2});
+  assert.equal(g2.status,200,g2.text);
+  assert.equal(JSON.parse(g2.text).candidates[0].content.parts[0].functionCall.id,"batch_2");
+  const gStep3=[...gStep2,
+    {role:"model",parts:[{functionCall:{id:"batch_2",name:"lookup",args:{n:2}}}]},
+    {role:"user",parts:[{functionResponse:{id:"batch_2",name:"lookup",response:{v:2}}}]}];
+  const g3=await send(`/v1beta/models/${hydrogen}:generateContent`,{sessionId:"genai-switch",tools,contents:gStep3});
+  assert.equal(g3.status,200,g3.text);
+  assert.equal(dispatched[1].model,"gemini-4-hydrogen");
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  const replay=await send(`/v1beta/models/${carbon}:generateContent`,{sessionId:"genai-switch",tools,contents:gStep3});
+  assert.equal(replay.status,409,replay.text);
+  assert.equal(dispatched.length,2);
+  const g4=await send(`/v1beta/models/${carbon}:generateContent`,{sessionId:"genai-switch",tools,
+    contents:[...gStep3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"again on carbon"}]}]});
+  assert.equal(g4.status,200,g4.text);
+  assert.equal(dispatched[2].model,"gemini-4-carbon");
+  assert.equal(dispatched[2].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"batch-carbon-sealed");
+  // 2. Standalone Chat gateway: tool call issued on Carbon, continued + compacted on Hydrogen, checkpoint resumed on Carbon.
+  await runtime.action({action:"gateway-open",wire_protocol:"openai"});
+  const chatTools=[{type:"function",function:{name:"lookup",parameters:{type:"object",properties:{}}}}];
+  const cLead=[{role:"system",content:"fixture"},{role:"user",content:"<USER_REQUEST>chat switch</USER_REQUEST><ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>"}];
+  const c1=await send("/v1/chat/completions",{model:carbon,stream:true,messages:cLead,tools:chatTools});
+  assert.equal(c1.status,200,c1.text);
+  assert.match(c1.text,/chat_c1/);
+  const cFollow=[...cLead,
+    {role:"assistant",content:null,tool_calls:[{id:"chat_c1",type:"function",function:{name:"lookup",arguments:'{"n":3}'}}]},
+    {role:"tool",tool_call_id:"chat_c1",content:'{"v":3}'}];
+  const c2=await send("/v1/chat/completions",{model:hydrogen,stream:true,messages:cFollow,tools:chatTools});
+  assert.equal(c2.status,200,c2.text);
+  assert.equal(dispatched[4].model,"gemini-4-hydrogen");
+  assert.equal(dispatched[4].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  const summaryPrompt="You have been working on the task described above but have not yet completed\nit. Write a continuation summary that will allow you (or another instance of\nyourself) to resume work efficiently in a future context window where the\nfull conversation history will NOT be available—only this summary.\n\nWrap your response in <summary></summary> tags.";
+  const cCompactHistory=[...cFollow,{role:"assistant",content:"ok"},
+    {role:"user",content:"<USER_REQUEST>\n/compact \n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>"},
+    {role:"user",content:summaryPrompt+"\n\n\nON-DEMAND COMPACTION:\nThe user triggered this compaction."}];
+  const cCompact=await send("/v1/chat/completions",{model:hydrogen,stream:true,messages:cCompactHistory,tools:chatTools});
+  assert.equal(cCompact.status,200,cCompact.text);
+  const summary=cCompact.text.split("\n").filter(line=>line.startsWith("data: {")).map(line=>JSON.parse(line.slice(6)).choices?.[0]?.delta?.content??"").join("");
+  assert.match(summary,/<!--ccdx-chat:[0-9a-f]{64}-->/);
+  const cResumed=[cLead[0],{role:"user",content:"<CONTEXT_SUMMARY>\n"+summary+"\n</CONTEXT_SUMMARY>"},
+    {role:"user",content:"<USER_REQUEST>after checkpoint</USER_REQUEST><ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>"}];
+  const cAfter=await send("/v1/chat/completions",{model:carbon,stream:true,messages:cResumed,tools:chatTools});
+  assert.equal(cAfter.status,200,cAfter.text);
+  assert.equal(dispatched[6].model,"gemini-4-carbon");
+  assert.equal((await send("/v1/chat/completions",{model:hydrogen,stream:true,messages:cResumed,tools:chatTools})).status,409);
+
+  const store=createAntigravityContinuationStore({home:f.home,env:f.options.env});
+  const owner="github-credential:"+githubTokenFingerprint("gateway-switch-account");
+  const oldMarker=store.fingerprint("chat-checkpoint","pre-upgrade fixture");
+  const oldCheckpoint=store.conversation(owner,hydrogen,["chat-checkpoint:"+oldMarker]);
+  store.change(oldCheckpoint.scope,owner,db=>db.bindAliases(oldCheckpoint.aliases,{createScope:true}));
+  store.close();
+  const cOld=[cLead[0],{role:"user",content:"<CONTEXT_SUMMARY>old summary<!--ccdx-chat:"+oldMarker+"--></CONTEXT_SUMMARY>"},
+    {role:"user",content:"<USER_REQUEST>resume after upgrade</USER_REQUEST><ADDITIONAL_METADATA>fixture</ADDITIONAL_METADATA>"}];
+  const upgraded=await send("/v1/chat/completions",{model:carbon,stream:true,messages:cOld,tools:chatTools});
+  assert.equal(upgraded.status,200,upgraded.text);
+  assert.equal(dispatched[7].model,"gemini-4-carbon");
+  assert.equal((await send("/v1/chat/completions",{model:hydrogen,stream:true,messages:cOld,tools:chatTools})).status,409);
 });
 
 test("an existing native Gemini conversation keeps its verified effort when its catalog default changes",async t=>{

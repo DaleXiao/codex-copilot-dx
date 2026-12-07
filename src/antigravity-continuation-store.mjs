@@ -243,22 +243,39 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     issuedScopes(owner, id) {
       return guarded(() => toolScopes.all(hash("issued-call", id), ownerId(owner)).map(row => row.conversation));
     },
-    conversation(owner, model, ids, previousOwner) {
+    conversation(owner, model, ids, previousOwner, { channel, legacyModels = [] } = {}) {
       return guarded(() => {
-        const keyFor = (identity, id) => hash("conversation-alias", JSON.stringify([identity, model, id]));
-        const keys = ids.map(id => keyFor(owner, id));
-        const routes = keys.map(key => findAlias.get(key)?.conversation);
-        const known = routes.filter(Boolean);
+        const keyFor = (identity, scopeModel, id) => hash("conversation-alias", JSON.stringify([identity, scopeModel, id]));
+        const modelKeys = ids.map(id => keyFor(owner, model, id));
+        const channelKeys = channel ? ids.map(id => keyFor(owner, channel, id)) : null;
+        const extraModels = [...new Set(legacyModels.filter(item => typeof item === "string" && item && item !== model && item !== channel))];
+        const channelRoutes = channelKeys ? channelKeys.map(key => findAlias.get(key)?.conversation) : null;
+        const modelRoutes = modelKeys.map(key => findAlias.get(key)?.conversation);
+        const routes = ids.map((_, index) => channelRoutes?.[index] || modelRoutes[index]);
+        const known = [...(channelRoutes || []), ...modelRoutes].filter(Boolean);
         const migrated = [], matchedCredentials = new Set();
+        const lookupLegacy = (identity, id, scopeModels) => scopeModels
+          .map(scopeModel => findAlias.get(keyFor(identity, scopeModel, id))?.conversation)
+          .filter(Boolean);
+        if (extraModels.length && routes.some(route => !route)) {
+          ids.forEach((id, index) => {
+            if (routes[index]) return;
+            const prior = lookupLegacy(owner, id, extraModels);
+            if (!prior.length) return;
+            routes[index] = prior[0];
+            known.push(...prior);
+          });
+        }
         if (previousOwner && routes.some(route => !route)) {
           const compatible = new Set([previousOwner, ...linkedCredentials(owner)]);
+          const lookupModels = [channel, model, ...extraModels].filter(Boolean);
           ids.forEach((id, index) => {
             if (routes[index]) return;
             let matched = false;
             for (const credential of compatible) {
-              const prior = findAlias.get(keyFor(credential, id))?.conversation;
-              if (!prior) continue;
-              known.push(prior);
+              const prior = lookupLegacy(credential, id, lookupModels);
+              if (!prior.length) continue;
+              known.push(...prior);
               matchedCredentials.add(credential);
               matched = true;
             }
@@ -272,12 +289,26 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           const savedOwner = db.prepare("SELECT owner FROM scopes WHERE id=?").get(rowId)?.owner;
           if (savedOwner !== nextOwner && ![...matchedCredentials].some(credential => ownerId(credential) === savedOwner))
             throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation ownership.");
-          scoped(scope, owner).bindAliases(migrated.map(index => keys[index]));
+          const bind = [];
+          for (const index of migrated) {
+            if (channelKeys && !channelRoutes[index]) bind.push(channelKeys[index]);
+            if (!modelRoutes[index]) bind.push(modelKeys[index]);
+          }
+          scoped(scope, owner).bindAliases(bind);
           if (savedOwner !== nextOwner) db.prepare("UPDATE scopes SET owner=? WHERE id=?").run(nextOwner, rowId);
           if (matchedCredentials.has(previousOwner)) rememberCredential(owner, previousOwner);
-          for (const index of migrated) routes[index] = scope;
+          for (const index of migrated) {
+            routes[index] = scope;
+            if (channelRoutes) channelRoutes[index] = scope;
+            modelRoutes[index] = scope;
+          }
         });
-        return { scope: known[0] || hash("conversation", keys[0]), aliases: keys.filter((_, index) => !routes[index]) };
+        const aliases = [];
+        for (let index = 0; index < ids.length; index++) {
+          if (channelKeys && !channelRoutes[index]) aliases.push(channelKeys[index]);
+          if (!modelRoutes[index]) aliases.push(modelKeys[index]);
+        }
+        return { scope: known[0] || hash("conversation", channelKeys?.[0] || modelKeys[0]), aliases, existing: known.length > 0, matched: routes.every(Boolean) };
       });
     },
     linkedCredentials(owner) {

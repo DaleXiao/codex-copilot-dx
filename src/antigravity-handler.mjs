@@ -35,7 +35,7 @@ const controlMethods=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminContro
 const smallReadControls=new Set(["loadCodeAssist","fetchUserInfo","fetchAdminControls","fetchAvailableModels","retrieveUserQuotaSummary","listExperiments"]);
 const recoverableToolErrors=new Set(["ccdx_antigravity_incomplete_tool_turn","ccdx_antigravity_ambiguous_tool_result",
   "ccdx_antigravity_tool_batch_issued_step","ccdx_antigravity_tool_batch_issued_call","ccdx_antigravity_tool_batch_advanced"]);
-const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified","outcome_unknown"]
+const terminalContinuationErrors=new Set(["header_timeout","reply_not_delivered","already_sent","previous_generation_failed","history_unverified"]
   .map(reason=>"ccdx_antigravity_continuation_"+reason));
 // Bare picker enums in the gateway's allocation range have no stable source or model identity.
 const isGatewayPlaceholder = model => typeof model === "string" && /^MODEL_PLACEHOLDER_M5\d{2}$/i.test(model);
@@ -1153,7 +1153,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       }
       else{
         detachedStatusCode=error.statusCode||502;
-        const noRetry=typeof error.code==="string"&&(terminalContinuationErrors.has(error.code)||error.code.startsWith("ccdx_compaction_"));
+        const noRetry=error.noRetry===true||typeof error.code==="string"&&(terminalContinuationErrors.has(error.code)||error.code.startsWith("ccdx_compaction_"));
         sendJsonError(res,error,detachedStatusCode,{noRetry});
       }
     }finally{

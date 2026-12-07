@@ -17,13 +17,14 @@ const replay = () => continuationError("already_sent", "CCDX already received th
 const previousGenerationFailure = attempt => Object.assign(continuationError("previous_generation_failed",
   "Copilot reported a generation failure for this request. Send a new message to continue from confirmed history."),
   { reconnectRequestId: attempt.value.requestId });
-const unresolved = id => continuationError("outcome_unknown", "CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
+const needsUserAction = message => Object.assign(continuationError("outcome_unknown", message), { noRetry: true });
+const unresolved = id => needsUserAction("CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
   + (id ? " and choose Continue from confirmed progress for recovery code " + id.slice(0, 8) : "")
   + ". Then send a new message in the original conversation.");
-const newMessageRequired = () => continuationError("outcome_unknown", "The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.");
+const newMessageRequired = () => needsUserAction("The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.");
 const stillRunning = () => continuationError("outcome_unknown", "The previous turn is still running. Wait for it to finish or stop it in Antigravity, then send a new message.");
 const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
-const turnChanged = () => continuationError("outcome_unknown", "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
+const turnChanged = () => needsUserAction("The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
 const headerTimeout = () => continuationError("header_timeout", "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
 const undeliveredReply = () => continuationError("reply_not_delivered", "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
 const headerBusy = () => Object.assign(continuationError("header_busy", "This Antigravity request is still waiting for the source response.", 503), { retryAfterMs: 1000 });

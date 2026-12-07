@@ -1,8 +1,6 @@
-# CCDX 1.6.2
+# CCDX 1.6.3
 
-- Antigravity can reconnect to the original reply after a longer delay. Failed delivery is linked to the original request, and terminal recovery responses signal that an identical retry cannot help.
-- Antigravity restores split private text in Chat streams, keeps tool receipts associated with their original turns, and handles larger tool batches.
-- Codex Responses releases the previous stream before retrying and retains private compression state for later turns.
-- The WebUI activity stream can reconnect after a service listener moves during an update or rollback. Request diagnostics distinguish privacy queue time from time waiting for the detector.
+- Antigravity gateway requests leave the active list after the response closes, including replies delivered over a replacement connection.
+- Interrupted conversation errors can link to the original request. A replay that requires a new message or manual recovery tells the App to stop retrying it.
 
-Unverified: the original Windows Antigravity incident and remote Neon conversation.
+Unverified: the original Windows desktop flow, the Google sign-in to gateway continuation, and the remote Neon conversation.

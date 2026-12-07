@@ -602,12 +602,13 @@ test("continuation conflicts expose the prior request ID for diagnostics", t => 
   active.headersReceived();
   assert.throws(
     () => engine.prepare("active-scope", owner, req, [], true, "dispatch-1"),
-    { code: "ccdx_antigravity_continuation_outcome_unknown", statusCode: 409, reconnectRequestId: "req-active-1" },
+    error => error.code === "ccdx_antigravity_continuation_outcome_unknown" && error.statusCode === 409
+      && error.reconnectRequestId === "req-active-1" && error.noRetry === undefined,
   );
   active.end();
   assert.throws(
     () => engine.prepare("active-scope", owner, req, [], true, "dispatch-1"),
-    { code: "ccdx_antigravity_continuation_outcome_unknown", statusCode: 409, reconnectRequestId: "req-active-1" },
+    { code: "ccdx_antigravity_continuation_outcome_unknown", statusCode: 409, reconnectRequestId: "req-active-1", noRetry: true },
   );
 
   const done = engine.prepare("done-scope", owner, req, [], true, "dispatch-2");

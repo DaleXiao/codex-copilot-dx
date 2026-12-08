@@ -20,4 +20,4 @@ func Plan(path string) ([3]float64, error) { return [3]float64{}, errNone }
 
 func Open(path string) (*Model, error) { return nil, errNone }
 
-func (*Model) Run(x, mask []float32, s, h, k int) ([]float32, error) { return nil, errNone }
+func (*Model) Run(x, mask []float32, valid, s, h, k int) ([]float32, error) { return nil, errNone }

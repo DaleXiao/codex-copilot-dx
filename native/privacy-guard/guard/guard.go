@@ -90,19 +90,46 @@ const (
 
 // Load reads the model in dir.
 func Load(dir string) (*Model, error) {
-	tok, err := loadTokenizer(filepath.Join(dir, "tokenizer.json"))
-	if err != nil {
-		return nil, fmt.Errorf("tokenizer: %w", err)
+	var (
+		tok    *tokenizer
+		tokErr error
+		nt     *net
+		netErr error
+		ml     *coreml.Model
+		mlErr  error
+	)
+	cachePath := ""
+	precompiled := false
+	if coreml.Available {
+		cachePath = coremlCachePath(dir)
+		precompiled = hasCompiledCoreML(cachePath)
 	}
-	nt, err := loadNet(filepath.Join(dir, "model_int8.onnx"))
-	if err != nil {
-		return nil, fmt.Errorf("model: %w", err)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tok, tokErr = loadTokenizer(filepath.Join(dir, "tokenizer.json"))
+	})
+	if precompiled {
+		wg.Go(func() {
+			ml, mlErr = coreml.Open(cachePath)
+		})
+	}
+	nt, netErr = loadNet(filepath.Join(dir, "model_int8.onnx"))
+	wg.Wait()
+	if tokErr != nil {
+		return nil, fmt.Errorf("tokenizer: %w", tokErr)
+	}
+	if netErr != nil {
+		return nil, fmt.Errorf("model: %w", netErr)
 	}
 	if nt.labels != len(labels) {
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
 	m := &Model{tok: tok, net: nt}
-	m.ml, m.MLErr = openCoreML(dir, nt)
+	if precompiled {
+		m.ml, m.MLErr = ml, mlErr
+	} else {
+		m.ml, m.MLErr = openCoreML(dir, nt)
+	}
 	return m, nil
 }
 
@@ -204,17 +231,23 @@ func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool,
 			break
 		}
 	}
+	var preIDs [][]int
+	var preKeys [][32]byte
 	if onPlan != nil && len(starts) > 1 {
+		preIDs = make([][]int, len(starts))
+		preKeys = make([][32]byte, len(starts))
 		pending := 0
-		for _, start := range starts {
+		for w, start := range starts {
 			end := min(start+window, n)
-			ids := make([]int, 0, end-start+2)
-			ids = append(ids, 0)
-			for _, t := range toks[start:end] {
-				ids = append(ids, t.id)
+			ids := make([]int, end-start+2)
+			ids[0] = 0
+			for i, t := range toks[start:end] {
+				ids[i+1] = t.id
 			}
-			ids = append(ids, 2)
-			if !reuse || m.windows.pending(ids) {
+			ids[end-start+1] = 2
+			key := windowKey(ids)
+			preIDs[w], preKeys[w] = ids, key
+			if !reuse || m.windows.pendingKey(key) {
 				pending++
 			}
 		}
@@ -234,12 +267,17 @@ func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool,
 			return
 		}
 		start, end := starts[w], min(starts[w]+window, n)
-		ids := make([]int, 0, end-start+2)
-		ids = append(ids, 0)
-		for _, t := range toks[start:end] {
-			ids = append(ids, t.id)
+		var ids []int
+		if preIDs != nil {
+			ids = preIDs[w]
+		} else {
+			ids = make([]int, end-start+2)
+			ids[0] = 0
+			for i, t := range toks[start:end] {
+				ids[i+1] = t.id
+			}
+			ids[end-start+1] = 2
 		}
-		ids = append(ids, 2)
 		compute := func() *windowResult {
 			var lg []float32
 			if cpuCores > 0 {
@@ -273,8 +311,14 @@ func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool,
 			return result
 		}
 		if reuse {
+			var key [32]byte
+			if preKeys != nil {
+				key = preKeys[w]
+			} else {
+				key = windowKey(ids)
+			}
 			var kind string
-			results[w], kind = m.windows.read(ctx, ids, compute)
+			results[w], kind = m.windows.readKey(ctx, key, compute)
 			switch kind {
 			case "evaluated":
 				evaluated.Add(1)

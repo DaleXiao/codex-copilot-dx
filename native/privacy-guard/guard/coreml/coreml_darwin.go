@@ -117,22 +117,24 @@ static char *gmlPlan(const char *path, double *cost, long *ops) {
 	}
 }
 
-static MLMultiArray *gmlArray(const float *src, NSArray<NSNumber *> *shape, NSArray<NSNumber *> *strides, size_t n, NSError **err) {
-	float *b = malloc(n * sizeof(float));
-	memcpy(b, src, n * sizeof(float));
+static MLMultiArray *gmlZeroArray(NSArray<NSNumber *> *shape, NSArray<NSNumber *> *strides, size_t n, NSError **err) {
+	float *b = calloc(n, sizeof(float));
+	if (b == NULL) return nil;
 	return [[MLMultiArray alloc] initWithDataPointer:b shape:shape dataType:MLMultiArrayDataTypeFloat32
 		strides:strides deallocator:^(void *p) { free(p); } error:err];
 }
 
-// Run's Go mutex serializes these C-owned arrays. Their contents are cleared
-// after every prediction, including errors; no Go memory is retained by CoreML.
-static char *gmlPredict(gmlContext *context, const float *x, const float *mask, long s, long h, float *out, long k) {
+// Run's Go mutex serializes these C-owned arrays. Rows [valid, s) stay zeroed
+// from allocation, and written prefixes are cleared after every prediction,
+// including errors; no Go memory is retained by CoreML.
+static char *gmlPredict(gmlContext *context, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
+		if (valid < 1 || valid > s) return strdup("invalid token count");
 		MLModel *m = (__bridge MLModel *)context->model;
 		NSError *err = nil;
 		if (context->inputs == NULL) {
-		MLMultiArray *xa = gmlArray(x, @[@1, @(s), @(h)], @[@(s * h), @(h), @1], s * h, &err);
+		MLMultiArray *xa = gmlZeroArray(@[@1, @(s), @(h)], @[@(s * h), @(h), @1], s * h, &err);
 		if (xa == nil) return gmlErr(err, "x");
-		MLMultiArray *ma = gmlArray(mask, @[@1, @1, @1, @(s)], @[@(s), @(s), @(s), @1], s, &err);
+		MLMultiArray *ma = gmlZeroArray(@[@1, @1, @1, @(s)], @[@(s), @(s), @(s), @1], s, &err);
 		if (ma == nil) return gmlErr(err, "mask");
 		MLDictionaryFeatureProvider *in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
 			@"x": [MLFeatureValue featureValueWithMultiArray:xa],
@@ -146,8 +148,8 @@ static char *gmlPredict(gmlContext *context, const float *x, const float *mask, 
 		context->h = h;
 		}
 		if (context->s != s || context->h != h) return strdup("input dimensions changed");
-		memcpy(context->x, x, s * h * sizeof(float));
-		memcpy(context->mask, mask, s * sizeof(float));
+		memcpy(context->x, x, (size_t)valid * (size_t)h * sizeof(float));
+		memcpy(context->mask, mask, (size_t)s * sizeof(float));
 		MLDictionaryFeatureProvider *in = (__bridge MLDictionaryFeatureProvider *)context->inputs;
 		id<MLFeatureProvider> r = [m predictionFromFeatures:in error:&err];
 		if (r == nil) return gmlErr(err, "prediction failed");
@@ -157,10 +159,19 @@ static char *gmlPredict(gmlContext *context, const float *x, const float *mask, 
 		MLMultiArrayDataType dt = lg.dataType;
 		if (dt != MLMultiArrayDataTypeFloat32 && dt != MLMultiArrayDataTypeFloat16) return strdup("logits are of another type");
 		[lg getBytesWithHandler:^(const void *b, NSInteger size) {
-			for (long t = 0; t < s; t++) {
-				for (long c = 0; c < k; c++) {
-					long i = t * s1 + c * s2;
-					out[t * k + c] = dt == MLMultiArrayDataTypeFloat32 ? ((const float *)b)[i] : (float)((const __fp16 *)b)[i];
+			if (dt == MLMultiArrayDataTypeFloat32) {
+				const float *src = (const float *)b;
+				for (long t = 0; t < valid; t++) {
+					for (long c = 0; c < k; c++) {
+						out[t * k + c] = src[t * s1 + c * s2];
+					}
+				}
+			} else {
+				const __fp16 *src = (const __fp16 *)b;
+				for (long t = 0; t < valid; t++) {
+					for (long c = 0; c < k; c++) {
+						out[t * k + c] = (float)src[t * s1 + c * s2];
+					}
 				}
 			}
 		}];
@@ -168,13 +179,16 @@ static char *gmlPredict(gmlContext *context, const float *x, const float *mask, 
 
 }
 
-// gmlRun reads x [1, s, h] and mask [1, 1, 1, s] into out [s, k].
-static char *gmlRun(void *mp, const float *x, const float *mask, long s, long h, float *out, long k) {
+// gmlRun reads x [1, valid, h] (zero-padded to s) and mask [1, 1, 1, s] into out [valid, k].
+static char *gmlRun(void *mp, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
 	@autoreleasepool {
 		gmlContext *context = mp;
-		char *error = gmlPredict(context, x, mask, s, h, out, k);
-		if (context->x != NULL) memset(context->x, 0, context->s * context->h * sizeof(float));
-		if (context->mask != NULL) memset(context->mask, 0, context->s * sizeof(float));
+		char *error = gmlPredict(context, x, mask, valid, s, h, out, k);
+		if (context->x != NULL) {
+			long clearRows = (error == NULL && valid >= 0 && valid <= context->s) ? valid : context->s;
+			memset(context->x, 0, (size_t)clearRows * (size_t)context->h * sizeof(float));
+		}
+		if (context->mask != NULL) memset(context->mask, 0, (size_t)context->s * sizeof(float));
 		return error;
 	}
 }
@@ -268,14 +282,14 @@ func Open(path string) (*Model, error) {
 	return m, nil
 }
 
-// Run is the logits [s, k] for x [s, h] and mask [s].
-func (m *Model) Run(x, mask []float32, s, h, k int) ([]float32, error) {
-	if len(x) != s*h || len(mask) != s {
+// Run is the logits [valid, k] for x [valid, h] (zero-padded to s) and mask [s].
+func (m *Model) Run(x, mask []float32, valid, s, h, k int) ([]float32, error) {
+	if valid < 1 || valid > s || len(x) != valid*h || len(mask) != s {
 		return nil, errors.New("inputs of another size")
 	}
-	out := make([]float32, s*k)
+	out := make([]float32, valid*k)
 	m.mu.Lock()
-	ce := C.gmlRun(m.m, (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
+	ce := C.gmlRun(m.m, (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(valid), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
 	m.mu.Unlock()
 	runtime.KeepAlive(m)
 	if ce != nil {

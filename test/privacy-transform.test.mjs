@@ -385,3 +385,44 @@ test("secretField preserves comparisons and declarations while masking sensitive
   assert.equal(session.restoreText(masked), text);
   session.release();
 });
+
+test("multi-byte UTF-8 byte spans convert accurately across unsorted ASCII, accented, CJK and emoji text", async () => {
+  const s1 = "13900139000", s2 = ["alice.wu", "acme.org"].join("@"), s3 = "ACCT-99887766";
+  const text = `prefix café 中文 😀 ${s1} middle 日本語 🚀 ${s2} tail naïve ${s3} end`;
+  const byteRange = needle => {
+    const start = Buffer.byteLength(text.slice(0, text.indexOf(needle)));
+    return [start, start + Buffer.byteLength(needle)];
+  };
+  const [b1s, b1e] = byteRange(s1), [b2s, b2e] = byteRange(s2), [b3s, b3e] = byteRange(s3);
+  const session = await maskPrivacyRequest(body(text), {
+    ...options,
+    personal: true,
+    // Deliberately unsorted spans to exercise linear UTF-8 -> UTF-16 conversion.
+    find: async texts => texts.map(() => [
+      { start: b3s, end: b3e, label: "account", score: 0.99 },
+      { start: b1s, end: b1e, label: "phone", score: 0.99 },
+      { start: b2s, end: b2e, label: "email", score: 0.99 },
+    ]),
+  });
+  const masked = session.body.messages[0].content;
+  assert.doesNotMatch(masked, new RegExp(`${s1}|alice\\.wu|${s3}`));
+  assert.ok(masked.includes("café 中文 😀"));
+  assert.ok(masked.includes("日本語 🚀"));
+  assert.equal(session.restoreText(masked), text);
+  session.release();
+});
+
+test("restoreValue shares unchanged references without mutating inputs when restorations occur", async () => {
+  const secret = "ghp_" + "Q".repeat(24);
+  const session = await maskPrivacyRequest(body(`token=${secret}`), options);
+  const token = session.body.messages[0].content.match(/\{\{CCDX_[a-f0-9]{24}\}\}/)[0];
+  const unchanged = { type: "message", items: [{ text: "plain \\u0041 text", arguments: '{"x":"\\u0041"}' }, { text: "{{CCDX_000000000000000000000000}}" }] };
+  assert.equal(session.restoreValue(unchanged), unchanged);
+  const mixed = { keep: { nested: [1, 2] }, replace: { text: `val=${token}` } };
+  const restored = session.restoreValue(mixed);
+  assert.notEqual(restored, mixed);
+  assert.equal(restored.keep, mixed.keep);
+  assert.equal(restored.replace.text, `val=${secret}`);
+  assert.equal(mixed.replace.text, `val=${token}`);
+  session.release();
+});

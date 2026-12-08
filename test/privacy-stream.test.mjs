@@ -221,3 +221,29 @@ test("heartbeats preserve split placeholder tool arguments", () => {
   output += stream.push(wire({ type: "response.function_call_arguments.done", output_index: 0, arguments: encoded }));
   assert.deepEqual(JSON.parse(argsFor(output, 0)), { value: restored });assert.equal(stream.finish(), "");
 });
+
+test("fragmented large SSE frames and split CR/CRLF/LF delimiters stream linearly without corruption", () => {
+  for (const [sep, nextPrefix] of [["\n\r", "\n"], ["\n\r", "data: "], ["\r\n\r", "\n"], ["\r\n\r", "data: "], ["\r\r", "data: "]]) {
+    const stream = createPrivacyStream(session());
+    const first = `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: `hi ${placeholder}` })}`;
+    const second = `${JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", output: [] } })}\n\n`;
+    const full = first + sep + (nextPrefix === "\n" ? `\ndata: ${second}` : nextPrefix + second);
+    let out = "";
+    for (let i = 0; i < full.length; i += 5) out += stream.push(Buffer.from(full.slice(i, i + 5)));
+    out += stream.finish();
+    assert.equal(stream.completed(), true);
+    const parsed = out.split(/\r\n|\r|\n/).filter(line => line.startsWith("data:")).map(line => JSON.parse(line.slice(5)));
+    assert.equal(parsed[0].delta, `hi ${restored}`);
+    assert.equal(parsed[1].type, "response.completed");
+  }
+
+  const stream = createPrivacyStream(session());
+  const largeDelta = `x`.repeat(128 * 1024) + placeholder + `y`.repeat(1024);
+  const frame = Buffer.from(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: largeDelta })}\n\n`);
+  let output = "";
+  for (let i = 0; i < frame.length; i += 64) output += stream.push(frame.subarray(i, i + 64));
+  output += stream.push(Buffer.from(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", output: [] } })}\n\n`));
+  output += stream.finish();
+  assert.equal(stream.completed(), true);
+  assert.equal(events(output)[0].delta, `x`.repeat(128 * 1024) + restored + `y`.repeat(1024));
+});

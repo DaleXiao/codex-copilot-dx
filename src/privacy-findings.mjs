@@ -5,6 +5,7 @@ export function validatePrivacyFindings(texts, found) {
   return found.map((items, index) => {
     if (items === null) return [];
     if (!Array.isArray(items)) throw privacyFailure("engine_invalid");
+    if (items.length === 0) return items;
     const bytes = Buffer.from(texts[index]);
     for (const span of items) {
       if (!span || !Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start

@@ -23,7 +23,7 @@ export function canonicalInlineImageIdentity(dataUrl) {
 }
 
 function imageUrlAccessor(part) {
-  if (!part || !["input_image", "image_url"].includes(part.type)) return null;
+  if (!part || (part.type !== "input_image" && part.type !== "image_url")) return null;
   if (typeof part.image_url === "string") return { owner: part, key: "image_url" };
   if (part.image_url && typeof part.image_url === "object" && typeof part.image_url.url === "string") {
     return { owner: part.image_url, key: "url" };
@@ -76,11 +76,22 @@ export function readResponsesImagePart(part) {
   };
 }
 
+function startsWithArrayBracket(text) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 91 /* [ */) return true;
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 0xFEFF) continue;
+    if (code > 127) return text.trimStart().startsWith("[");
+    return false;
+  }
+  return false;
+}
+
 export function readResponsesToolOutputParts(item) {
   if (!isResponsesToolOutputItem(item)) return null;
   if (Array.isArray(item.output)) return { parts: item.output, commit: null };
   const source = item.output;
-  if (typeof source !== "string" || !source.trim().startsWith("[")) return null;
+  if (typeof source !== "string" || !startsWithArrayBracket(source)) return null;
 
   const cached = toolOutputPartsCache.get(item);
   if (cached?.source === source) {

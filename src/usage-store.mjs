@@ -209,21 +209,32 @@ function scheduleUsageWriteDrain() {
   });
 }
 
+function addRuntimeUsageTotals(totals, usage, cached, evidence) {
+  totals.records++;
+  if (Number.isFinite(usage.input_tokens) && usage.input_tokens >= 0) totals.input_tokens = (totals.input_tokens || 0) + usage.input_tokens;
+  if (Number.isFinite(cached) && cached >= 0) totals.cached_input_tokens = (totals.cached_input_tokens || 0) + cached;
+  if (Number.isFinite(usage.cache_write_input_tokens) && usage.cache_write_input_tokens >= 0) {
+    totals.cache_write_input_tokens = (totals.cache_write_input_tokens || 0) + usage.cache_write_input_tokens;
+  }
+  if (Number.isFinite(usage.output_tokens) && usage.output_tokens >= 0) totals.output_tokens = (totals.output_tokens || 0) + usage.output_tokens;
+  if (!Number.isFinite(usage.input_tokens) || !Number.isFinite(usage.output_tokens) || cached === undefined) totals.partial_records++;
+  addCacheEvidence(totals, usage, evidence);
+}
+
 export function recordUsage(record) {
   if (!record) return Promise.resolve();
   record = { ...record, purpose: requestPurpose(record.purpose ?? currentRequestContext()?.purpose, "unknown") };
   const usage = record.usage || {};
-  const { cached } = usageCacheEvidence(usage);
+  const evidence = usageCacheEvidence(usage);
+  const { cached } = evidence;
   const provider = usageProvider(record), label = runtimeUsageByProvider.has(provider) || runtimeUsageByProvider.size < 18 ? provider : "other";
-  if (!runtimeUsageByProvider.has(label)) runtimeUsageByProvider.set(label, { records: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, partial_records: 0 });
-  for (const totals of [runtimeUsage, runtimeUsageByProvider.get(label)]) {
-    totals.records++;
-    for (const [target, value] of [["input_tokens", usage.input_tokens], ["cached_input_tokens", cached], ["cache_write_input_tokens", usage.cache_write_input_tokens], ["output_tokens", usage.output_tokens]]) {
-      if (Number.isFinite(value) && value >= 0) totals[target] = (totals[target] || 0) + value;
-    }
-    if (!Number.isFinite(usage.input_tokens) || !Number.isFinite(usage.output_tokens) || cached === undefined) totals.partial_records++;
-    addCacheEvidence(totals, usage);
+  let providerTotals = runtimeUsageByProvider.get(label);
+  if (!providerTotals) {
+    providerTotals = { records: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, partial_records: 0 };
+    runtimeUsageByProvider.set(label, providerTotals);
   }
+  addRuntimeUsageTotals(runtimeUsage, usage, cached, evidence);
+  addRuntimeUsageTotals(providerTotals, usage, cached, evidence);
   if (process.env.CCDX_DISABLE_USAGE === "1") return Promise.resolve();
   const filePath = usageLogPath();
   const line = `${JSON.stringify(record)}\n`;
@@ -325,8 +336,11 @@ export async function readUsageRecords(filePath = usageLogPath(), { warn = conso
   return records;
 }
 
-function addUsageTotals(target, usage = {}) {
-  for (const [key, value] of Object.entries(usage || {})) {
+function addUsageTotals(target, usage) {
+  if (!usage) return;
+  for (const key in usage) {
+    if (!Object.hasOwn(usage, key)) continue;
+    const value = usage[key];
     if (Number.isFinite(value)) target[key] = (target[key] || 0) + value;
   }
 }
@@ -525,15 +539,21 @@ export async function summarizeUsageLogs(filePath = usageLogPath(), { warn = con
 }
 
 export function cacheReadTokens(usage = {}) {
-  if (usage.cached_input_tokens != null && usage.cache_read_input_tokens != null
+  const cached = usage.cached_input_tokens;
+  const cacheRead = usage.cache_read_input_tokens;
+  if (cached != null && cacheRead != null
     && usage.cache_hit_known_requests === undefined && usage.cache_hit_unknown_requests === undefined) {
-    return Number.isFinite(usage.cached_input_tokens) && usage.cached_input_tokens >= 0
-      && usage.cached_input_tokens === usage.cache_read_input_tokens ? usage.cached_input_tokens : undefined;
+    return Number.isFinite(cached) && cached >= 0 && cached === cacheRead ? cached : undefined;
   }
-  const values = [usage.cache_read_input_tokens, usage.cached_input_tokens]
-    .filter((value) => Number.isFinite(value));
-  const value = values.length > 0 ? values.reduce((total, current) => total + current, 0) : undefined;
-  return Number.isFinite(value) ? value : undefined;
+  const hasRead = Number.isFinite(cacheRead);
+  const hasCached = Number.isFinite(cached);
+  if (hasRead && hasCached) {
+    const sum = cacheRead + cached;
+    return Number.isFinite(sum) ? sum : undefined;
+  }
+  if (hasRead) return cacheRead;
+  if (hasCached) return cached;
+  return undefined;
 }
 
 export function usageCacheHitRate(usage = {}) {
@@ -562,10 +582,12 @@ function addCacheEvidence(target, usage, evidence = usageCacheEvidence(usage)) {
 
 function usageCacheEvidence(usage) {
   const input = usage.input_tokens, cached = cacheReadTokens(usage);
+  const cachedField = usage.cached_input_tokens, cacheReadField = usage.cache_read_input_tokens;
   const unknown = !Number.isFinite(input) || input < 0 || !Number.isFinite(cached) || cached < 0 || cached > input;
   const invalid = (input != null && (!Number.isFinite(input) || input < 0))
-    || (usage.cached_input_tokens != null && usage.cache_read_input_tokens != null && cached === undefined)
-    || [usage.cached_input_tokens, usage.cache_read_input_tokens].some(value => value != null && (!Number.isFinite(value) || value < 0))
+    || (cachedField != null && cacheReadField != null && cached === undefined)
+    || (cachedField != null && (!Number.isFinite(cachedField) || cachedField < 0))
+    || (cacheReadField != null && (!Number.isFinite(cacheReadField) || cacheReadField < 0))
     || (Number.isFinite(input) && Number.isFinite(cached) && cached > input);
   return { cached, unknown, invalid };
 }

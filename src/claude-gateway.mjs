@@ -75,81 +75,140 @@ function authenticated(headers, key) {
   return candidates.some(value => typeof value === "string" && Buffer.byteLength(value) === expected.length && timingSafeEqual(Buffer.from(value), expected));
 }
 
+const CLAUDE_SSE_WRITE_BATCH_BYTES = 64 * 1024;
+
+async function writeFrameBatches(res, frames, signal) {
+  if (!frames.length) return true;
+  if (frames.length === 1) return writeOrDrain(res, frames[0], { signal });
+  let batch = [];
+  let batchBytes = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const chunk = frames[i];
+    if (batch.length > 0 && batchBytes + chunk.byteLength > CLAUDE_SSE_WRITE_BATCH_BYTES) {
+      const merged = batch.length === 1 ? batch[0] : Buffer.concat(batch, batchBytes);
+      if (!await writeOrDrain(res, merged, { signal })) return false;
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(chunk);
+    batchBytes += chunk.byteLength;
+  }
+  if (batch.length > 0) {
+    const merged = batch.length === 1 ? batch[0] : Buffer.concat(batch, batchBytes);
+    if (!await writeOrDrain(res, merged, { signal })) return false;
+  }
+  return true;
+}
+
 // Observe bounded SSE frames. Alias clients rewrite only message_start.model;
 // other frames retain their wire text. Client backpressure controls upstream reads.
 export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clientModel = null) {
-  const decoder = new TextDecoder("utf-8", { fatal: true });let fragments = [], lineBytes = 0, data = [], frameBytes = 0, wire = [], wireBytes = 0, output = [];
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let fragments = [], lineBytes = 0, data = [], frameBytes = 0, wire = [], wireBytes = 0, output = [];
   let pendingCR = false, bareCR = false, optionalLF = false;
   const frame = () => {
     let value;
-    if (data.length) { try { value = JSON.parse(data.join("\n")); } catch { throw new Error("Invalid Claude stream event"); }onEvent(value); }
+    if (data.length) {
+      const payload = data.length === 1 ? data[0] : data.join("\n");
+      try { value = JSON.parse(payload); } catch { throw new Error("Invalid Claude stream event"); }
+      onEvent(value);
+    }
     if (wire.length) {
       if (clientModel && value?.type === "message_start" && value.message && typeof value.message === "object" && !Array.isArray(value.message)) {
-        const replacement = JSON.stringify({ ...value, message: { ...value.message, model: clientModel } });let replaced = false;
-        wire = wire.map(line => {
-          if (!line.startsWith("data:")) return line;
-          if (replaced) return "";replaced = true;
-          return `data: ${replacement}${line.endsWith("\r\n") ? "\r\n" : line.endsWith("\n") ? "\n" : line.endsWith("\r") ? "\r" : ""}`;
+        const replacement = JSON.stringify({ ...value, message: { ...value.message, model: clientModel } });
+        let replaced = false;
+        wire = wire.map(entry => {
+          if (!entry.startsWith("data:")) return entry;
+          if (replaced) return "";
+          replaced = true;
+          return `data: ${replacement}${entry.endsWith("\r\n") ? "\r\n" : entry.endsWith("\n") ? "\n" : entry.endsWith("\r") ? "\r" : ""}`;
         });
       }
-      output.push(Buffer.from(wire.join("")));wire = [];wireBytes = 0;
+      output.push(Buffer.from(wire.length === 1 ? wire[0] : wire.join("")));
+      wire.length = 0;
+      wireBytes = 0;
     }
-    data = [];frameBytes = 0;
+    data.length = 0;
+    frameBytes = 0;
   };
   const line = (value, newline = true, bytes) => {
-    {
-      wireBytes += (bytes ?? Buffer.byteLength(value)) + (newline ? 1 : 0);
-      if (wireBytes > maxBytes) throw new Error("Claude stream event exceeds its limit");
-      wire.push(value + (newline ? "\n" : ""));
+    const rawBytes = bytes ?? Buffer.byteLength(value);
+    wireBytes += rawBytes + (newline ? 1 : 0);
+    if (wireBytes > maxBytes) throw new Error("Claude stream event exceeds its limit");
+    wire.push(newline ? value + "\n" : value);
+    let strippedBytes = rawBytes;
+    if (value.endsWith("\r")) {
+      value = value.slice(0, -1);
+      strippedBytes -= 1;
     }
-    if (value.endsWith("\r")) value = value.slice(0, -1);
     if (!value) frame();
-    else if (value.startsWith("{")) {
-      let error;try { error = JSON.parse(value); } catch {}
+    else if (value.charCodeAt(0) === 123 /* { */) {
+      let error; try { error = JSON.parse(value); } catch {}
       if (error?.type === "error" || error?.error && typeof error.error === "object") {
         onEvent({ ...error, type: "error" });
         throw new Error("Upstream returned a JSON error outside an SSE data frame");
       }
-    }
-    else if (value.startsWith("data:")) {
-      const part = value.slice(5).replace(/^ /, "");frameBytes += Buffer.byteLength(part);
-      if (frameBytes > maxBytes) throw new Error("Claude stream event exceeds its limit");data.push(part);
+    } else if (value.startsWith("data:")) {
+      const stripOffset = value.length > 5 && value.charCodeAt(5) === 32 ? 6 : 5;
+      const part = value.slice(stripOffset);
+      frameBytes += strippedBytes - stripOffset;
+      if (frameBytes > maxBytes) throw new Error("Claude stream event exceeds its limit");
+      data.push(part);
     }
   };
-  const completeLine = ending => { line(fragments.join("") + (ending.startsWith("\r") ? "\r" : ""), ending.endsWith("\n"));fragments = [];lineBytes = 0; };
+  const completeLine = ending => {
+    const joined = fragments.length === 1 ? fragments[0] : fragments.join("");
+    const hasCR = ending.startsWith("\r");
+    line(hasCR ? joined + "\r" : joined, ending.endsWith("\n"), lineBytes + (hasCR ? 1 : 0));
+    fragments.length = 0;
+    lineBytes = 0;
+  };
   function consume(text) {
     let start = 0;
     if (!bareCR && text.length) {
-      const tailCR = fragments.at(-1)?.endsWith("\r") === true;
-      if (tailCR && text[0] !== "\n") {
+      const tailCR = fragments.length > 0 && fragments[fragments.length - 1].endsWith("\r");
+      if (tailCR && text.charCodeAt(0) !== 10) {
         bareCR = true;
-        fragments[fragments.length - 1] = fragments.at(-1).slice(0, -1);lineBytes--;
+        fragments[fragments.length - 1] = fragments[fragments.length - 1].slice(0, -1);
+        lineBytes--;
         completeLine("\r");
       }
     }
     if (!bareCR) {
       let nextCR = text.indexOf("\r", start);
       while (start < text.length) {
-        const newline = text.indexOf("\n", start), end = newline < 0 ? text.length : newline, part = text.slice(start, end);
-        if (nextCR >= 0 && nextCR < end - 1) { bareCR = true;break; }
-        lineBytes += Buffer.byteLength(part);
+        const newline = text.indexOf("\n", start);
+        const end = newline < 0 ? text.length : newline;
+        const part = text.slice(start, end);
+        if (nextCR >= 0 && nextCR < end - 1) { bareCR = true; break; }
+        const partBytes = Buffer.byteLength(part);
+        if (fragments.length === 0 && newline >= 0) {
+          if (partBytes > maxBytes || wireBytes + partBytes > maxBytes) throw new Error("Claude stream line exceeds its limit");
+          line(part, true, partBytes);
+          start = newline + 1;
+          if (nextCR >= 0 && nextCR === end - 1) nextCR = text.indexOf("\r", start);
+          continue;
+        }
+        lineBytes += partBytes;
         if (lineBytes > maxBytes || wireBytes + lineBytes > maxBytes) throw new Error("Claude stream line exceeds its limit");
         fragments.push(part);
         if (newline < 0) break;
         line(fragments.length === 1 ? fragments[0] : fragments.join(""), true, lineBytes);
-        fragments = [];lineBytes = 0;start = newline + 1;
+        fragments.length = 0;
+        lineBytes = 0;
+        start = newline + 1;
         if (nextCR >= 0 && nextCR === end - 1) nextCR = text.indexOf("\r", start);
       }
       if (!bareCR) return;
     }
     if (optionalLF) {
       optionalLF = false;
-      if (text.startsWith("\n")) { output.push(Buffer.from("\n"));start = 1; }
+      if (text.startsWith("\n")) { output.push(Buffer.from("\n")); start = 1; }
     }
     if (pendingCR && start < text.length) {
       pendingCR = false;
-      if (text[start] === "\n") { completeLine("\r\n");start++; }
-      else { bareCR = true;completeLine("\r"); }
+      if (text.charCodeAt(start) === 10) { completeLine("\r\n"); start++; }
+      else { bareCR = true; completeLine("\r"); }
     }
     while (start < text.length) {
       const lf = text.indexOf("\n", start), cr = text.indexOf("\r", start);
@@ -159,20 +218,33 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
       if (lineBytes > maxBytes || wireBytes + lineBytes > maxBytes) throw new Error("Claude stream line exceeds its limit");
       fragments.push(part);
       if (end === text.length) break;
-      if (text[end] === "\n") { completeLine("\n");start = end + 1;continue; }
+      if (text.charCodeAt(end) === 10) { completeLine("\n"); start = end + 1; continue; }
       if (end + 1 === text.length) {
-        if (bareCR && lineBytes === 0) { completeLine("\r");optionalLF = true; }
+        if (bareCR && lineBytes === 0) { completeLine("\r"); optionalLF = true; }
         else pendingCR = true;
         break;
       }
-      if (text[end + 1] === "\n") { completeLine("\r\n");start = end + 2; }
-      else { bareCR = true;completeLine("\r");start = end + 1; }
+      if (text.charCodeAt(end + 1) === 10) { completeLine("\r\n"); start = end + 2; }
+      else { bareCR = true; completeLine("\r"); start = end + 1; }
     }
   }
-  return { write(chunk) { output = [];consume(decoder.decode(chunk, { stream: true }));return output; },
-    finish() { output = [];consume(decoder.decode());if (pendingCR) { pendingCR = false;completeLine("\r"); }
-      if (!bareCR && fragments.at(-1)?.endsWith("\r")) { fragments[fragments.length - 1] = fragments.at(-1).slice(0, -1);lineBytes--;completeLine("\r"); }
-      if (fragments.length) completeLine("");if (wire.length) wire.push("\n\n");frame();return output; } };
+  return {
+    write(chunk) { output = []; consume(decoder.decode(chunk, { stream: true })); return output; },
+    finish() {
+      output = [];
+      consume(decoder.decode());
+      if (pendingCR) { pendingCR = false; completeLine("\r"); }
+      if (!bareCR && fragments.length > 0 && fragments[fragments.length - 1].endsWith("\r")) {
+        fragments[fragments.length - 1] = fragments[fragments.length - 1].slice(0, -1);
+        lineBytes--;
+        completeLine("\r");
+      }
+      if (fragments.length) completeLine("");
+      if (wire.length) wire.push("\n\n");
+      frame();
+      return output;
+    },
+  };
 }
 
 // Only schema-recovery responses need this extra frame pass. Keep the ordinary
@@ -444,14 +516,13 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
               observeSourceRead(reader, next);const { value, done } = next;if (done) break;
               tracker?.upstreamActivity();abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
               const frames = observer.write(value);
-              await commitOutput();
-              let writable = true;
-              for (const chunk of frames) if (!await writeOrDrain(res, chunk, { signal: abort.signal })) { writable = false;break; }
-              if (!writable) break;
+              if (commitState) await commitOutput();
+              if (!await writeFrameBatches(res, frames, abort.signal)) break;
               if (sawStop || failedEvent) break;
             }
-            const tail = observer.finish();await commitOutput();
-            for (const chunk of tail) if (!await writeOrDrain(res, chunk, { signal: abort.signal })) break;
+            const tail = observer.finish();
+            if (commitState) await commitOutput();
+            await writeFrameBatches(res, tail, abort.signal);
             if (!sawStop && !failedEvent) throw new Error("Claude stream ended before message_stop");
             if (!res.writableEnded) res.end();
             if (sawStop && !failedEvent && !abort.signal.aborted && !res.destroyed) {

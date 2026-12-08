@@ -67,6 +67,57 @@ function processPresent(pid, kill) {
   catch (error) { return error?.code !== 'ESRCH'; }
 }
 
+export async function readProcessStartTime(pid, { platform = process.platform, exec = run, readFile = fs.promises.readFile, signal } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    if (platform === 'linux') {
+      const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+      const end = stat.lastIndexOf(')');
+      if (end < 0) return null;
+      const starttime = stat.slice(end + 1).trim().split(/\s+/)[19];
+      return /^\d+$/.test(starttime || '') ? `linux:${starttime}` : null;
+    }
+    if (platform === 'darwin') {
+      const { stdout } = await exec('/bin/ps', ['-ww', '-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 3000, maxBuffer: 4096, signal,
+        env: { LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
+      });
+      const text = String(stdout || '').trim();
+      if (!text) return null;
+      const ms = Date.parse(`${text} UTC`);
+      return Number.isFinite(ms) ? `darwin:${new Date(ms).toISOString()}` : null;
+    }
+    if (platform === 'win32') {
+      const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue;if($p -and $p.CreationDate){$p.CreationDate.ToUniversalTime().ToString('o')}`;
+      const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8', timeout: 3000, maxBuffer: 4096, windowsHide: true, signal,
+      });
+      const text = String(stdout || '').trim();
+      return text && Number.isFinite(Date.parse(text)) ? `win32:${text}` : null;
+    }
+  } catch { /* Treat unreadable process metadata conservatively. */ }
+  return null;
+}
+
+function startTimesDiffer(recorded, current) {
+  if (typeof recorded !== 'string' || !recorded || typeof current !== 'string' || !current) return false;
+  const recordedSep = recorded.indexOf(':'), currentSep = current.indexOf(':');
+  if (recordedSep >= 0 || currentSep >= 0) {
+    if (recordedSep <= 0 || currentSep <= 0 || recorded.slice(0, recordedSep) !== current.slice(0, currentSep)) return false;
+  }
+  return recorded !== current;
+}
+
+async function leaseHolderPresent(pid, startedAt, { kill, readStartTime }) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (!processPresent(pid, kill)) return false;
+  if (typeof startedAt !== 'string' || !startedAt || typeof readStartTime !== 'function') return true;
+  let current;
+  try { current = await readStartTime(pid); }
+  catch { return true; }
+  return !startTimesDiffer(startedAt, current);
+}
+
 function removeRuntimeDirectorySync(directory) {
   try {
     // Delete payload entries before the lease file so a Windows file lock
@@ -98,7 +149,7 @@ async function hasRuntimePayload(directory) {
   return false;
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill } = {}) {
+export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
@@ -120,9 +171,19 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
         continue;
       }
       if (!stat.isFile() || now() - stat.mtimeMs < minAgeMs) { kept++;continue; }
-      const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 512 }));
-      const pids = [lease.owner, ...(lease.worker === undefined ? [] : [lease.worker])];
-      if (pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && !processPresent(pid, kill))) {
+      const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 1024 }));
+      const holders = [
+        { pid: lease.owner, startedAt: lease.ownerStartedAt },
+        ...(lease.worker === undefined ? [] : [{ pid: lease.worker, startedAt: lease.workerStartedAt }]),
+      ];
+      let active = false;
+      for (const holder of holders) {
+        if (await leaseHolderPresent(holder.pid, holder.startedAt, { kill, readStartTime })) {
+          active = true;
+          break;
+        }
+      }
+      if (!active) {
         await removeRuntimeDirectory(directory);removed++;
       } else kept++;
     } catch { kept++;/* Unowned or concurrently removed runtime. */ }
@@ -130,22 +191,68 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
   return { removed, kept };
 }
 
-function ownNightlyRuntime(root, prefix) {
+function ownNightlyRuntime(root, prefix, { readStartTime = readProcessStartTime } = {}) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const directory = fs.mkdtempSync(path.join(root, prefix));
   const file = path.join(directory, RUNTIME_LEASE), owner = process.pid;
-  const cleanup = () => removeRuntimeDirectorySync(directory);
-  try { fs.writeFileSync(file, JSON.stringify({ owner }), { mode: 0o600, flag: 'wx' }); }
+  const controller = new AbortController();
+  let disposed = false, ownerStartedAt = null, workerPid = null, workerStartedAt = null, workerSeq = 0;
+  const payload = () => JSON.stringify({
+    owner,
+    ...(ownerStartedAt ? { ownerStartedAt } : {}),
+    ...(workerPid !== null ? { worker: workerPid } : {}),
+    ...(workerPid !== null && workerStartedAt ? { workerStartedAt } : {}),
+  });
+  const syncLease = () => {
+    if (disposed || !fs.existsSync(file)) return;
+    try { atomicWriteFileSync(file, payload()); } catch { /* Retain existing lease or ignore removed directory. */ }
+  };
+  const cleanup = () => {
+    disposed = true;
+    controller.abort();
+    removeRuntimeDirectorySync(directory);
+  };
+  try { fs.writeFileSync(file, payload(), { mode: 0o600, flag: 'wx' }); }
   catch (error) { cleanup();throw error; }
-  return { directory, cleanup, setWorker(worker) {
-    if (Number.isSafeInteger(worker) && worker > 0) atomicWriteFileSync(file, JSON.stringify({ owner, worker }));
-  } };
+  let pending = Promise.resolve();
+  const track = task => {
+    const next = pending.then(task, task).catch(() => {});
+    pending = next;
+    return next;
+  };
+  track(async () => {
+    if (disposed) return;
+    const started = await readStartTime(owner, { signal: controller.signal });
+    if (disposed || typeof started !== 'string' || !started) return;
+    ownerStartedAt = started;
+    syncLease();
+  });
+  return {
+    directory,
+    cleanup,
+    setWorker(worker) {
+      if (disposed || !Number.isSafeInteger(worker) || worker <= 0) return;
+      workerPid = worker;
+      workerStartedAt = null;
+      const seq = ++workerSeq;
+      syncLease();
+      track(async () => {
+        if (disposed || seq !== workerSeq) return;
+        const started = await readStartTime(worker, { signal: controller.signal });
+        if (disposed || seq !== workerSeq || typeof started !== 'string' || !started) return;
+        workerStartedAt = started;
+        syncLease();
+      });
+    },
+    flushLease: () => pending,
+  };
 }
 
 export async function prepareNightlyRelease(release, { environment, root=nightlyRuntimeRoot(), env=process.env, signal,
-  fetchImpl=createNpmReleaseFetch(environment.npmCli,{env}), execute=run, verify=verifyNightlyRuntime }={}) {
+  fetchImpl=createNpmReleaseFetch(environment.npmCli,{env}), execute=run, verify=verifyNightlyRuntime,
+  readProcessStartTime: readStartTime = readProcessStartTime }={}) {
   const version=stableVersion(release?.version);if(!version)throw new Error('release_invalid');
-  const runtime=ownNightlyRuntime(root,'candidate-'),{directory}=runtime;
+  const runtime=ownNightlyRuntime(root,'candidate-',{readStartTime}),{directory}=runtime;
   const target=path.join(directory,...(process.platform==='win32'?[]:['lib']),'node_modules/codex-copilot-dx');
   const brokerRequired=fs.existsSync(path.join(environment.target,'node_modules/@azure/msal-node-runtime'));
   try {
@@ -180,11 +287,11 @@ export async function prepareNightlyRelease(release, { environment, root=nightly
 }
 // The foreground supervisor keeps its workers on immutable package trees, so a
 // global npm install cannot replace modules under an in-flight request.
-export function retainCurrentRuntime(environment,{root=nightlyRuntimeRoot(),copy=fs.cpSync}={}) {
-  const runtime=ownNightlyRuntime(root,'current-'),target=path.join(runtime.directory,'codex-copilot-dx');
+export function retainCurrentRuntime(environment,{root=nightlyRuntimeRoot(),copy=fs.cpSync,readProcessStartTime: readStartTime = readProcessStartTime}={}) {
+  const runtime=ownNightlyRuntime(root,'current-',{readStartTime}),target=path.join(runtime.directory,'codex-copilot-dx');
   try {
     copy(environment.package_root,target,{recursive:true,verbatimSymlinks:true,mode:fs.constants.COPYFILE_FICLONE});
-    void pruneNightlyRuntimes(root,{exclude:[runtime.directory]}).catch(()=>{});
+    void pruneNightlyRuntimes(root,{exclude:[runtime.directory],readProcessStartTime: readStartTime}).catch(()=>{});
     return { ...runtime,target };
   } catch(error){runtime.cleanup();throw error;}
 }

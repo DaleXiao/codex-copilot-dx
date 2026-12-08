@@ -2866,3 +2866,112 @@ test("GenAI and OpenAI chat gateways link session_id and transition tool activit
   assert.equal(metrics.snapshot().recent_requests.find(r => r.request_id === "chat-2").session_id, chatSession1);
   assert.equal(metrics.snapshot().tool_activity.items[0]?.state, "returned");
 });
+
+test("zero-output post-headers stream_idle_timeout records reply_not_delivered without weakening partial-output conflicts", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-zero-timeout-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", modelAlias = "ccdx-copilot-gemini-4-carbon-high";
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+
+  for (const mode of ["genai", "chat"]) {
+    let calls = 0, behavior = "zero-timeout";
+    const { handler } = fixture({
+      models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+      continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
+      guardSource: () => "profile", resolveCopilotConversationModel: () => modelAlias,
+      streamIdleTimeoutMs: 25,
+      client: {
+        async chatCompletions(_value, options) {
+          await options.onUpstreamStart();
+          calls++;
+          if (behavior === "zero-timeout") {
+            return new Response(new ReadableStream({
+              start(controller) {
+                // Thinking-only frame produces zero visible text or tool calls before stalling.
+                controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"reasoning_content":"planning"}}]}\n\n'));
+                options.signal.addEventListener("abort", () => controller.error(options.signal.reason), { once: true });
+              },
+            }), { headers: { "content-type": "text/event-stream" } });
+          }
+          if (behavior === "partial-timeout") {
+            return new Response(new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n'));
+                options.signal.addEventListener("abort", () => controller.error(options.signal.reason), { once: true });
+              },
+            }), { headers: { "content-type": "text/event-stream" } });
+          }
+          return sse("recovered");
+        },
+      },
+    });
+    const gateway = mode === "chat"
+      ? { launch: {}, method: "chat-completions" }
+      : { launch: {}, method: "streamGenerateContent", model: modelAlias };
+    const tools = mode === "chat"
+      ? [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }]
+      : [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: {} } }] }];
+    const build = (sessionId, texts) => mode === "chat"
+      ? { model: modelAlias, stream: true, tools, messages: [{ role: "system", content: "sys" }, ...texts.map(text => ({ role: "user", content: text }))] }
+      : { sessionId, tools, contents: texts.map(text => ({ role: "user", parts: [{ text }] })) };
+
+    // 1) Zero-output stream_idle_timeout -> exact & synthetic retries get 504 reply_not_delivered (noRetry) without redispatching.
+    const t1 = framed(`zero timeout ${mode}`, "11:00");
+    const first = await bounded(invoke(handler, build(`zero-${mode}`, [t1]), { gateway }).done);
+    assert.equal(first.res.destroyed, true, mode);
+    assert.equal(calls, 1, mode);
+
+    behavior = "ok";
+    const exactRetry = await invoke(handler, build(`zero-${mode}`, [t1]), { gateway }).done;
+    assert.equal(exactRetry.status, 504, `${mode}: ${exactRetry.text}`);
+    assert.equal(exactRetry.res.headers["x-should-retry"], "false", mode);
+    assert.match(exactRetry.text, /could not confirm delivery/, mode);
+    assert.equal(calls, 1, mode);
+
+    const autoRetry = await invoke(handler, build(`zero-${mode}`, [t1, "The generation failed. Try again."]), { gateway }).done;
+    assert.equal(autoRetry.status, 504, `${mode}: ${autoRetry.text}`);
+    assert.equal(autoRetry.res.headers["x-should-retry"], "false", mode);
+    assert.match(autoRetry.text, /could not confirm delivery/, mode);
+    assert.equal(calls, 1, mode);
+
+    const recovered = await invoke(handler, build(`zero-${mode}`, [t1, "The generation failed. Try again.", framed(`continue ${mode}`, "11:01")]), { gateway }).done;
+    assert.equal(recovered.status, 200, `${mode}: ${recovered.text}`);
+    assert.equal(calls, 2, mode);
+
+    // 2) Partial visible output before stream_idle_timeout -> retry still gets 409 outcome_unknown (not reply_not_delivered).
+    behavior = "partial-timeout";
+    const p1 = framed(`partial timeout ${mode}`, "11:05");
+    const partial = await bounded(invoke(handler, build(`partial-${mode}`, [p1]), { gateway }).done);
+    assert.equal(partial.res.destroyed, true, mode);
+    assert.equal(calls, 3, mode);
+
+    behavior = "ok";
+    const partialRetry = await invoke(handler, build(`partial-${mode}`, [p1]), { gateway }).done;
+    assert.equal(partialRetry.status, 409, `${mode}: ${partialRetry.text}`);
+    assert.equal(partialRetry.res.headers["x-should-retry"], "false", mode);
+    assert.match(partialRetry.text, /previous reply was interrupted/, mode);
+    assert.equal(calls, 3, mode);
+  }
+
+  // 3) Native Gemini zero-output stream_idle_timeout also records 504 reply_not_delivered without duplicate upstream dispatch.
+  let nativeCalls = 0;
+  const { handler: nativeHandler, gateway: nativeGateway } = nativeGatewayFixture(t, async (_input, options) => {
+    options.onUpstreamStart();
+    nativeCalls++;
+    return nativeEventStream(new ReadableStream({
+      start(controller) {
+        options.signal.addEventListener("abort", () => controller.error(options.signal.reason), { once: true });
+      },
+    }));
+  }, { streamIdleTimeoutMs: 25 });
+  const nativeReq = nativeInput("native-zero-timeout");
+  const nativeFirst = await bounded(invoke(nativeHandler, nativeReq, { gateway: nativeGateway }).done);
+  assert.equal(nativeFirst.res.destroyed, true);
+  assert.equal(nativeCalls, 1);
+  const nativeRetry = await invoke(nativeHandler, nativeReq, { gateway: nativeGateway }).done;
+  assert.equal(nativeRetry.status, 504, nativeRetry.text);
+  assert.equal(nativeRetry.res.headers["x-should-retry"], "false");
+  assert.match(nativeRetry.text, /could not confirm delivery/);
+  assert.equal(nativeCalls, 1);
+});

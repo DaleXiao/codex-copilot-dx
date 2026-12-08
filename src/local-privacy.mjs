@@ -80,8 +80,8 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
-        splitLargeTexts: splitWindowsAntigravity && windowsAntigravity && protocol === "chat",
-        keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted),
+        splitLargeTexts: splitWindowsAntigravity && windowsAntigravity && (protocol === "chat" || protocol === "gemini"),
+        keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted ? (options.warmGraceMs ?? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS) : 0),
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },

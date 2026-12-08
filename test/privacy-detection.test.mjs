@@ -130,3 +130,72 @@ test("fully cached checks do not submit or attach a waiting listener, but still 
   assert.deepEqual(await detection.find(["hot text"],{signal:controller.signal}),[[]]);assert.equal(listeners,0);assert.equal(calls,1);
   const canceled=detection.find(["hot text"],{signal:controller.signal});controller.abort(Error("caller canceled"));await assert.rejects(canceled,/caller canceled/);
 });
+
+test("keepActiveAfterTimeout warms queued batches within a bounded grace window and cancels cleanly on expiry or cancelQueued", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const detection = createPrivacyDetection(
+    { find: (texts, options) => new Promise((resolve, reject) => calls.push({ texts, options, resolve, reject })) },
+    { batchBytes: 10, maxConcurrent: 1 },
+  );
+  t.after(() => detection.close());
+
+  const timeout = new AbortController();
+  const first = detection.find(["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"], {
+    signal: timeout.signal,
+    keepActiveAfterTimeout: () => 5_000,
+  });
+  await waitFor(() => calls.length === 1);
+  timeout.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(first, { code: "ccdx_privacy_check_timeout" });
+  assert.equal(calls[0].options.workSignal.aborted, false);
+  assert.equal(calls[0].options.isNeeded(), true);
+
+  // Batch 1 finishes during grace window -> queued batch 2 and batch 3 continue warming the cache.
+  calls[0].resolve([[]]);
+  await waitFor(() => calls.length === 2);
+  assert.deepEqual(calls[1].texts, ["bbbbbbbbbb"]);
+  assert.equal(calls[1].options.isNeeded(), true);
+  calls[1].resolve([[]]);
+  await waitFor(() => calls.length === 3);
+  assert.deepEqual(calls[2].texts, ["cccccccccc"]);
+  calls[2].resolve([[]]);
+  await waitFor(() => !detection.busy());
+  assert.equal(detection.snapshot().skipped_texts, 0);
+  // Retry hits cache immediately with no new engine calls.
+  assert.deepEqual(await detection.find(["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]), [[], [], []]);
+  assert.equal(calls.length, 3);
+
+  // Expiry cancels remaining unsubmitted entries and aborts warming-only in-flight work.
+  const timeout2 = new AbortController();
+  const second = detection.find(["dddddddddd", "eeeeeeeeee"], {
+    signal: timeout2.signal,
+    keepActiveAfterTimeout: () => 5_000,
+  });
+  await waitFor(() => calls.length === 4);
+  timeout2.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(second, { code: "ccdx_privacy_check_timeout" });
+  t.mock.timers.tick(5_001);
+  assert.equal(calls[3].options.workSignal.aborted, true);
+  assert.equal(calls[3].options.isNeeded(), false);
+  calls[3].reject(privacyFailure("cancelled"));
+  await waitFor(() => !detection.busy());
+  assert.equal(calls.length, 4);
+  assert.equal(detection.snapshot().pending_texts, 0);
+  assert.equal(detection.snapshot().skipped_texts, 1);
+
+  // cancelQueued aborts warming-only work immediately (e.g. privacy disabled).
+  const timeout3 = new AbortController();
+  const third = detection.find(["ffffffffff", "gggggggggg"], {
+    signal: timeout3.signal,
+    keepActiveAfterTimeout: () => 5_000,
+  });
+  await waitFor(() => calls.length === 5);
+  timeout3.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(third, { code: "ccdx_privacy_check_timeout" });
+  detection.cancelQueued();
+  assert.equal(calls[4].options.workSignal.aborted, true);
+  calls[4].reject(privacyFailure("cancelled"));
+  await waitFor(() => !detection.busy());
+  assert.equal(calls.length, 5);
+});

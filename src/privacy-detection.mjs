@@ -3,6 +3,7 @@ import { privacyFailure } from "./privacy-model.mjs";
 import { validatePrivacyFindings } from "./privacy-findings.mjs";
 
 export const PRIVACY_BATCH_BYTES = 16 * 1024;
+const DEFAULT_WARM_GRACE_MS = 45_000;
 const LARGE_TEXT_BYTES = 64 * 1024;
 const PIECE_BYTES = 32 * 1024;
 const PIECE_OVERLAP_BYTES = 4 * 1024;
@@ -49,10 +50,12 @@ export function createPrivacyDetection(model, {
 } = {}) {
   if (!Number.isSafeInteger(batchBytes) || batchBytes < 1) throw new Error("Invalid privacy batch budget");
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) throw new Error("Invalid privacy concurrency budget");
-  const cache = new Map(), flights = new Map(), turns = [];
+  const cache = new Map(), flights = new Map(), turns = [], warmTimers = new Set();
   let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false;
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
   const copy = value => value.map(span => ({ ...span }));
+  const needed = entry => entry.waiters > 0 || entry.warmCount > 0;
+  const clearWarmTimers = () => { for (const timer of warmTimers) clearTimeout(timer);warmTimers.clear(); };
   function get(key) {
     const entry = cache.get(key);if (!entry) return undefined;
     cache.delete(key);cache.set(key, entry);stats.cache_hits++;return copy(entry.found);
@@ -70,8 +73,9 @@ export function createPrivacyDetection(model, {
   function finish(entry, found, error) {
     if (entry.done) return;
     if (entry.wait) entry.wait.finishedAt = performance.now();
-    entry.done = true;entry.text = null;entry.batch = null;entry.plans.clear();
+    entry.done = true;entry.warmCount = 0;entry.text = null;entry.batch = null;entry.plans.clear();
     if (flights.get(entry.key) === entry) { flights.delete(entry.key);pendingBytes -= entry.bytes; }
+    if (!flights.size && warmTimers.size) clearWarmTimers();
     if (error) entry.reject(error);else entry.resolve(found);
   }
   async function pump() {
@@ -82,7 +86,7 @@ export function createPrivacyDetection(model, {
       while (turn.at < turn.entries.length && batch.length < 64) {
         const entry = turn.entries[turn.at];
         if (entry.done) { turn.at++;continue; }
-        if (!entry.waiters) { stats.skipped_texts++;finish(entry, null, privacyFailure("cancelled"));turn.at++;continue; }
+        if (!needed(entry)) { stats.skipped_texts++;finish(entry, null, privacyFailure("cancelled"));turn.at++;continue; }
         if (batch.length && bytes + entry.bytes > batchBytes) break;
         batch.push(entry);bytes += entry.bytes;entry.submitted = true;entry.batch = lease;turn.at++;
         if (entry.wait) entry.wait.startedAt = performance.now();
@@ -91,7 +95,7 @@ export function createPrivacyDetection(model, {
         let submitted = false;
         const onSubmitted = () => { if (!submitted) { submitted = true;stats.submitted_batches++;stats.submitted_bytes += bytes; } };
         const input = batch.map(entry => entry.text), result = await model.find(input, {
-          isNeeded: () => batch.some(entry => entry.waiters > 0), workSignal: lease.controller.signal, onSubmitted,
+          isNeeded: () => batch.some(needed), workSignal: lease.controller.signal, onSubmitted,
           onWindowWork(work) { stats.window_evaluations += work.evaluated || 0;stats.window_hits += work.hits || 0;stats.window_shared += work.shared || 0;stats.cpu_batch_groups += work.cpu_batch_groups || 0;stats.cpu_batch_windows += work.cpu_batch_windows || 0; },
           onPlan(plan) {
             const entry = batch[plan.text_index];if (!entry || entry.done) return;
@@ -106,7 +110,7 @@ export function createPrivacyDetection(model, {
       for (const entry of batch.length ? batch : turn.entries) {
         // A new waiter that joined a canceling native job resumes only after
         // physical acknowledgement; completed native windows remain reusable.
-        if (!closed && error.code === "ccdx_privacy_cancelled" && entry.waiters > 0) {
+        if (!closed && error.code === "ccdx_privacy_cancelled" && needed(entry)) {
           entry.submitted = false;entry.batch = null;
           if (entry.wait) entry.wait.startedAt = null;
           turn.entries.push(entry);
@@ -127,7 +131,7 @@ export function createPrivacyDetection(model, {
       staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
-        entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
+        entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, warmCount: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -180,7 +184,8 @@ export function createPrivacyDetection(model, {
     finally {
       signal?.removeEventListener("abort", listener);
       const keepActive = keepActiveAfterTimeout && keepActiveAfterTimeout();
-      let queueMs = 0, engineMs = 0;
+      const warmMs = typeof keepActive === "number" && keepActive > 0 ? keepActive : keepActive === true ? DEFAULT_WARM_GRACE_MS : 0;
+      let queueMs = 0, engineMs = 0, warming;
       const now = onWait && performance.now();
       for (const entry of waiters) {
         if (onWait) {
@@ -191,13 +196,35 @@ export function createPrivacyDetection(model, {
         }
         if (onPlan) entry.plans.delete(onPlan);
         entry.waiters--;const lease = entry.batch;
-        if (!keepActive && lease && lease.entries.every(item => !item.waiters)) lease.controller.abort(privacyFailure("cancelled"));
+        if (warmMs > 0 && !entry.done) {
+          entry.warmCount++;
+          (warming ??= []).push(entry);
+        } else if (!keepActive && lease && lease.entries.every(item => !needed(item))) lease.controller.abort(privacyFailure("cancelled"));
+      }
+      if (warming) {
+        const timer = setTimeout(() => {
+          warmTimers.delete(timer);
+          for (const entry of warming) {
+            entry.warmCount = Math.max(0, entry.warmCount - 1);
+            if (entry.done || needed(entry)) continue;
+            if (!entry.submitted) { stats.skipped_texts++;finish(entry, null, privacyFailure("cancelled")); }
+            else if (entry.batch && entry.batch.entries.every(item => !needed(item))) entry.batch.controller.abort(privacyFailure("cancelled"));
+          }
+        }, warmMs);
+        timer.unref?.();
+        warmTimers.add(timer);
       }
       onWait?.({ queueMs: Math.round(queueMs), engineMs: Math.round(engineMs) });
     }
   }
   function cancelQueued() {
-    for (const entry of flights.values()) if (!entry.submitted) finish(entry, null, privacyFailure("cancelled"));turns.length = 0;
+    clearWarmTimers();
+    for (const entry of flights.values()) {
+      entry.warmCount = 0;
+      if (!entry.submitted) finish(entry, null, privacyFailure("cancelled"));
+      else if (entry.batch && entry.batch.entries.every(item => !needed(item))) entry.batch.controller.abort(privacyFailure("cancelled"));
+    }
+    turns.length = 0;
   }
   return {
     find, cancelQueued,

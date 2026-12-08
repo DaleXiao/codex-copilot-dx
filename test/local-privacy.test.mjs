@@ -146,6 +146,54 @@ test("Windows Copilot masks the entire changed history after reusing long pieces
   await enable(defaults);
   await defaults.privacy.prepare({ messages: [{ role: "user", content: input }] }, { protocol: "chat", client: "gemini" });
   assert.deepEqual(defaultInputs, [input]);
+
+  const geminiChunks = [];
+  const geminiPieces = fixture(t, { find: async texts => texts.map(text => {
+    geminiChunks.push(text);
+    const start = Buffer.from(text).indexOf(marker);
+    return start < 0 ? [] : [{ start, end: start + Buffer.byteLength(marker), label: "common_secret", score: 0.96 }];
+  }) }, { platform: "win32", env: { CCDX_ANTIGRAVITY_PRIVACY_PIECES: "1" } });
+  await enable(geminiPieces);
+  const geminiSession = await geminiPieces.privacy.prepareSession(
+    { request: { contents: [{ role: "user", parts: [{ text: input }] }] } },
+    { protocol: "gemini", client: "gemini" },
+  );
+  assert.ok(!geminiSession.body.request.contents[0].parts[0].text.includes(marker));
+  assert.equal(geminiSession.restoreText(geminiSession.body.request.contents[0].parts[0].text), input);
+  geminiSession.release();
+  assert.ok(geminiChunks.length >= 3 && geminiChunks.every(piece => Buffer.byteLength(piece) <= 32 * 1024));
+});
+
+test("Windows Antigravity 45s timeout continues warming queued batches for the retry instead of dropping them", async t => {
+  const jobs = [];
+  const f = fixture(t, {
+    find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })),
+  }, { platform: "win32", batchBytes: 1024, maxConcurrent: 1 });
+  await enable(f);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const body = {
+    messages: [
+      { role: "user", content: "first-chunk-".repeat(1500) },
+      { role: "assistant", content: "second-chunk-".repeat(1500) },
+    ],
+  };
+  const first = assert.rejects(
+    f.privacy.prepare(body, { protocol: "chat", client: "gemini" }),
+    { code: "ccdx_privacy_check_timeout", statusCode: 503, retryAfter: 5 },
+  );
+  await waitForJobs(jobs, 1);
+  t.mock.timers.tick(45_001);
+  await first;
+  assert.equal(jobs[0].options.workSignal.aborted, false);
+  // First batch finishes while Antigravity waits Retry-After: 5 -> queued second batch runs and warms cache.
+  jobs[0].resolve([[]]);
+  await waitForJobs(jobs, 2);
+  jobs[1].resolve([[]]);
+  for (let i = 0; i < 10 && f.privacy.snapshot().detection.pending_texts > 0; i++) await new Promise(setImmediate);
+  assert.equal(f.privacy.snapshot().detection.skipped_texts, 0);
+  // Retry completes immediately from cache without resubmitting either batch.
+  assert.equal(await f.privacy.prepare(body, { protocol: "chat", client: "gemini" }), body);
+  assert.equal(jobs.length, 2);
 });
 
 test("compact multi-window native plans extend the default budget while short checks retain 15 seconds", async t => {

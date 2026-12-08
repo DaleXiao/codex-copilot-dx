@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, retainCurrentRuntime } from '../src/nightly-update.mjs';
+import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -268,4 +268,145 @@ test('nightly scheduler and version transaction defer without pausing while Anti
   await assert.rejects(switchServiceVersion(f), { message: 'antigravity_gateway_active' });
   assert.equal(f.events.includes('old:stop'), false);
   assert.equal(f.events.includes('install'), false);
+});
+
+test('readProcessStartTime parses Linux, macOS, and Windows start times and stays conservative on errors', async () => {
+  const linuxFields = ['S', ...Array(18).fill('0'), '987654321', '0'];
+  const linux = await readProcessStartTime(42, {
+    platform: 'linux',
+    readFile: async file => {
+      assert.equal(file, '/proc/42/stat');
+      return `42 (ccdx (worker) 1) ${linuxFields.join(' ')}`;
+    },
+  });
+  assert.equal(linux, 'linux:987654321');
+
+  const darwin = await readProcessStartTime(99, {
+    platform: 'darwin',
+    exec: async (cmd, args, opts) => {
+      assert.equal(cmd, '/bin/ps');
+      assert.deepEqual(args, ['-ww', '-o', 'lstart=', '-p', '99']);
+      assert.equal(opts.env.TZ, 'UTC');
+      return { stdout: 'Tue Dec  8 02:45:31 2026\n' };
+    },
+  });
+  assert.equal(darwin, 'darwin:2026-12-08T02:45:31.000Z');
+
+  const win32 = await readProcessStartTime(108, {
+    platform: 'win32',
+    exec: async (cmd, args, opts) => {
+      assert.equal(cmd, 'powershell.exe');
+      assert.equal(opts.windowsHide, true);
+      assert.match(args.at(-1), /ProcessId=108/);
+      return { stdout: '2026-12-08T02:45:31.1234567Z\r\n' };
+    },
+  });
+  assert.equal(win32, 'win32:2026-12-08T02:45:31.1234567Z');
+
+  assert.equal(await readProcessStartTime(0, { platform: 'darwin' }), null);
+  assert.equal(await readProcessStartTime(99, { platform: 'darwin', exec: async () => { throw new Error('ps failed'); } }), null);
+  assert.equal(await readProcessStartTime(99, { platform: 'freebsd' }), null);
+
+  if (['darwin', 'linux', 'win32'].includes(process.platform)) {
+    const self = await readProcessStartTime(process.pid);
+    assert.ok(typeof self === 'string' && self.startsWith(`${process.platform}:`), `unexpected self start time: ${self}`);
+  }
+});
+
+test('runtime leases record owner/worker start times and pruneNightlyRuntimes reclaims proven PID reuse safely', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-lease-id-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sourcePkg = path.join(root, 'pkg');
+  fs.mkdirSync(sourcePkg, { recursive: true });
+  fs.writeFileSync(path.join(sourcePkg, 'package.json'), '{"version":"1.6.5"}');
+
+  // 1) retainCurrentRuntime + setWorker populate ownerStartedAt and workerStartedAt cleanly and cleanup prevents late writes.
+  const runtimeRoot = path.join(root, 'runtime');
+  const gate = Promise.withResolvers();
+  const retained = retainCurrentRuntime({ package_root: sourcePkg }, {
+    root: runtimeRoot,
+    readProcessStartTime: async pid => {
+      if (pid === process.pid) return 'darwin:2026-12-08T01:00:00.000Z';
+      if (pid === 77777) { await gate.promise; return 'darwin:2026-12-08T01:00:02.000Z'; }
+      return null;
+    },
+  });
+  t.after(() => retained.cleanup());
+  retained.setWorker(77777);
+  const immediateLease = JSON.parse(fs.readFileSync(path.join(retained.directory, '.ccdx-runtime-owner.json'), 'utf8'));
+  assert.equal(immediateLease.owner, process.pid);
+  assert.equal(immediateLease.worker, 77777);
+  gate.resolve();
+  await retained.flushLease();
+  const fullLease = JSON.parse(fs.readFileSync(path.join(retained.directory, '.ccdx-runtime-owner.json'), 'utf8'));
+  assert.deepEqual(fullLease, {
+    owner: process.pid,
+    ownerStartedAt: 'darwin:2026-12-08T01:00:00.000Z',
+    worker: 77777,
+    workerStartedAt: 'darwin:2026-12-08T01:00:02.000Z',
+  });
+  retained.cleanup();
+  assert.equal(fs.existsSync(retained.directory), false);
+
+  // 2) pruneNightlyRuntimes prunes proven PID reuse (live & EPERM) while preserving matching, unreadable, and legacy leases.
+  const pruneRoot = path.join(root, 'prune');
+  fs.mkdirSync(pruneRoot, { recursive: true });
+  const old = new Date(Date.now() - 600_000);
+  const makeRuntime = (name, lease) => {
+    const dir = path.join(pruneRoot, name);
+    fs.mkdirSync(path.join(dir, 'codex-copilot-dx'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'codex-copilot-dx', 'package.json'), '{"version":"1.6.5"}');
+    const leaseFile = path.join(dir, '.ccdx-runtime-owner.json');
+    fs.writeFileSync(leaseFile, JSON.stringify(lease));
+    fs.utimesSync(leaseFile, old, old);
+    fs.utimesSync(dir, old, old);
+    return dir;
+  };
+
+  const reusedLive = makeRuntime('current-reu111', { owner: 1001, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z' });
+  const reusedEperm = makeRuntime('current-epm222', { owner: 1002, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z' });
+  const reusedBoth = makeRuntime('current-bth333', {
+    owner: 1001, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z',
+    worker: 1003, workerStartedAt: 'darwin:2026-12-07T00:00:01.000Z',
+  });
+  const liveMatch = makeRuntime('current-liv444', { owner: 1004, ownerStartedAt: 'darwin:2026-12-08T02:00:00.000Z' });
+  const liveWorker = makeRuntime('current-wrk555', {
+    owner: 1001, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z',
+    worker: 1005, workerStartedAt: 'darwin:2026-12-08T02:00:05.000Z',
+  });
+  const unreadableEperm = makeRuntime('current-unr666', { owner: 1006, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z' });
+  const legacyLive = makeRuntime('current-leg777', { owner: 1007 });
+  const mismatchedNs = makeRuntime('current-nsp888', { owner: 1001, ownerStartedAt: 'linux:12345' });
+
+  const inspected = [];
+  const fakeKill = pid => {
+    if (pid === 1002 || pid === 1006) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    if (pid === 1003) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    return true;
+  };
+  const liveStartTimes = new Map([
+    [1001, 'darwin:2026-12-08T02:30:00.000Z'],
+    [1002, 'darwin:2026-12-08T02:31:00.000Z'],
+    [1004, 'darwin:2026-12-08T02:00:00.000Z'],
+    [1005, 'darwin:2026-12-08T02:00:05.000Z'],
+    [1006, null],
+    [1007, 'darwin:2026-12-08T02:32:00.000Z'],
+  ]);
+  const result = await pruneNightlyRuntimes(pruneRoot, {
+    kill: fakeKill,
+    readProcessStartTime: async pid => { inspected.push(pid); return liveStartTimes.get(pid) ?? null; },
+  });
+
+  assert.equal(result.removed, 3);
+  assert.equal(result.kept, 5);
+  assert.equal(fs.existsSync(reusedLive), false, 'live PID with mismatched start time is pruned');
+  assert.equal(fs.existsSync(reusedEperm), false, 'EPERM PID with verified mismatched start time is pruned');
+  assert.equal(fs.existsSync(reusedBoth), false, 'reused owner + ESRCH worker is pruned');
+  assert.equal(fs.existsSync(liveMatch), true, 'matching start time is preserved');
+  assert.equal(fs.existsSync(liveWorker), true, 'dead owner with live matching worker is preserved');
+  assert.equal(fs.existsSync(unreadableEperm), true, 'EPERM PID with unreadable start time is preserved');
+  assert.equal(fs.existsSync(legacyLive), true, 'legacy lease without startedAt is preserved');
+  assert.equal(fs.existsSync(mismatchedNs), true, 'incompatible start-time namespace is preserved');
+  assert.equal(inspected.includes(1003), false, 'ESRCH PID skips start-time inspection');
+  assert.equal(inspected.includes(1007), false, 'legacy lease skips start-time inspection');
 });

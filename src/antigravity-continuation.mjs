@@ -27,7 +27,7 @@ const stillRunning = () => continuationError("outcome_unknown", "The previous tu
 const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
 const turnChanged = () => needsUserAction("The conversation changed while this request was running. Send a new message in the original Antigravity conversation.");
 const headerTimeout = () => continuationError("header_timeout", "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
-const undeliveredReply = () => continuationError("reply_not_delivered", "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504);
+const undeliveredReply = () => Object.assign(continuationError("reply_not_delivered", "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.", 504), { noRetry: true });
 const headerBusy = () => Object.assign(continuationError("header_busy", "This Antigravity request is still waiting for the source response.", 503), { retryAfterMs: 1000 });
 const rejectionStatuses = new Set([400, 401, 403, 404, 409, 413, 422, 429]);
 export const isAntigravitySourceRejection = status => rejectionStatuses.has(status);
@@ -449,7 +449,9 @@ export function createAntigravityContinuation(store) {
       if (!indexed) return;
       const earlier = db.get("attempt", indexed.value.id);
       if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier))
-        throw earlier?.value.generationFailed ? previousGenerationFailure(earlier) : withPriorRequest(replay(), earlier);
+        throw earlier?.value.generationFailed ? previousGenerationFailure(earlier)
+          : earlier?.value.replyNotDelivered && ["unknown", "tool_wait"].includes(earlier.state) ? withPriorRequest(undeliveredReply(), earlier)
+          : withPriorRequest(replay(), earlier);
     }
     const waitingAttempt = db => db.list("attempt", blockers).findLast(row => !retryUnsent(row));
     const priorAttempt = attempts => attemptKeys.map(key => attempts.get(key)).find(row => row && row.state !== "rejected" && !retryUnsent(row));
@@ -570,6 +572,7 @@ export function createAntigravityContinuation(store) {
     if (continuingLegacy && unconfirmed && !(savedBoundary !== undefined && newRecoveryInput)) {
       if (savedBoundary !== undefined && previousRecoveryInput) {
         throw waiting.value.generationFailed ? previousGenerationFailure(waiting)
+          : waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
           : withPriorRequest(newMessageRequired(), waiting);
       }
       throw withPriorRequest(legacyRecoveryPending(waiting.id), waiting);
@@ -577,7 +580,7 @@ export function createAntigravityContinuation(store) {
     if (waiting?.value.generationFailed && previousRecoveryInput && !newRecoveryInput)
       throw previousGenerationFailure(waiting);
     if ((manualRecovery || canRecover && noToolIssued) && previousRecoveryInput && !newRecoveryInput)
-      throw withPriorRequest(newMessageRequired(), waiting);
+      throw withPriorRequest(waiting.value.replyNotDelivered ? undeliveredReply() : newMessageRequired(), waiting);
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
     if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
       const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null

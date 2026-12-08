@@ -753,3 +753,37 @@ test("unframed Code Assist and Chat retries retain the text-only recovery policy
     }
   }
 });
+
+test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, and unframed retries while keeping one-turn recovery", t => {
+  const { open } = fixture(t), engine = createAntigravityContinuation(open()), owner = "owner", scope = "delivery-loss-scope";
+  const framed = (text, time) => user(`<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`);
+  const tools = [{ functionDeclarations: [{ name: "lookup" }] }];
+  const turn1 = [framed("summarize repo", "10:00")];
+  const prepare = contents => engine.prepare(scope, owner, { contents, tools }, [], true, "dispatch-key", { codeAssist: true });
+
+  const initial = prepare(turn1);
+  initial.begin({ messages: [] }, undefined, { atDispatch: true, requestId: "req-zero-timeout" });
+  initial.headersReceived();
+  initial.deliveryLost();
+  initial.end();
+
+  assert.throws(
+    () => prepare(turn1),
+    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+  );
+  assert.throws(
+    () => prepare([...turn1, user("The generation failed. Try again.")]),
+    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+  );
+  // Same authored USER_REQUEST + metadata with appended settings context still maps to reply_not_delivered via attempt-index.
+  assert.throws(
+    () => prepare([user(`${turn1[0].parts[0].text}\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>`)]),
+    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+  );
+
+  const recovered = prepare([...turn1, user("The generation failed. Try again."), framed("try again cleanly", "10:02")]);
+  assert.deepEqual(recovered.request.tools, tools);
+  recovered.begin({ messages: [] }, undefined, { atDispatch: true });
+  recovered.finish([]);
+  recovered.end();
+});

@@ -1,4 +1,4 @@
-import { CODEX_AUTO_REVIEW_MODEL } from "./models.mjs";
+import { CODEX_AUTO_REVIEW_MODEL, copilotModelData, modelEndpoints } from "./models.mjs";
 import { readBoundedResponseText } from "./upstream-body.mjs";
 import { readClientGatewayKeys } from "./client-gateway-keys.mjs";
 import { isLoopbackHost } from "./security.mjs";
@@ -8,15 +8,6 @@ function localGatewayBaseUrl(host, port) {
   const normalized = host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
   const address = normalized.includes(":") && !normalized.startsWith("[") ? `[${normalized}]` : normalized;
   return `http://${address}:${port}`;
-}
-
-function copilotModelData(models) {
-  const data = Array.isArray(models) ? models : models?.data;
-  return Array.isArray(data) ? data : [];
-}
-
-function modelEndpoints(model) {
-  return Array.isArray(model?.supported_endpoints) ? model.supported_endpoints : [];
 }
 
 export function selectCompatibilityModels(models) {

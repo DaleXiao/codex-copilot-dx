@@ -7,6 +7,7 @@ import {
 import { createBoundedResultCache } from "./bounded-result-cache.mjs";
 import { status } from "./status.mjs";
 import { measureRequestStage, measureRequestStageAsync } from "./stream-performance.mjs";
+import { abortError } from "./async-signal.mjs";
 
 const DEFAULT_IMG_CONCURRENCY = 2;
 const IMG_MAX_CONCURRENCY = 12;
@@ -75,13 +76,6 @@ export function fitImageDimensions(width, height, constraints = {}) {
 export function parseImageConcurrency(value) {
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? Math.min(n, IMG_MAX_CONCURRENCY) : DEFAULT_IMG_CONCURRENCY;
-}
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
 }
 
 export function createTaskLimiter(concurrency) {

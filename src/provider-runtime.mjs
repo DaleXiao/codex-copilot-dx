@@ -1,4 +1,3 @@
-import { isImageModel, imageModelCatalog } from "./image-models.mjs";
 import fs from "node:fs";
 import { providerDescriptors } from "./provider-descriptors.mjs";
 import { autoReviewPreference, writeAutoReviewModel, servicePreferences } from "./user-settings.mjs";
@@ -15,7 +14,7 @@ import { providerRegistry } from "./provider-registry.mjs";
 import { createClaudeClientLifecycle } from "./claude-client-lifecycle.mjs";
 import { m365NetworkMessage } from "./providers/m365-network-diagnostic.mjs";
 import { createConnectionRuntime } from "./connection-runtime.mjs";
-import { accessSettingsPath, readAccessSettings } from "./access-settings.mjs";
+import { readAccessSettings } from "./access-settings.mjs";
 import { createStreamPerformanceMetrics } from "./stream-performance.mjs";
 import { M365_API_HOST } from "./providers/m365-endpoint.mjs";
 import { m365CatalogDiagnostic, m365CatalogMessage } from "./providers/m365-catalog-diagnostic.mjs";

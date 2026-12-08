@@ -1,3 +1,5 @@
+import { abortError as createAbortError, sleep as sleepWithSignal } from "./async-signal.mjs";
+
 const CLIENT_ID = "Iv1.b507a08c87ecfe98"; // Public GitHub Copilot client ID.
 const SCOPE = "read:user";
 const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token";
@@ -17,27 +19,11 @@ export function interpretPoll(data) {
 }
 
 export function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("Cancelled");
-  error.name = "AbortError";
-  return error;
+  return createAbortError(signal, "Cancelled");
 }
 
 export function sleep(ms, { signal } = {}) {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  return new Promise((resolve, reject) => {
-    const cleanup = () => signal?.removeEventListener("abort", onAbort);
-    const onAbort = () => {
-      clearTimeout(timer);
-      cleanup();
-      reject(abortError(signal));
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  return sleepWithSignal(ms, { signal, message: "Cancelled" });
 }
 
 export function awaitWithSignal(operation, signal) {

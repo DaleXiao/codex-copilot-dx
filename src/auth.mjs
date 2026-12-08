@@ -7,7 +7,7 @@ import { status } from "./status.mjs";
 import { withFileLock } from "./lock.mjs";
 import { githubTokenPath, githubTokenLockPath, readGithubTokenMetadata, readSavedGithubToken,
   githubTokenSources, readGithubTokenSource, sourceDescription, writeGithubTokenMetadata, writeToken } from "./auth-credentials.mjs";
-import { requestGithubDeviceCode, pollGithubDeviceFlow, awaitWithSignal, abortError, cancelResponseBody,
+import { requestGithubDeviceCode, pollGithubDeviceFlow, awaitWithSignal, cancelResponseBody,
   sleep, DEFAULT_DEVICE_CODE_TIMEOUT_MS } from "./auth-device-flow.mjs";
 export { githubTokenPath, githubTokenLockPath, githubTokenMetadataPath, githubReauthMessage,
   managedGithubTokenPath, legacyGithubTokenPath,

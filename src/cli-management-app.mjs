@@ -1,5 +1,5 @@
 import { CLI_CLIENTS } from "./cli-command-spec.mjs";
-import { projectTerminalState, retainedRequests, clientSetup, TERMINAL_CLIENT_NAMES } from "./terminal-state.mjs";
+import { projectTerminalState, retainedRequests, clientSetup } from "./terminal-state.mjs";
 import { terminalCell } from "./cli-table.mjs";
 import { deploymentModelId } from "./model-capabilities.mjs";
 

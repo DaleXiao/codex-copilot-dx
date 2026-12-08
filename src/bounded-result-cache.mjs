@@ -1,12 +1,7 @@
+import { abortError } from "./async-signal.mjs";
+
 function byteLength(value) {
   return Buffer.byteLength(String(value));
-}
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
 }
 
 function throwIfAborted(signal) {

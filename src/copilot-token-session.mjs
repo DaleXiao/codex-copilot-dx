@@ -16,43 +16,9 @@ import {
 } from "./github-identity.mjs";
 import { status } from "./status.mjs";
 import { cancelResponseBody } from "./auth-device-flow.mjs";
+import { abortError, isAbortError, waitForSingleflight } from "./async-signal.mjs";
 
 const GITHUB_API = "https://api.github.com";
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  error.code = "ABORT_ERR";
-  return error;
-}
-
-function isAbortError(error, signal) {
-  return signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR";
-}
-
-function waitForSingleflight(flight, signal) {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  flight.waiters += 1;
-  return new Promise((resolve, reject) => {
-    let finished = false;
-    const finish = (handler, value) => {
-      if (finished) return;
-      finished = true;
-      signal?.removeEventListener("abort", onAbort);
-      flight.waiters -= 1;
-      if (!flight.settled && flight.waiters === 0) flight.controller.abort();
-      handler(value);
-    };
-    const onAbort = () => finish(reject, abortError(signal));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    flight.promise.then(
-      (value) => finish(resolve, value),
-      (error) => finish(reject, error),
-    );
-  });
-}
 
 function refreshError(message, { statusCode, transient = false } = {}) {
   const error = new Error(message);

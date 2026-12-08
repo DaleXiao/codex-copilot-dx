@@ -128,7 +128,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     console.log(startupCheck("ok", "Service", `Using running service: ${running.baseUrl}`));
     console.log(startupCheck("info", "Sign-in", "Using saved sign-in; not rechecked"));
     const codexEnabled = (await serviceStatus)?.data?.providers?.connections?.clients?.find(client => client.id === "codex")?.enabled !== false;
-    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled ? await configureCodexClient() : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+    const { compressionSetup, imageEnabled } = codexEnabled ? await configureCodexClient() : { compressionSetup: Promise.resolve(), imageEnabled: false };
 
     let predictionPacUrl = null;
     let predictionApp = null;
@@ -154,7 +154,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     if (codexEnabled) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
       onPredictionRoute: route => { launchRoute = route; }, log: startupLogger("App") });
     console.log(predictionStartupCheck({ configured: predictionConfigured, bridge: predictionPacUrl ? "running" : "unknown", launch_route: launchRoute }));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost) }));
     console.log(providerStartupChecks((await serviceStatus)?.data));
     console.log(startupReady({ baseUrl: running.baseUrl, commandName: CLI_NAME, reused: true }));
     await launchDashboard();
@@ -163,7 +163,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
   }
 
   async function configureCodexClient(initialModels) {
-    if (serviceWorker?.preserving) return { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+    if (serviceWorker?.preserving) return { compressionSetup: Promise.resolve(), imageEnabled: false };
     return (await clientIntegrations()).configure({ initialModels });
   }
 
@@ -236,7 +236,6 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       githubCredentialFingerprint: () => profileRuntime.codexCredentialFingerprint,
       log: (kind, message) => console.log(startupComplete ? status(kind, message) : startupCheck(kind, "M365", message)) });
     const codexEnabled = providerRuntime.connections().clients.find(client => client.id === "codex").enabled;
-    if (!codexEnabled && !serviceWorker?.warming && !serviceWorker?.preserving) earlyIntegration.retireImages();
     const predictionSetup = codexEnabled && !serviceWorker?.warming ? runInBackground(() => earlyIntegration.start({ autoSetup: !serviceWorker?.preserving })) : Promise.resolve(null);
     const m365Setup = runInBackground(() => providerRuntime.start());
     if (providerRuntime.selection().codex === "github") {
@@ -308,9 +307,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     });
 
     // Point Codex App at the adapter.
-    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled
+    const { compressionSetup, imageEnabled } = codexEnabled
       ? await configureCodexClient(providerRuntime.selection().codex === "github" ? profileModels.codexRegistry.models : undefined)
-      : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+      : { compressionSetup: Promise.resolve(), imageEnabled: false };
 
     // Optional native prediction setup must never prevent the core adapter from running.
     nativePrediction = await predictionSetup;
@@ -322,7 +321,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       preparePredictionRoute: () => nativePrediction?.prepareRoute(), persistedPredictionRoute: persistentRoute?.status === "installed",
       onPredictionRoute: route => clientIntegration?.launched(route), log: startupLogger("App") });
     console.log(predictionStartupCheck(clientIntegration?.snapshot().prediction));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost) }));
     console.log(providerStartupChecks(activeServer.ccdxSnapshot?.()));
 
     // Periodically refresh the model list + endpoint cache so a long-running
@@ -400,7 +399,6 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         activate: async () => {
           await LOGGING.cleanup();try { LOGGING = configureLogging(); } catch { LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } }); }
           terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
-          earlyIntegration.retireImages();
           setImmediate(() => void clientVersions.refresh().catch(() => {}));
         },
         inspect: () => {

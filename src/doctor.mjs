@@ -9,7 +9,7 @@ import {
 } from "./auth-profile.mjs";
 import { status } from "./status.mjs";
 import { buildHeaders, FALLBACK_VSCODE_VERSION, parseApiBase } from "./copilot.mjs";
-import { adapterBaseUrl, checkRunningAdapter } from "./running-adapter.mjs";
+import { checkRunningAdapter } from "./running-adapter.mjs";
 import { inspectCodexConfig } from "./codex-config-doctor.mjs";
 import { inspectPackageUpdateEnvironment } from "./package-update.mjs";
 import { inspectCredentialPermissions } from "./credential-permissions.mjs";

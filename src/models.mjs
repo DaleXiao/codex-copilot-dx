@@ -57,7 +57,7 @@ export function resolveCopilotPriorityTierModel(model, serviceTier, models) {
   return fastModelId;
 }
 
-function copilotModelData(models) {
+export function copilotModelData(models) {
   const data = Array.isArray(models) ? models : models?.data;
   return Array.isArray(data) ? data : [];
 }

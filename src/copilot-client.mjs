@@ -11,37 +11,7 @@ import { currentRequestContext } from "./request-context.mjs";
 import { requestOptionsEvidence } from "./response-failures.mjs";
 import { sourceTransport } from "./source-transport.mjs";
 import { SOURCE_HTTP_CLIENT } from "./source-response.mjs";
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  error.code = "ABORT_ERR";
-  return error;
-}
-
-function waitForSingleflight(flight, signal) {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  flight.waiters += 1;
-  return new Promise((resolve, reject) => {
-    let finished = false;
-    const finish = (handler, value) => {
-      if (finished) return;
-      finished = true;
-      signal?.removeEventListener("abort", onAbort);
-      flight.waiters -= 1;
-      if (!flight.settled && flight.waiters === 0) flight.controller.abort();
-      handler(value);
-    };
-    const onAbort = () => finish(reject, abortError(signal));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    flight.promise.then(
-      (value) => finish(resolve, value),
-      (error) => finish(reject, error),
-    );
-  });
-}
+import { abortError, waitForSingleflight } from "./async-signal.mjs";
 
 export function createCopilotClientRuntime({
   profile = "codex",

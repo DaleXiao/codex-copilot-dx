@@ -1,5 +1,4 @@
 import { applySelectedRoute, resolveRequestModel } from "./responses-route-preparation.mjs";
-import { markToolActivity } from "./stream-performance.mjs";
 import { defaultGithubProvider } from "./providers/github.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
 import {
@@ -32,7 +31,7 @@ import {
   responseHistoryPressureRootId,
 } from "./responses-request.mjs";
 import { status } from "./status.mjs";
-import { observeRequestedModel } from "./request-context.mjs";
+import { currentRequestContext, observeRequestedModel, requestPurpose } from "./request-context.mjs";
 import { endStreamWithError } from "./stream-errors.mjs";
 import { createSseKeepalive } from "./sse-keepalive.mjs";
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
@@ -40,12 +39,12 @@ import { recordResponsesUsage } from "./usage-store.mjs";
 import { compactionScope, resolveGatewayCompactionItem, protectNativeCompactionResult, COMPACTION_USAGE_RECORDED } from "./context-compaction.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { catalogCapabilities } from "./model-capabilities.mjs";
-import { currentRequestContext, requestPurpose } from "./request-context.mjs";
 import {
   markResponseErrorOrigin,
   markResponseModel,
   markRequestObservation,
   markResponseTerminal,
+  markToolActivity,
   markUpstreamHeaders,
   measureRequestStage,
   measureRequestStageAsync,
@@ -99,20 +98,152 @@ function adaptiveResponsesCompaction(options, state) {
   };
 }
 
+const VISUAL_TIMEOUT_REASONS = new Set(["responses_prepare_timeout", "stream_handshake_timeout", "upstream_timeout"]);
+const COMPACT_TIMEOUT_REASONS = new Set(["responses_prepare_timeout", "upstream_timeout"]);
+
+function formatVisualTimeoutError(error, surfaceLabel) {
+  error.statusCode = 504;
+  error.jsonBody = {
+    error: {
+      message: `${surfaceLabel} timed out while processing a large visual history. Retry the request; ccdx will keep fewer earlier images automatically. Restart is not required.`,
+      type: "timeout_error",
+      code: "ccdx_visual_history_timeout",
+      retryable: true,
+    },
+  };
+  return error;
+}
+
+function resolveActiveProvider(options, parsed, req) {
+  const baseProvider = options.provider || defaultGithubProvider;
+  const selectedProvider = options.resolveProvider?.(parsed, req);
+  if (selectedProvider) {
+    return {
+      provider: selectedProvider,
+      modelRegistry: selectedProvider.registry,
+      responsesFn: selectedProvider.client.responses,
+      responsesCompactFn: selectedProvider.client.responsesCompact,
+      chatCompletionsFn: selectedProvider.client.chatCompletions,
+      getCachedModelEndpointsFn: selectedProvider.client.getCachedModelEndpoints,
+      autoReviewModelResolver: () => options.providerPreference?.(selectedProvider.id),
+      openAIModelEnv: selectedProvider.id !== "github"
+        ? { ...options.openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" }
+        : options.openAIModelEnv,
+    };
+  }
+  return {
+    provider: baseProvider,
+    modelRegistry: options.modelRegistry,
+    responsesFn: options.responsesFn,
+    responsesCompactFn: options.responsesCompactFn,
+    chatCompletionsFn: options.chatCompletionsFn,
+    getCachedModelEndpointsFn: options.getCachedModelEndpointsFn || baseProvider.client.getCachedModelEndpoints,
+    autoReviewModelResolver: options.autoReviewModelResolver,
+    openAIModelEnv: options.openAIModelEnv,
+  };
+}
+
+function clearPreparedPayloadCaches(prepared, finalContext) {
+  clearResponsesToolOutputPartsCache(prepared?.body?.input);
+  clearResponsesToolOutputPartsCache(prepared?.historyInputItems);
+  if (finalContext && finalContext !== prepared) {
+    clearResponsesToolOutputPartsCache(finalContext.body?.input);
+    clearResponsesToolOutputPartsCache(finalContext.historyInputItems);
+  }
+}
+
+async function prepareResponsesWithHistory(parsed, {
+  abort,
+  assertPrepareActive,
+  compactionContext,
+  releaseRequest,
+  setHistorySnapshot,
+}) {
+  let historySnapshot = null;
+  if (parsed.previous_response_id !== undefined && parsed.previous_response_id !== null) {
+    historySnapshot = measureRequestStage("history", () => acquireResponseHistorySnapshot(parsed.previous_response_id, {
+      assertActive: assertPrepareActive,
+      signal: abort.signal,
+    }));
+    setHistorySnapshot(historySnapshot);
+    if (historySnapshot.bytes > 0) {
+      await measureRequestStageAsync("admission", () => releaseRequest.reserveResponseHistory?.(historySnapshot.bytes, { signal: abort.signal }));
+    }
+    assertPrepareActive();
+  }
+  const prepared = measureRequestStage("history", () => prepareResponsesRequest(parsed, {
+    assertActive: assertPrepareActive,
+    copilotBoundary: false,
+    historySnapshot,
+    mutate: true,
+    resolveCompaction: compactionContext?.resolve,
+  }));
+  await compactionContext?.importMappings();
+  return prepared;
+}
+
+function selectNormalizedModel(prepared, active, model) {
+  const resolvedModel = resolveRequestModel(model, active.openAIModelEnv, active.autoReviewModelResolver);
+  const { requestedModel } = resolvedModel;
+  const { upstreamModel, forceResponses } = active.provider.selectModel(prepared.body, resolvedModel, active.modelRegistry?.models);
+  if (requestedModel === CODEX_AUTO_REVIEW_MODEL) {
+    delete prepared.body.service_tier;
+    if (resolvedModel.reasoningEffort || active.provider.defaultReviewEffort !== null && prepared.body.reasoning?.effort === undefined) {
+      prepared.body.reasoning = { ...prepared.body.reasoning, effort: resolvedModel.reasoningEffort || "low" };
+    }
+  }
+  if (upstreamModel !== requestedModel) prepared.body.model = upstreamModel;
+  const upstreamLog = upstreamModel === requestedModel ? "" : ` upstream_model=${upstreamModel}`;
+  return { requestedModel, upstreamModel, forceResponses, upstreamLog };
+}
+
+function createResponsesLifecycle(req, res, now) {
+  const abort = createRequestAbort(req, res);
+  let historySnapshot = null;
+  let activeDeadline = Number.POSITIVE_INFINITY;
+  let activeTimeoutReason = "responses_prepare_timeout";
+  const assertPrepareActive = () => {
+    if (abort.signal.aborted) throw abort.signal.reason;
+    if (now() < activeDeadline) return;
+    abort.abort(activeTimeoutReason);
+    throw abort.signal.reason;
+  };
+  return {
+    abort,
+    assertPrepareActive,
+    setDeadline(ms, reason) {
+      activeTimeoutReason = reason;
+      activeDeadline = now() + ms;
+      abort.setTimeout(ms, reason);
+    },
+    clearDeadline() {
+      activeDeadline = Number.POSITIVE_INFINITY;
+    },
+    setHistorySnapshot(snapshot) {
+      historySnapshot = snapshot;
+    },
+    releaseHistorySnapshot() {
+      historySnapshot?.release();
+      historySnapshot = null;
+    },
+  };
+}
+
+function reportResponsesFailure(res, abort, error, applyAdaptiveTimeout) {
+  const responseError = applyAdaptiveTimeout(error);
+  markResponseErrorOrigin(responseError?.origin === "privacy" ? "privacy" : responseError?.statusCode >= 400 && responseError.statusCode < 500
+    ? "client_validation" : "transport");
+  logRequestFailure("Responses", responseError, abort);
+  sendJsonError(res, responseError, 502);
+}
+
 export function createResponsesHandler(options) {
-  const provider = options.provider || defaultGithubProvider;
   const {
     acquireRequest,
-    autoReviewModelResolver,
-    chatCompletionsFn,
-    getCachedModelEndpointsFn = provider.client.getCachedModelEndpoints,
     imagePressure,
     keepaliveIntervalMs,
-    modelRegistry,
-    openAIModelEnv,
     requestBodyTimeoutMs,
     responsesPayloadOptions,
-    responsesFn,
     responseFailures,
     streamHandshakeTimeoutMs,
     streamIdleTimeoutMs,
@@ -121,47 +252,30 @@ export function createResponsesHandler(options) {
   const now = options.now || Date.now;
 
   return async function handleResponses(req, res) {
-    let provider = options.provider || defaultGithubProvider;
-    let { modelRegistry, responsesFn, responsesCompactFn, chatCompletionsFn, autoReviewModelResolver, openAIModelEnv } = options;
-    let getCachedModelEndpointsFn = options.getCachedModelEndpointsFn || provider.client.getCachedModelEndpoints;
-    const abort = createRequestAbort(req, res);
+    const lifecycle = createResponsesLifecycle(req, res, now);
+    const { abort, assertPrepareActive, releaseHistorySnapshot } = lifecycle;
     let releaseRequest = () => {};
     let prepared = null;
     let imagePressureResult = null;
-    let historySnapshot = null;
     let parsed = null;
     let upstreamPayloadReleased = false;
-    let activeDeadline = Number.POSITIVE_INFINITY;
-    let activeTimeoutReason = "responses_prepare_timeout";
-    const releaseHistorySnapshot = () => {
-      historySnapshot?.release();
-      historySnapshot = null;
-    };
-    const assertPrepareActive = () => {
-      if (abort.signal.aborted) throw abort.signal.reason;
-      if (now() < activeDeadline) return;
-      abort.abort(activeTimeoutReason);
-      throw abort.signal.reason;
-    };
     const startUpstreamTimeout = () => {
       assertPrepareActive();
       const streaming = prepared?.body?.stream === true;
-      const timeoutMs = streaming ? streamHandshakeTimeoutMs : upstreamTimeoutMs;
-      activeTimeoutReason = streaming ? "stream_handshake_timeout" : "upstream_timeout";
-      activeDeadline = now() + timeoutMs;
-      abort.setTimeout(timeoutMs, activeTimeoutReason);
+      lifecycle.setDeadline(
+        streaming ? streamHandshakeTimeoutMs : upstreamTimeoutMs,
+        streaming ? "stream_handshake_timeout" : "upstream_timeout",
+      );
     };
     const startStream = () => {
       assertPrepareActive();
       // Headers completed this phase. Stream liveness is now governed by its
       // idle timer, not the original handshake deadline.
-      activeDeadline = Number.POSITIVE_INFINITY;
+      lifecycle.clearDeadline();
     };
     const acquireRetryPreparation = async (reqContext) => {
       assertPrepareActive();
-      activeDeadline = now() + upstreamTimeoutMs;
-      activeTimeoutReason = "responses_prepare_timeout";
-      abort.setTimeout(upstreamTimeoutMs, activeTimeoutReason);
+      lifecycle.setDeadline(upstreamTimeoutMs, "responses_prepare_timeout");
       let releaseRetryRequest = () => {};
       let retrySnapshot = null;
       const release = () => {
@@ -189,24 +303,11 @@ export function createResponsesHandler(options) {
     };
     const applyAdaptiveTimeout = (error) => {
       if (error.sourceQueue) return error;
-      if (!["responses_prepare_timeout", "stream_handshake_timeout", "upstream_timeout"].includes(abort.reason)) {
-        return error;
-      }
+      if (!VISUAL_TIMEOUT_REASONS.has(abort.reason)) return error;
       const activated = imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), {
         eligible: imagePressureResult?.pressureEligible === true,
       });
-      if (!activated) return error;
-      const message = "Responses timed out while processing a large visual history. Retry the request; ccdx will keep fewer earlier images automatically. Restart is not required.";
-      error.statusCode = 504;
-      error.jsonBody = {
-        error: {
-          message,
-          type: "timeout_error",
-          code: "ccdx_visual_history_timeout",
-          retryable: true,
-        },
-      };
-      return error;
+      return activated ? formatVisualTimeoutError(error, "Responses") : error;
     };
     const markAdaptiveHttpTimeout = (statusCode) => {
       if (statusCode !== 408) return false;
@@ -218,12 +319,7 @@ export function createResponsesHandler(options) {
       if (upstreamPayloadReleased) return;
       upstreamPayloadReleased = true;
       if (finalContext?.historyParentId === null) releaseHistorySnapshot();
-      clearResponsesToolOutputPartsCache(prepared?.body?.input);
-      clearResponsesToolOutputPartsCache(prepared?.historyInputItems);
-      if (finalContext && finalContext !== prepared) {
-        clearResponsesToolOutputPartsCache(finalContext.body?.input);
-        clearResponsesToolOutputPartsCache(finalContext.historyInputItems);
-      }
+      clearPreparedPayloadCaches(prepared, finalContext);
       if (finalContext && finalContext !== prepared) dropMaterializedResponseHistory(finalContext);
       dropMaterializedResponseHistory(prepared);
       releaseRequest();
@@ -234,39 +330,21 @@ export function createResponsesHandler(options) {
       parsed = await measureRequestStageAsync("body", () => readJsonBody(req, { admission: releaseRequest, signal: abort.signal }));
       observeRequestedModel(parsed);
       markRequestObservation({ max_output_tokens_requested: parsed?.max_output_tokens });
-      const selectedProvider = options.resolveProvider?.(parsed, req);
-      if (selectedProvider) {
-        provider = selectedProvider;modelRegistry = provider.registry;
-        responsesFn = provider.client.responses;responsesCompactFn = provider.client.responsesCompact;chatCompletionsFn = provider.client.chatCompletions;
-        getCachedModelEndpointsFn = provider.client.getCachedModelEndpoints;
-        autoReviewModelResolver = () => options.providerPreference?.(provider.id);
-        if (provider.id !== "github") openAIModelEnv = { ...openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" };
-      }
+      const active = resolveActiveProvider(options, parsed, req);
+      const { provider, modelRegistry, getCachedModelEndpointsFn, openAIModelEnv } = active;
+      let { responsesFn, chatCompletionsFn } = active;
       const validation = options.validateConversation?.(parsed, req.headers, provider, abort.signal);
       if (validation?.then) await validation;
       observeContextSession(parsed, req.headers, provider);
       const compactionContext = options.compaction ? gatewayCompactionContext(options, provider, res) : null;
-      activeDeadline = now() + upstreamTimeoutMs;
-      activeTimeoutReason = "responses_prepare_timeout";
-      abort.setTimeout(upstreamTimeoutMs, "responses_prepare_timeout");
-      if (parsed.previous_response_id !== undefined && parsed.previous_response_id !== null) {
-        historySnapshot = measureRequestStage("history", () => acquireResponseHistorySnapshot(parsed.previous_response_id, {
-          assertActive: assertPrepareActive,
-          signal: abort.signal,
-        }));
-        if (historySnapshot.bytes > 0) {
-          await measureRequestStageAsync("admission", () => releaseRequest.reserveResponseHistory?.(historySnapshot.bytes, { signal: abort.signal }));
-        }
-        assertPrepareActive();
-      }
-      prepared = measureRequestStage("history", () => prepareResponsesRequest(parsed, {
-        assertActive: assertPrepareActive,
-        copilotBoundary: false,
-        historySnapshot,
-        mutate: true,
-        resolveCompaction: compactionContext?.resolve,
-      }));
-      await compactionContext?.importMappings();
+      lifecycle.setDeadline(upstreamTimeoutMs, "responses_prepare_timeout");
+      prepared = await prepareResponsesWithHistory(parsed, {
+        abort,
+        assertPrepareActive,
+        compactionContext,
+        releaseRequest,
+        setHistorySnapshot: lifecycle.setHistorySnapshot,
+      });
       parsed = null;
       assertPrepareActive();
       imagePressureResult = imagePressure?.apply?.(prepared, { assertActive: assertPrepareActive }) || null;
@@ -277,16 +355,7 @@ export function createResponsesHandler(options) {
       prepared.surface = "responses";
       const model = prepared.body.model || "unknown";
       const streaming = prepared.body.stream === true;
-      const resolvedModel = resolveRequestModel(model, openAIModelEnv, autoReviewModelResolver);
-      const { requestedModel } = resolvedModel;
-      const { upstreamModel, forceResponses } = provider.selectModel(prepared.body, resolvedModel, modelRegistry?.models);
-      if (requestedModel === CODEX_AUTO_REVIEW_MODEL) {
-        delete prepared.body.service_tier;
-        if (resolvedModel.reasoningEffort || provider.defaultReviewEffort !== null && prepared.body.reasoning?.effort === undefined) {
-          prepared.body.reasoning = { ...prepared.body.reasoning, effort: resolvedModel.reasoningEffort || "low" };
-        }
-      }
-      if (upstreamModel !== requestedModel) prepared.body.model = upstreamModel;
+      const { requestedModel, upstreamModel, forceResponses, upstreamLog } = selectNormalizedModel(prepared, active, model);
       const inlineCompacting = options.compaction && prepared.body.input?.at(-1)?.type === "compaction_trigger";
       if (inlineCompacting) {
         const context = currentRequestContext();if (context) { context.purpose = requestPurpose(req.headers["x-ccdx-purpose"], "compaction");context.streamPerformance?.setPurpose(context.purpose); }
@@ -294,7 +363,6 @@ export function createResponsesHandler(options) {
       }
       markResponseModel(upstreamModel, { requestedModel, configuredModel: provider.configuredModels === true });
       markRequestObservation({ context_window_tokens: modelContextWindowTokens(modelRegistry?.models, upstreamModel) });
-      const upstreamLog = upstreamModel === requestedModel ? "" : ` upstream_model=${upstreamModel}`;
       console.log(status("info", `responses model=${requestedModel}${upstreamLog} stream=${streaming}`));
       const routePlan = provider.route(prepared.body, { requestedModel, upstreamModel, forceResponses: forceResponses || inlineCompacting,
         surface: "responses", getCachedModelEndpoints: getCachedModelEndpointsFn });
@@ -307,7 +375,7 @@ export function createResponsesHandler(options) {
         const source = responsesFn;
         responsesFn = adaptiveResponsesCompaction(options, { provider, modelRegistry, prepared, context: compactionContext, kind: "inline", native: source, responses: source,
           chat: chatCompletionsFn, forceResponses, getCachedModelEndpoints: getCachedModelEndpointsFn,
-          onActivity() { activeDeadline = Number.POSITIVE_INFINITY;abort.setTimeout(streamIdleTimeoutMs, "compaction_idle_timeout"); } });
+          onActivity() { lifecycle.clearDeadline();abort.setTimeout(streamIdleTimeoutMs, "compaction_idle_timeout"); } });
         prepared.protectCompactionResult = compactionContext.protect;
       }
       if (options.privacy) {
@@ -482,22 +550,14 @@ export function createResponsesHandler(options) {
             }));
             res.end(JSON.stringify(response));
           } catch (error) {
-            const responseError = applyAdaptiveTimeout(error);
-            markResponseErrorOrigin(responseError?.origin === "privacy" ? "privacy" : responseError?.statusCode >= 400 && responseError.statusCode < 500
-              ? "client_validation" : "transport");
-            logRequestFailure("Responses", responseError, abort);
-            sendJsonError(res, responseError, 502);
+            reportResponsesFailure(res, abort, error, applyAdaptiveTimeout);
           }
         }
       } else {
         throw new Error(`Unsupported Responses target protocol: ${routePlan.protocol}`);
       }
     } catch (error) {
-      const responseError = applyAdaptiveTimeout(error);
-      markResponseErrorOrigin(responseError?.origin === "privacy" ? "privacy" : responseError?.statusCode >= 400 && responseError.statusCode < 500
-        ? "client_validation" : "transport");
-      logRequestFailure("Responses", responseError, abort);
-      sendJsonError(res, responseError, 502);
+      reportResponsesFailure(res, abort, error, applyAdaptiveTimeout);
     } finally {
       releaseUpstreamPayload();
       releaseHistorySnapshot();
@@ -507,46 +567,24 @@ export function createResponsesHandler(options) {
 }
 
 export function createResponsesCompactHandler(options) {
-  const provider = options.provider || defaultGithubProvider;
   const {
     acquireRequest,
-    autoReviewModelResolver,
     imagePressure,
-    modelRegistry,
-    openAIModelEnv,
     requestBodyTimeoutMs,
-    responsesCompactFn,
     upstreamTimeoutMs,
   } = options;
   const now = options.now || Date.now;
 
   return async function handleResponsesCompact(req, res) {
-    let provider = options.provider || defaultGithubProvider;
-    let { modelRegistry, responsesFn, responsesCompactFn, chatCompletionsFn, autoReviewModelResolver, openAIModelEnv } = options;
-    let getCachedModelEndpointsFn = options.getCachedModelEndpointsFn || provider.client.getCachedModelEndpoints;
-    const abort = createRequestAbort(req, res);
+    const lifecycle = createResponsesLifecycle(req, res, now);
+    const { abort, assertPrepareActive, releaseHistorySnapshot } = lifecycle;
     let releaseRequest = () => {};
     let prepared = null;
     let imagePressureResult = null;
-    let historySnapshot = null;
     let upstreamPayloadReleased = false;
-    let activeDeadline = Number.POSITIVE_INFINITY;
-    let activeTimeoutReason = "responses_prepare_timeout";
-    const releaseHistorySnapshot = () => {
-      historySnapshot?.release();
-      historySnapshot = null;
-    };
-    const assertPrepareActive = () => {
-      if (abort.signal.aborted) throw abort.signal.reason;
-      if (now() < activeDeadline) return;
-      abort.abort(activeTimeoutReason);
-      throw abort.signal.reason;
-    };
     const startUpstreamTimeout = () => {
       assertPrepareActive();
-      activeDeadline = now() + upstreamTimeoutMs;
-      activeTimeoutReason = "upstream_timeout";
-      abort.setTimeout(upstreamTimeoutMs, "upstream_timeout");
+      lifecycle.setDeadline(upstreamTimeoutMs, "upstream_timeout");
     };
     const pressureRootId = () => responseHistoryPressureRootId(prepared);
     const markCompactTimeout = () => {
@@ -554,29 +592,13 @@ export function createResponsesCompactHandler(options) {
       return imagePressure?.markTimeout?.(pressureRootId(), { eligible }) || false;
     };
     const applyAdaptiveTimeout = (error) => {
-      if (!["responses_prepare_timeout", "upstream_timeout"].includes(abort.reason)) return error;
-      if (!markCompactTimeout()) return error;
-      const message = "Responses compact timed out while processing a large visual history. Retry the request; ccdx will keep fewer earlier images automatically. Restart is not required.";
-      error.statusCode = 504;
-      error.jsonBody = {
-        error: {
-          message,
-          type: "timeout_error",
-          code: "ccdx_visual_history_timeout",
-          retryable: true,
-        },
-      };
-      return error;
+      if (!COMPACT_TIMEOUT_REASONS.has(abort.reason)) return error;
+      return markCompactTimeout() ? formatVisualTimeoutError(error, "Responses compact") : error;
     };
     const releaseUpstreamPayload = (finalContext) => {
       if (upstreamPayloadReleased) return;
       upstreamPayloadReleased = true;
-      clearResponsesToolOutputPartsCache(prepared?.body?.input);
-      clearResponsesToolOutputPartsCache(prepared?.historyInputItems);
-      if (finalContext && finalContext !== prepared) {
-        clearResponsesToolOutputPartsCache(finalContext.body?.input);
-        clearResponsesToolOutputPartsCache(finalContext.historyInputItems);
-      }
+      clearPreparedPayloadCaches(prepared, finalContext);
       releaseRequest();
     };
     try {
@@ -587,39 +609,21 @@ export function createResponsesCompactHandler(options) {
       markRequestObservation({ compaction: 1 });
       observeRequestedModel(parsed);
       markRequestObservation({ max_output_tokens_requested: parsed?.max_output_tokens });
-      const selectedProvider = options.resolveProvider?.(parsed, req);
-      if (selectedProvider) {
-        provider = selectedProvider;modelRegistry = provider.registry;
-        responsesFn = provider.client.responses;responsesCompactFn = provider.client.responsesCompact;chatCompletionsFn = provider.client.chatCompletions;
-        getCachedModelEndpointsFn = provider.client.getCachedModelEndpoints;
-        autoReviewModelResolver = () => options.providerPreference?.(provider.id);
-        if (provider.id !== "github") openAIModelEnv = { ...openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" };
-      }
+      const active = resolveActiveProvider(options, parsed, req);
+      const { provider, modelRegistry, responsesFn, chatCompletionsFn, getCachedModelEndpointsFn, openAIModelEnv } = active;
+      let { responsesCompactFn } = active;
       const validation = options.validateConversation?.(parsed, req.headers, provider, abort.signal);
       if (validation?.then) await validation;
       observeContextSession(parsed, req.headers, provider);
       const compactionContext = options.compaction ? gatewayCompactionContext(options, provider, res) : null;
-      activeDeadline = now() + upstreamTimeoutMs;
-      activeTimeoutReason = "responses_prepare_timeout";
-      abort.setTimeout(upstreamTimeoutMs, "responses_prepare_timeout");
-      if (parsed.previous_response_id !== undefined && parsed.previous_response_id !== null) {
-        historySnapshot = measureRequestStage("history", () => acquireResponseHistorySnapshot(parsed.previous_response_id, {
-          assertActive: assertPrepareActive,
-          signal: abort.signal,
-        }));
-        if (historySnapshot.bytes > 0) {
-          await measureRequestStageAsync("admission", () => releaseRequest.reserveResponseHistory?.(historySnapshot.bytes, { signal: abort.signal }));
-        }
-        assertPrepareActive();
-      }
-      prepared = measureRequestStage("history", () => prepareResponsesRequest(parsed, {
-        assertActive: assertPrepareActive,
-        copilotBoundary: false,
-        historySnapshot,
-        mutate: true,
-        resolveCompaction: compactionContext?.resolve,
-      }));
-      await compactionContext?.importMappings();
+      lifecycle.setDeadline(upstreamTimeoutMs, "responses_prepare_timeout");
+      prepared = await prepareResponsesWithHistory(parsed, {
+        abort,
+        assertPrepareActive,
+        compactionContext,
+        releaseRequest,
+        setHistorySnapshot: lifecycle.setHistorySnapshot,
+      });
       imagePressureResult = imagePressure?.applyRecovery?.(prepared, { assertActive: assertPrepareActive }) || null;
       if (imagePressureResult?.adapted) {
         console.warn(status("warn", `responses compact visual history mode=recovery historical_images=${imagePressureResult.initialHistoricalImages}->${imagePressureResult.historicalImages} omitted=${imagePressureResult.imagesOmitted} bytes=${imagePressureResult.initialBodyBytes}->${imagePressureResult.bodyBytes}`));
@@ -628,18 +632,8 @@ export function createResponsesCompactHandler(options) {
       assertPrepareActive();
       prepared.surface = "responses_compact";
       const model = parsed.model || "unknown";
-      const resolvedModel = resolveRequestModel(model, openAIModelEnv, autoReviewModelResolver);
-      const { requestedModel } = resolvedModel;
-      const { upstreamModel, forceResponses } = provider.selectModel(prepared.body, resolvedModel, modelRegistry?.models);
-      if (requestedModel === CODEX_AUTO_REVIEW_MODEL) {
-        delete prepared.body.service_tier;
-        if (resolvedModel.reasoningEffort || provider.defaultReviewEffort !== null && prepared.body.reasoning?.effort === undefined) {
-          prepared.body.reasoning = { ...prepared.body.reasoning, effort: resolvedModel.reasoningEffort || "low" };
-        }
-      }
-      if (upstreamModel !== requestedModel) prepared.body.model = upstreamModel;
+      const { requestedModel, upstreamModel, forceResponses, upstreamLog } = selectNormalizedModel(prepared, active, model);
       markRequestObservation({ context_window_tokens: modelContextWindowTokens(modelRegistry?.models, upstreamModel) });
-      const upstreamLog = upstreamModel === requestedModel ? "" : ` upstream_model=${upstreamModel}`;
       console.log(status("info", `responses compact model=${requestedModel}${upstreamLog} stream=false`));
       markResponseModel(upstreamModel, { requestedModel, configuredModel: provider.configuredModels === true });
       const selected = applySelectedRoute(prepared, provider.route(prepared.body, {
@@ -651,7 +645,7 @@ export function createResponsesCompactHandler(options) {
       if (options.compaction) {
         responsesCompactFn = adaptiveResponsesCompaction(options, { provider, modelRegistry, prepared, context: compactionContext, kind: "compact", native: responsesCompactFn,
           responses: responsesFn, chat: chatCompletionsFn, forceResponses, getCachedModelEndpoints: getCachedModelEndpointsFn,
-          onActivity() { activeDeadline = Number.POSITIVE_INFINITY;abort.setTimeout(options.streamIdleTimeoutMs || upstreamTimeoutMs, "compaction_idle_timeout"); } });
+          onActivity() { lifecycle.clearDeadline();abort.setTimeout(options.streamIdleTimeoutMs || upstreamTimeoutMs, "compaction_idle_timeout"); } });
         prepared.protectCompactionResult = compactionContext.protect;
       }
       if (options.privacy) {

@@ -69,6 +69,42 @@ export {
 } from "./responses-request.mjs";
 
 const ADAPTER_RUNTIME_CONFIG = loadRuntimeConfig();
+const NON_TRACKED_PATHS = new Set([
+  ADAPTER_HEALTH_PATH,
+  ACTIVITY_EVENTS_PATH,
+  ADAPTER_STATUS_PATH,
+  ADAPTER_CACHE_PATH,
+  ADAPTER_PREDICTION_FIX_PATH,
+  PROVIDER_MANAGEMENT_PATH,
+]);
+const ACTIVE_MODEL_ROUTES = ["responses", "responses_compact", "messages", "search", "antigravity"];
+const TERMINAL_ACTIVITY_ROUTES = new Set([...ACTIVE_MODEL_ROUTES, "images", "image_mcp"]);
+const KNOWN_HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]);
+const KNOWN_FAILURE_TARGETS = new Set([
+  "/v1/images/generations",
+  "/v1/images/edits",
+  "/v1/responses",
+  "/v1/responses/compact",
+  "/v1/alpha/search",
+  "/anthropic/v1/messages",
+  "/anthropic/v1/messages/count_tokens",
+  "/anthropic/v1/models",
+  "/mcp/image",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp/image",
+]);
+const HOST_GUARDED_PATHS = new Set(["/v1/responses", "/v1/responses/compact", "/v1/models", ADAPTER_HEALTH_PATH]);
+const CODEX_PROVIDER_PATHS = new Set(["/v1/responses", "/v1/responses/compact", "/v1/models"]);
+const INFERENCE_PATHS = new Set(["/v1/responses", "/v1/responses/compact"]);
+const IMAGE_PATHS = new Set(["/v1/images/generations", "/v1/images/edits"]);
+
+function isNativeLocalRequest(req) {
+  return isLoopbackAddress(req.socket?.remoteAddress)
+    && Boolean(req.headers?.host)
+    && isLoopbackHostHeader(req.headers.host)
+    && !Object.hasOwn(req.headers, "origin");
+}
 
 export function requestPath(reqUrl) {
   return new URL(reqUrl || "/", "http://localhost").pathname;
@@ -175,7 +211,7 @@ export function createAdapterHandler(options = {}) {
     sources: [requestMetrics, streamPerformanceMetrics, options.providerRuntime?.claudePerformance, privacy],
     snapshot: () => {
       const requests = requestMetrics.snapshot(), image = nativeImages.stats();
-      const active = ["responses", "responses_compact", "messages", "search", "antigravity"].reduce((sum, route) => sum + (requests.by_route[route]?.active || 0), image?.active || 0);
+      const active = ACTIVE_MODEL_ROUTES.reduce((sum, route) => sum + (requests.by_route[route]?.active || 0), image?.active || 0);
       const claude = options.providerRuntime?.claudePerformance?.activitySnapshot?.();
       return { ...adapterHealthPayload(), scope: "activity", uptime_ms: Math.round(process.uptime() * 1000), local_privacy: privacyStatus(),
         model_activity: { active }, requests, runtime_usage: runtimeUsageSnapshot(),
@@ -192,7 +228,7 @@ export function createAdapterHandler(options = {}) {
     statusSnapshot: statusSnapshot = () => {
       const snapshot = runtimeStatusPayload({ metrics: requestMetrics, streamPerformance: streamPerformanceMetrics, admission: acquireRequest,
         imagePressure, responseFailures, imageGeneration: nativeImages.stats(),
-        modelRegistry: codexModelRegistry, codexClient, codexModelRegistry, codexModelCatalog,
+        modelRegistry: codexModelRegistry, codexClient, codexModelCatalog,
         clientIntegrations: options.clientIntegrationSnapshot?.() });
       const providers = options.providerRuntime?.snapshot();
       if (providers?.codex_provider === "m365") {
@@ -213,81 +249,72 @@ export function createAdapterHandler(options = {}) {
       return { ...snapshot, gemini, http_errors: { ...httpErrors.snapshot(), history: failureHistory.snapshot() }, ...(providers ? { providers } : {}) };
     },
   });
-  const responsesHandler = createResponsesHandler({
+  const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
     resolveProvider: (body, req) => options.providerRuntime?.resolveCodex?.(body, req),
     providerPreference: id => options.providerRuntime?.providerPreference?.(id),
-    provider: options.provider || options.providerRuntime?.github,
     acquireRequest,
-    autoReviewModelResolver: options.autoReviewModelResolver,
-    chatCompletionsFn,
-    getCachedModelEndpointsFn,
     imagePressure,
     keepaliveIntervalMs: options.keepaliveIntervalMs,
-    modelRegistry: codexModelRegistry,
     now: options.now,
-    openAIModelEnv,
     responsesPayloadOptions: options.responsesPayloadOptions,
-    responsesFn,
     responseFailures,
     requestBodyTimeoutMs,
     streamHandshakeTimeoutMs,
     streamIdleTimeoutMs,
     upstreamTimeoutMs,
-  });
-  const responsesCompactHandler = createResponsesCompactHandler({
-    ...compactionOptions,
-    responsesFn, chatCompletionsFn, getCachedModelEndpointsFn,
-    privacy,
-    validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
-    resolveProvider: (body, req) => options.providerRuntime?.resolveCodex?.(body, req),
-    providerPreference: id => options.providerRuntime?.providerPreference?.(id),
+  };
+  const createResponsesHandlerPair = (overrides) => {
+    const config = { ...sharedResponsesOptions, ...overrides };
+    return {
+      responses: createResponsesHandler(config),
+      compact: createResponsesCompactHandler(config),
+    };
+  };
+  const githubHandlers = createResponsesHandlerPair({
     provider: options.provider || options.providerRuntime?.github,
-    acquireRequest,
     autoReviewModelResolver: options.autoReviewModelResolver,
-    imagePressure,
+    chatCompletionsFn,
+    getCachedModelEndpointsFn,
     modelRegistry: codexModelRegistry,
-    now: options.now,
     openAIModelEnv,
-    requestBodyTimeoutMs,
+    responsesFn,
     responsesCompactFn,
-    streamHandshakeTimeoutMs,
-    streamIdleTimeoutMs,
-    upstreamTimeoutMs,
   });
   const providerHandlers = new WeakMap();
-  const githubHandlers = { responses: responsesHandler, compact: responsesCompactHandler };
   function handlersFor(provider) {
     if (!provider || provider.id === "github") return githubHandlers;
     if (!providerHandlers.has(provider)) {
-      const common = { provider, privacy, acquireRequest, imagePressure, keepaliveIntervalMs: options.keepaliveIntervalMs,
-        validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
-    resolveProvider: (body, req) => options.providerRuntime?.resolveCodex?.(body, req),
-    providerPreference: id => options.providerRuntime?.providerPreference?.(id),
-        modelRegistry: provider.registry, now: options.now, openAIModelEnv: { ...openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" },
-        autoReviewModelResolver: () => { const preference = options.providerRuntime.providerPreference?.(provider.id) || options.providerRuntime.selection().m365;
-          return { model: preference?.auto_review_model, reasoningEffort: preference?.auto_review_effort === undefined ? Object.hasOwn(provider, "defaultReviewEffort") ? provider.defaultReviewEffort : "low" : preference.auto_review_effort }; },
-        ...compactionOptions, requestBodyTimeoutMs, responsesPayloadOptions: options.responsesPayloadOptions, responseFailures,
-        streamHandshakeTimeoutMs, streamIdleTimeoutMs, upstreamTimeoutMs };
-      providerHandlers.set(provider, {
-        responses: createResponsesHandler({ ...common, responsesFn: provider.client.responses, chatCompletionsFn: provider.client.chatCompletions,
-          getCachedModelEndpointsFn: provider.client.getCachedModelEndpoints }),
-        compact: createResponsesCompactHandler({ ...common, responsesCompactFn: provider.client.responsesCompact, responsesFn: provider.client.responses, chatCompletionsFn: provider.client.chatCompletions,
-          getCachedModelEndpointsFn: provider.client.getCachedModelEndpoints }),
-      });
+      providerHandlers.set(provider, createResponsesHandlerPair({
+        provider,
+        modelRegistry: provider.registry,
+        openAIModelEnv: { ...openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" },
+        autoReviewModelResolver: () => {
+          const preference = options.providerRuntime.providerPreference?.(provider.id) || options.providerRuntime.selection().m365;
+          return {
+            model: preference?.auto_review_model,
+            reasoningEffort: preference?.auto_review_effort === undefined
+              ? (Object.hasOwn(provider, "defaultReviewEffort") ? provider.defaultReviewEffort : "low")
+              : preference.auto_review_effort,
+          };
+        },
+        responsesFn: provider.client.responses,
+        responsesCompactFn: provider.client.responsesCompact,
+        chatCompletionsFn: provider.client.chatCompletions,
+        getCachedModelEndpointsFn: provider.client.getCachedModelEndpoints,
+      }));
     }
     return providerHandlers.get(provider);
   }
   const dispatch = async (req, res, pathname) => {
-    if (options.isDraining?.() && ![ADAPTER_STATUS_PATH, ADAPTER_HEALTH_PATH].includes(pathname)) {
+    if (options.isDraining?.() && pathname !== ADAPTER_STATUS_PATH && pathname !== ADAPTER_HEALTH_PATH) {
       res.setHeader("Retry-After", "1");sendJsonError(res, httpError("CCDX is switching versions; retry shortly", 503));return;
     }
     if (pathname === "/v1/alpha/search") {
       if (req.method !== "POST") { res.setHeader?.("Allow", "POST");sendJsonError(res, httpError("Search requires POST", 405));return; }
-      if (!isLoopbackAddress(req.socket?.remoteAddress) || !req.headers?.host || !isLoopbackHostHeader(req.headers.host)
-        || Object.hasOwn(req.headers, "origin")) { sendJsonError(res, httpError("Search requires native local clients", 403));return; }
+      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Search requires native local clients", 403));return; }
       if (!carbonSearch) {
         const { createCarbonSearchHandler } = await import("./carbon-search.mjs");
         if (!options.carbonSearchFn) {
@@ -302,8 +329,7 @@ export function createAdapterHandler(options = {}) {
       return carbonSearch(req, res);
     }
     if (pathname.startsWith("/anthropic/")) {
-      if (!isLoopbackAddress(req.socket?.remoteAddress) || !req.headers?.host || !isLoopbackHostHeader(req.headers.host)
-        || Object.hasOwn(req.headers, "origin")) { sendJsonError(res, httpError("Claude requires native local clients", 403));return; }
+      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Claude requires native local clients", 403));return; }
       if (!options.providerRuntime?.handleClaude) { sendJsonError(res, httpError("Claude is not configured", 503));return; }
       const original = req.url;
       const query = new URL(req.url, "http://localhost").search;
@@ -312,19 +338,19 @@ export function createAdapterHandler(options = {}) {
       catch (error) { return sendJsonError(res, error, error.statusCode || 502); }
       finally { req.url = original; }
     }
-    if (["/v1/responses", "/v1/responses/compact", "/v1/models", ADAPTER_HEALTH_PATH].includes(pathname)
+    if (HOST_GUARDED_PATHS.has(pathname)
       && isLoopbackAddress(req.socket?.remoteAddress) && !isLoopbackHostHeader(req.headers?.host)) {
       sendJsonError(res, httpError("Invalid local gateway host", 403), 403);
       return;
     }
-    if (req.method === "POST" && ["/v1/responses", "/v1/responses/compact"].includes(pathname)
+    if (req.method === "POST" && INFERENCE_PATHS.has(pathname)
       && Object.hasOwn(req.headers || {}, "origin")) {
       const error = httpError("Browser origins are not allowed for inference", 403);
       error.jsonBody = { error: { message: error.message, type: "invalid_request_error", code: "ccdx_browser_origin_forbidden" } };
       sendJsonError(res, error, 403);
       return;
     }
-    if (["/v1/images/generations", "/v1/images/edits"].includes(pathname)) {
+    if (IMAGE_PATHS.has(pathname)) {
       if (req.method !== "POST") { res.setHeader?.("Allow", "POST");sendJsonError(res, httpError("Images require POST", 405));return; }
       return nativeImages(req, res, pathname.split("/").at(-1));
     }
@@ -333,7 +359,7 @@ export function createAdapterHandler(options = {}) {
     if (pathname === PROVIDER_MANAGEMENT_PATH) return handleProviderManagement(req, res, options.providerRuntime);
 
     let target;
-    if (["/v1/responses", "/v1/responses/compact", "/v1/models"].includes(pathname) && options.providerRuntime) {
+    if (CODEX_PROVIDER_PATHS.has(pathname) && options.providerRuntime) {
       try { target = options.providerRuntime.current(req); }
       catch (error) { sendJsonError(res, error, 503);return; }
       const context = currentRequestContext();
@@ -367,11 +393,7 @@ export function createAdapterHandler(options = {}) {
         managedBindings: options.providerRuntime?.hasModelBindings?.(), cachedModelsTimeoutMs: options.cachedModelsTimeoutMs });
     }
 
-    if (req.method === "POST" && pathname === "/v1/messages/count_tokens") {
-      return sendRetiredClaudeSurface(res);
-    }
-
-    if (req.method === "POST" && pathname === "/v1/messages") {
+    if (req.method === "POST" && (pathname === "/v1/messages/count_tokens" || pathname === "/v1/messages")) {
       return sendRetiredClaudeSurface(res);
     }
 
@@ -400,12 +422,8 @@ export function createAdapterHandler(options = {}) {
     }
 
     const routeName = classifyAdapterRoute(req.method, pathname);
-    const trackRequest = routeName !== "antigravity_control" && pathname !== ADAPTER_HEALTH_PATH
-      && pathname !== ACTIVITY_EVENTS_PATH
-      && pathname !== ADAPTER_STATUS_PATH
-      && pathname !== ADAPTER_CACHE_PATH
-      && pathname !== ADAPTER_PREDICTION_FIX_PATH
-      && pathname !== PROVIDER_MANAGEMENT_PATH
+    const trackRequest = routeName !== "antigravity_control"
+      && !NON_TRACKED_PATHS.has(pathname)
       && !DASHBOARD_API_PATHS.has(pathname)
       && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname));
     const complete = trackRequest ? requestMetrics.begin(routeName) : () => {};
@@ -414,7 +432,7 @@ export function createAdapterHandler(options = {}) {
     const streamPerformance = trackRequest && !isDiscoveryRequest(req.method, pathname) ? streamPerformanceMetrics.begin(routeName, { requestId, purpose,
       application: attribution?.execution_engine || requestApplication(req.headers, routeName === "antigravity" ? "gemini_app" : "api"), attribution }) : null;
     let finishTerminalActivity = () => {};
-    if (trackRequest && !isDiscoveryRequest(req.method, pathname) && ["responses", "responses_compact", "messages", "images", "image_mcp", "search", "antigravity"].includes(routeName)) {
+    if (trackRequest && !isDiscoveryRequest(req.method, pathname) && TERMINAL_ACTIVITY_ROUTES.has(routeName)) {
       try {
         const finish = options.terminalActivity?.beginRequest?.();
         if (typeof finish === "function") finishTerminalActivity = finish;
@@ -433,8 +451,8 @@ export function createAdapterHandler(options = {}) {
       detachTrackedResponse();
       if (trackRequest && !context?.suppressHttpErrorRecord && (statusCode >= 400 || httpEvidence.model_error === true)) {
         try { httpErrors.record(buildHttpFailureDetails({ ...httpEvidence, statusCode, route: routeName, requestId, model: context?.model || context?.requestedModel,
-          method: ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"].includes(req.method) ? req.method : "OTHER",
-          target: routeName === "antigravity" || ["/v1/images/generations", "/v1/images/edits", "/v1/responses", "/v1/responses/compact", "/v1/alpha/search", "/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens", "/anthropic/v1/models", "/mcp/image", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp/image"].includes(pathname) ? pathname : "unrecognized_path",
+          method: KNOWN_HTTP_METHODS.has(req.method) ? req.method : "OTHER",
+          target: routeName === "antigravity" || KNOWN_FAILURE_TARGETS.has(pathname) ? pathname : "unrecognized_path",
           request_options: context?.requestOptions, upstream_attempts: streamPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
           attempt_timings: streamPerformance?.attemptTimings?.(),
           requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || requestApplication(req.headers),
@@ -549,7 +567,7 @@ export function createAdapterHandler(options = {}) {
       catch { antigravityBusy = true; }
     }
     const routes = requestMetrics.snapshot().by_route;
-    const activeRequests = ["responses", "responses_compact", "messages", "search", "antigravity"].some(route => (routes[route]?.active || 0) > 0);
+    const activeRequests = ACTIVE_MODEL_ROUTES.some(route => (routes[route]?.active || 0) > 0);
     return optionalRoutes.busy() || options.providerRuntime?.busy?.() === true || nativeImages.stats().active > 0 || activeRequests || antigravityBusy;
   };
   handler.exportState = () => ({ version: 1, history: exportResponseHistory(), optional: optionalRoutes.exportState() });
@@ -569,7 +587,7 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   const terminalActivity = ownsTerminalActivity
     ? createTerminalActivityIndicator({ theme: options.terminalAnimationTheme })
     : options.terminalActivity;
-  const handler = createAdapterHandler({ ...options, terminalActivity, imageMcpHostname: host });
+  const handler = createAdapterHandler({ ...options, terminalActivity });
   const server = http.createServer(handler);
   server.ccdxSnapshot = handler.snapshot;
   server.ccdxSubscribeActivity = handler.subscribeActivity;

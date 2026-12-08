@@ -45,7 +45,13 @@ type WindowWork struct {
 }
 
 func windowKey(ids []int) [32]byte {
-	b := make([]byte, 4+4*len(ids))
+	var stack [4 + 4*maxPos]byte
+	var b []byte
+	if need := 4 + 4*len(ids); need <= len(stack) {
+		b = stack[:need]
+	} else {
+		b = make([]byte, need)
+	}
 	binary.LittleEndian.PutUint32(b, uint32(len(ids)))
 	for i, id := range ids {
 		binary.LittleEndian.PutUint32(b[4+i*4:], uint32(id))
@@ -56,14 +62,20 @@ func windowKey(ids []int) [32]byte {
 // Planning does not claim work or hold CPU admission. In-flight windows are
 // still pending; only a fully published cached result needs no model work.
 func (c *windowCache) pending(ids []int) bool {
-	key := windowKey(ids)
+	return c.pendingKey(windowKey(ids))
+}
+
+func (c *windowCache) pendingKey(key [32]byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.entries[key] == nil
 }
 
 func (c *windowCache) fresh(ids []int) bool {
-	key := windowKey(ids)
+	return c.freshKey(windowKey(ids))
+}
+
+func (c *windowCache) freshKey(key [32]byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.entries[key] == nil && c.reading[key] == nil
@@ -72,10 +84,13 @@ func (c *windowCache) fresh(ids []int) bool {
 // An identical-window waiter holds no CPU admission slot. The owner finishes
 // its current computation even if its caller left and publishes before waking.
 func (c *windowCache) read(ctx context.Context, ids []int, compute func() *windowResult) (*windowResult, string) {
+	return c.readKey(ctx, windowKey(ids), compute)
+}
+
+func (c *windowCache) readKey(ctx context.Context, key [32]byte, compute func() *windowResult) (*windowResult, string) {
 	if ctx.Err() != nil {
 		return nil, "cancelled"
 	}
-	key := windowKey(ids)
 	c.mu.Lock()
 	if e := c.entries[key]; e != nil {
 		c.order.MoveToBack(e)

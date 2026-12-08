@@ -44,8 +44,9 @@ func (m *Model) FindTextsPlanned(ctx context.Context, texts []string, reuse bool
 		if reuse {
 			keys := map[[32]byte]bool{}
 			for _, entry := range group {
-				if m.windows.fresh(entry.ids) {
-					keys[windowKey(entry.ids)] = true
+				key := windowKey(entry.ids)
+				if m.windows.freshKey(key) {
+					keys[key] = true
 				}
 			}
 			fresh = len(keys)

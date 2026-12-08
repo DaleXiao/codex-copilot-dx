@@ -48,17 +48,26 @@ func coremlWindow(arch, device string, tokens int) bool {
 	return tokens >= minimum
 }
 
+func coremlCachePath(dir string) string {
+	sum := sha256.New()
+	sum.Write(coremlProgram)
+	sum.Write(coremlLayout)
+	return filepath.Join(dir, "coreml", hex.EncodeToString(sum.Sum(nil))[:12]+".mlmodelc")
+}
+
+func hasCompiledCoreML(path string) bool {
+	_, err := os.Stat(filepath.Join(path, "model.mil"))
+	return err == nil
+}
+
 // openCoreML opens the program for nt, compiling it into dir/coreml
 // first if it isn't there.
 func openCoreML(dir string, nt *net) (*coreml.Model, error) {
 	if !coreml.Available {
 		return nil, errors.New("no CoreML here")
 	}
-	sum := sha256.New()
-	sum.Write(coremlProgram)
-	sum.Write(coremlLayout)
-	path := filepath.Join(dir, "coreml", hex.EncodeToString(sum.Sum(nil))[:12]+".mlmodelc")
-	if _, err := os.Stat(filepath.Join(path, "model.mil")); err != nil {
+	path := coremlCachePath(dir)
+	if !hasCompiledCoreML(path) {
 		if err := compileCoreML(path, nt); err != nil {
 			return nil, err
 		}
@@ -238,13 +247,9 @@ func coremlLogits(m *coreml.Model, nt *net, ids []int) ([]float32, error) {
 	if n > maxPos {
 		return nil, errors.New("more tokens than a window")
 	}
-	mask := make([]float32, maxPos)
+	var mask [maxPos]float32
 	for t := n; t < maxPos; t++ {
 		mask[t] = -1e4
 	}
-	out, err := m.Run(nt.embed(ids, maxPos), mask, maxPos, hidden, nt.labels)
-	if err != nil {
-		return nil, err
-	}
-	return out[:n*nt.labels], nil
+	return m.Run(nt.embed(ids, 0), mask[:], n, maxPos, hidden, nt.labels)
 }

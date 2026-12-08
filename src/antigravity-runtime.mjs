@@ -212,7 +212,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   });
   const handler=createAntigravityHandler({client,models:available,selectedModels:(saved=settings())=>saved.selected_models,
     defaultModel:(saved=settings())=>saved.default_model,enabled:(saved=settings())=>saved.configured||saved.native_source!==null,
-    requestSettings:settings,privacy,searchFn:searchFn||web.search,continuationStore,continuationIdentity,
+    requestSettings:settings,privacy,shareGemini4Reasoning:env.CCDX_ANTIGRAVITY_GEMINI4_REASONING_REUSE==="1",searchFn:searchFn||web.search,continuationStore,continuationIdentity,
     bindGatewaySource:guardSource?undefined:sourceGuard,
     withCatalogIdentifiers(merge,signal){
       const saved=settings();

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, gemini4SmallOutputEffort, parseAntigravityJSON, validateAntigravityChatHistory } from "../src/antigravity-chat-bridge.mjs";
-import { createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
+import { compatibleOpaqueReasoningModel, createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
 import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
 
 test("Gemini generation controls accept equivalent JSON number spellings", () => {
@@ -462,4 +462,29 @@ test("validateAntigravityChatHistory verifies tool origin and call/response pair
     () => validateAntigravityChatHistory(duplicateResponse, { verifyTools: () => true }),
     /no matching call/,
   );
+});
+
+test("opaque reasoning shares within the Gemini 4 family and requires exact match for other families", () => {
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-4-neon", true), true);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-4-hydrogen", true), true);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-4-argon", true), true);
+  assert.equal(compatibleOpaqueReasoningModel("ccdx-copilot-gemini-4-carbon-high", "ccdx-copilot-gemini-4-neon-low", true), true);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-3.1-pro"), false);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-3.1-pro", "gemini-3-flash"), false);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-3.1-pro", "gemini-3.1-pro", true), true);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-40-experimental"), false);
+
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-4-neon"), false);
+  assert.equal(compatibleOpaqueReasoningModel("gemini-4-carbon", "gemini-4-carbon"), true);
+  const store = createAntigravityOpaqueReasoning({ allowFamily: true });
+  const scope = ["account-1", "session-1"];
+  const calls = [{ id: "call_1", name: "lookup", args: { q: "x" } }];
+  store.remember(scope, calls, { value: "sealed-g4", ids: ["call_1"], model: "gemini-4-carbon" });
+  const body = model => ({
+    model,
+    messages: [{ role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"q":"x"}' } }] }],
+  });
+  assert.equal(store.attach(scope, body("gemini-4-neon"), () => true).messages[0].reasoning_opaque, "sealed-g4");
+  assert.equal(store.attach(scope, body("gemini-4-hydrogen"), () => true).messages[0].reasoning_opaque, "sealed-g4");
+  assert.equal(store.attach(scope, body("gemini-3.1-pro"), () => true).messages[0].reasoning_opaque, undefined);
 });

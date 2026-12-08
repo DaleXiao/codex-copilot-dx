@@ -1090,12 +1090,12 @@ test("the first sync after upgrading reserves the previous picker's numbers befo
   assert.deepEqual(appeared.models["gemini-4-neon-high"],native.models["gemini-4-neon-high"]);
 });
 
-test("an existing Copilot conversation switches Copilot models seamlessly while isolating reasoning_opaque and keeping source/account guards",async t=>{
-  const f=fixture(t), carbon="ccdx-copilot-gemini-4-carbon-high", carbonLow="ccdx-copilot-gemini-4-carbon-low", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
-  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
+test("an existing Copilot conversation switches Copilot models seamlessly while sharing Gemini 4 reasoning_opaque, isolating other families, and keeping source/account guards",async t=>{
+  const f=fixture(t), carbon="ccdx-copilot-gemini-4-carbon-high", carbonLow="ccdx-copilot-gemini-4-carbon-low", hydrogen="ccdx-copilot-gemini-4-hydrogen-high", gemini3="ccdx-copilot-gemini-3.1-pro-high";
+  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"},{...catalog.data[0],id:"gemini-3.1-pro"}]};
   const dispatched=[];
   let token="fixture-credential";
-  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>token,
+  const runtime=f.createRuntime({...f.options,env:{...f.options.env,CCDX_ANTIGRAVITY_GEMINI4_REASONING_REUSE:"1"},guardSource:undefined,readToken:()=>token,
     models:()=>all,client:{async chatCompletions(value,dispatch){
       await dispatch.onUpstreamStart();
       dispatched.push(value);
@@ -1106,6 +1106,10 @@ test("an existing Copilot conversation switches Copilot models seamlessly while 
       if(dispatched.length===2)return Response.json({choices:[{finish_reason:"tool_calls",message:{
         reasoning_opaque:"hydrogen-sealed",
         tool_calls:[{id:"call_hydrogen",type:"function",function:{name:"lookup",arguments:'{"q":"hydrogen"}'}}],
+      }}]});
+      if(dispatched.length===3)return Response.json({choices:[{finish_reason:"tool_calls",message:{
+        reasoning_opaque:"gemini3-sealed",
+        tool_calls:[{id:"call_gemini3",type:"function",function:{name:"lookup",arguments:'{"q":"gemini3"}'}}],
       }}]});
       return Response.json({choices:[{finish_reason:"stop",message:{content:"ok"}}]});
     }},
@@ -1130,33 +1134,41 @@ test("an existing Copilot conversation switches Copilot models seamlessly while 
   const switched=await send(hydrogen,turn2);
   assert.equal(switched.status,200,switched.text);
   assert.equal(dispatched[1].model,"gemini-4-hydrogen");
-  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"carbon-sealed");
   const turn3=[...turn2,
     {role:"model",parts:[{functionCall:{id:"call_hydrogen",name:"lookup",args:{q:"hydrogen"}}}]},
     {role:"user",parts:[{functionResponse:{id:"call_hydrogen",name:"lookup",response:{ok:2}}}]}];
-  const switchedBack=await send(carbonLow,turn3);
+  const switchedFamily=await send(gemini3,turn3);
+  assert.equal(switchedFamily.status,200,switchedFamily.text);
+  assert.equal(dispatched[2].model,"gemini-3.1-pro");
+  assert.deepEqual(dispatched[2].messages.filter(message=>message.role==="assistant").map(message=>message.reasoning_opaque),[undefined,undefined]);
+  const turn4=[...turn3,
+    {role:"model",parts:[{functionCall:{id:"call_gemini3",name:"lookup",args:{q:"gemini3"}}}]},
+    {role:"user",parts:[{functionResponse:{id:"call_gemini3",name:"lookup",response:{ok:3}}}]}];
+  const switchedBack=await send(carbonLow,turn4);
   assert.equal(switchedBack.status,200,switchedBack.text);
-  assert.equal(dispatched[2].model,"gemini-4-carbon");
-  assert.equal(dispatched[2].reasoning_effort,"low");
-  const assistants=dispatched[2].messages.filter(message=>message.role==="assistant");
+  assert.equal(dispatched[3].model,"gemini-4-carbon");
+  assert.equal(dispatched[3].reasoning_effort,"low");
+  const assistants=dispatched[3].messages.filter(message=>message.role==="assistant");
   assert.equal(assistants[0]?.reasoning_opaque,"carbon-sealed");
-  assert.equal(assistants[1]?.reasoning_opaque,undefined);
-  const googleSwitch=await send("gemini-3.8-flash-tiered",[...turn3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"google"}]}]);
+  assert.equal(assistants[1]?.reasoning_opaque,"hydrogen-sealed");
+  assert.equal(assistants[2]?.reasoning_opaque,undefined);
+  const googleSwitch=await send("gemini-3.8-flash-tiered",[...turn4,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"google"}]}]);
   assert.equal(googleSwitch.status,409,googleSwitch.text);
   assert.match(googleSwitch.text,/ccdx_conversation_source_changed/);
   token="different-github-account-token";
-  const otherAccount=await send(hydrogen,[...turn3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"other account"}]}]);
+  const otherAccount=await send(hydrogen,[...turn4,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"other account"}]}]);
   assert.equal(otherAccount.status,409,otherAccount.text);
   assert.match(otherAccount.text,/ccdx_conversation_source_changed/);
 });
 
-test("a pre-upgrade Copilot SQLite conversation switches Copilot models seamlessly without leaking prior reasoning_opaque",async t=>{
+test("a pre-upgrade Copilot SQLite conversation shares Gemini 4 reasoning_opaque while isolating other families",async t=>{
   const f=fixture(t), home={home:f.home,env:f.options.env};
-  const carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high";
-  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
+  const carbon="ccdx-copilot-gemini-4-carbon-high", hydrogen="ccdx-copilot-gemini-4-hydrogen-high", gemini3="ccdx-copilot-gemini-3.1-pro-high";
+  const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"},{...catalog.data[0],id:"gemini-3.1-pro"}]};
   const token="pre-upgrade-copilot-token", session="pre-upgrade-session";
   const dispatched=[];
-  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>token,
+  const runtime=f.createRuntime({...f.options,env:{...f.options.env,CCDX_ANTIGRAVITY_GEMINI4_REASONING_REUSE:"1"},guardSource:undefined,readToken:()=>token,
     models:()=>all,client:{async chatCompletions(value,dispatch){
       await dispatch.onUpstreamStart();
       dispatched.push(value);
@@ -1194,12 +1206,17 @@ test("a pre-upgrade Copilot SQLite conversation switches Copilot models seamless
   const switched=await send(hydrogen,turn2);
   assert.equal(switched.status,200,switched.text);
   assert.equal(dispatched[0].model,"gemini-4-hydrogen");
-  assert.equal(dispatched[0].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
-  const turn3=[...turn2,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"back to carbon"}]}];
-  const back=await send(carbon,turn3);
+  assert.equal(dispatched[0].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"legacy-carbon-sealed");
+  const turn3=[...turn2,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"switch to gemini 3"}]}];
+  const crossFamily=await send(gemini3,turn3);
+  assert.equal(crossFamily.status,200,crossFamily.text);
+  assert.equal(dispatched[1].model,"gemini-3.1-pro");
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  const turn4=[...turn3,{role:"model",parts:[{text:"ok"}]},{role:"user",parts:[{text:"back to carbon"}]}];
+  const back=await send(carbon,turn4);
   assert.equal(back.status,200,back.text);
-  assert.equal(dispatched[1].model,"gemini-4-carbon");
-  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"legacy-carbon-sealed");
+  assert.equal(dispatched[2].model,"gemini-4-carbon");
+  assert.equal(dispatched[2].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"legacy-carbon-sealed");
 });
 
 test("standalone GenAI and Chat gateways switch Copilot models seamlessly across tool calls, serial batches, and checkpoints",async t=>{
@@ -1208,7 +1225,7 @@ test("standalone GenAI and Chat gateways switch Copilot models seamlessly across
   const all={data:[catalog.data[0],{...catalog.data[0],id:"gemini-4-hydrogen"}]};
   const dispatched=[];
   let gateway, stage=0;
-  const runtime=f.createRuntime({...f.options,guardSource:undefined,readToken:()=>"gateway-switch-account",models:()=>all,
+  const runtime=f.createRuntime({...f.options,env:{...f.options.env,CCDX_ANTIGRAVITY_GEMINI4_REASONING_REUSE:"1"},guardSource:undefined,readToken:()=>"gateway-switch-account",models:()=>all,
     applicationControl:{snapshot:()=>({}),check:async()=>{},openStandaloneAntigravity:async prepare=>{
       gateway=await prepare({version:"2.38.0"});return {status:"opened"};
     }},
@@ -1261,7 +1278,7 @@ test("standalone GenAI and Chat gateways switch Copilot models seamlessly across
   const g3=await send(`/v1beta/models/${hydrogen}:generateContent`,{sessionId:"genai-switch",tools,contents:gStep3});
   assert.equal(g3.status,200,g3.text);
   assert.equal(dispatched[1].model,"gemini-4-hydrogen");
-  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  assert.equal(dispatched[1].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"batch-carbon-sealed");
   const replay=await send(`/v1beta/models/${carbon}:generateContent`,{sessionId:"genai-switch",tools,contents:gStep3});
   assert.equal(replay.status,409,replay.text);
   assert.equal(dispatched.length,2);
@@ -1283,7 +1300,7 @@ test("standalone GenAI and Chat gateways switch Copilot models seamlessly across
   const c2=await send("/v1/chat/completions",{model:hydrogen,stream:true,messages:cFollow,tools:chatTools});
   assert.equal(c2.status,200,c2.text);
   assert.equal(dispatched[4].model,"gemini-4-hydrogen");
-  assert.equal(dispatched[4].messages.find(message=>message.role==="assistant")?.reasoning_opaque,undefined);
+  assert.equal(dispatched[4].messages.find(message=>message.role==="assistant")?.reasoning_opaque,"chat-carbon-sealed");
   const summaryPrompt="You have been working on the task described above but have not yet completed\nit. Write a continuation summary that will allow you (or another instance of\nyourself) to resume work efficiently in a future context window where the\nfull conversation history will NOT be available—only this summary.\n\nWrap your response in <summary></summary> tags.";
   const cCompactHistory=[...cFollow,{role:"assistant",content:"ok"},
     {role:"user",content:"<USER_REQUEST>\n/compact \n</USER_REQUEST>\n<ADDITIONAL_METADATA>fixture time</ADDITIONAL_METADATA>"},

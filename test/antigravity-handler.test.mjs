@@ -158,6 +158,8 @@ test("Copilot tool reasoning stays scoped to its account, conversation, and upst
     let profile = "copilot-account-one";
     const sent = [];
     const f = fixture({
+      models: () => ({ data: [...catalog.data, { ...catalog.data[0], id: "gemini-3.1-pro" }] }),
+      shareGemini4Reasoning: true,
       guardSource: async () => profile,
       sourceProfile: () => profile,
       client: { async chatCompletions(value) {
@@ -212,9 +214,12 @@ test("Copilot tool reasoning stays scoped to its account, conversation, and upst
     await replay({changed:true,rejected:true});
     await replay({signed:true,rejected:true,tools:calls.slice(0,1)});
     await replay({signed:true,rejected:true,conversation:"different-conversation"});
-    assert.equal(await replay({signed:true,rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
-    assert.equal(await replay({rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
-    if (mode !== "truncated") assert.equal(await replay({omitCallIds:true,model:"ccdx-copilot-gemini-4-argon-high"}), undefined);
+    assert.equal(await replay({signed:true,rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), mode === "truncated" ? undefined : "fixture-sealed");
+    assert.equal(await replay({rejected:mode==="truncated",model:"ccdx-copilot-gemini-4-argon-high"}), mode === "truncated" ? undefined : "fixture-sealed");
+    if (mode !== "truncated") assert.equal(await replay({omitCallIds:true,model:"ccdx-copilot-gemini-4-argon-high"}), "fixture-sealed");
+    assert.equal(await replay({signed:true,rejected:mode==="truncated",model:"ccdx-copilot-gemini-3.1-pro-high"}), undefined);
+    assert.equal(await replay({rejected:mode==="truncated",model:"ccdx-copilot-gemini-3.1-pro-high"}), undefined);
+    if (mode !== "truncated") assert.equal(await replay({omitCallIds:true,model:"ccdx-copilot-gemini-3.1-pro-high"}), undefined);
     if (mode !== "truncated") assert.equal(await replay({model:"ccdx-copilot-gemini-4-carbon-low"}), "fixture-sealed");
     await replay({conversation:"different-conversation",rejected:true});
     await replay({tools:calls.slice(0,1),rejected:true});

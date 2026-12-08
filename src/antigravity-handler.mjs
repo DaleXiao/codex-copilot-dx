@@ -113,14 +113,15 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   nativeModels=()=>[],resolveNativeModel=()=>null,
   compaction,compactionProfile=()=>"github",prepareConversationBinding=()=>{},resolveCompactionSource=()=>null,resolveCopilotConversationModel=()=>null,
   recordUsageFn=recordUsage,fetchGoogle=fetch,googleOrigin=GOOGLE_ORIGIN,requestBodyTimeoutMs=120000,upstreamTimeoutMs=180000,copilotTimeoutMs,copilotStreamIdleTimeoutMs,streamIdleTimeoutMs=60000,streamIdleTimeoutConfigured=false,keepaliveIntervalMs,
-  requestSettings,continuationStore,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
+  requestSettings,continuationStore,shareGemini4Reasoning=false,continuationOwner,continuationIdentity=()=>({owner:continuationOwner?.()}),bindGatewaySource,
   groupCapable=()=>false,withCatalogIdentifiers=merge=>merge(new Map()),
   generationSettings=()=>({ selection:selectedModels(), copilotTimeoutMs, copilotStreamIdleTimeoutMs, preferred:defaultModel() })}={}) {
   if(![GOOGLE_ORIGIN,"https://cloudcode-pa.googleapis.com"].includes(googleOrigin))throw new Error("Unrecognized Google control origin");
   const acquireControl=createRequestAdmission({maxBytes:4*CONTROL_BODY_BYTES,maxQueued:8});
-  const opaqueReasoning=createAntigravityOpaqueReasoning();
-  const toolBatches=createAntigravityToolBatches(continuationStore);
-  const continuation=continuationStore&&createAntigravityContinuation(continuationStore);
+  const reasoningOptions={allowFamily:shareGemini4Reasoning};
+  const opaqueReasoning=createAntigravityOpaqueReasoning(reasoningOptions);
+  const toolBatches=createAntigravityToolBatches(continuationStore,reasoningOptions);
+  const continuation=continuationStore&&createAntigravityContinuation(continuationStore,reasoningOptions);
   const reconnect=createAntigravityHeaderReconnect();
   let active=0,observedAt=null,catalogModels=null,catalogDefaultSupported=null,catalogDefaultModel=null;
   let catalogOmitted=[];

@@ -3,6 +3,14 @@ import { createHash } from "node:crypto";
 export const MAX_OPAQUE_LENGTH = 1024 * 1024;
 const MAX_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_AGE_MS = 60 * 60 * 1000;
+const GEMINI4_OPAQUE_MODEL = /^(?:ccdx-copilot-)?gemini-4(?:-|$)/i;
+
+// Cross-model compatibility still needs verification against Copilot.
+export function compatibleOpaqueReasoningModel(storedModel, targetModel, allowFamily = false) {
+  if (typeof storedModel !== "string" || !storedModel || typeof targetModel !== "string" || !targetModel) return false;
+  if (storedModel === targetModel) return true;
+  return allowFamily && GEMINI4_OPAQUE_MODEL.test(storedModel) && GEMINI4_OPAQUE_MODEL.test(targetModel);
+}
 
 function toolPayload({ name, args }) {
   if (typeof name !== "string" || !name || !args || typeof args !== "object" || Array.isArray(args)) return null;
@@ -89,7 +97,7 @@ export function durableToolPayloads(calls) {
   return fingerprints.every(Boolean) ? JSON.stringify(fingerprints.sort()) : null;
 }
 
-export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
+export function createAntigravityOpaqueReasoning({ now = Date.now, allowFamily = false } = {}) {
   const entries = new Map();
   let bytes = 0;
   const remove = key => {
@@ -120,7 +128,7 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
         const key = keyFor(scope, ids);
         const entry = entries.get(key);
         if (!entry?.value) continue;
-        if (entry.model && body.model && entry.model !== body.model) continue;
+        if (entry.model && body.model && !compatibleOpaqueReasoningModel(entry.model, body.model, allowFamily)) continue;
         if (entry.expires <= time) { remove(key);continue; }
         messages ||= body.messages.slice();
         messages[index] = { ...message, reasoning_opaque: entry.value };

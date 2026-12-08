@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { httpError } from "./http-errors.mjs";
-import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
+import { MAX_OPAQUE_LENGTH, compatibleOpaqueReasoningModel } from "./antigravity-opaque-reasoning.mjs";
 import { antigravityHistoryDigests, isAntigravityUserInput } from "./antigravity-continuation.mjs";
 
 const MAX_PENDING_BATCHES = 24;
@@ -89,7 +89,7 @@ export function gatewayToolBatchAnchor(request) {
   return { start, prefix: antigravityHistoryDigests(request.contents, [start]).get(start) };
 }
 
-export function createAntigravityToolBatches(continuation) {
+export function createAntigravityToolBatches(continuation, { allowFamily = false } = {}) {
   const launches = new WeakMap();
   const retired = new WeakSet();
 
@@ -280,10 +280,10 @@ export function createAntigravityToolBatches(continuation) {
         { role: "model", parts: [...firstModel, ...callParts] }, { role: "user", parts: resultParts },
       ] });
       const reasoningMatches = !upstreamModel ? true
-        : record.reasoningModel ? record.reasoningModel === upstreamModel
-        : wireModel?.upstreamModel ? wireModel.upstreamModel === upstreamModel
-        : wireModel?.id ? !model || wireModel.id === model
-        : !previousModel || !model || previousModel === model;
+        : record.reasoningModel ? compatibleOpaqueReasoningModel(record.reasoningModel, upstreamModel, allowFamily)
+        : wireModel?.upstreamModel ? compatibleOpaqueReasoningModel(wireModel.upstreamModel, upstreamModel, allowFamily)
+        : wireModel?.id ? !model || compatibleOpaqueReasoningModel(wireModel.id, model, allowFamily)
+        : !previousModel || !model || compatibleOpaqueReasoningModel(previousModel, model, allowFamily);
       if (record.reasoning && reasoningMatches) reasoningTurns.set(record.ids, record.reasoning);
       if (contents.length === end) finalBatch = { record, proofs, allResultIdsMissing };
       else if (calls) throw conflict("Antigravity advanced before the tool batch was submitted", "advanced");

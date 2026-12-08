@@ -225,8 +225,13 @@ export function createPrivacyDetection(model, {
     for (const text of texts) {
       const key = hash("sha256", text, "hex"), known = get(key);
       onKey?.(text, key);
+      if (known !== undefined) {
+        results.push(known);
+        slots?.push({ kind: "cached", value: known });
+        continue;
+      }
       // A UTF-16 code unit encodes to at most three UTF-8 bytes.
-      if (known === undefined && splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
+      if (splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
         const assembledKey = "joined:" + key, complete = get(assembledKey);
         if (complete !== undefined) { results.push(complete);slots?.push({ kind: "cached", value: complete });continue; }
         const pieces = splitLargeText(text);
@@ -241,7 +246,7 @@ export function createPrivacyDetection(model, {
           continue;
         }
       }
-      const item = lookup(text, key, known);
+      const item = lookup(text, key);
       results.push(item.value);
       slots?.push(item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value });
     }

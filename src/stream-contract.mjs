@@ -85,8 +85,9 @@ export class ToolArgumentDeltaGuard {
     if (typeof delta !== "string") return;
     const key = callIndex ?? "unknown";
     let count = this.whitespaceRuns.get(key) || 0;
-    for (const character of delta) {
-      if (character === "\r" || character === "\n" || character === "\t") {
+    for (let i = 0; i < delta.length; i++) {
+      const code = delta.charCodeAt(i);
+      if (code === 13 || code === 10 || code === 9) {
         count += 1;
         if (count > this.limit) {
           this.whitespaceRuns.set(key, count);
@@ -95,7 +96,7 @@ export class ToolArgumentDeltaGuard {
             "upstream_tool_arguments_stalled",
           );
         }
-      } else if (character !== " ") {
+      } else if (code !== 32) {
         count = 0;
       }
     }

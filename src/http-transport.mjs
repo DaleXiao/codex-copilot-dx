@@ -347,9 +347,13 @@ export function abortErrorStatusCode(reason) {
   return 502;
 }
 
+const NATIVE_SET_TIMEOUT = globalThis.setTimeout;
+
 export function createRequestAbort(req, res) {
   const controller = new AbortController();
   let timer = null;
+  let timerMs = 0;
+  let timerReason = null;
   let cleaned = false;
   let reason = null;
   const abort = (nextReason = "aborted") => {
@@ -369,17 +373,36 @@ export function createRequestAbort(req, res) {
     get reason() { return reason; },
     abort,
     setTimeout(ms, nextReason = "upstream_timeout") {
+      if (ms > 0) {
+        if (globalThis.setTimeout === NATIVE_SET_TIMEOUT && timer && timerMs === ms && timerReason === nextReason
+          && typeof timer.refresh === "function") {
+          timer.refresh();
+          return;
+        }
+        if (timer) clearTimeout(timer);
+        timerMs = ms;
+        timerReason = nextReason;
+        timer = setTimeout(() => {
+          timer = null;
+          abort(nextReason);
+        }, ms);
+        return;
+      }
       if (timer) clearTimeout(timer);
       timer = null;
-      if (ms > 0) timer = setTimeout(() => abort(nextReason), ms);
+      timerMs = 0;
+      timerReason = null;
     },
     clearTimeout() {
       if (timer) clearTimeout(timer);
       timer = null;
+      timerMs = 0;
+      timerReason = null;
     },
     cleanup() {
       cleaned = true;
       if (timer) clearTimeout(timer);
+      timer = null;
       req.off("aborted", onReqAborted);
       res.off("close", onResClose);
     },

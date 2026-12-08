@@ -457,3 +457,23 @@ test("unknown-length JSON and gzip keep the per-request caps and the independent
   } finally { lease(); }
   assert.equal(gate.stats().activeBytes, 0);assert.equal(gate.diagnostics().decodedBodiesActive, 0);
 });
+
+test("createRequestAbort refreshes identical timers in place and still aborts after inactivity or reason changes", async () => {
+  const req = new EventEmitter(), res = new EventEmitter();
+  res.writableEnded = false;
+  const abort = createRequestAbort(req, res);
+  try {
+    abort.setTimeout(60, "stream_idle_timeout");
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(abort.signal.aborted, false);
+    abort.setTimeout(60, "stream_idle_timeout");
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(abort.signal.aborted, false);
+    abort.setTimeout(30, "upstream_timeout");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(abort.signal.aborted, true);
+    assert.equal(abort.reason, "upstream_timeout");
+  } finally {
+    abort.cleanup();
+  }
+});

@@ -23,10 +23,13 @@ export async function restorePrivacyMappings(entries) {
   const session = await maskPrivacyRequest({ input: [] }, { protocol: "responses", find: async () => [], seedMappings: values });
   session.count = values.size;return session;
 }
-const secretPatterns = [
-  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
-  /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g,
-];
+const tokenSecretPattern = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g;
+const privateKeyPattern = /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g;
+const emailPattern = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const exampleEmailPattern = /@(?:example\.(?:com|org|net)|[^@]*\.(?:test|invalid))$/i;
+const SKIPPED_BLOCK_TYPES = new Set(["thinking", "redacted_thinking", "reasoning"]);
+const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
+const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
 const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
@@ -51,9 +54,11 @@ function leaves(value, add, inArguments = false) {
   if (typeof value === "string") return;
   if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) typeof value[i] === "string" ? add(value, i, value[i]) : leaves(value[i], add, inArguments);return; }
   if (!value || typeof value !== "object") return;
-  if (!inArguments && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type))) return;
-  for (const [key, item] of Object.entries(value)) {
+  if (!inArguments && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type))) return;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
     if (!inArguments && kept.has(key)) continue;
+    const item = value[key];
     if (typeof item === "string") add(value, key, item);
     else leaves(item, add, inArguments);
   }
@@ -62,13 +67,16 @@ function requestTexts(body, protocol) {
   const items = [], nested = [];
   const add = (parent, key, text) => {
     if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
-      items.push({ parent, key, text, secret: secretKeyPattern.test(String(key)) });
+      items.push({ parent, key, text, secret: typeof key === "string" && secretKeyPattern.test(key) });
   };
   const text = (parent, key) => {
-    if (typeof parent?.[key] === "string") add(parent, key, parent[key]);
-    else if (Array.isArray(parent?.[key])) for (const block of parent[key]) {
-      if (["text", "input_text", "output_text"].includes(block?.type)) add(block, "text", block.text);
-      else if (block?.type === "document") {
+    const val = parent?.[key];
+    if (typeof val === "string") add(parent, key, val);
+    else if (Array.isArray(val)) for (let i = 0; i < val.length; i++) {
+      const block = val[i];
+      if (!block) continue;
+      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text);
+      else if (block.type === "document") {
         if (typeof block.title === "string") add(block, "title", block.title);
         if (typeof block.context === "string") add(block, "context", block.context);
         if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data);
@@ -84,7 +92,16 @@ function requestTexts(body, protocol) {
   };
   const descriptions = value => {
     if (!value || typeof value !== "object") return;
-    for (const [key, item] of Object.entries(value)) { if (key === "description" && typeof item === "string") add(value, key, item);else if (item && typeof item === "object") descriptions(item); }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) descriptions(value[i]);
+      return;
+    }
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      const item = value[key];
+      if (key === "description" && typeof item === "string") add(value, key, item);
+      else if (item && typeof item === "object") descriptions(item);
+    }
   };
   descriptions(body.tools);
   if (protocol === "gemini") {
@@ -103,7 +120,7 @@ function requestTexts(body, protocol) {
       text(message, "content");
       for (const call of message.tool_calls || []) if (call?.function?.arguments) args(call.function, "arguments");
       if (Array.isArray(message.content)) for (const block of message.content) {
-        if (["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type)) args(block, "input");
+        if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input");
         if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content");
       }
     }
@@ -111,7 +128,7 @@ function requestTexts(body, protocol) {
     text(body, "instructions");
     if (typeof body.input === "string") add(body, "input", body.input);
     else for (const item of body.input || []) {
-      if (["additional_tools", "tool_search_output"].includes(item.type)) descriptions(item.tools);
+      if (item.type === "additional_tools" || item.type === "tool_search_output") descriptions(item.tools);
       else if (item.type === "mcp_list_tools" && Array.isArray(item.tools)) {
         for (const tool of item.tools) if (typeof tool?.description === "string") add(tool, "description", tool.description);
       }
@@ -130,7 +147,7 @@ function requestTexts(body, protocol) {
         if (typeof item.output === "string") add(item, "output", item.output);
         else if (item.output && typeof item.output === "object") leaves(item.output, add, false);
       }
-      else if (["function_call_output", "custom_tool_call_output"].includes(item.type)) text(item, "output");
+      else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") text(item, "output");
       else if (item.type === "custom_tool_call") text(item, "input");
       else text(item, "content");
     }
@@ -140,14 +157,22 @@ function requestTexts(body, protocol) {
 }
 function ruleSpans(text, personal) {
   const spans = [];
-  for (const pattern of secretPatterns) { pattern.lastIndex = 0;for (const m of text.matchAll(pattern)) spans.push({ start: m.index, end: m.index + m[0].length, kind: "secret" }); }
-  secretField.lastIndex = 0;
   let match;
-  while ((match = secretField.exec(text))) {
-    const raw = match.indices[1] || match.indices[2] || match.indices[3] || match.indices[4];
-    if (raw[0] === raw[1]) continue;
-    let [start, end] = raw;
-    if (match.indices[4]) {
+  if (text.length >= 19) {
+    tokenSecretPattern.lastIndex = 0;
+    while ((match = tokenSecretPattern.exec(text))) spans.push({ start: match.index, end: match.index + match[0].length, kind: "secret" });
+  }
+  if (text.includes("PRIVATE KEY")) {
+    privateKeyPattern.lastIndex = 0;
+    while ((match = privateKeyPattern.exec(text))) spans.push({ start: match.index, end: match.index + match[0].length, kind: "secret" });
+  }
+  if (text.length >= 8 && (text.includes(":") || text.includes("="))) {
+    secretField.lastIndex = 0;
+    while ((match = secretField.exec(text))) {
+      const raw = match.indices[1] || match.indices[2] || match.indices[3] || match.indices[4];
+      if (raw[0] === raw[1]) continue;
+      let [start, end] = raw;
+      if (match.indices[4]) {
       // Trim trailing unmatched closing parentheses from call wrappers like fn(password=secret).
       let depth = 0;
       for (let i = start; i < end; i++) {
@@ -165,9 +190,13 @@ function ruleSpans(text, personal) {
       if (hasSourceCallExpression(text, match.index, [start, end])) continue;
     }
     spans.push({ start, end, kind: "secret" });
+    }
   }
-  if (personal) for (const m of text.matchAll(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi)) {
-    if (!/@(?:example\.(?:com|org|net)|[^@]*\.(?:test|invalid))$/i.test(m[0])) spans.push({ start: m.index, end: m.index + m[0].length, kind: "email" });
+  if (personal && text.includes("@")) {
+    emailPattern.lastIndex = 0;
+    while ((match = emailPattern.exec(text))) {
+      if (!exampleEmailPattern.test(match[0])) spans.push({ start: match.index, end: match.index + match[0].length, kind: "email" });
+    }
   }
   return spans;
 }
@@ -188,13 +217,14 @@ export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 20
     find(text, personal, digest) {
       if (text.length < 256) { scans++;return ruleSpans(text, personal); }
       const key = `${personal ? 1 : 0}:` + (digest ?? hash("sha256", text, "hex"));
-      if (entries.has(key)) {
-        const entry = entries.get(key);entries.delete(key);entries.set(key, entry);hits++;
-        return entry.spans.map(span => ({ ...span }));
+      const entry = entries.get(key);
+      if (entry !== undefined) {
+        entries.delete(key);entries.set(key, entry);hits++;
+        return entry.spans.length ? entry.spans.map(span => ({ ...span })) : [];
       }
-      scans++;const spans = ruleSpans(text, personal), cost = Buffer.byteLength(JSON.stringify(spans)) + 128;
+      scans++;const spans = ruleSpans(text, personal), cost = spans.length ? Buffer.byteLength(JSON.stringify(spans)) + 128 : 130;
       if (cost <= maxBytes) {
-        entries.set(key, { spans: spans.map(span => ({ ...span })), cost });bytes += cost;
+        entries.set(key, { spans: spans.length ? spans.map(span => ({ ...span })) : [], cost });bytes += cost;
         while (entries.size > maxEntries || bytes > maxBytes) { const oldest = entries.keys().next().value;bytes -= entries.get(oldest).cost;entries.delete(oldest); }
       }
       return spans;
@@ -217,7 +247,22 @@ function modelSpanFits(text, start, end, label) {
 // JSON.rawJSON values are immutable and may hold exact tool numbers.
 function cloneExactJSON(value) {
   if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-  return Array.isArray(value) ? value.map(cloneExactJSON) : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneExactJSON(item)]));
+  if (Array.isArray(value)) return value.map(cloneExactJSON);
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = cloneExactJSON(value[key]);
+  return out;
+}
+
+// Convert UTF-8 byte offsets from a JS-encoded UTF-8 buffer into UTF-16 code unit
+// indices in linear time without allocating intermediate decoded strings.
+function utf8ByteToUtf16Offset(bytes, fromByte, fromUtf16, targetByte) {
+  let units = fromUtf16;
+  for (let i = fromByte; i < targetByte; i++) {
+    const b = bytes[i];
+    if (b < 0x80) units += 1;
+    else if ((b & 0xC0) !== 0x80) units += b >= 0xF0 ? 2 : 1;
+  }
+  return units;
 }
 
 function clonePrivacyRequest(body, protocol) {
@@ -239,17 +284,31 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   const scanEnd=measure&&performance.now();
   const found=texts.length?await find(texts,{signal,onPlan}):[];
   const detectionEnd=measure&&performance.now(),values=new Map(seedMappings),kinds={},total={count:0,bytes:0};
+  const tokenCache = new Map();
   if (!Array.isArray(found) || found.length !== texts.length) throw privacyFailure("engine_invalid");
   for (let i = 0; i < items.length; i++) {
-    const item = items[i], spans = rules(item.text, personal);let bytes;
+    const item = items[i], spans = rules(item.text, personal);
     if (item.secret) spans.push({ start: 0, end: item.text.length, kind: "secret" });
-    for (const span of found[i] || []) {
-      bytes ||= Buffer.from(item.text);
-      if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > bytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
-      if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
-      const start = bytes.subarray(0, span.start).toString("utf8").length, end = bytes.subarray(0, span.end).toString("utf8").length;
-      if (!modelSpanFits(item.text, start, end, span.label)) continue;
-      spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+    const modelSpans = found[i];
+    if (modelSpans && modelSpans.length) {
+      const textBytes = Buffer.from(item.text);
+      const isAscii = textBytes.length === item.text.length;
+      let cursorByte = 0, cursorUtf16 = 0;
+      for (const span of modelSpans) {
+        if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > textBytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
+        if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
+        let start, end;
+        if (isAscii) {
+          start = span.start;end = span.end;
+        } else {
+          if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
+          start = utf8ByteToUtf16Offset(textBytes, cursorByte, cursorUtf16, span.start);
+          end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
+          cursorByte = span.end;cursorUtf16 = end;
+        }
+        if (!modelSpanFits(item.text, start, end, span.label)) continue;
+        spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+      }
     }
     if (!spans.length) continue;
     spans.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -265,7 +324,11 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     for (const span of merged) {
       const value = item.text.slice(span.start, span.end);
       if (!value || wholeTokenPattern.test(value)) continue;
-      const token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
+      let token = tokenCache.get(value);
+      if (token === undefined) {
+        token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
+        tokenCache.set(value, token);
+      }
       if (!values.has(token)) { total.bytes += Buffer.byteLength(value);if (values.size >= 8192 || total.bytes > 4 * 1024 * 1024) throw privacyFailure("mapping_limit");values.set(token, value); }
       output += item.text.slice(end, span.start) + token;end = span.end;total.count++;kinds[span.kind] = (kinds[span.kind] || 0) + 1;
     }
@@ -278,6 +341,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       field.parent[field.key]=output+item.text.slice(end);
     }
   }
+  tokenCache.clear();
   if(target)for(const item of target.nested){
     const ordinary = JSON.stringify(item.value), original = item.parent[item.key];
     item.parent[item.key] = ordinary !== original && possibleLossyNumber.test(original)
@@ -285,23 +349,53 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   }
   if(measure)onTiming({ scan_ms: Math.round(scanEnd-started), detection_ms: Math.round(detectionEnd-scanEnd),
     merge_ms: Math.round(performance.now()-detectionEnd) });
-  const restoreText = (text, observe) => text.replace(tokenPattern, token => {
-    const restored = values.get(token);
-    observe?.(token, restored !== undefined);
-    return restored ?? token;
-  });
+  const restoreText = (text, observe) => {
+    if (!text.includes(TOKEN_START)) return text;
+    let changed = false;
+    const replaced = text.replace(tokenPattern, token => {
+      const restored = values.get(token);
+      observe?.(token, restored !== undefined);
+      if (restored === undefined) return token;
+      changed = true;
+      return restored;
+    });
+    return changed ? replaced : text;
+  };
   function restoreValue(value, inToolData, observe) {
     if (typeof value === "string") return restoreText(value, observe);
-    if (Array.isArray(value)) return value.map(item => restoreValue(item, inToolData, observe));
+    if (Array.isArray(value)) {
+      let out = null;
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i], next = restoreValue(item, inToolData, observe);
+        if (next !== item && !out) out = value.slice(0, i);
+        if (out) out.push(next);
+      }
+      return out || value;
+    }
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-    if (!inToolData && (value.encrypted_content || ["thinking", "redacted_thinking", "reasoning"].includes(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, !inToolData && kept.has(key) ? item
-      : !inToolData && key === "arguments" && typeof item === "string" && item ? restoreArguments(item, observe)
-        : restoreValue(item, inToolData || key === "input" && ["tool_use", "server_tool_use", "mcp_tool_use"].includes(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe)]));
+    if (!inToolData && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
+    const keys = Object.keys(value);
+    let out = null;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i], item = value[key];
+      let next;
+      if (!inToolData && kept.has(key)) next = item;
+      else if (!inToolData && key === "arguments" && typeof item === "string" && item) next = restoreArguments(item, observe);
+      else next = restoreValue(item, inToolData || key === "input" && TOOL_USE_BLOCK_TYPES.has(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe);
+      if (next !== item && !out) {
+        out = {};
+        for (let j = 0; j < i; j++) out[keys[j]] = value[keys[j]];
+      }
+      if (out) out[key] = next;
+    }
+    return out || value;
   }
   function restoreArguments(text, observe) {
     if (!text.includes(TOKEN_START) && !text.includes("\\u")) return text;
-    try { return JSON.stringify(restoreValue(parseToolArguments(text), true, observe)); } catch { return restoreText(text, observe); }
+    try {
+      const parsed = parseToolArguments(text), restored = restoreValue(parsed, true, observe);
+      return restored === parsed ? text : JSON.stringify(restored);
+    } catch { return restoreText(text, observe); }
   }
   return { body: total.count ? copy : body, count: total.count, kinds, restoreText,
     restoreValue: (value, observe) => restoreValue(value, false, observe), [SESSION_MAPPINGS]: values,

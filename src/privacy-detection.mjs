@@ -45,7 +45,7 @@ function joinFindings(pieces, found) {
     const offset = pieces[index].start;
     for (const span of found[index]) {
       const start = span.start + offset, end = span.end + offset;
-      const key = JSON.stringify([start, end, span.label]);
+      const key = `${start}:${end}:${span.label}`;
       if (!unique.has(key) || unique.get(key).score < span.score) unique.set(key, { ...span, start, end });
     }
   }
@@ -67,7 +67,7 @@ export function createPrivacyDetection(model, {
   let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false;
   let diskLoaded = !cacheFile, dirty = false, saveTimer = null, diskWrite = null, resave = false, diskGeneration = 0;
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, evicted_warm_requests: 0, disk_cache_loaded: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
-  const copy = value => value.map(span => ({ ...span }));
+  const copy = value => value.length ? value.map(span => ({ ...span })) : [];
   const needed = entry => entry.waiters > 0 || Boolean(entry.warming?.size);
   const currentWarmBytes = () => {
     let total = 0;
@@ -97,7 +97,7 @@ export function createPrivacyDetection(model, {
           spans.push({ start, end, label, score });
         }
         if (!valid) continue;
-        const bytes = Buffer.byteLength(JSON.stringify(spans)) + 128;
+        const bytes = spans.length ? Buffer.byteLength(JSON.stringify(spans)) + 128 : 130;
         if (bytes > 1024 * 1024 || bytes > maxCacheBytes) continue;
         cache.set(key, { found: spans, bytes, fromDisk: true });
         cacheBytes += bytes;
@@ -178,7 +178,7 @@ export function createPrivacyDetection(model, {
   }
   function put(key, found) {
     if (closed) return;
-    const bytes = Buffer.byteLength(JSON.stringify(found)) + 128;
+    const bytes = found.length ? Buffer.byteLength(JSON.stringify(found)) + 128 : 130;
     if (bytes > 1024 * 1024 || bytes > maxCacheBytes) return;
     const before = cache.get(key);if (before) cacheBytes -= before.bytes;
     cache.delete(key);cache.set(key, { found: copy(found), bytes, fromDisk: false });cacheBytes += bytes;

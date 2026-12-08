@@ -24,14 +24,16 @@ const MESSAGE_CONTENT_EVENT_TYPES = new Set([
   "response.refusal.done",
 ]);
 
+function replaceFieldId(object, field, id) {
+  if (id && typeof object?.[field] === "string" && object[field] !== id) {
+    object[field] = id;
+    return true;
+  }
+  return false;
+}
+
 function normalizeMessageIds(state, event, eventType) {
   let changed = false;
-  const replaceId = (object, field, id) => {
-    if (id && typeof object?.[field] === "string" && object[field] !== id) {
-      object[field] = id;
-      changed = true;
-    }
-  };
   const index = event.output_index;
   if (Number.isSafeInteger(index) && index >= 0) {
     // Bind only confirmed message items, using the full output index (including tools).
@@ -44,18 +46,68 @@ function normalizeMessageIds(state, event, eventType) {
     const id = state.messageIds.get(index);
     if ((eventType === "response.output_item.added" || eventType === "response.output_item.done")
       && event.item?.type === "message") {
-      replaceId(event.item, "id", id);
+      if (replaceFieldId(event.item, "id", id)) changed = true;
     } else if (MESSAGE_CONTENT_EVENT_TYPES.has(eventType)) {
-      replaceId(event, "item_id", id);
+      if (replaceFieldId(event, "item_id", id)) changed = true;
     }
   }
   if (RESPONSES_TERMINAL_EVENT_TYPES.has(eventType) && Array.isArray(event.response?.output)) {
     for (let index = 0; index < event.response.output.length; index += 1) {
       const item = event.response.output[index];
-      if (item?.type === "message") replaceId(item, "id", state.messageIds.get(index));
+      if (item?.type === "message" && replaceFieldId(item, "id", state.messageIds.get(index))) changed = true;
     }
   }
   return changed;
+}
+
+function parseResponseSseFields(chunk, bareCR) {
+  let eventName;
+  let data = null;
+  let dataParts = null;
+  const len = chunk.length;
+  let pos = 0;
+  while (pos <= len) {
+    let end = pos;
+    let nextPos;
+    if (!bareCR) {
+      const nl = chunk.indexOf("\n", pos);
+      if (nl === -1) {
+        end = len;
+        nextPos = len + 1;
+      } else {
+        end = nl > pos && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+        nextPos = nl + 1;
+      }
+    } else {
+      while (end < len) {
+        const c = chunk.charCodeAt(end);
+        if (c === 10 || c === 13) break;
+        end++;
+      }
+      if (end >= len) nextPos = len + 1;
+      else if (chunk.charCodeAt(end) === 13 && end + 1 < len && chunk.charCodeAt(end + 1) === 10) nextPos = end + 2;
+      else nextPos = end + 1;
+    }
+    const lineLen = end - pos;
+    if (lineLen >= 5 && chunk.startsWith("data:", pos)) {
+      let valStart = pos + 5;
+      while (valStart < end) {
+        const c = chunk.charCodeAt(valStart);
+        if (c !== 32 && c !== 9) break;
+        valStart++;
+      }
+      let piece = chunk.slice(valStart, end);
+      if (piece.length > 0 && piece.charCodeAt(0) > 127) piece = piece.trimStart();
+      if (data === null) data = piece;
+      else if (dataParts === null) dataParts = [data, piece];
+      else dataParts.push(piece);
+    } else if (eventName === undefined && lineLen >= 6 && chunk.startsWith("event:", pos)) {
+      eventName = chunk.slice(pos + 6, end).trim();
+    }
+    pos = nextPos;
+  }
+  if (dataParts !== null) data = dataParts.join("\n");
+  return { eventName, data: data || "" };
 }
 
 function inspectResponseSseEvent(state, eventName, event) {
@@ -73,11 +125,11 @@ function inspectResponseSseEvent(state, eventName, event) {
   if (state.protectCompactionResult) {
     if (event.item?.type === "compaction") {
       const protectedItem = state.protectCompactionResult({ output: [event.item] }).output[0];
-      if (protectedItem !== event.item) { event.item = protectedItem;changed = true; }
+      if (protectedItem !== event.item) { event.item = protectedItem; changed = true; }
     }
     if (Array.isArray(event.response?.output)) {
       const protectedResponse = state.protectCompactionResult(event.response);
-      if (protectedResponse !== event.response) { event.response = protectedResponse;changed = true; }
+      if (protectedResponse !== event.response) { event.response = protectedResponse; changed = true; }
     }
   }
   const outputTokens = event.response?.usage?.output_tokens ?? event.usage?.output_tokens;
@@ -94,7 +146,7 @@ function inspectResponseSseEvent(state, eventName, event) {
   if (!state.sawOutput && isResponsesOutputEvent(event, eventType)) {
     state.sawOutput = true;
   }
-  if (["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"].includes(eventType)) {
+  if (eventType === "response.function_call_arguments.delta" || eventType === "response.custom_tool_call_input.delta") {
     state.toolArgumentGuard.observe(event.output_index ?? event.item_id ?? event.call_id, event.delta);
   }
   if (!RESPONSES_TERMINAL_EVENT_TYPES.has(eventType)) return changed ? event : null;
@@ -109,10 +161,8 @@ function inspectResponseSseEvent(state, eventName, event) {
     state.failure = { event: failure, eventType: "response.failed" };
     return failure;
   }
-  const expectedStatus = {
-    "response.completed": "completed",
-    "response.incomplete": "incomplete",
-  }[eventType];
+  const expectedStatus = eventType === "response.completed" ? "completed"
+    : eventType === "response.incomplete" ? "incomplete" : undefined;
   if (expectedStatus && (!event.response?.id || event.response.status !== expectedStatus)) {
     throw invalidUpstreamStream(
       `Upstream ${eventType} event contained an invalid response resource`,
@@ -158,21 +208,35 @@ export function createResponseSseTransformer(state) {
     eventLength += bytes.byteLength;
   };
 
+  const forwardEvent = (frame, contentLength, chunk, eventName, event, changed = false) => {
+    if (reorder && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0
+      && event.sequence_number <= state.lastSequence) {
+      event.sequence_number = state.lastSequence + 1;
+      changed = true;
+    }
+    const output = inspectResponseSseEvent(state, eventName, event) || (changed ? event : null);
+    if (!output) return frame;
+    const lines = bareCR ? chunk.split(/\r\n|\r|\n/) : chunk.split(/\r?\n/);
+    let wroteData = false;
+    const rewritten = lines.filter(line => {
+      if (!line.startsWith("data:")) return true;
+      if (wroteData) return false;
+      wroteData = true;
+      return true;
+    }).map(line => line.startsWith("data:") ? `data: ${JSON.stringify(output)}`
+      : output.type === "response.failed" && line.startsWith("event:") ? "event: response.failed" : line);
+    if (output.type === "response.failed" && !eventName) rewritten.unshift("event: response.failed");
+    const newline = bareCR ? chunk.match(/\r\n|\r|\n/)?.[0] || "\n" : chunk.includes("\r\n") ? "\r\n" : "\n";
+    return Buffer.from(rewritten.join(newline) + frame.subarray(contentLength).toString("ascii"));
+  };
+
   const inspectEvent = (frame, delimiterLength) => {
     const contentLength = frame.byteLength - delimiterLength;
     if (contentLength > MAX_SSE_BUFFER_BYTES) {
       throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
     }
     const chunk = frame.subarray(0, contentLength).toString("utf8");
-    const lines = bareCR ? chunk.split(/\r\n|\r|\n/) : chunk.split(/\r?\n/);
-    const eventName = lines
-      .find((line) => line.startsWith("event:"))
-      ?.slice(6)
-      .trim();
-    const data = lines
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
+    const { eventName, data } = parseResponseSseFields(chunk, bareCR);
     if (!data || state.sawTerminal) return frame;
     if (data === "[DONE]") throw invalidUpstreamStream(
       "Upstream sent [DONE] before a terminal Responses event", "upstream_stream_terminal_missing");
@@ -182,35 +246,15 @@ export function createResponseSseTransformer(state) {
     if (!event || typeof event !== "object" || Array.isArray(event)) throw invalidUpstreamStream(
       "Upstream Responses SSE event must be an object", "upstream_stream_json_invalid");
     const type = event.type || eventName;
-    const forward = changed => {
-      if (reorder && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0
-        && event.sequence_number <= state.lastSequence) {
-        event.sequence_number = state.lastSequence + 1;
-        changed = true;
-      }
-      const output = inspectResponseSseEvent(state, eventName, event) || (changed ? event : null);
-      if (!output) return frame;
-      let wroteData = false;
-      const rewritten = lines.filter(line => {
-        if (!line.startsWith("data:")) return true;
-        if (wroteData) return false;
-        wroteData = true;
-        return true;
-      }).map(line => line.startsWith("data:") ? `data: ${JSON.stringify(output)}`
-        : output.type === "response.failed" && line.startsWith("event:") ? "event: response.failed" : line);
-      if (output.type === "response.failed" && !eventName) rewritten.unshift("event: response.failed");
-      const newline = bareCR ? chunk.match(/\r\n|\r|\n/)?.[0] || "\n" : chunk.includes("\r\n") ? "\r\n" : "\n";
-      return Buffer.from(rewritten.join(newline) + frame.subarray(contentLength).toString("ascii"));
-    };
     const close = type === "response.function_call_arguments.done" ? event
       : type === "response.output_item.done" && event.item?.type === "function_call" ? event.item : null;
     const id = close === event ? event.item_id : close?.id;
     if (typeof id === "string" && id && (close.arguments === "" || close.arguments === undefined)) {
       held ??= { frames: [], arguments: new Map() };
       if (!held.arguments.has(id)) held.arguments.set(id, []);
-      frame = Buffer.from(frame);
-      held.frames.push({ id, close, forward });
-      retainedBytes += frame.byteLength;
+      const ownedFrame = Buffer.from(frame);
+      held.frames.push({ id, close, forward: changed => forwardEvent(ownedFrame, contentLength, chunk, eventName, event, changed) });
+      retainedBytes += ownedFrame.byteLength;
       if (retainedBytes > MAX_SSE_BUFFER_BYTES) throw httpError("Upstream Responses tool completion exceeds SSE buffer limit", 502);
       return null;
     }
@@ -222,9 +266,9 @@ export function createResponseSseTransformer(state) {
         fragments.push(event.delta);
         reorder = true;
       }
-      return forward();
+      return forwardEvent(frame, contentLength, chunk, eventName, event, false);
     }
-    if (!held) return forward();
+    if (!held) return forwardEvent(frame, contentLength, chunk, eventName, event, false);
     const snapshot = type === "response.completed" && Array.isArray(event.response?.output) ? event.response.output : [];
     const completed = new Map(snapshot.filter(item => item?.type === "function_call" && typeof item.arguments === "string")
       .map(item => [item.id, item.arguments]));
@@ -244,8 +288,8 @@ export function createResponseSseTransformer(state) {
       if (value) close.arguments = value;
       return forward(Boolean(value));
     });
-    held = undefined;retainedBytes = 0;
-    frames.push(forward(responseChanged));
+    held = undefined; retainedBytes = 0;
+    frames.push(forwardEvent(frame, contentLength, chunk, eventName, event, responseChanged));
     return Buffer.concat(frames);
   };
 

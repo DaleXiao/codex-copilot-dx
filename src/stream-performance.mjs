@@ -41,6 +41,44 @@ const RESPONSES_OUTPUT_EVENT_TYPES = new Set([
   "response.reasoning_summary_text.delta",
 ]);
 
+const IGNORED_TIMING_ITEM_TYPES = new Set([
+  "function_call_output", "custom_tool_call_output", "computer_call_output",
+  "additional_tools", "compaction", "compaction_summary", "mcp_approval_response",
+]);
+const RUNTIME_TIMING_ITEM_TYPES = new Set(["program_output", "shell_call_output", "tool_search_output"]);
+const ANNOUNCED_TIMING_ITEM_TYPES = new Set([
+  "reasoning", "function_call", "custom_tool_call", "web_search_call", "file_search_call",
+  "computer_call", "tool_search_call", "mcp_call", "program", "multi_agent_call", "image_generation_call",
+]);
+const SNAPSHOT_PART_EVENT_TYPES = new Set([
+  "response.content_part.added", "response.content_part.done",
+  "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+]);
+const TERMINAL_TIMING_EVENT_TYPES = new Set(["response.completed", "response.incomplete", "response.failed"]);
+const HEALTH_PROBE_STATES = new Set(["recognized", "stored", "not_stored", "reused_recent", "reused_inflight"]);
+const HEALTH_PROBE_SHAPES = new Set(["text", "empty", "thinking_only", "other_content", "invalid_message", "too_large", "http_status"]);
+const VERIFIED_APPLICATIONS = new Set(["codex", "claude_app", "claude_code"]);
+const REASONING_EFFORT_VALUES = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const USAGE_STATE_VALUES = new Set(["pending", "reported", "partial", "missing", "unavailable"]);
+const PRIVACY_STATE_VALUES = new Set(["checked", "partial", "rules_only", "failed", "cancelled"]);
+const STOP_REASON_VALUES = new Set([
+  "end_turn", "max_tokens", "tool_use", "stop_sequence",
+  "pause_turn", "refusal", "model_context_window_exceeded", "content_filter",
+]);
+const CONTEXT_INTEGER_KEYS = new Set([
+  "payload_bytes", "images", "input_tokens", "context_window_tokens", "output_tokens",
+  "max_output_tokens_requested", "max_output_tokens_sent", "compaction", "routing_reason",
+  "privacy_count", "privacy_ms", "privacy_queue_ms", "privacy_engine_ms",
+  "privacy_checked_texts", "privacy_fallback_texts", "privacy_pending_bytes", "privacy_new_bytes",
+  "privacy_pending_windows", "privacy_wait_budget_ms", "privacy_buffered_bytes", "privacy_terminal_seen",
+  "client_tool_errors_received", "gateway_tool_batch_replay",
+]);
+const SAFE_REQUEST_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const HEALTH_PROBE_GROUP_PATTERN = /^[a-f0-9]{16}$/;
+const REQUESTED_MODEL_PATTERN = /^[\w][\w./:@+-]{0,159}$/;
+const PRIVACY_TOKEN_PATTERN = /^[a-z0-9_.]{1,80}$/;
+const CAPABILITY_TOKEN_PATTERN = /^[a-z0-9_,]{1,80}$/;
+
 function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
 }
@@ -49,31 +87,39 @@ export function isResponsesOutputEvent(event, eventType = event?.type) {
   return RESPONSES_OUTPUT_EVENT_TYPES.has(eventType) && nonEmptyString(event?.delta);
 }
 
+function timingItemSource(item, announced = false) {
+  if (!item || typeof item !== "object") return null;
+  if (IGNORED_TIMING_ITEM_TYPES.has(item.type)) return null;
+  if (RUNTIME_TIMING_ITEM_TYPES.has(item.type)) return "runtime";
+  if (item.caller?.type === "program") return "runtime";
+  if (announced && ANNOUNCED_TIMING_ITEM_TYPES.has(item.type)) return "announcement";
+  const content = item.content || item.summary;
+  if (Array.isArray(content)) {
+    for (let i = 0; i < content.length; i++) {
+      const part = content[i];
+      if (nonEmptyString(part?.text) || nonEmptyString(part?.refusal)) return "snapshot";
+    }
+  }
+  if (nonEmptyString(item.arguments) || nonEmptyString(item.input)) return "snapshot";
+  return null;
+}
+
 // Timing evidence is separate from the output/compatibility-retry commitment.
 export function responsesTimingSource(event, eventType = event?.type) {
   if (isResponsesOutputEvent(event, eventType)) return "delta";
-  const itemSource = (item, announced = false) => {
-    if (!item || typeof item !== "object") return null;
-    if (["function_call_output", "custom_tool_call_output", "computer_call_output", "additional_tools", "compaction", "compaction_summary", "mcp_approval_response"].includes(item.type)) return null;
-    if (["program_output", "shell_call_output", "tool_search_output"].includes(item.type)) return "runtime";
-    if (item.caller?.type === "program") return "runtime";
-    if (announced && ["reasoning", "function_call", "custom_tool_call", "web_search_call", "file_search_call", "computer_call", "tool_search_call", "mcp_call", "program", "multi_agent_call", "image_generation_call"].includes(item.type)) return "announcement";
-    const content = item.content || item.summary;
-    if (Array.isArray(content) && content.some(part => nonEmptyString(part?.text) || nonEmptyString(part?.refusal))) return "snapshot";
-    if (nonEmptyString(item.arguments) || nonEmptyString(item.input)) return "snapshot";
-    return null;
-  };
   if (eventType === "response.output_item.added" || eventType === "response.output_item.done") {
-    return itemSource(event.item, eventType === "response.output_item.added");
+    return timingItemSource(event.item, eventType === "response.output_item.added");
   }
-  if (["response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done"].includes(eventType)
+  if (SNAPSHOT_PART_EVENT_TYPES.has(eventType)
     && (nonEmptyString(event.part?.text) || nonEmptyString(event.part?.refusal))) return "snapshot";
   if (eventType === "response.shell_call_output_content.delta"
     && (nonEmptyString(event.delta?.stdout) || nonEmptyString(event.delta?.stderr))) return "runtime";
-  if (["response.completed", "response.incomplete", "response.failed"].includes(eventType)) {
+  if (TERMINAL_TIMING_EVENT_TYPES.has(eventType)) {
+    const output = event.response?.output;
+    if (!Array.isArray(output)) return null;
     let runtime = null;
-    for (const item of Array.isArray(event.response?.output) ? event.response.output : []) {
-      const source = itemSource(item);
+    for (let i = 0; i < output.length; i++) {
+      const source = timingItemSource(output[i]);
       if (source && source !== "runtime") return source;
       runtime ||= source;
     }
@@ -275,7 +321,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       if (!route) return null;
       const requestStartedAt = now();
       const activeId = ++activeSequence;
-      const safeRequestId = typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? requestId : null;
+      const safeRequestId = typeof requestId === "string" && SAFE_REQUEST_ID_PATTERN.test(requestId) ? requestId : null;
       const client = applicationLabel(application);
       let purposeLabel = requestPurpose(purpose);
       activeTotal++;
@@ -295,7 +341,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       let incompleteReason = null;
       let errorOrigin = null;
       const at = wallNow();
-      const preparationMs = Object.fromEntries(PREPARATION_STAGES.map((stage) => [stage, 0]));
+      const preparationMs = { admission: 0, body: 0, history: 0, images: 0, serialization: 0 };
       let phase = "received";
       let attempts = 0;
       const attemptTimings = [];
@@ -418,30 +464,48 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (values.delivery_cancelled === 1) context.delivery_cancelled = 1;
           if (Number.isSafeInteger(values.privacy_restored) && values.privacy_restored >= 0) context.privacy_restored = values.privacy_restored;
           if (Number.isSafeInteger(values.privacy_unresolved) && values.privacy_unresolved >= 0) context.privacy_unresolved = values.privacy_unresolved;
-          if (progress && typeof values.reconnect_request_id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(values.reconnect_request_id))
+          if (progress && typeof values.reconnect_request_id === "string" && SAFE_REQUEST_ID_PATTERN.test(values.reconnect_request_id))
             context.reconnect_request_id = values.reconnect_request_id;
           if (values.health_probe_reused === 1) context.health_probe_reused = 1;
-          if (values.health_probe_state && ["recognized", "stored", "not_stored", "reused_recent", "reused_inflight"].includes(values.health_probe_state)) {
+          if (values.health_probe_state && HEALTH_PROBE_STATES.has(values.health_probe_state)) {
             context.health_probe_state = values.health_probe_state;
-            if (["text", "empty", "thinking_only", "other_content", "invalid_message", "too_large", "http_status"].includes(values.health_probe_shape)) context.health_probe_shape = values.health_probe_shape;
-            if (typeof values.health_probe_group === "string" && /^[a-f0-9]{16}$/.test(values.health_probe_group)) context.health_probe_group = values.health_probe_group;
+            if (HEALTH_PROBE_SHAPES.has(values.health_probe_shape)) context.health_probe_shape = values.health_probe_shape;
+            if (typeof values.health_probe_group === "string" && HEALTH_PROBE_GROUP_PATTERN.test(values.health_probe_group)) context.health_probe_group = values.health_probe_group;
           }
-          if (["codex", "claude_app", "claude_code"].includes(values.verified_application)) context.verified_application = values.verified_application;
+          if (VERIFIED_APPLICATIONS.has(values.verified_application)) context.verified_application = values.verified_application;
           if (Number.isSafeInteger(values.cached_input_tokens) && values.cached_input_tokens >= 0) cachedInput = values.cached_input_tokens;
-          for (const key of [...Object.keys(context), "compaction", "requested_model", "routing_reason", "reasoning_effort_requested", "reasoning_effort_sent", "usage_state", "capability_revision", "capability_constraints", "privacy_count", "privacy_ms", "privacy_queue_ms", "privacy_engine_ms", "privacy_state", "privacy_checked_texts", "privacy_fallback_texts", "privacy_pending_bytes", "privacy_new_bytes", "privacy_pending_windows", "privacy_wait_budget_ms", "privacy_error", "privacy_event_type", "privacy_channel_type", "privacy_buffered_bytes", "privacy_terminal_seen", "client_tool_errors_received", "gateway_tool_batch_replay"]) {
+          for (const key in values) {
+            if (!Object.hasOwn(values, key)) continue;
             const value = values[key];
-            if (["reasoning_effort_requested", "reasoning_effort_sent"].includes(key)) { if (["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value)) context[key] = value;continue; }
-            if (key === "requested_model") { if (typeof value === "string" && /^[\w][\w./:@+-]{0,159}$/.test(value) && redactDiagnosticText(value) === value) context[key] = value;continue; }
-            if (key === "usage_state") { if (["pending", "reported", "partial", "missing", "unavailable"].includes(value)) context[key] = value;continue; }
-            if (key === "privacy_state") { if (["checked", "partial", "rules_only", "failed", "cancelled"].includes(value)) context[key] = value;continue; }
-            if (["privacy_error", "privacy_event_type", "privacy_channel_type"].includes(key)) {
-              if (typeof value === "string" && /^[a-z0-9_.]{1,80}$/.test(value)) context[key] = value;continue;
+            if (key === "reasoning_effort_requested" || key === "reasoning_effort_sent") {
+              if (REASONING_EFFORT_VALUES.has(value)) context[key] = value;
+              continue;
             }
-            if (["capability_revision", "capability_constraints"].includes(key)) {
-              if (typeof value === "string" && /^[a-z0-9_,]{1,80}$/.test(value)) context[key] = value;continue;
+            if (key === "requested_model") {
+              if (typeof value === "string" && REQUESTED_MODEL_PATTERN.test(value) && redactDiagnosticText(value) === value) context[key] = value;
+              continue;
             }
-            if (Number.isSafeInteger(value) && value >= 0 && (!context.health_probe_state || !key.startsWith("health_probe_"))
-              && (key !== "context_window_tokens" || value > 0)) context[key] = value;
+            if (key === "usage_state") {
+              if (USAGE_STATE_VALUES.has(value)) context[key] = value;
+              continue;
+            }
+            if (key === "privacy_state") {
+              if (PRIVACY_STATE_VALUES.has(value)) context[key] = value;
+              continue;
+            }
+            if (key === "privacy_error" || key === "privacy_event_type" || key === "privacy_channel_type") {
+              if (typeof value === "string" && PRIVACY_TOKEN_PATTERN.test(value)) context[key] = value;
+              continue;
+            }
+            if (key === "capability_revision" || key === "capability_constraints") {
+              if (typeof value === "string" && CAPABILITY_TOKEN_PATTERN.test(value)) context[key] = value;
+              continue;
+            }
+            if ((CONTEXT_INTEGER_KEYS.has(key) || Object.hasOwn(context, key))
+              && Number.isSafeInteger(value) && value >= 0 && (!context.health_probe_state || !key.startsWith("health_probe_"))
+              && (key !== "context_window_tokens" || value > 0)) {
+              context[key] = value;
+            }
           }
         },
         setErrorOrigin(value) {
@@ -455,7 +519,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (terminalModel !== undefined) model = modelLabel(terminalModel);
           if (TERMINAL_ORIGINS.has(origin)) terminalOrigin = origin;
           if (outcome === "incomplete") incompleteReason = INCOMPLETE_REASONS.has(reason) ? reason : "other";
-          if (["end_turn", "max_tokens", "tool_use", "stop_sequence", "pause_turn", "refusal", "model_context_window_exceeded", "content_filter"].includes(stopped)) stopReason = stopped;
+          if (STOP_REASON_VALUES.has(stopped)) stopReason = stopped;
           if (outcome !== "completed") failed = true;
         },
         fail() {

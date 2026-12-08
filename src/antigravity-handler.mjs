@@ -499,7 +499,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           }
           if(value?.error)throw httpError("Gemini stream ended with an upstream error",502);
           const reply=session.restoreValue(value),candidates=reply?.candidates||[];
-          if(candidates.some(candidate=>candidate.content?.parts?.some(part=>part?.functionCall))){hasToolCalls=true;deliveredStreamOutput=true;}
+          if(candidates.some(candidate=>candidate.content?.parts?.some(part=>part?.functionCall)))hasToolCalls=true;
           const visible=candidates.some(candidate=>candidate.content?.parts?.some(visibleGeminiPart));
           const blocked=geminiPromptBlocked(reply), terminal=geminiFinish(candidates);
           if(terminal&&candidateTerminals)for(const candidate of candidates){
@@ -539,6 +539,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             }
             keepalive?.activity();
             if(!await writeOrDrain(res,"data: "+wrapped+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            if(visible||hasTerminal||candidates.some(candidate=>candidate.content?.parts?.some(part=>part?.thoughtSignature||part?.thought_signature)))deliveredStreamOutput=true;
             if(boundedTrailer&&hasTerminal){
               nativeTurn?.finish();
               terminalDelivered=true;abort.clearTimeout();keepalive?.stop();
@@ -550,7 +551,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             }
             if(commitBinding)await confirmBinding();
             markToolActivity(reply,"gemini");
-            if(visible&&!deliveredContent){deliveredContent=true;deliveredStreamOutput=true;markAntigravityProgress("downstream_first_content");}
+            if(visible&&!deliveredContent){deliveredContent=true;markAntigravityProgress("downstream_first_content");}
             recordTerminal(outcome,geminiTerminalDetails(finish,{hasToolCalls,origin:"upstream_response"}));
             res.writeHead(200,safeUpstreamResponseHeaders(upstream.headers,{contentType:"application/json"}));
             markAntigravityProgress("downstream_headers");
@@ -558,7 +559,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             return;
           }
           markToolActivity(reply,"gemini");
-          if(visible&&!deliveredContent){deliveredContent=true;deliveredStreamOutput=true;markAntigravityProgress("downstream_first_content");}
+          if(visible&&!deliveredContent){deliveredContent=true;markAntigravityProgress("downstream_first_content");}
         };
         try {
           if(!upstream.body||stream&&!/^text\/event-stream/i.test(upstream.headers.get("content-type")||""))throw httpError("Expected a Gemini response stream",502);
@@ -684,7 +685,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
           const eligible=copilotModels.filter(model=>selection===null||selection.includes(model.id));
           const preferredEntry=eligible.find(model=>model.id===preferred);
           target=(preferredEntry&&eligible.find(model=>model.model===preferredEntry.model&&model.effort==="low"))
-            ||eligible.find(model=>model.effort==="low")||preferredEntry||eligible[0];
+            ||preferredEntry||eligible.find(model=>model.effort==="low")||eligible[0];
         }
       }
       if(!target)throw httpError(bound?"The conversation model is unavailable for Antigravity":"No eligible Copilot model is available for Antigravity background tasks",503);
@@ -1038,6 +1039,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         keepalive.activity();
         const writing=writeOrDrain(res,wire,{signal:abort.signal});
         const written=await writing;
+        if(written&&candidate?.finishReason)deliveredStreamOutput=true;
         if(written&&!deliveredContent&&candidate?.content?.parts?.some(part=>part.functionCall||!part.thought&&part.text)){
           deliveredContent=true;deliveredChatContent=true;deliveredStreamOutput=true;markFirstOutput("delta");markAntigravityProgress("downstream_first_content");
         }
@@ -1075,7 +1077,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         const candidate=chunk.response?.candidates?.[0];
         for(const part of candidate?.content?.parts||[]){
           if(part.functionCall){
-            sawStreamToolCall=true;deliveredStreamOutput=true;
+            sawStreamToolCall=true;
             if(!gateway&&!continued)markFirstOutput("delta");
             if(!chatGateway){
               const tail=text.finish();
@@ -1150,10 +1152,12 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
               markToolActivity({candidates:[{content:{parts:calls.map(functionCall=>({functionCall}))}}]},"gemini");
               markFirstOutput("delta");
               if(!await writeOrDrain(res,"data: "+JSON.stringify(nativeChatReply(id,target.id,calls,null))+"\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+              deliveredStreamOutput=true;
             }
             const terminal=nativeChatReply(id,target.id,[],chatFinish);
             const usage=usageEvent?.usage?"data: "+JSON.stringify({...terminal,choices:[],usage:usageEvent.usage})+"\n\n":"";
             if(!await writeOrDrain(res,"data: "+JSON.stringify(terminal)+"\n\n"+usage+"data: [DONE]\n\n",{signal:abort.signal}))throw httpError("Antigravity client disconnected",499);
+            deliveredStreamOutput=true;
             recordTerminal(outcome,geminiTerminalDetails(candidate.finishReason,{hasToolCalls:calls.length>0,origin:"chat_completion"}));
           }
           continue;

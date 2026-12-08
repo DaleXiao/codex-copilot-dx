@@ -117,7 +117,7 @@
       if ((origin === "privacy" || ctx.privacy_state === "failed" || ctx.privacy_error) && localPrivacy) {
         const backend = localPrivacy.backend && localPrivacy.device && localPrivacy.device !== localPrivacy.backend
           ? `${localPrivacy.backend} (${localPrivacy.device})` : localPrivacy.backend || localPrivacy.device;
-        if (backend) parts.push(`backend=${backend}`);
+        if (backend) parts.push(`current_backend=${backend}`);
       }
       return parts.join(" / ");
     }
@@ -377,7 +377,7 @@
       text("updated", "snapshot_time", { time: time(Date.now()) });
     }
     function renderRequestTables(data) {
-      if (data?.local_privacy) localPrivacy = data.local_privacy;
+      if (Object.hasOwn(data, "local_privacy")) localPrivacy = data.local_privacy;
       const claudeMetrics = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
       const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
       const latencyPanel = element("request-latency-window");

@@ -283,15 +283,15 @@ test("privacy failure details and copied diagnostics expose local privacy teleme
   assert.ok(privacyField);
   assert.equal(
     privacyField.children[1].textContent,
-    "state=failed / elapsed_ms=45027 / budget_ms=45000 / queue_ms=12 / engine_ms=45015 / pending_bytes=214800 / new_bytes=196400 / pending_windows=128 / backend=CPU",
+    "state=failed / elapsed_ms=45027 / budget_ms=45000 / queue_ms=12 / engine_ms=45015 / pending_bytes=214800 / new_bytes=196400 / pending_windows=128 / current_backend=CPU",
   );
   const copyButton = detailRow.children[0].children.at(-1);
   await copyButton.click();
-  assert.match(copied, /^privacy: state=failed \/ elapsed_ms=45027 \/ budget_ms=45000 \/ queue_ms=12 \/ engine_ms=45015 \/ pending_bytes=214800 \/ new_bytes=196400 \/ pending_windows=128 \/ backend=CPU$/m);
+  assert.match(copied, /^privacy: state=failed \/ elapsed_ms=45027 \/ budget_ms=45000 \/ queue_ms=12 \/ engine_ms=45015 \/ pending_bytes=214800 \/ new_bytes=196400 \/ pending_windows=128 \/ current_backend=CPU$/m);
   const contextDetailRow = nodes.get("context-body").children[1];
   const contextPrivacy = contextDetailRow.children[0].children[0].children.find(pair => pair.children[0].textContent === "Local privacy");
   assert.ok(contextPrivacy);
-  assert.match(contextPrivacy.children[1].textContent, /pending_windows=128 \/ backend=CPU/);
+  assert.match(contextPrivacy.children[1].textContent, /pending_windows=128 \/ current_backend=CPU/);
 });
 
 test("non-timeout privacy failures and response-phase privacy errors localize cleanly and format backend/device", () => {
@@ -332,8 +332,8 @@ test("non-timeout privacy failures and response-phase privacy errors localize cl
   assert.equal(summaryRow.children[3].children[0].textContent, "本地脱敏处理失败");
   const privacyField = detailRow.children[0].children[0].children.find(pair => pair.children[0].textContent === "本地脱敏诊断");
   assert.ok(privacyField);
-  assert.equal(privacyField.children[1].textContent, "elapsed_ms=18 / count=2 / error=ccdx_privacy_response_invalid / backend=DirectML (GPU)");
+  assert.equal(privacyField.children[1].textContent, "elapsed_ms=18 / count=2 / error=ccdx_privacy_response_invalid / current_backend=DirectML (GPU)");
   const contextPrivacy = nodes.get("context-body").children[1].children[0].children[0].children.find(pair => pair.children[0].textContent === "本地脱敏诊断");
   assert.ok(contextPrivacy);
-  assert.match(contextPrivacy.children[1].textContent, /error=ccdx_privacy_response_invalid \/ backend=DirectML \(GPU\)/);
+  assert.match(contextPrivacy.children[1].textContent, /error=ccdx_privacy_response_invalid \/ current_backend=DirectML \(GPU\)/);
 });

@@ -100,12 +100,13 @@ export async function readProcessStartTime(pid, { platform = process.platform, e
 }
 
 function startTimesDiffer(recorded, current) {
-  if (typeof recorded !== 'string' || !recorded || typeof current !== 'string' || !current) return false;
-  const recordedSep = recorded.indexOf(':'), currentSep = current.indexOf(':');
-  if (recordedSep >= 0 || currentSep >= 0) {
-    if (recordedSep <= 0 || currentSep <= 0 || recorded.slice(0, recordedSep) !== current.slice(0, currentSep)) return false;
-  }
-  return recorded !== current;
+  const format = /^(linux):(\d+)$|^(darwin|win32):(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3,7}Z)$/;
+  const before = typeof recorded === 'string' && format.exec(recorded);
+  const after = typeof current === 'string' && format.exec(current);
+  if (!before || !after || (before[1] ?? before[3]) !== (after[1] ?? after[3])) return false;
+  if (before[1]) return BigInt(before[2]) !== BigInt(after[2]);
+  const valid = match => Number.isFinite(Date.parse(match[4]));
+  return valid(before) && valid(after) && before[4].replace(/0+Z$/, 'Z') !== after[4].replace(/0+Z$/, 'Z');
 }
 
 async function leaseHolderPresent(pid, startedAt, { kill, readStartTime }) {
@@ -171,7 +172,8 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
         continue;
       }
       if (!stat.isFile() || now() - stat.mtimeMs < minAgeMs) { kept++;continue; }
-      const lease = JSON.parse(await readBoundedFile(file, { encoding: 'utf8', maxBytes: 1024 }));
+      const raw = await readBoundedFile(file, { encoding: 'utf8', maxBytes: 1024 });
+      const lease = JSON.parse(raw);
       const holders = [
         { pid: lease.owner, startedAt: lease.ownerStartedAt },
         ...(lease.worker === undefined ? [] : [{ pid: lease.worker, startedAt: lease.workerStartedAt }]),
@@ -183,7 +185,7 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
           break;
         }
       }
-      if (!active) {
+      if (!active && raw === await readBoundedFile(file, { encoding: 'utf8', maxBytes: 1024 })) {
         await removeRuntimeDirectory(directory);removed++;
       } else kept++;
     } catch { kept++;/* Unowned or concurrently removed runtime. */ }

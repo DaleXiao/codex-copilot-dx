@@ -377,6 +377,7 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   const unreadableEperm = makeRuntime('current-unr666', { owner: 1006, ownerStartedAt: 'darwin:2026-12-07T00:00:00.000Z' });
   const legacyLive = makeRuntime('current-leg777', { owner: 1007 });
   const mismatchedNs = makeRuntime('current-nsp888', { owner: 1001, ownerStartedAt: 'linux:12345' });
+  const invalidTime = makeRuntime('current-bad999', { owner: 1001, ownerStartedAt: 'darwin:invalid' });
 
   const inspected = [];
   const fakeKill = pid => {
@@ -398,7 +399,7 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   });
 
   assert.equal(result.removed, 3);
-  assert.equal(result.kept, 5);
+  assert.equal(result.kept, 6);
   assert.equal(fs.existsSync(reusedLive), false, 'live PID with mismatched start time is pruned');
   assert.equal(fs.existsSync(reusedEperm), false, 'EPERM PID with verified mismatched start time is pruned');
   assert.equal(fs.existsSync(reusedBoth), false, 'reused owner + ESRCH worker is pruned');
@@ -407,6 +408,7 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   assert.equal(fs.existsSync(unreadableEperm), true, 'EPERM PID with unreadable start time is preserved');
   assert.equal(fs.existsSync(legacyLive), true, 'legacy lease without startedAt is preserved');
   assert.equal(fs.existsSync(mismatchedNs), true, 'incompatible start-time namespace is preserved');
+  assert.equal(fs.existsSync(invalidTime), true, 'malformed process identity is preserved');
   assert.equal(inspected.includes(1003), false, 'ESRCH PID skips start-time inspection');
   assert.equal(inspected.includes(1007), false, 'legacy lease skips start-time inspection');
 });

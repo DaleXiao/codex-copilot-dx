@@ -103,13 +103,18 @@ function modelToolName(name) {
   return names.test(name) ? name : "ccdx_" + createHash("sha256").update(name).digest("hex").slice(0, 40);
 }
 
-function imagePart(part) {
+function inlineImage(part) {
   const inline = part.inlineData || part.inline_data;
   if (!object(inline) || typeof (inline.mimeType || inline.mime_type) !== "string" || typeof inline.data !== "string")
     throw invalid("Invalid inline image");
   const mime = inline.mimeType || inline.mime_type;
   if (!/^image\/[a-z0-9.+-]+$/i.test(mime)) throw invalid("This attachment is not supported by the Copilot Chat route");
-  return { type: "image_url", image_url: { url: `data:${mime};base64,${inline.data}` } };
+  return { mime, data: inline.data };
+}
+
+function imagePart(part) {
+  const { mime, data } = inlineImage(part);
+  return { type: "image_url", image_url: { url: `data:${mime};base64,${data}` } };
 }
 
 function contentValue(parts) {
@@ -147,6 +152,13 @@ export function validateAntigravityChatHistory(request, { verifyTools, allowsUna
     for (let j = 0; j < item.parts.length; j++) {
       const part = item.parts[j];
       if (!object(part)) throw unsupportedPart(part, i, j);
+      const text = typeof part.text === "string";
+      if (text && !part.thought && Object.keys(part).length === 1) continue;
+      const inline = part.inlineData || part.inline_data;
+      if (Number(text) + Number(Boolean(inline)) + Number(Boolean(part.functionCall)) + Number(Boolean(part.functionResponse)) !== 1
+        || Object.keys(part).some(key => !chatPartFields.has(key))) throw unsupportedPart(part, i, j);
+      if (text && part.thought && role !== "assistant") throw invalid("Invalid Gemini thought");
+      if (inline) inlineImage(part);
       if (part.functionCall) {
         if (role !== "assistant" || !object(part.functionCall) || !object(part.functionCall.args))
           throw invalid("Invalid Gemini function call");

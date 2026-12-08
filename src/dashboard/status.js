@@ -7,6 +7,7 @@
     let contextCompactions = {};
     let failureSignature;
     let issueGroups = { issues: [], capability: [], connection: [] }, issueRequests = [];
+    let localPrivacy = null;
     element("failure-kind")?.addEventListener?.("change", () => renderFailures(issueGroups[element("failure-kind").value] || [], element("failure-kind").value === "issues" ? issueRequests : []));
     let contextSignature;
     const sourceNames = new Map([["github", "GitHub Copilot"], ["m365", "Microsoft 365"], ["google", "Google"]]);
@@ -100,6 +101,26 @@
     }
     
     const requestTime = ms => ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${number(ms)} ms`;
+    function privacyDiagnostic(context, origin) {
+      const ctx = context || {};
+      const parts = [];
+      if (typeof ctx.privacy_state === "string" && ctx.privacy_state) parts.push(`state=${ctx.privacy_state}`);
+      if (finite(ctx.privacy_ms)) parts.push(`elapsed_ms=${Number(ctx.privacy_ms)}`);
+      if (finite(ctx.privacy_wait_budget_ms)) parts.push(`budget_ms=${Number(ctx.privacy_wait_budget_ms)}`);
+      if (finite(ctx.privacy_queue_ms)) parts.push(`queue_ms=${Number(ctx.privacy_queue_ms)}`);
+      if (finite(ctx.privacy_engine_ms)) parts.push(`engine_ms=${Number(ctx.privacy_engine_ms)}`);
+      if (finite(ctx.privacy_pending_bytes)) parts.push(`pending_bytes=${Number(ctx.privacy_pending_bytes)}`);
+      if (finite(ctx.privacy_new_bytes)) parts.push(`new_bytes=${Number(ctx.privacy_new_bytes)}`);
+      if (finite(ctx.privacy_pending_windows)) parts.push(`pending_windows=${Number(ctx.privacy_pending_windows)}`);
+      if (Number.isSafeInteger(ctx.privacy_count)) parts.push(`count=${ctx.privacy_count}`);
+      if (typeof ctx.privacy_error === "string" && ctx.privacy_error) parts.push(`error=${ctx.privacy_error}`);
+      if ((origin === "privacy" || ctx.privacy_state === "failed" || ctx.privacy_error) && localPrivacy) {
+        const backend = localPrivacy.backend && localPrivacy.device && localPrivacy.device !== localPrivacy.backend
+          ? `${localPrivacy.backend} (${localPrivacy.device})` : localPrivacy.backend || localPrivacy.device;
+        if (backend) parts.push(`backend=${backend}`);
+      }
+      return parts.join(" / ");
+    }
     function retryAfterSeconds(failure) {
       const value = failure.retry_after;
       if (typeof value !== "string") return null;
@@ -110,7 +131,8 @@
 
     function renderFailures(recent, recentRequests = []) {
       if (!visible(element("failures"))) return;
-      const signature = JSON.stringify([element("failure-kind")?.value, recent, recentRequests]);
+      const privacyBackend = localPrivacy ? [localPrivacy.backend, localPrivacy.device] : null;
+      const signature = JSON.stringify([element("failure-kind")?.value, recent, recentRequests, privacyBackend]);
       if (signature === failureSignature) return;
       failureSignature = signature;
       const list = element("failures");
@@ -184,6 +206,8 @@
                 : failure.http_status === 429 && (failure.origin === "upstream_http" || code === "ccdx_source_limited") ? "issue_source_rate"
                   : failure.http_status === 504 && failure.code === "upstream_timeout"
                     ? Number.isFinite(attempt?.body_sent_ms) && attempt.headers_ms === null ? "issue_after_send_timeout" : "issue_upstream_timeout"
+                  : (failure.origin === "privacy" || timeline?.origin === "privacy")
+                    ? code === "ccdx_privacy_check_timeout" ? "issue_privacy_timeout" : "issue_privacy_failed"
                   : failure.http_status === 401 || failure.http_status === 403 ? "issue_access_denied" : "issue_request_failed");
         const at = failure.at ? time(failure.at, { date: true }) : phrase("unknown_time");
         const app = failure.application || timeline?.application;
@@ -200,6 +224,7 @@
         const timings = timeline?.timings_ms || {};
         const timingText = ["admission", "body", "history", "images", "serialization", "upstream_start", "upstream_headers", "downstream_headers", "upstream_first_bytes", "upstream_first_content", "downstream_first_content", "first_output", "last_activity", "terminal", "finished"]
           .filter((key) => finite(timings[key])).map((key) => `${key}=${Number(timings[key]).toFixed(1)}`).join(" / ");
+        const privacyText = privacyDiagnostic(timeline?.context, failure.origin || timeline?.origin);
         const fields = { time: failure.at, model: notModelRequest ? phrase("not_applicable") : failure.model, event: failure.event_type, code: failure.code, reason: failure.reason, application: failure.application === "gemini_app" ? phrase("flow_app_gemini_app") : failure.application, occurrences: failure.occurrences > 1 ? failure.occurrences : undefined, capability_cached: failure.capability_cached, shared_upstream: failure.shared_upstream,
           message: failure.message, response_id: failure.response_id, client_request_id: attempt?.client_request_id,
           upstream_request_id: failure.upstream_request_id, retry_after: failure.retry_after,
@@ -217,6 +242,7 @@
           output_requested: timeline?.context?.max_output_tokens_requested, output_sent: timeline?.context?.max_output_tokens_sent,
           output_used: timeline?.context?.output_tokens, stop_reason: timeline?.stop_reason, requested_model: failure.requested_model, request_kind: failure.request_kind === "unknown" ? undefined : failure.request_kind, provider,
           attempt_timings: failure.attempt_timings || timeline?.attempts ? JSON.stringify(failure.attempt_timings || timeline.attempts) : undefined,
+          privacy: privacyText || undefined,
           timings_ms: timingText };
         const diagnostic = document.createElement("dl");
         diagnostic.className = "request-detail-fields";
@@ -230,7 +256,7 @@
           if (key === "retry" || (key === "message" && failure.local_message)) localize(content, rawValue);
           else content.textContent = rawValue;
           const field = document.createElement("div");
-          if (["message", "diagnostic_message", "attempt_timings", "timings_ms", "transport"].includes(key)) field.className = "request-detail-wide";
+          if (["message", "diagnostic_message", "attempt_timings", "privacy", "timings_ms", "transport"].includes(key)) field.className = "request-detail-wide";
           field.append(label, content);
           diagnostic.append(field);
           lines.push(`${key}: ${rawValue}`);
@@ -351,6 +377,7 @@
       text("updated", "snapshot_time", { time: time(Date.now()) });
     }
     function renderRequestTables(data) {
+      if (data?.local_privacy) localPrivacy = data.local_privacy;
       const claudeMetrics = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
       const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
       const latencyPanel = element("request-latency-window");
@@ -437,7 +464,7 @@
         completed: number(contextCompactions.completed), incomplete: number(contextCompactions.incomplete), failed: number(contextCompactions.failed),
       });
       if (element("request-context")?.open === false || element("request-context")?.closest?.("[hidden]")) return;
-      const signature = JSON.stringify(contextRequests);
+      const signature = JSON.stringify([contextRequests, localPrivacy ? [localPrivacy.backend, localPrivacy.device] : null]);
       if (signature === contextSignature) return;
       contextSignature = signature;
       const openDetails = [...(body.querySelectorAll?.(".request-disclosure[aria-expanded=true]") || [])];
@@ -524,6 +551,7 @@
           ...(context.reconnect_request_id ? [["reconnect_request_id", context.reconnect_request_id]] : []),
           ...(attempt?.client_request_id ? [["client_request_id", attempt.client_request_id]] : []),
           ...(Number.isSafeInteger(context.privacy_count) ? [["request_masking", phrase("privacy_result", { count: context.privacy_count, ms: context.privacy_ms || 0 })]] : []),
+          ...(() => { const detail = privacyDiagnostic(context, request.origin);return detail && (!Number.isSafeInteger(context.privacy_count) || finite(context.privacy_pending_bytes) || finite(context.privacy_pending_windows) || Boolean(context.privacy_error) || context.privacy_state === "failed" || context.privacy_state === "cancelled") ? [["privacy", detail]] : []; })(),
           ...["privacy_restored","privacy_unresolved"].flatMap(key => Number.isSafeInteger(context[key]) ? [[key, number(context[key])]] : []),
           ["wire_mib", finite(context.payload_bytes) ? `${(Number(context.payload_bytes) / 1048576).toFixed(2)} MiB` : "—"],
           ["images", number(context.images)], ["model_window", number(context.context_window_tokens)], ["input_window", ratio],
@@ -537,7 +565,7 @@
           const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);
           if (value?.key) localize(detail, value.key, value.values);else detail.textContent = value;
           const pair = document.createElement("div");
-          if (["request_id", "client_request_id", "body_queue_wait", "upstream_transport_error", "requested_model"].includes(key)) pair.className = "request-detail-wide";
+          if (["request_id", "client_request_id", "body_queue_wait", "upstream_transport_error", "requested_model", "privacy"].includes(key)) pair.className = "request-detail-wide";
           pair.append(term, detail);fields.append(pair);
         }
         cell.append(fields);detailRow.append(cell);

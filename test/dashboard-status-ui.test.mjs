@@ -244,3 +244,96 @@ test('known access refusals remain notices even when their separate notice entry
  render({stream_performance:{recent_requests:[{request_id:'blocked',at:'2026-10-26T01:00:00Z',model:'configured-but-disabled',failed:true,outcome:'unknown',origin:'client_validation',http_status:400,rejection_reason:'ccdx_model_not_selected'}]},http_errors:{actionable_recent:[],capability_recent:[]}});
  assert.match(nodes.get('failures').children[0].children[0].textContent,/No recent issues recorded/);
 });
+
+test("privacy failure details and copied diagnostics expose local privacy telemetry and backend", async () => {
+  const nodes = new Map();
+  let copied = "";
+  const createNode = () => ({ textContent: "", children: [], dataset: {}, attributes: {}, open: true,
+    querySelectorAll() { return []; }, setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...items) { this.children = items; }, append(...items) { this.children.push(...items); } });
+  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const navigator = { clipboard: { async writeText(value) { copied = value; } } };
+  const render = runInNewContext(`${renderScript}\nrender;`, { document, navigator, ccdxLanguage: dashboardLanguage });
+  const request = {
+    request_id: "278e6ad4-1c5c-47af-8110-78d35994d604", at: "2026-12-08T01:37:54.501Z", model: "gemini-4-carbon",
+    application: "gemini_app", provider: "github", outcome: "failed", origin: "privacy", phase: "privacy", http_status: 503, upstream_attempts: 0,
+    timings_ms: { body: 1.1, terminal: 45027.3, finished: 45032.4 },
+    context: {
+      privacy_state: "failed", privacy_ms: 45027, privacy_wait_budget_ms: 45000,
+      privacy_queue_ms: 12, privacy_engine_ms: 45015, privacy_pending_bytes: 214800,
+      privacy_new_bytes: 196400, privacy_pending_windows: 128,
+    },
+  };
+  render({
+    local_privacy: { backend: "CPU", device: "CPU" },
+    stream_performance: { recent_requests: [request] },
+    http_errors: {
+      actionable_recent: [{
+        at: request.at, request_id: request.request_id, model: request.model, event_type: "http.error",
+        code: "ccdx_privacy_check_timeout", origin: "privacy", http_status: 503, route: "antigravity",
+        message: "Local privacy processing failed. Review its error code and request timeline.", local_message: true,
+      }],
+    },
+  });
+  const [summaryRow, detailRow] = nodes.get("failures").children;
+  assert.equal(summaryRow.children[3].children[0].textContent, "Local masking timed out");
+  const dl = detailRow.children[0].children[0];
+  const privacyField = dl.children.find(pair => pair.children[0].textContent === "Local privacy");
+  assert.ok(privacyField);
+  assert.equal(
+    privacyField.children[1].textContent,
+    "state=failed / elapsed_ms=45027 / budget_ms=45000 / queue_ms=12 / engine_ms=45015 / pending_bytes=214800 / new_bytes=196400 / pending_windows=128 / backend=CPU",
+  );
+  const copyButton = detailRow.children[0].children.at(-1);
+  await copyButton.click();
+  assert.match(copied, /^privacy: state=failed \/ elapsed_ms=45027 \/ budget_ms=45000 \/ queue_ms=12 \/ engine_ms=45015 \/ pending_bytes=214800 \/ new_bytes=196400 \/ pending_windows=128 \/ backend=CPU$/m);
+  const contextDetailRow = nodes.get("context-body").children[1];
+  const contextPrivacy = contextDetailRow.children[0].children[0].children.find(pair => pair.children[0].textContent === "Local privacy");
+  assert.ok(contextPrivacy);
+  assert.match(contextPrivacy.children[1].textContent, /pending_windows=128 \/ backend=CPU/);
+});
+
+test("non-timeout privacy failures and response-phase privacy errors localize cleanly and format backend/device", () => {
+  const nodes = new Map();
+  const createNode = () => ({ textContent: "", children: [], dataset: {}, attributes: {}, open: true,
+    querySelectorAll() { return []; }, setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...items) { this.children = items; }, append(...items) { this.children.push(...items); } });
+  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const zhContext = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
+  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhContext);
+  const zhLanguage = {
+    format: zhContext.ccdxLanguage.format,
+    set(target, key, values, attribute = "textContent") {
+      const value = zhContext.ccdxLanguage.format(key, values);
+      if (attribute === "textContent") target.textContent = value;
+      else target.setAttribute(attribute, value);
+    },
+  };
+  const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: zhLanguage });
+  const request = {
+    request_id: "resp-priv-1", at: "2026-12-08T01:40:00.000Z", model: "gemini-4-carbon",
+    application: "gemini_app", provider: "github", outcome: "failed", origin: "privacy", phase: "privacy", http_status: 503, upstream_attempts: 1,
+    context: { privacy_count: 2, privacy_ms: 18, privacy_error: "ccdx_privacy_response_invalid" },
+  };
+  render({
+    local_privacy: { backend: "DirectML", device: "GPU" },
+    stream_performance: { recent_requests: [request] },
+    http_errors: {
+      actionable_recent: [{
+        at: request.at, request_id: request.request_id, model: request.model, event_type: "http.error",
+        code: "ccdx_privacy_response_invalid", origin: "privacy", http_status: 503, route: "antigravity",
+        message: "Local privacy processing failed.", local_message: true,
+      }],
+    },
+  });
+  const [summaryRow, detailRow] = nodes.get("failures").children;
+  assert.equal(summaryRow.children[3].children[0].textContent, "本地脱敏处理失败");
+  const privacyField = detailRow.children[0].children[0].children.find(pair => pair.children[0].textContent === "本地脱敏诊断");
+  assert.ok(privacyField);
+  assert.equal(privacyField.children[1].textContent, "elapsed_ms=18 / count=2 / error=ccdx_privacy_response_invalid / backend=DirectML (GPU)");
+  const contextPrivacy = nodes.get("context-body").children[1].children[0].children[0].children.find(pair => pair.children[0].textContent === "本地脱敏诊断");
+  assert.ok(contextPrivacy);
+  assert.match(contextPrivacy.children[1].textContent, /error=ccdx_privacy_response_invalid \/ backend=DirectML \(GPU\)/);
+});

@@ -2251,6 +2251,24 @@ test("an unbound background task can use an eligible model when Carbon is absent
   assert.deepEqual(f.copilot.map(call=>[call.value.model,call.value.reasoning_effort]),[["gemini-4-argon","low"],["gemini-4-argon","low"]]);
 });
 
+test("unbound background tasks prefer a low variant over a high default and step down small Gemini 4 output budgets",async()=>{
+  const models=()=>({data:catalog.data.filter(model=>model.id==="gemini-4-argon")});
+  const withHighDefault=fixture({models,defaultModel:()=>"ccdx-copilot-gemini-4-argon-high"});
+  assert.equal((await invoke(withHighDefault.handler,body("ccdx-copilot-gemini-4-argon-high","title")).done).status,200);
+  assert.deepEqual([withHighDefault.copilot[0].value.model,withHighDefault.copilot[0].value.reasoning_effort],["gemini-4-argon","low"]);
+
+  const highOnlySelection=fixture({models,selection:()=>["ccdx-copilot-gemini-4-argon-high"],defaultModel:()=>"ccdx-copilot-gemini-4-argon-high"});
+  const smallTitle=body("ccdx-copilot-gemini-4-argon-high","title");
+  smallTitle.request.generationConfig={maxOutputTokens:512};
+  assert.equal((await invoke(highOnlySelection.handler,smallTitle).done).status,200);
+  assert.equal(highOnlySelection.copilot[0].value.reasoning_effort,"low");
+
+  const smallAgent=body("ccdx-copilot-gemini-4-argon-high","agent");
+  smallAgent.request.generationConfig={maxOutputTokens:512};
+  assert.equal((await invoke(highOnlySelection.handler,smallAgent).done).status,200);
+  assert.equal(highOnlySelection.copilot[1].value.reasoning_effort,"high");
+});
+
 test("a structured SSE rate rejection records safe upstream evidence without replay",async()=>{
   let calls=0;const observed=[];
   const f=fixture({client:{chatCompletions:async()=>{

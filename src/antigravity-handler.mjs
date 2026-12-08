@@ -5,7 +5,7 @@ import {createRequestAbort,abortErrorStatusCode,readJsonBody,readBoundedResponse
 import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-headers.mjs";
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
 import {antigravityChatRequest,chatCheckpoint,chatCheckpointPattern,nativeChatReply,retainAntigravityChatMessages} from "./antigravity-chat-request.mjs";
-import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,gemini4SmallOutputEffort,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
 import {normalizeCarbonToolSchemas} from "./carbon-tool-schema.mjs";
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
@@ -682,7 +682,9 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         target=copilotModels.find(model=>model.model==="gemini-4-carbon"&&model.effort==="low");
         if(!target){
           const eligible=copilotModels.filter(model=>selection===null||selection.includes(model.id));
-          target=eligible.find(model=>model.id===preferred)||eligible.find(model=>model.effort==="low")||eligible[0];
+          const preferredEntry=eligible.find(model=>model.id===preferred);
+          target=(preferredEntry&&eligible.find(model=>model.model===preferredEntry.model&&model.effort==="low"))
+            ||eligible.find(model=>model.effort==="low")||preferredEntry||eligible[0];
         }
       }
       if(!target)throw httpError(bound?"The conversation model is unavailable for Antigravity":"No eligible Copilot model is available for Antigravity background tasks",503);
@@ -802,8 +804,11 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(matched)opaqueTurns.set(opaqueKey(calls.map(call=>call.id||matched.get(call))),true);
         return matched;
       };
-      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
-        stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
+      const modelEfforts=[...new Set(copilotModels.filter(model=>model.model===target.model&&model.effort).map(model=>model.effort))];
+      const bridgeEfforts=(!bound||!target.effort)&&modelEfforts.includes("low")
+        ?[...new Set([...(target.effort?[target.effort]:[]),"low"])]:target.effort?[target.effort]:[];
+      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:bridgeEfforts,
+        stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool,background:!bound});
       if(chatInput){
         const retained=retainAntigravityChatMessages(chatInput.body,chatInput.request.contents,request.contents);
         const {messages,model:_model,reasoning_effort:_effort,user:_user,metadata:_metadata,...wire}=retained;
@@ -814,13 +819,17 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         converted.originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
         const names=converted.originalNames;
         if(permitted?.some(tool=>!names.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
+        const chatMaxTokens=antigravityProtocolNumber(wire.max_completion_tokens??wire.max_tokens);
+        const chatEffort=gemini4SmallOutputEffort(target.model,chatMaxTokens,{
+          effort:target.effort,explicitThinking:typeof _effort==="string"&&_effort.length>0,background:!bound,reasoningEfforts:modelEfforts,
+        });
         converted.chat={...wire,messages:messages.map(message=>{
           const marker=typeof message.content==="string"&&message.content.includes("<!--ccdx-chat:");
           if(!marker&&!Object.hasOwn(message,"reasoning_opaque"))return message;
           const {reasoning_opaque,...value}=message;
           if(marker)value.content=value.content.replace(chatCheckpointPattern,"");
           return value;
-        }),model:target.model,...(target.effort?{reasoning_effort:target.effort}:{})};
+        }),model:target.model,...(chatEffort?{reasoning_effort:chatEffort}:{})};
         if(neonChatTextRecovery){converted.chat.tools=wire.tools;converted.chat.tool_choice="none";}
         else if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
         chatInput=null;

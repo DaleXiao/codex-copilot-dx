@@ -132,6 +132,18 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
   const handler=async(req,res,gateway)=>{
     const chatGateway=gateway?.method==="chat-completions";
     const physicalResponse=res;
+    const onPrivacyWarmCancel=cancel=>{
+      // A finished 503 leaves work available for the retry. A dropped socket
+      // before that response finishes has no client to receive Retry-After.
+      const onClose=()=>{if(!physicalResponse.writableFinished)cancel();};
+      const unsubscribe=()=>{
+        req.off("aborted",cancel);physicalResponse.off("close",onClose);physicalResponse.off("finish",unsubscribe);
+      };
+      req.once("aborted",cancel);physicalResponse.once("close",onClose);physicalResponse.once("finish",unsubscribe);
+      if(req.aborted||physicalResponse.destroyed&&!physicalResponse.writableFinished)cancel();
+      else if(physicalResponse.writableFinished)unsubscribe();
+      return unsubscribe;
+    };
     const handoff=gateway&&continuation?reconnect.channel(res):null;
     if(handoff){res=handoff.response;currentRequestContext()?.trackResponse?.(res);}
     const startedAt=performance.timeOrigin+performance.now(),abort=createRequestAbort(req,res);let commitBinding,release=()=>{},releaseControl,session,body,request,preparedHistory,converted,finish,continued,keepalive,recordDeliveryLoss,phase="validation",usageEvent=null,usageModel=null,outcome=null,usageMode,usageProvider;
@@ -396,7 +408,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(gatewayIds?.length)await guardSource?.(body,selected.source,abort.signal,gatewayIds,{checkOnly:true});
         else if(cascadeId)await guardSource?.(body,selected.source,abort.signal);
         const input={model:selected.model,request:body.request};
-        session=privacy?.prepareSession?await privacy.prepareSession(input,{protocol:"gemini",client:"gemini",signal:abort.signal}):passthrough(input);
+        session=privacy?.prepareSession?await privacy.prepareSession(input,{protocol:"gemini",client:"gemini",signal:abort.signal,onPrivacyWarmCancel}):passthrough(input);
         phase="upstream";
         const reply=await selected.transport.client.gemini(session.body,{countTokens:true,signal:abort.signal,
           onUpstreamStart:()=>abort.setTimeout(upstreamTimeoutMs,"upstream_timeout")});
@@ -450,7 +462,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
             counts.custom_generation++;abort.setTimeout(upstreamTimeoutMs,"upstream_timeout");
           })});
         phase="privacy";
-        session=privacy?.prepareSession?await privacy.prepareSession(original,{protocol:"gemini",client:"gemini",signal:abort.signal}):passthrough(original);
+        session=privacy?.prepareSession?await privacy.prepareSession(original,{protocol:"gemini",client:"gemini",signal:abort.signal,onPrivacyWarmCancel}):passthrough(original);
         phase="upstream";
         if(nativeKey&&!handoff.start(gateway.launch,nativeKey,{...nativeFlight,turn:nativeTurn?.turn}))
           throw antigravityReconnectBusy(reconnect.find(gateway.launch,nativeKey)?.requestId??reconnect.predecessor(gateway.launch,nativeFlight)?.requestId);
@@ -664,7 +676,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(body.requestType==="web_search"){
         counts.search++;if(!searchFn)throw httpError("Copilot search is unavailable",503);
         const query=searchQuery(request),input={id:randomUUID(),commands:{search_query:[{q:query}]}};
-        session=privacy?.prepareSession?await privacy.prepareSession(input,{protocol:"search",client:"gemini",signal:abort.signal}):passthrough(input);
+        session=privacy?.prepareSession?await privacy.prepareSession(input,{protocol:"search",client:"gemini",signal:abort.signal,onPrivacyWarmCancel}):passthrough(input);
         const response=await searchFn(session.body,{signal:abort.signal});
         if(!response.ok){await cancelSourceResponse(response).catch(()=>{});throw httpError("Copilot search was refused (HTTP "+response.status+")",response.status)}
         const result=session.restoreValue(JSON.parse(await readBoundedResponseText(response,{maxBytes:8*1024*1024,signal:abort.signal,label:"Copilot search"})));
@@ -901,7 +913,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         max_output_tokens_sent:converted.chat.max_completion_tokens??converted.chat.max_tokens,
         routing_reason:bound?"conversation_model":target.model==="gemini-4-carbon"&&target.effort==="low"?"background_default":"background_available"});
       phase="privacy";
-      session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal}):passthrough(converted.chat);
+      session=privacy?.prepareSession?await privacy.prepareSession(converted.chat,{protocol:"chat",client:"gemini",signal:abort.signal,onPrivacyWarmCancel}):passthrough(converted.chat);
       let dispatchStarted=false;
       const callOptions={signal:abort.signal,sourceBodyManaged:true,observeBodyWrite:true,retryOptions:{retries:2,requireUnsent:true,
         ...(stream&&!compacting&&copilotStreamIdleMs>Math.min(streamIdleTimeoutMs,RUNTIME_DEFAULTS.streamIdleTimeoutMs)?{windowsRequestTimeoutMs:Math.max(copilotStreamIdleMs,requestCopilotTimeoutMs??upstreamTimeoutMs)}:{})},

@@ -267,10 +267,28 @@ function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateConten
   const res=new EventEmitter(),chunks=[];Object.assign(res,{destroyed:false,writableEnded:false,headersSent:false,statusCode:200,headers:{},
     writeHead(status,headers){this.statusCode=status;this.headers=headers;this.headersSent=true;return this},
     flushHeaders(){assert.equal(this.headersSent,true);this.emit("headers-flushed")},
-    write(value){chunks.push(Buffer.from(value));return onWrite?.(value)!==false},end(value){if(value)this.write(value);this.writableEnded=true;this.emit("finish")},
+    write(value){chunks.push(Buffer.from(value));return onWrite?.(value)!==false},end(value){if(value)this.write(value);this.writableEnded=true;this.writableFinished=true;this.emit("finish")},
     destroy(){this.destroyed=true;this.emit("close")}});
   const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
+
+test("a completed privacy 503 keeps warm work while a disconnect during delivery cancels it", async () => {
+  for (const disconnect of [false, true]) {
+    let cancelled = false, result;
+    const { handler, copilot } = fixture({ privacy: {
+      async prepareSession(_input, { onPrivacyWarmCancel }) {
+        onPrivacyWarmCancel(() => { cancelled = true; });
+        throw Object.assign(new Error("Local privacy check is still running"), { statusCode: 503, origin: "privacy", code: "ccdx_privacy_check_timeout", retryAfter: 5 });
+      },
+    } });
+    const call = invoke(handler, body(), { onWrite: () => { if (disconnect) call.res.destroy(); } });
+    result = await call.done;
+    if (!disconnect) call.res.emit("close");
+    assert.equal(result.status, 503);
+    assert.equal(cancelled, disconnect);
+    assert.equal(copilot.length, 0);
+  }
+});
 
 test("Code Assist resumes an interrupted legacy conversation only for a new authored turn", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-legacy-resume-"));

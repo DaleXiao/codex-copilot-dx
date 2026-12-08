@@ -56,7 +56,7 @@ export function createLocalPrivacy(options = {}) {
     });changes.changed();
   }
   const find = (texts, options) => detection.find(texts, options);
-  async function prepare(body, { protocol, client, signal, res, policy, onSession } = {}) {
+  async function prepare(body, { protocol, client, signal, res, policy, onSession, onPrivacyWarmCancel } = {}) {
     const saved = policy || settings();if (!saved.enabled) return body;
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
@@ -82,6 +82,13 @@ export function createLocalPrivacy(options = {}) {
       },
         splitLargeTexts: splitWindowsAntigravity && windowsAntigravity && (protocol === "chat" || protocol === "gemini"),
         keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted ? (options.warmGraceMs ?? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS) : 0),
+        subscribeWarmCancel: cancel => {
+          if (!signal && !onPrivacyWarmCancel) return;
+          signal?.addEventListener("abort", cancel, { once: true });
+          const unsubscribe = onPrivacyWarmCancel?.(cancel);
+          if (signal?.aborted) cancel();
+          return () => { signal?.removeEventListener("abort", cancel);unsubscribe?.(); };
+        },
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
         onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },

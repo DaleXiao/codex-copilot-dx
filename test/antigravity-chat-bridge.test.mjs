@@ -487,4 +487,8 @@ test("opaque reasoning shares within the Gemini 4 family and requires exact matc
   assert.equal(store.attach(scope, body("gemini-4-neon"), () => true).messages[0].reasoning_opaque, "sealed-g4");
   assert.equal(store.attach(scope, body("gemini-4-hydrogen"), () => true).messages[0].reasoning_opaque, "sealed-g4");
   assert.equal(store.attach(scope, body("gemini-3.1-pro"), () => true).messages[0].reasoning_opaque, undefined);
+  const defaults = createAntigravityOpaqueReasoning();
+  defaults.remember(scope, calls, { value: "sealed-g4", ids: ["call_1"], model: "gemini-4-carbon" });
+  assert.equal(defaults.attach(scope, body("gemini-4-neon"), () => true).messages[0].reasoning_opaque, undefined);
+  assert.equal(defaults.attach(scope, body("gemini-4-carbon"), () => true).messages[0].reasoning_opaque, "sealed-g4");
 });

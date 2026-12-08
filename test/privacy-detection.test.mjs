@@ -131,6 +131,38 @@ test("fully cached checks do not submit or attach a waiting listener, but still 
   const canceled=detection.find(["hot text"],{signal:controller.signal});controller.abort(Error("caller canceled"));await assert.rejects(canceled,/caller canceled/);
 });
 
+test("disconnect ends timed-out prewarming but preserves work needed by an attached retry", async t => {
+  const jobs = [];
+  const detection = createPrivacyDetection({
+    find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })),
+  }, { batchBytes: 10, maxConcurrent: 1 });
+  t.after(() => detection.close());
+  const deadline = new AbortController(), connection = new AbortController();
+  let subscriptions = 0;
+  const slow = detection.find(["aaaaaaaaaa", "bbbbbbbbbb"], {
+    signal: deadline.signal,
+    keepActiveAfterTimeout: () => 45_000,
+    subscribeWarmCancel(cancel) {
+      subscriptions++;
+      connection.signal.addEventListener("abort", cancel);
+      return () => { subscriptions--;connection.signal.removeEventListener("abort", cancel); };
+    },
+  });
+  await waitFor(() => jobs.length === 1);
+  deadline.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(slow, { code: "ccdx_privacy_check_timeout" });
+  assert.equal(subscriptions, 1);
+  const retry = detection.find(["aaaaaaaaaa"]);
+  connection.abort();
+  assert.equal(subscriptions, 0);
+  assert.equal(jobs[0].options.workSignal.aborted, false);
+  jobs[0].resolve([[]]);
+  assert.deepEqual(await retry, [[]]);
+  await waitFor(() => !detection.busy());
+  assert.equal(jobs.length, 1);
+  assert.equal(detection.snapshot().pending_texts, 0);
+});
+
 test("keepActiveAfterTimeout warms queued batches within a bounded grace window and cancels cleanly on expiry or cancelQueued", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];

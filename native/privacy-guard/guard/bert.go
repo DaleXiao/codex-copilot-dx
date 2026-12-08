@@ -424,7 +424,9 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 								if hasBias {
 									for j := 0; j < 4; j++ {
 										v := aRow[j] + cConst[j] - wzArr[j]*xsr
-										oRow[j] = float32(v)*effScale[j] + bArr[j]
+										// Explicit float32() conversion prevents ARM64 FMA contraction
+										// so fused bias matches unfused matmul + bias bit-for-bit.
+										oRow[j] = float32(float32(v)*effScale[j]) + bArr[j]
 									}
 								} else {
 									for j := 0; j < 4; j++ {
@@ -453,7 +455,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 						if hasBias {
 							for j := 0; j < 4; j++ {
 								v := acc4[j] + cConst[j] - wzArr[j]*xsr
-								oRow[j] = float32(v)*effScale[j] + bArr[j]
+								oRow[j] = float32(float32(v)*effScale[j]) + bArr[j]
 							}
 						} else {
 							for j := 0; j < 4; j++ {
@@ -491,7 +493,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 						v := acc + cConst[j] - wzArr[j]*xsr
 						val := float32(v) * effScale[j]
 						if hasBias {
-							val += bArr[j]
+							val = float32(val) + bArr[j]
 						}
 						out[r*n+c] = val
 					}

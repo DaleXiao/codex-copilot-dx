@@ -2,6 +2,7 @@ package guard
 
 import (
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -407,6 +408,65 @@ func TestQuantSIMDBitExact(t *testing.T) {
 					t.Fatalf("n=%d s[%d]: got %d want %d", n, i, sGot[i], sWant[i])
 				}
 			}
+		}
+	}
+}
+
+func TestMatmulWorkFusedBiasBitExact(t *testing.T) {
+	// Guards against ARM64 FMA contraction (FMADDS) inside fused bias matmulWork:
+	// fused bias must match unfused matmul + separate bias addition bit-for-bit
+	// across tiled rows, dot4 tail rows, and 1..3 remainder columns.
+	rng := rand.New(rand.NewSource(20261208))
+	const (
+		rows = 9  // covers mr=4 tiles (8 rows) + dot4 tail (1 row)
+		k    = 64 // aligned for all SIMD tiers
+		n    = 11 // covers 4-col strips (8 cols) + 3 remainder cols
+	)
+	raw := make([]byte, k*n)
+	for i := range raw {
+		raw[i] = byte(rng.Intn(256))
+	}
+	sc := make([]float32, n)
+	zBytes := make([]byte, n)
+	bias := make([]float32, n)
+	for c := 0; c < n; c++ {
+		sc[c] = (rng.Float32() + 0.1) * 0.0137
+		zBytes[c] = byte(int8(rng.Intn(5) - 2))
+		bias[c] = (rng.Float32() - 0.5) * 1.7321
+	}
+	m := qmat{
+		k:     k,
+		n:     n,
+		w:     make([]int8, n*k),
+		sum:   make([]int32, n),
+		scale: sc,
+		zp:    make([]int32, n),
+	}
+	transposeQMat(&m, raw, zBytes)
+
+	x := make([]float32, rows*k)
+	for i := range x {
+		x[i] = (rng.Float32() - 0.5) * 4.321
+	}
+
+	ws := acquireWorkspace()
+	defer releaseWorkspace(ws)
+
+	fused := make([]float32, rows*n)
+	m.matmulWork(x, rows, 1, fused, bias, ws)
+
+	unfused := make([]float32, rows*n)
+	m.matmulWork(x, rows, 1, unfused, nil, ws)
+	for r := 0; r < rows; r++ {
+		for c := 0; c < n; c++ {
+			unfused[r*n+c] += bias[c]
+		}
+	}
+
+	for i := range fused {
+		if math.Float32bits(fused[i]) != math.Float32bits(unfused[i]) {
+			t.Fatalf("idx=%d fused=%g (%08x) != unfused=%g (%08x)",
+				i, fused[i], math.Float32bits(fused[i]), unfused[i], math.Float32bits(unfused[i]))
 		}
 	}
 }

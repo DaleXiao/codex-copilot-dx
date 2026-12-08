@@ -30,7 +30,7 @@ const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enable
 export const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 export const DECODED_BODY_LIMIT_MAX_MIB = 512;
 export const PRIVACY_MODES = Object.freeze(["balanced", "strict"]);
-export const DEFAULT_PRIVACY_MODE = "balanced";
+export const DEFAULT_PRIVACY_MODE = "strict";
 export { RESPONSE_HISTORY_MAX_MIB, RESPONSE_HISTORY_MIN_MIB };
 
 export function userSettingsPath({ env = process.env, home = os.homedir() } = {}) {

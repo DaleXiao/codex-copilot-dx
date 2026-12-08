@@ -1,8 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import { createPrivacyDetection } from "../src/privacy-detection.mjs";
 import { validatePrivacyFindings } from "../src/privacy-findings.mjs";
 import { privacyFailure } from "../src/privacy-model.mjs";
@@ -321,62 +318,6 @@ test("bounded background warming evicts oldest warming requests and trims oversi
   await waitFor(() => calls.length === 3);
   calls[2].resolve([[]]);
   await waitFor(() => !detection.busy());
-});
-
-test("hash-only disk cache persists spans across restarts without storing plaintext and rejects corrupt entries", async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-disk-cache-"));
-  const cacheFile = path.join(dir, "cache-test.json");
-  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }); });
-
-  const secretText = "Record alpha-beta-specimen about synthetic-secret-value";
-  const secretSpan = [{ start: 7, end: 26, label: "common_secret", score: 0.95 }];
-  let calls = 0;
-  const first = createPrivacyDetection(
-    { find: async texts => { calls++;return texts.map(() => secretSpan); } },
-    { cacheFile, cacheRevision: "rev-test-1", saveDebounceMs: 60_000 },
-  );
-  assert.deepEqual(await first.find([secretText]), [secretSpan]);
-  await first.flushDiskCache();
-  first.close();
-
-  const raw = await fs.readFile(cacheFile, "utf8");
-  assert.ok(!raw.includes("alpha-beta-specimen"), "disk cache must never contain raw text or values");
-  assert.ok(!raw.includes("synthetic-secret-value"));
-  const parsed = JSON.parse(raw);
-  assert.equal(parsed.version, 1);
-  assert.equal(parsed.model_revision, "rev-test-1");
-  assert.equal(parsed.entries.length, 1);
-
-  // Restart with a brand-new detection instance -> hits disk cache with zero model calls.
-  const second = createPrivacyDetection(
-    { find: async () => { calls++;throw new Error("should not run model on warm disk cache"); } },
-    { cacheFile, cacheRevision: "rev-test-1" },
-  );
-  t.after(() => second.close());
-  assert.deepEqual(await second.find([secretText]), [secretSpan]);
-  assert.equal(calls, 1);
-  assert.equal(second.snapshot().disk_cache_loaded, 1);
-  assert.equal(second.snapshot().cache_hits, 1);
-
-  // Mismatched revision ignores old disk cache cleanly.
-  const mismatched = createPrivacyDetection(
-    { find: async texts => { calls++;return texts.map(() => []); } },
-    { cacheFile, cacheRevision: "rev-test-2" },
-  );
-  t.after(() => mismatched.close());
-  assert.deepEqual(await mismatched.find([secretText]), [[]]);
-  assert.equal(calls, 2);
-
-  // Out-of-bounds span tampered on disk falls back to model instead of failing closed.
-  parsed.entries[0][1] = [[0, 9999, "email", 0.95]];
-  await fs.writeFile(cacheFile, JSON.stringify(parsed));
-  const recovered = createPrivacyDetection(
-    { find: async texts => { calls++;return texts.map(() => secretSpan); } },
-    { cacheFile, cacheRevision: "rev-test-1" },
-  );
-  t.after(() => recovered.close());
-  assert.deepEqual(await recovered.find([secretText]), [secretSpan]);
-  assert.equal(calls, 3);
 });
 
 test("newestFirst scans latest uncached texts first and allowPartial returns completed findings on timeout, engine failure, or busy overflow", async t => {

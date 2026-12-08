@@ -1,10 +1,7 @@
-# CCDX 1.6.6
+# CCDX 1.6.7
 
-- Antigravity reports when a gateway request times out before delivering a reply and links the failed request to its recovery. Retrying the same turn does not send another request to Copilot.
-- Chat gateway requests validate tool history directly. The dashboard distinguishes the two gateway modes and shows local masking timings in request diagnostics.
-- Short Gemini 4 background requests can use low reasoning effort where supported, leaving more of the output budget for the reply.
-- Nightly cleanup checks process start times before removing obsolete runtime snapshots whose process IDs have been reused.
-- On Windows, queued Antigravity privacy checks can continue briefly after a retryable timeout so the retry can reuse completed work.
-- Start CCDX with `CCDX_ANTIGRAVITY_GEMINI4_REASONING_REUSE=1` to try carrying encrypted tool reasoning across Gemini 4 models within the same Copilot conversation.
+- Local masking backs off after repeated native worker failures. A stalled job can be cancelled without restarting a worker that can acknowledge the cancellation.
+- Shorter pending privacy checks run ahead of larger ones. Background work retained for retries has a separate budget.
+- Local masking still defaults to Strict. Select Balanced in Settings to apply rule-based masking when the detector times out or is temporarily unavailable. Recent Requests shows which checks used that fallback.
 
-Unverified: the original Windows Antigravity conversation, long multi-batch retries on Windows, and Gemini 4 cross-model reasoning reuse and small-output requests against live Copilot.
+Unverified: masking latency and recovery in the original Windows Antigravity long conversation.

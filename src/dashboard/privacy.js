@@ -1,7 +1,7 @@
 (() => {
   const el = id => document.getElementById(id), root = el("privacy-settings");if (!root) return;
   const words = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
-  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "balanced";
+  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict";
   const visible = () => !root.closest("[hidden]") && document.visibilityState === "visible";
   function apply(value) {
     const previous = state?.revision;state = value;
@@ -20,7 +20,7 @@
   }
   function render() {
     if (!state) return;
-    const mode = state.mode === "strict" ? "strict" : "balanced";
+    const mode = state.mode === "balanced" ? "balanced" : "strict";
     const busy = pending || state.action_pending || ["downloading", "loading"].includes(state.state);
     const cooldownSec = state.retry_after_ms > 0 ? Math.max(1, Math.ceil(state.retry_after_ms / 1000)) : 0;
     const behindSec = state.enabled && state.state === "ready" && mode === "balanced" && state.behind_remaining_ms > 0
@@ -76,7 +76,7 @@
     finally { pending = false;render();if (reload) await load(); }
   }
   function enable() {
-    dialogMode = state?.mode === "strict" ? "strict" : "balanced";
+    dialogMode = state?.mode === "balanced" ? "balanced" : "strict";
     renderDialogMode();
     el("privacy-dialog").showModal();
   }

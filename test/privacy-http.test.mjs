@@ -34,7 +34,7 @@ for (const protocol of ["responses", "messages"]) test(`${protocol} privacy time
 
 for (const protocol of ["responses", "messages"]) test(`${protocol} balanced privacy timeout falls back to rules without 503 and restores masked secrets`, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-balanced-http-")), env = {}, file = userSettingsPath({ home, env }), jobs = [];
-  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, '{"privacy_enabled":true}');
+  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, '{"privacy_enabled":true,"privacy_mode":"balanced"}');
   const model = { load: async () => {}, snapshot: () => ({ state: "ready" }), find: texts => new Promise(resolve => jobs.push({ texts, resolve })), close() {}, busy: () => false };
   const privacy = createLocalPrivacy({ home, env, model, checkTimeoutMs: 5 });
   const secret = "ghp_" + "b".repeat(36);

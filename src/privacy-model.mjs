@@ -155,7 +155,8 @@ export function createPrivacyModel(options = {}) {
   }
   function fail({ record = true } = {}) {
     const failedUnexpectedly = !stopped && record;
-    child?.kill();child = null;ready = null;line = "";
+    const current = child;
+    child = null;ready = null;line = "";current?.kill();
     for (const job of jobs.values()) {
       clearTimeout(job.timer);
       clearTimeout(job.graceTimer);
@@ -168,9 +169,9 @@ export function createPrivacyModel(options = {}) {
   function load({ bypassBackoff = true } = {}) {
     if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== PRIVACY_COMPONENT_RELEASE && state.component_update === "staged") stop();
     stopped = false;
-    if (ready) return ready;
     if (bypassBackoff) resetBackoff();
-    else {
+    if (ready) return ready;
+    if (!bypassBackoff) {
       const blocked = heldBackError();
       if (blocked) return Promise.reject(blocked);
     }
@@ -180,9 +181,14 @@ export function createPrivacyModel(options = {}) {
       set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
         ...(componentRelease === PRIVACY_COMPONENT_RELEASE ? { component_update: null, component_update_error: null } : {}) });
       return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { reject(privacyFailure("load_timeout"));fail(); }, 60000);
       const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
-      const current = child = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+      let current;
+      try { current = child = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
+      catch { fail();reject(privacyFailure("engine_unavailable"));return; }
+      const timer = setTimeout(() => {
+        reject(privacyFailure("load_timeout"));
+        if (current === child) fail();
+      }, 60000);
       current.stdout.on("data", bytes => {
         if (current !== child) return;
         line += bytes.toString("utf8");if (Buffer.byteLength(line) > 8 * 1024 * 1024) { fail();return; }
@@ -212,7 +218,7 @@ export function createPrivacyModel(options = {}) {
               else job.resolve(value.found);
               changed();if (stopped && !jobs.size) stop();
             }
-          } catch { fail(); }
+          } catch { clearTimeout(timer);reject(privacyFailure("engine_invalid"));if (current === child) fail();return; }
         }
       });
       const ended = () => { clearTimeout(timer);reject(privacyFailure(stopped ? "cancelled" : "engine_unavailable"));if (current === child) fail(); };
@@ -253,13 +259,13 @@ export function createPrivacyModel(options = {}) {
         const job = jobs.get(id);
         if (!job || !state.cancel_between_windows || job.cancelRequested || !target.stdin || target.stdin.destroyed) return;
         job.cancelRequested = true;changed();
-        try { target.stdin.write(JSON.stringify({ cancel_id: id }) + "\n", error => { if (error) fail(); }); }
-        catch { fail(); }
+        try { target.stdin.write(JSON.stringify({ cancel_id: id }) + "\n", error => { if (error && target === child) fail(); }); }
+        catch { if (target === child) fail(); }
       };
       const timer = setTimeout(() => {
         const job = jobs.get(id);
         if (!job) return;
-        job.timedOut = true;job.cancelled = true;
+        job.cancelled = true;
         finishReject(privacyFailure("check_timeout"));
         if (state.cancel_between_windows && target === child && target.stdin && !target.stdin.destroyed) {
           cancelWork();
@@ -272,7 +278,7 @@ export function createPrivacyModel(options = {}) {
       timer.unref?.();
       jobs.set(id, { resolve: finishResolve, reject: finishReject, timer, graceTimer: null, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
       try { onSubmitted?.(); } catch { /* Submission diagnostics do not own the native job. */ }
-      try { target.stdin.write(input, error => { if (error) fail(); }); }
+      try { target.stdin.write(input, error => { if (error && target === child) fail(); }); }
       catch {
         clearTimeout(timer);
         jobs.delete(id);

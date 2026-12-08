@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { privacyPaths } from "../src/privacy-model.mjs";
 import { userSettingsPath, readUserSettings } from "../src/user-settings.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
@@ -222,43 +221,6 @@ test("default-off requests keep identity and never load the model or write setti
   assert.deepEqual(fs.readFileSync(f.file), before);assert.equal(fs.existsSync(path.join(path.dirname(f.file), "privacy-key")), false);
 });
 
-test("persisted detection cache survives local-privacy restart and is removed on model deletion", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-restart-"));
-  const options = { home, env: {} }, file = userSettingsPath(options);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ privacy_enabled: true }));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-
-  let calls = 0;
-  const makeModel = () => ({
-    snapshot: () => ({ state: "ready" }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
-    find: async texts => { calls++;return texts.map(() => []); },
-    stop() {},
-    async remove() {},
-    close() {},
-    busy: () => false,
-  });
-
-  const body = { input: "repeated long history text across restarts" };
-  const first = createLocalPrivacy({ ...options, model: makeModel() });
-  await first.prepare(body, { protocol: "responses" });
-  assert.equal(calls, 1);
-  first.close();
-
-  const second = createLocalPrivacy({ ...options, model: makeModel() });
-  t.after(() => second.close());
-  await second.prepare(body, { protocol: "responses" });
-  assert.equal(calls, 1, "restarted instance should hit persisted hash cache");
-  assert.equal(second.snapshot().detection.disk_cache_loaded, 1);
-
-  await second.action({ action: "remove", revision: second.snapshot().revision });
-  const cacheDir = privacyPaths(options).root;
-  const files = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).filter(name => name.startsWith("cache-")) : [];
-  assert.equal(files.length, 0);
-});
 test("enable becomes effective after preparation, retains configuration, and reuses detection results", async t => {
   const f = fixture(t);await enable(f);assert.equal(f.privacy.snapshot().enabled, true);
   const value = { model: "one", input: "api_key=private-value" };
@@ -403,15 +365,15 @@ test("restoreToolValue restores masked tokens in kept keys and wrap marks the pr
   assert.deepEqual(restoredTool, { url: secret, name: `n ${secret}` });
 });
 
-test("balanced mode is default for new and legacy configs, degrades partial timeout to rules without 503, and tightens to 2s behind window", async t => {
+test("legacy configs remain strict, and opting into balanced mode preserves completed results and tightens the busy budget", async t => {
   let clock = 100_000;
   const jobs = [];
   const f = fixture(t, {
     find: texts => new Promise(resolve => jobs.push({ texts, resolve })),
   }, { batchBytes: 24, maxConcurrent: 1, now: () => clock, balancedWaitMs: 15_000, behindWaitMs: 2_000, behindDurationMs: 60_000 });
-  // Legacy config without privacy_mode defaults to balanced.
   fs.writeFileSync(f.file, JSON.stringify({ privacy_enabled: true }));
-  assert.equal(f.privacy.snapshot().mode, "balanced");
+  assert.equal(f.privacy.snapshot().mode, "strict");
+  await f.privacy.action({ action: "mode", mode: "balanced", revision: f.privacy.snapshot().revision });
 
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const ruleToken = "ghp_" + "z".repeat(36);
@@ -485,7 +447,7 @@ test("balanced mode falls back to rules_only during engine crash/cooldown while 
   const f = fixture(t, {
     find: async () => { throw Object.assign(new Error("cooling down"), { code: "ccdx_privacy_engine_unavailable", retryAfter: 30 }); },
   });
-  await enable(f);
+  await enable(f, "balanced");
   assert.equal(f.privacy.snapshot().mode, "balanced");
 
   const token = "ghp_" + "m".repeat(36);
@@ -509,4 +471,13 @@ test("balanced mode falls back to rules_only during engine crash/cooldown while 
   assert.equal(f.privacy.snapshot().mode, "strict");
   assert.equal(readUserSettings(f.options).privacy_mode, "strict");
   await assert.rejects(f.privacy.prepare({ input: `key ${token}` }, { protocol: "responses" }), { code: "ccdx_privacy_engine_unavailable" });
+});
+
+test("balanced mode blocks invalid detector results before calling the provider", async t => {
+  const f = fixture(t, { find: async () => [[{ start: 0, end: 999, label: "common_secret", score: 0.95 }]] });
+  await enable(f, "balanced");
+  let calls = 0;
+  const invoke = f.privacy.wrap(async () => { calls++; }, { protocol: "responses", client: "codex" });
+  await assert.rejects(invoke({ input: "synthetic input" }), { code: "ccdx_privacy_engine_invalid" });
+  assert.equal(calls, 0);
 });

@@ -198,10 +198,10 @@
     api_remove_source_confirm: ["Delete this disabled API and its saved key?", "删除此已停用 API 及其保存的密钥？"],
 
     privacy_heading: ["ADVANCED", "高级"], privacy_enable: ["Local masking", "本地脱敏"], privacy_scope: ["Conversation and tool text. Images and predictions keep their current behavior.", "检查对话和工具文本。图片与预测保持原有行为。"], privacy_state_checking: ["Checking locally", "本地检查中"],
-    privacy_mode: ["Timeout & fallback", "超时与降级策略"], privacy_mode_balanced: ["Balanced (Recommended)", "均衡防阻塞（推荐）"], privacy_mode_strict: ["Strict (Fail-closed)", "严格拦截"],
+    privacy_mode: ["Timeout & fallback", "超时与降级策略"], privacy_mode_balanced: ["Balanced", "均衡"], privacy_mode_strict: ["Strict", "严格拦截"],
     privacy_mode_balanced_hint: ["Rules always run. Local AI scans newest text first within 15s (2s when busy); unread history falls back to rules.", "规则脱敏始终全量执行。本地 AI 优先检查最新文本，超时 15 秒（繁忙时自动缩至 2 秒）后未扫完历史由规则兜底并继续发送。"],
     privacy_mode_strict_hint: ["Every text must finish both rules and local AI checks. On timeout or engine failure, returns 503 and sends nothing upstream.", "每段文本必须同时完成规则与本地 AI 检查；超时或引擎不可用时直接返回 503，请求不会发出。"],
-    privacy_mode_switch_confirm: ["In Balanced mode, unread older history falls back to deterministic rules when local AI times out or pauses.", "切换为均衡防阻塞后，本地 AI 超时或暂停时，未扫完的历史文本将由规则兜底并继续发送。"],
+    privacy_mode_switch_confirm: ["If local AI cannot finish, Balanced sends the request after applying rules. Rules may miss personal details and secrets the AI would catch.", "本地 AI 未能完成检查时，均衡模式会在应用规则后发送请求。规则可能漏掉本地 AI 能识别的个人信息和秘密。"],
     privacy_mode_keep_strict: ["Keep Strict", "保持严格"], privacy_mode_confirm_balanced: ["Switch to Balanced", "确认切换"],
     privacy_dialog_mode_note: ["You can switch modes anytime in Settings.", "随时可在设置中切换策略。"],
     privacy_state_behind: ["Busy · 2s rules fallback ({seconds}s)", "引擎繁忙 · 2s 规则兜底（剩 {seconds} 秒）"],

@@ -40,14 +40,14 @@ test("stale writers are refused, unknown fields cannot be reset, and a lost rese
   assert.equal(readUserSettings(f.options).image_enabled, false);
 });
 
-test("legacy preference backups without privacy_mode restore cleanly with balanced default", t => {
+test("legacy preference backups without privacy_mode restore cleanly with strict default", t => {
   const f = fixture(t), id = randomUUID();
   const legacyValues = { ...SETTINGS_DEFAULTS, terminal_color_theme: "pink" };
   delete legacyValues.privacy_mode;
   fs.writeFileSync(settingsBackupPath(f.options), JSON.stringify({ version: 1, id, created_at: new Date().toISOString(), values: legacyValues }));
   assert.equal(settingsPreferencesSnapshot(f.options).backup.id, id);
   f.run("restore_preferences", { backup_id: id });
-  assert.equal(readUserSettings(f.options).privacy_mode, "balanced");
+  assert.equal(readUserSettings(f.options).privacy_mode, "strict");
 });
 test("unreadable configuration or backups never become a destructive reset", t => {
   const f = fixture(t), revision = settingsPreferencesSnapshot(f.options).revision;

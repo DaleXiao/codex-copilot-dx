@@ -5,7 +5,7 @@ import {createRequestAbort,abortErrorStatusCode,readJsonBody,readBoundedResponse
 import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-headers.mjs";
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
 import {antigravityChatRequest,chatCheckpoint,chatCheckpointPattern,nativeChatReply,retainAntigravityChatMessages} from "./antigravity-chat-request.mjs";
-import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,mergeChatUsage,parseAntigravityJSON,validateAntigravityChatHistory} from "./antigravity-chat-bridge.mjs";
 import {normalizeCarbonToolSchemas} from "./carbon-tool-schema.mjs";
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
@@ -802,28 +802,29 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(matched)opaqueTurns.set(opaqueKey(calls.map(call=>call.id||matched.get(call))),true);
         return matched;
       };
-      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
-        stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
       if(chatInput){
+        validateAntigravityChatHistory(request,{verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
         const retained=retainAntigravityChatMessages(chatInput.body,chatInput.request.contents,request.contents);
         const {messages,model:_model,reasoning_effort:_effort,user:_user,metadata:_metadata,...wire}=retained;
         const neonChatTextRecovery=gateway&&chatGateway&&!compacting&&target.model==="gemini-4-neon"&&continued?.recovering
           &&request.toolConfig?.functionCallingConfig?.mode==="NONE"&&Array.isArray(wire.tools)&&wire.tools.length>0;
         const permitted=request.tools?.length!==0 ? wire.tools : undefined;
         if(permitted!==undefined&&!Array.isArray(permitted))throw httpError("Invalid Chat tool list",400);
-        converted.originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
-        const names=converted.originalNames;
-        if(permitted?.some(tool=>!names.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
-        converted.chat={...wire,messages:messages.map(message=>{
+        const originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
+        if(permitted?.some(tool=>!originalNames.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
+        converted={originalNames,chat:{...wire,messages:messages.map(message=>{
           const marker=typeof message.content==="string"&&message.content.includes("<!--ccdx-chat:");
           if(!marker&&!Object.hasOwn(message,"reasoning_opaque"))return message;
           const {reasoning_opaque,...value}=message;
           if(marker)value.content=value.content.replace(chatCheckpointPattern,"");
           return value;
-        }),model:target.model,...(target.effort?{reasoning_effort:target.effort}:{})};
+        }),model:target.model,...(target.effort?{reasoning_effort:target.effort}:{})}};
         if(neonChatTextRecovery){converted.chat.tools=wire.tools;converted.chat.tool_choice="none";}
         else if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
         chatInput=null;
+      }else{
+        converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:target.effort?[target.effort]:[],
+          stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
       }
       if(target.model==="gemini-4-carbon"&&Array.isArray(converted.chat?.tools)&&converted.chat.tools.length){
         converted.chat=normalizeCarbonToolSchemas(converted.chat);

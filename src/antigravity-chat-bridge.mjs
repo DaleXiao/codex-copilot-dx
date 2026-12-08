@@ -131,6 +131,58 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
+export function validateAntigravityChatHistory(request, { verifyTools, allowsUnansweredTool } = {}) {
+  if (!object(request) || !Array.isArray(request.contents))
+    throw invalid("Invalid Gemini generation request");
+  const pending = new Map(), queues = new Map();
+  let recoveredPending;
+  for (let i = 0; i < request.contents.length; i++) {
+    const item = request.contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
+    if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
+    const toolHistory = role === "assistant" && verifyTools && item.parts.some(part => part?.functionCall);
+    const trustedToolTurn = toolHistory ? verifyTools(item.parts) : null;
+    if (toolHistory && !trustedToolTurn)
+      throw invalid(`Message ${i + 1}. CCDX could not verify the issued tools in this Antigravity conversation.`, 400, "ccdx_antigravity_continuation_tool_origin");
+    const recovered = trustedToolTurn && trustedToolTurn !== true ? trustedToolTurn : null;
+    for (let j = 0; j < item.parts.length; j++) {
+      const part = item.parts[j];
+      if (!object(part)) throw unsupportedPart(part, i, j);
+      if (part.functionCall) {
+        if (role !== "assistant" || !object(part.functionCall) || !object(part.functionCall.args))
+          throw invalid("Invalid Gemini function call");
+        const call = part.functionCall;
+        modelToolName(call.name);
+        const id = call.id || recovered?.get(call) || "call_" + createHash("sha256").update(`${i}\0${j}\0${call.name}`).digest("hex").slice(0, 24);
+        if (typeof id !== "string" || !id || pending.has(id)) throw invalid("Invalid Gemini function call ID");
+        if (trustedToolTurn) (recoveredPending ||= new Set()).add(id);
+        pending.set(id, call.name);
+        const queue = queues.get(call.name) || [];
+        queue.push(id);
+        queues.set(call.name, queue);
+      } else if (part.functionResponse) {
+        const response = part.functionResponse;
+        if (!object(response) || typeof response.name !== "string" || !object(response.response))
+          throw invalid("Invalid Gemini function response");
+        const queue = queues.get(response.name) || [];
+        let id = response.id || queue[0];
+        if (recoveredPending && !response.id && queue.length > 1 && queue.some(candidate => recoveredPending.has(candidate))) {
+          const reserved = reservedToolResultIds(request.contents, i, j + 1, response.name);
+          const remaining = queue.filter(candidate => !reserved.has(candidate));
+          if (remaining.length !== 1) throw invalid("Ambiguous Gemini tool results without call IDs", 400, "ccdx_antigravity_ambiguous_tool_result");
+          id = remaining[0];
+        }
+        if (!id || pending.get(id) !== response.name) throw invalid("Gemini function response has no matching call");
+        pending.delete(id);
+        recoveredPending?.delete(id);
+        const at = queue.indexOf(id);
+        if (at >= 0) queue.splice(at, 1);
+      }
+    }
+  }
+  if (pending.size && (!allowsUnansweredTool || [...pending.keys()].some(id => !allowsUnansweredTool(id))))
+    throw invalid("Gemini function call has no matching response", 400, "ccdx_antigravity_incomplete_tool_turn");
+}
+
 export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], verifyTools, allowsUnansweredTool } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");

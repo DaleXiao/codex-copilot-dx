@@ -37,7 +37,8 @@
       el("application-open").disabled = launchDisabled;
       el("application-open").setAttribute("aria-busy", String(pending || isBusy() || state?.status === "starting"));
       label("application-state", note || (state?.status === "running" ? needsReload(state) ? id === "antigravity" ? "gemini_settings_saved" : "application_reload_pending" :
-        ["gateway", "gateway_chat"].includes(state.launch_mode) ? state.connection === "observed" ? "antigravity_gateway_connected" : "antigravity_gateway_pending" :
+        state.launch_mode === "gateway_chat" ? state.connection === "observed" ? "antigravity_chat_gateway_connected" : "antigravity_chat_gateway_pending" :
+        state.launch_mode === "gateway" ? state.connection === "observed" ? "antigravity_gateway_connected" : "antigravity_gateway_pending" :
         state.connection === "observed" ? "application_connected" : "application_pending"
         : state?.status === "stopped" ? "application_stopped" : state?.status === "starting" ? "application_opening" : "application_" + (state?.status || "unknown")));
       if (!pending) {

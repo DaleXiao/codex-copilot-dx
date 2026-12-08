@@ -5,7 +5,7 @@ import {createRequestAbort,abortErrorStatusCode,readJsonBody,readBoundedResponse
 import {safeUpstreamResponseHeaders,upstreamRejectionHeaders} from "./upstream-headers.mjs";
 import {isLoopbackAddress,isLoopbackHostHeader} from "./security.mjs";
 import {antigravityChatRequest,chatCheckpoint,chatCheckpointPattern,nativeChatReply,retainAntigravityChatMessages} from "./antigravity-chat-request.mjs";
-import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,gemini4SmallOutputEffort,mergeChatUsage,parseAntigravityJSON} from "./antigravity-chat-bridge.mjs";
+import {antigravityProtocolNumber,antigravityToChat,chatToAntigravity,chatStreamToAntigravity,gemini4SmallOutputEffort,mergeChatUsage,parseAntigravityJSON,validateAntigravityChatHistory} from "./antigravity-chat-bridge.mjs";
 import {normalizeCarbonToolSchemas} from "./carbon-tool-schema.mjs";
 import {normalizeChatUsage} from "./usage-normalization.mjs";
 import {createAntigravityOpaqueReasoning} from "./antigravity-opaque-reasoning.mjs";
@@ -807,32 +807,33 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       const modelEfforts=[...new Set(copilotModels.filter(model=>model.model===target.model&&model.effort).map(model=>model.effort))];
       const bridgeEfforts=(!bound||!target.effort)&&modelEfforts.includes("low")
         ?[...new Set([...(target.effort?[target.effort]:[]),"low"])]:target.effort?[target.effort]:[];
-      converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:bridgeEfforts,
-        stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool,background:!bound});
       if(chatInput){
+        validateAntigravityChatHistory(request,{verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool});
         const retained=retainAntigravityChatMessages(chatInput.body,chatInput.request.contents,request.contents);
         const {messages,model:_model,reasoning_effort:_effort,user:_user,metadata:_metadata,...wire}=retained;
         const neonChatTextRecovery=gateway&&chatGateway&&!compacting&&target.model==="gemini-4-neon"&&continued?.recovering
           &&request.toolConfig?.functionCallingConfig?.mode==="NONE"&&Array.isArray(wire.tools)&&wire.tools.length>0;
         const permitted=request.tools?.length!==0 ? wire.tools : undefined;
         if(permitted!==undefined&&!Array.isArray(permitted))throw httpError("Invalid Chat tool list",400);
-        converted.originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
-        const names=converted.originalNames;
-        if(permitted?.some(tool=>!names.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
+        const originalNames=new Map((permitted||[]).map(tool=>[tool.function?.name,tool.function?.name]).filter(([name])=>typeof name==="string"));
+        if(permitted?.some(tool=>!originalNames.has(tool.function?.name)))throw httpError("Invalid Chat tools",400);
         const chatMaxTokens=antigravityProtocolNumber(wire.max_completion_tokens??wire.max_tokens);
         const chatEffort=gemini4SmallOutputEffort(target.model,chatMaxTokens,{
           effort:target.effort,explicitThinking:typeof _effort==="string"&&_effort.length>0,background:!bound,reasoningEfforts:modelEfforts,
         });
-        converted.chat={...wire,messages:messages.map(message=>{
+        converted={originalNames,chat:{...wire,messages:messages.map(message=>{
           const marker=typeof message.content==="string"&&message.content.includes("<!--ccdx-chat:");
           if(!marker&&!Object.hasOwn(message,"reasoning_opaque"))return message;
           const {reasoning_opaque,...value}=message;
           if(marker)value.content=value.content.replace(chatCheckpointPattern,"");
           return value;
-        }),model:target.model,...(chatEffort?{reasoning_effort:chatEffort}:{})};
+        }),model:target.model,...(chatEffort?{reasoning_effort:chatEffort}:{})}};
         if(neonChatTextRecovery){converted.chat.tools=wire.tools;converted.chat.tool_choice="none";}
         else if(!permitted?.length){delete converted.chat.tools;delete converted.chat.tool_choice;}
         chatInput=null;
+      }else{
+        converted=antigravityToChat(request,{model:target.model,effort:target.effort,reasoningEfforts:bridgeEfforts,
+          stream,verifyTools,allowsUnansweredTool:inspection?.allowsUnansweredTool,background:!bound});
       }
       if(target.model==="gemini-4-carbon"&&Array.isArray(converted.chat?.tools)&&converted.chat.tools.length){
         converted.chat=normalizeCarbonToolSchemas(converted.chat);

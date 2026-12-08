@@ -2884,3 +2884,75 @@ test("GenAI and OpenAI chat gateways link session_id and transition tool activit
   assert.equal(metrics.snapshot().recent_requests.find(r => r.request_id === "chat-2").session_id, chatSession1);
   assert.equal(metrics.snapshot().tool_activity.items[0]?.state, "returned");
 });
+
+test("Chat gateway validates tool history directly and preserves native Chat wire fields without Gemini round-trip", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-chat-direct-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", alias = "ccdx-copilot-gemini-4-argon-high";
+  const sent = [];
+  let turn = 0;
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-argon" }] }),
+    continuationStore: store, continuationOwner: () => owner, sourceProfile: () => "profile",
+    guardSource: () => "profile", resolveCopilotConversationModel: () => alias,
+    client: { async chatCompletions(value, options) {
+      await options.onUpstreamStart();
+      sent.push(value);
+      turn++;
+      if (turn === 1) {
+        return new Response('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-direct-1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"README.md\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } });
+      }
+      return sse("done");
+    } },
+  });
+  const chatGateway = { launch: {}, method: "chat-completions" };
+  const chatTools = [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } } } } }];
+  const baseUser = { role: "user", content: "<USER_REQUEST>\ninspect README.md\n</USER_REQUEST>" };
+
+  const r1 = await invoke(handler, {
+    model: alias, stream: true, max_completion_tokens: 4096, parallel_tool_calls: true,
+    messages: [{ role: "system", content: "sys" }, baseUser],
+    tools: chatTools,
+  }, { gateway: chatGateway }).done;
+  assert.equal(r1.status, 200, r1.text);
+  assert.equal(sent[0].max_completion_tokens, 4096);
+  assert.equal(sent[0].parallel_tool_calls, true);
+  assert.deepEqual(sent[0].tools, chatTools);
+
+  // Unanswered verified tool call is still rejected with incomplete_tool_turn.
+  const assistantTool = {
+    role: "assistant", content: null,
+    tool_calls: [{ id: "call-direct-1", type: "function", function: { name: "read_file", arguments: '{"path":"README.md"}' } }],
+  };
+  const missingResult = await invoke(handler, {
+    model: alias, stream: true,
+    messages: [{ role: "system", content: "sys" }, baseUser, assistantTool],
+    tools: chatTools,
+  }, { gateway: chatGateway }).done;
+  assert.equal(missingResult.status, 400);
+  assert.match(missingResult.text, /no matching response/);
+
+  // Duplicate tool response for the same call ID is still rejected.
+  const toolResult = { role: "tool", tool_call_id: "call-direct-1", content: '{"ok":true}' };
+  const duplicateResult = await invoke(handler, {
+    model: alias, stream: true,
+    messages: [{ role: "system", content: "sys" }, baseUser, assistantTool, toolResult, toolResult],
+    tools: chatTools,
+  }, { gateway: chatGateway }).done;
+  assert.equal(duplicateResult.status, 400);
+  assert.match(duplicateResult.text, /no matching call/);
+
+  // Properly paired tool call/result passes directly with native Chat wire payload intact.
+  const r2 = await invoke(handler, {
+    model: alias, stream: true, max_completion_tokens: 4096, parallel_tool_calls: true,
+    messages: [{ role: "system", content: "sys" }, baseUser, assistantTool, toolResult],
+    tools: chatTools,
+  }, { gateway: chatGateway }).done;
+  assert.equal(r2.status, 200, r2.text);
+  assert.equal(sent.at(-1).messages.length, 4);
+  assert.equal(sent.at(-1).messages[3].role, "tool");
+  assert.equal(sent.at(-1).messages[3].tool_call_id, "call-direct-1");
+  assert.equal(sent.at(-1).parallel_tool_calls, true);
+});

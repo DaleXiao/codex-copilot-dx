@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, gemini4SmallOutputEffort, parseAntigravityJSON } from "../src/antigravity-chat-bridge.mjs";
+import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, gemini4SmallOutputEffort, parseAntigravityJSON, validateAntigravityChatHistory } from "../src/antigravity-chat-bridge.mjs";
 import { createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
 import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
 
@@ -418,4 +418,48 @@ test("Gemini 4 small output budgets use low effort when unspecified or on backgr
   assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 0, { reasoningEfforts: ["low", "high"] }), undefined);
   assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 2048, { reasoningEfforts: ["low", "high"] }), "low");
   assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 2049, { reasoningEfforts: ["low", "high"] }), undefined);
+});
+
+test("validateAntigravityChatHistory verifies tool origin and call/response pairing without rebuilding Chat payloads", () => {
+  let verified = 0;
+  const paired = {
+    contents: [
+      { role: "user", parts: [{ text: "check" }, { inlineData: { mimeType: "image/png", data: "aGVsbG8=" } }] },
+      { role: "model", parts: [{ text: "thinking", thought: true }, { functionCall: { id: "call-1", name: "read_file", args: { path: "a.md" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call-1", name: "read_file", response: { ok: true } } }] },
+    ],
+  };
+  validateAntigravityChatHistory(paired, { verifyTools: () => { verified++; return true; } });
+  assert.equal(verified, 1);
+
+  assert.throws(
+    () => validateAntigravityChatHistory(paired, { verifyTools: () => false }),
+    { statusCode: 400, code: "ccdx_antigravity_continuation_tool_origin" },
+  );
+
+  const unanswered = {
+    contents: [
+      { role: "user", parts: [{ text: "check" }] },
+      { role: "model", parts: [{ functionCall: { id: "call-open", name: "read_file", args: { path: "a.md" } } }] },
+    ],
+  };
+  assert.throws(
+    () => validateAntigravityChatHistory(unanswered, { verifyTools: () => true }),
+    { statusCode: 400, code: "ccdx_antigravity_incomplete_tool_turn" },
+  );
+  assert.doesNotThrow(() => validateAntigravityChatHistory(unanswered, {
+    verifyTools: () => true,
+    allowsUnansweredTool: id => id === "call-open",
+  }));
+
+  const duplicateResponse = {
+    contents: [
+      ...paired.contents,
+      { role: "user", parts: [{ functionResponse: { id: "call-1", name: "read_file", response: { ok: true } } }] },
+    ],
+  };
+  assert.throws(
+    () => validateAntigravityChatHistory(duplicateResponse, { verifyTools: () => true }),
+    /no matching call/,
+  );
 });

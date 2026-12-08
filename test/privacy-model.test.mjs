@@ -151,3 +151,122 @@ test("destroyed worker stdin fails detection cleanly without hanging", async t =
   childRef.stdin.destroy();
   await assert.rejects(model.find(["synthetic"]), { code: "ccdx_privacy_engine_unavailable" });
 });
+
+test("circuit breaker backs off exponentially on repeated crashes and resets on explicit load", async t => {
+  let clock = 10_000, spawns = 0, shouldCrash = true;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-backoff-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const model = createPrivacyModel({
+    home, env: {}, now: () => clock, retryBaseMs: 30_000, retryMaxMs: 90_000,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    spawnImpl: () => {
+      spawns++;
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stdin = new Writable({ write(bytes, _enc, done) { const req = JSON.parse(bytes); setImmediate(() => child.stdout.write(JSON.stringify({ id: req.id, found: req.texts.map(() => []) }) + "\n")); done(); } });
+      child.kill = () => {};
+      setImmediate(() => {
+        if (shouldCrash) child.emit("exit", 1);
+        else child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n");
+      });
+      return child;
+    },
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+
+  // First failure -> 30s cooldown.
+  await assert.rejects(model.find(["first"]), { code: "ccdx_privacy_engine_unavailable" });
+  assert.equal(spawns, 1);
+  assert.equal(model.snapshot().consecutive_failures, 1);
+  assert.equal(model.snapshot().retry_after_ms, 30_000);
+
+  // During cooldown, find() fails fast without spawning a new process.
+  clock += 10_000;
+  await assert.rejects(model.find(["during-cooldown"]), error => error.code === "ccdx_privacy_engine_unavailable" && error.retryAfter === 20);
+  assert.equal(spawns, 1);
+
+  // After 30s cooldown expires, second failure doubles backoff to 60s.
+  clock += 20_000;
+  await assert.rejects(model.find(["second-try"]), { code: "ccdx_privacy_engine_unavailable" });
+  assert.equal(spawns, 2);
+  assert.equal(model.snapshot().consecutive_failures, 2);
+  assert.equal(model.snapshot().retry_after_ms, 60_000);
+
+  // Third failure caps at retryMaxMs (90s).
+  clock += 60_000;
+  await assert.rejects(model.find(["third-try"]), { code: "ccdx_privacy_engine_unavailable" });
+  assert.equal(spawns, 3);
+  assert.equal(model.snapshot().retry_after_ms, 90_000);
+
+  // Explicit load() (e.g. user Retry) bypasses backoff and resets failure counter on ready.
+  shouldCrash = false;
+  await model.load();
+  assert.equal(spawns, 4);
+  assert.equal(model.snapshot().consecutive_failures, 0);
+  assert.equal(model.snapshot().retry_after_ms, 0);
+  assert.deepEqual(await model.find(["recovered"]), [[]]);
+});
+
+test("single-job timeout cancels cleanly without killing healthy sibling jobs, and only kills wedged workers past grace", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-isolate-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const jobs = [];
+  let child, spawns = 0, killed = 0;
+  const model = createPrivacyModel({
+    home, env: {}, jobTimeoutMs: 50, cancelGraceMs: 100,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    spawnImpl: () => {
+      spawns++;
+      child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stdin = new Writable({ write(bytes, _enc, done) { jobs.push(JSON.parse(bytes));done(); } });
+      child.kill = () => { killed++; };
+      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU", window_cache: true, cancel_between_windows: true }) + "\n"));
+      return child;
+    },
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+
+  await model.load();
+  const slow = model.find(["slow"]);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(20);
+  const healthy = model.find(["healthy"]);
+  await new Promise(setImmediate);
+  assert.equal(jobs.length, 2);
+
+  // Job 1 hits 50ms timeout -> sends cancel_id, worker stays alive, Job 2 completes normally.
+  t.mock.timers.tick(31);
+  await assert.rejects(slow, { code: "ccdx_privacy_check_timeout" });
+  assert.equal(killed, 0);
+  assert.ok(jobs.some(item => item.cancel_id === jobs[0].id));
+  child.stdout.write(JSON.stringify({ id: jobs[1].id, found: [[]] }) + "\n");
+  assert.deepEqual(await healthy, [[]]);
+
+  // Worker acknowledges cancellation within grace -> worker survives intact.
+  child.stdout.write(JSON.stringify({ id: jobs[0].id, complete: false, error: "cancelled" }) + "\n");
+  await new Promise(setImmediate);
+  assert.equal(killed, 0);
+  assert.equal(model.snapshot().pending_checks, 0);
+  assert.equal(model.snapshot().consecutive_failures, 0);
+  assert.equal(spawns, 1);
+
+  // Now simulate a truly wedged worker that never acknowledges cancel_id -> killed after cancelGraceMs.
+  const wedged = model.find(["wedged"]);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(51);
+  await assert.rejects(wedged, { code: "ccdx_privacy_check_timeout" });
+  assert.equal(killed, 0);
+  t.mock.timers.tick(101);
+  assert.equal(killed, 1);
+  assert.equal(model.snapshot().consecutive_failures, 1);
+});

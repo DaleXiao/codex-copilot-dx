@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { createPrivacyDetection } from "../src/privacy-detection.mjs";
 import { validatePrivacyFindings } from "../src/privacy-findings.mjs";
 import { privacyFailure } from "../src/privacy-model.mjs";
@@ -230,4 +233,148 @@ test("keepActiveAfterTimeout warms queued batches within a bounded grace window 
   calls[4].reject(privacyFailure("cancelled"));
   await waitFor(() => !detection.busy());
   assert.equal(calls.length, 5);
+});
+
+test("shortest foreground requests jump ahead of larger queued turns and always preempt background warming", async t => {
+  const calls = [];
+  const detection = createPrivacyDetection(
+    { find: (texts, options) => new Promise(resolve => calls.push({ texts, options, resolve })) },
+    { batchBytes: 20, maxConcurrent: 1 },
+  );
+  t.after(() => detection.close());
+
+  // Occupy the single concurrency slot with a timed-out warming turn that still has a second queued batch.
+  const timeout = new AbortController();
+  const warming = detection.find(["warm-batch-1-aaaaaaa", "warm-batch-2-bbbbbbb"], {
+    signal: timeout.signal,
+    keepActiveAfterTimeout: () => 30_000,
+  });
+  await waitFor(() => calls.length === 1);
+  timeout.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(warming, { code: "ccdx_privacy_check_timeout" });
+
+  // While warm-batch-1 is running, queue a large foreground turn and then a tiny foreground turn.
+  const largeFg = detection.find(["large-foreground-chunk-1", "large-foreground-chunk-2"]);
+  const tinyFg = detection.find(["tiny"]);
+
+  // Release warm-batch-1 -> tiny foreground MUST run before large foreground, and both before warm-batch-2!
+  calls[0].resolve([[]]);
+  await waitFor(() => calls.length === 2);
+  assert.deepEqual(calls[1].texts, ["tiny"]);
+  calls[1].resolve([[]]);
+  assert.deepEqual(await tinyFg, [[]]);
+
+  await waitFor(() => calls.length === 3);
+  assert.deepEqual(calls[2].texts, ["large-foreground-chunk-1"]);
+  calls[2].resolve([[]]);
+  await waitFor(() => calls.length === 4);
+  assert.deepEqual(calls[3].texts, ["large-foreground-chunk-2"]);
+  calls[3].resolve([[]]);
+  assert.deepEqual(await largeFg, [[], []]);
+
+  // Only after all foreground work drains does background warm-batch-2 resume.
+  await waitFor(() => calls.length === 5);
+  assert.deepEqual(calls[4].texts, ["warm-batch-2-bbbbbbb"]);
+  calls[4].resolve([[]]);
+  await waitFor(() => !detection.busy());
+});
+
+test("bounded background warming evicts oldest warming requests and trims oversized unsubmitted tails", async t => {
+  const calls = [];
+  const detection = createPrivacyDetection(
+    { find: (texts, options) => new Promise((resolve, reject) => calls.push({ texts, options, resolve, reject })) },
+    { batchBytes: 12, maxConcurrent: 1, maxWarmRequests: 2, maxWarmBytes: 30 },
+  );
+  t.after(() => detection.close());
+
+  // Request 1: submitted batch (12B) + 3 unsubmitted batches (12B each = 48B total > maxWarmBytes 30B)
+  // -> trims tail beyond 30B on timeout.
+  const t1 = new AbortController();
+  const r1 = detection.find(["req1-chunk01", "req1-chunk02", "req1-chunk03", "req1-chunk04"], {
+    signal: t1.signal,
+    keepActiveAfterTimeout: () => 30_000,
+  });
+  await waitFor(() => calls.length === 1);
+  t1.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(r1, { code: "ccdx_privacy_check_timeout" });
+  assert.ok(detection.snapshot().warm_bytes <= 30, `warm_bytes ${detection.snapshot().warm_bytes} should stay <= 30`);
+  assert.equal(detection.snapshot().skipped_texts, 2);
+
+  // Request 2 & Request 3 time out while req1-chunk01 still occupies the slot -> Request 1 is evicted.
+  const t2 = new AbortController();
+  const r2 = detection.find(["req2-chunk01"], { signal: t2.signal, keepActiveAfterTimeout: () => 30_000 });
+  t2.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(r2, { code: "ccdx_privacy_check_timeout" });
+
+  const t3 = new AbortController();
+  const r3 = detection.find(["req3-chunk01"], { signal: t3.signal, keepActiveAfterTimeout: () => 30_000 });
+  t3.abort(privacyFailure("check_timeout", "waiting"));
+  await assert.rejects(r3, { code: "ccdx_privacy_check_timeout" });
+
+  assert.ok(detection.snapshot().warm_requests <= 2);
+  assert.ok(detection.snapshot().warm_bytes <= 30);
+  assert.ok(detection.snapshot().evicted_warm_requests >= 1);
+  assert.equal(calls[0].options.workSignal.aborted, true);
+  calls[0].reject(privacyFailure("cancelled"));
+  await waitFor(() => calls.length === 2);
+  calls[1].resolve([[]]);
+  await waitFor(() => calls.length === 3);
+  calls[2].resolve([[]]);
+  await waitFor(() => !detection.busy());
+});
+
+test("hash-only disk cache persists spans across restarts without storing plaintext and rejects corrupt entries", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-disk-cache-"));
+  const cacheFile = path.join(dir, "cache-test.json");
+  t.after(async () => { await fs.rm(dir, { recursive: true, force: true }); });
+
+  const secretText = "Record alpha-beta-specimen about synthetic-secret-value";
+  const secretSpan = [{ start: 7, end: 26, label: "common_secret", score: 0.95 }];
+  let calls = 0;
+  const first = createPrivacyDetection(
+    { find: async texts => { calls++;return texts.map(() => secretSpan); } },
+    { cacheFile, cacheRevision: "rev-test-1", saveDebounceMs: 60_000 },
+  );
+  assert.deepEqual(await first.find([secretText]), [secretSpan]);
+  await first.flushDiskCache();
+  first.close();
+
+  const raw = await fs.readFile(cacheFile, "utf8");
+  assert.ok(!raw.includes("alpha-beta-specimen"), "disk cache must never contain raw text or values");
+  assert.ok(!raw.includes("synthetic-secret-value"));
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.model_revision, "rev-test-1");
+  assert.equal(parsed.entries.length, 1);
+
+  // Restart with a brand-new detection instance -> hits disk cache with zero model calls.
+  const second = createPrivacyDetection(
+    { find: async () => { calls++;throw new Error("should not run model on warm disk cache"); } },
+    { cacheFile, cacheRevision: "rev-test-1" },
+  );
+  t.after(() => second.close());
+  assert.deepEqual(await second.find([secretText]), [secretSpan]);
+  assert.equal(calls, 1);
+  assert.equal(second.snapshot().disk_cache_loaded, 1);
+  assert.equal(second.snapshot().cache_hits, 1);
+
+  // Mismatched revision ignores old disk cache cleanly.
+  const mismatched = createPrivacyDetection(
+    { find: async texts => { calls++;return texts.map(() => []); } },
+    { cacheFile, cacheRevision: "rev-test-2" },
+  );
+  t.after(() => mismatched.close());
+  assert.deepEqual(await mismatched.find([secretText]), [[]]);
+  assert.equal(calls, 2);
+
+  // Out-of-bounds span tampered on disk falls back to model instead of failing closed.
+  parsed.entries[0][1] = [[0, 9999, "email", 0.95]];
+  await fs.writeFile(cacheFile, JSON.stringify(parsed));
+  const recovered = createPrivacyDetection(
+    { find: async texts => { calls++;return texts.map(() => secretSpan); } },
+    { cacheFile, cacheRevision: "rev-test-1" },
+  );
+  t.after(() => recovered.close());
+  assert.deepEqual(await recovered.find([secretText]), [secretSpan]);
+  assert.equal(calls, 3);
 });

@@ -5,7 +5,7 @@ import { readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
-import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
+import { createPrivacyModel, privacyFailure, privacyPaths, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
@@ -16,7 +16,8 @@ export function createLocalPrivacy(options = {}) {
   const changes = createChangeSignal(), secret = randomBytes(32), responses = new WeakMap(), policies = new WeakMap();
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
   const rules = createPrivacyRuleCache();
-  const detection = createPrivacyDetection(model, options);
+  const cacheFile = options.cacheFile === false ? null : (options.cacheFile || path.join((model.paths || privacyPaths(options)).root, `cache-${PRIVACY_MODEL_REVISION.slice(0, 12)}.json`));
+  const detection = createPrivacyDetection(model, { ...options, cacheFile });
   const splitWindowsAntigravity = (options.env ?? process.env).CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   let generation = 0, pending = null, disposed = false, lastResponse = null;
   let keyLoaded = false, actionError = null, lastCheck = null;
@@ -97,7 +98,8 @@ export function createLocalPrivacy(options = {}) {
       const failure = deadline?.signal.aborted && !signal?.aborted ? privacyFailure("check_timeout", "waiting") : error;
       const elapsed = Math.round(performance.now() - start), cancelled = signal?.aborted === true;
       lastCheck = { state: cancelled ? "cancelled" : "failed", at: new Date().toISOString(), elapsed_ms: elapsed,
-        code: /^ccdx_privacy_[a-z_]+$/.test(failure?.code || "") ? failure.code : cancelled ? "ccdx_privacy_cancelled" : "ccdx_privacy_unavailable", continuing: !cancelled && failure?.retryAfter === 5, wait_budget_ms: budget };
+        code: /^ccdx_privacy_[a-z_]+$/.test(failure?.code || "") ? failure.code : cancelled ? "ccdx_privacy_cancelled" : "ccdx_privacy_unavailable",
+        continuing: !cancelled && ["ccdx_privacy_check_timeout", "ccdx_privacy_busy"].includes(failure?.code) && failure?.retryAfter === 5, wait_budget_ms: budget };
       markRequestObservation({ privacy_ms: elapsed, privacy_state: cancelled ? "cancelled" : "failed" });changes.changed();throw failure;
     } finally { clearTimeout(timer);textKeys?.clear(); }
     if (signal?.aborted) { session.release();throw signal.reason; }
@@ -134,7 +136,7 @@ export function createLocalPrivacy(options = {}) {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
     } else if (input.action === "disable" || input.action === "remove") {
       generation++;actionError = null;save({ privacy_enabled: false }, input.revision);detection.cancelQueued();model.stop();
-      if (input.action === "remove") await model.remove();
+      if (input.action === "remove") { await detection.clearCache({ removeDisk: true });await model.remove(); }
     } else if (input.action === "enable") {
       if (pending) return snapshot();
       const current = ++generation;
@@ -149,7 +151,13 @@ export function createLocalPrivacy(options = {}) {
     } else throw privacyFailure("action_invalid");
     changes.changed();return snapshot();
   }
-  function warm() { const current = generation;if (settings().enabled) void model.load().catch(error => { if (current !== generation || !settings().enabled) return;actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable";changes.changed(); }); }
+  function warm() {
+    const current = generation;
+    if (settings().enabled) {
+      detection.loadDiskCache();
+      void model.load().catch(error => { if (current !== generation || !settings().enabled) return;actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable";changes.changed(); });
+    }
+  }
   try { warm(); } catch { /* Invalid preferences remain visible and are never rewritten. */ }
   return { snapshot, action, prepare, subscribe: changes.subscribe, busy: () => Boolean(pending || detection.busy() || model.busy()),
     async prepareSession(body, context) {

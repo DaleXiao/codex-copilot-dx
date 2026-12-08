@@ -190,7 +190,7 @@ export function createPrivacyDetection(model, {
   function finish(entry, found, error) {
     if (entry.done) return;
     if (entry.wait) entry.wait.finishedAt = performance.now();
-    entry.done = true;entry.text = null;entry.batch = null;entry.plans.clear();
+    entry.done = true;entry.result = error ? null : found;entry.error = error || null;entry.text = null;entry.batch = null;entry.plans.clear();
     if (entry.warming) for (const request of entry.warming) {
       request.entries.delete(entry);
       if (!request.entries.size) clearWarming(request, false);
@@ -278,21 +278,46 @@ export function createPrivacyDetection(model, {
       if (!closed && turns.length) setImmediate(() => { for (let worker = running; worker < maxConcurrent && turns.length; worker++) void pump(); });
     }
   }
-  async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout, subscribeWarmCancel, splitLargeTexts = false } = {}) {
+  async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout, subscribeWarmCancel, splitLargeTexts = false, newestFirst = false, allowPartial = false, onPartial } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
+    const callerSignal = signal;
     ensureDiskCacheLoaded();
     let staged, waiters, assemblies;
-    const results = [];let newBytes = 0, waitingBytes = 0;
+    const results = [], slots = allowPartial ? [] : null;let newBytes = 0, waitingBytes = 0;
     const lookup = (text, key, known) => {
-      if (known !== undefined) return known;
+      if (known !== undefined) return { value: known, entry: null };
       staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
-        entry = Promise.withResolvers();Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
+        entry = Promise.withResolvers();entry.promise.catch(() => {});
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
-      waiters.add(entry);return entry.promise;
+      waiters.add(entry);return { value: entry.promise, entry };
+    };
+    const buildPartial = (reason, errorCode) => {
+      let checkedTexts = 0, fallbackTexts = 0;
+      const partial = slots.map(slot => {
+        if (slot.kind === "cached") { checkedTexts++;return slot.value; }
+        if (slot.kind === "entry") {
+          if (slot.entry.done && !slot.entry.error) { checkedTexts++;return copy(slot.entry.result); }
+          fallbackTexts++;return [];
+        }
+        let allDone = true;
+        const pieceFound = slot.items.map(item => {
+          if (item.kind === "cached") return item.value;
+          if (item.entry.done && !item.entry.error) return copy(item.entry.result);
+          allDone = false;return [];
+        });
+        const joined = joinFindings(slot.pieces, pieceFound);
+        if (allDone) { checkedTexts++;put(slot.key, joined); }
+        else fallbackTexts++;
+        return joined;
+      });
+      onPartial?.({ state: checkedTexts > 0 ? "partial" : "rules_only", reason, error_code: errorCode,
+        checked_texts: checkedTexts, fallback_texts: fallbackTexts, total_texts: texts.length });
+      return partial;
     };
     for (const text of texts) {
       const key = hash("sha256", text, "hex"), known = get(key, text);
@@ -300,26 +325,33 @@ export function createPrivacyDetection(model, {
       // A UTF-16 code unit encodes to at most three UTF-8 bytes.
       if (known === undefined && splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
         const assembledKey = "joined:" + key, complete = get(assembledKey, text);
-        if (complete !== undefined) { results.push(complete);continue; }
+        if (complete !== undefined) { results.push(complete);slots?.push({ kind: "cached", value: complete });continue; }
         const pieces = splitLargeText(text);
         if (pieces) {
-          const units = pieces.map(piece => {
+          const pieceLookups = pieces.map(piece => {
             const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
             return lookup(piece.text, pieceKey, get(pieceKey, piece.text));
           });
-          (assemblies ??= []).push({ key: assembledKey, index: results.length, pieces, units });
+          (assemblies ??= []).push({ key: assembledKey, index: results.length, pieces, units: pieceLookups.map(item => item.value) });
+          slots?.push({ kind: "assembly", key: assembledKey, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
           results.push(null);
           continue;
         }
       }
-      results.push(lookup(text, key, known));
+      const item = lookup(text, key, known);
+      results.push(item.value);
+      slots?.push(item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value });
     }
-    if (pendingBytes + newBytes > maxPendingBytes || flights.size + (staged?.size ?? 0) > maxPendingEntries) throw privacyFailure("busy");
+    if (pendingBytes + newBytes > maxPendingBytes || flights.size + (staged?.size ?? 0) > maxPendingEntries) {
+      if (allowPartial) return buildPartial("busy", "ccdx_privacy_busy");
+      throw privacyFailure("busy");
+    }
     if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
     if (assemblies) for (const { key, index, pieces, units } of assemblies) {
       const join = found => { const spans = joinFindings(pieces, found);put(key, spans);return spans; };
-      results[index] = waiters ? Promise.all(units).then(join) : join(units);
+      if (waiters) { const assembled = Promise.all(units).then(join);assembled.catch(() => {});results[index] = assembled; }
+      else results[index] = join(units);
     }
     if (!waiters) {
       if (signal) await Promise.resolve();
@@ -333,11 +365,22 @@ export function createPrivacyDetection(model, {
       if (onPlan) { entry.plans.add(onPlan);if (entry.nativePlan) onPlan(entry.nativePlan); }
       if (onWait && !entry.wait) entry.wait = { startedAt: entry.submitted ? startedAt : null, finishedAt: null };
     }
-    const work = Promise.all(results);
-    if (staged.size) { turns.push({ entries: [...staged.values()], at: 0 });void pump(); }
+    const work = Promise.all(results);work.catch(() => {});
+    if (staged.size) {
+      const entries = [...staged.values()];
+      if (newestFirst) entries.reverse();
+      turns.push({ entries, at: 0 });void pump();
+    }
     let listener;
     const aborted = new Promise((_, reject) => { listener = () => reject(signal.reason);if (signal?.aborted) listener();else signal?.addEventListener("abort", listener, { once: true }); });
+    aborted.catch(() => {});
     try { return await (signal ? Promise.race([work, aborted]) : work); }
+    catch (error) {
+      if (!allowPartial || closed || callerSignal?.aborted) throw error;
+      if (signal?.aborted) return buildPartial("timeout", "ccdx_privacy_check_timeout");
+      const code = /^ccdx_privacy_[a-z_]+$/.test(error?.code || "") ? error.code : "ccdx_privacy_unavailable";
+      return buildPartial("engine_error", code);
+    }
     finally {
       signal?.removeEventListener("abort", listener);
       const keepActive = !closed && keepActiveAfterTimeout && keepActiveAfterTimeout();

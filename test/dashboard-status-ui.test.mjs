@@ -337,3 +337,139 @@ test("non-timeout privacy failures and response-phase privacy errors localize cl
   assert.ok(contextPrivacy);
   assert.match(contextPrivacy.children[1].textContent, /error=ccdx_privacy_response_invalid \/ current_backend=DirectML \(GPU\)/);
 });
+
+test("recent request diagnostics report balanced partial and rules_only states with text counts", () => {
+  const nodes = new Map();
+  const createNode = () => ({ textContent: "", children: [], attributes: {}, hidden: false,
+    querySelectorAll() { return []; },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); } });
+  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
+  render({
+    local_privacy: { backend: "CPU", device: "CPU" },
+    stream_performance: {
+      recent_requests: [
+        {
+          at: "2026-12-08T06:00:00.000Z", request_id: "req-partial", model: "gemini-4-carbon",
+          application: "gemini_app", provider: "github", outcome: "completed", http_status: 200,
+          timings_ms: { finished: 15010 },
+          context: { privacy_state: "partial", privacy_ms: 15002, privacy_wait_budget_ms: 15000, privacy_checked_texts: 18, privacy_fallback_texts: 6, privacy_count: 3 },
+        },
+        {
+          at: "2026-12-08T06:01:00.000Z", request_id: "req-rules", model: "gemini-4-carbon",
+          application: "gemini_app", provider: "github", outcome: "completed", http_status: 200,
+          timings_ms: { finished: 120 },
+          context: { privacy_state: "rules_only", privacy_ms: 8, privacy_checked_texts: 0, privacy_fallback_texts: 10, privacy_count: 1, privacy_error: "ccdx_privacy_engine_unavailable" },
+        },
+      ],
+    },
+  });
+  const rows = nodes.get("context-body").children;
+  const details = rows.filter((_, index) => index % 2 === 1).map(row => row.children[0].children[0].children.find(pair => pair.children[0].textContent === "Local privacy").children[1].textContent);
+  assert.ok(details.includes("state=partial / elapsed_ms=15002 / budget_ms=15000 / checked_texts=18 / fallback_texts=6 / count=3 / current_backend=CPU"));
+  assert.ok(details.includes("state=rules_only / elapsed_ms=8 / checked_texts=0 / fallback_texts=10 / count=1 / error=ccdx_privacy_engine_unavailable / current_backend=CPU"));
+});
+
+test("privacy settings UI handles mode switching, strict-to-balanced confirmation, behind cooldown, and circuit breaker status", async () => {
+  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const makeNode = () => ({
+    textContent: "", value: "", checked: false, disabled: false, hidden: false, attributes: {},
+    listeners: {},
+    closest() { return null; },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    click() { for (const fn of this.listeners.click || []) fn(); },
+    trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  for (const id of [
+    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options", "privacy-preview-box",
+    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
+    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
+    "privacy-remove", "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
+    "privacy-dialog-balanced", "privacy-dialog-strict", "privacy-dialog-mode-hint",
+    "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview", "privacy-text",
+    "privacy-result", "privacy-preview-count", "refresh",
+  ]) nodes.set(id, makeNode());
+
+  const requests = [];
+  let serverState = {
+    enabled: true, personal: false, mode: "balanced", state: "ready", revision: "rev-1",
+    backend: "CPU", device: "CPU", behind_remaining_ms: 48_000, retry_after_ms: 0,
+    downloaded_bytes: 100, download_bytes: 100, pending_checks: 0,
+  };
+  const fetchImpl = async (_url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    requests.push(body);
+    if (body?.action === "mode") serverState = { ...serverState, mode: body.mode, revision: `rev-${requests.length}`, behind_remaining_ms: 0 };
+    if (body?.action === "enable") serverState = { ...serverState, enabled: true, mode: body.mode || serverState.mode, state: "ready", retry_after_ms: 0, revision: `rev-${requests.length}` };
+    return { ok: true, json: async () => serverState };
+  };
+  const timers = [];
+  const context = {
+    document: {
+      visibilityState: "visible",
+      getElementById: id => nodes.get(id) || null,
+      addEventListener() {},
+      dispatchEvent() {},
+    },
+    window: { addEventListener() {} },
+    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
+    AbortSignal,
+    fetch: fetchImpl,
+    ccdxLanguage: dashboardLanguage,
+    setTimeout: fn => { timers.push(fn);return timers.length; },
+    clearTimeout() {},
+  };
+  context.globalThis = context;
+  runInNewContext(privacyScript, context);
+  await new Promise(setImmediate);
+
+  // Behind window renders adaptive 2s fallback pill + alert.
+  assert.match(nodes.get("privacy-status").textContent, /2s rules fallback \(48s\)/);
+  assert.match(nodes.get("privacy-error").textContent, /temporarily capped at 2s/);
+  assert.equal(nodes.get("privacy-mode-balanced").getAttribute("aria-pressed"), "true");
+
+  // Balanced -> Strict applies immediately without confirmation bar.
+  nodes.get("privacy-mode-strict").click();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.at(-1), { action: "mode", revision: "rev-1", mode: "strict" });
+  assert.equal(nodes.get("privacy-mode-strict").getAttribute("aria-pressed"), "true");
+  assert.equal(nodes.get("privacy-mode-confirm").hidden, true);
+
+  // Strict -> Balanced reveals inline confirmation first; only applies after confirm click.
+  const countBefore = requests.length;
+  nodes.get("privacy-mode-balanced").click();
+  assert.equal(requests.length, countBefore);
+  assert.equal(nodes.get("privacy-mode-confirm").hidden, false);
+  nodes.get("privacy-mode-confirm-apply").click();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.at(-1), { action: "mode", revision: "rev-2", mode: "balanced" });
+  assert.equal(nodes.get("privacy-mode-confirm").hidden, true);
+
+  // Circuit breaker cooldown keeps mode options visible + shows cooldown pill + Retry button.
+  context.ccdxPrivacy.sync({ ...serverState, state: "error", retry_after_ms: 29_500, error: "ccdx_privacy_engine_unavailable" });
+  assert.equal(nodes.get("privacy-options").hidden, false);
+  assert.equal(nodes.get("privacy-preview-box").hidden, true);
+  assert.equal(nodes.get("privacy-retry").hidden, false);
+  assert.match(nodes.get("privacy-status").textContent, /Cooling down \(30s\)/);
+  assert.match(nodes.get("privacy-error").textContent, /Rules still protect keys and passwords/);
+
+  // Enable dialog lets user pick strict before confirming.
+  const enableRevision = serverState.revision;
+  context.ccdxPrivacy.sync({ ...serverState, enabled: false, state: "not_downloaded", mode: "balanced", retry_after_ms: 0, error: null });
+  nodes.get("privacy-enabled").checked = true;
+  nodes.get("privacy-enabled").trigger("change");
+  assert.equal(nodes.get("privacy-dialog").open, true);
+  nodes.get("privacy-dialog-strict").click();
+  nodes.get("privacy-dialog-confirm").click();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.at(-1), { action: "enable", revision: enableRevision, mode: "strict" });
+});

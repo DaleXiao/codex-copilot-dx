@@ -36,8 +36,18 @@ test("stale writers are refused, unknown fields cannot be reset, and a lost rese
   f.run("reset_preferences", { backup_id: id });const backup = fs.readFileSync(settingsBackupPath(f.options), "utf8");
   writeSettingsPreferences({ action: "reset_preferences", revision: original.revision, backup_id: id }, f.options);
   assert.equal(fs.readFileSync(settingsBackupPath(f.options), "utf8"), backup);
-  for (const values of [{ image_enabled: true }, { terminal_animation: "unknown" }, { auto_save_settings: "false" }]) assert.throws(() => f.run("preferences", { values }));
+  for (const values of [{ image_enabled: true }, { terminal_animation: "unknown" }, { auto_save_settings: "false" }, { privacy_mode: "invalid" }]) assert.throws(() => f.run("preferences", { values }));
   assert.equal(readUserSettings(f.options).image_enabled, false);
+});
+
+test("legacy preference backups without privacy_mode restore cleanly with balanced default", t => {
+  const f = fixture(t), id = randomUUID();
+  const legacyValues = { ...SETTINGS_DEFAULTS, terminal_color_theme: "pink" };
+  delete legacyValues.privacy_mode;
+  fs.writeFileSync(settingsBackupPath(f.options), JSON.stringify({ version: 1, id, created_at: new Date().toISOString(), values: legacyValues }));
+  assert.equal(settingsPreferencesSnapshot(f.options).backup.id, id);
+  f.run("restore_preferences", { backup_id: id });
+  assert.equal(readUserSettings(f.options).privacy_mode, "balanced");
 });
 test("unreadable configuration or backups never become a destructive reset", t => {
   const f = fixture(t), revision = settingsPreferencesSnapshot(f.options).revision;

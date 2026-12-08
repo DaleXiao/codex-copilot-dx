@@ -22,8 +22,8 @@ async function waitForJobs(jobs, count) {
   for (let attempt = 0; attempt < 30 && jobs.length < count; attempt++) await new Promise(setImmediate);
   assert.equal(jobs.length, count);
 }
-async function enable(f) {
-  await f.privacy.action({ action: "enable", revision: f.privacy.snapshot().revision });
+async function enable(f, mode) {
+  await f.privacy.action({ action: "enable", ...(mode ? { mode } : {}), revision: f.privacy.snapshot().revision });
   for (let i = 0; i < 40 && f.privacy.snapshot().action_pending; i++) await new Promise(resolve => setTimeout(resolve, 5));
 }
 test("protocol adapters can own a masking session and release its restoration map", async t => {
@@ -53,7 +53,7 @@ test("concurrent long-text checks keep rule-cache keys and restoration scoped to
   assert.equal(jobs.length, 2, "Hot histories keep the existing detection cache");
 });
 test("cold detection gets a bounded longer wait while exact hot history submits no new work", async t => {
-  const f = fixture(t);await enable(f);
+  const f = fixture(t);await enable(f, "strict");
   const input = Array.from({ length: 2200 }, (_, i) => "ordinary history line " + i + " with additional text 中文\n").join("");
   const metrics = createStreamPerformanceMetrics();
   const observe = async () => {
@@ -77,7 +77,7 @@ test("explicit detector wait budgets remain authoritative for isolated timeout a
 });
 
 test("production wait covers uncached texts between one native batch and the old 64 KiB cutoff", async t => {
-  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f);
+  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f,"strict");
   t.mock.timers.enable({apis:["setTimeout"]});
   const input=Array.from({length:480},(_,i)=>"line "+i+" contains ordinary sample text for an isolated history.\n").join("");
   assert.ok(Buffer.byteLength(input)>16*1024&&Buffer.byteLength(input)<64*1024);
@@ -92,7 +92,7 @@ test("Windows Antigravity returns a retryable privacy timeout and reuses its in-
   const f = fixture(t, {
     find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })),
   }, { platform: "win32" });
-  await enable(f);
+  await enable(f, "strict");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const body = { messages: [{ role: "user", content: "synthetic history\n".repeat(1200) }] };
   let dispatched = 0;
@@ -170,7 +170,7 @@ test("Windows Antigravity 45s timeout continues warming queued batches for the r
   const f = fixture(t, {
     find: (texts, options) => new Promise(resolve => jobs.push({ texts, options, resolve })),
   }, { platform: "win32", batchBytes: 1024, maxConcurrent: 1 });
-  await enable(f);
+  await enable(f, "strict");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const body = {
     messages: [
@@ -198,7 +198,7 @@ test("Windows Antigravity 45s timeout continues warming queued batches for the r
 });
 
 test("compact multi-window native plans extend the default budget while short checks retain 15 seconds", async t => {
-  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f);
+  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))});await enable(f,"strict");
   t.mock.timers.enable({apis:["setTimeout"]});
   const long=f.privacy.prepare({input:"compact model input"},{protocol:"responses"});await waitForJobs(jobs,1);
   jobs[0].options.onPlan({text_index:0,pending_windows:3,total_windows:4});
@@ -209,7 +209,7 @@ test("compact multi-window native plans extend the default budget while short ch
 });
 
 test("explicit wait limits cannot be overridden by native planning", async t => {
-  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))},{checkTimeoutMs:500});await enable(f);
+  const jobs=[];const f=fixture(t,{find:(texts,options)=>new Promise(resolve=>jobs.push({texts,options,resolve}))},{checkTimeoutMs:500});await enable(f,"strict");
   t.mock.timers.enable({apis:["setTimeout"]});
   const result=f.privacy.prepare({input:"compact input"},{protocol:"responses"});await waitForJobs(jobs,1);
   jobs[0].options.onPlan({text_index:0,pending_windows:20,total_windows:20});
@@ -292,7 +292,7 @@ test("a successful detector recovery clears a stale startup error without changi
   assert.equal(f.privacy.snapshot().error, undefined);assert.equal(f.privacy.snapshot().effective_enabled, true);
 });
 test("failed checks never invoke the provider and stale settings cannot be applied", async t => {
-  const f = fixture(t);await enable(f);f.fail(true);let calls = 0;
+  const f = fixture(t);await enable(f, "strict");f.fail(true);let calls = 0;
   const invoke = f.privacy.wrap(async () => { calls++; }, { protocol: "responses", client: "codex" });
   await assert.rejects(invoke({ input: "new text" }));assert.equal(calls, 0);
   await assert.rejects(f.privacy.action({ action: "disable", revision: "stale" }), { code: "ccdx_privacy_settings_changed" });
@@ -318,7 +318,7 @@ test("the final waiter leaves submitted work available to retries and the comple
 
 test("a slow check survives the request deadline and warms the next attempt without upstream disclosure", async t => {
   let calls = 0, upstream = 0, finish;
-  const f = fixture(t, { find: () => { calls++;return new Promise(resolve => { finish = resolve; }); } }, { checkTimeoutMs: 10 });await enable(f);
+  const f = fixture(t, { find: () => { calls++;return new Promise(resolve => { finish = resolve; }); } }, { checkTimeoutMs: 10 });await enable(f, "strict");
   const value = { input: "long synthetic history" }, invoke = f.privacy.wrap(async body => { upstream++;return body; }, { protocol: "responses" });
   const keepAlive = setTimeout(() => {}, 1000);t.after(() => clearTimeout(keepAlive));
   await assert.rejects(invoke(value), error => error.code === "ccdx_privacy_check_timeout" && error.retryAfter === 5 && /still running/.test(error.message));
@@ -328,7 +328,7 @@ test("a slow check survives the request deadline and warms the next attempt with
 
 test("invalid detector results never poison a text's cache and failures can recover", async t => {
   let calls = 0;
-  const f = fixture(t, { find: async texts => { calls++;return calls === 1 ? [[{ start: 0, end: 9999, label: "common_secret", score: .99 }]] : texts.map(() => null); } });await enable(f);
+  const f = fixture(t, { find: async texts => { calls++;return calls === 1 ? [[{ start: 0, end: 9999, label: "common_secret", score: .99 }]] : texts.map(() => null); } });await enable(f, "strict");
   const value = { input: "synthetic text" };
   await assert.rejects(f.privacy.prepare(value, { protocol: "responses" }), { code: "ccdx_privacy_engine_invalid" });
   assert.equal(await f.privacy.prepare(value, { protocol: "responses" }), value);assert.equal(calls, 2);
@@ -336,7 +336,7 @@ test("invalid detector results never poison a text's cache and failures can reco
 });
 
 test("cancelled histories retain completed batches and skip work that was not submitted", async t => {
-  const jobs = [], f = fixture(t, { find: texts => new Promise(resolve => { jobs.push({ texts, resolve }); }) }, { batchBytes: 16 });await enable(f);
+  const jobs = [], f = fixture(t, { find: texts => new Promise(resolve => { jobs.push({ texts, resolve }); }) }, { batchBytes: 16 });await enable(f, "strict");
   const value = { messages: ["first whole text", "second whole text", "third whole text"].map(content => ({ role: "user", content })) }, abort = new AbortController();
   const pending = f.privacy.prepare(value, { protocol: "messages", signal: abort.signal });await new Promise(setImmediate);assert.equal(jobs.length, 1);
   abort.abort(Error("cancelled"));await assert.rejects(pending, /cancelled/);
@@ -348,7 +348,7 @@ test("cancelled histories retain completed batches and skip work that was not su
 });
 
 test("one caller leaving does not discard an unsubmitted text still needed by another", async t => {
-  const jobs = [], f = fixture(t, { find: texts => new Promise(resolve => { jobs.push({ texts, resolve }); }) }, { batchBytes: 16 });await enable(f);
+  const jobs = [], f = fixture(t, { find: texts => new Promise(resolve => { jobs.push({ texts, resolve }); }) }, { batchBytes: 16 });await enable(f, "strict");
   const abort = new AbortController(), first = f.privacy.prepare({ messages: ["first whole text", "second whole text", "shared whole text"].map(content => ({ role: "user", content })) }, { protocol: "messages", signal: abort.signal });
   await new Promise(setImmediate);
   const second = f.privacy.prepare({ input: "shared whole text" }, { protocol: "responses" });
@@ -401,4 +401,112 @@ test("restoreToolValue restores masked tokens in kept keys and wrap marks the pr
   });
   assert.notEqual(maskedToken, secret);
   assert.deepEqual(restoredTool, { url: secret, name: `n ${secret}` });
+});
+
+test("balanced mode is default for new and legacy configs, degrades partial timeout to rules without 503, and tightens to 2s behind window", async t => {
+  let clock = 100_000;
+  const jobs = [];
+  const f = fixture(t, {
+    find: texts => new Promise(resolve => jobs.push({ texts, resolve })),
+  }, { batchBytes: 24, maxConcurrent: 1, now: () => clock, balancedWaitMs: 15_000, behindWaitMs: 2_000, behindDurationMs: 60_000 });
+  // Legacy config without privacy_mode defaults to balanced.
+  fs.writeFileSync(f.file, JSON.stringify({ privacy_enabled: true }));
+  assert.equal(f.privacy.snapshot().mode, "balanced");
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ruleToken = "ghp_" + "z".repeat(36);
+  const newestText = "Latest prompt mentions private-codename-alpha";
+  const body = {
+    messages: [
+      { role: "user", content: `Old history secret ${ruleToken}` },
+      { role: "user", content: newestText },
+    ],
+  };
+  const metrics = createStreamPerformanceMetrics();
+  const tracker1 = metrics.begin("responses", { requestId: "balanced-timeout-1" });
+  const req1 = runWithRequestContext({ streamPerformance: tracker1 }, () => f.privacy.prepareSession(body, { protocol: "messages", client: "gemini" }));
+
+  // Newest message is submitted first and AI-checked before the 15s budget expires.
+  await waitForJobs(jobs, 1);
+  assert.deepEqual(jobs[0].texts, [newestText]);
+  const spanStart = Buffer.byteLength("Latest prompt mentions ");
+  const spanEnd = spanStart + Buffer.byteLength("private-codename-alpha");
+  jobs[0].resolve([[{ start: spanStart, end: spanEnd, label: "common_secret", score: 0.95 }]]);
+  await waitForJobs(jobs, 2);
+
+  // 15s deadline expires while old history is still scanning -> returns 200 partial with BOTH AI finding and rule masking.
+  t.mock.timers.tick(15_001);
+  const session1 = await req1;
+  tracker1.finish({ statusCode: 200 });
+  assert.ok(!session1.body.messages[0].content.includes(ruleToken), "deterministic rules must still mask unread history");
+  assert.ok(!session1.body.messages[1].content.includes("private-codename-alpha"), "AI finding on newest message must be applied");
+  assert.equal(session1.restoreText(session1.body.messages[0].content), body.messages[0].content);
+  assert.equal(session1.restoreText(session1.body.messages[1].content), newestText);
+  session1.release();
+
+  const ctx1 = metrics.snapshot().recent_requests.at(-1).context;
+  assert.equal(ctx1.privacy_state, "partial");
+  assert.equal(ctx1.privacy_checked_texts, 1);
+  assert.equal(ctx1.privacy_fallback_texts, 1);
+  assert.equal(ctx1.privacy_wait_budget_ms, 15_000);
+  assert.equal(f.privacy.snapshot().behind_remaining_ms, 60_000);
+
+  // Background warming finishes old history -> next request reuses cache cleanly.
+  jobs[1].resolve([[]]);
+  for (let i = 0; i < 10 && f.privacy.snapshot().detection.pending_texts > 0; i++) await new Promise(setImmediate);
+
+  // New uncached request during the 60s behind window uses tightened 2s wait budget.
+  clock += 10_000;
+  const tracker2 = metrics.begin("responses", { requestId: "balanced-behind-2" });
+  const req2 = runWithRequestContext({ streamPerformance: tracker2 }, () => f.privacy.prepare({ messages: [{ role: "user", content: "Another slow uncached prompt" }] }, { protocol: "messages" }));
+  await waitForJobs(jobs, 3);
+  t.mock.timers.tick(2_001);
+  await req2;
+  tracker2.finish({ statusCode: 200 });
+  const ctx2 = metrics.snapshot().recent_requests.at(-1).context;
+  assert.equal(ctx2.privacy_state, "rules_only");
+  assert.equal(ctx2.privacy_wait_budget_ms, 2_000);
+  jobs[2].resolve([[]]);
+
+  // After 60s expires, normal 15s wait budget is restored.
+  clock += 65_000;
+  assert.equal(f.privacy.snapshot().behind_remaining_ms, 0);
+  const tracker3 = metrics.begin("responses", { requestId: "balanced-recovered-3" });
+  const req3 = runWithRequestContext({ streamPerformance: tracker3 }, () => f.privacy.prepare({ messages: [{ role: "user", content: "Fresh post-cooldown prompt" }] }, { protocol: "messages" }));
+  await waitForJobs(jobs, 4);
+  jobs[3].resolve([[]]);
+  await req3;
+  tracker3.finish({ statusCode: 200 });
+  assert.equal(metrics.snapshot().recent_requests.at(-1).context.privacy_wait_budget_ms, 15_000);
+  assert.equal(metrics.snapshot().recent_requests.at(-1).context.privacy_state, "checked");
+});
+
+test("balanced mode falls back to rules_only during engine crash/cooldown while strict mode fails closed, and mode actions persist cleanly", async t => {
+  const f = fixture(t, {
+    find: async () => { throw Object.assign(new Error("cooling down"), { code: "ccdx_privacy_engine_unavailable", retryAfter: 30 }); },
+  });
+  await enable(f);
+  assert.equal(f.privacy.snapshot().mode, "balanced");
+
+  const token = "ghp_" + "m".repeat(36);
+  const metrics = createStreamPerformanceMetrics();
+  const tracker = metrics.begin("responses", { requestId: "balanced-cooldown" });
+  const session = await runWithRequestContext({ streamPerformance: tracker }, () => f.privacy.prepareSession({ input: `key ${token}` }, { protocol: "responses" }));
+  tracker.finish({ statusCode: 200 });
+  assert.ok(!session.body.input.includes(token), "rules must mask tokens even while AI engine is in cooldown");
+  assert.equal(session.restoreText(session.body.input), `key ${token}`);
+  session.release();
+  const ctx = metrics.snapshot().recent_requests.at(-1).context;
+  assert.equal(ctx.privacy_state, "rules_only");
+  assert.equal(ctx.privacy_error, "ccdx_privacy_engine_unavailable");
+
+  // Preview ("try") still fails closed when the detector fails.
+  await assert.rejects(f.privacy.action({ action: "try", text: "sample" }), { code: "ccdx_privacy_engine_unavailable" });
+
+  // Switch to strict via action("mode") -> persisted and fails closed.
+  await assert.rejects(f.privacy.action({ action: "mode", mode: "invalid", revision: f.privacy.snapshot().revision }), { code: "ccdx_privacy_action_invalid" });
+  await f.privacy.action({ action: "mode", mode: "strict", revision: f.privacy.snapshot().revision });
+  assert.equal(f.privacy.snapshot().mode, "strict");
+  assert.equal(readUserSettings(f.options).privacy_mode, "strict");
+  await assert.rejects(f.privacy.prepare({ input: `key ${token}` }, { protocol: "responses" }), { code: "ccdx_privacy_engine_unavailable" });
 });

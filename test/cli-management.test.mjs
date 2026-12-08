@@ -156,6 +156,9 @@ test("privacy commands and the existing running preference alias use the WebUI p
   await f.run(["config", "set", "privacy_enabled", "true", "--yes"]);
   assert.deepEqual(f.calls.filter(call => call.body).map(call => call.body), [{ action: "enable", revision: "privacy-revision" }]);
   assert.equal(readUserSettings({ home, env: {} }).privacy_enabled, undefined);
+  f.calls.length = 0;
+  await f.run(["config", "set", "privacy_mode", "strict", "--yes"]);
+  assert.deepEqual(f.calls.filter(call => call.body).map(call => call.body), [{ action: "mode", mode: "strict", revision: "privacy-revision" }]);
   f.calls.length = 0;await f.run(["config", "privacy", "remove", "--preview"]);assert.equal(f.calls.length, 0);
 });
 test("canonical routes and deep help share one public grammar", () => {

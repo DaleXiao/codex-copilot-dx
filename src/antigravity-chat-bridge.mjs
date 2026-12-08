@@ -131,7 +131,23 @@ function reservedToolResultIds(contents, messageIndex, partIndex, name) {
   return reserved;
 }
 
-export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = ["none","minimal","low","medium","high","xhigh","max"], verifyTools, allowsUnansweredTool } = {}) {
+const DEFAULT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS = 2048;
+const GEMINI4_MODEL = /^gemini-4(?:-|$)/i;
+
+// Gemini 4 models default to high thinking that counts against max_completion_tokens;
+// when a small output budget is requested without an explicit thinking level (or on a
+// background fallback turn), use "low" effort if supported so thinking does not consume
+// the entire output allowance and return an empty finish_reason="length" reply.
+export function gemini4SmallOutputEffort(model, maxTokens, { effort, explicitThinking = false, background = false, reasoningEfforts = DEFAULT_REASONING_EFFORTS } = {}) {
+  if (typeof model !== "string" || !GEMINI4_MODEL.test(model)) return effort;
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS) return effort;
+  if (explicitThinking || !Array.isArray(reasoningEfforts) || !reasoningEfforts.includes("low")) return effort;
+  if (!effort || background) return "low";
+  return effort;
+}
+
+export function antigravityToChat(request, { model, effort, stream = true, reasoningEfforts = DEFAULT_REASONING_EFFORTS, verifyTools, allowsUnansweredTool, background = false } = {}) {
   if (!object(request) || !Array.isArray(request.contents) || typeof model !== "string" || !model)
     throw invalid("Invalid Gemini generation request");
   if (Object.keys(request).some(key => !["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "labels", "sessionId"].includes(key))
@@ -250,7 +266,11 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     throw invalid("Unsupported Gemini reasoning configuration");
   // A CCDX model alias advertises the Copilot effort selected in the App.
   // Its explicit effort takes precedence over Google's internal token budget.
-  const level = effort || generation.thinkingConfig?.thinkingLevel?.toLowerCase();
+  const explicitThinking = typeof generation.thinkingConfig?.thinkingLevel === "string" && generation.thinkingConfig.thinkingLevel.length > 0;
+  const level = gemini4SmallOutputEffort(model, maxTokens, {
+    effort: effort || generation.thinkingConfig?.thinkingLevel?.toLowerCase(),
+    explicitThinking, background, reasoningEfforts,
+  });
   if (level && !reasoningEfforts.includes(level)) throw invalid("Unsupported Gemini reasoning level");
   const chat = { model, messages, stream,
     ...(stream ? { stream_options: { include_usage: true } } : {}),

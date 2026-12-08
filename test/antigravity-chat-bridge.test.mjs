@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, parseAntigravityJSON } from "../src/antigravity-chat-bridge.mjs";
+import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, gemini4SmallOutputEffort, parseAntigravityJSON } from "../src/antigravity-chat-bridge.mjs";
 import { createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
 import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
 
@@ -404,4 +404,18 @@ test("schemaForChat supports boolean sub-schemas, array types, tuple items, null
   assert.deepEqual(richParams.properties.either, { anyOf: [true, { type: "string" }, { type: "null" }] });
   assert.deepEqual(richParams.properties.refField, { description: "ref", anyOf: [{ $ref: "#/$defs/Item" }, { type: "null" }] });
   assert.deepEqual(richParams.properties.dep.dependencies, { a: ["b"], b: { type: "object", properties: { c: { type: "boolean" } } } });
+});
+
+test("Gemini 4 small output budgets use low effort when unspecified or on background fallback without overriding explicit agent choices", () => {
+  const small = { contents: [{ role: "user", parts: [{ text: "Title this chat" }] }], generationConfig: { maxOutputTokens: 256 } };
+  assert.equal(antigravityToChat(small, { model: "gemini-4-carbon" }).chat.reasoning_effort, "low");
+  assert.equal(antigravityToChat(small, { model: "gemini-4-carbon", effort: "high" }).chat.reasoning_effort, "high");
+  assert.equal(antigravityToChat(small, { model: "gemini-4-neon", effort: "high", background: true }).chat.reasoning_effort, "low");
+  assert.equal(antigravityToChat(small, { model: "gemini-4-neon", effort: "high", background: true, reasoningEfforts: ["high", "xhigh"] }).chat.reasoning_effort, "high");
+  assert.equal(antigravityToChat({ ...small, generationConfig: { maxOutputTokens: 256, thinkingConfig: { thinkingLevel: "HIGH" } } }, { model: "gemini-4-carbon", background: true }).chat.reasoning_effort, "high");
+  assert.equal(antigravityToChat({ ...small, generationConfig: { maxOutputTokens: 4096 } }, { model: "gemini-4-carbon" }).chat.reasoning_effort, undefined);
+  assert.equal(antigravityToChat(small, { model: "gemini-3.1-pro" }).chat.reasoning_effort, undefined);
+  assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 0, { reasoningEfforts: ["low", "high"] }), undefined);
+  assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 2048, { reasoningEfforts: ["low", "high"] }), "low");
+  assert.equal(gemini4SmallOutputEffort("gemini-4-carbon", 2049, { reasoningEfforts: ["low", "high"] }), undefined);
 });

@@ -248,9 +248,7 @@ function modelSpanFits(text, start, end, label) {
 function cloneExactJSON(value) {
   if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
   if (Array.isArray(value)) return value.map(cloneExactJSON);
-  const out = {};
-  for (const key of Object.keys(value)) out[key] = cloneExactJSON(value[key]);
-  return out;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneExactJSON(item)]));
 }
 
 // Convert UTF-8 byte offsets from a JS-encoded UTF-8 buffer into UTF-16 code unit
@@ -284,7 +282,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   const scanEnd=measure&&performance.now();
   const found=texts.length?await find(texts,{signal,onPlan}):[];
   const detectionEnd=measure&&performance.now(),values=new Map(seedMappings),kinds={},total={count:0,bytes:0};
-  const tokenCache = new Map();
+  let tokenCache;
   if (!Array.isArray(found) || found.length !== texts.length) throw privacyFailure("engine_invalid");
   for (let i = 0; i < items.length; i++) {
     const item = items[i], spans = rules(item.text, personal);
@@ -324,7 +322,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     for (const span of merged) {
       const value = item.text.slice(span.start, span.end);
       if (!value || wholeTokenPattern.test(value)) continue;
-      let token = tokenCache.get(value);
+      let token = (tokenCache ??= new Map()).get(value);
       if (token === undefined) {
         token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
         tokenCache.set(value, token);
@@ -341,7 +339,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       field.parent[field.key]=output+item.text.slice(end);
     }
   }
-  tokenCache.clear();
+  tokenCache?.clear();
   if(target)for(const item of target.nested){
     const ordinary = JSON.stringify(item.value), original = item.parent[item.key];
     item.parent[item.key] = ordinary !== original && possibleLossyNumber.test(original)
@@ -361,6 +359,10 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     });
     return changed ? replaced : text;
   };
+  function setRestoredField(out, key, value) {
+    if (key === "__proto__") Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+    else out[key] = value;
+  }
   function restoreValue(value, inToolData, observe) {
     if (typeof value === "string") return restoreText(value, observe);
     if (Array.isArray(value)) {
@@ -384,9 +386,9 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       else next = restoreValue(item, inToolData || key === "input" && TOOL_USE_BLOCK_TYPES.has(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe);
       if (next !== item && !out) {
         out = {};
-        for (let j = 0; j < i; j++) out[keys[j]] = value[keys[j]];
+        for (let j = 0; j < i; j++) setRestoredField(out, keys[j], value[keys[j]]);
       }
-      if (out) out[key] = next;
+      if (out) setRestoredField(out, key, next);
     }
     return out || value;
   }

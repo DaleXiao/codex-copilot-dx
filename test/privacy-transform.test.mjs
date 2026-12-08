@@ -37,6 +37,18 @@ test("ordinary text and supported tool inputs remain scannable alongside existin
   assert.equal(blocks[2].input.image, media);
   assert.deepEqual(session.restoreValue(session.body.messages), input.messages);
 });
+
+test("restored tool objects preserve special JSON keys as own data properties", async () => {
+  const session = await maskPrivacyRequest(body(key), options);
+  const masked = session.body.messages[0].content;
+  const input = JSON.parse('{"__proto__":{"fixture":true},"value":"' + masked + '"}');
+  const restored = session.restoreToolValue(input);
+  assert.equal(Object.getPrototypeOf(restored), Object.prototype);
+  assert.equal(Object.hasOwn(restored, "__proto__"), true);
+  assert.deepEqual(restored["__proto__"], { fixture: true });
+  assert.equal(restored.value, key);
+  session.release();
+});
 test("privacy masking preserves precise numeric literals in Responses function arguments", async () => {
   const numbers = '"id":9007199254740993,"negative":-9007199254740993,"decimal":0.123456789012345678901,"large":1e400,"small":1e-400,"zero":-0';
   const credential = 'a"b\\c\n中文';

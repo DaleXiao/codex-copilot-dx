@@ -1,5 +1,6 @@
 import { servicePreferences } from "./user-settings.mjs";
 import { ensureCodexConfig } from "./config.mjs";
+import { retireLegacyImages } from "./image-retirement.mjs";
 import { ensureCodexThreadCompression } from "./codex-thread-compression.mjs";
 import { runInBackground } from "./startup.mjs";
 import { createPredictionState } from "./native-prediction-state.mjs";
@@ -52,17 +53,29 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     operation = Promise.resolve().then(task).finally(() => { operation = null;operationName = null; });
     return operation;
   }
+  function retireImages() {
+    try {
+      const retired = retireLegacyImages({ adapterPort: port, adapterHost: host });
+      if (retired.preserved) warning("User-modified legacy image files were preserved; review them manually. The old image service is retired.");
+    } catch { warning("Legacy image cleanup was incomplete; review the old image files before the next CCDX start. The old image service is retired."); }
+  }
   return {
     async imageHostLaunch(options = {}) {
       try { return await (await import("./codex-image-host-launch.mjs")).prepareImageHostLaunch({ host, port, ...options }); }
       catch (error) { warning(error.message);return null; }
     },
+    retireImages,
     async configure({ initialModels } = {}) {
+      try {
+        const { retirePredictionIntegration } = await import("./prediction-retirement.mjs");
+        retirePredictionIntegration();
+      } catch { /* Legacy cleanup is optional; never interrupt or clutter core startup. */ }
       try {
         const result = ensureCodexConfig(port, { host, initialModels, ...(configLog ? { log: configLog } : {}) });
         codexSetup = { setup: result.coreSetup, checked_at: new Date().toISOString() };
       } catch (error) { codexSetup = { setup: "configuration_unavailable", checked_at: new Date().toISOString() };throw error; }
-      return { imageEnabled: servicePreferences().image_enabled, compressionSetup: runInBackground(ensureCodexThreadCompression) };
+      retireImages();
+      return { imageEnabled: servicePreferences().image_enabled, imageMcpSkipped: false, compressionSetup: runInBackground(ensureCodexThreadCompression) };
     },
     start({ autoSetup = true } = {}) { return serialize("start", async () => {
       try {

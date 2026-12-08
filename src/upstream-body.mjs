@@ -1,5 +1,6 @@
 import { httpError } from "./http-errors.mjs";
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader, cancelSourceResponse, hasSourceReader } from "./source-response.mjs";
+import { abortError as responseAbortError } from "./async-signal.mjs";
 
 export const MAX_UPSTREAM_ERROR_BODY_BYTES = 1024 * 1024;
 export const MAX_UPSTREAM_MODEL_CATALOG_BYTES = 8 * 1024 * 1024;
@@ -33,13 +34,6 @@ function unreadableUpstreamBody(label) {
 
 async function cancelResponseBody(response) {
   try { await cancelSourceResponse(response); } catch {}
-}
-
-function responseAbortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
 }
 
 export function readResponseChunk(reader, signal) {

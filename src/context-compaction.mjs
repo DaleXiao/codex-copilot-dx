@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { planContextCompaction, compactionItems, compactionMessage, replaceCompactionItems } from "./context-compaction-plan.mjs";
+import { planContextCompaction, compactionItems, compactionMessage } from "./context-compaction-plan.mjs";
 import { CCDX_COMPACTION_PREFIX, CCDX_NATIVE_COMPACTION_PREFIX, sealContextCompaction, openContextCompaction, sealNativeCompaction, openNativeCompaction } from "./context-compaction-seal.mjs";
 import { readSafeUpstreamReason } from "./safe-upstream-error.mjs";
 import { currentRequestContext, runWithRequestContext } from "./request-context.mjs";

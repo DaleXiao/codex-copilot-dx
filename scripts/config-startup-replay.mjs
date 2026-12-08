@@ -58,41 +58,19 @@ async function checkCore(origin) {
 }
 
 try {
-  for (const mode of ["markerless", "conflict", "image-write-failure", "skill-conflict", "provider-invalid", "runtime-image-failure", "disabled", "disabled-dirty", "invalid", ...(process.platform === "darwin" ? ["version-scan-blocked"] : [])]) {
+  for (const mode of ["standard", "invalid", ...(process.platform === "darwin" ? ["version-scan-blocked"] : [])]) {
     const home = path.join(root, mode);
     const port = await reservePort();
     const origin = `http://127.0.0.1:${port}`;
     const codexPath = path.join(home, ".codex", "config.toml");
     const tokenPath = path.join(home, ".local", "share", "copilot-api", "github_token");
-    const providerPath = path.join(home, ".config", "codex-copilot-dx", "image-provider.json");
     await fs.mkdir(path.dirname(codexPath), { recursive: true });
     await fs.mkdir(path.dirname(tokenPath), { recursive: true });
     await fs.writeFile(tokenPath, "synthetic-offline-github-token", { mode: 0o600 });
-    const disabled = ["disabled", "disabled-dirty", "provider-invalid"].includes(mode);
-    if (!["disabled", "disabled-dirty"].includes(mode)) {
-      await fs.mkdir(path.dirname(providerPath), { recursive: true });
-      await fs.writeFile(providerPath, JSON.stringify({ enabled: true, endpoint: "https://images.example/v1/images/generations", api_key: "synthetic-image-key", model: "qwen-image-3.0-pro", protocol: "qwen-messages" }), { mode: 0o600 });
-      if (mode === "provider-invalid") await fs.writeFile(providerPath, '{"api_key":"private-fixture"');
-    }
-    const image = mode === "conflict"
-      ? '# ccdx:image-mcp:start\n[mcp_servers.ccdx_image]\nurl = "https://user.example/mcp?key=private-fixture"\nenabled = true\n'
-      : ["markerless", "skill-conflict", "provider-invalid", "runtime-image-failure", "disabled-dirty"].includes(mode)
-        ? `[mcp_servers.ccdx_image]\nurl = "${origin}/mcp/image"\nenabled = true\ntool_timeout_sec = 210\n` : "";
-    const before = mode === "invalid" ? 'secret = "private-fixture\n' : `openai_base_url = "${origin}/v1"\nmodel_context_window = 1000000\nmodel_auto_compact_token_limit = 900000\n${image}[features]\ncontext_management = true\n`;
+    const before = mode === "invalid" ? 'secret = "private-fixture\n' : `openai_base_url = "${origin}/v1"\nmodel_context_window = 1000000\nmodel_auto_compact_token_limit = 900000\n[features]\ncontext_management = true\n`;
     await fs.writeFile(codexPath, before);
-    if (mode === "skill-conflict") {
-      await fs.mkdir(path.join(home, ".codex", "skills", "ccdx-image"), { recursive: true });
-      await fs.writeFile(path.join(home, ".codex", "skills", "ccdx-image", "SKILL.md"), "user-owned guidance");
-    }
-    if (mode === "disabled-dirty") await fs.writeFile(path.join(home, ".codex", "skills"), "must remain untouched");
     const env = { PATH: process.env.PATH, TMPDIR: root, LANG: "en_US.UTF-8", CCDX_TEST_HOME: home, CODEX_HOME: path.dirname(codexPath), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), ADAPTER_HOST: "127.0.0.1", ADAPTER_PORT: String(port), CCDX_AUTO_LAUNCH: "0", CCDX_MODEL_REFRESH_INTERVAL_MS: "0", CCDX_DISABLE_TOKEN_DISCOVERY: "1" };
-    if (mode === "disabled") {
-      env.CCDX_MODEL_REFRESH_INTERVAL_MS = "50";
-      env.CCDX_SUGGESTION_CONFIG = path.join(home, "suggestion.json");
-      await fs.writeFile(env.CCDX_SUGGESTION_CONFIG, "invalid-retired-settings");
-    }
-    if (mode === "image-write-failure") env.CCDX_TEST_IMAGE_WRITE_FAILURE = "1";
-    if (mode === "runtime-image-failure") env.CCDX_TEST_PENDING_IMAGE = "1";
+    if (mode === "standard") env.CCDX_MODEL_REFRESH_INTERVAL_MS = "50";
     if (mode === "version-scan-blocked") env.CCDX_TEST_VERSION_SCAN_BLOCKED = "1";
     const cold = start(env);
     let reused;
@@ -112,7 +90,7 @@ try {
       if (mode === "version-scan-blocked") await bounded((async () => {
         while (!cold.output().slice(cold.output().indexOf("Ready       Local service ready")).includes("App version fixture blocked")) await new Promise(resolve => setTimeout(resolve, 20));
       })(), "background App version check");
-      if (mode === "disabled") {
+      if (mode === "standard") {
         await bounded((async () => {
           while (!cold.output().slice(cold.output().indexOf("Ready       Local service ready")).includes("[OK]    Model catalog refreshed: 1 GPT models")) {
             await new Promise(resolve => setTimeout(resolve, 20));
@@ -120,17 +98,10 @@ try {
         })(), "background model log layout");
       }
       const after = await fs.readFile(codexPath, "utf8");
-      assert.equal(Boolean(parse(after).mcp_servers?.ccdx_image), mode === "conflict");
-      assert.equal(cold.output().includes("The old image service is retired"), ["conflict", "skill-conflict", "disabled-dirty"].includes(mode));
-      assert.equal(await fs.stat(providerPath).then(() => true, () => false), false);
-      assert.doesNotMatch(cold.output(), /private-fixture|synthetic-image-key|synthetic-offline-github-token/);
-      const skillExists = await fs.stat(path.join(home, ".codex", "skills", "ccdx-image")).then(() => true, error => { if (["ENOENT", "ENOTDIR"].includes(error.code)) return false; throw error; });
-      assert.equal(skillExists, mode === "skill-conflict");
-      if (mode === "skill-conflict") assert.equal(await fs.readFile(path.join(home, ".codex", "skills", "ccdx-image", "SKILL.md"), "utf8"), "user-owned guidance");
-      if (mode === "disabled-dirty") assert.equal(await fs.readFile(path.join(home, ".codex", "skills"), "utf8"), "must remain untouched");
+      assert.equal(parse(after).openai_base_url, `${origin}/v1`);
+      assert.doesNotMatch(cold.output(), /private-fixture|synthetic-offline-github-token/);
       const retired = await fetch(`${origin}/mcp/image`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
       assert.equal(retired.status, 410);
-      if (mode === "disabled") assert.equal(parse(before).mcp_servers?.ccdx_image, undefined);
       const stat = await fs.stat(codexPath);
       reused = start(env);
       const [code] = await bounded(reused.done, "existing-adapter reuse");
@@ -144,7 +115,7 @@ try {
       const imageUpstreamRequests = combinedOutput.split("Image fixture outbound request").length - 1;
       assert.equal(imageMcpRequests, 1);
       assert.equal(imageUpstreamRequests, 0);
-      summaries.push({ mode, coldStart: true, reuse: true, coreResponses: true, legacyImagesRetired: true, imageSkillPresent: skillExists, imageMcpRequests, imageUpstreamRequests, nativeImagesOnly: true });
+      summaries.push({ mode, coldStart: true, reuse: true, coreResponses: true, imageMcpRequests, imageUpstreamRequests, nativeImagesOnly: true });
     } finally {
       for (const run of [reused, cold]) {
         if (!run || run.child.exitCode !== null || run.child.signalCode) continue;

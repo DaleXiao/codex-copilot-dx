@@ -6,6 +6,7 @@ import { status } from "./status.mjs";
 import { debugLog } from "./log.mjs";
 import { createCopilotClientRuntime } from "./copilot-client.mjs";
 import { discardBoundedResponseBody } from "./http-transport.mjs";
+import { abortError, isAbortError, sleep } from "./async-signal.mjs";
 
 export {
   optimizeImageDataUrl,
@@ -93,38 +94,6 @@ function upstreamTarget(url) {
 
 function upstreamErrorCode(err) {
   return err?.cause?.code || err?.code || "";
-}
-
-function isAbortError(err, signal) {
-  return signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR";
-}
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const err = new Error("The operation was aborted");
-  err.name = "AbortError";
-  return err;
-}
-
-function sleep(ms, { signal } = {}) {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  return new Promise((resolve, reject) => {
-    let timer;
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(abortError(signal));
-    };
-    timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    if (!signal) return;
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function requestMethod(init = {}) {

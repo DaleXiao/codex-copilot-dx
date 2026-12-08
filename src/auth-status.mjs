@@ -4,19 +4,12 @@ import { AUTH_PROFILE_CODEX, readAuthProfileCredentials } from "./auth-profile.m
 import { buildHeaders, FALLBACK_VSCODE_VERSION, parseApiBase } from "./copilot.mjs";
 import { MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedResponseText } from "./http-transport.mjs";
 import { profileRouting } from "./profile-routing.mjs";
-import { awaitWithSignal } from "./auth-device-flow.mjs";
+import { abortError, awaitWithSignal } from "./auth-device-flow.mjs";
 
 const DEFAULT_COPILOT_CATALOG_TIMEOUT_MS = 30 * 1000;
 
 function responseDetail(value) {
   return String(value || "").replace(/\s+/g, " ").trim().slice(0, 240);
-}
-
-function abortError(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const error = new Error("Cancelled");
-  error.name = "AbortError";
-  return error;
 }
 
 function catalogModels(payload) {

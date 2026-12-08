@@ -3,6 +3,15 @@ import { createHash } from "node:crypto";
 export const MAX_OPAQUE_LENGTH = 1024 * 1024;
 const MAX_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_AGE_MS = 60 * 60 * 1000;
+const GEMINI4_OPAQUE_MODEL = /^(?:ccdx-copilot-)?gemini-4(?:-|$)/i;
+
+// Within one Copilot account and conversation, Gemini 4 family models share
+// compatible encrypted reasoning_opaque tokens; other families require exact match.
+export function compatibleOpaqueReasoningModel(storedModel, targetModel) {
+  if (typeof storedModel !== "string" || !storedModel || typeof targetModel !== "string" || !targetModel) return false;
+  if (storedModel === targetModel) return true;
+  return GEMINI4_OPAQUE_MODEL.test(storedModel) && GEMINI4_OPAQUE_MODEL.test(targetModel);
+}
 
 function toolPayload({ name, args }) {
   if (typeof name !== "string" || !name || !args || typeof args !== "object" || Array.isArray(args)) return null;
@@ -120,7 +129,7 @@ export function createAntigravityOpaqueReasoning({ now = Date.now } = {}) {
         const key = keyFor(scope, ids);
         const entry = entries.get(key);
         if (!entry?.value) continue;
-        if (entry.model && body.model && entry.model !== body.model) continue;
+        if (entry.model && body.model && !compatibleOpaqueReasoningModel(entry.model, body.model)) continue;
         if (entry.expires <= time) { remove(key);continue; }
         messages ||= body.messages.slice();
         messages[index] = { ...message, reasoning_opaque: entry.value };

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
-import { durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
+import { compatibleOpaqueReasoningModel, durableToolIds, durableToolPayloads, durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { canonicalAntigravityJSON as canonical, copilotGatewayHistory, hasAntigravityToolHistory, omitLegacyAntigravityTools,
   restoreSettledToolGroups, restoreSubmittedToolIds } from "./antigravity-history.mjs";
@@ -756,11 +756,11 @@ export function createAntigravityContinuation(store) {
     function reasoningMatchesModel(db, proof) {
       if (!proof?.value) return false;
       if (!upstreamModel) return true;
-      if (proof.model) return proof.model === upstreamModel;
+      if (proof.model) return compatibleOpaqueReasoningModel(proof.model, upstreamModel);
       const marker = db.get("wire-model", "model")?.value;
-      if (marker?.upstreamModel) return marker.upstreamModel === upstreamModel;
-      if (marker?.id) return !model || marker.id === model;
-      return !previousModel || !model || previousModel === model;
+      if (marker?.upstreamModel) return compatibleOpaqueReasoningModel(marker.upstreamModel, upstreamModel);
+      if (marker?.id) return !model || compatibleOpaqueReasoningModel(marker.id, model);
+      return !previousModel || !model || compatibleOpaqueReasoningModel(previousModel, model);
     }
     function verifyTools(parts, verifiedBatch = false) {
       if (inspected.has(parts)) return inspected.get(parts);

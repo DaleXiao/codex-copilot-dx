@@ -6,6 +6,25 @@ import { deploymentModelId } from "./model-capabilities.mjs";
 export async function runAppCommand({ path, ids, flags, output, request, readStatus, ask, print, confirm,
   choose, connection, requireManagement, save, getClient, clientBody, readFile }) {
   const action = path.at(-1);
+  if (path[1] === "antigravity" && action === "recover") {
+    const id = flags.id?.toLowerCase();
+    if (id && !/^(?:[a-f0-9]{8}|[a-f0-9]{64})$/.test(id)) throw new Error("Enter the 8-character recovery code or the full recovery ID.");
+    const state = await request({ path: "gemini?scope=summary" });
+    if (state.continuation_unavailable) throw new Error("CCDX could not read the Antigravity conversation records. Start a new conversation to continue.");
+    const rows = state.recoveries || [];
+    if (!id) return print(rows.filter(row => row.state !== "tool" || row.interrupted !== false || Date.now() - (row.waiting_since ?? row.at) >= 90_000)
+      .map(({ id: ticket, state, at }) => ({ code: ticket.slice(0, 8), id: ticket, state, time: new Date(at).toISOString() })),
+      [["code", "Recovery code"], ["state", "State"], ["time", "Time"]]);
+    const matching = rows.filter(row => row.id.startsWith(id));
+    if (matching.length !== 1) throw new Error(matching.length ? "Recovery code is ambiguous. List the full IDs with --format json." : "Recovery code is no longer available.");
+    const [row] = matching;
+    if (flags.preview) return print({ id: row.id, state: row.state, performed: false });
+    if (row.state !== "ready") {
+      await confirm("Continue from confirmed progress in this Antigravity conversation?");
+      await request({ path: "gemini", body: { action: "recover", recovery_id: row.id, confirmed: true } });
+    }
+    return print({ code: row.id.slice(0, 8), state: "ready", next: "Send a new message in the original Antigravity conversation." });
+  }
   if(path[1]==="antigravity"&&(action==="gateway-open"||action==="open"&&flags.standalone)){
     if(flags.protocol!==undefined&&!['genai','openai'].includes(flags.protocol))throw new Error("Choose genai or openai for the gateway protocol.");
     const body={action:action==="gateway-open"?action:"standalone-open",...(flags.protocol?{wire_protocol:flags.protocol}:{})};

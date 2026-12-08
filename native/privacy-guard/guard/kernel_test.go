@@ -8,6 +8,21 @@ import (
 	"testing"
 )
 
+func TestWorkspaceReleaseClearsBeyondCurrentSliceLength(t *testing.T) {
+	ws := &inferWorkspace{}
+	long := ws.f32(0, &ws.qkv, 8)
+	for i := range long {
+		long[i] = 1
+	}
+	ws.f32(0, &ws.qkv, 2)
+	releaseWorkspace(ws)
+	for i, v := range long {
+		if v != 0 {
+			t.Fatalf("workspace retained value at index %d", i)
+		}
+	}
+}
+
 func TestRegisteredInt8KernelsMatchScalarReference(t *testing.T) {
 	if len(int8Kernels) == 0 {
 		t.Skip("no architecture-specific int8 kernels registered")

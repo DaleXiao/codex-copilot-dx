@@ -1249,7 +1249,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
       if(waitingToolRecovery||error.code==="ccdx_antigravity_continuation_outcome_unknown"&&continued?.waitingRecoveryCode)
         try{continued?.markToolRecoveryNeeded?.();}catch{/* Keep existing waiting turn if storage is unavailable. */}
       const recoveryCode=continued?.recoveryCode?.()||waitingToolRecovery;
-      if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode+": open CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress, then send a new message in the original conversation.";
+      if(recoveryCode)error.message+=". CCDX recovery "+recoveryCode+": run ccdx app antigravity recover --id "+recoveryCode+", then send a new message in the original conversation.";
       if(res.headersSent&&!res.writableEnded&&!res.destroyed){
         // The standalone App can treat a normally ended HTTP 200 response
         // as success even when its last SSE event reports a failure.

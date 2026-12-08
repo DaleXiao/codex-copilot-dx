@@ -37,6 +37,25 @@ test("Antigravity lists models once while model files retain base-ID and effort-
   assert.deepEqual(f.calls.at(-1),{path:"gemini",body:{action:"models",models:variants.map(v=>v.id),default_model:variants[1].id}});
 });
 
+test("Antigravity recovery lists codes and requires unique selection before writing", async () => {
+  const f = fixture(), first = "12345678" + "a".repeat(56), second = "12345678" + "b".repeat(56);
+  const rows = [{ id: first, state: "upstream", at: 10 }, { id: second, state: "tool", at: Date.now(), interrupted: false }];
+  f.options.request = async input => {
+    f.calls.push(input);
+    return { recoveries: rows };
+  };
+  const args = ["app", "antigravity", "recover", "--format", "json"];
+  const listed = JSON.parse(await f.run(args));
+  assert.deepEqual(listed.map(({code,id})=>({code,id})), [{ code: "12345678", id: first }]);
+  await assert.rejects(f.run([...args, "--id", "12345678", "--yes"]), /ambiguous/);
+  assert.equal(JSON.parse(await f.run([...args, "--id", first, "--preview"])).performed, false);
+  assert.ok(f.calls.every(call => !call.body));
+  rows.pop();
+  const result = JSON.parse(await f.run([...args, "--id", "12345678", "--yes"]));
+  assert.equal(result.state, "ready");
+  assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "recover", recovery_id: first, confirmed: true } });
+});
+
 const graph = () => ({ source: "connections", management_version: 1,
   providers: [{ id: "github", name: "GitHub Copilot", enabled: true, builtin: true }, { id: "m365", name: "Microsoft 365", enabled: true, builtin: true },
     { id: "api_work", name: "Work API", enabled: false, builtin: false, base_url: "https://example.test/v1", endpoints: { responses: "https://example.test/v1/responses", messages: "https://example.test/v1/messages" }, models: [], auth_header: "bearer", key_saved: true }],

@@ -6,7 +6,14 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
-import { createPrivacyModel, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
+import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
+
+test("new native component target stays on the previous release for Intel Macs", () => {
+  assert.equal(privacyPaths({ platform: "darwin", arch: "x64" }).release, "1.3.13");
+  for (const [platform, arch] of [["darwin", "arm64"], ["win32", "x64"], ["win32", "arm64"]]) {
+    assert.equal(privacyPaths({ platform, arch }).release, PRIVACY_COMPONENT_RELEASE);
+  }
+});
 
 const sha = value => createHash("sha256").update(value).digest("hex");
 async function fixture(t, { legacy = false, offline = false, release = legacy ? "1.3.6" : PRIVACY_COMPONENT_RELEASE, holdDownload = false, windowSupport = false, planSupport = false, cpuBatchSupport = false } = {}) {

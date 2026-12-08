@@ -54,8 +54,8 @@ func releaseWorkspace(ws *inferWorkspace) {
 }
 
 func clearPrefix[T any](buf []T, n int) {
-	if n > len(buf) {
-		n = len(buf)
+	if n > cap(buf) {
+		n = cap(buf)
 	}
 	if n > 0 {
 		clear(buf[:n])
@@ -64,6 +64,7 @@ func clearPrefix[T any](buf []T, n int) {
 
 func ensureSlice[T any](buf *[]T, n int) []T {
 	if cap(*buf) < n {
+		clear((*buf)[:cap(*buf)])
 		*buf = make([]T, n)
 	}
 	*buf = (*buf)[:n]

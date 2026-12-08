@@ -19,9 +19,10 @@ const previousGenerationFailure = attempt => Object.assign(continuationError("pr
   "Copilot reported a generation failure for this request. Send a new message to continue from confirmed history."),
   { reconnectRequestId: attempt.value.requestId });
 const needsUserAction = message => Object.assign(continuationError("outcome_unknown", message), { noRetry: true });
-const unresolved = id => needsUserAction("CCDX has an unfinished turn. Open CCDX WebUI → Antigravity → Interrupted conversations"
-  + (id ? " and choose Continue from confirmed progress for recovery code " + id.slice(0, 8) : "")
-  + ". Then send a new message in the original conversation.");
+const recoveryCommand = id => "ccdx app antigravity recover --id " + id.slice(0, 8);
+const unresolved = id => needsUserAction(id
+  ? "CCDX has an unfinished turn. Run " + recoveryCommand(id) + ", then send a new message in the original Antigravity conversation."
+  : "CCDX has an unfinished turn. Send a new message in the original Antigravity conversation.");
 const newMessageRequired = () => needsUserAction("The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.");
 const stillRunning = () => continuationError("outcome_unknown", "The previous turn is still running. Wait for it to finish or stop it in Antigravity, then send a new message.");
 const historyUnverified = () => continuationError("history_unverified", "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.");
@@ -115,8 +116,7 @@ const userDigest = item => isAntigravityUserInput(item) ? itemDigest(item) : nul
 const isLegacyRecoveryAttempt = (attempt, migration) => Boolean(attempt &&
   (attempt.value.legacyRecovery === true || migration && migration.confirmationGuard !== true));
 const legacyRecoveryPending = id => continuationError("legacy_recovery_pending",
-  "The old conversation recovery was interrupted. In CCDX WebUI → Antigravity → Interrupted conversations, select Continue from confirmed progress for recovery code "
-  + id.slice(0, 8) + ". Then send a new message in the original conversation.");
+  "The old conversation recovery was interrupted. Run " + recoveryCommand(id) + ", then send a new message in the original Antigravity conversation.");
 
 const checkpointMarker = /<!--ccdx-pending:([a-f0-9]{32})-->/g;
 const checkpointMarkerStart = "<!--ccdx-pending:";

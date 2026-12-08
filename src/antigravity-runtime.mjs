@@ -365,7 +365,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(!["status","summary","refresh","models","save-models","sync-models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover"].includes(operation))throw httpError("Unknown Gemini operation",400);
     if(input.recovery_id!==undefined&&operation!=="recover")throw httpError("Recovery requires the recover operation",400);
     if(operation==="recover"){
-      if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Choose Continue from confirmed progress next to the recovery code in the CCDX WebUI",400);
+      if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Provide one full recovery ID and confirm recovery",400);
       const legacyOnly=gateway?.active()!==true;
       const owners=recoveryOwners(settings(),access().providers.github,legacyOnly);
       if(!owners.length)throw httpError("Antigravity recovery is unavailable",409);

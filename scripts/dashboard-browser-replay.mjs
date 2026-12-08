@@ -1434,27 +1434,7 @@ try {
         if(language==="zh"&&theme==="dark"&&width===1280){
           await refreshAntigravityStatus();
           await page.waitForFunction(()=>document.querySelectorAll('#gemini-models tr').length===2&&!document.getElementById('gemini-enabled').disabled);
-          const recoveryId = "a".repeat(64), recoveryUrl = "**/_ccdx/ui/gemini";
-          const interrupted = { id: recoveryId, at: Date.now(), state: "tool" };
-          await page.route(recoveryUrl, async route => {
-            const op = route.request();
-            if (op.method() === "GET") {
-              const status = await route.fetch();
-              return route.fulfill({ json: { ...await status.json(), recoveries: [interrupted] } });
-            }
-            if (op.postDataJSON()?.action !== "recover") return route.continue();
-            assert.deepEqual(op.postDataJSON(), { action: "recover", recovery_id: recoveryId, confirmed: true });
-            return route.fulfill({ json: { ...await page.evaluate(() => globalThis.ccdxAntigravity.state), recoveries: [{ ...interrupted, state: "ready" }] } });
-          });
-          await refreshAntigravityStatus();
-          assert.match(await page.locator("#gemini-recovery-list").innerText(),/缺少工具结果.*aaaaaaaa/);
-          assert.match(await page.locator("#gemini-recovery-note").innerText(),/回到原会话发一条新消息/);
-          await page.locator("#gemini-recovery-list button").click();
-          await page.waitForFunction(()=>document.activeElement?.id==="gemini-recovery-note");
-          assert.match(await page.locator("#gemini-recovery-note").innerText(),/回到 Antigravity 原会话/);
-          assert.equal(await page.locator("#gemini-recovery-list button").count(),0,"Recovery needs one action");
-          await page.unroute(recoveryUrl);
-          await refreshAntigravityStatus();
+          assert.equal(await page.locator("#gemini-recovery").count(), 0);
         }
         const argonDefault=page.locator('#gemini-models tr').filter({hasText:'Gemini 4 Argon'}).locator('td:last-child button');
         await argonDefault.click();assert.equal(await argonDefault.getAttribute('aria-pressed'),'true');

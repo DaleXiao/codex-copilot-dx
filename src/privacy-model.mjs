@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { createNpmReleaseFetch, releaseBytes, releaseChecksum, RELEASE_BASE, stableVersion } from "./release-install.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.3.13";
+export const PRIVACY_COMPONENT_RELEASE = "1.6.7";
 export const PRIVACY_COMPONENT_ABI = 1;
 export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx", bytes: 330781, sha256: "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a" },
@@ -35,8 +35,9 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 export function privacyPaths({ home = os.homedir(), env = process.env, platform = process.platform, arch = process.arch } = {}) {
   const root = path.join(env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache")), "codex-copilot-dx", "privacy");
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
-  const components = path.join(root, "components"), component = path.join(components, PRIVACY_COMPONENT_RELEASE);
-  return { root, components, model: path.join(root, PRIVACY_MODEL_REVISION), name, runner: path.join(component, name), receipt: path.join(component, name + ".json"), legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json") };
+  const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
+  const components = path.join(root, "components"), component = path.join(components, release);
+  return { root, components, release, model: path.join(root, PRIVACY_MODEL_REVISION), name, runner: path.join(component, name), receipt: path.join(component, name + ".json"), legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json") };
 }
 async function downloader(env) {
   const names = [env.npm_execpath];
@@ -82,11 +83,11 @@ export function createPrivacyModel(options = {}) {
   };
   const compareVersions = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number);return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
   function candidates(current = false) {
-    const result = [[paths.runner, paths.receipt, PRIVACY_COMPONENT_RELEASE]];
+    const result = [[paths.runner, paths.receipt, paths.release]];
     if (current) return result;
     try {
       const versions = fsSync.readdirSync(paths.components, { withFileTypes: true }).filter(entry => (entry.isDirectory() || entry.isSymbolicLink())
-        && stableVersion(entry.name) === entry.name && compareVersions(entry.name, PRIVACY_COMPONENT_RELEASE) < 0)
+        && stableVersion(entry.name) === entry.name && compareVersions(entry.name, paths.release) < 0)
         .map(entry => entry.name).sort((a, b) => compareVersions(b, a)).slice(0, 16);
       for (const version of versions) { const runner = path.join(paths.components, version, paths.name);result.push([runner, runner + ".json", version]); }
     } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -120,7 +121,7 @@ export function createPrivacyModel(options = {}) {
       const fetchImpl = options.fetchImpl || await downloader(env);
       await fs.mkdir(paths.model, { recursive: true, mode: 0o700 });
       await fs.mkdir(path.dirname(paths.runner), { recursive: true, mode: 0o700 });
-      const base = `${RELEASE_BASE}/v${PRIVACY_COMPONENT_RELEASE}`;
+      const base = `${RELEASE_BASE}/v${paths.release}`;
       const sums = await releaseBytes(`${base}/SHA256SUMS`, { fetchImpl, maxBytes: 65536, signal });
       const expected = releaseChecksum(sums, paths.name);
       const runner = await releaseBytes(`${base}/${paths.name}`, { fetchImpl, maxBytes: 16 * 1024 * 1024, signal });
@@ -128,7 +129,7 @@ export function createPrivacyModel(options = {}) {
       const tempRunner = paths.runner + "." + randomUUID();
       try { await fs.writeFile(tempRunner, runner, { mode: 0o700, flag: "wx" });await fs.rename(tempRunner, paths.runner); }
       finally { await fs.rm(tempRunner, { force: true }); }
-      await fs.writeFile(paths.receipt, JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, abi: PRIVACY_COMPONENT_ABI,
+      await fs.writeFile(paths.receipt, JSON.stringify({ release: paths.release, abi: PRIVACY_COMPONENT_ABI,
         model_revision: PRIVACY_MODEL_REVISION, sha256: expected }) + "\n", { mode: 0o600 });
       for (const file of modelFiles) {
         const target = path.join(paths.model, file.name);
@@ -167,7 +168,7 @@ export function createPrivacyModel(options = {}) {
     set({ state: stopped ? "installed" : "error", error: stopped ? null : "ccdx_privacy_engine_unavailable" });
   }
   function load({ bypassBackoff = true } = {}) {
-    if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== PRIVACY_COMPONENT_RELEASE && state.component_update === "staged") stop();
+    if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
     stopped = false;
     if (bypassBackoff) resetBackoff();
     if (ready) return ready;
@@ -179,7 +180,7 @@ export function createPrivacyModel(options = {}) {
       if (!await installed()) { set({ state: "not_downloaded" });throw privacyFailure("not_downloaded"); }
       if (stopped) throw privacyFailure("cancelled");
       set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
-        ...(componentRelease === PRIVACY_COMPONENT_RELEASE ? { component_update: null, component_update_error: null } : {}) });
+        ...(componentRelease === paths.release ? { component_update: null, component_update_error: null } : {}) });
       return new Promise((resolve, reject) => {
       const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
       let current;
@@ -197,7 +198,7 @@ export function createPrivacyModel(options = {}) {
           const part = line.slice(0, end);line = line.slice(end + 1);
           try {
             const value = JSON.parse(part);
-            if (value.ready === true) { clearTimeout(timer);resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== PRIVACY_COMPONENT_RELEASE && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
+            if (value.ready === true) { clearTimeout(timer);resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== paths.release && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
             else if (jobs.has(value.id)) {
               const job = jobs.get(value.id);
               if (value.phase === "plan") {
@@ -302,7 +303,7 @@ export function createPrivacyModel(options = {}) {
         state = { ...state, state: cached ? "installed" : "not_downloaded" };
       } catch { state = { ...state, state: "not_downloaded" }; }
     }
-    return { ...state, component_release: componentRelease, target_component_release: PRIVACY_COMPONENT_RELEASE,
+    return { ...state, component_release: componentRelease, target_component_release: paths.release,
       pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
       consecutive_failures: consecutiveFailures, retry_after_ms: retryAt > now() ? retryAt - now() : 0 };
   }

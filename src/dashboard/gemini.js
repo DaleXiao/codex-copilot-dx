@@ -3,7 +3,6 @@
   let busy=false,state=null,draft=null,defaultDraft,timeoutDraft,streamIdleTimeoutDraft,nativeDraft,notice=null,pendingAction=null;
   let sharedApplication=null,sharedPending=false,savedTimer,showSaved=false;
   let reading, renderedSources, renderedCatalog, modelRows=[], lastFieldFocus;
-  let recoveryKey;
   const words=(id,key)=>language.set(el(id),key);
   const clear=id=>{el(id).removeAttribute('data-i18n');el(id).removeAttribute('data-i18n-args');el(id).textContent='';el(id).title=''};
   const controls=['gemini-enabled','gemini-open','gemini-save','gemini-cancel','gemini-sync','gemini-use-app-default'];
@@ -41,39 +40,9 @@
     }
     return [...groups.values()];
   };
-  function renderRecovery(){
-    const now=Date.now();
-    const rows=(state.recoveries||[]).filter(row=>row.state!=='tool'||row.interrupted!==false||now-(row.waiting_since??row.at)>=90_000), unavailable=state.continuation_unavailable===true;
-    el('gemini-recovery').hidden=!rows.length&&!unavailable;
-    const ready=rows.some(row=>row.state==='ready'), note=el('gemini-recovery-note');
-    note.hidden=!rows.length&&!unavailable;
-    if(!note.hidden)words('gemini-recovery-note',unavailable?'gemini_recovery_storage':ready?'gemini_recovery_ready':'gemini_recovery_help');
-    const key=JSON.stringify([rows,document.documentElement.lang,busy,sharedPending]);
-    if(key!==recoveryKey){
-      recoveryKey=key;
-      el('gemini-recovery-list').replaceChildren(...rows.map(row=>{
-        const line=document.createElement('div'), label=document.createElement('span');
-        line.className='connection-row';
-        const status=language.format(row.state==='ready'?'gemini_recovery_ready':row.state==='tool'?(row.interrupted===false?'gemini_recovery_tool_waiting':'gemini_recovery_tool'):'gemini_recovery_upstream');
-        label.textContent=[status,row.id.slice(0,8),new Date(row.at).toLocaleString(document.documentElement.lang)].join(' · ');
-        line.append(label);
-        if(row.state!=='ready'){
-          const button=document.createElement('button');button.type='button';
-          language.set(button,'gemini_recovery_continue');button.disabled=busy||sharedPending;
-          button.addEventListener('click',async()=>{
-            const updated=await load('recover',{recovery_id:row.id,confirmed:true});
-            if(location.hash==='#gemini'&&updated?.recoveries?.some(entry=>entry.id===row.id&&entry.state==='ready'))note.focus();
-          });
-          line.append(button);
-        }
-        return line;
-      }));
-    }
-  }
   function render(){
     for(const id of controls)el(id).disabled=busy||sharedPending||!state;
     if(!state)return;
-    renderRecovery();
     if(sharedApplication&&(sharedApplication.inspection||0)>=(state.application?.inspection||0))state.app={...state.app,status:sharedApplication.status,version:sharedApplication.version||state.app.version};
     if(!busy)el('gemini-enabled').checked=state.enabled;
     const timeout=el('gemini-copilot-timeout'),limit=state.copilot_timeout;
@@ -201,7 +170,7 @@
         clear('gemini-note');
       }
       return state;
-    }catch(error){if(!controller.signal.aborted){if(!report)throw error;notice=action==='recover'?'gemini_recovery_failed':action==='sync-models'?'gemini_sync_failed':'gemini_operation_failed';words('gemini-note',notice);el('gemini-note').title=error.message;}}
+    }catch(error){if(!controller.signal.aborted){if(!report)throw error;notice=action==='sync-models'?'gemini_sync_failed':'gemini_operation_failed';words('gemini-note',notice);el('gemini-note').title=error.message;}}
     finally{
       if(!controller.signal.aborted){
         if(reading?.controller===controller)reading=null;

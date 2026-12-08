@@ -16,15 +16,19 @@ export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "tokenizer.json", bytes: 1502881, sha256: "0cf3b235ef125658015a6c8026a5fe6f28088bf825101a990ec18a10200feef4" },
 ]);
 export const PRIVACY_DOWNLOAD_BYTES = PRIVACY_MODEL_FILES.reduce((n, file) => n + file.bytes, 0);
-export function privacyFailure(code, phase = "check") {
+export function privacyFailure(code, phase = "check", extra = {}) {
   const message = phase === "response" ? "Local privacy response restoration failed. The response was stopped; review Settings."
     : phase === "waiting" ? "Local privacy detection is still running. Nothing was sent; retry shortly to reuse its results."
+    : phase === "held_back" ? "Local privacy detector is cooling down after recent failures. Nothing was sent; retry shortly or check Settings."
     : code === "busy" ? "Local privacy detection is busy. Nothing was sent; retry shortly."
     : code === "engine_invalid" ? "The local privacy detector returned an invalid result. Nothing was sent; retry or check Settings."
     : code === "check_timeout" ? "The local privacy detector reached its processing deadline. Nothing was sent; check Settings."
     : "Local privacy check could not finish. Nothing was sent; review Settings.";
+  const retryAfter = Number.isInteger(extra.retryAfter) && extra.retryAfter > 0
+    ? extra.retryAfter
+    : (phase === "waiting" || code === "busy" ? 5 : undefined);
   return Object.assign(new Error(message), { code: `ccdx_privacy_${code}`, statusCode: 503, origin: "privacy",
-    ...(phase === "waiting" || code === "busy" ? { retryAfter: 5 } : {}),
+    ...(retryAfter !== undefined ? { retryAfter } : {}),
     jsonBody: { error: { type: "api_error", code: `ccdx_privacy_${code}`, message } } });
 }
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -53,11 +57,29 @@ async function downloader(env) {
 export function createPrivacyModel(options = {}) {
   const env = options.env || process.env, paths = privacyPaths(options), changed = options.changed || (() => {});
   const modelFiles = options.modelFiles || PRIVACY_MODEL_FILES;
+  const now = options.now || Date.now;
+  const retryBaseMs = Number.isSafeInteger(options.retryBaseMs) && options.retryBaseMs >= 0 ? options.retryBaseMs : 30_000;
+  const retryMaxMs = Number.isSafeInteger(options.retryMaxMs) && options.retryMaxMs >= retryBaseMs ? options.retryMaxMs : Math.max(retryBaseMs, 600_000);
+  const jobTimeoutMs = Number.isSafeInteger(options.jobTimeoutMs) && options.jobTimeoutMs > 0 ? options.jobTimeoutMs : 300_000;
+  const cancelGraceMs = Number.isSafeInteger(options.cancelGraceMs) && options.cancelGraceMs > 0 ? options.cancelGraceMs : 5_000;
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
   let child, serial = 0, ready = null, install = null, downloadAbort, line = "", stopped = false;
+  let consecutiveFailures = 0, retryAt = 0;
   let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, error: null };
   const jobs = new Map();
   const set = next => { state = { ...state, ...next };changed(); };
+  const resetBackoff = () => { consecutiveFailures = 0;retryAt = 0; };
+  const recordFailure = () => {
+    if (stopped || retryBaseMs === 0) return;
+    consecutiveFailures++;
+    retryAt = now() + Math.min(retryMaxMs, retryBaseMs * (2 ** Math.min(10, consecutiveFailures - 1)));
+  };
+  const heldBackError = () => {
+    if (!retryAt) return null;
+    const remaining = retryAt - now();
+    if (remaining <= 0) return null;
+    return privacyFailure("engine_unavailable", "held_back", { retryAfter: Math.max(1, Math.ceil(remaining / 1000)) });
+  };
   const compareVersions = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number);return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
   function candidates(current = false) {
     const result = [[paths.runner, paths.receipt, PRIVACY_COMPONENT_RELEASE]];
@@ -131,15 +153,27 @@ export function createPrivacyModel(options = {}) {
       .finally(() => { install = null;downloadAbort = null; });
     return install;
   }
-  function fail() {
+  function fail({ record = true } = {}) {
+    const failedUnexpectedly = !stopped && record;
     child?.kill();child = null;ready = null;line = "";
-    for (const job of jobs.values()) { clearTimeout(job.timer);job.reject(privacyFailure("engine_unavailable")); }
-    jobs.clear();set({ state: stopped ? "installed" : "error", error: stopped ? null : "ccdx_privacy_engine_unavailable" });
+    for (const job of jobs.values()) {
+      clearTimeout(job.timer);
+      clearTimeout(job.graceTimer);
+      job.reject(privacyFailure("engine_unavailable"));
+    }
+    jobs.clear();
+    if (failedUnexpectedly) recordFailure();
+    set({ state: stopped ? "installed" : "error", error: stopped ? null : "ccdx_privacy_engine_unavailable" });
   }
-  function load() {
+  function load({ bypassBackoff = true } = {}) {
     if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== PRIVACY_COMPONENT_RELEASE && state.component_update === "staged") stop();
     stopped = false;
     if (ready) return ready;
+    if (bypassBackoff) resetBackoff();
+    else {
+      const blocked = heldBackError();
+      if (blocked) return Promise.reject(blocked);
+    }
     ready = (async () => {
       if (!await installed()) { set({ state: "not_downloaded" });throw privacyFailure("not_downloaded"); }
       if (stopped) throw privacyFailure("cancelled");
@@ -157,7 +191,7 @@ export function createPrivacyModel(options = {}) {
           const part = line.slice(0, end);line = line.slice(end + 1);
           try {
             const value = JSON.parse(part);
-            if (value.ready === true) { clearTimeout(timer);set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== PRIVACY_COMPONENT_RELEASE && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
+            if (value.ready === true) { clearTimeout(timer);resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== PRIVACY_COMPONENT_RELEASE && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
             else if (jobs.has(value.id)) {
               const job = jobs.get(value.id);
               if (value.phase === "plan") {
@@ -167,7 +201,7 @@ export function createPrivacyModel(options = {}) {
                 try { job.onPlan?.({ text_index: value.text_index, pending_windows: value.pending_windows, total_windows: value.total_windows }); } catch { /* Planning observations do not own native completion. */ }
                 continue;
               }
-              jobs.delete(value.id);clearTimeout(job.timer);
+              jobs.delete(value.id);clearTimeout(job.timer);clearTimeout(job.graceTimer);
               if (value.window_work && typeof value.window_work === "object") {
                 const work = Object.fromEntries(["evaluated", "hits", "shared", "total", "cpu_batch_groups", "cpu_batch_windows"].filter(key => Number.isSafeInteger(value.window_work[key]) && value.window_work[key] >= 0).map(key => [key, value.window_work[key]]));
                 set({ last_window_work: work, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null,
@@ -188,7 +222,7 @@ export function createPrivacyModel(options = {}) {
     return ready;
   }
   async function find(texts, { signal, isNeeded, onSubmitted, workSignal, cacheWindows, onWindowWork, onPlan } = {}) {
-    if (signal?.aborted) throw signal.reason;await load();if (signal?.aborted) throw signal.reason;
+    if (signal?.aborted) throw signal.reason;await load({ bypassBackoff: false });if (signal?.aborted) throw signal.reason;
     if (isNeeded && !isNeeded()) throw privacyFailure("cancelled");
     if (stopped || !child || !child.stdin || child.stdin.destroyed) throw privacyFailure("engine_unavailable");
     if (jobs.size >= 8) throw privacyFailure("busy");
@@ -202,10 +236,19 @@ export function createPrivacyModel(options = {}) {
     return new Promise((resolve, reject) => {
       const target = child;
       if (stopped || !target || !target.stdin || target.stdin.destroyed) { reject(privacyFailure("engine_unavailable"));return; }
+      let settled = false;
+      const settle = fn => value => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", cancelled);
+        workSignal?.removeEventListener("abort", cancelWork);
+        fn(value);
+      };
+      const finishResolve = settle(resolve), finishReject = settle(reject);
       // The helper may still be executing after a waiter leaves. Keep its slot
       // and byte budget until its actual reply or deadline, never admit an
       // unbounded queue by reporting cancelled native work as already idle.
-      const cancelled = () => { if (jobs.has(id)) { jobs.get(id).cancelled = true;signal?.removeEventListener("abort", cancelled);reject(signal?.reason || privacyFailure("cancelled"));changed(); } };
+      const cancelled = () => { if (jobs.has(id)) { jobs.get(id).cancelled = true;finishReject(signal?.reason || privacyFailure("cancelled"));changed(); } };
       const cancelWork = () => {
         const job = jobs.get(id);
         if (!job || !state.cancel_between_windows || job.cancelRequested || !target.stdin || target.stdin.destroyed) return;
@@ -213,10 +256,21 @@ export function createPrivacyModel(options = {}) {
         try { target.stdin.write(JSON.stringify({ cancel_id: id }) + "\n", error => { if (error) fail(); }); }
         catch { fail(); }
       };
-      const finish = fn => value => { signal?.removeEventListener("abort", cancelled);workSignal?.removeEventListener("abort", cancelWork);fn(value); };
-      const timer = setTimeout(() => { reject(privacyFailure("check_timeout"));fail(); }, 300000);
+      const timer = setTimeout(() => {
+        const job = jobs.get(id);
+        if (!job) return;
+        job.timedOut = true;job.cancelled = true;
+        finishReject(privacyFailure("check_timeout"));
+        if (state.cancel_between_windows && target === child && target.stdin && !target.stdin.destroyed) {
+          cancelWork();
+          job.graceTimer = setTimeout(() => { if (jobs.has(id) && target === child) fail(); }, cancelGraceMs);
+          job.graceTimer.unref?.();
+        } else if (target === child) {
+          fail();
+        }
+      }, jobTimeoutMs);
       timer.unref?.();
-      jobs.set(id, { resolve: finish(resolve), reject: finish(reject), timer, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
+      jobs.set(id, { resolve: finishResolve, reject: finishReject, timer, graceTimer: null, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
       try { onSubmitted?.(); } catch { /* Submission diagnostics do not own the native job. */ }
       try { target.stdin.write(input, error => { if (error) fail(); }); }
       catch {
@@ -226,13 +280,13 @@ export function createPrivacyModel(options = {}) {
         workSignal?.removeEventListener("abort", cancelWork);
         changed();
         fail();
-        reject(privacyFailure("engine_unavailable"));
+        finishReject(privacyFailure("engine_unavailable"));
         return;
       }
       workSignal?.addEventListener("abort", cancelWork, { once: true });if (workSignal?.aborted) cancelWork();
     });
   }
-  function stop() { stopped = true;downloadAbort?.abort();if (!jobs.size) { child?.kill();child = null;ready = null;line = "";set({ state: "installed", error: null }); } }
+  function stop() { stopped = true;downloadAbort?.abort();resetBackoff();if (!jobs.size) { child?.kill();child = null;ready = null;line = "";set({ state: "installed", error: null }); } }
   function snapshot() {
     if (!child && !install && ["installed", "not_downloaded"].includes(state.state)) {
       try {
@@ -242,9 +296,11 @@ export function createPrivacyModel(options = {}) {
         state = { ...state, state: cached ? "installed" : "not_downloaded" };
       } catch { state = { ...state, state: "not_downloaded" }; }
     }
-    return { ...state, component_release: componentRelease, target_component_release: PRIVACY_COMPONENT_RELEASE, pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length };
+    return { ...state, component_release: componentRelease, target_component_release: PRIVACY_COMPONENT_RELEASE,
+      pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
+      consecutive_failures: consecutiveFailures, retry_after_ms: retryAt > now() ? retryAt - now() : 0 };
   }
   return { paths, snapshot, installed, download, load, find, stop,
     async remove() { stop();await install?.catch(() => {});if (jobs.size) throw privacyFailure("busy");await fs.rm(paths.root, { recursive: true, force: true });set({ state: "not_downloaded", downloaded_bytes: 0 }); },
-    close() { stopped = true;downloadAbort?.abort();fail(); }, busy: () => Boolean(install || jobs.size || state.state === "loading") };
+    close() { stopped = true;downloadAbort?.abort();resetBackoff();fail({ record: false }); }, busy: () => Boolean(install || jobs.size || state.state === "loading") };
 }

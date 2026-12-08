@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
+import { privacyPaths } from "../src/privacy-model.mjs";
 import { userSettingsPath, readUserSettings } from "../src/user-settings.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
@@ -219,6 +220,44 @@ test("default-off requests keep identity and never load the model or write setti
   const f = fixture(t), before = fs.readFileSync(f.file), value = { model: "one", input: "api_key=private-value" };
   assert.equal(await f.privacy.prepare(value, { protocol: "responses" }), value);assert.equal(f.calls(), 0);
   assert.deepEqual(fs.readFileSync(f.file), before);assert.equal(fs.existsSync(path.join(path.dirname(f.file), "privacy-key")), false);
+});
+
+test("persisted detection cache survives local-privacy restart and is removed on model deletion", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-restart-"));
+  const options = { home, env: {} }, file = userSettingsPath(options);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ privacy_enabled: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  let calls = 0;
+  const makeModel = () => ({
+    snapshot: () => ({ state: "ready" }),
+    installed: async () => true,
+    download: async () => {},
+    load: async () => {},
+    find: async texts => { calls++;return texts.map(() => []); },
+    stop() {},
+    async remove() {},
+    close() {},
+    busy: () => false,
+  });
+
+  const body = { input: "repeated long history text across restarts" };
+  const first = createLocalPrivacy({ ...options, model: makeModel() });
+  await first.prepare(body, { protocol: "responses" });
+  assert.equal(calls, 1);
+  first.close();
+
+  const second = createLocalPrivacy({ ...options, model: makeModel() });
+  t.after(() => second.close());
+  await second.prepare(body, { protocol: "responses" });
+  assert.equal(calls, 1, "restarted instance should hit persisted hash cache");
+  assert.equal(second.snapshot().detection.disk_cache_loaded, 1);
+
+  await second.action({ action: "remove", revision: second.snapshot().revision });
+  const cacheDir = privacyPaths(options).root;
+  const files = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).filter(name => name.startsWith("cache-")) : [];
+  assert.equal(files.length, 0);
 });
 test("enable becomes effective after preparation, retains configuration, and reuses detection results", async t => {
   const f = fixture(t);await enable(f);assert.equal(f.privacy.snapshot().enabled, true);

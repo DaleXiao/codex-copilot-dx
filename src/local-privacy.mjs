@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { readUserSettings, userSettingsPath } from "./user-settings.mjs";
+import { DEFAULT_PRIVACY_MODE, PRIVACY_MODES, readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
@@ -11,17 +11,24 @@ import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection
 import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
 const WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS = 45_000;
+const BALANCED_NORMAL_WAIT_MS = 15_000;
+const BALANCED_BEHIND_WAIT_MS = 2_000;
+const BALANCED_BEHIND_DURATION_MS = 60_000;
 
 export function createLocalPrivacy(options = {}) {
   const changes = createChangeSignal(), secret = randomBytes(32), responses = new WeakMap(), policies = new WeakMap();
+  const now = options.now || Date.now;
+  const balancedWaitMs = Number.isSafeInteger(options.balancedWaitMs) && options.balancedWaitMs > 0 ? options.balancedWaitMs : BALANCED_NORMAL_WAIT_MS;
+  const behindWaitMs = Number.isSafeInteger(options.behindWaitMs) && options.behindWaitMs > 0 ? options.behindWaitMs : BALANCED_BEHIND_WAIT_MS;
+  const behindDurationMs = Number.isSafeInteger(options.behindDurationMs) && options.behindDurationMs > 0 ? options.behindDurationMs : BALANCED_BEHIND_DURATION_MS;
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
   const rules = createPrivacyRuleCache();
   const cacheFile = options.cacheFile === false ? null : (options.cacheFile || path.join((model.paths || privacyPaths(options)).root, `cache-${PRIVACY_MODEL_REVISION.slice(0, 12)}.json`));
   const detection = createPrivacyDetection(model, { ...options, cacheFile });
   const splitWindowsAntigravity = (options.env ?? process.env).CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   let generation = 0, pending = null, disposed = false, lastResponse = null;
-  let keyLoaded = false, actionError = null, lastCheck = null;
-  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false };
+  let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
+  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false, mode: DEFAULT_PRIVACY_MODE };
   let cachedPolicy;
   const settings = () => {
     const file = userSettingsPath(settingsOptions), stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
@@ -32,12 +39,15 @@ export function createLocalPrivacy(options = {}) {
     if (previous && cachedPolicy.file === file && stat.ino !== 0n && previous.ino === stat.ino && previous.dev === stat.dev
       && previous.mtimeNs === stat.mtimeNs && previous.ctimeNs === stat.ctimeNs && previous.size === stat.size && previous.mode === stat.mode) return cachedPolicy.policy;
     const saved = readUserSettings(settingsOptions);
-    const policy = { enabled: saved.privacy_enabled === true, personal: saved.privacy_personal === true };
+    const policy = { enabled: saved.privacy_enabled === true, personal: saved.privacy_personal === true, mode: saved.privacy_mode === "strict" ? "strict" : DEFAULT_PRIVACY_MODE };
     cachedPolicy = { file, stat, policy };return policy;
   };
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
-  const snapshot = () => { const saved = settings(), detector = model.snapshot();return { ...detector, ...saved,
-    effective_enabled: saved.enabled && detector.state === "ready", last_check: lastCheck && { ...lastCheck,
+  const snapshot = () => { const saved = settings(), detector = model.snapshot(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
+    effective_enabled: saved.enabled && detector.state === "ready",
+    behind_until: behindRemaining > 0 ? new Date(behindUntil).toISOString() : null, behind_remaining_ms: behindRemaining,
+    behind_wait_ms: behindWaitMs, normal_wait_ms: balancedWaitMs,
+    last_check: lastCheck && { ...lastCheck,
       ...(lastCheck.continuing ? { continuing: detection.busy() || detector.pending_checks > 0 } : {}) }, last_response: lastResponse && { ...lastResponse }, detection: detection.snapshot(), rule_cache: rules.stats(),
     ...(actionError ? { error: actionError } : {}), revision: revision(saved), action_pending: Boolean(pending), scope: "conversation_text" }; };
   function loadKey() {
@@ -63,16 +73,19 @@ export function createLocalPrivacy(options = {}) {
     loadKey();
     markRequestPhase("privacy");
     const start = performance.now();
+    const balanced = saved.mode !== "strict";
+    const behind = balanced && behindUntil > now();
     const windowsAntigravity = client === "gemini" && (options.platform ?? process.platform) === "win32";
     const largeWaitMs = windowsAntigravity ? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS : 60_000;
-    let deadline, session, timer, textKeys, timing, budget = options.checkTimeoutMs ?? 15000;
+    let deadline, session, timer, textKeys, timing, partial = null;
+    let budget = options.checkTimeoutMs ?? (balanced ? (behind ? behindWaitMs : balancedWaitMs) : 15000);
     const arm = () => {
       clearTimeout(timer);timer = setTimeout(() => deadline.abort(privacyFailure("check_timeout", "waiting")), Math.max(1, budget - (performance.now() - start)));
       timer.unref?.();
     };
     const onPlan = plan => {
       const previous = budget;
-      if (options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = largeWaitMs;
+      if (!balanced && options.checkTimeoutMs === undefined && (plan.pending_bytes >= PRIVACY_BATCH_BYTES || plan.pending_windows > 1)) budget = largeWaitMs;
       if ((budget !== previous && timer) || (!timer && (plan.texts > 0 || plan.pending_windows > 0))) arm();
       markRequestObservation({ ...(Number.isSafeInteger(plan.pending_bytes) ? { privacy_pending_bytes: plan.pending_bytes, privacy_new_bytes: plan.new_bytes } : {}),
         ...(Number.isSafeInteger(plan.pending_windows) ? { privacy_pending_windows: plan.pending_windows } : {}), privacy_wait_budget_ms: budget });
@@ -81,8 +94,11 @@ export function createLocalPrivacy(options = {}) {
       find: (texts, context) => detection.find(texts, { ...context, createSignal() {
         deadline = new AbortController();return signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       },
+        newestFirst: balanced,
+        allowPartial: balanced,
+        onPartial(info) { partial = info; },
         splitLargeTexts: splitWindowsAntigravity && windowsAntigravity && (protocol === "chat" || protocol === "gemini"),
-        keepActiveAfterTimeout: windowsAntigravity && (() => deadline?.signal.aborted && !signal?.aborted ? (options.warmGraceMs ?? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS) : 0),
+        keepActiveAfterTimeout: (balanced || windowsAntigravity) && (() => deadline?.signal.aborted && !signal?.aborted ? (options.warmGraceMs ?? WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS) : 0),
         subscribeWarmCancel: cancel => {
           if (!signal && !onPrivacyWarmCancel) return;
           signal?.addEventListener("abort", cancel, { once: true });
@@ -97,14 +113,30 @@ export function createLocalPrivacy(options = {}) {
     catch (error) {
       const failure = deadline?.signal.aborted && !signal?.aborted ? privacyFailure("check_timeout", "waiting") : error;
       const elapsed = Math.round(performance.now() - start), cancelled = signal?.aborted === true;
-      lastCheck = { state: cancelled ? "cancelled" : "failed", at: new Date().toISOString(), elapsed_ms: elapsed,
+      lastCheck = { state: cancelled ? "cancelled" : "failed", mode: saved.mode, at: new Date().toISOString(), elapsed_ms: elapsed,
         code: /^ccdx_privacy_[a-z_]+$/.test(failure?.code || "") ? failure.code : cancelled ? "ccdx_privacy_cancelled" : "ccdx_privacy_unavailable",
         continuing: !cancelled && ["ccdx_privacy_check_timeout", "ccdx_privacy_busy"].includes(failure?.code) && failure?.retryAfter === 5, wait_budget_ms: budget };
       markRequestObservation({ privacy_ms: elapsed, privacy_state: cancelled ? "cancelled" : "failed" });changes.changed();throw failure;
     } finally { clearTimeout(timer);textKeys?.clear(); }
     if (signal?.aborted) { session.release();throw signal.reason; }
-    markRequestObservation({ privacy_count: session.count, privacy_ms: Math.round(performance.now() - start), privacy_state: "checked" });
-    actionError = null;lastCheck = { state: "checked", at: new Date().toISOString(), elapsed_ms: Math.round(performance.now() - start), count: session.count, wait_budget_ms: budget, ...(timing ? {timing} : {}) };changes.changed();
+    const elapsed = Math.round(performance.now() - start);
+    if (partial) {
+      if (partial.reason === "timeout") behindUntil = now() + behindDurationMs;
+      if (partial.reason !== "engine_error") actionError = null;
+      markRequestObservation({ privacy_count: session.count, privacy_ms: elapsed, privacy_state: partial.state,
+        privacy_checked_texts: partial.checked_texts, privacy_fallback_texts: partial.fallback_texts,
+        ...(partial.reason === "engine_error" && partial.error_code ? { privacy_error: partial.error_code } : {}) });
+      lastCheck = { state: partial.state, mode: saved.mode, reason: partial.reason,
+        checked_texts: partial.checked_texts, fallback_texts: partial.fallback_texts,
+        ...(partial.error_code ? { code: partial.error_code } : {}),
+        at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget,
+        continuing: partial.reason === "timeout" && (detection.busy() || model.snapshot().pending_checks > 0), ...(timing ? { timing } : {}) };
+    } else {
+      markRequestObservation({ privacy_count: session.count, privacy_ms: elapsed, privacy_state: "checked" });
+      actionError = null;
+      lastCheck = { state: "checked", mode: saved.mode, at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget, ...(timing ? { timing } : {}) };
+    }
+    changes.changed();
     if (onSession) { onSession(session);return session.body; }
     if (res && session.count) attachSession(res, session);
     return session.body;
@@ -125,7 +157,7 @@ export function createLocalPrivacy(options = {}) {
       } else current.sessions.push(session);
   }
   async function action(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "text"].includes(key))) throw privacyFailure("action_invalid");
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
       if (typeof input.text !== "string" || Buffer.byteLength(input.text) > 8192 || model.snapshot().state !== "ready") throw privacyFailure("preview_unavailable");
       const start = performance.now(), session = await maskPrivacyRequest({ input: input.text }, { protocol: "responses", client: "preview", personal: settings().personal, secret, find });
@@ -134,18 +166,21 @@ export function createLocalPrivacy(options = {}) {
     const before = settings();if (input.revision !== revision(before)) throw privacyFailure("settings_changed");
     if (input.action === "personal") {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
+    } else if (input.action === "mode") {
+      if (!PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");behindUntil = 0;save({ privacy_mode: input.mode }, input.revision);
     } else if (input.action === "disable" || input.action === "remove") {
-      generation++;actionError = null;save({ privacy_enabled: false }, input.revision);detection.cancelQueued();model.stop();
+      generation++;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);detection.cancelQueued();model.stop();
       if (input.action === "remove") { await detection.clearCache({ removeDisk: true });await model.remove(); }
     } else if (input.action === "enable") {
+      if (input.mode !== undefined && !PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");
       if (pending) return snapshot();
-      const current = ++generation;
+      const current = ++generation, requestedMode = input.mode;
       const work = (async () => {
-        actionError = null;loadKey();
+        actionError = null;behindUntil = 0;loadKey();
         if (!await model.installed({ current: true })) await model.download({ background: model.snapshot().state === "ready" });
         if (current !== generation) return;
         await model.load();if (current !== generation) return;
-        save({ privacy_enabled: true }, input.revision);
+        save({ privacy_enabled: true, ...(requestedMode ? { privacy_mode: requestedMode } : {}) }, input.revision);
       })();pending = work;
       void work.catch(error => { if (current === generation) actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable"; }).finally(() => { if (pending === work) pending = null;changes.changed(); });
     } else throw privacyFailure("action_invalid");
@@ -183,6 +218,6 @@ export function createLocalPrivacy(options = {}) {
       return [...entries];
     },
     async importResponseMappings(res, entries) { const session = await restorePrivacyMappings(entries);if (session.count) attachSession(res, session); },
-    settingsChanged() { actionError = null;if (!settings().enabled) { generation++;model.stop(); }else warm();changes.changed(); },
+    settingsChanged() { actionError = null;if (!settings().enabled) { generation++;behindUntil = 0;model.stop(); }else warm();changes.changed(); },
     close() { disposed = true;generation++;detection.close();model.close();rules.clear();secret.fill(0); } };
 }

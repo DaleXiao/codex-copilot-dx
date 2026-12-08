@@ -112,9 +112,11 @@
       if (finite(ctx.privacy_pending_bytes)) parts.push(`pending_bytes=${Number(ctx.privacy_pending_bytes)}`);
       if (finite(ctx.privacy_new_bytes)) parts.push(`new_bytes=${Number(ctx.privacy_new_bytes)}`);
       if (finite(ctx.privacy_pending_windows)) parts.push(`pending_windows=${Number(ctx.privacy_pending_windows)}`);
+      if (Number.isSafeInteger(ctx.privacy_checked_texts)) parts.push(`checked_texts=${ctx.privacy_checked_texts}`);
+      if (Number.isSafeInteger(ctx.privacy_fallback_texts)) parts.push(`fallback_texts=${ctx.privacy_fallback_texts}`);
       if (Number.isSafeInteger(ctx.privacy_count)) parts.push(`count=${ctx.privacy_count}`);
       if (typeof ctx.privacy_error === "string" && ctx.privacy_error) parts.push(`error=${ctx.privacy_error}`);
-      if ((origin === "privacy" || ctx.privacy_state === "failed" || ctx.privacy_error) && localPrivacy) {
+      if ((origin === "privacy" || ["failed", "partial", "rules_only"].includes(ctx.privacy_state) || ctx.privacy_error) && localPrivacy) {
         const backend = localPrivacy.backend && localPrivacy.device && localPrivacy.device !== localPrivacy.backend
           ? `${localPrivacy.backend} (${localPrivacy.device})` : localPrivacy.backend || localPrivacy.device;
         if (backend) parts.push(`current_backend=${backend}`);
@@ -551,7 +553,7 @@
           ...(context.reconnect_request_id ? [["reconnect_request_id", context.reconnect_request_id]] : []),
           ...(attempt?.client_request_id ? [["client_request_id", attempt.client_request_id]] : []),
           ...(Number.isSafeInteger(context.privacy_count) ? [["request_masking", phrase("privacy_result", { count: context.privacy_count, ms: context.privacy_ms || 0 })]] : []),
-          ...(() => { const detail = privacyDiagnostic(context, request.origin);return detail && (!Number.isSafeInteger(context.privacy_count) || finite(context.privacy_pending_bytes) || finite(context.privacy_pending_windows) || Boolean(context.privacy_error) || context.privacy_state === "failed" || context.privacy_state === "cancelled") ? [["privacy", detail]] : []; })(),
+          ...(() => { const detail = privacyDiagnostic(context, request.origin);return detail && (!Number.isSafeInteger(context.privacy_count) || finite(context.privacy_pending_bytes) || finite(context.privacy_pending_windows) || Boolean(context.privacy_error) || ["failed", "cancelled", "partial", "rules_only"].includes(context.privacy_state)) ? [["privacy", detail]] : []; })(),
           ...["privacy_restored","privacy_unresolved"].flatMap(key => Number.isSafeInteger(context[key]) ? [[key, number(context[key])]] : []),
           ["wire_mib", finite(context.payload_bytes) ? `${(Number(context.payload_bytes) / 1048576).toFixed(2)} MiB` : "—"],
           ["images", number(context.images)], ["model_window", number(context.context_window_tokens)], ["input_window", ratio],

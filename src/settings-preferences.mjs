@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { readUserSettings, userSettingsPath } from "./user-settings.mjs";
+import { DEFAULT_PRIVACY_MODE, PRIVACY_MODES, readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { isColorTheme } from "./terminal-colors.mjs";
 import { DEFAULT_TERMINAL_ANIMATION_THEME, isTerminalAnimationTheme } from "./terminal-animation.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
@@ -9,7 +9,7 @@ import { atomicWriteFileIfChangedSync, atomicWriteFilePairSync } from "./atomic-
 import { withFileLockSync } from "./lock.mjs";
 
 export const SETTINGS_DEFAULTS = Object.freeze({ terminal_color_theme: "green", terminal_animation: DEFAULT_TERMINAL_ANIMATION_THEME,
-  terminal_animation_enabled: true, open_webui: true, nightly_updates: false, auto_save_settings: true, privacy_enabled: false, privacy_personal: false, context_compaction_enabled: true, codex_auto_launch: false });
+  terminal_animation_enabled: true, open_webui: true, nightly_updates: false, auto_save_settings: true, privacy_enabled: false, privacy_personal: false, privacy_mode: DEFAULT_PRIVACY_MODE, context_compaction_enabled: true, codex_auto_launch: false });
 const keys = Object.keys(SETTINGS_DEFAULTS);
 const fail = (code, message, statusCode = 409) => Object.assign(new Error(message), { code, statusCode });
 const idValid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
@@ -20,7 +20,7 @@ export const settingsBackupPath = options => path.join(path.dirname(userSettings
 
 export function checkedPreferenceValues(values) {
   if (!values || typeof values !== "object" || Array.isArray(values) || Object.keys(values).some(key => !keys.includes(key)
-    || (key === "terminal_color_theme" ? !isColorTheme(values[key]) : key === "terminal_animation" ? !isTerminalAnimationTheme(values[key]) : typeof values[key] !== "boolean"))) {
+    || (key === "terminal_color_theme" ? !isColorTheme(values[key]) : key === "terminal_animation" ? !isTerminalAnimationTheme(values[key]) : key === "privacy_mode" ? !PRIVACY_MODES.includes(values[key]) : typeof values[key] !== "boolean"))) {
     throw fail("ccdx_settings_values_invalid", "Choose valid settings on this page", 400);
   }
   return values;
@@ -31,7 +31,7 @@ function readBackup(options) {
     if (value?.version !== 1 || !idValid(value.id) || typeof value.created_at !== "string" || !Number.isFinite(Date.parse(value.created_at))
       || Object.keys(value).some(key => !["version", "id", "created_at", "values"].includes(key))
       || keys.filter(key => !key.startsWith("privacy_") && !["context_compaction_enabled", "codex_auto_launch"].includes(key)).some(key => !Object.hasOwn(value.values || {}, key))) throw Error();
-    value.values = { privacy_enabled: false, privacy_personal: false, context_compaction_enabled: true, codex_auto_launch: false, ...value.values };
+    value.values = { privacy_enabled: false, privacy_personal: false, privacy_mode: DEFAULT_PRIVACY_MODE, context_compaction_enabled: true, codex_auto_launch: false, ...value.values };
     checkedPreferenceValues(value.values);return value;
   } catch (error) {
     if (error.code === "ENOENT") return null;

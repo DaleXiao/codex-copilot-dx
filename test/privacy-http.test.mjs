@@ -12,7 +12,7 @@ import { userSettingsPath } from "../src/user-settings.mjs";
 
 for (const protocol of ["responses", "messages"]) test(`${protocol} privacy timeout preserves work, sends Retry-After, and recovers without an upstream retry`, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-timeout-http-")), env = {}, file = userSettingsPath({ home, env }), jobs = [];
-  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, '{"privacy_enabled":true}');
+  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, '{"privacy_enabled":true,"privacy_mode":"strict"}');
   const model = { load: async () => {}, snapshot: () => ({ state: "ready" }), find: texts => new Promise(resolve => jobs.push({ texts, resolve })), close() {}, busy: () => false };
   const privacy = createLocalPrivacy({ home, env, model, checkTimeoutMs: 5 });let upstream = 0;
   const reply = async body => { upstream++;return Response.json(protocol === "responses"
@@ -30,6 +30,39 @@ for (const protocol of ["responses", "messages"]) test(`${protocol} privacy time
   assert.equal((await timed.json()).error.code, "ccdx_privacy_check_timeout");assert.equal(upstream, 0);assert.equal(jobs.length, 1);
   jobs[0].resolve(jobs[0].texts.map(() => []));await new Promise(setImmediate);
   const retry = await send();assert.equal(retry.status, 200);await retry.text();assert.equal(upstream, 1);assert.equal(jobs.length, 1);
+});
+
+for (const protocol of ["responses", "messages"]) test(`${protocol} balanced privacy timeout falls back to rules without 503 and restores masked secrets`, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-balanced-http-")), env = {}, file = userSettingsPath({ home, env }), jobs = [];
+  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, '{"privacy_enabled":true}');
+  const model = { load: async () => {}, snapshot: () => ({ state: "ready" }), find: texts => new Promise(resolve => jobs.push({ texts, resolve })), close() {}, busy: () => false };
+  const privacy = createLocalPrivacy({ home, env, model, checkTimeoutMs: 5 });
+  const secret = "ghp_" + "b".repeat(36);
+  let upstreamSawRaw = false;
+  const reply = async body => {
+    const raw = JSON.stringify(body);
+    if (raw.includes(secret)) upstreamSawRaw = true;
+    const masked = protocol === "messages" ? body.messages[0].content : typeof body.input === "string" ? body.input : body.input[0].content[0].text;
+    return Response.json(protocol === "responses"
+      ? { id: "synthetic", status: "completed", model: body.model, output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: masked }] }], usage: { input_tokens: 1, output_tokens: 1 } }
+      : { id: "synthetic", type: "message", model: body.model, role: "assistant", content: [{ type: "text", text: masked }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
+  };
+  const key = "a".repeat(64), server = protocol === "responses"
+    ? await startAdapter(0, "127.0.0.1", { privacy, env, dashboardOptions: { home, env }, responsesFn: reply,
+      codexClient: { getCachedModelEndpoints: () => ["/responses"] }, modelRegistry: { models: { data: [{ id: "fixture", supported_endpoints: ["/responses"] }] } } })
+    : await startClaudeGateway({ port: 0, apiKey: key, privacy, env, record() {}, provider: { id: "m365", models: () => [{ id: "fixture" }], client: { messages: reply } } });
+  t.after(async () => { if (protocol === "responses") { server.closeAllConnections();await new Promise(resolve => server.close(resolve)); } else await server.close();privacy.close();fs.rmSync(home, { recursive: true, force: true }); });
+  const port = protocol === "responses" ? server.address().port : server.port;
+  const body = protocol === "responses" ? { model: "fixture", input: `token ${secret}`, stream: false }
+    : { model: "fixture", messages: [{ role: "user", content: `token ${secret}` }], max_tokens: 16 };
+  const response = await fetch(`http://127.0.0.1:${port}/v1/${protocol}`, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  assert.equal(response.status, 200);
+  const json = await response.json();
+  const returnedText = protocol === "responses" ? json.output[0].content[0].text : json.content[0].text;
+  assert.equal(upstreamSawRaw, false, "secret must be masked by rules even on AI timeout");
+  assert.equal(returnedText, `token ${secret}`, "masked secret must be restored in response");
+  assert.equal(jobs.length, 1);
+  jobs[0].resolve([[]]);await new Promise(setImmediate);
 });
 
 for (const protocol of ["responses", "messages"]) test(`${protocol} restores masked content from CR-only SSE`, async t => {

@@ -213,6 +213,7 @@ export async function runManagementCommand(command, options = {}) {
     await confirm(risk);
     if (running && values && Object.hasOwn(values, "privacy_enabled")) return print(await changePrivacy(values.privacy_enabled ? "enable" : "disable"));
     if (running && values && Object.hasOwn(values, "privacy_personal")) return print(await changePrivacy("personal", { personal: values.privacy_personal }));
+    if (running && values && Object.hasOwn(values, "privacy_mode")) return print(await changePrivacy("mode", { mode: values.privacy_mode }));
     const body = { action: operation, revision: local.revision, ...(values ? { values } : { backup_id, scope: "service" }) };
     if (running) { const result = await request({ path: "settings", body });return print({ saved: result.preferences.values, effective: effective(result), nightly_update: result.nightly_update, effect: "Saved; restart requirements are shown in effective state" }); }
     writeSettingsPreferences(body, preferenceOptions);return print({ saved: settingsPreferencesSnapshot(preferenceOptions).values, effect: "Saved for the next CCDX start; no service was started" });

@@ -29,6 +29,8 @@ export const INFLIGHT_BODY_LIMIT_MAX_MIB = 128;
 const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch"];
 export const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 export const DECODED_BODY_LIMIT_MAX_MIB = 512;
+export const PRIVACY_MODES = Object.freeze(["balanced", "strict"]);
+export const DEFAULT_PRIVACY_MODE = "balanced";
 export { RESPONSE_HISTORY_MAX_MIB, RESPONSE_HISTORY_MIN_MIB };
 
 export function userSettingsPath({ env = process.env, home = os.homedir() } = {}) {
@@ -57,6 +59,10 @@ export function readUserSettings({ env = process.env, home = os.homedir(), stric
     for (const key of ["nightly_updates", "auto_save_settings", "privacy_enabled", "privacy_personal"]) if (Object.hasOwn(parsed, key) && typeof parsed[key] !== "boolean") {
       if (strict) throw invalidSettings(filePath, `${key} must be a boolean`);
       delete parsed[key];
+    }
+    if (Object.hasOwn(parsed, "privacy_mode") && !PRIVACY_MODES.includes(parsed.privacy_mode)) {
+      if (strict) throw invalidSettings(filePath, "privacy_mode must be balanced or strict");
+      delete parsed.privacy_mode;
     }
     if (Object.hasOwn(parsed, "terminal_color_theme") && !isColorTheme(parsed.terminal_color_theme)) {
       if (strict) throw invalidSettings(filePath, "terminal_color_theme must be green, klein, pink, mono or orange");

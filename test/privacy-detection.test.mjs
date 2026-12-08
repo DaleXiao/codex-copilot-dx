@@ -378,3 +378,69 @@ test("hash-only disk cache persists spans across restarts without storing plaint
   assert.deepEqual(await recovered.find([secretText]), [secretSpan]);
   assert.equal(calls, 3);
 });
+
+test("newestFirst scans latest uncached texts first and allowPartial returns completed findings on timeout, engine failure, or busy overflow", async t => {
+  const jobs = [];
+  const detection = createPrivacyDetection(
+    { find: texts => new Promise((resolve, reject) => jobs.push({ texts, resolve, reject })) },
+    { batchBytes: 12, maxConcurrent: 1, maxPendingEntries: 4 },
+  );
+  t.after(() => detection.close());
+
+  const newestSpan = [{ start: 0, end: 6, label: "common_secret", score: 0.95 }];
+  const deadline = new AbortController();
+  let partialInfo = null;
+  const pending = detection.find(["older-alpha-1", "middle-beta-2", "newest-gamma-3"], {
+    newestFirst: true,
+    allowPartial: true,
+    createSignal: () => deadline.signal,
+    onPartial: info => { partialInfo = info; },
+    keepActiveAfterTimeout: () => 5000,
+  });
+
+  await waitFor(() => jobs.length === 1);
+  assert.deepEqual(jobs[0].texts, ["newest-gamma-3"], "newestFirst should submit newest text first");
+  jobs[0].resolve([newestSpan]);
+  await waitFor(() => jobs.length === 2);
+  assert.deepEqual(jobs[1].texts, ["middle-beta-2"]);
+
+  // Deadline fires while middle/older are still unfinished -> returns partial findings without throwing.
+  deadline.abort(Object.assign(new Error("timeout"), { code: "ccdx_privacy_check_timeout" }));
+  const partialResult = await pending;
+  assert.deepEqual(partialResult, [[], [], newestSpan]);
+  assert.equal(partialInfo.state, "partial");
+  assert.equal(partialInfo.reason, "timeout");
+  assert.equal(partialInfo.checked_texts, 1);
+  assert.equal(partialInfo.fallback_texts, 2);
+
+  // Warming continues for remaining batches -> resolves cache for next call.
+  jobs[1].resolve([[]]);
+  await waitFor(() => jobs.length === 3);
+  jobs[2].resolve([[]]);
+  await waitFor(() => !detection.busy());
+
+  // Engine failure with allowPartial returns cached findings + rules fallback for new text.
+  let enginePartial = null;
+  const onFailure = detection.find(["newest-gamma-3", "brand-new-text"], {
+    allowPartial: true,
+    onPartial: info => { enginePartial = info; },
+  });
+  await waitFor(() => jobs.length === 4);
+  jobs[3].reject(Object.assign(new Error("down"), { code: "ccdx_privacy_engine_unavailable" }));
+  assert.deepEqual(await onFailure, [newestSpan, []]);
+  assert.equal(enginePartial.state, "partial");
+  assert.equal(enginePartial.reason, "engine_error");
+  assert.equal(enginePartial.error_code, "ccdx_privacy_engine_unavailable");
+
+  // Caller disconnect still rejects even when allowPartial is enabled.
+  const caller = new AbortController();
+  const aborted = detection.find(["caller-abort-text"], {
+    signal: caller.signal,
+    allowPartial: true,
+  });
+  await waitFor(() => jobs.length === 5);
+  caller.abort(new Error("client_gone"));
+  await assert.rejects(aborted, /client_gone/);
+  jobs[4].resolve([[]]);
+  await waitFor(() => !detection.busy());
+});

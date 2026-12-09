@@ -559,16 +559,34 @@
           <div class="setting-row"><label for="privacy-enabled" data-i18n="privacy_enable">Local masking</label><input id="privacy-enabled" type="checkbox" role="switch" disabled><span id="privacy-status" class="hint" role="status" aria-live="polite"></span></div>
           <p class="hint" data-i18n="privacy_scope">Conversation and tool text. Images and predictions keep their current behavior.</p>
           <div id="privacy-options" hidden>
-            <div class="setting-row privacy-mode-row"><span data-i18n="privacy_mode">Timeout &amp; fallback</span><div class="section-actions privacy-mode-group" role="group" aria-label="Timeout &amp; fallback" data-i18n-label="privacy_mode"><button id="privacy-mode-balanced" type="button" data-privacy-mode="balanced" aria-pressed="false" data-i18n="privacy_mode_balanced">Balanced</button><button id="privacy-mode-strict" type="button" data-privacy-mode="strict" aria-pressed="true" data-i18n="privacy_mode_strict">Strict</button></div></div>
-            <p id="privacy-mode-hint" class="hint" data-i18n="privacy_mode_strict_hint">Requests wait for the full local check and stop if it fails.</p>
-            <div id="privacy-mode-confirm" hidden><p class="hint" data-i18n="privacy_mode_switch_confirm">In Balanced mode, unread older history falls back to deterministic rules when local AI times out or pauses.</p><div class="section-actions"><button id="privacy-mode-confirm-cancel" type="button" data-i18n="privacy_mode_keep_strict">Keep Strict</button><button id="privacy-mode-confirm-apply" type="button" data-i18n="privacy_mode_confirm_balanced">Switch to Balanced</button></div></div>
+            <div class="setting-row privacy-mode-row">
+              <span id="privacy-mode-label" data-i18n="privacy_mode">Timeout &amp; fallback</span>
+              <div class="privacy-mode-group" role="radiogroup" aria-labelledby="privacy-mode-label" aria-describedby="privacy-mode-hint">
+                <label><input id="privacy-mode-balanced" type="radio" name="privacy-mode" value="balanced" disabled><span data-i18n="privacy_mode_balanced">Balanced</span></label>
+                <label><input id="privacy-mode-strict" type="radio" name="privacy-mode" value="strict" checked disabled><span data-i18n="privacy_mode_strict">Strict</span></label>
+              </div>
+            </div>
+            <p id="privacy-mode-hint" class="hint" aria-live="polite" data-i18n="privacy_mode_strict_hint">Requests wait for the full local check and stop if it fails.</p>
+            <div id="privacy-mode-confirm" hidden><p class="hint" data-i18n="privacy_mode_switch_confirm">If local AI cannot finish, Balanced sends the request after applying rules. Rules may miss personal details and secrets the AI would catch.</p><div class="section-actions"><button id="privacy-mode-confirm-cancel" type="button" data-i18n="privacy_mode_keep_strict">Keep Strict</button><button id="privacy-mode-confirm-apply" type="button" data-i18n="privacy_mode_confirm_balanced">Switch to Balanced</button></div></div>
             <div class="setting-row"><label for="privacy-personal" data-i18n="privacy_personal">Include personal information</label><input id="privacy-personal" type="checkbox" role="switch"><span id="privacy-device" class="hint"></span></div>
             <p class="hint" data-i18n="privacy_personal_hint">Names and addresses may be mistaken for code.</p>
             <details class="privacy-preview" id="privacy-preview-box"><summary data-i18n="privacy_try">Try locally</summary><label for="privacy-text" data-i18n="privacy_sample">Sample text</label><textarea id="privacy-text" rows="3" maxlength="8192" spellcheck="false"></textarea><div class="section-actions"><button id="privacy-preview" type="button" data-i18n="privacy_check">Check text</button><span id="privacy-preview-count" class="hint" role="status"></span></div><pre id="privacy-result" hidden></pre></details>
           </div>
           <div class="section-actions"><button id="privacy-cancel" type="button" hidden data-i18n="cancel">Cancel</button><button id="privacy-retry" type="button" hidden data-i18n="view_retry">Retry</button><button id="privacy-remove" type="button" hidden data-i18n="privacy_remove">Delete model</button><p id="privacy-error" class="hint" role="alert"></p></div>
         </section>
-        <dialog id="privacy-dialog" class="preferences-dialog" aria-labelledby="privacy-dialog-title"><h2 id="privacy-dialog-title" data-i18n="privacy_enable">Local masking</h2><p data-i18n="privacy_download">Downloads about 39 MB plus the local component. Checks may add delay or mistake ordinary text.</p><div class="privacy-dialog-modes"><div class="section-actions privacy-mode-group" role="group" aria-label="Timeout &amp; fallback" data-i18n-label="privacy_mode"><button id="privacy-dialog-balanced" type="button" data-dialog-mode="balanced" aria-pressed="false" data-i18n="privacy_mode_balanced">Balanced</button><button id="privacy-dialog-strict" type="button" data-dialog-mode="strict" aria-pressed="true" data-i18n="privacy_mode_strict">Strict</button></div><p id="privacy-dialog-mode-hint" class="hint" data-i18n="privacy_mode_strict_hint">Requests wait for the full local check and stop if it fails.</p><p class="hint" data-i18n="privacy_dialog_mode_note">You can switch modes anytime in Settings.</p></div><div class="section-actions"><button id="privacy-dialog-cancel" type="button" data-i18n="cancel">Cancel</button><button id="privacy-dialog-confirm" type="button" data-i18n="privacy_confirm">Download &amp; enable</button></div></dialog>
+        <dialog id="privacy-dialog" class="preferences-dialog" aria-labelledby="privacy-dialog-title">
+          <h2 id="privacy-dialog-title" data-i18n="privacy_enable">Local masking</h2>
+          <p data-i18n="privacy_download">Downloads about 39 MB plus the local component. Checks may add delay or mistake ordinary text.</p>
+          <div class="privacy-dialog-modes">
+            <div class="privacy-mode-group" role="radiogroup" aria-label="Timeout &amp; fallback" data-i18n-label="privacy_mode" aria-describedby="privacy-dialog-mode-hint">
+              <label><input id="privacy-dialog-mode-balanced" type="radio" name="privacy-dialog-mode" value="balanced"><span data-i18n="privacy_mode_balanced">Balanced</span></label>
+              <label><input id="privacy-dialog-mode-strict" type="radio" name="privacy-dialog-mode" value="strict" checked><span data-i18n="privacy_mode_strict">Strict</span></label>
+            </div>
+            <p id="privacy-dialog-mode-hint" class="hint" data-i18n="privacy_mode_strict_hint" aria-live="polite">Requests wait for the full local check and stop if it fails.</p>
+            <p class="hint" data-i18n="privacy_dialog_mode_note">You can switch modes anytime in Settings.</p>
+          </div>
+          <div class="section-actions"><button id="privacy-dialog-cancel" type="button" data-i18n="cancel">Cancel</button><button id="privacy-dialog-confirm" type="button" data-i18n="privacy_confirm">Download &amp; enable</button></div>
+        </dialog>
         <details class="panel dashboard-section" id="bark-notifications">
           <summary class="panel-heading"><h2 id="bark-heading" data-i18n="bark_heading">Bark notifications</h2></summary>
           <form id="bark-settings">

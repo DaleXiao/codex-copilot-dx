@@ -1,11 +1,13 @@
 (() => {
   const el = id => document.getElementById(id), root = el("privacy-settings");if (!root) return;
   const words = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
+  const modes = ["balanced", "strict"];
   let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict";
   const visible = () => !root.closest("[hidden]") && document.visibilityState === "visible";
+  const savedMode = () => state?.mode === "balanced" ? "balanced" : "strict";
   function apply(value) {
     const previous = state?.revision;state = value;
-    if (state.mode !== "strict") confirmBalanced = false;
+    if (savedMode() !== "strict") confirmBalanced = false;
     render();
     if (value.preferences || previous && previous !== state.revision) document.dispatchEvent(new CustomEvent("ccdx:privacy-preferences", { detail: value.preferences ? { preferences: value.preferences } : null }));
   }
@@ -13,14 +15,17 @@
     const response = await fetch("/_ccdx/ui/privacy", { method: input ? "POST" : "GET", headers: { "X-CCDX-Dashboard": "1", ...(input ? { "Content-Type": "application/json" } : {}) }, body: input ? JSON.stringify(input) : undefined, signal: AbortSignal.timeout(20000) });
     const data = await response.json();if (!response.ok) throw Object.assign(Error(), { code: data.code });return data;
   }
-  function renderDialogMode() {
-    el("privacy-dialog-balanced")?.setAttribute("aria-pressed", String(dialogMode === "balanced"));
-    el("privacy-dialog-strict")?.setAttribute("aria-pressed", String(dialogMode === "strict"));
-    if (el("privacy-dialog-mode-hint")) words("privacy-dialog-mode-hint", dialogMode === "strict" ? "privacy_mode_strict_hint" : "privacy_mode_balanced_hint");
+  function renderMode(group, mode, disabled = false) {
+    for (const choice of modes) {
+      const input = el(`${group}-${choice}`);
+      input.checked = mode === choice;
+      input.disabled = disabled;
+    }
+    words(`${group}-hint`, `privacy_mode_${mode}_hint`);
   }
   function render() {
     if (!state) return;
-    const mode = state.mode === "balanced" ? "balanced" : "strict";
+    const mode = savedMode();
     const busy = pending || state.action_pending || ["downloading", "loading"].includes(state.state);
     const cooldownSec = state.retry_after_ms > 0 ? Math.max(1, Math.ceil(state.retry_after_ms / 1000)) : 0;
     const behindSec = state.enabled && state.state === "ready" && mode === "balanced" && state.behind_remaining_ms > 0
@@ -29,15 +34,7 @@
     el("privacy-personal").checked = state.personal;el("privacy-personal").disabled = busy;
     el("privacy-options").hidden = !state.enabled || ["not_downloaded", "downloading"].includes(state.state);
     if (el("privacy-preview-box")) el("privacy-preview-box").hidden = state.state !== "ready";
-    if (el("privacy-mode-balanced")) {
-      el("privacy-mode-balanced").setAttribute("aria-pressed", String(mode === "balanced"));
-      el("privacy-mode-balanced").disabled = busy;
-    }
-    if (el("privacy-mode-strict")) {
-      el("privacy-mode-strict").setAttribute("aria-pressed", String(mode === "strict"));
-      el("privacy-mode-strict").disabled = busy;
-    }
-    if (el("privacy-mode-hint")) words("privacy-mode-hint", mode === "strict" ? "privacy_mode_strict_hint" : "privacy_mode_balanced_hint");
+    renderMode("privacy-mode", mode, busy);
     if (el("privacy-mode-confirm")) el("privacy-mode-confirm").hidden = !confirmBalanced || mode !== "strict";
     el("privacy-cancel").hidden = !busy;el("privacy-cancel").disabled = pending;
     el("privacy-retry").hidden = state.state !== "error" && !state.error && !cooldownSec;el("privacy-retry").disabled = pending;
@@ -76,8 +73,8 @@
     finally { pending = false;render();if (reload) await load(); }
   }
   function enable() {
-    dialogMode = state?.mode === "balanced" ? "balanced" : "strict";
-    renderDialogMode();
+    dialogMode = savedMode();
+    renderMode("privacy-dialog-mode", dialogMode);
     el("privacy-dialog").showModal();
   }
   el("privacy-enabled").addEventListener("change", () => {
@@ -85,18 +82,31 @@
     else void act("disable");
   });
   el("privacy-personal").addEventListener("change", () => void act("personal", { personal: el("privacy-personal").checked }));
-  el("privacy-mode-balanced")?.addEventListener("click", () => {
-    if (!state || pending || state.mode !== "strict") return;
-    confirmBalanced = true;render();
+  for (const mode of modes) {
+    const input = el(`privacy-mode-${mode}`);
+    input.addEventListener("change", () => {
+      if (!state || input.disabled || !input.checked || savedMode() === mode) return;
+      if (mode === "balanced") {
+        confirmBalanced = true;render();
+        el("privacy-mode-confirm-apply").focus();
+      } else {
+        void changeMode(mode);
+      }
+    });
+    el(`privacy-dialog-mode-${mode}`).addEventListener("change", () => {
+      dialogMode = mode;renderMode("privacy-dialog-mode", mode);
+    });
+  }
+  async function changeMode(mode) {
+    confirmBalanced = false;
+    await act("mode", { mode });
+    if (visible() && document.activeElement === document.body) el(`privacy-mode-${savedMode()}`).focus();
+  }
+  el("privacy-mode-confirm-cancel").addEventListener("click", () => {
+    confirmBalanced = false;render();
+    el("privacy-mode-strict").focus();
   });
-  el("privacy-mode-strict")?.addEventListener("click", () => {
-    if (!state || pending || state.mode === "strict") return;
-    confirmBalanced = false;void act("mode", { mode: "strict" });
-  });
-  el("privacy-mode-confirm-cancel")?.addEventListener("click", () => { confirmBalanced = false;render(); });
-  el("privacy-mode-confirm-apply")?.addEventListener("click", () => { confirmBalanced = false;void act("mode", { mode: "balanced" }); });
-  el("privacy-dialog-balanced")?.addEventListener("click", () => { dialogMode = "balanced";renderDialogMode(); });
-  el("privacy-dialog-strict")?.addEventListener("click", () => { dialogMode = "strict";renderDialogMode(); });
+  el("privacy-mode-confirm-apply").addEventListener("click", () => void changeMode("balanced"));
   el("privacy-dialog-cancel").addEventListener("click", () => el("privacy-dialog").close());
   el("privacy-dialog-confirm").addEventListener("click", () => { el("privacy-dialog").close();void act("enable", { mode: dialogMode }); });
   el("privacy-cancel").addEventListener("click", () => void act("disable"));

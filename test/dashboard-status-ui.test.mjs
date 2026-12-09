@@ -386,6 +386,7 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
     click() { for (const fn of this.listeners.click || []) fn(); },
     trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
+    focus() {},
     showModal() { this.open = true; },
     close() { this.open = false; },
   });
@@ -394,7 +395,7 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
     "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
     "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
     "privacy-remove", "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
-    "privacy-dialog-balanced", "privacy-dialog-strict", "privacy-dialog-mode-hint",
+    "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict", "privacy-dialog-mode-hint",
     "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview", "privacy-text",
     "privacy-result", "privacy-preview-count", "refresh",
   ]) nodes.set(id, makeNode());
@@ -435,24 +436,29 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
   // Behind window renders adaptive 2s fallback pill + alert.
   assert.match(nodes.get("privacy-status").textContent, /2s rules fallback \(48s\)/);
   assert.match(nodes.get("privacy-error").textContent, /temporarily capped at 2s/);
-  assert.equal(nodes.get("privacy-mode-balanced").getAttribute("aria-pressed"), "true");
+  assert.equal(nodes.get("privacy-mode-balanced").checked, true);
 
   // Balanced -> Strict applies immediately without confirmation bar.
-  nodes.get("privacy-mode-strict").click();
+  nodes.get("privacy-mode-strict").checked = true;
+  nodes.get("privacy-mode-strict").trigger("change");
   await new Promise(setImmediate);
   assert.deepEqual(requests.at(-1), { action: "mode", revision: "rev-1", mode: "strict" });
-  assert.equal(nodes.get("privacy-mode-strict").getAttribute("aria-pressed"), "true");
+  assert.equal(nodes.get("privacy-mode-strict").checked, true);
   assert.equal(nodes.get("privacy-mode-confirm").hidden, true);
 
   // Strict -> Balanced reveals inline confirmation first; only applies after confirm click.
   const countBefore = requests.length;
-  nodes.get("privacy-mode-balanced").click();
+  nodes.get("privacy-mode-balanced").checked = true;
+  nodes.get("privacy-mode-balanced").trigger("change");
   assert.equal(requests.length, countBefore);
   assert.equal(nodes.get("privacy-mode-confirm").hidden, false);
+  assert.equal(nodes.get("privacy-mode-strict").checked, true);
+  assert.equal(nodes.get("privacy-mode-balanced").checked, false);
   nodes.get("privacy-mode-confirm-apply").click();
   await new Promise(setImmediate);
   assert.deepEqual(requests.at(-1), { action: "mode", revision: "rev-2", mode: "balanced" });
   assert.equal(nodes.get("privacy-mode-confirm").hidden, true);
+  assert.equal(nodes.get("privacy-mode-balanced").checked, true);
 
   // Circuit breaker cooldown keeps mode options visible + shows cooldown pill + Retry button.
   context.ccdxPrivacy.sync({ ...serverState, state: "error", retry_after_ms: 29_500, error: "ccdx_privacy_engine_unavailable" });
@@ -468,7 +474,8 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
   nodes.get("privacy-enabled").checked = true;
   nodes.get("privacy-enabled").trigger("change");
   assert.equal(nodes.get("privacy-dialog").open, true);
-  nodes.get("privacy-dialog-strict").click();
+  nodes.get("privacy-dialog-mode-strict").checked = true;
+  nodes.get("privacy-dialog-mode-strict").trigger("change");
   nodes.get("privacy-dialog-confirm").click();
   await new Promise(setImmediate);
   assert.deepEqual(requests.at(-1), { action: "enable", revision: enableRevision, mode: "strict" });

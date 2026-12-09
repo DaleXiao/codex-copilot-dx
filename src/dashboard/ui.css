@@ -234,8 +234,8 @@ footer { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; color: 
 .timing-stats dt { white-space: nowrap; }
 
 .provider-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
-.provider-tabs button, .install-platforms button, .privacy-mode-group button { text-align: center; }
-.provider-tabs [aria-selected="true"], .provider-tabs [aria-selected="true"]:hover, .install-platforms [aria-pressed="true"], .install-platforms [aria-pressed="true"]:hover, .privacy-mode-group [aria-pressed="true"], .privacy-mode-group [aria-pressed="true"]:hover { color: var(--page); border-color: var(--accent); background: var(--accent); }
+.provider-tabs button, .install-platforms button { text-align: center; }
+.provider-tabs [aria-selected="true"], .provider-tabs [aria-selected="true"]:hover, .install-platforms [aria-pressed="true"], .install-platforms [aria-pressed="true"]:hover { color: var(--page); border-color: var(--accent); background: var(--accent); }
 .model-catalog table, .model-catalog td { color: var(--text); font-size: 13px; background: var(--surface); }
 .model-catalog table { table-layout: fixed; }
 .model-catalog th:first-child { width: 40%; }
@@ -775,13 +775,34 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 #preferences-save, #preferences-dialog-confirm, #privacy-mode-confirm-apply, #privacy-dialog-confirm { background:var(--accent); color:var(--page); border-color:var(--accent); }
 .preferences-dialog { width:480px; max-width:calc(100% - 32px); padding:25px; border:1px solid var(--border); border-radius:2px; background:var(--surface); color:var(--text); font:inherit; }
 .preferences-dialog::backdrop { background:#0007; }
-.privacy-mode-row { flex-wrap:wrap; gap:8px; }
-.privacy-mode-group { margin-top:0; }
+.privacy-mode-row .privacy-mode-group { grid-column:2 / -1; }
+.privacy-mode-group { position:relative; isolation:isolate; display:grid; grid-template-columns:repeat(2, minmax(max-content, 1fr)); inline-size:max-content; max-inline-size:100%; padding:3px; border:1px solid var(--button-border); border-radius:999px; background:var(--selected-bg); }
+.privacy-mode-group::before { content:""; position:absolute; z-index:-1; inset-block:3px; inset-inline-start:3px; inline-size:calc((100% - 6px) / 2); border-radius:inherit; background:var(--accent); transition:transform 160ms ease; }
+.privacy-mode-group:has(input[value="strict"]:checked)::before { transform:translateX(100%); }
+.privacy-mode-group label { position:relative; cursor:pointer; }
+.privacy-mode-group input { position:absolute; inset:0; inline-size:100%; block-size:100%; margin:0; opacity:0; cursor:inherit; }
+.privacy-mode-group label span { display:grid; place-items:center; min-height:var(--inline-control-height); padding-inline:12px; border-radius:999px; color:var(--text); white-space:nowrap; text-align:center; }
+.privacy-mode-group input:checked + span { color:var(--page); font-weight:700; }
+.privacy-mode-group input:focus-visible + span { outline:2px solid var(--accent); outline-offset:3px; }
+.privacy-mode-group:has(input:disabled) { opacity:.6; }
+.privacy-mode-group label:has(input:disabled) { cursor:default; }
+@media (max-width:900px) {
+  #privacy-settings .privacy-mode-row { grid-template-columns:minmax(0, 1fr) auto; }
+}
+@media (max-width:500px) {
+  #privacy-settings .privacy-mode-row { grid-template-columns:minmax(0, 1fr); }
+  .privacy-mode-row .privacy-mode-group { grid-column:1; }
+}
+@media (pointer:coarse) {
+  .privacy-mode-group label span { min-height:44px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .privacy-mode-group::before { transition:none; }
+}
 #privacy-mode-confirm { margin:8px 0 12px; padding:10px 12px; border:1px solid var(--border); border-radius:2px; background:var(--page); }
 #privacy-mode-confirm p { margin:0 0 8px; }
 #privacy-mode-confirm .section-actions { margin-top:0; }
 .privacy-dialog-modes { margin-top:12px; }
-.privacy-dialog-modes .section-actions { justify-content:flex-start; margin-top:8px; }
 .privacy-preview { margin-top:12px; }
 .privacy-preview label { display:block; margin:12px 0 6px; }
 .privacy-preview textarea { width:100%; box-sizing:border-box; resize:vertical; padding:8px; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:2px; font:inherit; }

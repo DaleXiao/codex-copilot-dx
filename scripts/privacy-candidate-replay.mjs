@@ -32,7 +32,7 @@ if(!worker){
  for(const file of PRIVACY_MODEL_FILES){const bytes=fs.readFileSync(path.join(weights,file.name));assert.equal(bytes.length,file.bytes);assert.equal(createHash("sha256").update(bytes).digest("hex"),file.sha256);fs.copyFileSync(path.join(weights,file.name),path.join(modelDirectory,file.name));}
  if(fs.existsSync(path.join(weights,"coreml")))fs.cpSync(path.join(weights,"coreml"),path.join(modelDirectory,"coreml"),{recursive:true});
 }
-const baselineFiles=new Set(["local-privacy.mjs","privacy-model.mjs","privacy-detection.mjs"]),baselineDirectory=options.get("--baseline-directory")||path.join(root,"baseline-source"),baselineRoot=fullBaseline?path.join(baselineDirectory,"src"):baselineDirectory;
+const baselineFiles=new Set(["local-privacy.mjs","privacy-model.mjs","privacy-detection.mjs","privacy-findings.mjs"]),baselineDirectory=options.get("--baseline-directory")||path.join(root,"baseline-source"),baselineRoot=fullBaseline?path.join(baselineDirectory,"src"):baselineDirectory;
 assert.ok(path.isAbsolute(baselineDirectory));
 if(fullBaseline){
  if(!worker){

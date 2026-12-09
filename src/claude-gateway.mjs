@@ -536,7 +536,7 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
           try {
             while (true) {
               let next;try { next = await reader.read(); } catch (error) { failSourceRead(reader);throw error; }
-              observeSourceRead(reader, next);const { value, done } = next;if (done) break;
+              observeSourceRead(reader, next);const { value, done } = next;if (done) { abort.signal.throwIfAborted();break; }
               tracker?.upstreamActivity();abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
               const frames = observer.write(value);
               if (commitState) await commitOutput();

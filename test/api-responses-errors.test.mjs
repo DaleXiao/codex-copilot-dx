@@ -154,3 +154,29 @@ test('a successful conversation is admitted while another API error body is dela
   const success = await call('success' + 'x'.repeat(350));assert.equal(success.status, 200);
   assert.equal((await failure).status, 429);assert.equal(admission.stats().queued, 0);
 });
+
+test('Custom API responsesCompact strips Copilot-only compaction_trigger and stream, and 400 unsupported classifies as compaction_unavailable', async t => {
+  const { classifyUpstreamError } = await import('../src/safe-upstream-error.mjs');
+  const sent = [];
+  const provider = createApiProvider({
+    config: { id: 'api_compact', name: 'OpenAI', base_url: 'https://api.test', endpoints: { responses: 'https://api.test/v1/responses' }, models: [{ id: 'gpt-5', protocols: ['responses'] }] },
+    secrets: { get: async () => 'k' }, env: {},
+    networkFactory: async () => ({ healthy: () => true, close() {}, retire: async () => {}, async fetch(url, init) {
+      sent.push({ url, body: JSON.parse(init.body) });
+      return Response.json({ id: 'resp_cmp', object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'opaque' }] });
+    } }),
+  });
+  t.after(() => provider.close());
+  const resp = await provider.client.responsesCompact({
+    model: 'gpt-5', stream: false,
+    input: [{ type: 'message', role: 'user', content: 'hi' }, { type: 'compaction_trigger' }],
+  });
+  assert.equal(resp.status, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, 'https://api.test/v1/responses/compact');
+  assert.equal(Object.hasOwn(sent[0].body, 'stream'), false);
+  assert.deepEqual(sent[0].body.input, [{ type: 'message', role: 'user', content: 'hi' }]);
+
+  assert.equal(classifyUpstreamError({ error: { message: 'Invalid URL (POST /v1/responses/compact)' } }, 400)?.code, 'compaction_unavailable');
+  assert.equal(classifyUpstreamError({ error: { message: 'Compaction is not supported for this model' } }, 400)?.code, 'compaction_unavailable');
+});

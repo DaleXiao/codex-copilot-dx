@@ -675,6 +675,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
         }
       }
     }
+    abort?.signal?.throwIfAborted?.();
   } catch (e) {
     if (e === downstreamClosed) {
       markResponseTerminal("cancelled", { model: actualModel, origin: "client_disconnect" });

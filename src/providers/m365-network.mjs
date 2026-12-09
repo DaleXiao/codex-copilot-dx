@@ -21,12 +21,13 @@ export function requestFetch(requestImpl, agent) {
     const headers = Object.fromEntries(new Headers(init.headers));
     headers["accept-encoding"] = "identity";
     let request, incoming;
-    const abort = () => { request?.destroy(init.signal.reason || fail("request_cancelled"));incoming?.destroy(); };
+    const abort = () => { const reason = init.signal.reason || fail("request_cancelled");incoming?.destroy(reason);request?.destroy(reason); };
     const cleanup = () => init.signal?.removeEventListener("abort", abort);
     try {
       request = requestImpl({ hostname: HOST, protocol: "https:", port: 443, path: url.pathname + url.search,
         method: init.method || "GET", headers, agent, rejectUnauthorized: true }, response => {
-        incoming = response;response.once("end", cleanup);response.once("close", cleanup);response.on("error", reject);
+        incoming = response;response.once("end", cleanup);response.once("close", cleanup);response.on("error", error => { cleanup();reject(error); });
+        if (init.signal?.aborted) { abort();return; }
         const responseHeaders = new Headers();
         for (const [key, value] of Object.entries(response.headers)) {
           if (value === undefined) continue;
@@ -35,7 +36,7 @@ export function requestFetch(requestImpl, agent) {
         try {
           const noBody = [204, 205, 304].includes(response.statusCode) || init.method === "HEAD";
           if (noBody) response.resume();
-          resolve(new Response(noBody ? null : Readable.toWeb(response), { status: response.statusCode, headers: responseHeaders }));
+          resolve(new Response(noBody ? null : Readable.toWeb(response, { strategy: { highWaterMark: 0 } }), { status: response.statusCode, headers: responseHeaders }));
         } catch (error) { response.destroy();cleanup();reject(error); }
       });
       request.on("error", error => { cleanup();reject(error); });

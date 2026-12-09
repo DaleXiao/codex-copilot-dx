@@ -141,3 +141,81 @@ test("internal Chat summaries preserve one source-compatible output cap", () => 
   assert.equal(both.max_completion_tokens, 20);assert.equal(both.max_tokens, undefined);
   const legacy = summaryRequest({ model: "m", max_tokens: 10 }, "chat", "synthetic");assert.equal(legacy.max_tokens, 10);assert.equal(legacy.max_completion_tokens, undefined);
 });
+
+test("M365 and Custom API openResponse manage source bodies and accepted cancel counts as success", async () => {
+  const { createM365Provider } = await import("../src/providers/m365.mjs");
+  const { createApiProvider } = await import("../src/providers/api.mjs");
+  const { sourceResponseAccepted, sourceResponseReader, cancelSourceReader, releaseSourceReader } = await import("../src/source-response.mjs");
+  const { proxyCopilotResponses } = await import("../src/responses-proxy.mjs");
+  const { createRequestAbort } = await import("../src/http-transport.mjs");
+  const { EventEmitter } = await import("node:events");
+  const m365 = createM365Provider({ env: {}, auth: { snapshot: () => ({}), reset() {}, getToken: async () => ({}) } });
+  const api = createApiProvider({
+    config: { id: "api_test", name: "Test", base_url: "https://api.test", endpoints: { responses: "https://api.test/v1/responses" }, models: [{ id: "m", protocols: ["responses"] }] },
+    secrets: { get: async () => "k" }, env: {},
+  });
+  try {
+    const seen = [];
+    for (const provider of [m365, api]) {
+      await provider.compatibility.openResponse({ body: { model: "m" }, currentInputStart: 0 }, async (_body, opts) => {
+        seen.push(opts.sourceBodyManaged);
+        return new Response("", { status: 200 });
+      }, {});
+    }
+    assert.deepEqual(seen, [true, true]);
+  } finally { m365.close();api.close(); }
+
+  // Both managed and non-managed observer paths count sourceResponseAccepted + cancel as success and recover limit after 429.
+  for (const managed of [true, false]) {
+    let time = 0;
+    const scheduler = createSourceAdmission({ now: () => time, stableMs: 10 });
+    try {
+      const denied = await scheduler.run({ source: "api_test" }, async () => Response.json({ error: { code: "concurrency_limit", limit: 1 } }, { status: 429 }));
+      await denied.text();
+      assert.equal(scheduler.snapshot()[0].limit, 1);
+      time = 1001;
+      for (let i = 0; i < 8; i++) {
+        const resp = await scheduler.run({ source: "api_test" }, async () => new Response(new ReadableStream({ start() {} })), { sourceBodyManaged: managed });
+        sourceResponseAccepted(resp);
+        const reader = sourceResponseReader(resp);
+        await cancelSourceReader(reader);
+        releaseSourceReader(reader);
+        await new Promise(setImmediate);
+      }
+      time = 2000;
+      const first = await scheduler.run({ source: "api_test" }, async () => new Response(new ReadableStream({ start() {} })), { sourceBodyManaged: managed });
+      const second = scheduler.run({ source: "api_test" }, async () => new Response(new ReadableStream({ start() {} })), { sourceBodyManaged: managed });
+      sourceResponseAccepted(first);
+      const r1 = sourceResponseReader(first);await cancelSourceReader(r1);releaseSourceReader(r1);
+      const res2 = await second;sourceResponseAccepted(res2);
+      const r2 = sourceResponseReader(res2);await cancelSourceReader(r2);releaseSourceReader(r2);
+      await new Promise(setImmediate);
+      assert.equal(scheduler.snapshot()[0].limit, 2, `limit should recover to 2 when sourceBodyManaged=${managed}`);
+    } finally { scheduler.close(); }
+  }
+
+  // Mid-stream abort on a managed response must report the abort reason rather than upstream_stream_incomplete.
+  const scheduler2 = createSourceAdmission();
+  try {
+    const req = new EventEmitter();
+    const chunks = [];
+    const res = Object.assign(new EventEmitter(), {
+      headersSent: false, writableEnded: false, destroyed: false,
+      writeHead() { this.headersSent = true; },
+      write(chunk) { chunks.push(String(chunk));return true; },
+      end(chunk) { if (chunk) chunks.push(String(chunk));this.writableEnded = true; },
+    });
+    const abort = createRequestAbort(req, res);
+    const upstream = async (_body, opts) => scheduler2.run({ source: "api_test" }, async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n"));
+        setTimeout(() => abort.abort("stream_idle_timeout"), 15);
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } }), { signal: opts.signal, sourceBodyManaged: true });
+    await proxyCopilotResponses({ body: { model: "m", stream: true }, currentInputStart: 0 }, req, res, upstream, { signal: abort.signal, abort });
+    const wire = chunks.join("");
+    assert.match(wire, /stream_idle_timeout/);
+    assert.doesNotMatch(wire, /upstream_stream_incomplete/);
+    abort.cleanup();
+  } finally { scheduler2.close(); }
+});

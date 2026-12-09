@@ -16,6 +16,7 @@ const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const SCOPE_RETENTION_MS = 91 * DAY;
+const PRESSURE_MIN_IDLE_MS = DAY;
 
 export function continuationError(reason, message, status = 409) {
   return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
@@ -33,7 +34,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   let hasHistoryStmt, listKindStmt, listBoundedStmt, upsertScopeStmt, insertScopeIgnoreStmt;
   let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
-  let pruneOldScopesStmt;
+  let pruneOldScopesStmt, oldestIdleScopesStmt, deleteScopeStmt;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
@@ -63,8 +64,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     try {
       if (process.platform !== "win32") fs.chmodSync(file, 0o600);
       handle.exec("PRAGMA busy_timeout = 500");
-      if (handle.prepare("SELECT COUNT(*) AS count FROM sqlite_master").get().count === 0) {
-        handle.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      if (handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum !== 2) {
+        try {
+          handle.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+          if (handle.prepare("SELECT COUNT(*) AS count FROM sqlite_master").get().count > 0) {
+            handle.exec("VACUUM;");
+          }
+        } catch { /* Another connection may hold a lock; retry on next open. */ }
       }
       incrementalVacuum = handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 2;
       handle.exec(`
@@ -78,6 +84,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS scopes_owner ON scopes(owner);
+        CREATE INDEX IF NOT EXISTS scopes_accessed ON scopes(accessed);
         CREATE TABLE IF NOT EXISTS aliases (
           id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
           conversation TEXT NOT NULL
@@ -175,6 +182,11 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         SELECT 1 FROM records WHERE scope=scopes.id AND (
           (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
         ))`);
+      oldestIdleScopesStmt = handle.prepare(`SELECT id FROM scopes WHERE accessed <= ? AND id <> ? AND NOT EXISTS (
+        SELECT 1 FROM records WHERE scope=scopes.id AND (
+          (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
+        )) ORDER BY accessed ASC LIMIT 32`);
+      deleteScopeStmt = handle.prepare("DELETE FROM scopes WHERE id=?");
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -218,6 +230,19 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     if (storageBytesStmt.get().bytes <= maxBytes) return;
     // Apply the existing retention policy under pressure as well as during daily pruning.
     if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) onReclaimed?.();
+    // Under sustained pressure, evict oldest cold idle scopes (>= 24h inactive, no pending turns)
+    // one by one until back within budget, preserving recent and in-flight conversations.
+    if (storageBytesStmt.get().bytes > maxBytes) {
+      const idleCutoff = now() - PRESSURE_MIN_IDLE_MS;
+      while (storageBytesStmt.get().bytes > maxBytes) {
+        const candidates = oldestIdleScopesStmt.all(idleCutoff, scope);
+        if (!candidates.length) break;
+        for (const candidate of candidates) {
+          if (deleteScopeStmt.run(candidate.id).changes > 0) onReclaimed?.();
+          if (storageBytesStmt.get().bytes <= maxBytes) break;
+        }
+      }
+    }
     if (storageBytesStmt.get().bytes > maxBytes)
       throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
   }

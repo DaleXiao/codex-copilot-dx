@@ -1,10 +1,11 @@
 import { antigravityProtocolNumber, chatFunctionPart, parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { httpError } from "./http-errors.mjs";
-import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
+import { canonicalAntigravityJSON, copilotGatewayHistory } from "./antigravity-history.mjs";
 
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const invalid = () => httpError("Unsupported Antigravity Chat Completions history", 400);
 const functionName = /^[A-Za-z0-9_-]{1,64}$/;
+const pendingCheckpointPattern = /<!--ccdx-pending:[a-f0-9]{32}-->/g;
 
 function contentParts(content) {
   if (content == null) return [];
@@ -55,8 +56,10 @@ export function antigravityChatRequest(body) {
     if (assistant && typeof message.reasoning_content === "string" && message.reasoning_content)
       parts.unshift({ text: message.reasoning_content, thought: true });
     const item = { role: assistant ? "model" : "user", parts };
-    if (!anchor && !assistant && parts.length === 1 && parts[0].text?.trimStart().startsWith("<USER_REQUEST>"))
-      anchor = parts[0].text;
+    if (!anchor && !assistant) {
+      const requestPart = parts.find(part => typeof part.text === "string" && part.text.trimStart().startsWith("<USER_REQUEST>"));
+      if (requestPart) anchor = requestPart.text;
+    }
     contents.push(item);
   }
   const system = body.messages.find(message => message.role === "system")?.content;
@@ -89,21 +92,140 @@ export function chatCheckpoint(messages) {
   return proof;
 }
 
+function stripPendingFromItem(item) {
+  if (item?.role !== "user" || !Array.isArray(item.parts)) return item;
+  let changed = false;
+  const parts = item.parts.map(part => {
+    if (typeof part?.text !== "string" || !part.text.includes("<!--ccdx-pending:")) return part;
+    const text = part.text.replace(pendingCheckpointPattern, "");
+    if (text === part.text) return part;
+    changed = true;
+    return { ...part, text };
+  });
+  return changed ? { ...item, parts } : item;
+}
+
+function stripPendingFromMessage(message) {
+  if (message.role !== "user") return message;
+  if (typeof message.content === "string") {
+    if (!message.content.includes("<!--ccdx-pending:")) return message;
+    const content = message.content.replace(pendingCheckpointPattern, "");
+    return content === message.content ? message : { ...message, content };
+  }
+  if (!Array.isArray(message.content)) return message;
+  let changed = false;
+  const content = message.content.map(part => {
+    if (part?.type !== "text" || typeof part.text !== "string" || !part.text.includes("<!--ccdx-pending:")) return part;
+    const text = part.text.replace(pendingCheckpointPattern, "");
+    if (text === part.text) return part;
+    changed = true;
+    return { ...part, text };
+  });
+  return changed ? { ...message, content } : message;
+}
+
+function messageHasBody(message) {
+  if (typeof message.content === "string" && message.content !== "") return true;
+  if (Array.isArray(message.content) && message.content.length > 0) return true;
+  return typeof message.reasoning_content === "string" && message.reasoning_content !== "";
+}
+
+function filterAssistantToolCalls(message, keptCallIds) {
+  if (!Array.isArray(message.tool_calls)) return message;
+  const toolCalls = message.tool_calls.filter(call => keptCallIds.has(call.id));
+  if (toolCalls.length === message.tool_calls.length) return message;
+  if (toolCalls.length) return { ...message, tool_calls: toolCalls };
+  if (!messageHasBody(message)) return null;
+  const { tool_calls: _omitted, ...rest } = message;
+  return rest;
+}
+
 // Selection and proof use the canonical Antigravity history. The original
 // Chat messages still go over the wire wherever the shared journal kept them.
 export function retainAntigravityChatMessages(body, original, retained) {
   if (original === retained) return body;
-  const messages = [];
-  let cursor = 0, destination = 0;
-  for (const message of body.messages) {
-    if (message.role === "system" || message.role === "developer") { messages.push(message);continue; }
-    const before = original[cursor++], next = retained[destination];
-    if (next && (before === next || canonicalAntigravityJSON(before) === canonicalAntigravityJSON(next))) {
-      messages.push(message);destination++;
+  const entries = [];
+  const kept = [];
+  let rawCursor = 0;
+  for (let index = 0; index < body.messages.length; index++) {
+    const message = body.messages[index];
+    if (message.role === "system" || message.role === "developer") {
+      kept.push({ index, message });
+      continue;
+    }
+    entries.push({ index, message, raw: original[rawCursor++] });
+  }
+  const { contents: rawNormalized, boundaries } = copilotGatewayHistory(original);
+  const normalized = rawNormalized.map(stripPendingFromItem);
+  const groups = Array.from({ length: normalized.length }, () => []);
+  for (let i = 0; i < original.length; i++) {
+    const prev = boundaries[i], next = boundaries[i + 1];
+    if (next > prev) {
+      groups[prev].push(entries[i]);
+    } else if (prev > 0 && original[i]?.role === "model" && rawNormalized[prev - 1]?.role === "model"
+      && original[i].parts?.some(part => !("text" in part) || part.text !== "")) {
+      groups[prev - 1].push(entries[i]);
     }
   }
+  const canonicalNorm = normalized.map(item => canonicalAntigravityJSON(item));
+  let cursor = 0, destination = 0;
+  for (; destination < retained.length; destination++) {
+    const target = retained[destination];
+    const targetKey = canonicalAntigravityJSON(target);
+    let matched = false;
+    for (let i = cursor; i < normalized.length; i++) {
+      if (normalized[i] === target || canonicalNorm[i] === targetKey) {
+        for (const entry of groups[i]) kept.push({ index: entry.index, message: stripPendingFromMessage(entry.message) });
+        cursor = i + 1;
+        matched = true;
+        break;
+      }
+      if (target?.role === "model" && normalized[i]?.role === "model" && Array.isArray(target.parts) && Array.isArray(normalized[i].parts)) {
+        const keptCallIds = new Set(target.parts.flatMap(part => part?.functionCall ? [part.functionCall.id] : []));
+        const projectedParts = normalized[i].parts.filter(part => !part?.functionCall || keptCallIds.has(part.functionCall.id));
+        if (canonicalAntigravityJSON({ ...normalized[i], parts: projectedParts }) === targetKey) {
+          for (const entry of groups[i]) {
+            const filtered = filterAssistantToolCalls(entry.message, keptCallIds);
+            if (filtered) kept.push({ index: entry.index, message: filtered });
+          }
+          cursor = i + 1;
+          matched = true;
+          break;
+        }
+      }
+      if (target?.role === "user" && Array.isArray(target.parts) && target.parts.length > 1
+        && target.parts.every(part => part?.functionResponse)) {
+        let scan = i;
+        const matchedIndices = [];
+        for (const frPart of target.parts) {
+          const frKey = canonicalAntigravityJSON(frPart);
+          let found = -1;
+          for (; scan < normalized.length; scan++) {
+            const item = normalized[scan];
+            if (item?.role === "user" && item.parts?.length === 1 && item.parts[0]?.functionResponse
+              && canonicalAntigravityJSON(item.parts[0]) === frKey) {
+              found = scan++;
+              break;
+            }
+          }
+          if (found < 0) break;
+          matchedIndices.push(found);
+        }
+        if (matchedIndices.length === target.parts.length) {
+          for (const idx of matchedIndices) {
+            for (const entry of groups[idx]) kept.push({ index: entry.index, message: entry.message });
+          }
+          cursor = matchedIndices.at(-1) + 1;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) break;
+  }
   if (destination !== retained.length) throw httpError("CCDX could not retain the confirmed Chat history", 409);
-  return { ...body, messages };
+  kept.sort((a, b) => a.index - b.index);
+  return { ...body, messages: kept.map(item => item.message) };
 }
 
 export function nativeChatReply(id, model, calls, finish) {

@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
+import { accessSettingsPath } from "../src/access-settings.mjs";
 import {
   createAntigravityContinuation,
   antigravityHistoryDigests,
@@ -914,4 +915,85 @@ test("canonicalAntigravityJSON matches replacer-sorted JSON across rawJSON, toJS
   for (const sample of samples) {
     assert.equal(canonicalAntigravityJSON(sample), reference(sample));
   }
+});
+
+test("capacity pressure evicts oldest idle scopes (>= 24h) while protecting recent and unresolved scopes", t => {
+  const { open } = fixture(t);
+  const day = 24 * 60 * 60 * 1000;
+  let clock = day * 10;
+  const store = open({ now: () => clock, maxBytes: 10_500 });
+  const owner = "owner", payload = { blob: "x".repeat(2000) };
+  store.change("old-settled", owner, db => db.put("attempt", "done", "complete", payload));
+  store.change("old-waiting", owner, db => db.put("attempt", "tool", "tool_wait", payload));
+  clock += 2 * day; // 2 days old: < 91d retention, >= 24h pressure idle floor
+  store.change("fresh-settled", owner, db => db.put("attempt", "done", "complete", payload));
+  // Trigger capacity pressure from a new scope; old-settled must be evicted, old-waiting & fresh-settled kept.
+  store.change("current", owner, db => db.put("attempt", "sent", "sent", payload));
+  assert.equal(store.view("old-settled", owner, db => db.get("attempt", "done")), undefined);
+  assert.deepEqual(store.view("old-waiting", owner, db => db.get("attempt", "tool")?.value), payload);
+  assert.deepEqual(store.view("fresh-settled", owner, db => db.get("attempt", "done")?.value), payload);
+});
+
+test("legacy SQLite continuation store with auto_vacuum=NONE migrates to INCREMENTAL on open", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { options, open } = fixture(t);
+  const store1 = open();
+  store1.change("scope-a", "owner", db => db.put("attempt", "a1", "complete", { ok: true }));
+  store1.close();
+  const dbPath = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+  const raw = new DatabaseSync(dbPath);
+  raw.exec("PRAGMA journal_mode = DELETE; PRAGMA auto_vacuum = NONE; VACUUM;");
+  assert.equal(raw.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+  raw.close();
+
+  const store2 = open();
+  assert.deepEqual(store2.view("scope-a", "owner", db => db.get("attempt", "a1")?.value), { ok: true });
+  store2.close();
+  const check = new DatabaseSync(dbPath);
+  assert.equal(check.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
+  check.close();
+});
+
+test("parallel tool interruption with multi-message trailing user input keeps parallelParts and scopeForChat works after abandoned tool cut", t => {
+  const { open } = fixture(t);
+  const store = open();
+  const continuation = createAntigravityContinuation(store);
+  const owner = "owner", model = "ccdx-copilot-gemini-4-carbon-high";
+  const conv = store.conversation(owner, model, ["chat:parallel-multi-user"]);
+  const scope = conv.scope;
+  const calls = [
+    { id: "call-a", name: "read_file", args: { path: "a.txt" } },
+    { id: "call-b", name: "read_file", args: { path: "b.txt" } },
+  ];
+  const turn1 = continuation.prepare(scope, owner, { contents: [user("start")] }, conv.aliases, false, undefined, {
+    model, upstreamModel: "gemini-4-carbon",
+  });
+  turn1.begin({ messages: [{ role: "user", content: "start" }] });
+  turn1.finish(calls, { value: "opaque-1", ids: ["call-a", "call-b"], model: "gemini-4-carbon" });
+
+  // User interrupts after call-a returns with TWO trailing user items (e.g. user prompt + attached context).
+  const interrupted = continuation.prepare(scope, owner, {
+    contents: [
+      user("start"),
+      { role: "model", parts: calls.map(functionCall => ({ functionCall })) },
+      { role: "user", parts: [{ functionResponse: { id: "call-a", name: "read_file", response: { output: "plain text ok" } } }] },
+      user("change plan"),
+      user("extra context item"),
+    ],
+  }, [], true, undefined, { model, upstreamModel: "gemini-4-carbon" });
+  assert.equal(interrupted.request.contents.length, 5);
+  assert.equal(interrupted.verifyTools(interrupted.request.contents[1].parts, [calls[0]]) !== null, true);
+  interrupted.begin({
+    messages: [
+      { role: "user", content: "start" },
+      { role: "assistant", content: null, tool_calls: [{ id: "call-a", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+      { role: "tool", tool_call_id: "call-a", content: "plain text ok" },
+      { role: "user", content: "change plan" },
+      { role: "user", content: "extra context item" },
+    ],
+  });
+  interrupted.finish([]);
+
+  // The abandoned original 2-call group can still identify the conversation in scopeForChat.
+  assert.equal(continuation.scopeForChat(owner, model, [calls], { acceptCopilotModel: true }), scope);
 });

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { antigravityToChat, chatStreamToAntigravity, chatToAntigravity, gemini4SmallOutputEffort, parseAntigravityJSON, validateAntigravityChatHistory } from "../src/antigravity-chat-bridge.mjs";
 import { compatibleOpaqueReasoningModel, createAntigravityOpaqueReasoning } from "../src/antigravity-opaque-reasoning.mjs";
 import { copilotGatewayHistory } from "../src/antigravity-history.mjs";
+import { antigravityChatRequest, retainAntigravityChatMessages } from "../src/antigravity-chat-request.mjs";
 
 test("Gemini generation controls accept equivalent JSON number spellings", () => {
   const request = parseAntigravityJSON('{"contents":[{"role":"user","parts":[{"text":"fixture"}]}],"generationConfig":{"candidateCount":1.0,"temperature":1.0,"topP":0.50,"maxOutputTokens":1e3,"thinkingConfig":{"thinkingBudget":1e3}}}');
@@ -491,4 +492,73 @@ test("opaque reasoning shares within the Gemini 4 family and requires exact matc
   defaults.remember(scope, calls, { value: "sealed-g4", ids: ["call_1"], model: "gemini-4-carbon" });
   assert.equal(defaults.attach(scope, body("gemini-4-neon"), () => true).messages[0].reasoning_opaque, undefined);
   assert.equal(defaults.attach(scope, body("gemini-4-carbon"), () => true).messages[0].reasoning_opaque, "sealed-g4");
+});
+
+test("chatToAntigravity preserves refusal text and antigravityChatRequest extracts multi-part user anchor", () => {
+  const refused = chatToAntigravity({ choices: [{ message: { content: null, refusal: "policy refusal" }, finish_reason: "stop" }] }, new Map());
+  assert.deepEqual(refused.candidates[0].content.parts, [{ text: "policy refusal" }]);
+
+  const parsed = antigravityChatRequest({
+    model: "ccdx-copilot-gemini-4-carbon-high",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } },
+          { type: "text", text: "<USER_REQUEST>\nanchored with image\n</USER_REQUEST>" },
+        ],
+      },
+    ],
+  });
+  assert.equal(parsed.anchor, "<USER_REQUEST>\nanchored with image\n</USER_REQUEST>");
+});
+
+test("retainAntigravityChatMessages handles normalized empty assistant content, pending markers, and parallel tool projections", () => {
+  const body = {
+    model: "ccdx-copilot-gemini-4-carbon-high",
+    messages: [
+      { role: "system", content: "be concise" },
+      { role: "user", content: "start\n<!--ccdx-pending:0123456789abcdef0123456789abcdef-->" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "read_file", arguments: '{"p":"a"}' } },
+          { id: "c2", type: "function", function: { name: "read_file", arguments: '{"p":"b"}' } },
+          { id: "c3", type: "function", function: { name: "read_file", arguments: '{"p":"c"}' } },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: "ok a" },
+      { role: "tool", tool_call_id: "c3", content: "ok c" },
+      { role: "user", content: "switch task" },
+    ],
+  };
+  const parsed = antigravityChatRequest(body);
+  // Simulate continuation projecting parallel interruption keeping c1 + c3 (grouped functionResponse) and stripped pending marker.
+  const retained = [
+    { role: "user", parts: [{ text: "start\n" }] },
+    {
+      role: "model",
+      parts: [
+        { functionCall: { id: "c1", name: "read_file", args: { p: "a" } } },
+        { functionCall: { id: "c3", name: "read_file", args: { p: "c" } } },
+      ],
+    },
+    {
+      role: "user",
+      parts: [
+        { functionResponse: { id: "c1", name: "read_file", response: { output: "ok a" } } },
+        { functionResponse: { id: "c3", name: "read_file", response: { output: "ok c" } } },
+      ],
+    },
+    { role: "user", parts: [{ text: "switch task" }] },
+  ];
+  const kept = retainAntigravityChatMessages(body, parsed.request.contents, retained);
+  assert.equal(kept.messages.length, 6);
+  assert.equal(kept.messages[0].role, "system");
+  assert.equal(kept.messages[1].content, "start\n");
+  assert.deepEqual(kept.messages[2].tool_calls.map(c => c.id), ["c1", "c3"]);
+  assert.equal(kept.messages[3].tool_call_id, "c1");
+  assert.equal(kept.messages[4].tool_call_id, "c3");
+  assert.equal(kept.messages[5].content, "switch task");
 });

@@ -5,6 +5,7 @@ import { antigravityProtocolNumber, parseAntigravityJSON } from "./antigravity-c
 import { isAntigravitySourceRejection } from "./antigravity-continuation.mjs";
 import { antigravityReconnectKey, antigravityReconnectBusy } from "./antigravity-header-reconnect.mjs";
 import { createSseKeepalive } from "./sse-keepalive.mjs";
+import { createPrivacyTextFragments } from "./privacy-stream.mjs";
 import {
   ANTIGRAVITY_MODEL_PREFIX,
   ANTIGRAVITY_NATIVE_PREFIX,
@@ -499,8 +500,60 @@ export async function executeCustomNativeGemini({
   };
   if (nativeTurn) state.recordDeliveryLoss = () => nativeTurn.headersReceived({ replyNotDelivered: true });
   const observe = createGoogleResponseObserver({ streaming: stream, onEvent: value => events.push(value), parseJSON: parseAntigravityJSON });
+  const candidateText = stream && state.session.count ? new Map() : null;
+  const textFragments = index => {
+    let restorer = candidateText.get(index);
+    if (!restorer) {
+      restorer = createPrivacyTextFragments(state.session);
+      candidateText.set(index, restorer);
+    }
+    return restorer;
+  };
+  const restoreStreamReply = value => {
+    if (!candidateText || !Array.isArray(value?.candidates)) return state.session.restoreValue(value);
+    let anyChanged = false;
+    const candidates = value.candidates.map(candidate => {
+      const index = candidate?.index ?? 0;
+      const rawParts = candidate?.content?.parts;
+      if (!Array.isArray(rawParts) && !candidate?.finishReason) return state.session.restoreValue(candidate);
+      let partsChanged = false;
+      const parts = [];
+      if (Array.isArray(rawParts)) {
+        for (const part of rawParts) {
+          if (part && typeof part.text === "string" && !part.thought) {
+            const nextText = textFragments(index).push(part.text);
+            if (nextText !== part.text) partsChanged = true;
+            parts.push(nextText === part.text ? part : { ...part, text: nextText });
+          } else {
+            if (part?.functionCall) {
+              const tail = candidateText.get(index)?.finish();
+              if (tail) { parts.push({ text: tail }); partsChanged = true; }
+            }
+            const restoredPart = state.session.restoreValue(part);
+            if (restoredPart !== part) partsChanged = true;
+            parts.push(restoredPart);
+          }
+        }
+      }
+      if (candidate?.finishReason) {
+        const tail = candidateText.get(index)?.finish();
+        if (tail) { parts.push({ text: tail }); partsChanged = true; }
+      }
+      const { content, ...candidateMeta } = candidate;
+      const restoredMeta = state.session.restoreValue(candidateMeta);
+      if (!partsChanged && restoredMeta === candidateMeta) return candidate;
+      anyChanged = true;
+      return {
+        ...restoredMeta,
+        ...(partsChanged ? { content: { role: "model", ...content, parts } } : content !== undefined ? { content } : {}),
+      };
+    });
+    const { candidates: _candidates, ...envelopeMeta } = value;
+    const restoredEnvelope = state.session.restoreValue(envelopeMeta);
+    return anyChanged || restoredEnvelope !== envelopeMeta ? { ...restoredEnvelope, candidates } : value;
+  };
   const emit = async value => {
-    abort.signal.throwIfAborted();
+    if (!terminalDelivered) abort.signal.throwIfAborted();
     const event = googleUsageEvent(value);
     if (event) captureUsage(event);
     if (terminalDelivered) {
@@ -512,7 +565,7 @@ export async function executeCustomNativeGemini({
       return;
     }
     if (value?.error) throw httpError("Gemini stream ended with an upstream error", 502);
-    const reply = state.session.restoreValue(value);
+    const reply = restoreStreamReply(value);
     const candidates = reply?.candidates || [];
     if (candidates.some(candidate => candidate.content?.parts?.some(part => part?.functionCall))) hasToolCalls = true;
     const visible = candidates.some(candidate => candidate.content?.parts?.some(visibleGeminiPart));
@@ -561,6 +614,10 @@ export async function executeCustomNativeGemini({
           throw httpError("The Antigravity reply delivery window ended", 499);
         }
         nativeOutputStarted = true;
+      }
+      if (hasTerminal && state.commitBinding) {
+        await confirmBinding(boundedTrailer ? undefined : streamIdleTimeoutMs);
+        state.commitBinding = null;
       }
       state.keepalive?.activity();
       if (!await writeOrDrain(res, "data: " + wrapped + "\n\n", { signal: abort.signal })) {
@@ -640,7 +697,7 @@ export async function executeCustomNativeGemini({
           for (const value of events.splice(0)) await emit(value);
           if (terminalDelivered && !trailerTimer) trailerTimer = setTimeout(stopReading, NATIVE_USAGE_TRAILER_MS);
         }
-        abort.signal.throwIfAborted();
+        if (!terminalDelivered) abort.signal.throwIfAborted();
       } finally {
         clearTimeout(trailerTimer);
         abort.signal.removeEventListener("abort", stopReading);
@@ -667,11 +724,11 @@ export async function executeCustomNativeGemini({
     if (stream) {
       if (state.commitBinding) await confirmBinding();
       recordTerminal(state.outcome, geminiTerminalDetails(state.finish, { hasToolCalls, origin: "upstream_response" }));
-      res.end();
+      if (!res.writableEnded && !res.destroyed) res.end();
     }
   } catch (error) {
     state.interruptedGatewayStream = Boolean(gateway && stream && !terminalDelivered);
-    sourceResponseFailed(upstream);
+    if (!terminalDelivered) sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream).catch(() => {});
     markResponseErrorOrigin("upstream_event");
     throw error;

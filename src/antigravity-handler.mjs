@@ -357,14 +357,13 @@ export function createAntigravityHandler({
           legacyModels ??= antigravityCopilotModels(models(config)).map(model => model.id);
           return continuationStore.conversation(owner, body.model, [id], previousOwner, { channel, legacyModels });
         };
-        const fromTools = continuation.scopeForChat(owner, body.model, chatInput.groups, { acceptCopilotModel: chatCopilot });
         const fromCheckpoint = checkpointRef && chatConversation("chat-checkpoint:" + checkpointRef);
         if (fromCheckpoint && !fromCheckpoint.matched) throw continuationError("history_unverified", "Antigravity could not verify this Chat checkpoint.");
-        const chatId = "chat:" + continuationStore.fingerprint(
-          chatInput.anchor ? "chat-conversation-anchor" : "chat-tool-scope",
-          chatInput.anchor || fromTools || fromCheckpoint.scope,
-        );
-        const anchored = chatConversation(chatId);
+        const anchorId = chatInput.anchor ? "chat:" + continuationStore.fingerprint("chat-conversation-anchor", chatInput.anchor) : null;
+        const anchoredByAnchor = anchorId ? chatConversation(anchorId) : null;
+        const fromTools = continuation.scopeForChat(owner, body.model, chatInput.groups, { acceptCopilotModel: chatCopilot });
+        const chatId = anchorId || "chat:" + continuationStore.fingerprint("chat-tool-scope", fromTools || fromCheckpoint.scope);
+        const anchored = anchoredByAnchor || chatConversation(chatId);
         const known = [fromTools, fromCheckpoint?.scope, anchored.matched ? anchored.scope : null].filter(Boolean);
         if (new Set(known).size > 1) throw continuationError("conversation_conflict", "The Chat history contains conflicting conversation evidence.");
         chatIdentity = { scope: known[0] ?? anchored.scope, aliases: [...anchored.aliases, ...(fromCheckpoint?.aliases ?? [])], owner };
@@ -961,7 +960,7 @@ export function createAntigravityHandler({
         if (proof.existing && proof.scope !== identity.scope) {
           throw continuationError("conversation_conflict", "This summary belongs to another conversation.");
         }
-        continuationStore.change(identity.scope, owner, db => db.bindAliases(proof.aliases));
+        continuationStore.change(identity.scope, owner, db => db.bindAliases(proof.aliases, { createScope: true }));
         return "\n<!--ccdx-chat:" + marker + "-->";
       };
       const reasoningEffort = converted.chat.reasoning_effort;

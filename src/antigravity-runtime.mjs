@@ -157,8 +157,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(protocol==="openai")return variants;
     return [...variants,...nativeModels(saved.native_source).map(row=>({...row,id:gatewayNativeAlias(row)}))];
   }
-  const gatewayCatalog=(saved=settings(),limit=gatewayDiscoversCatalog?32:Infinity,protocol=gateway?.protocol)=>
-    planAntigravityGatewayMenu(gatewayModels(saved,protocol),saved.default_model,limit);
+  const gatewayCatalog=(saved=settings(),limit,protocol=gateway?.protocol)=>
+    planAntigravityGatewayMenu(gatewayModels(saved,protocol),saved.default_model,limit??(gatewayDiscoversCatalog||protocol==="openai"?32:Infinity));
   const catalogRevision=rows=>JSON.stringify(rows.map(row=>[row.id,row.displayName,row.maxTokens,row.maxOutputTokens,row.supportsImages,row.effort]));
   async function prepareGateway(verified,protocol="genai"){
     const discovery=protocol==="genai"&&antigravityGroupingClient(verified?.version);

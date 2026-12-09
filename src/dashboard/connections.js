@@ -122,9 +122,11 @@
       toggle.addEventListener("change", () => void change({ operation: "client", id: current.id, enabled: toggle.checked,
         source: toggle.checked ? current.source : null, allowed: current.allowed, ...(Array.isArray(current.deployments) ? { deployments: current.deployments, default_model: current.default_model, auto_sync: current.auto_sync } : {}) }));
       const hit = node("label", undefined, "switch-hit");hit.append(toggle);row.append(title, hit);clientList.append(row);
-    }
-    for (const c of data.clients.filter(c => !c.enabled)) {
-      const row = node("div", undefined, "connection-row");row.append(node("span", c.name), button("api_restore", () => void change({ operation: "client", id: c.id, enabled: true, source: null, allowed: c.allowed })));disabledClients.append(row);
+      if (!current.enabled) {
+        const disabledRow = node("div", undefined, "connection-row");
+        disabledRow.append(node("span", current.name), button("api_restore", () => void change({ operation: "client", id: current.id, enabled: true, source: null, allowed: current.allowed })));
+        disabledClients.append(disabledRow);
+      }
     }
     el("connection-disabled-sources").hidden = !disabledSources.children.length;
     el("connection-disabled-clients").hidden = !disabledClients.children.length;

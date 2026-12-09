@@ -303,6 +303,28 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await page.locator("#connection-client-list .connection-row").filter({ hasText: "Claude App" }).waitFor();
         assert.equal(runtime.connections().clients.find(c => c.id === "claude_app").source, null);
         await page.locator("#connection-disabled-clients").waitFor({ state: "hidden" });
+        const disabledClients = page.locator("#connection-disabled-clients");
+        const disabledRows = disabledClients.locator(".connection-row");
+        const switchFor = name => page.locator("#connection-client-list").getByRole("switch", { name, exact: true });
+        await page.locator('[data-claude-client="claude_code"]').click();
+        await switchFor("Claude Code").uncheck();
+        await disabledClients.waitFor();
+        assert.equal(runtime.connections().clients.find(c => c.id === "claude_code").enabled, false);
+        await page.locator('[data-route="codex"]').click();
+        await switchFor("Codex App").waitFor();
+        assert.equal(await disabledClients.isHidden(), true, "Codex does not list disabled Claude clients");
+        assert.equal(await disabledRows.count(), 0);
+        await page.locator('[data-route="claude"]').click();
+        await page.locator('[data-claude-client="claude_app"]').click();
+        await switchFor("Claude App").waitFor();
+        assert.equal(await disabledClients.isHidden(), true, "Claude App does not list disabled Claude Code");
+        await page.locator('[data-claude-client="claude_code"]').click();
+        await disabledClients.waitFor();
+        assert.deepEqual(await disabledRows.locator("span").allTextContents(), ["Claude Code"]);
+        if (!await disabledClients.evaluate(details => details.open)) await disabledClients.locator("summary").click();
+        await disabledRows.locator("button").click();
+        await disabledClients.waitFor({ state: "hidden" });
+        assert.equal(await switchFor("Claude Code").isChecked(), true);
         if (options.get("--output")) { fs.mkdirSync(options.get("--output"), { recursive: true });await page.screenshot({ path: path.join(options.get("--output"), `${engine}-${palette}-${mode}.png`), fullPage: true }); }
         await page.locator('[data-route="models"]').click();await page.locator("#model-provider-github").click();
         await page.waitForFunction(()=>globalThis.ccdxAntigravity?.state&&!globalThis.ccdxAntigravity.pending);

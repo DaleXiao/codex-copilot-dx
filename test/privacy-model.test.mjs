@@ -290,3 +290,42 @@ test("single-job timeout cancels cleanly without killing healthy sibling jobs, a
   assert.equal(killed, 1);
   assert.equal(model.snapshot().consecutive_failures, 1);
 });
+
+test("stop+reload during async load never spawns duplicate workers or clobbers the newer load", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-gen-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const children = [];
+  const model = createPrivacyModel({
+    home, env: {},
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    spawnImpl: () => {
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stdin = new Writable({ write(bytes, _enc, done) {
+        const req = JSON.parse(bytes);
+        setImmediate(() => proc.stdout.write(JSON.stringify({ id: req.id, found: req.texts.map(() => []) }) + "\n"));
+        done();
+      } });
+      proc.killed = false;
+      proc.kill = () => { proc.killed = true;setImmediate(() => proc.emit("exit", 0)); };
+      children.push(proc);
+      setImmediate(() => proc.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n"));
+      return proc;
+    },
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+
+  // Start load #1, immediately stop() while installed() is in flight, then start load #2.
+  const first = model.load();
+  model.stop();
+  const second = model.load();
+  await assert.rejects(first, { code: "ccdx_privacy_cancelled" });
+  await second;
+  assert.equal(children.length, 1, "cancelled first load must not spawn an orphaned worker");
+  assert.deepEqual(await model.find(["ok"]), [[]]);
+  assert.equal(model.snapshot().state, "ready");
+});

@@ -53,7 +53,7 @@ function overlayToolStrings(target, source) {
 function leaves(value, add, inArguments = false) {
   if (typeof value === "string") return;
   if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) typeof value[i] === "string" ? add(value, i, value[i]) : leaves(value[i], add, inArguments);return; }
-  if (!value || typeof value !== "object") return;
+  if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
   if (!inArguments && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type))) return;
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue;
@@ -91,7 +91,7 @@ function requestTexts(body, protocol) {
     } else leaves(parent[key], add, true);
   };
   const descriptions = value => {
-    if (!value || typeof value !== "object") return;
+    if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) descriptions(value[i]);
       return;
@@ -109,7 +109,7 @@ function requestTexts(body, protocol) {
     descriptions(request.tools);
     for (const part of request.systemInstruction?.parts || []) if (typeof part?.text === "string") add(part, "text", part.text);
     for (const content of request.contents || []) for (const part of content.parts || []) {
-      if (part?.thoughtSignature || part?.thought_signature || part?.thought) continue;
+      if (part?.thought) continue;
       if (typeof part?.text === "string") add(part, "text", part.text);
       if (part?.functionCall?.args) leaves(part.functionCall.args, add, true);
       if (part?.functionResponse?.response) leaves(part.functionResponse.response, add, true);
@@ -375,7 +375,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       return out || value;
     }
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-    if (!inToolData && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type) || protocol === "gemini" && (value.thoughtSignature || value.thought_signature || value.thought))) return value;
+    if (!inToolData && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type) || protocol === "gemini" && value.thought)) return value;
     const keys = Object.keys(value);
     let out = null;
     for (let i = 0; i < keys.length; i++) {

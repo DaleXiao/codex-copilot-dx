@@ -64,7 +64,7 @@ export function createPrivacyModel(options = {}) {
   const jobTimeoutMs = Number.isSafeInteger(options.jobTimeoutMs) && options.jobTimeoutMs > 0 ? options.jobTimeoutMs : 300_000;
   const cancelGraceMs = Number.isSafeInteger(options.cancelGraceMs) && options.cancelGraceMs > 0 ? options.cancelGraceMs : 5_000;
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
-  let child, serial = 0, ready = null, install = null, downloadAbort, line = "", stopped = false;
+  let child, serial = 0, loadGeneration = 0, ready = null, install = null, downloadAbort, line = "", stopped = false;
   let consecutiveFailures = 0, retryAt = 0;
   let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, error: null };
   const jobs = new Map();
@@ -113,7 +113,7 @@ export function createPrivacyModel(options = {}) {
     if (install) return install;
     stopped = false;downloadAbort = new AbortController();const signal = downloadAbort.signal;
     const report = next => {
-      if (!background || !child) return set(next);
+      if (!background) return set(next);
       if (next.state !== undefined) set({ component_update: next.state, component_update_error: next.error || null });
     };
     install = (async () => {
@@ -150,13 +150,14 @@ export function createPrivacyModel(options = {}) {
       }
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
       report({ state: background ? "staged" : "installed", error: null });
-    })().catch(error => { if (signal.aborted || stopped) { report({ state: "not_downloaded", error: null });throw privacyFailure("cancelled"); }report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });throw privacyFailure("download_unavailable"); })
+    })().catch(error => { if (signal.aborted || stopped) { report({ state: background ? null : "not_downloaded", error: null });throw privacyFailure("cancelled"); }report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });throw privacyFailure("download_unavailable"); })
       .finally(() => { install = null;downloadAbort = null; });
     return install;
   }
   function fail({ record = true } = {}) {
     const failedUnexpectedly = !stopped && record;
     const current = child;
+    loadGeneration++;
     child = null;ready = null;line = "";current?.kill();
     for (const job of jobs.values()) {
       clearTimeout(job.timer);
@@ -176,22 +177,29 @@ export function createPrivacyModel(options = {}) {
       const blocked = heldBackError();
       if (blocked) return Promise.reject(blocked);
     }
-    ready = (async () => {
-      if (!await installed()) { set({ state: "not_downloaded" });throw privacyFailure("not_downloaded"); }
-      if (stopped) throw privacyFailure("cancelled");
+    const generation = ++loadGeneration;
+    const pending = (async () => {
+      if (!await installed()) {
+        if (generation === loadGeneration) set({ state: "not_downloaded" });
+        throw privacyFailure("not_downloaded");
+      }
+      if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
       set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
         ...(componentRelease === paths.release ? { component_update: null, component_update_error: null } : {}) });
       return new Promise((resolve, reject) => {
+      if (stopped || generation !== loadGeneration) { reject(privacyFailure("cancelled"));return; }
       const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
       let current;
-      try { current = child = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
-      catch { fail();reject(privacyFailure("engine_unavailable"));return; }
+      try { current = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
+      catch { if (generation === loadGeneration) fail();reject(privacyFailure("engine_unavailable"));return; }
+      if (stopped || generation !== loadGeneration) { current.kill();reject(privacyFailure("cancelled"));return; }
+      child = current;
       const timer = setTimeout(() => {
         reject(privacyFailure("load_timeout"));
         if (current === child) fail();
       }, 60000);
       current.stdout.on("data", bytes => {
-        if (current !== child) return;
+        if (current !== child || generation !== loadGeneration) return;
         line += bytes.toString("utf8");if (Buffer.byteLength(line) > 8 * 1024 * 1024) { fail();return; }
         let end;
         while ((end = line.indexOf("\n")) >= 0) {
@@ -222,11 +230,12 @@ export function createPrivacyModel(options = {}) {
           } catch { clearTimeout(timer);reject(privacyFailure("engine_invalid"));if (current === child) fail();return; }
         }
       });
-      const ended = () => { clearTimeout(timer);reject(privacyFailure(stopped ? "cancelled" : "engine_unavailable"));if (current === child) fail(); };
+      const ended = () => { clearTimeout(timer);reject(privacyFailure(stopped || generation !== loadGeneration ? "cancelled" : "engine_unavailable"));if (current === child) fail(); };
       current.on("error", ended);current.on("exit", ended);current.stdin.on("error", ended);
       });
-    })().catch(error => { ready = null;throw error; });
-    return ready;
+    })().catch(error => { if (ready === pending) ready = null;throw error; });
+    ready = pending;
+    return pending;
   }
   async function find(texts, { signal, isNeeded, onSubmitted, workSignal, cacheWindows, onWindowWork, onPlan } = {}) {
     if (signal?.aborted) throw signal.reason;await load({ bypassBackoff: false });if (signal?.aborted) throw signal.reason;
@@ -293,7 +302,7 @@ export function createPrivacyModel(options = {}) {
       workSignal?.addEventListener("abort", cancelWork, { once: true });if (workSignal?.aborted) cancelWork();
     });
   }
-  function stop() { stopped = true;downloadAbort?.abort();resetBackoff();if (!jobs.size) { child?.kill();child = null;ready = null;line = "";set({ state: "installed", error: null }); } }
+  function stop() { stopped = true;downloadAbort?.abort();resetBackoff();if (!jobs.size) { loadGeneration++;child?.kill();child = null;ready = null;line = "";set({ state: "installed", error: null }); } }
   function snapshot() {
     if (!child && !install && ["installed", "not_downloaded"].includes(state.state)) {
       try {

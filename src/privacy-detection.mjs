@@ -185,7 +185,7 @@ export function createPrivacyDetection(model, {
       for (const entry of batch.length ? batch : turn.entries) {
         // A new waiter that joined a canceling native job resumes only after
         // physical acknowledgement; completed native windows remain reusable.
-        if (!closed && error.code === "ccdx_privacy_cancelled" && needed(entry)) {
+        if (!closed && lease.controller.signal.aborted && error.code === "ccdx_privacy_cancelled" && needed(entry)) {
           entry.submitted = false;entry.batch = null;
           if (entry.wait) entry.wait.startedAt = null;
           turn.entries.push(entry);

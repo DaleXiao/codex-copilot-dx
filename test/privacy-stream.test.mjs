@@ -247,3 +247,21 @@ test("fragmented large SSE frames and split CR/CRLF/LF delimiters stream linearl
   assert.equal(stream.completed(), true);
   assert.equal(events(output)[0].delta, `x`.repeat(128 * 1024) + restored + `y`.repeat(1024));
 });
+
+test("response.mcp_call_arguments.delta restores split placeholders with valid JSON escaping", () => {
+  const secretWithQuote = 'token-"quoted"\nline2';
+  const customSession = {
+    restoreText: value => value.replaceAll(placeholder, secretWithQuote),
+    restoreValue: value => JSON.parse(JSON.stringify(value).replaceAll(placeholder, secretWithQuote.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n"))),
+  };
+  const stream = createPrivacyStream(customSession);
+  const encoded = JSON.stringify({ auth: placeholder });
+  let output = stream.push(wire({ type: "response.output_item.added", output_index: 0, item: { id: "mc_1", type: "mcp_call", arguments: "" } }));
+  output += stream.push(wire({ type: "response.mcp_call_arguments.delta", output_index: 0, item_id: "mc_1", delta: encoded.slice(0, 18) }));
+  output += stream.push(wire({ type: "response.mcp_call_arguments.delta", output_index: 0, item_id: "mc_1", delta: encoded.slice(18) }));
+  output += stream.push(wire({ type: "response.mcp_call_arguments.done", output_index: 0, item_id: "mc_1", arguments: encoded }));
+  output += stream.push(wire({ type: "response.completed", response: { id: "r_mcp", status: "completed", output: [{ id: "mc_1", type: "mcp_call", arguments: encoded }] } }));
+  output += stream.finish();
+  const joined = events(output).filter(e => e.type === "response.mcp_call_arguments.delta").map(e => e.delta).join("");
+  assert.deepEqual(JSON.parse(joined), { auth: secretWithQuote });
+});

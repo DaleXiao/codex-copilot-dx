@@ -438,3 +438,47 @@ test("restoreValue shares unchanged references without mutating inputs when rest
   assert.equal(mixed.replace.text, `val=${token}`);
   session.release();
 });
+
+test("Gemini leaves() skips JSON.rawJSON and thoughtSignature parts mask and restore symmetrically", async () => {
+  const secret = "ghp_" + "G".repeat(24);
+  const input = {
+    request: {
+      contents: [
+        { role: "user", parts: [{ text: `use ${secret}` }] },
+        { role: "model", parts: [
+          { text: `internal ${secret}`, thought: true, thoughtSignature: "sig-thought" },
+          { text: `reply ${secret}`, thoughtSignature: "sig-text" },
+          { functionCall: { name: "run", args: { cmd: `echo ${secret}`, id: JSON.rawJSON("9007199254740993") } }, thoughtSignature: "sig-call" },
+        ] },
+        { role: "user", parts: [{ functionResponse: { name: "run", response: { exact: JSON.rawJSON("12345678901234567890"), text: `out ${secret}` } } }] },
+      ],
+    },
+  };
+  const session = await maskPrivacyRequest(input, { ...options, protocol: "gemini" });
+  const parts = session.body.request.contents[1].parts;
+  assert.equal(parts[0].text, `internal ${secret}`, "thought=true part remains untouched");
+  assert.equal(parts[0].thoughtSignature, "sig-thought");
+  assert.doesNotMatch(parts[1].text, new RegExp(secret));
+  assert.equal(parts[1].thoughtSignature, "sig-text");
+  assert.doesNotMatch(parts[2].functionCall.args.cmd, new RegExp(secret));
+  assert.equal(parts[2].thoughtSignature, "sig-call");
+  assert.equal(JSON.stringify(parts[2].functionCall.args.id), "9007199254740993");
+  assert.equal(JSON.stringify(session.body.request.contents[2].parts[0].functionResponse.response.exact), "12345678901234567890");
+  assert.doesNotMatch(session.body.request.contents[2].parts[0].functionResponse.response.text, new RegExp(secret));
+
+  const token = parts[1].text.match(/\{\{CCDX_[a-f0-9]{24}\}\}/)[0];
+  const response = {
+    candidates: [{ content: { parts: [
+      { text: `thinking ${token}`, thought: true, thoughtSignature: "sig-r0" },
+      { text: `visible ${token}`, thoughtSignature: "sig-r1" },
+      { functionCall: { name: "run", args: { cmd: `echo ${token}` } }, thoughtSignature: "sig-r2" },
+    ] } }],
+  };
+  const restored = session.restoreValue(response);
+  assert.equal(restored.candidates[0].content.parts[0].text, `thinking ${token}`);
+  assert.equal(restored.candidates[0].content.parts[1].text, `visible ${secret}`);
+  assert.equal(restored.candidates[0].content.parts[1].thoughtSignature, "sig-r1");
+  assert.equal(restored.candidates[0].content.parts[2].functionCall.args.cmd, `echo ${secret}`);
+  assert.equal(restored.candidates[0].content.parts[2].thoughtSignature, "sig-r2");
+  session.release();
+});

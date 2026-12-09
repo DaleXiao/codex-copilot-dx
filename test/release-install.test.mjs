@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { downloadRelease, packageMetadata, protectInstallation, releaseBytes, releaseChecksum, runtimeReleaseTarget, remoteDownloadDenied } from "../src/release-install.mjs";
+import { downloadRelease, packageMetadata, protectInstallation, releaseBytes, releaseChecksum, runtimeReleaseTarget, remoteDownloadDenied, verifyPackageRuntime } from "../src/release-install.mjs";
 function artifact(version = "1.2.1", name = "codex-copilot-dx", extra = {}) {
   const bytes = Buffer.from(JSON.stringify({ name, version, ...extra })), header = Buffer.alloc(512);
   header.write("package/package.json");header.write(bytes.length.toString(8).padStart(11, "0"), 124);header[156] = 48;
@@ -72,6 +72,30 @@ test("downloads reject refusal, oversized and truncated bodies, and untrusted re
   const response = new Response("x");Object.defineProperty(response, "url", { value: "https://attacker.example/asset" });
   await assert.rejects(releaseBytes("https://github.com/a", { maxBytes: 10, fetchImpl: async () => response }), /refused/);
 });
+test("runtime verification loads new dependencies when declared and permits older package manifests", t => {
+  const root = directory(t);
+  const manifest = path.join(root, "package.json");
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  const prepare = (version, dependencies) => {
+    fs.writeFileSync(manifest, JSON.stringify({ name: "codex-copilot-dx", version, dependencies }));
+    fs.writeFileSync(path.join(bin, "cli.mjs"), `console.log("ccdx v${version} by fixture");`);
+  };
+  const module = (name, source) => {
+    const folder = path.join(root, "node_modules", name);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "index.js"), source);
+  };
+  module("sharp", "module.exports=()=>({png(){return this},toBuffer(){return Promise.resolve()}})");
+  prepare("0.9.31", { sharp: "fixture" });
+  assert.doesNotThrow(() => verifyPackageRuntime(root, "0.9.31"));
+  prepare("1.6.10", { sharp: "fixture", "smol-toml": "fixture", ajv: "fixture" });
+  module("smol-toml", "module.exports={};");
+  assert.throws(() => verifyPackageRuntime(root, "1.6.10"), /Cannot find module 'ajv'/);
+  module("ajv", "module.exports={};");
+  assert.doesNotThrow(() => verifyPackageRuntime(root, "1.6.10"));
+});
+
 test("failed installation restores prior package and command bytes, success removes the backup", t => {
   const root = directory(t), prefix = path.join(root, "prefix 中文 & ! %PATH%"), target = path.join(prefix, "lib", "node_modules", "codex-copilot-dx");
   fs.mkdirSync(target, { recursive: true });fs.mkdirSync(path.join(prefix, "bin"));

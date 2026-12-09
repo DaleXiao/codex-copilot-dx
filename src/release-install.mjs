@@ -224,7 +224,7 @@ export function runtimeVerificationScript(target, version, { brokerRequired = fa
   const brokerCheck = brokerRequired
     ? "if(!r('@azure/msal-node-runtime').msalNodeRuntime)throw Error('Native broker unavailable');"
     : "";
-  return `const {createRequire}=require('node:module');const r=createRequire(${pkgFile});const pkg=r('./package.json');if(pkg.name!=='codex-copilot-dx'||pkg.version!==${expectedVersion})throw Error('Version mismatch');r('smol-toml');r('ajv');r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerCheck}}).catch(e=>{console.error(e.message);process.exitCode=1});`;
+  return `const {createRequire}=require('node:module');const r=createRequire(${pkgFile});const pkg=r('./package.json');if(pkg.name!=='codex-copilot-dx'||pkg.version!==${expectedVersion})throw Error('Version mismatch');for(const name of ['smol-toml','ajv'])if(Object.hasOwn(pkg.dependencies||{},name))r(name);r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerCheck}}).catch(e=>{console.error(e.message);process.exitCode=1});`;
 }
 
 export function verifyPackageRuntime(target, version, { brokerRequired = false } = {}) {

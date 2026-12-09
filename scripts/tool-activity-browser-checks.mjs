@@ -153,7 +153,8 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
   await page.emulateMedia({ reducedMotion: "no-preference" });
   if (await page.evaluate(() => Boolean(document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"')
     && document.createElement("canvas").getContext("webgl")))) {
-    await page.waitForFunction(() => window.__activityVideo?.videoWidth === 1440 && window.__activityVideo.currentTime > .2);
+    await page.waitForFunction(() => window.__activityVideo?.videoWidth === 1920
+      && window.__activityVideo.videoHeight === 640 && window.__activityVideo.currentTime > .2);
     await page.waitForFunction(hasRedCar);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.waitForFunction(() => window.__activityVideo.paused && document.getElementById("tool-activity").dataset.paused === "true",

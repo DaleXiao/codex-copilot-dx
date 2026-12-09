@@ -1,8 +1,8 @@
 (() => {
   const script = new URL(document.currentScript.src);
   const pitStop = script.pathname === "/tool-activity-pit-stop.js";
-  const sceneWidth = pitStop ? 960 : 1600, sceneHeight = pitStop ? 480 : 1000;
-  const crop = pitStop ? { x: 0, y: 0, width: 960, height: 480 } : { x: 224, y: 96, width: 1120, height: 880 };
+  const sceneWidth = pitStop ? 1280 : 1600, sceneHeight = pitStop ? 640 : 1000;
+  const crop = pitStop ? { x: 0, y: 0, width: sceneWidth, height: sceneHeight } : { x: 224, y: 96, width: 1120, height: 880 };
   const packedWidth = crop.width * 1.5;
   function asset(extension) {
     const url = new URL(script);

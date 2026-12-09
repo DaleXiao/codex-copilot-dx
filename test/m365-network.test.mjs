@@ -116,3 +116,22 @@ test('Node and native Windows M365 target policy name the same fixed production 
   const fetch = requestFetch(() => assert.fail('No request to the old environment'));
   await assert.rejects(fetch('https://df.loki.delve.office.com/api/v1/llmapi/models'));
 });
+
+test('M365 mid-stream abort propagates the caller abort reason without delivering buffered chunks', async () => {
+  const { PassThrough } = await import('node:stream');
+  const { M365_API_BASE } = await import('../src/providers/m365-endpoint.mjs');
+  let incoming;
+  const send = requestFetch((_options, reply) => {
+    const req = new EventEmitter();req.destroy = () => {};
+    req.end = () => queueMicrotask(() => {
+      incoming = new PassThrough();incoming.statusCode = 200;incoming.headers = {};reply(incoming);incoming.write('buffered');
+    });return req;
+  });
+  const controller = new AbortController();
+  const res = await send(`${M365_API_BASE}/responses`, { method: 'POST', signal: controller.signal });
+  await new Promise(setImmediate);
+  const reason = Object.assign(new Error('idle'), { name: 'AbortError', code: 'ccdx_stream_idle_timeout' });
+  controller.abort(reason);
+  const reader = res.body.getReader();
+  await assert.rejects(reader.read(), err => err === reason);
+});

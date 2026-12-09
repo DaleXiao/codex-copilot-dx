@@ -24,7 +24,12 @@ async function recoverSelectedRoute(prepared, routePlan, error, { req, env, sign
   try {
     const { recoverLocalCompaction } = await import("./local-compaction-recovery.mjs");
     const restored = await recoverLocalCompaction(prepared, { request: req, env, signal, assertActive, reserveHistory, maxBytes: MAX_DECODED_BODY_BYTES });
-    return applyResponseHistoryRoutePlan(restored, routePlan);
+    try {
+      return applyResponseHistoryRoutePlan(restored.reqContext, routePlan);
+    } catch (routeError) {
+      restored.releasePreparation?.();
+      throw routeError;
+    }
   } catch (failure) {
     assertActive?.();
     error.jsonBody.error.recovery.local_status = /^[a-z][a-z_]{1,60}$/.test(failure.code || "") ? failure.code : "local_history_unavailable";

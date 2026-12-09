@@ -325,7 +325,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
           const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous?.count) : null;
           const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
           for (const event of events) await deliver(event, snapshot);
-          if (snapshot === settings) remember(file, { stamp, count: claude?.count });
+          if (snapshot === settings) remember(file, { stamp, count: claude ? claude.count : previous?.count });
         } catch { /* The client may be writing or rotating its session file. */ }
       }
       return true;

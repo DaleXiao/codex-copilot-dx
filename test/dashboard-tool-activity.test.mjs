@@ -55,6 +55,67 @@ test("robot keeps its poster and does not start a late media load after motion s
   assert.equal(requests.length, 2);
 });
 
+test("robot retries transient mp4 fetch failure and recovers compositing after WebGL context restore", async () => {
+  const requests = [], painted = [], poster = { width: 1120, height: 880 };
+  let mp4Attempts = 0, plays = 0, pauses = 0, lost = false, readyCalls = 0, setups = 0;
+  const listeners = new Map();
+  const video = { readyState: 2, videoWidth: 1680, videoHeight: 880, addEventListener() {}, play() { plays++;return Promise.resolve(); }, pause() { pauses++; } };
+  const gl = {
+    getProgramParameter: () => true, isContextLost: () => lost,
+    linkProgram() { setups++; },
+  };
+  for (const method of ["createProgram", "createShader", "shaderSource", "compileShader", "attachShader", "deleteShader", "useProgram",
+    "bindBuffer", "createBuffer", "bufferData", "getAttribLocation", "enableVertexAttribArray", "vertexAttribPointer", "bindTexture", "createTexture",
+    "texParameteri", "viewport", "texImage2D", "texSubImage2D", "drawArrays"]) gl[method] = () => {};
+  const surface = { getContext: () => gl, addEventListener(type, fn) { listeners.set(type, fn); } };
+  class BlobURL extends URL { static createObjectURL() { return "blob:fixture"; } }
+  const context = {
+    document: { currentScript: { src: "http://127.0.0.1/tool-activity-robot.js?v=fixture" }, createElement: tag => tag === "video" ? video : surface },
+    URL: BlobURL, createImageBitmap: async () => poster,
+    fetch(url) {
+      requests.push(url.href);
+      if (url.pathname.endsWith(".mp4")) {
+        mp4Attempts++;
+        if (mp4Attempts === 1) return Promise.reject(new Error("transient network error"));
+      }
+      return Promise.resolve({ ok: true, blob: async () => ({}) });
+    },
+  };
+  runInNewContext(videoScript, context);
+  const draw = context.ccdxToolRobot({ setTransform() {}, drawImage(frame) { painted.push(frame); } }, () => { readyCalls++; });
+  await new Promise(setImmediate);
+  const paint = time => draw("robot", { time, width: 576, height: 360, dpr: 2 });
+
+  // First play attempt hits transient mp4 failure; loading resets so a subsequent retry succeeds.
+  draw.setPlaying(true);
+  await new Promise(setImmediate);
+  assert.equal(mp4Attempts, 1);
+  assert.equal(plays, 0);
+  draw.setPlaying(false);
+  draw.setPlaying(true);
+  await new Promise(setImmediate);
+  assert.equal(mp4Attempts, 2);
+  assert.equal(plays, 1);
+  paint(1);
+  assert.equal(painted.at(-1), surface);
+
+  // WebGL context lost prevents default, pauses video, falls back to poster; context restored rebuilds GL state and resumes.
+  let prevented = false;
+  lost = true;
+  listeners.get("webglcontextlost")({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  paint(2);
+  assert.equal(painted.at(-1), poster);
+  const setupsBefore = setups, playsBefore = plays, readyBefore = readyCalls;
+  lost = false;
+  listeners.get("webglcontextrestored")();
+  assert.equal(setups, setupsBefore + 1);
+  assert.equal(plays, playsBefore + 1);
+  assert.equal(readyCalls, readyBefore + 1);
+  paint(3);
+  assert.equal(painted.at(-1), surface);
+});
+
 function fixture(saved, { deferLoad = false } = {}) {
   const elements = new Map(), frames = new Map(), timers = new Map(), listeners = new Map();
   const downloads = [];

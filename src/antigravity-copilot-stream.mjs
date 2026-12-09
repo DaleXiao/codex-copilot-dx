@@ -54,6 +54,10 @@ export async function deliverCopilotJsonReply({
   const restored = state.session.restoreValue(result);
   const choice = data.choices[0];
   const parts = restored.candidates[0].content.parts;
+  for (const part of parts) {
+    if (part.functionCall) Object.assign(part, state.session.restoreToolValue(part));
+    else if (part.thought && typeof part.text === "string" && state.session.count) part.text = state.session.restoreText(part.text);
+  }
   const calls = parts.flatMap(part => part.functionCall ? [part.functionCall] : []);
   const opaque = choice.finish_reason === "tool_calls" && calls.length && Array.isArray(choice.message.tool_calls)
     ? { value: choice.message.reasoning_opaque, ids: choice.message.tool_calls.map(call => call.id), model: target.model }
@@ -122,6 +126,7 @@ export async function deliverCopilotStreamReply({
   let opaque, emittedCalls;
   const onOpaque = scope || continued ? (value, ids) => { opaque = { value, ids, model: target.model }; } : undefined;
   const text = session.count ? createPrivacyTextFragments(session) : { push: value => value, finish: () => "" };
+  const thoughtText = session.count && !chatGateway ? createPrivacyTextFragments(session) : null;
   const refusal = session.count && chatGateway ? createPrivacyTextFragments(session) : null;
   const reasoningFragments = session.count && chatGateway ? new Map() : null;
   const reasoningRestorer = field => {
@@ -220,6 +225,10 @@ export async function deliverCopilotStreamReply({
         sawStreamToolCall = true;
         if (!gateway && !continued) markFirstOutput("delta");
         if (!chatGateway) {
+          const thoughtTail = thoughtText?.finish();
+          if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
+            throw httpError("Antigravity client disconnected", 499);
+          }
           const tail = text.finish();
           if (tail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: tail }] } }] } })) {
             throw httpError("Antigravity client disconnected", 499);
@@ -229,9 +238,17 @@ export async function deliverCopilotStreamReply({
         if ((scope || continued || gateway) && (!emittedCalls || emittedCalls.length <= 256)) {
           (emittedCalls ||= []).push(part.functionCall);
         }
-      } else if (!chatGateway && typeof part.text === "string" && !part.thought) {
-        part.text = text.push(part.text);
-        if (part.text) markFirstOutput("delta");
+      } else if (!chatGateway && typeof part.text === "string") {
+        if (part.thought) {
+          if (thoughtText) part.text = thoughtText.push(part.text);
+        } else {
+          const thoughtTail = thoughtText?.finish();
+          if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
+            throw httpError("Antigravity client disconnected", 499);
+          }
+          part.text = text.push(part.text);
+          if (part.text) markFirstOutput("delta");
+        }
       }
     }
     if (chatGateway) {
@@ -320,6 +337,10 @@ export async function deliverCopilotStreamReply({
       continue;
     }
     if (candidate?.finishReason) {
+      const thoughtTail = thoughtText?.finish();
+      if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
+        throw httpError("Antigravity client disconnected", 499);
+      }
       const tail = text.finish();
       if (tail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: tail }] } }] } })) {
         throw httpError("Antigravity client disconnected", 499);

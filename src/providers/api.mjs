@@ -30,6 +30,7 @@ import { SOURCE_LIMIT_EVIDENCE, sourceLimitFeedback } from "../source-admission.
 import { upstreamRetryAfter } from "../upstream-headers.mjs";
 import { createClaudeHealthProbes } from "./claude-health-probes.mjs";
 import { responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
+import { compactionInputWithoutTrigger } from "../responses-compaction.mjs";
 
 const paths = { messages: "/v1/messages", responses: "/v1/responses", chat: "/v1/chat/completions", gemini: "/v1beta/models:generateContent" };
 const geminiModelId = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,139}$/.test(id) && !id.includes("..");
@@ -258,7 +259,12 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       const final = enforceResponsesPayloadByteBudget(body, prepared, { assertActive: options.assertActive });
       return request(config.endpoints.responses, body, { ...options, bodyText: final.bodyText });
     },
-    responsesCompact(body, options = {}) { selected(body.model, "responses");return request(config.endpoints.responses.replace(/\/+$/, "") + "/compact", body, { ...options, skipCallLessRetry: true }); },
+    responsesCompact(body, options = {}) {
+      selected(body.model, "responses");
+      const { stream: _stream, ...rest } = body;
+      const outgoing = Array.isArray(rest.input) ? { ...rest, input: compactionInputWithoutTrigger(rest.input) } : rest;
+      return request(config.endpoints.responses.replace(/\/+$/, "") + "/compact", outgoing, { ...options, bodyText: undefined, skipCallLessRetry: true });
+    },
     chatCompletions(body, options = {}) { selected(body.model, "chat");return request(config.endpoints.chat, body, options, "chat"); },
     messages(body, options = {}) {
       const model = selected(body.model, "messages");
@@ -368,7 +374,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     compatibility: { hasRetry: () => false, selectRetry: async () => null,
       async openResponse(context, upstream, options) {
         let headersObserved = false;
-        const resp = await upstream(context.body, { assertActive: options.assertPrepareActive, signal: options.signal, currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart,
+        const resp = await upstream(context.body, { sourceBodyManaged: true, assertActive: options.assertPrepareActive, signal: options.signal, currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart,
           onUpstreamErrorHeaders(status) { headersObserved = true;markUpstreamHeaders(status);options.releaseRequest?.(context); } });
         if (!headersObserved) markUpstreamHeaders(resp.status);
         if (resp[CALL_LESS_TOOL_RETRIED]) context = adaptCallLessContext(context) || context;

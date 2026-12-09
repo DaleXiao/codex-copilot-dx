@@ -88,6 +88,7 @@ const OMIT_ENCRYPTED_CONTENT = Symbol("omit-encrypted-content");
 const ENCRYPTED_HISTORY_REBASE = Symbol("encrypted-history-rebase");
 const RELEASE_HISTORY_INPUT = Symbol("release-history-input");
 const RELEASED_MATERIALIZED_HISTORY = Symbol("released-materialized-history");
+const RELEASED_MATERIALIZED_START = Symbol("released-materialized-start");
 const HISTORY_PRESSURE_ROOT = Symbol("history-pressure-root");
 const ENCRYPTED_TOOL_OUTPUT_MARKER = "[CCDX: encrypted tool output omitted because upstream could not decrypt it.]";
 
@@ -446,6 +447,7 @@ export function prepareResponsesRequest(reqBody, {
 export function dropMaterializedResponseHistory(reqContext) {
   const releaseInput = reqContext?.[RELEASE_HISTORY_INPUT];
   if (!Array.isArray(releaseInput)) return false;
+  reqContext[RELEASED_MATERIALIZED_START] = reqContext.currentInputStart;
   reqContext.body = { ...reqContext.body, input: releaseInput };
   reqContext.inputItems = releaseInput;
   delete reqContext[RELEASE_HISTORY_INPUT];
@@ -456,7 +458,19 @@ export function dropMaterializedResponseHistory(reqContext) {
 
 export function restoreMaterializedResponseHistoryForRetry(reqContext, { assertActive, historySnapshot, resolveCompaction } = {}) {
   assertActive?.();
-  if (!reqContext?.[RELEASED_MATERIALIZED_HISTORY] || !reqContext.historyParentId) return reqContext;
+  if (!reqContext?.[RELEASED_MATERIALIZED_HISTORY]) return reqContext;
+  if (!reqContext.historyParentId) {
+    if (!Array.isArray(reqContext.historyInputItems)) return reqContext;
+    const restored = {
+      ...reqContext,
+      body: { ...reqContext.body, input: cloneJson(reqContext.historyInputItems) },
+      inputItems: reqContext.historyInputItems,
+      currentInputStart: reqContext[RELEASED_MATERIALIZED_START] ?? 0,
+    };
+    delete restored[RELEASED_MATERIALIZED_HISTORY];
+    delete restored[RELEASED_MATERIALIZED_START];
+    return restored;
+  }
   const body = cloneJson(reqContext.body);
   body.previous_response_id = reqContext.historyParentId;
   body.input = cloneJson(reqContext.historyInputItems || reqContext.body.input);

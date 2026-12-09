@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { recoverLocalCompaction } from "../src/local-compaction-recovery.mjs";
+import { applySelectedRoute } from "../src/responses-route-preparation.mjs";
+import { createRoutePlan } from "../src/route-plan.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
 import { openCopilotResponse } from "../src/copilot-responses-compat.mjs";
@@ -270,4 +272,22 @@ test("upstream exceptions after restoration release the transferred reservation"
   await assert.rejects(openCopilotResponse(f.context, async () => { if (++calls === 1) return new Response(errorText, { status: 400 });throw new Error("fixture upstream failure"); },
     { restorePlaintextHistory: context => recoverLocalCompaction(context, { ...f, reserveHistory: async () => () => { releases++; } }) }), /fixture upstream failure/);
   assert.equal(releases, 1);assert.equal(calls, 2);
+});
+
+test("provider-switch route recovery unwraps recovered reqContext cleanly without throwing", async t => {
+  const f = fixture(t);
+  const previousPlan = createRoutePlan({ disposition: "relay", origin: "ccdx", profile: "provider-a", surface: "responses", protocol: "openai-responses", model: "gpt-6-astra" });
+  const targetPlan = createRoutePlan({ disposition: "relay", origin: "ccdx", profile: "provider-b", surface: "responses", protocol: "openai-responses", model: "gpt-6-astra" });
+  const prepared = {
+    ...f.context,
+    historyRouteMetadata: [{ affinity: { origin: previousPlan.origin, profile: previousPlan.profile, protocol: previousPlan.protocol, model: previousPlan.model }, hasOpaque: true }],
+  };
+  const routed = await applySelectedRoute(prepared, targetPlan, {
+    req: f.request,
+    env: f.env,
+  });
+  assert.ok(routed?.body, "recovered route must unwrap reqContext with a valid body");
+  assert.deepEqual(routed.body.input, [...history, message("user", "Continue.")]);
+  assert.equal(routed.routePlan, targetPlan);
+  assert.equal(routed.historyParentId, null);
 });

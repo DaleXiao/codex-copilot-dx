@@ -417,6 +417,7 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
   const thinking = chatThinking(message);
   if (typeof thinking === "string" && thinking) parts.push({ text: thinking, thought: true });
   for (const { text, thought } of chatOutputParts(message.content)) parts.push({ text, ...(thought ? { thought: true } : {}) });
+  if (typeof message.refusal === "string" && message.refusal) parts.push({ text: message.refusal });
   // A truncated or filtered turn may have unfinished tool arguments. It did
   // not authorize a tool call, even if some of those arguments are parseable.
   if (reason === "tool_calls") for (const call of tools) parts.push(chatFunctionPart(call, originalNames));

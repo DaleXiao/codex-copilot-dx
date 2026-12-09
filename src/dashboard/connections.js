@@ -1,6 +1,6 @@
 (() => {
   const el = id => document.getElementById(id), root = el("connection-sources");if (!root) return;
-  const words = (node, key, args) => globalThis.ccdxLanguage.set(node, key, args), format = key => globalThis.ccdxLanguage.format(key);
+  const words = (node, key, args) => globalThis.ccdxLanguage.set(node, key, args), format = (key, args) => globalThis.ccdxLanguage.format(key, args);
   let data = null, editing = null, editingClient = null, disabling = null, models = [], selectedModels = new Set(), busy = false, generation = 0;
   let claudeClient = "claude_app", bindingSelection = new Set(), bindingDefault = null, bindingImageModel = null, bindingImageDirty = false, bindingDirty = false;
   let bindingEfforts = new Map();

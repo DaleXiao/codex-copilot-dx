@@ -78,6 +78,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS scopes_owner ON scopes(owner);
+        CREATE INDEX IF NOT EXISTS scopes_accessed ON scopes(accessed);
         CREATE TABLE IF NOT EXISTS aliases (
           id TEXT PRIMARY KEY, scope TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
           conversation TEXT NOT NULL

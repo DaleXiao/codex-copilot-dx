@@ -58,6 +58,12 @@ export {
 const isLegacyRecoveryAttempt = (attempt, migration) => Boolean(attempt &&
   (attempt.value.legacyRecovery === true || migration && migration.confirmationGuard !== true));
 
+function canonicalToolResultContent(content) {
+  let parsed;
+  try { parsed = parseAntigravityJSON(content); } catch {}
+  return canonical(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { output: content });
+}
+
 export function createAntigravityContinuation(store, { allowFamily = false } = {}) {
   const active = new Set();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
@@ -330,7 +336,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       value = recoveryRequest(cut);
       if (parallel.proof) {
         parallelProof = parallel.proof;
-        parallelParts = value.contents.at(-3).parts;
+        parallelParts = value.contents[value.contents.length - (contents.length - cut.through) - 2]?.parts;
       }
     }
     if (manualRecovery || canRecover) {
@@ -516,7 +522,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
           const staged = latest?.state === "tool_wait" && db.get("checkpoint", latest.id)?.value;
           const pendingResults = new Map((staged?.messages || []).filter(message => message.role === "tool")
-            .map(message => [message.tool_call_id, index("tool-result", canonical(parseAntigravityJSON(message.content)))]));
+            .map(message => [message.tool_call_id, index("tool-result", canonicalToolResultContent(message.content))]));
           let receiptBoundary;
           for (const [call, result] of results) {
             const prior = previousResults.get(result.id), fresh = result.trailing || waitingIds.has(call);
@@ -524,7 +530,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
               throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
             }
             if (!prior && !fresh) continue;
-            const resultDigest = index("tool-result", canonical(parseAntigravityJSON(result.content)));
+            const resultDigest = index("tool-result", canonicalToolResultContent(result.content));
             if (pendingResults.has(call) && pendingResults.get(call) !== resultDigest) {
               throw continuationError("tool_result_conflict", "Antigravity changed a tool result retained by the checkpoint.");
             }
@@ -593,7 +599,8 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
             if (recovering) {
               if (latest.value.ids?.some(callId => !results.has(callId))) {
                 const key = toolKey(latest.value.ids);
-                if (readToolProof(db, key)) put("tools", key, "abandoned", {});
+                const proof = readToolProof(db, key);
+                if (proof) put("tools", key, "abandoned", { issued: proof.issued, fingerprint: proof.fingerprint });
               }
               if (parallelProof) put("tools", toolKey(parallelProof.issued.map(call => call.id)), "verified", parallelProof);
               const savedBatch = db.get("batch", latest.id);
@@ -760,7 +767,9 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
         }
         return groups.every(calls => {
           const reference = db.get("issued", calls === groups[0] ? issued : index("issued-call", calls[0].id))?.value.ref;
-          return reference && matchDurableToolTurn(readToolProof(db, reference), calls) === true;
+          const row = reference && db.get("tools", reference);
+          const proof = row && (row.state === "verified" || row.state === "abandoned") ? row.value : null;
+          return reference && matchDurableToolTurn(proof, calls) === true;
         });
       }));
       if (matches.length !== 1) throw historyUnverified();

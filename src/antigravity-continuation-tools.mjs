@@ -338,7 +338,12 @@ export function createInspectOnlyContinuation({
             if (!verifiedCalls.has(message.tool_call_id) || !currentResult && receipt?.state !== "sent") {
               throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
             }
-            if (!currentResult && receipt.value.digest !== index("tool-result", canonical(parseAntigravityJSON(message.content)))) {
+            let parsedResult;
+            try { parsedResult = parseAntigravityJSON(message.content); } catch {}
+            const canonicalResult = canonical(parsedResult && typeof parsedResult === "object" && !Array.isArray(parsedResult)
+              ? parsedResult
+              : { output: message.content });
+            if (!currentResult && receipt.value.digest !== index("tool-result", canonicalResult)) {
               throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
             }
           }

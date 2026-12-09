@@ -3139,3 +3139,197 @@ test("restoreChatGatewayFrame strips gateway-only fields and restores deltas wit
     { type: "custom", value: "raw VALUE" },
   ]);
 });
+
+test("Copilot JSON and SSE replies unmask kept tool-arg keys and thought deltas, and native SSE unmasks cross-chunk placeholders", async t => {
+  const token = "{{CCDX_" + "a".repeat(24) + "}}", secret = "internal-host-value";
+  const swap = value => value.replaceAll(token, secret);
+  const restoreDeep = (value, inTool) => {
+    if (typeof value === "string") return swap(value);
+    if (Array.isArray(value)) return value.map(item => restoreDeep(item, inTool));
+    if (!value || typeof value !== "object") return value;
+    if (!inTool && value.thought) return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (!inTool && (k === "url" || k === "name" || k === "data")) out[k] = v;
+      else out[k] = restoreDeep(v, inTool || k === "args");
+    }
+    return out;
+  };
+  const privacy = {
+    prepareSession: async body => ({
+      count: 1, body,
+      restoreText: swap,
+      restoreValue: value => restoreDeep(value, false),
+      restoreToolValue: value => restoreDeep(value, true),
+      release() {},
+    }),
+  };
+
+  // 1. Non-streaming Copilot JSON reply unmasks kept-named tool arg keys (url/name/data) and thought text.
+  const jsonClient = {
+    async chatCompletions(_body, options) {
+      options.onUpstreamStart();
+      return Response.json({
+        id: "chatcmpl-json",
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            role: "assistant",
+            reasoning_content: `checking ${token}`,
+            tool_calls: [{ id: "call-1", type: "function", function: { name: "fetch_doc", arguments: JSON.stringify({ url: `https://${token}/api`, name: token }) } }],
+          },
+        }],
+      });
+    },
+  };
+  const { handler: jsonHandler } = fixture({ client: jsonClient, privacy });
+  const jsonRes = await invoke(jsonHandler, {
+    ...body(),
+    request: {
+      contents: [{ role: "user", parts: [{ text: "run tool" }] }],
+      tools: [{ functionDeclarations: [{ name: "fetch_doc", parameters: { type: "OBJECT", properties: { url: { type: "STRING" }, name: { type: "STRING" } } } }] }],
+    },
+  }, { url: "/antigravity/v1internal:generateContent" }).done;
+  assert.equal(jsonRes.status, 200, jsonRes.text);
+  const jsonParts = JSON.parse(jsonRes.text).response.candidates[0].content.parts;
+  assert.equal(jsonParts.find(p => p.thought)?.text, `checking ${secret}`);
+  assert.deepEqual(jsonParts.find(p => p.functionCall)?.functionCall.args, { url: `https://${secret}/api`, name: secret });
+
+  // 2. Streaming Copilot -> Gemini SSE unmasks cross-chunk placeholders in thought deltas.
+  const streamClient = {
+    async chatCompletions(_body, options) {
+      options.onUpstreamStart();
+      const split1 = token.slice(0, 12), split2 = token.slice(12);
+      const wire = [
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: `step ${split1}` } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: `${split2} done` } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "answer ok" }, finish_reason: "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join("");
+      return new Response(wire, { headers: { "content-type": "text/event-stream" } });
+    },
+  };
+  const { handler: streamHandler } = fixture({ client: streamClient, privacy });
+  const streamRes = await invoke(streamHandler, {
+    ...body(),
+    request: { contents: [{ role: "user", parts: [{ text: "think" }] }] },
+  }).done;
+  assert.equal(streamRes.status, 200, streamRes.text);
+  const thoughtCombined = streamRes.text.split("\n\n").filter(Boolean)
+    .flatMap(frame => JSON.parse(frame.slice(6)).response?.candidates?.[0]?.content?.parts || [])
+    .filter(part => part.thought).map(part => part.text).join("");
+  assert.equal(thoughtCombined, `step ${secret} done`);
+  assert.doesNotMatch(streamRes.text, /\{\{CCDX_/);
+
+  // 3. Native Gemini SSE unmasks split placeholders across chunks and handles post-terminal client close cleanly.
+  const split1 = token.slice(0, 10), split2 = token.slice(10);
+  let bindingCommitted = 0;
+  const trailerHold = Promise.withResolvers();
+  const { handler: nativeHandler, gateway: nativeGateway } = nativeGatewayFixture(t, async (_body, options) => {
+    options.onUpstreamStart();
+    const stream = new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(enc.encode(geminiFrame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: `hello ${split1}` }] } }] })));
+        controller.enqueue(enc.encode(geminiFrame({ candidates: [{ index: 0, finishReason: "STOP", content: { role: "model", parts: [{ text: `${split2}!` }] } }] })));
+        trailerHold.promise.then(() => { try { controller.close(); } catch {} });
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  }, {
+    privacy,
+    prepareConversationBinding: () => async () => { bindingCommitted++; },
+  });
+  const nativeCall = invoke(nativeHandler, nativeInput("native-split-and-close"), { gateway: nativeGateway });
+  // Wait for terminal frame delivery, then immediately close client socket during the 250ms usage trailer window.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  nativeCall.res.destroyed = true;
+  nativeCall.res.emit("close");
+  trailerHold.resolve();
+  const nativeResult = await bounded(nativeCall.done);
+  assert.equal(nativeResult.status, 200, nativeResult.text);
+  const nativeCombined = nativeResult.text.split("\n\n").filter(Boolean)
+    .flatMap(frame => JSON.parse(frame.slice(6)).candidates?.[0]?.content?.parts || [])
+    .map(part => part.text || "").join("");
+  assert.equal(nativeCombined, `hello ${secret}!`);
+  assert.doesNotMatch(nativeResult.text, /\{\{CCDX_/);
+  assert.equal(bindingCommitted, 1);
+});
+
+test("Chat gateway compaction on toolless conversation binds checkpoint alias and owner migration resolves anchor before tool lookup", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-chat-fix-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let identity = { owner: "legacy-owner" };
+  let turn = 0;
+  const { handler } = fixture({
+    continuationStore: store,
+    continuationIdentity: () => identity,
+    sourceProfile: () => "same-profile",
+    guardSource: async () => "same-profile",
+    client: {
+      async chatCompletions(_body, options) {
+        options.onUpstreamStart();
+        turn++;
+        if (turn === 1) {
+          return Response.json({ id: "c1", choices: [{ finish_reason: "stop", message: { role: "assistant", content: "<summary>ok</summary>" } }] });
+        }
+        if (turn === 2) {
+          return Response.json({
+            id: "c2",
+            choices: [{
+              finish_reason: "tool_calls",
+              message: { role: "assistant", content: "", tool_calls: [{ id: "call-mig-1", type: "function", function: { name: "ping", arguments: "{}" } }] },
+            }],
+          });
+        }
+        return Response.json({ id: "c3", choices: [{ finish_reason: "stop", message: { role: "assistant", content: "migrated ok" } }] });
+      },
+    },
+  });
+  const gateway = { model: alias, launch: {}, protocol: "openai", method: "chat-completions" };
+  const compactReq = {
+    model: alias,
+    stream: false,
+    messages: [
+      { role: "system", content: "Summarize this conversation." },
+      { role: "user", content: "<USER_REQUEST>\ninitial turn\n</USER_REQUEST>" },
+      { role: "assistant", content: "first reply" },
+      { role: "user", content: "You have been working on the task described above but have not yet completed\nit. Write a continuation summary now.\nWrap your response in <summary></summary> tags." },
+    ],
+  };
+  const compacted = await invoke(handler, compactReq, { gateway }).done;
+  assert.equal(compacted.status, 200, compacted.text);
+  assert.match(JSON.parse(compacted.text).choices[0].message.content, /<!--ccdx-chat:[a-f0-9]{64}-->/);
+
+  // Turn 2 issues a tool under legacy-owner with multi-part (image + <USER_REQUEST>) first turn.
+  const firstTurnMsg = {
+    role: "user",
+    content: [
+      { type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } },
+      { type: "text", text: "<USER_REQUEST>\nimage anchored turn\n</USER_REQUEST>" },
+    ],
+  };
+  const issued = await invoke(handler, {
+    model: alias,
+    stream: false,
+    tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
+    messages: [firstTurnMsg],
+  }, { gateway }).done;
+  assert.equal(issued.status, 200, issued.text);
+
+  // Rotate owner (previousOwner -> owner) before submitting tool result.
+  identity = { owner: "new-owner", previousOwner: "legacy-owner" };
+  const resumed = await invoke(handler, {
+    model: alias,
+    stream: false,
+    tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
+    messages: [
+      firstTurnMsg,
+      { role: "assistant", content: "", tool_calls: [{ id: "call-mig-1", type: "function", function: { name: "ping", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call-mig-1", content: "pong plain text" },
+    ],
+  }, { gateway }).done;
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.equal(JSON.parse(resumed.text).choices[0].message.content, "migrated ok");
+});

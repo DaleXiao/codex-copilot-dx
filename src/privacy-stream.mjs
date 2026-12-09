@@ -432,10 +432,10 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
     const id = eventType.startsWith("content_block_") ? "m:" + event.index : key(event);
     let target, field, kind, changed = false, before = "";
     if (eventType === "content_block_delta" && deltaType === "input_json_delta") { target = event.delta; field = "partial_json"; kind = "json"; }
-    else if (eventType === "response.function_call_arguments.delta") { target = event; field = "delta"; kind = "json"; }
+    else if (eventType === "response.function_call_arguments.delta" || eventType === "response.mcp_call_arguments.delta") { target = event; field = "delta"; kind = "json"; }
     else if (eventType === "content_block_delta" && deltaType === "text_delta") { target = event.delta; field = "text"; kind = "text"; }
     else if (eventType === "response.output_text.delta" || eventType === "response.custom_tool_call_input.delta") { target = event; field = "delta"; kind = "text"; }
-    else if (eventType === "response.output_item.added" && event.item?.type === "function_call" && typeof event.item.arguments === "string") { target = event.item; field = "arguments"; kind = "json"; }
+    else if (eventType === "response.output_item.added" && (event.item?.type === "function_call" || event.item?.type === "mcp_call") && typeof event.item.arguments === "string") { target = event.item; field = "arguments"; kind = "json"; }
     else if (eventType === "response.output_item.added" && event.item?.type === "custom_tool_call" && typeof event.item.input === "string") { target = event.item; field = "input"; kind = "text"; }
     if (target) {
       channelType = kind;
@@ -468,7 +468,9 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         let template = eventType === "content_block_delta" ? { ...event, delta: { ...target, [field]: "" } }
           : target === event.item ? { ...event, item: { ...target, [field]: "" } } : { ...event, [field]: "" };
         if (target === event.item) {
-          template = { type: kind === "json" ? "response.function_call_arguments.delta" : "response.custom_tool_call_input.delta",
+          const itemDeltaType = event.item.type === "mcp_call" ? "response.mcp_call_arguments.delta"
+            : kind === "json" ? "response.function_call_arguments.delta" : "response.custom_tool_call_input.delta";
+          template = { type: itemDeltaType,
             item_id: event.item.id, output_index: event.output_index, sequence_number: event.sequence_number, delta: "" };
           field = "delta";
         }
@@ -479,7 +481,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         bufferedBytes += channel.bytes; if (bufferedBytes > maxBufferedBytes) throw fail("stream_limit");
       } else if (kind === "text") forget(id);
     } else {
-      if (eventType === "response.function_call_arguments.done") before += release(id, event.arguments);
+      if (eventType === "response.function_call_arguments.done" || eventType === "response.mcp_call_arguments.done") before += release(id, event.arguments);
       else if (eventType === "response.output_item.done") {
         const base = baseKey(event);
         for (const [activeId] of channels) if (activeId.startsWith(base + ":c:")) before += release(activeId, event.item?.arguments);
@@ -491,7 +493,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         for (const [activeId] of channels) {
           const match = CHANNEL_INDEX_PATTERN.exec(activeId), index = match ? Number(match[1]) : null;
           const item = index !== null ? event.response?.output?.[index] : event.response?.output?.find(value => activeId.startsWith("r:id:" + value.id + ":c:"));
-          before += release(activeId, item?.type === "function_call" ? item.arguments : undefined);
+          before += release(activeId, item?.type === "function_call" || item?.type === "mcp_call" ? item.arguments : undefined);
         }
         for (const entry of aliases.values()) bufferedBytes -= entry.bytes; aliases.clear();
       }

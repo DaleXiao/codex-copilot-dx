@@ -426,3 +426,13 @@ test("newestFirst scans latest uncached texts first and allowPartial returns com
   jobs[4].resolve([[]]);
   await waitFor(() => !detection.busy());
 });
+
+test("model-side cancellation during disable does not retry and respawn the worker", async t => {
+  let calls = 0;
+  const detection = createPrivacyDetection({
+    find: () => { calls++;return Promise.reject(privacyFailure("cancelled")); },
+  }, { maxConcurrent: 1 });
+  t.after(() => detection.close());
+  await assert.rejects(detection.find(["hello"]), { code: "ccdx_privacy_cancelled" });
+  assert.equal(calls, 1);
+});

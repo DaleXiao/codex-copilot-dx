@@ -41,7 +41,7 @@ export function serviceBusinessState(runtime) {
 }
 
 export async function createServiceWorker({ processObj = process } = {}) {
-  let preserving = false, draining = false, warming = false, handlers, stopRequested = false, updateStatus = { phase: 'watching' };
+  let preserving = false, draining = false, warming = false, released = false, handlers, stopRequested = false, updateStatus = { phase: 'watching' };
   const boot = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => { processObj.off('message', receive);reject(new Error('Supervisor initialization timed out')); }, 15000);
     function receive(message) {
@@ -65,8 +65,12 @@ export async function createServiceWorker({ processObj = process } = {}) {
       let value;
       if (message.action === 'inspect') value = handlers.inspect();
       else if (message.action === 'commit') { value = handlers.inspect();await handlers.activate?.();preserving = false;draining = false; }
-      else if (message.action === 'resume') { await handlers.resume?.();draining = false;value = handlers.inspect(); }
-      else if (message.action === 'release') { if (!draining) throw new Error('service_busy');await handlers.release();value = handlers.inspect(); }
+      else if (message.action === 'resume') {
+        try { if (released) { await handlers.resume?.();released = false; } }
+        finally { draining = false; }
+        value = handlers.inspect();
+      }
+      else if (message.action === 'release') { if (!draining) throw new Error('service_busy');released = true;await handlers.release();value = handlers.inspect(); }
       else if (message.action === 'import') { if (!warming) throw new Error('service_busy');await handlers.importState(message.value);value = handlers.inspect(); }
       else if (message.action === 'promote') { if (!warming) throw new Error('service_busy');await handlers.promote();warming = false;value = handlers.inspect(); }
       else if (message.action === 'quiesce') {

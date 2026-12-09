@@ -259,7 +259,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
       async pull(controller) {
         try {
           const next = await reader.read();
-          if (next.done) { finish(response.ok && !cancelled);controller.close();return; }
+          if (next.done) { finish(response.ok && (!cancelled || Boolean(state?.accepted)) && !options.signal?.aborted);controller.close();return; }
           if (response.status === 429 && !bodyObserved && errorBytes <= MAX_ERROR_BYTES) {
             errorBytes += next.value.byteLength;
             if (errorBytes <= MAX_ERROR_BYTES) fragments.push(Buffer.from(next.value));else fragments = [];
@@ -267,7 +267,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
           controller.enqueue(next.value);
         } catch (error) { finish(false);controller.error(error); }
       },
-      async cancel(reason) { cancelled = true;try { await reader.cancel(reason); } finally { finish(false); } },
+      async cancel(reason) { cancelled = true;try { await reader.cancel(reason); } finally { finish(response.ok && Boolean(state?.accepted) && !options.signal?.aborted); } },
     });
     if (options.signal?.aborted) cancel();
     // Streaming callers need only the observed body. Keep native metadata and

@@ -45,7 +45,7 @@ export function launchServiceWorker(target, { args = [], env = process.env, stat
 
 // Runtime-independent transaction, exercised with real child processes by CI.
 export async function switchServiceVersion({ worker, current, candidate, baseline, launch, stopped = () => false, cancelled = stopped, onPhase = () => {}, signal }) {
-  let transaction,next,transfer;
+  let transaction,next,transfer,quiesced=false;
   const abort = () => { void next?.stop().catch(() => {}); };
   signal?.addEventListener('abort',abort,{once:true});
   const matches = value => value?.fingerprint === baseline.fingerprint && Array.isArray(value.business) && value.business.length === baseline.business.length
@@ -72,7 +72,7 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
     if(cancelled())throw new Error('update_cancelled');
     transaction=await candidate.install();
     if(cancelled())throw new Error('update_cancelled');
-    onPhase('switching');transfer=await worker.call('quiesce');
+    onPhase('switching');transfer=await worker.call('quiesce');quiesced=true;
     if(transfer.fingerprint!==baseline.fingerprint||JSON.stringify(transfer.business)!==JSON.stringify(baseline.business)||transfer.activity.total!==baseline.activity.total)throw new Error('service_changed');
     if(cancelled())throw new Error('update_cancelled');
     await next.call('import',transfer.state);
@@ -89,7 +89,7 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
     let failure=error;
     try { await next?.stop(); } catch { failure=new Error('candidate_stop_failed',{cause:failure}); }
     try{transaction?.rollback();}catch{failure=new Error('installation_restore_failed');}
-    if(!stopped()){
+    if(quiesced&&!stopped()){
       try { await worker.call('resume'); }
       catch { failure=new Error('service_resume_failed',{cause:failure});worker.notice?.('service_resume_failed'); }
     }
@@ -116,7 +116,8 @@ export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,pr
     if(!enabled()||controller.signal.aborted)return;
     if(!eligiblePatch(currentVersion(),release,time)||release.version===pausedVersion){publish('watching');return;}
     publish('preparing',{version:release.version});const candidate=await prepare(release,{signal:controller.signal});
-    const latest=await inspect();
+    let latest;
+    try{latest=await inspect();}catch(error){candidate.cleanup();throw error;}
     if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.antigravity_gateway_active||latest.activity.active||latest.activity.total!==count){candidate.cleanup();publish('deferred');return;}
     try{await apply(candidate,sample,{signal:controller.signal});publish('updated',{version:release.version});}
     catch(error){if(!controller.signal.aborted&&!['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)){pausedVersion=release.version;save();}throw error;}

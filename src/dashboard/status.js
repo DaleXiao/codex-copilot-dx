@@ -297,6 +297,7 @@
     }
 
     function render(data) {
+      observeInstance(data);
       if (data.scope === "summary") {
         globalThis.ccdxDashboardActivity?.update(data.model_activity);
         text("version", `v${data.version || "?"}`);
@@ -378,12 +379,29 @@
       }
       text("updated", "snapshot_time", { time: time(Date.now()) });
     }
-    function renderRequestTables(data) {
+    let lastInstanceId = null, lastAntigravityIncidents = [];
+    function observeInstance(data) {
+      if (!data.instance_id || data.instance_id === lastInstanceId) return;
+      const restarted = lastInstanceId !== null;
+      lastInstanceId = data.instance_id;
+      lastAntigravityIncidents = [];
+      if (restarted) {
+        const panel = element("request-latency-window");
+        if (panel) panel.hidden = true;
+        element("request-latency-body")?.replaceChildren();
+        text("process-memory", "—");
+        text("process-queues", "—");
+      }
+    }
+    function renderRequestTables(data, { live = false } = {}) {
       if (Object.hasOwn(data, "local_privacy")) localPrivacy = data.local_privacy;
       const claudeMetrics = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
-      const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
+      const hasLatency = !live
+        || Object.hasOwn(data.stream_performance || {}, "recent_latency")
+        || Object.hasOwn(claudeMetrics || {}, "recent_latency");
       const latencyPanel = element("request-latency-window");
-      if (latencyPanel) {
+      if (latencyPanel && hasLatency) {
+        const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
         latencyPanel.hidden = !recentLatency.length;
         const timing = sample => sample.samples
           ? phrase("percentile_values", { p50: Number(sample.p50).toFixed(0), p95: Number(sample.p95).toFixed(0), samples: number(sample.samples) }) : "—";
@@ -400,7 +418,10 @@
         }
         if (!sourceBody.children.length) emptyTable("source-requests-body", 8, "no_requests_observed");
       }
-      const recentRequests = [...(data.stream_performance?.recent_requests || []), ...(claudeMetrics?.recent_requests || []), ...(data.stream_performance?.antigravity_incidents || [])];
+      if (!live || Object.hasOwn(data.stream_performance || {}, "antigravity_incidents")) {
+        lastAntigravityIncidents = data.stream_performance?.antigravity_incidents || [];
+      }
+      const recentRequests = [...(data.stream_performance?.recent_requests || []), ...(claudeMetrics?.recent_requests || []), ...lastAntigravityIncidents];
       const seen = new Set();
       const requestDetails = recentRequests.filter(row => !row.request_id || !seen.has(row.request_id) && seen.add(row.request_id))
         .sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
@@ -414,8 +435,9 @@
       issueRequests = requestDetails;
       const kind = element("failure-kind")?.value || "issues";
       renderFailures(issueGroups[kind] || [], kind === "issues" ? requestDetails : []);
-      const history = data.http_errors?.history, historyPanel = element("failure-history");
-      if (historyPanel) {
+      const historyPanel = element("failure-history");
+      if (historyPanel && (!live || Object.hasOwn(data.http_errors || {}, "history"))) {
+        const history = data.http_errors?.history;
         historyPanel.hidden = !history?.total;
         if (history?.total) {
           text("failure-history-title", "failure_history_count", { count: number(history.total) });
@@ -430,6 +452,7 @@
       renderContext({ ...data.stream_performance, recent_requests: requestDetails });
     }
     function renderActivity(data) {
+      observeInstance(data);
       globalThis.ccdxDashboardActivity?.update(data.model_activity, { live: true });
       globalThis.ccdxDashboardFlow?.update(data, { live: true });globalThis.ccdxToolActivity?.update(data, { live: true });
       text("version", `v${data.version || "?"}`);
@@ -437,9 +460,9 @@
       renderRequestCounts(data);
       if (visible(element("completed"))) for (const key of ["completed", "incomplete", "failed", "cancelled"]) text(key, number(data.stream_performance?.by_route?.responses?.terminal_outcomes?.totals[key]));
       if (visible(element("claude-completed"))) for (const key of ["completed", "incomplete", "failed", "cancelled"]) text(`claude-${key}`, number(data.providers?.claude?.requests?.performance?.by_route?.messages?.terminal_outcomes?.totals[key]));
-      renderRuntimeUsage(data);renderRequestTables(data);
+      renderRuntimeUsage(data, { live: true });renderRequestTables(data, { live: true });
     }
-    function renderRuntimeUsage(data) {
+    function renderRuntimeUsage(data, { live = false } = {}) {
       if (element("runtime-usage") && visible(element("runtime-usage"))) {
         const usage = data.runtime_usage;
         text("runtime-usage", usage ? "records_usage_records_input_input_cache_read_cached_output_outpu" : "—",
@@ -449,9 +472,13 @@
       }
       if (element("process-state") && visible(element("process-state"))) {
         element("process-state").textContent = `PID ${data.pid || "—"} / ${globalThis.location?.origin || ""}`;
-        text("process-memory", "rss_rss_heap_heap", { rss: mib(data.process?.rss_bytes), heap: mib(data.process?.heap_used_bytes) });
-        text("process-queues", "codex_body_admission_active_active_queued_queued_queue_limit_lim", {
-          active: number(data.admission?.activeRequests), queued: number(data.admission?.queued), limit: number(data.admission?.maxQueued) });
+        if (!live && data.scope !== "summary" || data.process) {
+          text("process-memory", "rss_rss_heap_heap", { rss: mib(data.process?.rss_bytes), heap: mib(data.process?.heap_used_bytes) });
+        }
+        if (!live && data.scope !== "summary" || data.admission) {
+          text("process-queues", "codex_body_admission_active_active_queued_queued_queue_limit_lim", {
+            active: number(data.admission?.activeRequests), queued: number(data.admission?.queued), limit: number(data.admission?.maxQueued) });
+        }
       }
     }
     

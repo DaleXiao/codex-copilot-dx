@@ -74,13 +74,14 @@ export async function createApiNetwork({ targets, geminiModelsUrl, env = process
           release();
           reject(failure);
         };
-        const abort = () => { req?.destroy(init.signal.reason || accessError("ccdx_api_cancelled"));incoming?.destroy(); };
+        const abort = () => { const reason = init.signal.reason || accessError("ccdx_api_cancelled");incoming?.destroy(reason);req?.destroy(reason); };
         try {
           req = requestImpl({ hostname: worker ? url.hostname : url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 443), protocol: "https:", path: url.pathname + url.search,
             method: init.method || "GET", headers: { ...Object.fromEntries(new Headers(init.headers)), "accept-encoding": "identity" }, agent, rejectUnauthorized: true }, res => {
             phase = "response";incoming = res;
             const finished = () => { cleanup();release(); };
             res.once("end", finished);res.once("close", finished);res.on("error", failed);
+            if (init.signal?.aborted) { abort();return; }
             const headers = new Headers();for (const [key, value] of Object.entries(res.headers)) for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) headers.append(key, String(item));
             try {
               const empty = [204, 205, 304].includes(res.statusCode);if (empty) res.resume();

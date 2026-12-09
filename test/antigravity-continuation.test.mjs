@@ -915,3 +915,47 @@ test("canonicalAntigravityJSON matches replacer-sorted JSON across rawJSON, toJS
     assert.equal(canonicalAntigravityJSON(sample), reference(sample));
   }
 });
+
+test("parallel tool interruption with multi-message trailing user input keeps parallelParts and scopeForChat works after abandoned tool cut", t => {
+  const { open } = fixture(t);
+  const store = open();
+  const continuation = createAntigravityContinuation(store);
+  const owner = "owner", model = "ccdx-copilot-gemini-4-carbon-high";
+  const conv = store.conversation(owner, model, ["chat:parallel-multi-user"]);
+  const scope = conv.scope;
+  const calls = [
+    { id: "call-a", name: "read_file", args: { path: "a.txt" } },
+    { id: "call-b", name: "read_file", args: { path: "b.txt" } },
+  ];
+  const turn1 = continuation.prepare(scope, owner, { contents: [user("start")] }, conv.aliases, false, undefined, {
+    model, upstreamModel: "gemini-4-carbon",
+  });
+  turn1.begin({ messages: [{ role: "user", content: "start" }] });
+  turn1.finish(calls, { value: "opaque-1", ids: ["call-a", "call-b"], model: "gemini-4-carbon" });
+
+  // User interrupts after call-a returns with TWO trailing user items (e.g. user prompt + attached context).
+  const interrupted = continuation.prepare(scope, owner, {
+    contents: [
+      user("start"),
+      { role: "model", parts: calls.map(functionCall => ({ functionCall })) },
+      { role: "user", parts: [{ functionResponse: { id: "call-a", name: "read_file", response: { output: "plain text ok" } } }] },
+      user("change plan"),
+      user("extra context item"),
+    ],
+  }, [], true, undefined, { model, upstreamModel: "gemini-4-carbon" });
+  assert.equal(interrupted.request.contents.length, 5);
+  assert.equal(interrupted.verifyTools(interrupted.request.contents[1].parts, [calls[0]]) !== null, true);
+  interrupted.begin({
+    messages: [
+      { role: "user", content: "start" },
+      { role: "assistant", content: null, tool_calls: [{ id: "call-a", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+      { role: "tool", tool_call_id: "call-a", content: "plain text ok" },
+      { role: "user", content: "change plan" },
+      { role: "user", content: "extra context item" },
+    ],
+  });
+  interrupted.finish([]);
+
+  // The abandoned original 2-call group can still identify the conversation in scopeForChat.
+  assert.equal(continuation.scopeForChat(owner, model, [calls], { acceptCopilotModel: true }), scope);
+});

@@ -1,10 +1,9 @@
-# CCDX 1.6.8
+# CCDX 1.6.9
 
-- Switch between Balanced and Strict with a compact two-position control in Local masking settings and the enable dialog. Strict remains the default.
-- Select F1 pit stop in Tool and agent activity. The car stays red in every theme.
-- Each app’s settings show only that client’s disabled status and restore action.
-- Improve Antigravity continuation for long histories while retaining saved tool receipts and replay protection.
-- Speed up local masking on Apple Silicon with compact Neural Engine models. An existing compatible component remains available during an upgrade.
-- Reclaim idle proxied connections and streamline service startup and `ccdx doctor`.
+- Keep long-lived native prediction connections available and restore verified local Responses history on recovery and retry.
+- Improve local masking for streamed MCP arguments and Gemini responses. Keep active inference state stable during component updates.
+- Improve Antigravity continuation from multipart history and restore masked values across native Gemini stream chunks.
+- Keep request details visible during live dashboard updates, recover video playback after WebGL context loss, and retain Bark completion detection across partial session writes.
+- Restore provider concurrency after successful responses, improve custom API compaction compatibility, and preserve the original error when an upstream stream is cancelled.
 
-Unverified: original Windows Antigravity long conversation.
+Unverified: original Windows Antigravity long conversation and live M365 or custom API rate limits.

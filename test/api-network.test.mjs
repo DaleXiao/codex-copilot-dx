@@ -107,3 +107,25 @@ test("an HTTP denial and deliberate response cancellation do not poison the tran
     await denied.body.cancel();assert.equal(network.healthy(), true);
   } finally { response?.destroy();network.close(); }
 });
+
+test("mid-stream abort rejects the response reader with the caller abort reason", async () => {
+  let response;
+  const network = await createApiNetwork({ targets: ["https://api.test/messages"], env: {}, platform: "linux", requestImpl: (_options, reply) => {
+    const req = new EventEmitter();req.destroy = () => {};
+    req.end = () => queueMicrotask(() => {
+      response = new PassThrough();response.statusCode = 200;response.headers = {};reply(response);response.write("first");
+    });return req;
+  } });
+  try {
+    const controller = new AbortController();
+    const res = await network.fetch("https://api.test/messages", { signal: controller.signal });
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.equal(Buffer.from(first.value).toString(), "first");
+    const pending = reader.read();
+    const reason = Object.assign(new Error("idle"), { name: "AbortError", code: "ccdx_stream_idle_timeout" });
+    controller.abort(reason);
+    await assert.rejects(pending, err => err === reason);
+    assert.equal(network.healthy(), true);
+  } finally { response?.destroy();network.close(); }
+});

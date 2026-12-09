@@ -69,7 +69,7 @@ export async function startPredictionTransport({
   const upstreams = new Set();
   let closing = false;
   let listenerError = false;
-  const gateway = https.createServer({ key, cert, minVersion: "TLSv1.2", maxHeaderSize: PREDICTION_HEADER_LIMIT }, (req, res) => {
+  const gateway = https.createServer({ key, cert, minVersion: "TLSv1.2", handshakeTimeout: timeoutMs, maxHeaderSize: PREDICTION_HEADER_LIMIT }, (req, res) => {
     let target;
     try {
       target = new URL(req.url, `https://${req.headers.host}`);
@@ -261,7 +261,6 @@ export async function startPredictionTransport({
     if (closing || !PREDICTION_HOSTS.some((host) => req.url === `${host}:443`) || req.headers.origin) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return;
     }
-    socket.setTimeout(timeoutMs, () => socket.destroy());
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) socket.unshift(head);
     gateway.emit("connection", socket);

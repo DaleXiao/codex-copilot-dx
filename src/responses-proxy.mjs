@@ -1,5 +1,5 @@
 import { markToolActivity } from "./stream-performance.mjs";
-import { sourceResponseReader, cancelSourceReader, releaseSourceReader } from "./source-response.mjs";
+import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader } from "./source-response.mjs";
 import { responses as copilotResponses } from "./copilot.mjs";
 import {
   logRequestFailure,
@@ -172,7 +172,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     const headers = streamHeaders(resp);
     let headersSent = false;
     const writeHeaders = () => {
-      if (headersSent || res.headersSent) return;
+      if (headersSent || res.headersSent || res.destroyed || res.writableEnded) return;
       headersSent = true;
       res.writeHead(resp.status, headers);
     };
@@ -239,8 +239,12 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
 
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        let next;
+        try { next = await reader.read(); } catch (error) { failSourceRead(reader);throw error; }
+        observeSourceRead(reader, next);
+        const { done, value } = next;
         if (done) {
+          options.signal?.throwIfAborted?.();
           if (!await forwardFrame(transformer.finish())) return { successful: false, compacted: false };
           if (!streamState.sawTerminal) throw incompleteUpstreamStream("a terminal Responses event");
           break;

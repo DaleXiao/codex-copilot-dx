@@ -93,6 +93,27 @@ export function createPrivacyModel(options = {}) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
     result.push([paths.legacyRunner, paths.legacyReceipt, "1.3.6"]);return result;
   }
+  async function pruneSupersededArtifacts() {
+    if (componentRelease !== paths.release) return;
+    try {
+      const entries = await fs.readdir(paths.components, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || stableVersion(entry.name) !== entry.name || compareVersions(entry.name, paths.release) >= 0) continue;
+        const dir = path.join(paths.components, entry.name);
+        const runner = path.join(dir, paths.name);
+        await fs.rm(runner, { force: true }).catch(() => {});
+        await fs.rm(runner + ".json", { force: true }).catch(() => {});
+        await fs.rmdir(dir).catch(() => {});
+      }
+    } catch { /* Best-effort cleanup only. */ }
+    try {
+      const entries = await fs.readdir(paths.root, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^cache-[A-Za-z0-9._-]+\.json$/.test(entry.name)) continue;
+        await fs.rm(path.join(paths.root, entry.name), { force: true }).catch(() => {});
+      }
+    } catch { /* Best-effort cleanup only. */ }
+  }
   async function installed({ current = false } = {}) {
     try {
       for (const file of modelFiles) if (digest(await fs.readFile(path.join(paths.model, file.name))) !== file.sha256) return false;
@@ -198,7 +219,7 @@ export function createPrivacyModel(options = {}) {
           const part = line.slice(0, end);line = line.slice(end + 1);
           try {
             const value = JSON.parse(part);
-            if (value.ready === true) { clearTimeout(timer);resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== paths.release && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
+            if (value.ready === true) { clearTimeout(timer);resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== paths.release && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } else if (componentRelease === paths.release) { void pruneSupersededArtifacts().catch(() => {}); } }
             else if (jobs.has(value.id)) {
               const job = jobs.get(value.id);
               if (value.phase === "plan") {

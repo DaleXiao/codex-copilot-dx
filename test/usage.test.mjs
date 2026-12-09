@@ -14,8 +14,10 @@ import {
   printUsageSummary,
   readUsageRecords,
   recordUsage,
+  runtimeUsageSnapshot,
   summarizeUsage,
   summarizeUsageLogs,
+  usageLogPath,
   usageLoggingStats,
   usageCacheHitRate,
 } from "../src/usage.mjs";
@@ -738,4 +740,42 @@ test("summarizeUsageLogs destroys underlying plain and gzipped streams on early 
   );
   assert.ok(opened.length >= 1);
   assert.ok(opened.every(stream => stream.destroyed), "aborted plain stream must be destroyed");
+});
+
+test("usageLogPath honors CCDX_USAGE_PATH and XDG_DATA_HOME, and node --test never writes default usage log", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-usage-path-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  assert.equal(
+    usageLogPath({ CCDX_USAGE_PATH: path.join(dir, "explicit.jsonl"), XDG_DATA_HOME: path.join(dir, "xdg") }),
+    path.join(dir, "explicit.jsonl"),
+  );
+  assert.equal(
+    usageLogPath({ XDG_DATA_HOME: path.join(dir, "xdg") }),
+    path.join(dir, "xdg", "codex-copilot-dx", "usage.jsonl"),
+  );
+  assert.equal(
+    usageLogPath({}),
+    path.join(os.homedir(), ".local", "share", "codex-copilot-dx", "usage.jsonl"),
+  );
+
+  // Under node --test (NODE_TEST_CONTEXT set) with no explicit CCDX_USAGE_PATH,
+  // recordUsage updates in-memory runtime totals without polluting disk usage.jsonl.
+  const prevPath = process.env.CCDX_USAGE_PATH;
+  const prevXdg = process.env.XDG_DATA_HOME;
+  const prevDisable = process.env.CCDX_DISABLE_USAGE;
+  delete process.env.CCDX_USAGE_PATH;
+  delete process.env.CCDX_DISABLE_USAGE;
+  process.env.XDG_DATA_HOME = path.join(dir, "xdg-isolated");
+  try {
+    const beforeRecords = runtimeUsageSnapshot().records;
+    await recordUsage({ model: "synthetic-test-isolation", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });
+    await flushUsageWritesForTests();
+    assert.equal(runtimeUsageSnapshot().records, beforeRecords + 1);
+    const defaultTarget = usageLogPath();
+    assert.equal(await fs.access(defaultTarget).then(() => true, () => false), false);
+  } finally {
+    if (prevPath === undefined) delete process.env.CCDX_USAGE_PATH; else process.env.CCDX_USAGE_PATH = prevPath;
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = prevXdg;
+    if (prevDisable === undefined) delete process.env.CCDX_DISABLE_USAGE; else process.env.CCDX_DISABLE_USAGE = prevDisable;
+  }
 });

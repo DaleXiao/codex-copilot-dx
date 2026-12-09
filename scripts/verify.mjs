@@ -7,7 +7,7 @@ import { testEnvironment } from "../test/helpers/environment.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const node = process.env.npm_node_execpath || process.execPath;
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-verify-"));
-const env = testEnvironment(home, { XDG_CONFIG_HOME: path.join(home, "config"), XDG_CACHE_HOME: path.join(home, "cache"), CODEX_HOME: path.join(home, "codex"),
+const env = testEnvironment(home, { XDG_CONFIG_HOME: path.join(home, "config"), XDG_CACHE_HOME: path.join(home, "cache"), XDG_DATA_HOME: path.join(home, "data"), CODEX_HOME: path.join(home, "codex"),
   PATH: path.dirname(node) + path.delimiter + (process.env.PATH || "") });
 // Packing does not contact a provider. Keep the selected npm policy while all
 // executable checks use an isolated profile and no developer credentials.

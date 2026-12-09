@@ -277,3 +277,49 @@ test("single-job timeout cancels cleanly without killing healthy sibling jobs, a
   assert.equal(killed, 1);
   assert.equal(model.snapshot().consecutive_failures, 1);
 });
+
+test("ready target component prunes superseded component versions and obsolete cache files without touching fallback runs", async t => {
+  const f = await fixture(t, { release: "1.3.9", offline: true });
+  const oldSameArchDir = path.join(f.model.paths.components, "1.3.8");
+  const oldMixedArchDir = path.join(f.model.paths.components, "1.3.7");
+  const newerDir = path.join(f.model.paths.components, "9.9.9");
+  const obsoleteCache = path.join(f.model.paths.root, "cache-deadbeef.json");
+  await fs.mkdir(oldSameArchDir, { recursive: true });
+  await fs.mkdir(oldMixedArchDir, { recursive: true });
+  await fs.mkdir(newerDir, { recursive: true });
+  await fs.writeFile(path.join(oldSameArchDir, f.model.paths.name), "old-runner");
+  await fs.writeFile(path.join(oldSameArchDir, f.model.paths.name + ".json"), "{}");
+  await fs.writeFile(path.join(oldMixedArchDir, f.model.paths.name), "old-runner");
+  await fs.writeFile(path.join(oldMixedArchDir, "other-arch-runner"), "keep-me");
+  await fs.writeFile(path.join(newerDir, f.model.paths.name), "newer-runner");
+  await fs.writeFile(obsoleteCache, "{}");
+
+  // Running on older fallback release 1.3.9 must NOT prune superseded artifacts yet.
+  await f.model.load();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(await fs.access(oldSameArchDir).then(() => true, () => false), true);
+  assert.equal(await fs.access(obsoleteCache).then(() => true, () => false), true);
+  f.model.stop();
+
+  // Once the target release loads and reaches ready, superseded artifacts are cleaned up.
+  const runner = Buffer.from("synthetic runner");
+  await fs.mkdir(path.dirname(f.model.paths.runner), { recursive: true });
+  await fs.writeFile(f.model.paths.runner, runner);
+  await fs.writeFile(f.model.paths.receipt, JSON.stringify({
+    release: f.model.paths.release,
+    abi: PRIVACY_COMPONENT_ABI,
+    model_revision: PRIVACY_MODEL_REVISION,
+    sha256: sha(runner),
+  }));
+  await f.model.load();
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline && await fs.access(oldSameArchDir).then(() => true, () => false)) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(await fs.access(oldSameArchDir).then(() => true, () => false), false, "superseded single-arch dir pruned");
+  assert.equal(await fs.access(path.join(f.model.paths.components, "1.3.9")).then(() => true, () => false), false, "superseded fallback dir pruned");
+  assert.equal(await fs.access(path.join(oldMixedArchDir, f.model.paths.name)).then(() => true, () => false), false, "same-arch binary removed from mixed dir");
+  assert.equal(await fs.access(path.join(oldMixedArchDir, "other-arch-runner")).then(() => true, () => false), true, "other-arch binary preserved");
+  assert.equal(await fs.access(newerDir).then(() => true, () => false), true, "newer version dir preserved");
+  assert.equal(await fs.access(obsoleteCache).then(() => true, () => false), false, "obsolete cache-*.json pruned");
+});

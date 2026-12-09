@@ -50,6 +50,26 @@ const passthrough=body=>({body,count:0,restoreText:value=>value,restoreValue:val
 const nativeHeaders=req=>Object.fromEntries(["authorization","user-agent","x-goog-api-client","x-goog-user-project","accept"].filter(key=>typeof req.headers[key]==="string").map(key=>[key,req.headers[key]]));
 
 function parseBody(text){try{return parseAntigravityJSON(text)}catch{throw httpError("Invalid Antigravity JSON",400)}}
+export function restoreChatGatewayFrame(frame,{text,refusal,reasoningFragments,reasoningRestorer,session}){
+  if(!Array.isArray(frame?.choices))return {...frame};
+  const choices=frame.choices.map(choice=>{
+    if(!choice?.delta)return choice;
+    const delta={...choice.delta};
+    delete delta.reasoning_opaque;
+    delete delta.tool_calls;
+    if(typeof delta.content==="string")delta.content=text.push(delta.content);
+    else if(Array.isArray(delta.content)&&session.count){
+      delta.content=delta.content.map(part=>part&&typeof part==="object"&&part.type==="text"&&typeof part.text==="string"
+        ?{...part,text:text.push(part.text)}:session.restoreValue(part));
+    }
+    if(refusal&&typeof delta.refusal==="string")delta.refusal=refusal.push(delta.refusal);
+    if(reasoningFragments)for(const field of ["reasoning_content","reasoning_text","reasoning"]){
+      if(typeof delta[field]==="string")delta[field]=reasoningRestorer(field).push(delta[field]);
+    }
+    return {...choice,...(choice.finish_reason?{finish_reason:null}:{}),delta};
+  });
+  return {...frame,choices};
+}
 function searchQuery(request){
   const contents=request?.contents;
   if(!Array.isArray(contents)||contents.some(item=>!Array.isArray(item.parts)||item.parts.some(part=>typeof part.text!=="string")))throw httpError("Unsupported Antigravity search request",400);
@@ -1107,22 +1127,7 @@ export function createAntigravityHandler({client,models=()=>[],selectedModels=()
         if(chatGateway){
           for(const frame of chatFrames.splice(0)){
             keepalive.activity();
-            const restored=structuredClone(frame);
-            for(const choice of restored.choices||[]){
-              if(!choice.delta)continue;
-              delete choice.delta.reasoning_opaque;
-              delete choice.delta.tool_calls;
-              if(choice.finish_reason)choice.finish_reason=null;
-              if(typeof choice.delta.content==="string")choice.delta.content=text.push(choice.delta.content);
-              else if(Array.isArray(choice.delta.content)&&session.count){
-                choice.delta.content=choice.delta.content.map(part=>part&&typeof part==="object"&&part.type==="text"&&typeof part.text==="string"
-                  ?{...part,text:text.push(part.text)}:session.restoreValue(part));
-              }
-              if(refusal&&typeof choice.delta.refusal==="string")choice.delta.refusal=refusal.push(choice.delta.refusal);
-              if(reasoningFragments)for(const field of ["reasoning_content","reasoning_text","reasoning"]){
-                if(typeof choice.delta[field]==="string")choice.delta[field]=reasoningRestorer(field).push(choice.delta[field]);
-              }
-            }
+            const restored=restoreChatGatewayFrame(frame,{text,refusal,reasoningFragments,reasoningRestorer,session});
             if(compacting&&summaryText.length<1024*1024){
               const deltaContent=restored.choices?.[0]?.delta?.content;
               if(typeof deltaContent==="string")summaryText+=deltaContent;

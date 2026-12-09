@@ -13,7 +13,6 @@ import { currentRequestContext, requestPurpose } from "./request-context.mjs";
 import { archivedUsageBackup, sealUsageBackup, usageArchiveFiles, USAGE_ARCHIVE_DAYS, USAGE_ARCHIVE_MAX_BYTES } from "./usage-archive.mjs";
 import { createGunzip } from "node:zlib";
 
-const DEFAULT_USAGE_PATH = path.join(os.homedir(), ".local", "share", "codex-copilot-dx", "usage.jsonl");
 const DEFAULT_USAGE_MAX_BYTES = 32 * 1024 * 1024;
 const USAGE_WRITE_LOCK_TIMEOUT_MS = 1_000;
 const USAGE_WRITE_LOCK_STALE_MS = 1_000;
@@ -50,8 +49,10 @@ export function usageLoggingStats() {
     archive_days: USAGE_ARCHIVE_DAYS, archive_max_bytes: USAGE_ARCHIVE_MAX_BYTES };
 }
 
-export function usageLogPath() {
-  return process.env.CCDX_USAGE_PATH || DEFAULT_USAGE_PATH;
+export function usageLogPath(env = process.env) {
+  if (env.CCDX_USAGE_PATH) return env.CCDX_USAGE_PATH;
+  const dataRoot = env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  return path.join(dataRoot, "codex-copilot-dx", "usage.jsonl");
 }
 
 export function usageLogMaxBytes(env = process.env) {
@@ -236,6 +237,7 @@ export function recordUsage(record) {
   addRuntimeUsageTotals(runtimeUsage, usage, cached, evidence);
   addRuntimeUsageTotals(providerTotals, usage, cached, evidence);
   if (process.env.CCDX_DISABLE_USAGE === "1") return Promise.resolve();
+  if (process.env.NODE_TEST_CONTEXT && !process.env.CCDX_USAGE_PATH) return Promise.resolve();
   const filePath = usageLogPath();
   const line = `${JSON.stringify(record)}\n`;
   const bytes = Buffer.byteLength(line);

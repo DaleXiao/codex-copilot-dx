@@ -11,7 +11,7 @@ const discover = directory => fs.readdirSync(directory, { withFileTypes: true })
 const args = process.argv.slice(2), files = args.filter(value => !value.startsWith("--"));
 if (files.some(file => !file.endsWith(".test.mjs") || !fs.statSync(path.resolve(file), { throwIfNoEntry: false })?.isFile())) throw Error("A requested test file does not exist");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-tests-"));
-const env = testEnvironment(home, { CCDX_M365: "0", CCDX_AUTO_LAUNCH: "0", CCDX_DISABLE_TOKEN_DISCOVERY: "1" });
+const env = testEnvironment(home, { XDG_DATA_HOME: path.join(home, "data"), CCDX_M365: "0", CCDX_AUTO_LAUNCH: "0", CCDX_DISABLE_TOKEN_DISCOVERY: "1" });
 const flags = args.filter(value => value.startsWith("--"));
 if (!flags.some(value => value.startsWith("--test-concurrency="))) flags.push(`--test-concurrency=${Math.max(1, Math.min(4, os.availableParallelism() - 1))}`);
 const child = spawn(process.execPath, ["--test", ...flags, ...(files.length ? files : discover(path.join(root, "test")).sort())], { cwd: root, env, stdio: "inherit" });

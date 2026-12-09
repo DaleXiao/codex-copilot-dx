@@ -61,6 +61,52 @@ export function nightlyRuntimeRoot({home=os.homedir()}={}) { return path.join(ho
 
 const RUNTIME_LEASE = '.ccdx-runtime-owner.json';
 const RUNTIME_RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 };
+export const NIGHTLY_LEGACY_UNOWNED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export async function listActiveProcessCommands({ platform = process.platform, exec = run, readdir = fs.promises.readdir, readFile = fs.promises.readFile, signal } = {}) {
+  try {
+    if (platform === 'linux') {
+      const entries = await readdir('/proc', { withFileTypes: true });
+      const commands = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        try {
+          const raw = await readFile(`/proc/${entry.name}/cmdline`, 'utf8');
+          const command = raw.replace(/\0+/g, ' ').trim();
+          if (command) commands.push(command);
+        } catch { /* Process exited or inaccessible. */ }
+      }
+      return commands.length ? commands : null;
+    }
+    if (platform === 'darwin') {
+      const { stdout } = await exec('/bin/ps', ['-axww', '-o', 'command='], {
+        encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024, signal,
+      });
+      const commands = String(stdout || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      return commands.length ? commands : null;
+    }
+    if (platform === 'win32') {
+      const script = `Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { if ($_.CommandLine) { $_.CommandLine } }`;
+      const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal,
+      });
+      const commands = String(stdout || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      return commands.length ? commands : null;
+    }
+  } catch { /* Treat unreadable process tables conservatively. */ }
+  return null;
+}
+
+function commandReferencesRuntime(commands, directory, name, platform = process.platform) {
+  const normalize = value => platform === 'win32' ? value.toLowerCase() : value;
+  const needleName = normalize(name);
+  const needleDir = normalize(path.resolve(directory));
+  return commands.some(command => {
+    if (typeof command !== 'string') return false;
+    const text = normalize(command);
+    return text.includes(needleName) || text.includes(needleDir);
+  });
+}
 
 function processPresent(pid, kill) {
   try { kill(pid, 0);return true; }
@@ -150,12 +196,21 @@ async function hasRuntimePayload(directory) {
   return false;
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
+export async function pruneNightlyRuntimes(root, {
+  now = Date.now,
+  minAgeMs = 300_000,
+  legacyUnownedMaxAgeMs = NIGHTLY_LEGACY_UNOWNED_MAX_AGE_MS,
+  exclude = [],
+  kill = process.kill,
+  readProcessStartTime: readStartTime = readProcessStartTime,
+  readProcessCommands = listActiveProcessCommands,
+  platform = process.platform,
+} = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
   catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0 };throw error; }
-  let removed = 0, kept = 0;
+  let removed = 0, kept = 0, activeCommands;
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
@@ -166,9 +221,24 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
       catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const dirStat = await fs.promises.lstat(directory);
-        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= minAgeMs && !await hasRuntimePayload(directory)) {
+        const ageMs = now() - dirStat.mtimeMs;
+        if (dirStat.isSymbolicLink() || ageMs < minAgeMs) { kept++;continue; }
+        if (!await hasRuntimePayload(directory)) {
           await removeRuntimeDirectory(directory);removed++;
-        } else kept++;
+          continue;
+        }
+        if (Number.isFinite(legacyUnownedMaxAgeMs) && legacyUnownedMaxAgeMs >= minAgeMs && ageMs >= legacyUnownedMaxAgeMs) {
+          if (activeCommands === undefined) {
+            activeCommands = typeof readProcessCommands === 'function'
+              ? await Promise.resolve(readProcessCommands()).catch(() => null)
+              : null;
+          }
+          if (Array.isArray(activeCommands) && activeCommands.length > 0 && !commandReferencesRuntime(activeCommands, directory, entry.name, platform)) {
+            await removeRuntimeDirectory(directory);removed++;
+            continue;
+          }
+        }
+        kept++;
         continue;
       }
       if (!stat.isFile() || now() - stat.mtimeMs < minAgeMs) { kept++;continue; }

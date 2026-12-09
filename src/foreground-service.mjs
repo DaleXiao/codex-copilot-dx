@@ -154,7 +154,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     if (codexEnabled) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
       onPredictionRoute: route => { launchRoute = route; }, log: startupLogger("App") });
     console.log(predictionStartupCheck({ configured: predictionConfigured, bridge: predictionPacUrl ? "running" : "unknown", launch_route: launchRoute }));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
     console.log(providerStartupChecks((await serviceStatus)?.data));
     console.log(startupReady({ baseUrl: running.baseUrl, commandName: CLI_NAME, reused: true }));
     await launchDashboard();
@@ -322,7 +322,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       preparePredictionRoute: () => nativePrediction?.prepareRoute(), persistedPredictionRoute: persistentRoute?.status === "installed",
       onPredictionRoute: route => clientIntegration?.launched(route), log: startupLogger("App") });
     console.log(predictionStartupCheck(clientIntegration?.snapshot().prediction));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
     console.log(providerStartupChecks(activeServer.ccdxSnapshot?.()));
 
     // Periodically refresh the model list + endpoint cache so a long-running

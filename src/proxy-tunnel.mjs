@@ -77,26 +77,48 @@ async function connectProxy(target, route, timeoutMs, pending) {
   } catch (error) { clearTimeout(timer); socket.destroy(); throw error; }
 }
 
-export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs = 0, targetAddress } = {}) {
+export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs = 60_000, targetAddress } = {}) {
   const pending = new Set();
   let closed = false;
   const agent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 4 });
-  if (freeSocketTimeoutMs > 0) {
-    const keepSocketAlive = agent.keepSocketAlive, reuseSocket = agent.reuseSocket;
-    agent.keepSocketAlive = function(socket) {
+  const keepSocketAlive = agent.keepSocketAlive, reuseSocket = agent.reuseSocket;
+  const idleListeners = new WeakMap();
+  const clearIdleListeners = (socket) => {
+    const listeners = idleListeners.get(socket);
+    if (!listeners) return;
+    idleListeners.delete(socket);
+    socket.off("end", listeners.onEnd);
+    socket.off("close", listeners.onClose);
+  };
+  agent.keepSocketAlive = function(socket) {
+    if (socket.destroyed || socket.readableEnded || socket.writableEnded) {
+      socket.destroy();
+      return false;
+    }
+    let idleTimeout = Infinity;
+    if (freeSocketTimeoutMs > 0) {
       const hint = socket._httpMessage?.res?.headers?.["keep-alive"];
       const seconds = /(?:^|[,;])\s*timeout\s*=\s*(\d+)\s*(?=[,;]|$)/i.exec(typeof hint === "string" ? hint : "")?.[1];
       const serverTimeout = seconds === undefined ? Infinity : Number(seconds) * 1000 - 1000;
-      if (!keepSocketAlive.call(this, socket) || serverTimeout <= 0) return false;
+      if (serverTimeout <= 0) return false;
       const previousTimeout = socket.timeout > 0 ? socket.timeout : Infinity;
-      socket.setTimeout(Math.min(freeSocketTimeoutMs, serverTimeout, previousTimeout));
-      return true;
-    };
-    agent.reuseSocket = function(socket, request) {
-      socket.setTimeout(0);
-      reuseSocket.call(this, socket, request);
-    };
-  }
+      idleTimeout = Math.min(freeSocketTimeoutMs, serverTimeout, previousTimeout);
+    }
+    if (!keepSocketAlive.call(this, socket)) return false;
+    if (Number.isFinite(idleTimeout)) socket.setTimeout(idleTimeout);
+    clearIdleListeners(socket);
+    const onEnd = () => { clearIdleListeners(socket); socket.destroy(); };
+    const onClose = () => clearIdleListeners(socket);
+    idleListeners.set(socket, { onEnd, onClose });
+    socket.once("end", onEnd);
+    socket.once("close", onClose);
+    return true;
+  };
+  agent.reuseSocket = function(socket, request) {
+    clearIdleListeners(socket);
+    if (freeSocketTimeoutMs > 0) socket.setTimeout(0);
+    reuseSocket.call(this, socket, request);
+  };
   const direct = agent.createConnection.bind(agent);
   agent.createConnection = (options, callback) => {
     if (closed) { queueMicrotask(() => callback(new Error("Proxy agent is closed"))); return undefined; }

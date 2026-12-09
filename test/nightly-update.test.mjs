@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
+import { eligiblePatch, listActiveProcessCommands, nightlyWindow, NIGHTLY_IDLE_MS, NIGHTLY_LEGACY_UNOWNED_MAX_AGE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -411,4 +411,59 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   assert.equal(fs.existsSync(invalidTime), true, 'malformed process identity is preserved');
   assert.equal(inspected.includes(1003), false, 'ESRCH PID skips start-time inspection');
   assert.equal(inspected.includes(1007), false, 'legacy lease skips start-time inspection');
+});
+
+test('pruneNightlyRuntimes reclaims aged unreferenced legacy runtimes while preserving active or unreadable ones', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-prune-legacy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const makeComplete = (name, ageMs) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(path.join(dir, 'codex-copilot-dx'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'codex-copilot-dx', 'package.json'), '{"version":"1.5.0"}');
+    const when = new Date(Date.now() - ageMs);
+    fs.utimesSync(dir, when, when);
+    return dir;
+  };
+  const recentDir = makeComplete('current-rec111', 2 * 24 * 60 * 60 * 1000);
+  const deadLegacy = makeComplete('current-old222', NIGHTLY_LEGACY_UNOWNED_MAX_AGE_MS + 60_000);
+  const activeLegacy = makeComplete('current-act333', NIGHTLY_LEGACY_UNOWNED_MAX_AGE_MS + 60_000);
+
+  // Fail closed when process commands cannot be read or are empty.
+  assert.deepEqual(await pruneNightlyRuntimes(root, { readProcessCommands: async () => null }), { removed: 0, kept: 3 });
+  assert.deepEqual(await pruneNightlyRuntimes(root, { readProcessCommands: async () => [] }), { removed: 0, kept: 3 });
+  assert.equal(fs.existsSync(deadLegacy), true);
+
+  // Reclaim only aged unreferenced legacy runtimes once process table confirms safety.
+  let reads = 0;
+  const result = await pruneNightlyRuntimes(root, {
+    platform: 'win32',
+    readProcessCommands: async () => {
+      reads++;
+      return ['node.exe C:\\Users\\dev\\AppData\\CURRENT-ACT333\\codex-copilot-dx\\bin\\cli.mjs'];
+    },
+  });
+  assert.equal(reads, 1, 'process table should be queried once per prune pass');
+  assert.deepEqual(result, { removed: 1, kept: 2 });
+  assert.equal(fs.existsSync(recentDir), true, 'under-threshold legacy runtime preserved');
+  assert.equal(fs.existsSync(activeLegacy), true, 'actively referenced legacy runtime preserved');
+  assert.equal(fs.existsSync(deadLegacy), false, 'aged unreferenced legacy runtime reclaimed');
+
+  // Verify cross-platform listActiveProcessCommands parsing and fail-closed errors.
+  const darwinCmds = await listActiveProcessCommands({
+    platform: 'darwin',
+    exec: async () => ({ stdout: '  /usr/local/bin/node server.mjs \n\n/bin/zsh\n' }),
+  });
+  assert.deepEqual(darwinCmds, ['/usr/local/bin/node server.mjs', '/bin/zsh']);
+  const linuxCmds = await listActiveProcessCommands({
+    platform: 'linux',
+    readdir: async () => [{ name: '123', isDirectory: () => true }, { name: 'self', isDirectory: () => true }],
+    readFile: async () => 'node\0/opt/ccdx/cli.mjs\0',
+  });
+  assert.deepEqual(linuxCmds, ['node /opt/ccdx/cli.mjs']);
+  const winCmds = await listActiveProcessCommands({
+    platform: 'win32',
+    exec: async () => ({ stdout: 'node.exe C:\\ccdx\\cli.mjs\r\n' }),
+  });
+  assert.deepEqual(winCmds, ['node.exe C:\\ccdx\\cli.mjs']);
+  assert.equal(await listActiveProcessCommands({ platform: 'darwin', exec: async () => { throw new Error('denied'); } }), null);
 });

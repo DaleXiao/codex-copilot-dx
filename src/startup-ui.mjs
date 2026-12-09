@@ -89,8 +89,9 @@ export function predictionStartupCheck(prediction) {
   return lines.join("\n");
 }
 
-export function imageStartupCheck({ enabled, prepared, skipped } = {}) {
+export function imageStartupCheck({ enabled, prepared, skipped, autoLaunch = true } = {}) {
   if (!enabled) return startupCheck("info", "Images", "Off");
+  if (!autoLaunch && !skipped) return startupCheck("info", "Images", "Auto-launch off");
   if (!prepared || skipped) return startupCheck("warn", "Images", "App host not prepared");
   return startupCheck("info", "Images", "App launch prepared; not tested");
 }

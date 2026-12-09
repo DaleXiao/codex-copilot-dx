@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { createNpmReleaseFetch, releaseBytes, releaseChecksum, RELEASE_BASE, stableVersion } from "./release-install.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.6.7";
+export const PRIVACY_COMPONENT_RELEASE = "1.6.8";
 export const PRIVACY_COMPONENT_ABI = 1;
 export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx", bytes: 330781, sha256: "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a" },

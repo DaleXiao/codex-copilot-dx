@@ -5,7 +5,7 @@ import {EventEmitter} from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {createAntigravityHandler} from "../src/antigravity-handler.mjs";
+import {createAntigravityHandler,restoreChatGatewayFrame} from "../src/antigravity-handler.mjs";
 import {createAntigravityContinuationStore} from "../src/antigravity-continuation-store.mjs";
 import {antigravityCopilotModels,mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {summarizeUsage} from "../src/usage-store.mjs";
@@ -3087,4 +3087,55 @@ test("zero-output post-headers stream_idle_timeout records reply_not_delivered w
   assert.equal(nativeRetry.res.headers["x-should-retry"], "false");
   assert.match(nativeRetry.text, /could not confirm delivery/);
   assert.equal(nativeCalls, 1);
+});
+
+test("restoreChatGatewayFrame strips gateway-only fields and restores deltas without mutating input", () => {
+  const frame = {
+    id: "chatcmpl_1",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "tool_calls",
+        delta: {
+          role: "assistant",
+          reasoning_opaque: "opaque-token",
+          tool_calls: [{ id: "call_1" }],
+          content: "hello [MASK]",
+          refusal: "refuse [MASK]",
+          reasoning_content: "think [MASK]",
+        },
+      },
+      {
+        index: 1,
+        finish_reason: null,
+        delta: {
+          content: [
+            { type: "text", text: "part [MASK]" },
+            { type: "custom", value: "raw [MASK]" },
+          ],
+        },
+      },
+    ],
+  };
+  const snapshot = structuredClone(frame);
+  const swap = value => value.replaceAll("[MASK]", "VALUE");
+  const restored = restoreChatGatewayFrame(frame, {
+    text: { push: swap },
+    refusal: { push: swap },
+    reasoningFragments: true,
+    reasoningRestorer: () => ({ push: swap }),
+    session: { count: 1, restoreValue: value => ({ ...value, value: swap(value.value) }) },
+  });
+
+  assert.deepEqual(frame, snapshot, "original chat gateway frame must never be mutated");
+  assert.equal(restored.choices[0].finish_reason, null);
+  assert.equal("reasoning_opaque" in restored.choices[0].delta, false);
+  assert.equal("tool_calls" in restored.choices[0].delta, false);
+  assert.equal(restored.choices[0].delta.content, "hello VALUE");
+  assert.equal(restored.choices[0].delta.refusal, "refuse VALUE");
+  assert.equal(restored.choices[0].delta.reasoning_content, "think VALUE");
+  assert.deepEqual(restored.choices[1].delta.content, [
+    { type: "text", text: "part VALUE" },
+    { type: "custom", value: "raw VALUE" },
+  ]);
 });

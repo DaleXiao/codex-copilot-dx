@@ -40,6 +40,19 @@ test("versioned compatible components survive an unavailable upgrade without pre
   assert.equal(f.model.snapshot().state, "ready");assert.equal(f.model.snapshot().component_release, "1.3.9");
 });
 
+test("a verified 1.6.7 component stays usable until the 1.6.8 artifact is available", async t => {
+  const f = await fixture(t, { release: "1.6.7", holdDownload: true });
+  await f.model.load();
+  const previousRunner = f.spawned();
+  assert.equal(f.model.snapshot().component_release, "1.6.7");
+  assert.equal(await f.model.installed({ current: true }), false);
+  f.releaseDownload();
+  await f.model.download({ background: true });
+  await f.model.load();
+  assert.equal(f.model.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
+  await fs.access(previousRunner);
+});
+
 test("CPU short-batch capability and work counters remain compatible with older components", async t => {
   const legacy = await fixture(t);await legacy.model.load();assert.equal(legacy.model.snapshot().cpu_short_batch, false);
   const current = await fixture(t, { windowSupport: true, cpuBatchSupport: true });await current.model.load();

@@ -14,8 +14,10 @@ import {
   printUsageSummary,
   readUsageRecords,
   recordUsage,
+  runtimeUsageSnapshot,
   summarizeUsage,
   summarizeUsageLogs,
+  usageLogPath,
   usageLoggingStats,
   usageCacheHitRate,
 } from "../src/usage.mjs";
@@ -738,4 +740,21 @@ test("summarizeUsageLogs destroys underlying plain and gzipped streams on early 
   );
   assert.ok(opened.length >= 1);
   assert.ok(opened.every(stream => stream.destroyed), "aborted plain stream must be destroyed");
+});
+
+test("node --test updates runtime usage without writing to the default usage log", async t => {
+  const previousPath = process.env.CCDX_USAGE_PATH, previousDisable = process.env.CCDX_DISABLE_USAGE;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.CCDX_USAGE_PATH; else process.env.CCDX_USAGE_PATH = previousPath;
+    if (previousDisable === undefined) delete process.env.CCDX_DISABLE_USAGE; else process.env.CCDX_DISABLE_USAGE = previousDisable;
+  });
+  delete process.env.CCDX_USAGE_PATH;
+  delete process.env.CCDX_DISABLE_USAGE;
+  const target = usageLogPath();
+  const previous = await fs.readFile(target).catch(error => { if (error.code !== "ENOENT") throw error;return null; });
+  const before = runtimeUsageSnapshot().records;
+  await recordUsage({ model: "synthetic-test-isolation", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });
+  await flushUsageWritesForTests();
+  assert.equal(runtimeUsageSnapshot().records, before + 1);
+  assert.deepEqual(await fs.readFile(target).catch(error => { if (error.code !== "ENOENT") throw error;return null; }), previous);
 });

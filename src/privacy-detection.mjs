@@ -295,14 +295,14 @@ export function createPrivacyDetection(model, {
       const keepActive = !closed && keepActiveAfterTimeout && keepActiveAfterTimeout();
       const warmMs = typeof keepActive === "number" && keepActive > 0 ? keepActive : keepActive === true ? DEFAULT_WARM_GRACE_MS : 0;
       const allowWarm = warmMs > 0 && maxWarmBytes > 0 && maxWarmRequests > 0;
-      let queueMs = 0, engineMs = 0, warming;
+      let firstStarted = Infinity, lastFinished = startedAt, warming;
       const now = onWait && performance.now();
       for (const entry of waiters) {
         if (onWait) {
           const finished = entry.wait.finishedAt ?? now;
           const started = Math.max(startedAt, entry.wait.startedAt ?? finished);
-          queueMs = Math.max(queueMs, started - startedAt);
-          engineMs = Math.max(engineMs, finished - started);
+          if (started < firstStarted) firstStarted = started;
+          if (finished > lastFinished) lastFinished = finished;
         }
         if (onPlan) entry.plans.delete(onPlan);
         entry.waiters--;const lease = entry.batch;
@@ -336,7 +336,11 @@ export function createPrivacyDetection(model, {
           }
         }
       }
-      onWait?.({ queueMs: Math.round(queueMs), engineMs: Math.round(engineMs) });
+      if (onWait) {
+        const queueMs = Number.isFinite(firstStarted) ? Math.max(0, firstStarted - startedAt) : 0;
+        const engineMs = Number.isFinite(firstStarted) ? Math.max(0, lastFinished - firstStarted) : 0;
+        onWait({ queueMs: Math.round(queueMs), engineMs: Math.round(engineMs) });
+      }
     }
   }
   function cancelQueued() {

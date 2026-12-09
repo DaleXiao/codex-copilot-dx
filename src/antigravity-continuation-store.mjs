@@ -13,7 +13,9 @@ import { httpError } from "./http-errors.mjs";
 const require = createRequire(import.meta.url);
 const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+const SCOPE_RETENTION_MS = 91 * DAY;
 
 export function continuationError(reason, message, status = 409) {
   return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
@@ -26,8 +28,14 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery, closed = false, prunedAt = null;
+  let db, key, closed = false, prunedAt = null, incrementalVacuum = false;
+  let findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery;
+  let hasHistoryStmt, listKindStmt, listBoundedStmt, upsertScopeStmt, insertScopeIgnoreStmt;
+  let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
+  let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
+  let pruneOldScopesStmt;
   const recordQueries = new Map();
+  const listStateQueries = new Map();
   const recentProofs = new Map();
 
   function open() {
@@ -54,11 +62,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const handle = new DatabaseSync(file);
     try {
       if (process.platform !== "win32") fs.chmodSync(file, 0o600);
+      handle.exec("PRAGMA busy_timeout = 500");
+      if (handle.prepare("SELECT COUNT(*) AS count FROM sqlite_master").get().count === 0) {
+        handle.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      }
+      incrementalVacuum = handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 2;
       handle.exec(`
-        PRAGMA busy_timeout = 500;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
+      `);
+      handle.exec(`
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS scopes (
           id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL
@@ -139,6 +153,28 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         AND (? IS NULL OR EXISTS (SELECT 1 FROM records migration WHERE migration.scope=records.scope
           AND migration.kind='migration' AND migration.id=?))
         ORDER BY records.rowid DESC`);
+      hasHistoryStmt = handle.prepare("SELECT 1 FROM records WHERE scope=? AND (kind<>'attempt' OR state<>'rejected') LIMIT 1");
+      listKindStmt = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? ORDER BY rowid");
+      listBoundedStmt = handle.prepare("SELECT rowid, * FROM records WHERE scope=? AND kind=? LIMIT ?");
+      upsertScopeStmt = handle.prepare(`INSERT INTO scopes VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET accessed=excluded.accessed WHERE scopes.accessed <= excluded.accessed-?`);
+      insertScopeIgnoreStmt = handle.prepare("INSERT OR IGNORE INTO scopes VALUES (?, ?, ?)");
+      upsertRecordStmt = handle.prepare(`INSERT INTO records VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(scope,kind,id) DO UPDATE SET state=excluded.state, body=excluded.body`);
+      deleteRecordStmt = handle.prepare("DELETE FROM records WHERE scope=? AND kind=? AND id=?");
+      storageBytesStmt = handle.prepare("SELECT bytes FROM storage WHERE id=1");
+      findAccountLinkStmt = handle.prepare("SELECT 1 FROM account_links WHERE owner=? AND credential=?");
+      insertAccountLinkStmt = handle.prepare("INSERT INTO account_links VALUES (?, ?, ?)");
+      findScopeOwnerStmt = handle.prepare("SELECT owner FROM scopes WHERE id=?");
+      updateScopeOwnerStmt = handle.prepare("UPDATE scopes SET owner=? WHERE id=?");
+      wireModelsStmt = handle.prepare("SELECT * FROM records WHERE kind='wire-model'");
+      findArmAttemptStmt = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+        WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`);
+      updateRecordStateBodyStmt = handle.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?");
+      pruneOldScopesStmt = handle.prepare(`DELETE FROM scopes WHERE accessed < ? AND id <> ? AND NOT EXISTS (
+        SELECT 1 FROM records WHERE scope=scopes.id AND (
+          (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
+        ))`);
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -172,13 +208,25 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     return accountLinks.all(account).map(row => openContextCompaction(row.body,
       { key, scope: linkScope(account, row.credential), maxBytes: 512 }));
   }
-  function rememberCredential(owner, previousOwner) {
-    const account = ownerId(owner), credential = ownerId(previousOwner);
-    if (db.prepare("SELECT 1 FROM account_links WHERE owner=? AND credential=?").get(account, credential)) return;
-    const body = sealContextCompaction(previousOwner, { key, scope: linkScope(account, credential), maxBytes: 512 });
-    db.prepare("INSERT INTO account_links VALUES (?, ?, ?)").run(account, credential, body);
-    if (db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
+  function maintainStorage() {
+    try {
+      if (incrementalVacuum) db.exec("PRAGMA incremental_vacuum(64);");
+      db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    } catch { /* Best-effort post-commit reclamation; data is already durable. */ }
+  }
+  function enforceCapacity(scope, onReclaimed) {
+    if (storageBytesStmt.get().bytes <= maxBytes) return;
+    // Apply the existing retention policy under pressure as well as during daily pruning.
+    if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) onReclaimed?.();
+    if (storageBytesStmt.get().bytes > maxBytes)
       throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
+  }
+  function rememberCredential(owner, previousOwner, scope, onReclaimed) {
+    const account = ownerId(owner), credential = ownerId(previousOwner);
+    if (findAccountLinkStmt.get(account, credential)) return;
+    const body = sealContextCompaction(previousOwner, { key, scope: linkScope(account, credential), maxBytes: 512 });
+    insertAccountLinkStmt.run(account, credential, body);
+    enforceCapacity(scope, onReclaimed);
   }
 
   function transaction(fn) {
@@ -193,12 +241,12 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     }
   }
 
-  function scoped(scope, owner) {
+  function scoped(scope, owner, onReclaimed) {
     const id = scopeId(scope);
     return {
       get(kind, record) { return read(findRecord.get(id, kind, record)); },
       hasHistory() {
-        return Boolean(db.prepare("SELECT 1 FROM records WHERE scope=? AND (kind<>'attempt' OR state<>'rejected') LIMIT 1").get(id));
+        return Boolean(hasHistoryStmt.get(id));
       },
       getMany(kind, records) {
         const keys = [...new Set(records)], matches = new Map();
@@ -215,16 +263,23 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         return matches;
       },
       list(kind, states) {
-        const rows = states
-          ? db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND state IN (${states.map(() => "?").join(",")}) ORDER BY rowid`).all(id, kind, ...states)
-          : db.prepare("SELECT * FROM records WHERE scope=? AND kind=? ORDER BY rowid").all(id, kind);
+        let rows;
+        if (states) {
+          let query = listStateQueries.get(states.length);
+          if (!query) {
+            query = db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND state IN (${states.map(() => "?").join(",")}) ORDER BY rowid`);
+            listStateQueries.set(states.length, query);
+          }
+          rows = query.all(id, kind, ...states);
+        } else {
+          rows = listKindStmt.all(id, kind);
+        }
         return rows.map(read);
       },
       listBounded(kind, states, maxRows, maxBytes) {
         const rows = [];
-        const query = db.prepare("SELECT rowid, * FROM records WHERE scope=? AND kind=? LIMIT ?");
         let bytes = 0;
-        for (const row of query.iterate(id, kind, maxRows + 1)) {
+        for (const row of listBoundedStmt.iterate(id, kind, maxRows + 1)) {
           bytes += Buffer.byteLength(row.body);
           if (rows.length === maxRows || bytes > maxBytes) return null;
           rows.push(row);
@@ -236,38 +291,23 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES,
         });
         const time = now();
-        db.prepare(`INSERT INTO scopes VALUES (?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET accessed=excluded.accessed WHERE scopes.accessed <= excluded.accessed-?`)
-          .run(id, ownerId(owner), time, DAY);
-        db.prepare(`INSERT INTO records VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(scope,kind,id) DO UPDATE SET state=excluded.state, body=excluded.body`).run(id, kind, record, state, body);
-        if (db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
-          throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
+        upsertScopeStmt.run(id, ownerId(owner), time, HOUR);
+        upsertRecordStmt.run(id, kind, record, state, body);
+        enforceCapacity(id, onReclaimed);
       },
       remove(kind, record) {
-        db.prepare("DELETE FROM records WHERE scope=? AND kind=? AND id=?").run(id, kind, record);
+        deleteRecordStmt.run(id, kind, record);
       },
       bindAliases(keys, { createScope = false } = {}) {
-        if (createScope && keys.length) db.prepare("INSERT OR IGNORE INTO scopes VALUES (?, ?, ?)").run(id, ownerId(owner), now());
+        if (createScope && keys.length) insertScopeIgnoreStmt.run(id, ownerId(owner), now());
         for (const alias of keys) {
           insertAlias.run(alias, id, scope);
           if (findAlias.get(alias)?.scope !== id)
             throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
         }
-        if (keys.length && db.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes > maxBytes)
-          throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
+        if (keys.length) enforceCapacity(id, onReclaimed);
       },
     };
-  }
-
-  function prune() {
-    const time = now();
-    if (prunedAt !== null && time - prunedAt < DAY) return;
-    db.prepare(`DELETE FROM scopes WHERE accessed < ? AND NOT EXISTS (
-      SELECT 1 FROM records WHERE scope=scopes.id AND (
-        (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
-      ))`).run(time - 91 * DAY);
-    prunedAt = time;
   }
 
   return {
@@ -316,9 +356,10 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         }
         if (new Set(known).size > 1)
           throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation identifiers.");
+        let reclaimed = false;
         if (migrated.length) transaction(() => {
           const scope = known[0], rowId = scopeId(scope), nextOwner = ownerId(owner);
-          const savedOwner = db.prepare("SELECT owner FROM scopes WHERE id=?").get(rowId)?.owner;
+          const savedOwner = findScopeOwnerStmt.get(rowId)?.owner;
           if (savedOwner !== nextOwner && ![...matchedCredentials].some(credential => ownerId(credential) === savedOwner))
             throw continuationError("conversation_conflict", "Antigravity reported conflicting conversation ownership.");
           const bind = [];
@@ -326,15 +367,16 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
             if (channelKeys && !channelRoutes[index]) bind.push(channelKeys[index]);
             if (!modelRoutes[index]) bind.push(modelKeys[index]);
           }
-          scoped(scope, owner).bindAliases(bind);
-          if (savedOwner !== nextOwner) db.prepare("UPDATE scopes SET owner=? WHERE id=?").run(nextOwner, rowId);
-          if (matchedCredentials.has(previousOwner)) rememberCredential(owner, previousOwner);
+          scoped(scope, owner, () => { reclaimed = true; }).bindAliases(bind);
+          if (savedOwner !== nextOwner) updateScopeOwnerStmt.run(nextOwner, rowId);
+          if (matchedCredentials.has(previousOwner)) rememberCredential(owner, previousOwner, rowId, () => { reclaimed = true; });
           for (const index of migrated) {
             routes[index] = scope;
             if (channelRoutes) channelRoutes[index] = scope;
             modelRoutes[index] = scope;
           }
         });
+        if (reclaimed) maintainStorage();
         const aliases = [];
         for (let index = 0; index < ids.length; index++) {
           if (channelKeys && !channelRoutes[index]) aliases.push(channelKeys[index]);
@@ -351,7 +393,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       if (!fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
         const models = new Set();
-        for (const row of db.prepare("SELECT * FROM records WHERE kind='wire-model'").all()) {
+        for (const row of wireModelsStmt.all()) {
           const decoded = read(row);
           if (typeof decoded?.value?.id === "string" && decoded.value.id) models.add(decoded.value.id);
         }
@@ -361,8 +403,16 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },
     change(scope, owner, fn) {
       return guarded(() => {
-        prune();
-        return transaction(() => fn(scoped(scope, owner)));
+        const time = now(), pruneDue = prunedAt === null || time - prunedAt >= DAY;
+        const currentScopeId = scopeId(scope);
+        let reclaimed = false;
+        const value = transaction(() => {
+          if (pruneDue) reclaimed = pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, currentScopeId).changes > 0;
+          return fn(scoped(scope, owner, () => { reclaimed = true; }));
+        });
+        if (pruneDue) prunedAt = time;
+        if (reclaimed) maintainStorage();
+        return value;
       });
     },
     recoveryRows(owner, visible = () => true, migrationId = null) {
@@ -380,8 +430,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     },
     arm(owner, ticket, validate) {
       return guarded(() => transaction(() => {
-        const row = db.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
-          WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`).get(ownerId(owner), ticket);
+        const row = findArmAttemptStmt.get(ownerId(owner), ticket);
         if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
         const record = read(row), state = "recovery";
         validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
@@ -389,9 +438,21 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         const body = sealContextCompaction(JSON.stringify(value), {
           key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,
         });
-        db.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?").run(state, body, row.scope, row.kind, row.id);
+        updateRecordStateBodyStmt.run(state, body, row.scope, row.kind, row.id);
       }));
     },
-    close() { closed = true;db?.close();db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = undefined;recordQueries.clear();recentProofs.clear(); },
+    close() {
+      closed = true;
+      db?.close();
+      db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = undefined;
+      hasHistoryStmt = listKindStmt = listBoundedStmt = upsertScopeStmt = insertScopeIgnoreStmt = undefined;
+      upsertRecordStmt = deleteRecordStmt = storageBytesStmt = findAccountLinkStmt = insertAccountLinkStmt = undefined;
+      findScopeOwnerStmt = updateScopeOwnerStmt = wireModelsStmt = findArmAttemptStmt = updateRecordStateBodyStmt = undefined;
+      pruneOldScopesStmt = undefined;
+      incrementalVacuum = false;
+      recordQueries.clear();
+      listStateQueries.clear();
+      recentProofs.clear();
+    },
   };
 }

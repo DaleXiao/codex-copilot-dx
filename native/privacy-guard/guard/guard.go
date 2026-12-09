@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"ccdx.local/privacy/guard/coreml"
 )
@@ -31,9 +32,12 @@ var Files = []string{"model_int8.onnx", "model_int8.onnx_data", "tokenizer.json"
 
 // Model is the model, loaded.
 type Model struct {
-	tok *tokenizer
-	net *net
-	ml  *coreml.Model // nil where CoreML isn't, or couldn't be made
+	dir            string
+	tok            *tokenizer
+	net            *net
+	ml             *coreml.Model // nil where CoreML isn't, or couldn't be made
+	mlBuckets      [len(coremlCompactSpecs)]atomic.Pointer[coreml.Model]
+	bucketWarmOnce sync.Once
 	// MLErr is why CoreML isn't used, on a Mac.
 	MLErr error
 	// mlFail is why CoreML's last read failed and bert.go read the window
@@ -98,10 +102,11 @@ func Load(dir string) (*Model, error) {
 		ml     *coreml.Model
 		mlErr  error
 	)
+	primarySpec := coremlPrimarySpec(runtime.GOARCH)
 	cachePath := ""
 	precompiled := false
 	if coreml.Available {
-		cachePath = coremlCachePath(dir)
+		cachePath = coremlCachePathFor(dir, primarySpec)
 		precompiled = hasCompiledCoreML(cachePath)
 	}
 	var wg sync.WaitGroup
@@ -110,7 +115,7 @@ func Load(dir string) (*Model, error) {
 	})
 	if precompiled {
 		wg.Go(func() {
-			ml, mlErr = coreml.Open(cachePath)
+			ml, mlErr = coreml.OpenWithOptions(cachePath, primarySpec.seqLen, primarySpec.preferNE, true)
 		})
 	}
 	nt, netErr = loadNet(filepath.Join(dir, "model_int8.onnx"))
@@ -124,13 +129,114 @@ func Load(dir string) (*Model, error) {
 	if nt.labels != len(labels) {
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
-	m := &Model{tok: tok, net: nt}
+	m := &Model{dir: dir, tok: tok, net: nt}
 	if precompiled {
 		m.ml, m.MLErr = ml, mlErr
 	} else {
 		m.ml, m.MLErr = openCoreML(dir, nt)
+		if m.ml != nil && coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
+			m.bucketWarmOnce.Do(func() {
+				m.warmCompactBucketsSync()
+			})
+		}
 	}
 	return m, nil
+}
+
+func (m *Model) openReadyCompactBuckets() []int {
+	var missing []int
+	var ready []int
+	for i, spec := range coremlCompactSpecs {
+		if m.mlBuckets[i].Load() != nil {
+			continue
+		}
+		path := coremlCachePathFor(m.dir, spec)
+		if hasReadyCompactCoreML(path) {
+			ready = append(ready, i)
+		} else {
+			missing = append(missing, i)
+		}
+	}
+	if len(ready) > 0 {
+		var wg sync.WaitGroup
+		for _, i := range ready {
+			wg.Go(func() {
+				spec := coremlCompactSpecs[i]
+				path := coremlCachePathFor(m.dir, spec)
+				if bm, err := coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, false); err == nil {
+					m.mlBuckets[i].Store(bm)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	return missing
+}
+
+func (m *Model) compileCompactBuckets(indices []int) {
+	if len(indices) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 2)
+	for _, i := range indices {
+		if m.mlBuckets[i].Load() != nil {
+			continue
+		}
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			spec := coremlCompactSpecs[i]
+			path := coremlCachePathFor(m.dir, spec)
+			if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil && bm.Device == "Neural Engine" {
+				markCompactCoreMLReady(path)
+				m.mlBuckets[i].Store(bm)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func (m *Model) warmCompactBucketsSync() {
+	if !coreml.Available || m.dir == "" || m.ml == nil || !coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
+		return
+	}
+	missing := m.openReadyCompactBuckets()
+	m.compileCompactBuckets(missing)
+}
+
+func (m *Model) warmCompactBucketsAsync() {
+	if !coreml.Available || m.dir == "" || m.ml == nil || !coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
+		return
+	}
+	missing := m.openReadyCompactBuckets()
+	if len(missing) == 0 {
+		return
+	}
+	// Defer one-time ANE compilation of missing buckets slightly so short-lived
+	// processes do not spawn anecompilerd during an active request.
+	time.AfterFunc(2*time.Second, func() {
+		m.compileCompactBuckets(missing)
+	})
+}
+
+func (m *Model) coremlModelFor(tokens int) *coreml.Model {
+	if m.ml == nil {
+		return nil
+	}
+	if m.dir != "" && coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
+		m.bucketWarmOnce.Do(func() {
+			go m.warmCompactBucketsAsync()
+		})
+		for i, spec := range coremlCompactSpecs {
+			if tokens <= spec.seqLen {
+				if bm := m.mlBuckets[i].Load(); bm != nil {
+					return bm
+				}
+			}
+		}
+	}
+	return m.ml
 }
 
 // logits are the network's scores for ids, from CoreML when it is there
@@ -138,7 +244,11 @@ func Load(dir string) (*Model, error) {
 // (0: as many of cores as are free, holding them while it reads).
 func (m *Model) logits(ids []int, procs int) []float32 {
 	if m.ml != nil && coremlWindow(runtime.GOARCH, m.ml.Device, len(ids)) {
-		lg, err := coremlRead(m.ml, m.net, ids)
+		cm := m.coremlModelFor(len(ids))
+		lg, err := coremlRead(cm, m.net, ids)
+		if err != nil && cm != m.ml {
+			lg, err = coremlRead(m.ml, m.net, ids)
+		}
 		if err == nil {
 			m.mlFail.Store(nil)
 			return lg
@@ -335,7 +445,19 @@ func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool,
 			failed.Store(true)
 		}
 	}
-	if m.ml != nil || cpuCores > 0 {
+	if m.ml != nil && cpuCores == 0 && len(starts) > 1 && m.ml.Device == "Neural Engine" {
+		workers := min(2, len(starts))
+		var next atomic.Int32
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for w := int(next.Add(1)) - 1; w < len(starts) && ctx.Err() == nil && !failed.Load(); w = int(next.Add(1)) - 1 {
+					read(w, 0)
+				}
+			})
+		}
+		wg.Wait()
+	} else if m.ml != nil || cpuCores > 0 {
 		for w := range starts {
 			if ctx.Err() != nil || failed.Load() {
 				break

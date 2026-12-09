@@ -203,3 +203,57 @@ test("custom API transport applies the idle policy through a verified CONNECT tu
   for (let i = 0; i < 2; i++) assert.equal(await (await network.fetch(url, { method: "POST", body: "{}" })).text(), "ok");
   assert.equal(connects, 2);
 });
+
+test("default proxy agent bounds idle sockets and immediately destroys peer-closed sockets", { timeout: 7000 }, async t => {
+  const targetPort = await target(t);
+  let connects = 0;
+  const tunnels = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (_req, socket, head) => {
+    connects++;
+    const peer = net.connect(targetPort, "127.0.0.1", () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) peer.write(head);
+      socket.pipe(peer);
+      peer.pipe(socket);
+    });
+    tunnels.push({ socket, peer });
+    socket.on("close", () => peer.destroy());
+    peer.on("error", () => socket.destroy());
+  });
+  const port = await listening(t, proxy);
+  const plan = resolveNetworkRoute({ env: { HTTPS_PROXY: `http://127.0.0.1:${port}` } });
+
+  const agent = createProxyAgent(plan);
+  t.after(() => agent.destroy());
+  assert.equal((await request(agent)).status, 200);
+  assert.equal(connects, 1);
+  const freeList = agent.freeSockets[Object.keys(agent.freeSockets)[0]];
+  assert.equal(freeList?.length, 1);
+  const idleSocket = freeList[0];
+  assert.ok(idleSocket.timeout > 0 && idleSocket.timeout <= 60_000, `expected bounded default idle timeout, got ${idleSocket.timeout}`);
+
+  // Simulate peer half-close (FIN) while the socket sits idle in freeSockets.
+  tunnels[0].socket.end();
+  const deadline = Date.now() + 1000;
+  while (!idleSocket.destroyed && Date.now() < deadline) await delay(10);
+  assert.equal(idleSocket.destroyed, true, "peer-closed idle socket must be destroyed promptly");
+  assert.equal(Object.keys(agent.freeSockets).length, 0);
+  assert.equal((await request(agent)).status, 200);
+  assert.equal(connects, 2);
+
+  // Explicit freeSocketTimeoutMs: 0 disables only the idle timer while still dropping peer-ended sockets.
+  const noTimerAgent = createProxyAgent(plan, { freeSocketTimeoutMs: 0 });
+  t.after(() => noTimerAgent.destroy());
+  assert.equal((await request(noTimerAgent)).status, 200);
+  assert.equal(connects, 3);
+  const noTimerSocket = noTimerAgent.freeSockets[Object.keys(noTimerAgent.freeSockets)[0]]?.[0];
+  assert.ok(noTimerSocket);
+  assert.equal(noTimerSocket.timeout, 0);
+  tunnels[2].socket.end();
+  const deadline2 = Date.now() + 1000;
+  while (!noTimerSocket.destroyed && Date.now() < deadline2) await delay(10);
+  assert.equal(noTimerSocket.destroyed, true);
+  assert.equal((await request(noTimerAgent)).status, 200);
+  assert.equal(connects, 4);
+});

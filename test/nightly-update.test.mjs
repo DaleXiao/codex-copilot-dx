@@ -146,6 +146,7 @@ test('pruneNightlyRuntimes preserves complete unowned runtimes and cleans partia
   const old = new Date(Date.now() - 600_000);
   for (const dir of [complete, residue, excluded]) fs.utimesSync(dir, old, old);
 
+  fs.utimesSync(complete, new Date(0), new Date(0));
   await pruneNightlyRuntimes(root, { exclude: [excluded] });
   assert.equal(fs.existsSync(complete), true, 'complete lease-less runtime must survive default prune');
   assert.equal(fs.existsSync(residue), false, 'partial-delete residue must be cleaned');

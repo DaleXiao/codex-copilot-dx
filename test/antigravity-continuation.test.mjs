@@ -19,8 +19,8 @@ function fixture(t) {
     for (const storage of stores) storage.close();
     fs.rmSync(home, { recursive: true, force: true });
   });
-  return { options, open() {
-    const storage = createAntigravityContinuationStore(options);
+  return { options, open(extra) {
+    const storage = createAntigravityContinuationStore(options, extra);
     stores.push(storage);
     return storage;
   } };
@@ -786,4 +786,38 @@ test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, an
   recovered.begin({ messages: [] }, undefined, { atDispatch: true });
   recovered.finish([]);
   recovered.end();
+});
+
+test("capacity reclamation keeps recent settled proofs and overdue unresolved turns", t => {
+  const { open } = fixture(t);
+  const day = 24 * 60 * 60 * 1000;
+  let clock = day;
+  const store = open({ now: () => clock, maxBytes: 10_500 });
+  const owner = "owner", payload = { blob: "x".repeat(2000) };
+  store.change("expired", owner, db => db.put("attempt", "done", "complete", payload));
+  store.change("waiting", owner, db => db.put("attempt", "tool", "tool_wait", payload));
+  clock += 91 * day - 1;
+  store.change("recent", owner, db => db.put("tools", "proof", "verified", payload));
+  clock += 2;
+  // The daily prune already ran. Capacity can reclaim the now-expired scope.
+  store.change("current", owner, db => db.put("attempt", "sent", "sent", payload));
+  assert.equal(store.view("expired", owner, db => db.get("attempt", "done")), undefined);
+  assert.deepEqual(store.view("waiting", owner, db => db.get("attempt", "tool").value), payload);
+  assert.deepEqual(store.view("recent", owner, db => db.get("tools", "proof").value), payload);
+  assert.throws(() => store.change("current", owner, db => db.put("attempt", "more", "sent", payload)),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_capacity" });
+  assert.deepEqual(store.view("recent", owner, db => db.get("tools", "proof").value), payload);
+});
+
+test("capacity error rolls back atomically and preserves existing records when nothing can be reclaimed", t => {
+  const { open } = fixture(t);
+  const store = open({ maxBytes: 4_000 });
+  const owner = "owner";
+  store.change("protected", owner, db => db.put("attempt", "a1", "sent", { info: "x".repeat(1_000) }));
+  assert.throws(
+    () => store.change("protected", owner, db => db.put("attempt", "a2", "sent", { info: "y".repeat(3_500) })),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_capacity" },
+  );
+  assert.equal(store.view("protected", owner, db => db.get("attempt", "a1")?.value.info.length), 1_000);
+  assert.equal(store.view("protected", owner, db => db.get("attempt", "a2")), undefined);
 });

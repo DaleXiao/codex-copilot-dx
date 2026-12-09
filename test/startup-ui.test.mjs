@@ -7,6 +7,8 @@ import { createStartupPresentation } from "../src/startup-ui.mjs";
 
 test("image startup distinguishes an unprepared App host from a prepared launch", () => {
   assert.match(imageStartupCheck({ enabled: false }), /Images\s+Off/);
+  assert.match(imageStartupCheck({ enabled: true, prepared: false, autoLaunch: false }), /\[INFO\].*Auto-launch off/);
+  assert.match(imageStartupCheck({ enabled: true, prepared: false, skipped: true, autoLaunch: false }), /\[WARN\].*App host not prepared/);
   assert.match(imageStartupCheck({ enabled: true, prepared: false }), /\[WARN\].*App host not prepared/);
   assert.match(imageStartupCheck({ enabled: true, prepared: true, skipped: true }), /\[WARN\].*App host not prepared/);
   assert.match(imageStartupCheck({ enabled: true, prepared: true }), /App launch prepared; not tested/);

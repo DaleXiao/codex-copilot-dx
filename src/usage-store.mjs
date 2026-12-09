@@ -235,7 +235,7 @@ export function recordUsage(record) {
   }
   addRuntimeUsageTotals(runtimeUsage, usage, cached, evidence);
   addRuntimeUsageTotals(providerTotals, usage, cached, evidence);
-  if (process.env.CCDX_DISABLE_USAGE === "1") return Promise.resolve();
+  if (process.env.CCDX_DISABLE_USAGE === "1" || process.env.NODE_TEST_CONTEXT && !process.env.CCDX_USAGE_PATH) return Promise.resolve();
   const filePath = usageLogPath();
   const line = `${JSON.stringify(record)}\n`;
   const bytes = Buffer.byteLength(line);

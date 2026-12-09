@@ -38,7 +38,7 @@ function jsonStringByteLength(value) {
     if (code === 0x22 || code === 0x5c) {
       bytes += 2;
     } else if (code <= 0x1f) {
-      bytes += [0x08, 0x09, 0x0a, 0x0c, 0x0d].includes(code) ? 2 : 6;
+      bytes += code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d ? 2 : 6;
     } else if (code <= 0x7f) {
       bytes += 1;
     } else if (code <= 0x7ff) {

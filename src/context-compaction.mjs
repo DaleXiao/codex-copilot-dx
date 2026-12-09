@@ -83,38 +83,41 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
         const sealKey = protocol === "responses" ? typeof key === "function" ? key() : key : null;
         if (protocol === "responses" && (typeof sealKey !== "string" || sealKey.length < 32)) throw fail("ccdx_compaction_key_unavailable", "A saved local client identity is required for resumable compression.");
         stats.active++;stats.gateway++;recovering = true;
-        const controller = new AbortController(), timer = setTimeout(() => controller.abort(fail("ccdx_compaction_timeout", "Compression exceeded its bounded recovery time; the original conversation was kept.")), RECOVERY_MS);
-        const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-        const parent = currentRequestContext();
-        const summary = async text => {
-          signal.throwIfAborted();calls++;stats.summary_calls++;
-          const requestId = randomUUID(), context = { ...parent, requestId, purpose: "compaction", provider: source };
-          return runWithRequestContext(context, async () => {
-            let counts;
-            try {
-              const result = await summarize(text, { ...deferredOptions, signal, requestId, onActivity, onUsage: value => { counts = value; } });
-              counts = result?.usage || counts || {};signal.throwIfAborted();
-              if (!result?.text?.trim() || Buffer.byteLength(result.text) > 512 * 1024) throw fail("ccdx_compaction_result_invalid", "The source returned no usable compression summary.");
-              failedUsage ||= !Number.isSafeInteger(counts.input_tokens) || !Number.isSafeInteger(counts.output_tokens);
-              for (const field of ["input_tokens", "output_tokens"]) if (Number.isSafeInteger(counts[field]) && counts[field] >= 0) usage[field] = (usage[field] || 0) + counts[field];
-              const cachedTokens = counts.input_tokens_details?.cached_tokens;missingCached ||= !Number.isSafeInteger(cachedTokens);
-              if (Number.isSafeInteger(cachedTokens) && cachedTokens >= 0) usage.cached_input_tokens = (usage.cached_input_tokens || 0) + cachedTokens;
-              return result.text;
-            } finally {
-              if (counts) {
-                const cachedTokens = counts.input_tokens_details?.cached_tokens;
-                const record = { ts: new Date(now()).toISOString(), surface: "context_compaction", mode: "internal", provider: source, model,
-                  client, request_id: requestId, ...(parent?.requestId ? { parent_request_id: parent.requestId } : {}), purpose: "compaction", usage: {
-                    ...(counts.input_tokens === undefined ? {} : { input_tokens: counts.input_tokens }), ...(counts.output_tokens === undefined ? {} : { output_tokens: counts.output_tokens }),
-                    ...(cachedTokens === undefined ? {} : { cached_input_tokens: cachedTokens }),
-                    ...(counts.output_tokens_details?.reasoning_tokens === undefined ? {} : { reasoning_output_tokens: counts.output_tokens_details.reasoning_tokens }),
-                  } };
-                try { void Promise.resolve(recordUsageFn(record)).catch(() => {}); } catch {}
-              }
-            }
-          });
-        };
+        let timer = null;
         try {
+          const controller = new AbortController();
+          timer = setTimeout(() => controller.abort(fail("ccdx_compaction_timeout", "Compression exceeded its bounded recovery time; the original conversation was kept.")), RECOVERY_MS);
+          timer.unref?.();
+          const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+          const parent = currentRequestContext();
+          const summary = async text => {
+            signal.throwIfAborted();calls++;stats.summary_calls++;
+            const requestId = randomUUID(), context = { ...parent, requestId, purpose: "compaction", provider: source };
+            return runWithRequestContext(context, async () => {
+              let counts;
+              try {
+                const result = await summarize(text, { ...deferredOptions, signal, requestId, onActivity, onUsage: value => { counts = value; } });
+                counts = result?.usage || counts || {};signal.throwIfAborted();
+                if (!result?.text?.trim() || Buffer.byteLength(result.text) > 512 * 1024) throw fail("ccdx_compaction_result_invalid", "The source returned no usable compression summary.");
+                failedUsage ||= !Number.isSafeInteger(counts.input_tokens) || !Number.isSafeInteger(counts.output_tokens);
+                for (const field of ["input_tokens", "output_tokens"]) if (Number.isSafeInteger(counts[field]) && counts[field] >= 0) usage[field] = (usage[field] || 0) + counts[field];
+                const cachedTokens = counts.input_tokens_details?.cached_tokens;missingCached ||= !Number.isSafeInteger(cachedTokens);
+                if (Number.isSafeInteger(cachedTokens) && cachedTokens >= 0) usage.cached_input_tokens = (usage.cached_input_tokens || 0) + cachedTokens;
+                return result.text;
+              } finally {
+                if (counts) {
+                  const cachedTokens = counts.input_tokens_details?.cached_tokens;
+                  const record = { ts: new Date(now()).toISOString(), surface: "context_compaction", mode: "internal", provider: source, model,
+                    client, request_id: requestId, ...(parent?.requestId ? { parent_request_id: parent.requestId } : {}), purpose: "compaction", usage: {
+                      ...(counts.input_tokens === undefined ? {} : { input_tokens: counts.input_tokens }), ...(counts.output_tokens === undefined ? {} : { output_tokens: counts.output_tokens }),
+                      ...(cachedTokens === undefined ? {} : { cached_input_tokens: cachedTokens }),
+                      ...(counts.output_tokens_details?.reasoning_tokens === undefined ? {} : { reasoning_output_tokens: counts.output_tokens_details.reasoning_tokens }),
+                    } };
+                  try { void Promise.resolve(recordUsageFn(record)).catch(() => {}); } catch {}
+                }
+              }
+            });
+          };
           cancel(nativeResponse);await whenSourceReleased(nativeResponse, { signal, timeoutMs: 30000 });
           const summaries = [];
           for (const [index, chunk] of plan.chunks.entries()) summaries.push(await summary(`Historical records, segment ${index + 1} of ${plan.chunks.length}:\n${chunk}`));

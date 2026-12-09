@@ -143,10 +143,10 @@ export function createAdapterHandler(options = {}) {
   const codexModelRegistry = options.codexModelRegistry || options.modelRegistry;
   const openAIModelEnv = options.openAIModelEnv || process.env;
   const runtimeConfig = options.env ? loadRuntimeConfig(options.env) : ADAPTER_RUNTIME_CONFIG;
-  const upstreamTimeoutMs = parsePositiveInteger(options.upstreamTimeoutMs, ADAPTER_RUNTIME_CONFIG.upstreamTimeoutMs);
-  const streamHandshakeTimeoutMs = parsePositiveInteger(options.streamHandshakeTimeoutMs, ADAPTER_RUNTIME_CONFIG.streamHandshakeTimeoutMs);
+  const upstreamTimeoutMs = parsePositiveInteger(options.upstreamTimeoutMs, runtimeConfig.upstreamTimeoutMs);
+  const streamHandshakeTimeoutMs = parsePositiveInteger(options.streamHandshakeTimeoutMs, runtimeConfig.streamHandshakeTimeoutMs);
   const streamIdleTimeoutMs = parsePositiveInteger(options.streamIdleTimeoutMs, runtimeConfig.streamIdleTimeoutMs);
-  const requestBodyTimeoutMs = parsePositiveInteger(options.requestBodyTimeoutMs, ADAPTER_RUNTIME_CONFIG.requestBodyTimeoutMs);
+  const requestBodyTimeoutMs = parsePositiveInteger(options.requestBodyTimeoutMs, runtimeConfig.requestBodyTimeoutMs);
   const acquireRequest = options.acquireRequest || createRequestAdmission({
     maxBytes: inflightBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home }).bytes,
     maxSupplementalBytes: runtimeConfig.maxInflightBodyBytes,
@@ -160,12 +160,12 @@ export function createAdapterHandler(options = {}) {
     try { return readUserSettings({ env: options.env, home: options.dashboardOptions?.home, strict: true }).context_compaction_enabled !== false; } catch { return false; }
   } });
   const compactionOptions = { compaction, compactionKey: options.compactionKey || (() => readClientGatewayKeys({ env: options.env, home: options.dashboardOptions?.home, create: false }).codex) };
-  let carbonSearch = null, copilotWeb = null;
-  let antigravity = null, antigravityLoading = null;
+  let carbonSearch = null, carbonSearchLoading = null, copilotWeb = null;
+  let antigravity = null, antigravityLoading = null, disposed = false;
   const geminiRuntime = async () => {
     if (!antigravityLoading) antigravityLoading = (async () => {
       const { createAntigravityRuntime } = await import("./antigravity-runtime.mjs");
-      antigravity = createAntigravityRuntime({ client: codexClient, models: () => codexModelRegistry?.models || [], privacy, compaction, acquireRequest,
+      const created = createAntigravityRuntime({ client: codexClient, models: () => codexModelRegistry?.models || [], privacy, compaction, acquireRequest,
         handleGatewayRequest: (req,res) => handler(req,res),
         applicationControl: options.dashboardOptions?.serviceControl?.applicationControl,
         sourceAdmission: options.providerRuntime?.sourceAdmission,
@@ -180,9 +180,36 @@ export function createAdapterHandler(options = {}) {
         streamIdleTimeoutConfigured: parseTimerMs((options.env || process.env).CCDX_STREAM_IDLE_TIMEOUT_MS, 0) > 0,
         copilotTimeoutMs: runtimeConfig.antigravityCopilotTimeoutMs,
         ...options.antigravityOptions });
-      return antigravity;
-    })();
+      if (disposed) { created.close?.(); throw httpError("Adapter has been closed", 503); }
+      antigravity = created;
+      return created;
+    })().catch((error) => {
+      antigravityLoading = null;
+      throw error;
+    });
     return antigravityLoading;
+  };
+  const carbonSearchHandler = async () => {
+    if (carbonSearch) return carbonSearch;
+    if (!carbonSearchLoading) carbonSearchLoading = (async () => {
+      const { createCarbonSearchHandler } = await import("./carbon-search.mjs");
+      let createdWeb = null;
+      if (!options.carbonSearchFn) {
+        const { createCopilotWeb } = await import("./copilot-web.mjs");
+        createdWeb = createCopilotWeb({ client: codexClient });
+      }
+      if (disposed) { createdWeb?.close?.(); throw httpError("Adapter has been closed", 503); }
+      copilotWeb = createdWeb;
+      carbonSearch = createCarbonSearchHandler({ acquireRequest, privacy, requestBodyTimeoutMs, upstreamTimeoutMs,
+        searchFn: options.carbonSearchFn || copilotWeb.search,
+        resolveProvider: options.providerRuntime ? (body, request) =>
+          options.providerRuntime.resolveCodex?.(body, request) || options.providerRuntime.current(request) : undefined });
+      return carbonSearch;
+    })().catch((error) => {
+      carbonSearchLoading = null;
+      throw error;
+    });
+    return carbonSearchLoading;
   };
   const failureHistory = createFailureHistory({ file: options.failureHistoryFile });
   const httpErrors = createHttpFailureDiagnostics({ history: failureHistory });
@@ -315,18 +342,7 @@ export function createAdapterHandler(options = {}) {
     if (pathname === "/v1/alpha/search") {
       if (req.method !== "POST") { res.setHeader?.("Allow", "POST");sendJsonError(res, httpError("Search requires POST", 405));return; }
       if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Search requires native local clients", 403));return; }
-      if (!carbonSearch) {
-        const { createCarbonSearchHandler } = await import("./carbon-search.mjs");
-        if (!options.carbonSearchFn) {
-          const { createCopilotWeb } = await import("./copilot-web.mjs");
-          copilotWeb = createCopilotWeb({ client: codexClient });
-        }
-        carbonSearch = createCarbonSearchHandler({ acquireRequest, privacy, requestBodyTimeoutMs, upstreamTimeoutMs,
-          searchFn: options.carbonSearchFn || copilotWeb.search,
-          resolveProvider: options.providerRuntime ? (body, request) =>
-            options.providerRuntime.resolveCodex?.(body, request) || options.providerRuntime.current(request) : undefined });
-      }
-      return carbonSearch(req, res);
+      return (await carbonSearchHandler())(req, res);
     }
     if (pathname.startsWith("/anthropic/")) {
       if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Claude requires native local clients", 403));return; }
@@ -575,7 +591,15 @@ export function createAdapterHandler(options = {}) {
     if (state?.version !== 1) throw new Error("Unsupported service-state version");
     importResponseHistory(state.history);await optionalRoutes.importState(state.optional);
   };
-  handler.cleanup = () => { activityEvents.close();optionalRoutes.dispose();options.dashboardOptions?.serviceControl?.closeNotifications?.();copilotWeb?.close();antigravity?.close();if (!options.providerRuntime?.privacy) privacy.close(); };
+  handler.cleanup = () => {
+    disposed = true;
+    activityEvents.close();
+    optionalRoutes.dispose();
+    options.dashboardOptions?.serviceControl?.closeNotifications?.();
+    copilotWeb?.close?.();
+    antigravity?.close?.();
+    if (!options.providerRuntime?.privacy) privacy.close();
+  };
   return handler;
 }
 

@@ -94,6 +94,7 @@ test("HTTP and pre-output SSE compaction rejection expose a rebuild code without
     } }, { body });
     assert.equal(calls, 1);assert.match(result.text, /ccdx_history_rebuild_required/);
     assert.match(result.text, /full plaintext conversation history/);
-    if (!stream) assert.equal(JSON.parse(result.text).error.recoverable, true);
+    assert.equal(result.status, 400);
+    assert.equal(JSON.parse(result.text).error.recoverable, true);
   }
 });

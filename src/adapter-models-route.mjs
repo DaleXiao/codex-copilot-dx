@@ -29,33 +29,35 @@ async function sendModelList(res, models, {
   providerCatalog,
   beforeSend = () => true,
 } = {}) {
+  const sendCatalogUnavailable = () => {
+    if (res.destroyed || res.writableEnded || !beforeSend()) return false;
+    res.writeHead(503, {
+      "Content-Type": "application/json",
+      "Retry-After": "5",
+      ...headers,
+    });
+    res.end(JSON.stringify({
+      error: {
+        message: "The Codex App model catalog is temporarily unavailable",
+        type: "server_error",
+        code: "ccdx_codex_model_catalog_unavailable",
+      },
+    }));
+    return true;
+  };
   let body = rawBody || JSON.stringify(models);
-  if (clientVersion && typeof providerCatalog === "function") {
-    const catalog = providerCatalog.needsNativeCatalog && codexModelCatalog?.load ? await codexModelCatalog.load({ clientVersion }) : null;
-    body = JSON.stringify(providerCatalog(models, catalog));
-  }
-  else if (clientVersion && typeof codexModelCatalog?.load === "function") {
+  if (clientVersion && (typeof providerCatalog === "function" || typeof codexModelCatalog?.load === "function")) {
     let response = null;
     try {
-      const codexCatalog = await codexModelCatalog.load({ clientVersion });
-      response = buildCodexModelResponse({ copilotModels: models, codexCatalog, restrictToUpstream });
+      if (typeof providerCatalog === "function") {
+        const catalog = providerCatalog.needsNativeCatalog && codexModelCatalog?.load ? await codexModelCatalog.load({ clientVersion }) : null;
+        response = providerCatalog(models, catalog);
+      } else {
+        const codexCatalog = await codexModelCatalog.load({ clientVersion });
+        response = buildCodexModelResponse({ copilotModels: models, codexCatalog, restrictToUpstream });
+      }
     } catch {}
-    if (!response) {
-      if (res.destroyed || res.writableEnded || !beforeSend()) return false;
-      res.writeHead(503, {
-        "Content-Type": "application/json",
-        "Retry-After": "5",
-        ...headers,
-      });
-      res.end(JSON.stringify({
-        error: {
-          message: "The Codex App model catalog is temporarily unavailable",
-          type: "server_error",
-          code: "ccdx_codex_model_catalog_unavailable",
-        },
-      }));
-      return true;
-    }
+    if (!response) return sendCatalogUnavailable();
     body = JSON.stringify(response);
   }
   if (res.destroyed || res.writableEnded || !beforeSend()) return false;

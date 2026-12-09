@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { readBoundedFileSync } from "../src/bounded-file.mjs";
-import { inspectCredentialPermissions } from "../src/credential-permissions.mjs";
+import { inspectCredentialPermissions } from "../src/doctor.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
 import { loadModelCache, modelCachePath } from "../src/model-cache.mjs";
 

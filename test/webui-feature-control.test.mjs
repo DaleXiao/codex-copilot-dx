@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { createServiceControl } from "../src/service-control.mjs";
 import { runImageCommand } from "../src/cli-image.mjs";
-import { legacyImageProviderPath } from "../src/image-retirement.mjs";
 import { readUserSettings } from "../src/user-settings.mjs";
 
 function fixture(t) {
@@ -20,7 +19,6 @@ test("image switch defaults on, preserves explicit off, and refuses retired API 
   await control.action({ action: "image", operation: "pause" });assert.equal(readUserSettings(f).image_enabled, false);
   assert.equal(createServiceControl(f).snapshot().saved.image_enabled, false);
   await control.action({ action: "image", operation: "resume" });assert.equal(readUserSettings(f).image_enabled, true);
-  assert.equal(fs.existsSync(legacyImageProviderPath(f)), false);
 });
 test("CLI reads the shared image inventory and toggles requests without image credentials or guidance", async t => {
   const f = fixture(t);let text = "";
@@ -31,7 +29,6 @@ test("CLI reads the shared image inventory and toggles requests without image cr
   const result = await runImageCommand({ ...f, action: "enable", request, output: { write: v => { text += v; } } });
   assert.equal(result.native, true);assert.match(text, /Codex native host tools/);
   assert.equal(fs.existsSync(path.join(f.home, ".codex", "skills", "ccdx-image")), false);
-  assert.equal(fs.existsSync(legacyImageProviderPath(f)), false);
   await runImageCommand({ ...f, action: "disable", request, output: { write() {} } });assert.equal(readUserSettings(f).image_enabled, false);
   const selected = await runImageCommand({ ...f, action: "select", model: "render-two", request, output: { write() {} } });assert.equal(selected.selected_model, "render-two");
 });

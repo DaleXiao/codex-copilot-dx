@@ -37,7 +37,7 @@ export function privacyPaths({ home = os.homedir(), env = process.env, platform 
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
   const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
-  return { root, components, release, model: path.join(root, PRIVACY_MODEL_REVISION), name, runner: path.join(component, name), receipt: path.join(component, name + ".json"), legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json") };
+  return { root, components, release, model: path.join(root, PRIVACY_MODEL_REVISION), name, runner: path.join(component, name), receipt: path.join(component, name + ".json") };
 }
 async function downloader(env) {
   const names = [env.npm_execpath];
@@ -91,7 +91,7 @@ export function createPrivacyModel(options = {}) {
         .map(entry => entry.name).sort((a, b) => compareVersions(b, a)).slice(0, 16);
       for (const version of versions) { const runner = path.join(paths.components, version, paths.name);result.push([runner, runner + ".json", version]); }
     } catch (error) { if (error.code !== "ENOENT") throw error; }
-    result.push([paths.legacyRunner, paths.legacyReceipt, "1.3.6"]);return result;
+    return result;
   }
   async function installed({ current = false } = {}) {
     try {
@@ -100,11 +100,10 @@ export function createPrivacyModel(options = {}) {
         try {
           const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
           if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || digest(await fs.readFile(runner)) !== receipt.sha256) continue;
-          const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
-          if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) continue;
+          if (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION) continue;
           if (!child) { activeRunner = runner;componentRelease = release; }
           return true;
-        } catch { /* Missing targets never hide a verified ABI-compatible legacy component. */ }
+        } catch { /* Missing targets never hide a verified ABI-compatible component. */ }
       }
       return false;
     } catch { return false; }

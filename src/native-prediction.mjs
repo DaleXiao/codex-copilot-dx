@@ -3,7 +3,6 @@ import path from "node:path";
 import { predictionPaths, readPredictionSettings, writePredictionSettings, assertPredictionProxyCompatible,
   assertCodexClosed, installedPredictionApp, predictionAppMatches, readPredictionCertificate,
   createPredictionCertificate, updatePredictionTrust } from "./native-prediction-profile.mjs";
-import { retirePredictionIntegration } from "./prediction-retirement.mjs";
 import { networkRouteSnapshot } from "./network-route.mjs";
 import { withFileLock } from "./lock.mjs";
 import { windowsProxyText, windowsPredictionAppProcesses } from "./native-prediction-windows.mjs";
@@ -101,8 +100,6 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     if (store || certificateHash || (app && platform !== "win32")) {
       writeSettings({ ...disabled, enabled: false, ...(platform === "win32" && app ? { app } : {}) }, opts);
     }
-    try { retirePredictionIntegration(opts); }
-    catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }
     output("Native predictions off. Restart Codex to clear cached predictions and its temporary route.");
     return { ...settings, enabled: false };
   }
@@ -149,8 +146,6 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     const previousDirectory = certificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory) fs.rmSync(previousDirectory, { recursive: true, force: true });
   }
-  try { retirePredictionIntegration(opts); }
-  catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }
   if (!servicePreferences(opts).prediction_enabled) writeServicePreference("prediction_enabled", true, opts);
   output("Native predictions on. Restart ccdx to launch Codex with the local bridge.");
   output("Only chatgpt.com and ab.chatgpt.com use the App-only route. Their HTTPS traffic is decrypted locally; only prediction configuration is changed. No credentials are stored, no system certificate is installed, and client program files are unchanged.");

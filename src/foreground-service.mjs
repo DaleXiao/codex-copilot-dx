@@ -3,12 +3,43 @@ import { checkForUpdate } from "./version.mjs";
 import { parseAdapterProbeOptions, parseRuntimeOptions } from "./cli-options.mjs";
 
 export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
+  if (CLI.command === "doctor") {
+    let RUNTIME;
+    try {
+      RUNTIME = parseRuntimeOptions(process.env);
+    } catch (e) {
+      console.error(e.message);
+      process.exit(2);
+    }
+    const [{ configureLogging }, { runDoctor }] = await Promise.all([
+      import("./log.mjs"),
+      import("./doctor.mjs"),
+    ]);
+    const LOGGING = configureLogging({ env: process.env });
+    if (LOGGING.filePath) {
+      console.log(status("info", `Details log: ${LOGGING.filePath}`));
+      if (LOGGING.level === "debug") console.log(status("debug", "Detailed logging on"));
+    }
+    const checks = await runDoctor({
+      commandName: CLI_NAME,
+      port: RUNTIME.adapterPort,
+      host: RUNTIME.adapterHost,
+      online: CLI.online,
+      compat: CLI.compat,
+      fix: CLI.fix,
+      json: CLI.json,
+    });
+    await LOGGING.cleanup();
+    process.exit(checks.some((check) => check.kind === "err" || (CLI.fix && check.result && check.kind === "warn")) ? 1 : 0);
+  }
+
   let serviceWorker = null;
   if (CLI.command === "start" && !(process.send && process.env.CCDX_SUPERVISED_SERVICE === "1")) {
-    const { nightlyUpdatePreference } = await import("./user-settings.mjs");
-    const { checkRunningAdapter } = await import("./running-adapter.mjs");
-
-    const { installedUpdateEnvironment } = await import("./nightly-update.mjs");
+    const [{ nightlyUpdatePreference }, { checkRunningAdapter }, { installedUpdateEnvironment }] = await Promise.all([
+      import("./user-settings.mjs"),
+      import("./running-adapter.mjs"),
+      import("./nightly-update.mjs"),
+    ]);
     const address = parseAdapterProbeOptions(process.env);
     const existing = await checkRunningAdapter({ host: address.adapterHost, port: address.adapterPort, timeoutMs: address.existingAdapterTimeoutMs });
     let environment;
@@ -21,28 +52,51 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     }
   }
 
-  const { ensureAuth, openCodex, autoLaunchEnabled } = await import("./launcher.mjs");
-  const { startAdapter } = await import("./adapter.mjs");
-  const { defaultCopilotClient, refreshVSCodeVersion } = await import("./copilot.mjs");
-  const { configureLogging } = await import("./log.mjs");
-  const { flushUsageWrites } = await import("./usage.mjs");
-  const { failureHistoryPath } = await import("./failure-history.mjs");
-  const { runDoctor } = await import("./doctor.mjs");
-  const { adapterBaseUrl, checkRunningAdapter } = await import("./running-adapter.mjs");
-  const { assertSafeAdapterHost, isLoopbackHost } = await import("./security.mjs");
-  const { runInBackground } = await import("./startup.mjs");
-  const { readAdapterStatus } = await import("./cli-status.mjs");
-  const { closeHttpServer } = await import("./shutdown.mjs");
-  const { autoReviewModelPreference, autoReviewPreference, responseHistoryLimitPreference, terminalAnimationPreference, servicePreferences, serviceSettingsSnapshot, nightlyUpdatePreference } = await import("./user-settings.mjs");
-  const { createProfileRuntime } = await import("./profile-runtime.mjs");
-  const { createProfileModelRuntime } = await import("./profile-model-runtime.mjs");
-  const { createCodexModelCatalog } = await import("./codex-model-catalog.mjs");
-  const { createProviderRuntime } = await import("./provider-runtime.mjs");
-  const { setResponseHistoryMaxBytes } = await import("./response-history.mjs");
-  const { startupBanner, startupCheck, startupReady, startupLogger, predictionStartupCheck, imageStartupCheck, providerStartupChecks, createStartupPresentation } = await import("./startup-ui.mjs");
-  const { createTerminalConsole } = await import("./terminal-console.mjs");
-  const { createServiceControl } = await import("./service-control.mjs");
-  const { openDashboard } = await import("./browser-launch.mjs");
+  const [
+    { ensureAuth, openCodex, autoLaunchEnabled },
+    { startAdapter },
+    { defaultCopilotClient, refreshVSCodeVersion },
+    { configureLogging },
+    { flushUsageWrites },
+    { failureHistoryPath },
+    { adapterBaseUrl, checkRunningAdapter },
+    { assertSafeAdapterHost, isLoopbackHost },
+    { runInBackground },
+    { readAdapterStatus },
+    { closeHttpServer },
+    { autoReviewModelPreference, autoReviewPreference, responseHistoryLimitPreference, terminalAnimationPreference, servicePreferences, serviceSettingsSnapshot },
+    { createProfileRuntime },
+    { createProfileModelRuntime },
+    { createCodexModelCatalog },
+    { createProviderRuntime },
+    { setResponseHistoryMaxBytes },
+    { startupBanner, startupCheck, startupReady, startupLogger, predictionStartupCheck, imageStartupCheck, providerStartupChecks, createStartupPresentation },
+    { createTerminalConsole },
+    { createServiceControl },
+    { openDashboard },
+  ] = await Promise.all([
+    import("./launcher.mjs"),
+    import("./adapter.mjs"),
+    import("./copilot.mjs"),
+    import("./log.mjs"),
+    import("./usage.mjs"),
+    import("./failure-history.mjs"),
+    import("./running-adapter.mjs"),
+    import("./security.mjs"),
+    import("./startup.mjs"),
+    import("./cli-status.mjs"),
+    import("./shutdown.mjs"),
+    import("./user-settings.mjs"),
+    import("./profile-runtime.mjs"),
+    import("./profile-model-runtime.mjs"),
+    import("./codex-model-catalog.mjs"),
+    import("./provider-runtime.mjs"),
+    import("./response-history.mjs"),
+    import("./startup-ui.mjs"),
+    import("./terminal-console.mjs"),
+    import("./service-control.mjs"),
+    import("./browser-launch.mjs"),
+  ]);
 
   if (CLI.command === "start" && process.send && process.env.CCDX_SUPERVISED_SERVICE === "1") {
     const { createServiceWorker } = await import("./service-worker.mjs");
@@ -128,7 +182,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     console.log(startupCheck("ok", "Service", `Using running service: ${running.baseUrl}`));
     console.log(startupCheck("info", "Sign-in", "Using saved sign-in; not rechecked"));
     const codexEnabled = (await serviceStatus)?.data?.providers?.connections?.clients?.find(client => client.id === "codex")?.enabled !== false;
-    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled ? await configureCodexClient() : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+    const { compressionSetup, imageEnabled } = codexEnabled ? await configureCodexClient() : { compressionSetup: Promise.resolve(), imageEnabled: false };
 
     let predictionPacUrl = null;
     let predictionApp = null;
@@ -154,7 +208,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     if (codexEnabled) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
       onPredictionRoute: route => { launchRoute = route; }, log: startupLogger("App") });
     console.log(predictionStartupCheck({ configured: predictionConfigured, bridge: predictionPacUrl ? "running" : "unknown", launch_route: launchRoute }));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), autoLaunch: autoLaunchEnabled() }));
     console.log(providerStartupChecks((await serviceStatus)?.data));
     console.log(startupReady({ baseUrl: running.baseUrl, commandName: CLI_NAME, reused: true }));
     await launchDashboard();
@@ -163,22 +217,8 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
   }
 
   async function configureCodexClient(initialModels) {
-    if (serviceWorker?.preserving) return { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+    if (serviceWorker?.preserving) return { compressionSetup: Promise.resolve(), imageEnabled: false };
     return (await clientIntegrations()).configure({ initialModels });
-  }
-
-  if (CLI.command === "doctor") {
-    const checks = await runDoctor({
-      commandName: CLI_NAME,
-      port: ADAPTER_PORT,
-      host: ADAPTER_HOST,
-      online: CLI.online,
-      compat: CLI.compat,
-      fix: CLI.fix,
-      json: CLI.json,
-    });
-    await LOGGING.cleanup();
-    process.exit(checks.some((check) => check.kind === "err" || (CLI.fix && check.result && check.kind === "warn")) ? 1 : 0);
   }
 
   console.log(`\n${startupBanner({ commandName: CLI_NAME, version: LOCAL_VERSION })}\n`);
@@ -236,7 +276,6 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       githubCredentialFingerprint: () => profileRuntime.codexCredentialFingerprint,
       log: (kind, message) => console.log(startupComplete ? status(kind, message) : startupCheck(kind, "M365", message)) });
     const codexEnabled = providerRuntime.connections().clients.find(client => client.id === "codex").enabled;
-    if (!codexEnabled && !serviceWorker?.warming && !serviceWorker?.preserving) earlyIntegration.retireImages();
     const predictionSetup = codexEnabled && !serviceWorker?.warming ? runInBackground(() => earlyIntegration.start({ autoSetup: !serviceWorker?.preserving })) : Promise.resolve(null);
     const m365Setup = runInBackground(() => providerRuntime.start());
     if (providerRuntime.selection().codex === "github") {
@@ -308,9 +347,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     });
 
     // Point Codex App at the adapter.
-    const { compressionSetup, imageEnabled, imageMcpSkipped } = codexEnabled
+    const { compressionSetup, imageEnabled } = codexEnabled
       ? await configureCodexClient(providerRuntime.selection().codex === "github" ? profileModels.codexRegistry.models : undefined)
-      : { compressionSetup: Promise.resolve(), imageEnabled: false, imageMcpSkipped: false };
+      : { compressionSetup: Promise.resolve(), imageEnabled: false };
 
     // Optional native prediction setup must never prevent the core adapter from running.
     nativePrediction = await predictionSetup;
@@ -322,7 +361,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       preparePredictionRoute: () => nativePrediction?.prepareRoute(), persistedPredictionRoute: persistentRoute?.status === "installed",
       onPredictionRoute: route => clientIntegration?.launched(route), log: startupLogger("App") });
     console.log(predictionStartupCheck(clientIntegration?.snapshot().prediction));
-    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
+    console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), autoLaunch: autoLaunchEnabled() }));
     console.log(providerStartupChecks(activeServer.ccdxSnapshot?.()));
 
     // Periodically refresh the model list + endpoint cache so a long-running
@@ -400,7 +439,6 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         activate: async () => {
           await LOGGING.cleanup();try { LOGGING = configureLogging(); } catch { LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } }); }
           terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
-          earlyIntegration.retireImages();
           setImmediate(() => void clientVersions.refresh().catch(() => {}));
         },
         inspect: () => {

@@ -413,3 +413,89 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   assert.equal(inspected.includes(1003), false, 'ESRCH PID skips start-time inspection');
   assert.equal(inspected.includes(1007), false, 'legacy lease skips start-time inspection');
 });
+
+test('switchServiceVersion skips resume before quiesce and scheduler cleans candidate if post-prepare inspect fails', async () => {
+  // 1) Failure before quiesce (e.g. antigravity_gateway_active or install error) must NOT call worker.call('resume').
+  const f1 = transactionFixture();
+  f1.candidate = { ...f1.candidate, install: async () => { throw new Error('install_boom'); } };
+  await assert.rejects(switchServiceVersion(f1), { message: 'install_boom' });
+  assert.equal(f1.events.includes('old:quiesce'), false);
+  assert.equal(f1.events.includes('old:resume'), false);
+
+  // 2) Failure AFTER quiesce still calls worker.call('resume').
+  const f2 = transactionFixture();
+  const baseLaunch = f2.launch;
+  f2.launch = (target, options) => {
+    const launched = baseLaunch(target, options);
+    return { ...launched, call: async (action, value) => { if (action === 'import') throw new Error('import_boom'); return launched.call(action, value); } };
+  };
+  await assert.rejects(switchServiceVersion(f2), { message: 'import_boom' });
+  assert.equal(f2.events.includes('old:quiesce'), true);
+  assert.equal(f2.events.includes('old:resume'), true);
+
+  // 3) Post-prepare inspect failure must clean up the prepared candidate runtime.
+  let clock = localDate(), prepared = false, cleaned = 0;
+  const failures = [];
+  const scheduler = createNightlyScheduler({
+    enabled: () => true, now: () => clock, currentVersion: () => '1.6.4',
+    inspect: async () => {
+      if (prepared) throw new Error('worker_inspect_failed');
+      return { busy: false, antigravity_gateway_active: false, activity: { active: 0, total: 0 } };
+    },
+    lookup: async () => ({ version: '1.6.5', published_at: new Date(+clock - 90000000).toISOString() }),
+    prepare: async () => { prepared = true; return { cleanup() { cleaned++; } }; },
+    apply: async () => { assert.fail('apply should not run when inspect throws'); },
+    onFailure: code => failures.push(code),
+    status() {}, persist() {},
+  });
+  await scheduler.tick();
+  for (let i = 0; i < 10; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
+  assert.equal(prepared, true);
+  assert.equal(cleaned, 1);
+  assert.deepEqual(failures, ['update_failed']);
+  await scheduler.close();
+});
+
+test('service worker resume skips handlers.resume when unreleased and resets draining even if resume throws', async () => {
+  const { createServiceWorker } = await import('../src/service-worker.mjs');
+  const { EventEmitter } = await import('node:events');
+  const proc = new EventEmitter();
+  const sent = [];
+  proc.send = msg => { sent.push(msg); };
+  const pending = createServiceWorker({ processObj: proc });
+  proc.emit('message', { type: 'ccdx:init', protocol: 1 });
+  const worker = await pending;
+  let resumeCalls = 0, releaseCalls = 0, failResume = false;
+  await worker.ready({
+    inspect: () => ({ busy: false, activity: { active: 0, total: 0 }, fingerprint: 'fp', business: [] }),
+    exportState: () => ({ version: 1, history: { bytes: 0 }, optional: { bytes: 0 } }),
+    release: async () => { releaseCalls++; },
+    resume: async () => { resumeCalls++; if (failResume) throw new Error('resume_boom'); },
+    stop: async () => {},
+  });
+  let seq = 0;
+  const rpc = async action => {
+    const id = ++seq;
+    proc.emit('message', { type: 'ccdx:call', id, action });
+    while (!sent.some(m => m.type === 'ccdx:reply' && m.id === id)) await new Promise(resolve => setImmediate(resolve));
+    return sent.find(m => m.type === 'ccdx:reply' && m.id === id);
+  };
+  // Quiesce without release, then resume: handlers.resume must NOT run, and draining must clear so a subsequent quiesce succeeds.
+  assert.equal((await rpc('quiesce')).error, undefined);
+  assert.equal(worker.draining, true);
+  assert.equal((await rpc('resume')).error, undefined);
+  assert.equal(worker.draining, false);
+  assert.equal(releaseCalls, 0);
+  assert.equal(resumeCalls, 0);
+  // Quiesce + release, then resume throws: draining MUST still clear via finally.
+  assert.equal((await rpc('quiesce')).error, undefined);
+  assert.equal((await rpc('release')).error, undefined);
+  assert.equal(releaseCalls, 1);
+  failResume = true;
+  const failed = await rpc('resume');
+  assert.equal(failed.error, 'handoff_unavailable');
+  assert.equal(resumeCalls, 1);
+  assert.equal(worker.draining, false, 'draining must be cleared even after handlers.resume throws');
+  failResume = false;
+  assert.equal((await rpc('quiesce')).error, undefined);
+});

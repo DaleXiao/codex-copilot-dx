@@ -429,8 +429,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         },
         resume: async () => {
           if (!activeServer.listening) await new Promise((resolve, reject) => { activeServer.once("error", reject);activeServer.listen(ADAPTER_PORT, ADAPTER_HOST, () => { activeServer.off("error", reject);resolve(); }); });
-          await earlyIntegration.start({ autoSetup: false });earlyIntegration.setPredictionActive(servicePreferences().prediction_enabled);
-          await LOGGING.cleanup();LOGGING = configureLogging();terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
+          if (codexEnabled) { await earlyIntegration.start({ autoSetup: false });earlyIntegration.setPredictionActive(servicePreferences().prediction_enabled); }
+          await LOGGING.cleanup();try { LOGGING = configureLogging(); } catch { LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } }); }
+          terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
         },
         promote: async () => {
           await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });

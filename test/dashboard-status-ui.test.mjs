@@ -480,3 +480,84 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
   await new Promise(setImmediate);
   assert.deepEqual(requests.at(-1), { action: "enable", revision: enableRevision, mode: "strict" });
 });
+
+test("live activity updates preserve full-status panels and reset incidents only on instance change", () => {
+  const nodes = new Map();
+  const createNode = () => ({ textContent: "", children: [], hidden: false, open: true, value: "", attributes: {}, dataset: {},
+    closest() { return null; }, querySelectorAll() { return []; },
+    get lastElementChild() { return this.children.at(-1) || null; },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); } });
+  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const api = runInNewContext(`${renderScript}\n({ render, renderActivity });`, {
+    document, ccdxLanguage: dashboardLanguage, location: { origin: "http://127.0.0.1:10099" },
+  });
+  api.render({
+    instance_id: "inst-1", version: "1.6.8", pid: 1234, uptime_ms: 5000,
+    process: { rss_bytes: 100 * 1024 * 1024, heap_used_bytes: 40 * 1024 * 1024 },
+    admission: { activeRequests: 1, queued: 0, maxQueued: 8 },
+    runtime_usage: { records: 1, input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 },
+    stream_performance: {
+      recent_latency: [{ application: "codex_app", provider: "github", headers: { samples: 2, p50: 120, p95: 200 }, content: { samples: 2, p50: 300, p95: 450 } }],
+      antigravity_incidents: [{ request_id: "ag-inc-1", at: "2026-12-09T07:00:00Z", model: "claude-sonnet", outcome: "failed", context: {} }],
+      recent_requests: [], by_route: {},
+    },
+    http_errors: {
+      recent: [], history: { total: 3, groups: [{ application: "codex_app", model: "gpt-5", phase: "upstream", count: 3, last: { at: "2026-12-09T07:00:00Z", request_id: "req-1" } }] },
+    },
+    response_failures: { recent: [] },
+  });
+  const memBefore = nodes.get("process-memory").textContent;
+  const queueBefore = nodes.get("process-queues").textContent;
+  assert.equal(nodes.get("request-latency-window").hidden, false);
+  assert.equal(nodes.get("request-latency-body").children.length, 1);
+  assert.equal(nodes.get("failure-history").hidden, false);
+  assert.equal(nodes.get("failure-history-body").children.length, 1);
+  assert.equal(nodes.get("context-body").children.length, 2);
+
+  // Live SSE activity snapshot omits process, admission, recent_latency, antigravity_incidents, and http_errors.history.
+  api.renderActivity({
+    scope: "activity", instance_id: "inst-1", version: "1.6.8", pid: 1234, uptime_ms: 6000,
+    runtime_usage: { records: 2, input_tokens: 20, cached_input_tokens: 0, output_tokens: 10 },
+    stream_performance: { recent_requests: [], by_route: {} },
+    http_errors: { recent: [] }, response_failures: { recent: [] },
+  });
+  assert.equal(nodes.get("process-memory").textContent, memBefore);
+  assert.equal(nodes.get("process-queues").textContent, queueBefore);
+  assert.equal(nodes.get("request-latency-window").hidden, false);
+  assert.equal(nodes.get("request-latency-body").children.length, 1);
+  assert.equal(nodes.get("failure-history").hidden, false);
+  assert.equal(nodes.get("failure-history-body").children.length, 1);
+  assert.equal(nodes.get("context-body").children.length, 2);
+
+  // A new daemon instance_id resets cached antigravity incidents instead of leaking prior runs.
+  api.renderActivity({
+    scope: "activity", instance_id: "inst-2", version: "1.6.8", pid: 5678, uptime_ms: 100,
+    runtime_usage: { records: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 },
+    stream_performance: { recent_requests: [], by_route: {} },
+    http_errors: { recent: [] }, response_failures: { recent: [] },
+  });
+  assert.equal(nodes.get("context-body").children.length, 1, "Empty placeholder row after instance change");
+});
+
+test("connections format interpolates args in model aria-labels and console switch selector excludes unrelated switches", () => {
+  const connectionsScript = readFileSync(new URL("../src/dashboard/connections.js", import.meta.url), "utf8");
+  const consoleScript = readFileSync(new URL("../src/dashboard/console.js", import.meta.url), "utf8");
+  assert.match(connectionsScript, /format\s*=\s*\(key,\s*args\)\s*=>\s*globalThis\.ccdxLanguage\.format\(key,\s*args\)/);
+  assert.equal(dashboardLanguage.format("model_action_label", { name: "gpt-5", action: dashboardLanguage.format("cap_reasoning") }).includes("{name}"), false);
+  assert.equal(dashboardLanguage.format("model_action_label", { name: "gpt-5", action: dashboardLanguage.format("cap_reasoning") }).includes("gpt-5"), true);
+
+  // Verify console.js change() selector never matches unrelated or permanently disabled switches.
+  const selectorMatch = consoleScript.match(/const controls = \[\.\.\.document\.querySelectorAll\('([^']+)'\)\]/);
+  assert.ok(selectorMatch, "expected scoped selector in console.js");
+  const selector = selectorMatch[1];
+  assert.equal(/(^|,\s*)\[role=switch\](,|$)/.test(selector), false, "must not use bare [role=switch]");
+  assert.ok(selector.includes('[role=switch][id^="setting-"]'));
+  assert.ok(selector.includes("#codex-auto-launch"));
+  assert.ok(selector.includes("#nightly-update"));
+  for (const excluded of ["#preferences-auto", "#privacy-enabled", "#privacy-personal", "#gemini-enabled", "#bark-enabled", "#connection-auto-sync"]) {
+    assert.equal(selector.includes(excluded), false, `selector must exclude ${excluded}`);
+  }
+});

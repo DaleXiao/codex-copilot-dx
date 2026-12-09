@@ -296,3 +296,36 @@ test("existing HTTP destinations still work and the newest Claude session surviv
   assert.equal(bark.snapshot().insecure, true);
   assert.deepEqual(pushes, ["http://bark.example/push"]);
 });
+
+test("transiently unreadable Claude session JSON preserves previous turn count for the next completion", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-partial-claude-"));
+  const env = { XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const claude = path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions");
+  await fs.mkdir(claude, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  const ref = "b".repeat(32);
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref }));
+  const started = Date.now(), pushes = [];
+  const sessionId = "local_00000000-0000-0000-0000-000000000002";
+  const file = path.join(claude, sessionId + ".json");
+  // Initial baseline: 1 completed turn before Bark starts watching.
+  await fs.writeFile(file, JSON.stringify({ sessionId, createdAt: started - 5000, completedTurns: 1, latestUserFrameAt: started - 4000, lastTurnEdgeAt: started - 3000 }));
+  const bark = createBarkNotifications({ env, home, platform: "darwin", now: () => started, scanIntervalMs: 80,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_destination, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
+  });
+  t.after(async () => { bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  await delay(180);
+  assert.equal(pushes.length, 0, "Historical turn must not trigger notification");
+
+  // Simulate partial/truncated write during a scan: mtime/size changes and JSON.parse fails -> claudeCompletion returns null.
+  await fs.writeFile(file, "{ truncated");
+  await delay(180);
+  assert.equal(pushes.length, 0);
+
+  // Next scan sees the completed turn (completedTurns: 2). Because previous.count (1) was preserved, it MUST notify.
+  await fs.writeFile(file, JSON.stringify({ sessionId, createdAt: started - 5000, completedTurns: 2, latestUserFrameAt: started + 100, lastTurnEdgeAt: started + 1000 }));
+  for (let attempt = 0; !pushes.length && attempt < 40; attempt++) await delay(60);
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0].icon, /claude/i);
+});

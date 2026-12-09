@@ -265,3 +265,16 @@ test("response.mcp_call_arguments.delta restores split placeholders with valid J
   const joined = events(output).filter(e => e.type === "response.mcp_call_arguments.delta").map(e => e.delta).join("");
   assert.deepEqual(JSON.parse(joined), { auth: secretWithQuote });
 });
+
+test("split CR-CR-LF frame separator across chunk boundary does not corrupt the next event", () => {
+  const stream = createPrivacyStream(session());
+  const first = `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: `hello ${placeholder}` })}\r\r`;
+  const second = `\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "r_crcrlf", status: "completed", output: [] } })}\n\n`;
+  const out = stream.push(Buffer.from(first)) + stream.push(Buffer.from(second)) + stream.finish();
+  assert.equal(stream.completed(), true);
+  assert.equal(out.startsWith("data:"), true);
+  assert.doesNotMatch(out, /\r\r\n\ndata:/);
+  const parsed = events(out);
+  assert.equal(parsed[0].delta, `hello ${restored}`);
+  assert.equal(parsed[1].type, "response.completed");
+});

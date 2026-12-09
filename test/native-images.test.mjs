@@ -159,3 +159,26 @@ test("slow upstream error bodies do not occupy the two image generation slots", 
   const success = await call("success");assert.equal(success.status, 200);assert.equal(JSON.parse(success.text).data.length, 1);
   for (const result of await errors) assert.equal(result.status, 429);
 });
+
+test("native images use prepareSession instead of response wrapping and always release the session", async () => {
+  let wrapped = 0, released = 0;
+  const privacy = {
+    close() {},
+    snapshot: () => ({}),
+    wrap() { wrapped++;throw new Error("wrap must not be called when prepareSession exists"); },
+    async prepareSession(body) {
+      return { body: { ...body, input: "MASKED_PROMPT" }, release() { released++; } };
+    },
+  };
+  const f = fixture({ privacy });
+  const ok = await invokeAdapter(f.options, { url: "/v1/images/generations", body: request });
+  assert.equal(ok.status, 200);
+  assert.equal(f.calls[0].body.prompt, "MASKED_PROMPT");
+  assert.equal(wrapped, 0);
+  assert.equal(released, 1);
+
+  const failed = fixture({ privacy, codexClient: { images: async () => { throw new Error("boom"); } } });
+  const err = await invokeAdapter(failed.options, { url: "/v1/images/generations", body: request });
+  assert.equal(err.status, 502);
+  assert.equal(released, 2);
+});

@@ -1,19 +1,58 @@
 import { hash } from "node:crypto";
 import { privacyFailure } from "./privacy-model.mjs";
 
+export const PRIVACY_UTF16_SPANS = Symbol("privacy-utf16-spans");
+const EMPTY_UTF16_SPANS = Object.freeze([]);
+const EMPTY_SPANS = Object.freeze(Object.defineProperty([], PRIVACY_UTF16_SPANS, { value: EMPTY_UTF16_SPANS }));
+
+function utf8ByteToUtf16Offset(bytes, fromByte, fromUtf16, targetByte) {
+  let units = fromUtf16;
+  for (let i = fromByte; i < targetByte; i++) {
+    const b = bytes[i];
+    if (b < 0x80) units += 1;
+    else if ((b & 0xC0) !== 0x80) units += b >= 0xF0 ? 2 : 1;
+  }
+  return units;
+}
+
+function freezeFindingSpans(text, items, existingBytes = null) {
+  if (!items.length) return EMPTY_SPANS;
+  const bytes = existingBytes || Buffer.from(text);
+  const isAscii = bytes.length === text.length;
+  const frozen = new Array(items.length);
+  const utf16 = new Array(items.length);
+  let cursorByte = 0, cursorUtf16 = 0;
+  for (let i = 0; i < items.length; i++) {
+    const span = items[i];
+    const copy = Object.freeze({ ...span });
+    frozen[i] = copy;
+    if (isAscii) {
+      utf16[i] = copy;
+    } else {
+      if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
+      const start = utf8ByteToUtf16Offset(bytes, cursorByte, cursorUtf16, span.start);
+      const end = utf8ByteToUtf16Offset(bytes, span.start, start, span.end);
+      cursorByte = span.end;cursorUtf16 = end;
+      utf16[i] = Object.freeze({ start, end, label: span.label, score: span.score });
+    }
+  }
+  Object.defineProperty(frozen, PRIVACY_UTF16_SPANS, { value: Object.freeze(utf16) });
+  return Object.freeze(frozen);
+}
+
 export function validatePrivacyFindings(texts, found) {
   if (!Array.isArray(found) || found.length !== texts.length) throw privacyFailure("engine_invalid");
   return found.map((items, index) => {
-    if (items === null) return [];
+    if (items === null) return EMPTY_SPANS;
     if (!Array.isArray(items)) throw privacyFailure("engine_invalid");
-    if (items.length === 0) return items;
-    const bytes = Buffer.from(texts[index]);
+    if (items.length === 0) return EMPTY_SPANS;
+    const text = texts[index], bytes = Buffer.from(text);
     for (const span of items) {
       if (!span || !Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start
         || span.end > bytes.length || !Number.isFinite(span.score) || span.score < 0 || span.score > 1 || typeof span.label !== "string"
         || (bytes[span.start] & 0xC0) === 0x80 || span.end < bytes.length && (bytes[span.end] & 0xC0) === 0x80) throw privacyFailure("engine_invalid");
     }
-    return items;
+    return freezeFindingSpans(text, items, bytes);
   });
 }
 
@@ -73,7 +112,6 @@ export function createPrivacyDetection(model, {
   const cache = new Map(), flights = new Map(), turns = [], warmingRequests = new Set();
   let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false;
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, evicted_warm_requests: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
-  const copy = value => value.length ? value.map(span => ({ ...span })) : [];
   const needed = entry => entry.waiters > 0 || Boolean(entry.warming?.size);
   const currentWarmBytes = () => {
     let total = 0;
@@ -94,21 +132,22 @@ export function createPrivacyDetection(model, {
   }
   function get(key) {
     const entry = cache.get(key);if (!entry) return undefined;
-    cache.delete(key);cache.set(key, entry);stats.cache_hits++;return copy(entry.found);
+    cache.delete(key);cache.set(key, entry);stats.cache_hits++;return entry.found;
   }
   function put(key, found) {
     if (closed) return;
     const bytes = found.length ? Buffer.byteLength(JSON.stringify(found)) + 128 : 130;
     if (bytes > 1024 * 1024 || bytes > maxCacheBytes) return;
     const before = cache.get(key);if (before) cacheBytes -= before.bytes;
-    cache.delete(key);cache.set(key, { found: copy(found), bytes });cacheBytes += bytes;
+    const stored = Object.isFrozen(found) ? found : Object.freeze(found.map(span => Object.freeze({ ...span })));
+    cache.delete(key);cache.set(key, { found: stored, bytes });cacheBytes += bytes;
     while (cache.size > maxCacheEntries || cacheBytes > maxCacheBytes) {
       const oldest = cache.keys().next().value;cacheBytes -= cache.get(oldest).bytes;cache.delete(oldest);
     }
   }
   function finish(entry, found, error) {
     if (entry.done) return;
-    if (entry.wait) entry.wait.finishedAt = performance.now();
+    entry.finishedAt = performance.now();
     entry.done = true;entry.result = error ? null : found;entry.error = error || null;entry.text = null;entry.batch = null;entry.plans.clear();
     if (entry.warming) for (const request of entry.warming) {
       request.entries.delete(entry);
@@ -164,7 +203,7 @@ export function createPrivacyDetection(model, {
         if (!needed(entry)) { stats.skipped_texts++;finish(entry, null, privacyFailure("cancelled"));turn.at++;continue; }
         if (batch.length && bytes + entry.bytes > batchBytes) break;
         batch.push(entry);bytes += entry.bytes;entry.submitted = true;entry.batch = lease;turn.at++;
-        if (entry.wait) entry.wait.startedAt = performance.now();
+        entry.startedAt = performance.now();
       }
       if (batch.length) {
         let submitted = false;
@@ -187,7 +226,7 @@ export function createPrivacyDetection(model, {
         // physical acknowledgement; completed native windows remain reusable.
         if (!closed && lease.controller.signal.aborted && error.code === "ccdx_privacy_cancelled" && needed(entry)) {
           entry.submitted = false;entry.batch = null;
-          if (entry.wait) entry.wait.startedAt = null;
+          entry.startedAt = null;
           turn.entries.push(entry);
         } else finish(entry, null, error);
       }
@@ -208,7 +247,7 @@ export function createPrivacyDetection(model, {
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
         entry = Promise.withResolvers();entry.promise.catch(() => {});
-        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, wait: null });
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -219,16 +258,16 @@ export function createPrivacyDetection(model, {
       const partial = slots.map(slot => {
         if (slot.kind === "cached") { checkedTexts++;return slot.value; }
         if (slot.kind === "entry") {
-          if (slot.entry.done && !slot.entry.error) { checkedTexts++;return copy(slot.entry.result); }
-          fallbackTexts++;return [];
+          if (slot.entry.done && !slot.entry.error) { checkedTexts++;return slot.entry.result; }
+          fallbackTexts++;return EMPTY_SPANS;
         }
         let allDone = true;
         const pieceFound = slot.items.map(item => {
           if (item.kind === "cached") return item.value;
-          if (item.entry.done && !item.entry.error) return copy(item.entry.result);
-          allDone = false;return [];
+          if (item.entry.done && !item.entry.error) return item.entry.result;
+          allDone = false;return EMPTY_SPANS;
         });
-        const joined = joinFindings(slot.pieces, pieceFound);
+        const joined = freezeFindingSpans(slot.text, joinFindings(slot.pieces, pieceFound));
         if (allDone) { checkedTexts++;put(slot.key, joined); }
         else fallbackTexts++;
         return joined;
@@ -255,8 +294,8 @@ export function createPrivacyDetection(model, {
             const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
             return lookup(piece.text, pieceKey, get(pieceKey));
           });
-          (assemblies ??= []).push({ key: assembledKey, index: results.length, pieces, units: pieceLookups.map(item => item.value) });
-          slots?.push({ kind: "assembly", key: assembledKey, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
+          (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value) });
+          slots?.push({ kind: "assembly", key: assembledKey, text, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
           results.push(null);
           continue;
         }
@@ -271,8 +310,8 @@ export function createPrivacyDetection(model, {
     }
     if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
-    if (assemblies) for (const { key, index, pieces, units } of assemblies) {
-      const join = found => { const spans = joinFindings(pieces, found);put(key, spans);return spans; };
+    if (assemblies) for (const { key, index, text, pieces, units } of assemblies) {
+      const join = found => { const spans = freezeFindingSpans(text, joinFindings(pieces, found));put(key, spans);return spans; };
       if (waiters) { const assembled = Promise.all(units).then(join);assembled.catch(() => {});results[index] = assembled; }
       else results[index] = join(units);
     }
@@ -286,7 +325,6 @@ export function createPrivacyDetection(model, {
     for (const entry of waiters) {
       entry.waiters++;
       if (onPlan) { entry.plans.add(onPlan);if (entry.nativePlan) onPlan(entry.nativePlan); }
-      if (onWait && !entry.wait) entry.wait = { startedAt: entry.submitted ? startedAt : null, finishedAt: null };
     }
     const work = Promise.all(results);work.catch(() => {});
     if (staged.size) {
@@ -314,8 +352,8 @@ export function createPrivacyDetection(model, {
       const now = onWait && performance.now();
       for (const entry of waiters) {
         if (onWait) {
-          const finished = entry.wait.finishedAt ?? now;
-          const started = Math.max(startedAt, entry.wait.startedAt ?? finished);
+          const finished = entry.finishedAt ?? now;
+          const started = entry.startedAt !== null ? Math.min(finished, Math.max(startedAt, entry.startedAt)) : finished;
           if (started < firstStarted) firstStarted = started;
           if (finished > lastFinished) lastFinished = finished;
         }

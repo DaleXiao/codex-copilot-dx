@@ -302,7 +302,8 @@ function findSseFrameEnd(text, cursor, scanFrom) {
         }
         i++;
       } else if (next === 13) {
-        if (i + 2 < len && text.charCodeAt(i + 2) === 10) return i + 3;
+        if (i + 2 === len) return -2;
+        if (text.charCodeAt(i + 2) === 10) return i + 3;
         return i + 2;
       }
     }

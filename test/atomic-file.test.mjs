@@ -55,3 +55,14 @@ test('async paired writes restore both files when the activation write fails', a
   assert.equal(fs.readFileSync(a, 'utf8'), 'before-a');assert.equal(fs.readFileSync(b, 'utf8'), 'before-b');
   assert.deepEqual(fs.readdirSync(dir).sort(), ['marker', 'primary']);
 });
+
+test("atomicWriteFileSync: beforeCommit returning false aborts commit and cleans temp file", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-atomic-abort-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, "cache.json");
+  fs.writeFileSync(filePath, "original", { mode: 0o600 });
+
+  assert.equal(atomicWriteFileSync(filePath, "stale", { beforeCommit: () => false }), false);
+  assert.equal(fs.readFileSync(filePath, "utf8"), "original");
+  assert.deepEqual(fs.readdirSync(dir), ["cache.json"]);
+});

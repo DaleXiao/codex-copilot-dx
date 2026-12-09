@@ -72,7 +72,7 @@ export function compactionMessage(protocol, text) {
   return { role: "assistant", content };
 }
 
-export function replaceCompactionItems(body, protocol, items) {
+function replaceCompactionItems(body, protocol, items) {
   return protocol === "responses" ? { ...body, input: items } : protocol === "gemini"
     ? { ...body, request: { ...body.request, contents: items } } : { ...body, messages: items };
 }

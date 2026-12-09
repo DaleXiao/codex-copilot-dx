@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip } from "node:zlib";
+import { syncDirectoryAsync } from "./atomic-file.mjs";
 
 export const USAGE_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024;
 export const USAGE_ARCHIVE_DAYS = 365;
@@ -73,12 +74,7 @@ export async function sealUsageBackup(file) {
     const handle = await fs.promises.open(temporary, "r+");
     try { await handle.sync(); } finally { await handle.close(); }
     await fs.promises.rename(temporary, sealed);
-    if (process.platform !== "win32") {
-      const dir = await fs.promises.open(directory, "r");
-      try { await dir.sync(); }
-      catch (error) { if (!["EINVAL", "ENOTSUP", "EBADF"].includes(error.code)) throw error; }
-      finally { await dir.close(); }
-    }
+    await syncDirectoryAsync(directory);
     await pruneUsageArchive([...archive, sealed]);
   } finally { await fs.promises.rm(temporary, { force: true }); }
 }

@@ -1,7 +1,7 @@
 export const TERMINAL_COLOR_THEMES = Object.freeze(["green", "klein", "pink", "mono", "orange"]);
 export const isColorTheme = value => TERMINAL_COLOR_THEMES.includes(value);
 
-export function terminalColorCode(theme, { output = process.stdout, env = process.env } = {}) {
+function terminalColorCode(theme, { output = process.stdout, env = process.env } = {}) {
   if (output.isTTY !== true || Object.hasOwn(env, "NO_COLOR") || env.TERM === "dumb") return "";
   if (theme === "mono") return "\x1b[39m";
   // Preserve the original green exactly. Other colors adapt to terminal depth.

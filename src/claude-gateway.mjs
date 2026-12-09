@@ -18,7 +18,6 @@ import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { requestApplication } from "./request-application.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
 import { catalogCapabilities } from "./model-capabilities.mjs";
-import { applyMessagesSystemPolicy } from "./messages-system-policy.mjs";
 import { createApiTokenCounter } from "./providers/api-token-count.mjs";
 import { MESSAGES_TOOL_GUARD } from "./messages-tool-schema.mjs";
 import { isCompactionRequest, compactionScope } from "./context-compaction.mjs";
@@ -26,6 +25,30 @@ import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { requestPurpose } from "./request-context.mjs";
 import { messagesWithEffortDefault } from "./client-effort.mjs";
 import { isClaudeHealthProbe } from "./providers/claude-health-probes.mjs";
+
+const invalidSystemPolicy = () => Object.assign(new Error("System instructions must contain text"), { code: "ccdx_messages_system_invalid", statusCode: 400 });
+const systemTextBlocks = content => {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (Array.isArray(content) && content.every(block => block?.type === "text" && typeof block.text === "string")) return content;
+  throw invalidSystemPolicy();
+};
+
+// Alias mapping never selects a content transformation. The resolved endpoint's
+// protocol policy owns it; a model can explicitly override inline-role support.
+export function applyMessagesSystemPolicy(body, mode = "passthrough") {
+  if (mode === "passthrough") return body;
+  if (!["native", "legacy"].includes(mode)) throw invalidSystemPolicy();
+  const messages = [], instructions = [];
+  let leading = true;
+  for (const message of body.messages) {
+    if (message?.role === "system" && (mode === "legacy" || leading)) instructions.push(...systemTextBlocks(message.content));
+    else {
+      messages.push(message);
+      leading = false;
+    }
+  }
+  return instructions.length ? { ...body, system: [...(body.system === undefined ? [] : systemTextBlocks(body.system)), ...instructions], messages } : body;
+}
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader, cancelSourceResponse, sourceResponseAccepted } from "./source-response.mjs";
 
 function observeMessagesWindow(provider, model, capability, entry) {

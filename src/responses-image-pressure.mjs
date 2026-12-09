@@ -5,7 +5,7 @@ import {
 
 const MIB = 1024 * 1024;
 
-export const DEFAULT_RESPONSES_IMAGE_PRESSURE_POLICY = Object.freeze({
+const DEFAULT_RESPONSES_IMAGE_PRESSURE_POLICY = Object.freeze({
   triggerHistoricalImages: 24,
   triggerBodyBytes: 18 * MIB,
   pressureHistoricalImages: 16,

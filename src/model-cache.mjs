@@ -1,6 +1,6 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { readBoundedFileSync, MAX_MODEL_CACHE_FILE_BYTES } from "./bounded-file.mjs";
 import { normalizeModelList } from "./model-catalog.mjs";
 
@@ -74,18 +74,12 @@ export function saveModelCache(models, {
   if (!isValidModelList(models)) return false;
   if (typeof isCurrent === "function" && !isCurrent()) return false;
   const filePath = modelCachePath(home);
-  const tempPath = `${filePath}.${process.pid}.tmp`;
   const payload = { saved_at: new Date(now()).toISOString(), models: normalizeModelList(models) };
   const fingerprint = String(credentialFingerprint || "").trim();
   if (fingerprint) payload.credential_fingerprint = fingerprint;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  try {
-    fs.writeFileSync(tempPath, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
-    if (typeof isCurrent === "function" && !isCurrent()) return false;
-    fs.renameSync(tempPath, filePath);
-    fs.chmodSync(filePath, 0o600);
-    return true;
-  } finally {
-    try { fs.unlinkSync(tempPath); } catch (e) { if (e?.code !== "ENOENT") throw e; }
-  }
+  return atomicWriteFileSync(filePath, `${JSON.stringify(payload)}\n`, {
+    mode: 0o600,
+    preserveMode: false,
+    beforeCommit: () => typeof isCurrent !== "function" || isCurrent(),
+  });
 }

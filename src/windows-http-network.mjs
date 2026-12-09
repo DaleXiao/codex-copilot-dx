@@ -2,7 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
-import { windowsPowerShellEnvironment } from "./windows-process.mjs";
+import { windowsPowerShellEnvironment } from "./windows-command.mjs";
 import { M365_API_HOST } from "./providers/m365-endpoint.mjs";
 
 function failure(code) {

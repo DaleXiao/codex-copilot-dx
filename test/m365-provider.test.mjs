@@ -7,7 +7,7 @@ import { createM365Provider, m365Headers, m365ConversationId, m365Catalog, m365M
 import { m365Paths, writeM365Json, m365AccountKey } from "../src/m365-settings.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
 import { createApiTokenCounter } from "../src/providers/api-token-count.mjs";
-import { limitM365CacheTtl } from "../src/providers/m365-messages-policy.mjs";
+import { limitM365CacheTtl } from "../src/providers/m365.mjs";
 
 const account = { id: "id-a", tenant: "tenant-a", login: "user@example.test" };
 const catalog = { data: [

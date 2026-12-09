@@ -33,7 +33,7 @@ export function safeUpstreamReason(code, status, { stream = false } = {}) {
   return reason && (stream || reason.statuses.includes(status)) ? { code, message: reason.message } : null;
 }
 
-export function safeUpstreamParameter(value){
+function safeUpstreamParameter(value){
   return typeof value==="string"&&value.length<=160&&/^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|response_format|text|stream|stream_options|stop|stop_sequences)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(value)&&redactDiagnosticText(value)===value?value:undefined;
 }
 

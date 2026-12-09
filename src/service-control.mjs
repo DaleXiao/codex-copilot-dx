@@ -1,5 +1,4 @@
-import { createImageHostState } from "./image-host-state.mjs";
-import { controlImage } from "./image-control.mjs";
+import { controlImage, createImageHostState } from "./image-control.mjs";
 import { controlCodexLaunch } from "./codex-launch-control.mjs";
 import { serviceSettingsSnapshot, servicePreferences, writeServicePreference,
   writeTerminalAnimationTheme, writeTerminalColorTheme, responseHistoryLimitPreference, writeResponseHistoryLimitMib,

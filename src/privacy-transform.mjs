@@ -2,7 +2,7 @@ import { hash, createHmac } from "node:crypto";
 import { createPrivacyStream } from "./privacy-stream.mjs";
 export { createPrivacyStream };
 import { privacyFailure } from "./privacy-model.mjs";
-import { validatePrivacyFindings } from "./privacy-findings.mjs";
+import { validatePrivacyFindings } from "./privacy-detection.mjs";
 export { validatePrivacyFindings };
 import { markRequestObservation, markResponseTerminal } from "./stream-performance.mjs";
 

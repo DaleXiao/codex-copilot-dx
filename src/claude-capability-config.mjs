@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
 import { m365Paths, readM365Json } from "./m365-settings.mjs";
 import { claudeEffortsExpressible, claudeEffortPrefix } from "./model-capabilities.mjs";

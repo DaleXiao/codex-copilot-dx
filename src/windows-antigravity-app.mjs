@@ -1,7 +1,7 @@
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { windowsPowerShellEnvironment } from "./windows-process.mjs";
+import { windowsPowerShellEnvironment } from "./windows-command.mjs";
 import { createWindowsAntigravityManifest } from "./windows-antigravity-compat.mjs";
 
 const execute = promisify(execFile);

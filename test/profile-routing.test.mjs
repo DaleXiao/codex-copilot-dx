@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { profileRouting } from "../src/profile-routing.mjs";
+import { profileRouting } from "../src/auth-profile.mjs";
 
 test("profileRouting exposes the single Codex Responses route", () => {
   const routing = profileRouting();

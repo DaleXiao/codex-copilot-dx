@@ -79,19 +79,6 @@ export async function fetchGithubIdentity(token, {
   }
 }
 
-export async function ensureGithubTokenMetadata(token, {
-  home = os.homedir(),
-  fetchImpl = fetch,
-  signal,
-} = {}) {
-  const existing = readGithubTokenMetadata(home, token);
-  if (existing) return existing;
-  const identity = await fetchGithubIdentity(token, { fetchImpl, signal });
-  if (!identity.ok) return null;
-  writeGithubTokenMetadata(identity, home, token);
-  return normalizeGithubIdentity(identity);
-}
-
 export async function validateGithubToken(token, {
   fetchImpl = fetch,
   signal,

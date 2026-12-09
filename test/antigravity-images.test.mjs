@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import sharp from "sharp";
-import {createAntigravityImages} from "../src/antigravity-images.mjs";
+import { createAntigravityImages } from "../src/antigravity-runtime.mjs";
 
 const png=(await sharp({create:{width:16,height:16,channels:3,background:"blue"}}).png().toBuffer()).toString("base64");
 const models=()=>[{id:"gpt-image-2.5-flare",capabilities:{type:"image"},supported_endpoints:["/v1/images/generations","/v1/images/edits"]}];

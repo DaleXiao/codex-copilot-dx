@@ -12,6 +12,10 @@ import {
 
 export const AUTH_PROFILE_CODEX = "codex";
 
+export function profileRouting() {
+  return Object.freeze({ responses: "codex" });
+}
+
 function checkedProfile(profile) {
   const value = String(profile || "").trim().toLowerCase();
   if (value !== AUTH_PROFILE_CODEX) {

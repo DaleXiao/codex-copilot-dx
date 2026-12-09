@@ -19,7 +19,7 @@ export function normalizeLogLevel(value) {
   return String(value || "info").trim().toLowerCase() === "debug" ? "debug" : "info";
 }
 
-export function defaultLogPath({ home = os.homedir() } = {}) {
+function defaultLogPath({ home = os.homedir() } = {}) {
   return path.join(home, ".local", "share", "codex-copilot-dx", "debug.log");
 }
 
@@ -32,11 +32,11 @@ export function resolveLogPath(value, { home = os.homedir() } = {}) {
   return raw;
 }
 
-export function isDebugLoggingEnabled(env = process.env) {
+function isDebugLoggingEnabled(env = process.env) {
   return normalizeLogLevel(env.CCDX_LOG_LEVEL) === "debug";
 }
 
-export function debugLogMaxBytes(env = process.env) {
+function debugLogMaxBytes(env = process.env) {
   return parseByteLimit(env.CCDX_LOG_MAX_BYTES, DEFAULT_LOG_MAX_BYTES);
 }
 

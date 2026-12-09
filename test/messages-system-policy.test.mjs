@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyMessagesSystemPolicy } from "../src/messages-system-policy.mjs";
+import { applyMessagesSystemPolicy } from "../src/claude-gateway.mjs";
 
 test("native Messages preserve growing inline instructions, cache boundaries and signed history", () => {
   const mark = { type: "ephemeral", ttl: "1h" };

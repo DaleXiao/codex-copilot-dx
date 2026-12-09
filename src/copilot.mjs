@@ -6,7 +6,7 @@ import { status } from "./status.mjs";
 import { debugLog } from "./log.mjs";
 import { createCopilotClientRuntime } from "./copilot-client.mjs";
 import { discardBoundedResponseBody } from "./http-transport.mjs";
-import { abortError, isAbortError, sleep } from "./async-signal.mjs";
+import { isAbortError, sleep } from "./async-signal.mjs";
 
 export {
   optimizeImageDataUrl,
@@ -100,7 +100,7 @@ function requestMethod(init = {}) {
   return String(init.method || "GET").toUpperCase();
 }
 
-export function isRetryableUpstreamError(err, { signal, method = "GET" } = {}) {
+function isRetryableUpstreamError(err, { signal, method = "GET" } = {}) {
   if (isAbortError(err, signal)) return false;
   const code = upstreamErrorCode(err);
   if (!["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase())) {
@@ -111,7 +111,7 @@ export function isRetryableUpstreamError(err, { signal, method = "GET" } = {}) {
   return RETRYABLE_UPSTREAM_ERROR_CODES.has(code);
 }
 
-export function isRetryableUpstreamStatus(status, method = "GET") {
+function isRetryableUpstreamStatus(status, method = "GET") {
   const safeMethod = ["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase());
   return safeMethod && RETRYABLE_UPSTREAM_STATUSES.has(status);
 }

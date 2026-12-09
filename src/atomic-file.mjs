@@ -32,6 +32,7 @@ export function durableUnlinkSync(filePath) {
 export function atomicWriteFileSync(filePath, data, {
   mode = 0o600,
   preserveMode = true,
+  beforeCommit,
 } = {}) {
   const directory = path.dirname(filePath);
   const finalMode = preserveMode ? existingMode(filePath, mode) : mode;
@@ -45,9 +46,11 @@ export function atomicWriteFileSync(filePath, data, {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
+    if (typeof beforeCommit === "function" && !beforeCommit()) return false;
     fs.renameSync(tempPath, filePath);
     fs.chmodSync(filePath, finalMode);
     syncDirectory(directory);
+    return true;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     try {
@@ -141,6 +144,19 @@ export function atomicWriteFileIfChangedSync(filePath, data, options = {}) {
   return true;
 }
 
+export async function syncDirectoryAsync(directory) {
+  if (process.platform === "win32") return;
+  let dir;
+  try {
+    dir = await fs.promises.open(directory, "r");
+    await dir.sync();
+  } catch (error) {
+    if (!["EINVAL", "ENOTSUP", "EBADF"].includes(error?.code)) throw error;
+  } finally {
+    await dir?.close();
+  }
+}
+
 export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMode = true } = {}) {
   const io = fs.promises, directory = path.dirname(filePath);
   let finalMode = mode;
@@ -151,12 +167,7 @@ export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMo
   try {
     file = await io.open(tempPath, "wx", finalMode);await file.writeFile(data);await file.sync();await file.close();file = null;
     await io.rename(tempPath, filePath);await io.chmod(filePath, finalMode);
-    if (process.platform !== "win32") {
-      let dir;
-      try { dir = await io.open(directory, "r");await dir.sync(); }
-      catch (error) { if (!["EINVAL", "ENOTSUP", "EBADF"].includes(error.code)) throw error; }
-      finally { await dir?.close(); }
-    }
+    await syncDirectoryAsync(directory);
   } finally {
     await file?.close();
     try { await io.unlink(tempPath); } catch (error) { if (error.code !== "ENOENT") throw error; }

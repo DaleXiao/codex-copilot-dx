@@ -4,7 +4,7 @@ import { imageOptimizationStats } from "./image-optimization.mjs";
 import { responseHistoryStats } from "./response-history.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
 import { decodedBodyLimitPreference } from "./user-settings.mjs";
-import { profileRouting } from "./profile-routing.mjs";
+import { profileRouting } from "./auth-profile.mjs";
 import { usageLoggingStats, runtimeUsageSnapshot } from "./usage-store.mjs";
 import { debugLoggingStats } from "./log.mjs";
 import { createChangeSignal } from "./activity-events.mjs";

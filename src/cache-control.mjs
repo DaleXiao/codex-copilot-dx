@@ -2,7 +2,7 @@ import {
   MIB,
   RESPONSE_HISTORY_MAX_MIB,
   RESPONSE_HISTORY_MIN_MIB,
-} from "./cache-limits.mjs";
+} from "./user-settings.mjs";
 import {
   clearResponseHistory,
   responseHistoryStats,

@@ -8,7 +8,7 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw abortError(signal);
 }
 
-export function createByteLruCache({ maxBytes }) {
+function createByteLruCache({ maxBytes }) {
   const limit = Math.max(0, Number.parseInt(maxBytes, 10) || 0);
   const entries = new Map();
   let bytes = 0;

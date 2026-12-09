@@ -1,8 +1,7 @@
 import os from "node:os";
-import { MIB } from "./cache-limits.mjs";
 import { readAdapterStatus } from "./cli-status.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
-import { decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference } from "./user-settings.mjs";
+import { MIB, decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference } from "./user-settings.mjs";
 
 function mib(bytes) {
   const value = Number(bytes);

@@ -7,16 +7,15 @@ import { isColorTheme } from "./terminal-colors.mjs";
 import { AUTO_REVIEW_REASONING_EFFORTS, DEFAULT_CODEX_AUTO_REVIEW_MODEL } from "./models.mjs";
 import { loadRuntimeConfig, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import {
-  MIB,
-  RESPONSE_HISTORY_DEFAULT_MIB,
-  RESPONSE_HISTORY_MAX_MIB,
-  RESPONSE_HISTORY_MIN_MIB,
-} from "./cache-limits.mjs";
-import {
   DEFAULT_TERMINAL_ANIMATION_THEME,
   isTerminalAnimationTheme,
   TERMINAL_ANIMATION_THEMES,
 } from "./terminal-animation.mjs";
+
+export const RESPONSE_HISTORY_DEFAULT_MIB = 64;
+export const RESPONSE_HISTORY_MIN_MIB = 16;
+export const RESPONSE_HISTORY_MAX_MIB = 1024;
+export const MIB = 1024 * 1024;
 
 const AUTO_REVIEW_MODEL_KEY = "auto_review_model";
 const AUTO_REVIEW_REASONING_KEY = "auto_review_reasoning";
@@ -27,11 +26,10 @@ const INFLIGHT_BODY_LIMIT_MIB_KEY = "inflight_body_limit_mib";
 export const INFLIGHT_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxInflightBodyBytes / MIB;
 export const INFLIGHT_BODY_LIMIT_MAX_MIB = 128;
 const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch"];
-export const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
-export const DECODED_BODY_LIMIT_MAX_MIB = 512;
+const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
+const DECODED_BODY_LIMIT_MAX_MIB = 512;
 export const PRIVACY_MODES = Object.freeze(["balanced", "strict"]);
 export const DEFAULT_PRIVACY_MODE = "strict";
-export { RESPONSE_HISTORY_MAX_MIB, RESPONSE_HISTORY_MIN_MIB };
 
 export function userSettingsPath({ env = process.env, home = os.homedir() } = {}) {
   const xdgConfigHome = String(env.XDG_CONFIG_HOME || "").trim();

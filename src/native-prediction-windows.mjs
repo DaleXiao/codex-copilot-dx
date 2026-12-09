@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { windowsPowerShellEnvironment } from "./windows-process.mjs";
-export { windowsPowerShellEnvironment } from "./windows-process.mjs";
+import { windowsPowerShellEnvironment } from "./windows-command.mjs";
+export { windowsPowerShellEnvironment } from "./windows-command.mjs";
 
 const WINDOWS_PUBLISHER = "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B";
 const WINDOWS_PACKAGE_FAMILY = "OpenAI.Codex_2p2nqsd0c76g0";

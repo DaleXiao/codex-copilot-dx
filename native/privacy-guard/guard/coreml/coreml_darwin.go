@@ -13,6 +13,8 @@ package coreml
 #include <string.h>
 #import <CoreML/CoreML.h>
 
+#define GML_MAX_SLOTS 2
+
 static char *gmlErr(NSError *e, const char *what) {
 	if (e == nil) return strdup(what);
 	return strdup(e.localizedDescription.UTF8String ?: what);
@@ -40,18 +42,22 @@ static char *gmlCompile(const char *pkg, const char *out) {
 }
 
 typedef struct {
-	void *model;
 	void *inputs;
 	float *x;
 	float *mask;
 	long s;
 	long h;
+} gmlSlot;
+
+typedef struct {
+	void *model;
+	gmlSlot slots[GML_MAX_SLOTS];
 } gmlContext;
 
-static void *gmlOpen(const char *path, char **errp) {
+static void *gmlOpen(const char *path, int preferNE, char **errp) {
 	@autoreleasepool {
 		MLModelConfiguration *cfg = [MLModelConfiguration new];
-		cfg.computeUnits = MLComputeUnitsAll;
+		cfg.computeUnits = preferNE ? MLComputeUnitsCPUAndNeuralEngine : MLComputeUnitsAll;
 		NSError *err = nil;
 		MLModel *m = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:@(path)] configuration:cfg error:&err];
 		if (m == nil) {
@@ -67,7 +73,9 @@ static void *gmlOpen(const char *path, char **errp) {
 
 static void gmlClose(void *p) {
 	gmlContext *context = p;
-	if (context->inputs != NULL) CFRelease(context->inputs);
+	for (int i = 0; i < GML_MAX_SLOTS; i++) {
+		if (context->slots[i].inputs != NULL) CFRelease(context->slots[i].inputs);
+	}
 	CFRelease(context->model);
 	free(context);
 }
@@ -93,11 +101,11 @@ static void gmlWalk(MLComputePlan *plan, MLModelStructureProgramBlock *b, double
 
 // gmlPlan fills cost (and ops) by device, Neural Engine, GPU, CPU, as
 // CoreML's compute plan for the compiled program at path places it.
-static char *gmlPlan(const char *path, double *cost, long *ops) {
+static char *gmlPlan(const char *path, int preferNE, double *cost, long *ops) {
 	@autoreleasepool {
 		if (@available(macOS 14.4, *)) {
 			MLModelConfiguration *cfg = [MLModelConfiguration new];
-			cfg.computeUnits = MLComputeUnitsAll;
+			cfg.computeUnits = preferNE ? MLComputeUnitsCPUAndNeuralEngine : MLComputeUnitsAll;
 			dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 			__block MLComputePlan *plan = nil;
 			__block NSError *perr = nil;
@@ -124,71 +132,73 @@ static MLMultiArray *gmlZeroArray(NSArray<NSNumber *> *shape, NSArray<NSNumber *
 		strides:strides deallocator:^(void *p) { free(p); } error:err];
 }
 
-// Run's Go mutex serializes these C-owned arrays. Rows [valid, s) stay zeroed
-// from allocation, and written prefixes are cleared after every prediction,
-// including errors; no Go memory is retained by CoreML.
-static char *gmlPredict(gmlContext *context, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
-		if (valid < 1 || valid > s) return strdup("invalid token count");
-		MLModel *m = (__bridge MLModel *)context->model;
-		NSError *err = nil;
-		if (context->inputs == NULL) {
-		MLMultiArray *xa = gmlZeroArray(@[@1, @(s), @(h)], @[@(s * h), @(h), @1], s * h, &err);
+// Each slot is exclusively leased by Go's buffered channel, allowing up to
+// GML_MAX_SLOTS concurrent predictions while keeping slot buffers unshared.
+// Rows [valid, s) stay zeroed from allocation, and written prefixes are cleared
+// after every prediction, including errors; no Go memory is retained by CoreML.
+static char *gmlPredictSlot(gmlContext *context, gmlSlot *slot, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
+	if (valid < 1 || valid > s) return strdup("invalid token count");
+	MLModel *m = (__bridge MLModel *)context->model;
+	NSError *err = nil;
+	if (slot->inputs == NULL) {
+		MLMultiArray *xa = gmlZeroArray(@[@1, @(s), @(h)], @[@(s * h), @(h), @1], (size_t)s * (size_t)h, &err);
 		if (xa == nil) return gmlErr(err, "x");
-		MLMultiArray *ma = gmlZeroArray(@[@1, @1, @1, @(s)], @[@(s), @(s), @(s), @1], s, &err);
+		MLMultiArray *ma = gmlZeroArray(@[@1, @1, @1, @(s)], @[@(s), @(s), @(s), @1], (size_t)s, &err);
 		if (ma == nil) return gmlErr(err, "mask");
 		MLDictionaryFeatureProvider *in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
 			@"x": [MLFeatureValue featureValueWithMultiArray:xa],
 			@"mask": [MLFeatureValue featureValueWithMultiArray:ma],
 		} error:&err];
 		if (in == nil) return gmlErr(err, "inputs");
-		context->inputs = (__bridge_retained void *)in;
-		context->x = xa.dataPointer;
-		context->mask = ma.dataPointer;
-		context->s = s;
-		context->h = h;
-		}
-		if (context->s != s || context->h != h) return strdup("input dimensions changed");
-		memcpy(context->x, x, (size_t)valid * (size_t)h * sizeof(float));
-		memcpy(context->mask, mask, (size_t)s * sizeof(float));
-		MLDictionaryFeatureProvider *in = (__bridge MLDictionaryFeatureProvider *)context->inputs;
-		id<MLFeatureProvider> r = [m predictionFromFeatures:in error:&err];
-		if (r == nil) return gmlErr(err, "prediction failed");
-		MLMultiArray *lg = [r featureValueForName:@"logits"].multiArrayValue;
-		if (lg == nil || lg.shape.count != 3 || lg.shape[1].longValue != s || lg.shape[2].longValue != k) return strdup("logits have another shape");
-		long s1 = lg.strides[1].longValue, s2 = lg.strides[2].longValue;
-		MLMultiArrayDataType dt = lg.dataType;
-		if (dt != MLMultiArrayDataTypeFloat32 && dt != MLMultiArrayDataTypeFloat16) return strdup("logits are of another type");
-		[lg getBytesWithHandler:^(const void *b, NSInteger size) {
-			if (dt == MLMultiArrayDataTypeFloat32) {
-				const float *src = (const float *)b;
-				for (long t = 0; t < valid; t++) {
-					for (long c = 0; c < k; c++) {
-						out[t * k + c] = src[t * s1 + c * s2];
-					}
-				}
-			} else {
-				const __fp16 *src = (const __fp16 *)b;
-				for (long t = 0; t < valid; t++) {
-					for (long c = 0; c < k; c++) {
-						out[t * k + c] = (float)src[t * s1 + c * s2];
-					}
+		slot->inputs = (__bridge_retained void *)in;
+		slot->x = xa.dataPointer;
+		slot->mask = ma.dataPointer;
+		slot->s = s;
+		slot->h = h;
+	}
+	if (slot->s != s || slot->h != h) return strdup("input dimensions changed");
+	memcpy(slot->x, x, (size_t)valid * (size_t)h * sizeof(float));
+	memcpy(slot->mask, mask, (size_t)s * sizeof(float));
+	MLDictionaryFeatureProvider *in = (__bridge MLDictionaryFeatureProvider *)slot->inputs;
+	id<MLFeatureProvider> r = [m predictionFromFeatures:in error:&err];
+	if (r == nil) return gmlErr(err, "prediction failed");
+	MLMultiArray *lg = [r featureValueForName:@"logits"].multiArrayValue;
+	if (lg == nil || lg.shape.count != 3 || lg.shape[1].longValue != s || lg.shape[2].longValue != k) return strdup("logits have another shape");
+	long s1 = lg.strides[1].longValue, s2 = lg.strides[2].longValue;
+	MLMultiArrayDataType dt = lg.dataType;
+	if (dt != MLMultiArrayDataTypeFloat32 && dt != MLMultiArrayDataTypeFloat16) return strdup("logits are of another type");
+	[lg getBytesWithHandler:^(const void *b, NSInteger size) {
+		if (dt == MLMultiArrayDataTypeFloat32) {
+			const float *src = (const float *)b;
+			for (long t = 0; t < valid; t++) {
+				for (long c = 0; c < k; c++) {
+					out[t * k + c] = src[t * s1 + c * s2];
 				}
 			}
-		}];
-		return NULL;
-
+		} else {
+			const __fp16 *src = (const __fp16 *)b;
+			for (long t = 0; t < valid; t++) {
+				for (long c = 0; c < k; c++) {
+					out[t * k + c] = (float)src[t * s1 + c * s2];
+				}
+			}
+		}
+	}];
+	return NULL;
 }
 
-// gmlRun reads x [1, valid, h] (zero-padded to s) and mask [1, 1, 1, s] into out [valid, k].
-static char *gmlRun(void *mp, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
+// gmlRunSlot reads x [1, valid, h] (zero-padded to s) and mask [1, 1, 1, s] into out [valid, k].
+static char *gmlRunSlot(void *mp, int slotIdx, const float *x, const float *mask, long valid, long s, long h, float *out, long k) {
 	@autoreleasepool {
 		gmlContext *context = mp;
-		char *error = gmlPredict(context, x, mask, valid, s, h, out, k);
-		if (context->x != NULL) {
-			long clearRows = (error == NULL && valid >= 0 && valid <= context->s) ? valid : context->s;
-			memset(context->x, 0, (size_t)clearRows * (size_t)context->h * sizeof(float));
+		if (slotIdx < 0 || slotIdx >= GML_MAX_SLOTS) return strdup("invalid slot");
+		gmlSlot *slot = &context->slots[slotIdx];
+		char *error = gmlPredictSlot(context, slot, x, mask, valid, s, h, out, k);
+		if (slot->x != NULL) {
+			long clearRows = (error == NULL && valid >= 0 && valid <= slot->s) ? valid : slot->s;
+			memset(slot->x, 0, (size_t)clearRows * (size_t)slot->h * sizeof(float));
 		}
-		if (context->mask != NULL) memset(context->mask, 0, (size_t)context->s * sizeof(float));
+		if (slot->mask != NULL) memset(slot->mask, 0, (size_t)slot->s * sizeof(float));
 		return error;
 	}
 }
@@ -198,12 +208,13 @@ import "C"
 import (
 	"errors"
 	"runtime"
-	"sync"
 	"unsafe"
 )
 
 // Available says CoreML is here.
 const Available = true
+
+const maxSlots = C.GML_MAX_SLOTS
 
 // Compile compiles the package at pkg into out (a .mlmodelc).
 func Compile(pkg, out string) error {
@@ -220,8 +231,9 @@ func Compile(pkg, out string) error {
 // Model is a compiled program, opened for the Neural Engine, the GPU or
 // the CPU, whichever CoreML picks; it is let go with the last reference.
 type Model struct {
-	mu sync.Mutex
-	m  unsafe.Pointer
+	m      unsafe.Pointer
+	slots  chan int
+	SeqLen int
 	// Device is where CoreML's plan runs most of the program, by its
 	// estimated cost: "Neural Engine", "GPU" or "CPU"; "" where the plan
 	// can't be read (before macOS 14.4), and DeviceErr says why.
@@ -233,11 +245,19 @@ type Model struct {
 // plan places on each of Devices, by the operations' estimated cost (by
 // their count where it estimates none).
 func Plan(path string) ([3]float64, error) {
+	return planWithUnits(path, false)
+}
+
+func planWithUnits(path string, preferNE bool) ([3]float64, error) {
 	cp := C.CString(path)
 	defer C.free(unsafe.Pointer(cp))
 	var cost [3]C.double
 	var ops [3]C.long
-	if ce := C.gmlPlan(cp, &cost[0], &ops[0]); ce != nil {
+	units := C.int(0)
+	if preferNE {
+		units = 1
+	}
+	if ce := C.gmlPlan(cp, units, &cost[0], &ops[0]); ce != nil {
 		defer C.free(unsafe.Pointer(ce))
 		return [3]float64{}, errors.New(C.GoString(ce))
 	}
@@ -262,21 +282,41 @@ func shares(cost [3]C.double, ops [3]C.long) [3]float64 {
 	return out
 }
 
-// Open opens the compiled program at path.
+// Open opens the compiled program at path using all available compute units.
 func Open(path string) (*Model, error) {
+	return OpenWithOptions(path, 512, false, true)
+}
+
+// OpenWithOptions opens a compiled program expecting sequence length seqLen.
+// When preferNE is true, CoreML restricts placement to CPU and Neural Engine
+// so compact bucket models stay on the Neural Engine instead of spilling to GPU.
+// When checkPlan is false, the caller has already verified device placement.
+func OpenWithOptions(path string, seqLen int, preferNE, checkPlan bool) (*Model, error) {
 	cp := C.CString(path)
 	defer C.free(unsafe.Pointer(cp))
 	var ce *C.char
-	p := C.gmlOpen(cp, &ce)
+	units := C.int(0)
+	if preferNE {
+		units = 1
+	}
+	p := C.gmlOpen(cp, units, &ce)
 	if p == nil {
 		defer C.free(unsafe.Pointer(ce))
 		return nil, errors.New(C.GoString(ce))
 	}
-	m := &Model{m: p}
-	if sh, err := Plan(path); err != nil {
-		m.DeviceErr = err
-	} else if m.Device = Most(sh); m.Device == "" {
-		m.DeviceErr = errors.New("the compute plan places no operation")
+	slots := make(chan int, maxSlots)
+	for i := range maxSlots {
+		slots <- i
+	}
+	m := &Model{m: p, slots: slots, SeqLen: seqLen}
+	if checkPlan {
+		if sh, err := planWithUnits(path, preferNE); err != nil {
+			m.DeviceErr = err
+		} else if m.Device = Most(sh); m.Device == "" {
+			m.DeviceErr = errors.New("the compute plan places no operation")
+		}
+	} else if preferNE {
+		m.Device = "Neural Engine"
 	}
 	runtime.AddCleanup(m, func(p unsafe.Pointer) { C.gmlClose(p) }, p)
 	return m, nil
@@ -288,9 +328,9 @@ func (m *Model) Run(x, mask []float32, valid, s, h, k int) ([]float32, error) {
 		return nil, errors.New("inputs of another size")
 	}
 	out := make([]float32, valid*k)
-	m.mu.Lock()
-	ce := C.gmlRun(m.m, (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(valid), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
-	m.mu.Unlock()
+	slot := <-m.slots
+	ce := C.gmlRunSlot(m.m, C.int(slot), (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(valid), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
+	m.slots <- slot
 	runtime.KeepAlive(m)
 	if ce != nil {
 		defer C.free(unsafe.Pointer(ce))

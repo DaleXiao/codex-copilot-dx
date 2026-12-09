@@ -93,12 +93,48 @@ func (m *Model) FindTextsPlanned(ctx context.Context, texts []string, reuse bool
 		bytes, tokens = 0, 0
 		return complete
 	}
+	var mlGroup []shortText
+	flushML := func() bool {
+		if len(mlGroup) == 0 {
+			return true
+		}
+		if len(mlGroup) > 1 && m.ml != nil && m.ml.Device == "Neural Engine" {
+			var next atomic.Int32
+			var wg sync.WaitGroup
+			workers := min(2, len(mlGroup))
+			for range workers {
+				wg.Go(func() {
+					for at := int(next.Add(1)) - 1; at < len(mlGroup) && ctx.Err() == nil; at = int(next.Add(1)) - 1 {
+						entry := mlGroup[at]
+						out[entry.index], works[entry.index], done[entry.index] = m.findTokensPlanned(ctx, entry.tokens, reuse, plan(entry.index), 0)
+					}
+				})
+			}
+			wg.Wait()
+		} else {
+			for _, entry := range mlGroup {
+				if ctx.Err() != nil {
+					break
+				}
+				out[entry.index], works[entry.index], done[entry.index] = m.findTokensPlanned(ctx, entry.tokens, reuse, plan(entry.index), 0)
+				if !done[entry.index] {
+					break
+				}
+			}
+		}
+		complete := true
+		for _, entry := range mlGroup {
+			complete = complete && done[entry.index]
+		}
+		mlGroup = nil
+		return complete
+	}
 	for index, text := range texts {
 		if ctx.Err() != nil {
 			break
 		}
 		if len(text) > shortBatchBytes {
-			if !flush() {
+			if !flush() || !flushML() {
 				break
 			}
 			out[index], works[index], done[index] = m.FindPlanned(ctx, text, reuse, plan(index))
@@ -118,11 +154,21 @@ func (m *Model) FindTextsPlanned(ctx context.Context, texts []string, reuse bool
 			if !flush() {
 				break
 			}
+			if n <= maxPos && m.ml != nil && m.ml.Device == "Neural Engine" {
+				mlGroup = append(mlGroup, shortText{index, toks, nil})
+				continue
+			}
+			if !flushML() {
+				break
+			}
 			out[index], works[index], done[index] = m.findTokensPlanned(ctx, toks, reuse, plan(index), 0)
 			if !done[index] {
 				break
 			}
 			continue
+		}
+		if !flushML() {
+			break
 		}
 		if tokens+n > maxPos || bytes+len(text) > shortBatchBytes {
 			if !flush() {
@@ -139,7 +185,9 @@ func (m *Model) FindTextsPlanned(ctx context.Context, texts []string, reuse bool
 		tokens += n
 		bytes += len(text)
 	}
-	flush()
+	if flush() {
+		flushML()
+	}
 	work, complete := WindowWork{}, true
 	for index, one := range works {
 		work.Evaluated += one.Evaluated

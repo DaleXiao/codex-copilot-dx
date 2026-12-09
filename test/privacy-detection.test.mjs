@@ -95,6 +95,48 @@ test("queued and running detection time are observed separately for a cancelled 
   calls[1].resolve([[]]);
 });
 
+test("multi-batch idle request reports engine time rather than self-queueing", async t => {
+  const now = t.mock.method(performance, "now");
+  let time = 0;
+  now.mock.mockImplementation(() => time);
+  const calls = [];
+  const detection = createPrivacyDetection(
+    { find: texts => new Promise(resolve => calls.push({ texts, resolve })) },
+    { maxConcurrent: 1, batchBytes: 8 },
+  );
+  t.after(() => detection.close());
+  const observed = [];
+  const multi = detection.find(["aaaaaaaa", "bbbbbbbb", "cccccccc"], { onWait: value => observed.push(value) });
+  await waitFor(() => calls.length === 1);
+  time = 40;
+  calls[0].resolve([[]]);
+  await waitFor(() => calls.length === 2);
+  time = 80;
+  calls[1].resolve([[]]);
+  await waitFor(() => calls.length === 3);
+  time = 120;
+  calls[2].resolve([[]]);
+  await multi;
+  assert.deepEqual(observed, [{ queueMs: 0, engineMs: 120 }]);
+
+  // When a multi-batch request starts behind an active caller, only the initial wait is queueMs.
+  const observedContended = [];
+  const blocker = detection.find(["blocker1"]);
+  await waitFor(() => calls.length === 4);
+  const queued = detection.find(["dddddddd", "eeeeeeee"], { onWait: value => observedContended.push(value) });
+  time = 145;
+  calls[3].resolve([[]]);
+  await blocker;
+  await waitFor(() => calls.length === 5);
+  time = 185;
+  calls[4].resolve([[]]);
+  await waitFor(() => calls.length === 6);
+  time = 225;
+  calls[5].resolve([[]]);
+  await queued;
+  assert.deepEqual(observedContended, [{ queueMs: 25, engineMs: 80 }]);
+});
+
 test("invalid UTF-8 boundaries and invalid engine findings never become reusable", async t => {
   assert.throws(()=>validatePrivacyFindings(["中文"],[[{start:1,end:3,label:"private_person",score:0.9}]]),{code:"ccdx_privacy_engine_invalid"});
   let calls=0;const detection=createPrivacyDetection({find:async texts=>{calls++;return calls===1?[[{start:0,end:999,label:"common_secret",score:0.9}]]:texts.map(()=>[]);}});t.after(()=>detection.close());

@@ -11,6 +11,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 
 	"ccdx.local/privacy/guard/coreml"
 )
@@ -48,10 +50,46 @@ func coremlWindow(arch, device string, tokens int) bool {
 	return tokens >= minimum
 }
 
+type coremlBucketSpec struct {
+	seqLen    int
+	flatHeads bool
+	preferNE  bool
+}
+
+// coremlCompactSpecs are fixed-length Neural Engine buckets used on Apple
+// Silicon to avoid padding short and medium windows all the way to 512 tokens.
+// Keeping compact buckets in the standard attention layout keeps first-time
+// ANE compilation around ~1.2s and warm opens around ~15ms, while preferNE
+// keeps them strictly on the Neural Engine rather than GPU.
+var coremlCompactSpecs = [...]coremlBucketSpec{
+	{seqLen: 64, flatHeads: false, preferNE: true},
+	{seqLen: 128, flatHeads: false, preferNE: true},
+	{seqLen: 256, flatHeads: false, preferNE: true},
+	{seqLen: 384, flatHeads: false, preferNE: true},
+}
+
+func coremlPrimarySpec(arch string) coremlBucketSpec {
+	if arch == "arm64" {
+		return coremlBucketSpec{seqLen: maxPos, flatHeads: true, preferNE: false}
+	}
+	return coremlBucketSpec{seqLen: maxPos, flatHeads: false, preferNE: false}
+}
+
+func coremlUseCompactBuckets(arch, device string) bool {
+	return arch == "arm64" && device == "Neural Engine"
+}
+
 func coremlCachePath(dir string) string {
+	return coremlCachePathFor(dir, coremlPrimarySpec(runtime.GOARCH))
+}
+
+func coremlCachePathFor(dir string, spec coremlBucketSpec) string {
 	sum := sha256.New()
 	sum.Write(coremlProgram)
 	sum.Write(coremlLayout)
+	if spec.seqLen != maxPos || spec.flatHeads {
+		fmt.Fprintf(sum, "\x00s=%d\x00flat=%t", spec.seqLen, spec.flatHeads)
+	}
 	return filepath.Join(dir, "coreml", hex.EncodeToString(sum.Sum(nil))[:12]+".mlmodelc")
 }
 
@@ -60,25 +98,111 @@ func hasCompiledCoreML(path string) bool {
 	return err == nil
 }
 
-// openCoreML opens the program for nt, compiling it into dir/coreml
+const coremlANEReadyMarker = ".ane-ready"
+
+func hasReadyCompactCoreML(path string) bool {
+	if !hasCompiledCoreML(path) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(path, coremlANEReadyMarker))
+	return err == nil
+}
+
+func markCompactCoreMLReady(path string) {
+	_ = os.WriteFile(filepath.Join(path, coremlANEReadyMarker), []byte("1\n"), 0o644)
+}
+
+var coremlCompileMu sync.Mutex
+
+// openCoreML opens the primary program for nt, compiling it into dir/coreml
 // first if it isn't there.
 func openCoreML(dir string, nt *net) (*coreml.Model, error) {
+	return openCoreMLSpec(dir, nt, coremlPrimarySpec(runtime.GOARCH), true)
+}
+
+func openCoreMLSpec(dir string, nt *net, spec coremlBucketSpec, checkPlan bool) (*coreml.Model, error) {
 	if !coreml.Available {
 		return nil, errors.New("no CoreML here")
 	}
-	path := coremlCachePath(dir)
+	path := coremlCachePathFor(dir, spec)
 	if !hasCompiledCoreML(path) {
-		if err := compileCoreML(path, nt); err != nil {
+		if err := compileCoreMLSpec(path, spec, nt); err != nil {
 			return nil, err
 		}
 	}
-	return coreml.Open(path)
+	return coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, checkPlan)
 }
 
-// compileCoreML writes the package, its weights from nt, and compiles it
-// to path; the folders of other programs are removed once it is there.
-func compileCoreML(path string, nt *net) error {
-	w, err := coremlWeights(nt)
+func coremlExpectedWeightSHA() (string, error) {
+	var lay struct {
+		Sha256 string
+	}
+	if err := json.Unmarshal(coremlLayout, &lay); err != nil {
+		return "", err
+	}
+	return lay.Sha256, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// findCanonicalCoreMLWeights locates an already-compiled model in root whose
+// weights/weight.bin matches expectedSha so sibling buckets can hardlink it.
+func findCanonicalCoreMLWeights(root, excludeBase, expectedSha string) string {
+	es, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	for _, e := range es {
+		if !e.IsDir() || e.Name() == excludeBase {
+			continue
+		}
+		candidate := filepath.Join(root, e.Name(), "weights", "weight.bin")
+		if got, err := fileSHA256(candidate); err == nil && got == expectedSha {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func hardlinkWeights(dst, src string) {
+	if dst == "" || src == "" || dst == src {
+		return
+	}
+	fiDst, err1 := os.Stat(dst)
+	fiSrc, err2 := os.Stat(src)
+	if err1 != nil || err2 != nil || os.SameFile(fiDst, fiSrc) || fiDst.Size() != fiSrc.Size() {
+		return
+	}
+	tmp := dst + ".link"
+	_ = os.Remove(tmp)
+	if os.Link(src, tmp) == nil {
+		if os.Rename(tmp, dst) != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+}
+
+// compileCoreMLSpec writes the package, its weights from nt, and compiles it
+// to path; sibling compiled models from the same model revision are retained
+// and share weight.bin via hardlink, while stale revisions are removed.
+func compileCoreMLSpec(path string, spec coremlBucketSpec, nt *net) error {
+	coremlCompileMu.Lock()
+	defer coremlCompileMu.Unlock()
+	if hasCompiledCoreML(path) {
+		return nil
+	}
+	prog, err := coremlProgramForBucket(coremlProgram, spec.seqLen, spec.flatHeads)
+	if err != nil {
+		return err
+	}
+	expectedSha, err := coremlExpectedWeightSHA()
 	if err != nil {
 		return err
 	}
@@ -86,7 +210,21 @@ func compileCoreML(path string, nt *net) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.MkdirTemp(root, "pkg-")
+	canonicalWeights := findCanonicalCoreMLWeights(root, filepath.Base(path), expectedSha)
+	var w []byte
+	if canonicalWeights != "" {
+		w, err = os.ReadFile(canonicalWeights)
+		if err != nil {
+			canonicalWeights = ""
+		}
+	}
+	if len(w) == 0 {
+		w, err = coremlWeights(nt)
+		if err != nil {
+			return err
+		}
+	}
+	tmp, err := os.MkdirTemp("", "ccdx-coreml-pkg-*")
 	if err != nil {
 		return err
 	}
@@ -99,7 +237,7 @@ func compileCoreML(path string, nt *net) error {
 	if err := os.WriteFile(filepath.Join(pkg, "Manifest.json"), []byte(coremlManifest), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(data, "model.mlmodel"), coremlProgram, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(data, "model.mlmodel"), prog, 0o644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(data, "weights", "weight.bin"), w, 0o644); err != nil {
@@ -108,10 +246,23 @@ func compileCoreML(path string, nt *net) error {
 	if err := coreml.Compile(pkg, path); err != nil {
 		return err
 	}
+	if canonicalWeights != "" {
+		hardlinkWeights(filepath.Join(path, "weights", "weight.bin"), canonicalWeights)
+	}
 	es, _ := os.ReadDir(root)
+	keepBase := filepath.Base(path)
 	for _, e := range es {
-		if n := e.Name(); n != filepath.Base(path) && n != filepath.Base(tmp) {
-			os.RemoveAll(filepath.Join(root, n))
+		n := e.Name()
+		if n == keepBase {
+			continue
+		}
+		full := filepath.Join(root, n)
+		if !e.IsDir() || !hasCompiledCoreML(full) {
+			os.RemoveAll(full)
+			continue
+		}
+		if got, err := fileSHA256(filepath.Join(full, "weights", "weight.bin")); err != nil || got != expectedSha {
+			os.RemoveAll(full)
 		}
 	}
 	return nil
@@ -244,12 +395,16 @@ var coremlRead = coremlLogits
 // coremlLogits are nt.logits(ids), from m.
 func coremlLogits(m *coreml.Model, nt *net, ids []int) ([]float32, error) {
 	n := len(ids)
-	if n > maxPos {
+	s := m.SeqLen
+	if s <= 0 {
+		s = maxPos
+	}
+	if n > s {
 		return nil, errors.New("more tokens than a window")
 	}
 	var mask [maxPos]float32
-	for t := n; t < maxPos; t++ {
+	for t := n; t < s; t++ {
 		mask[t] = -1e4
 	}
-	return m.Run(nt.embed(ids, 0), mask[:], n, maxPos, hidden, nt.labels)
+	return m.Run(nt.embed(ids, 0), mask[:s], n, s, hidden, nt.labels)
 }

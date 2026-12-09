@@ -11,6 +11,7 @@ import {
   prepareResponsesRequest,
   rememberResponseHistory,
   responseHistoryPressureRootId,
+  restoreMaterializedResponseHistoryForRetry,
 } from "../src/responses-request.mjs";
 import {
   createRoutePlan,
@@ -203,4 +204,26 @@ test("unknown legacy provenance keeps the existing upstream-error fallback behav
 
   assert.equal(routed.historyParentId, "resp_affinity_root");
   assert.equal(JSON.stringify(routed.body).includes("cipher-a"), true);
+});
+
+test("rebased responses preserve full plaintext history when restored for retry after drop", () => {
+  clearResponseHistoryForTests();
+  rememberEncryptedRoot(responsesPlan("model-a"));
+
+  const prepared = prepareResponsesRequest({
+    model: "model-b",
+    previous_response_id: "resp_affinity_root",
+    input: "continue",
+  });
+  const routed = applyResponseHistoryRoutePlan(prepared, responsesPlan("model-b"));
+  assert.equal(routed.historyParentId, null);
+  assert.equal(dropMaterializedResponseHistory(routed), true);
+  assert.equal(routed.body.input.length, 1);
+
+  const restored = restoreMaterializedResponseHistoryForRetry(routed);
+  const serialized = JSON.stringify(restored.body.input);
+  assert.equal(serialized.includes("visible"), true);
+  assert.equal(serialized.includes("continue"), true);
+  assert.equal(serialized.includes("encrypted_content"), false);
+  assert.ok(restored.body.input.length > 1);
 });

@@ -491,3 +491,26 @@ test("client abort and bridge close terminate active upstream responses", { time
     req.once("error", reject);
   }), /ECONNREFUSED/);
 });
+
+test("TLS handshake timeout closes stalled CONNECT sockets without killing long-lived streams", { timeout: 10_000 }, async t => {
+  const f = await fixture(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: first\n\n");
+    setTimeout(() => res.end("data: second\n\n"), 260);
+  }, { timeoutMs: 120 });
+
+  // Stalled handshake (CONNECT without TLS ClientHello) must close promptly.
+  const stalled = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: f.bridge.port, method: "CONNECT", path: "chatgpt.com:443" });
+    req.once("connect", (_res, socket) => resolve(socket));
+    req.once("error", reject);req.end();
+  });
+  const started = Date.now();
+  await once(stalled, "close");
+  assert.ok(Date.now() - started < 1500, "stalled handshake should time out");
+
+  // Established TLS stream paused longer than timeoutMs must survive and finish.
+  const result = await f.send("chatgpt.com", "/stream");
+  assert.equal(result.status, 200);
+  assert.equal(result.body.toString(), "data: first\n\ndata: second\n\n");
+});

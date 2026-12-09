@@ -11,7 +11,7 @@ export const withPriorRequest = (error, attempt) => {
   return error;
 };
 
-export const recoveryCommand = id => "ccdx app antigravity recover --id " + id.slice(0, 8);
+const recoveryCommand = id => "ccdx app antigravity recover --id " + id.slice(0, 8);
 
 export const replay = () => continuationError(
   "already_sent",
@@ -26,7 +26,7 @@ export const previousGenerationFailure = attempt => Object.assign(
   { reconnectRequestId: attempt.value.requestId },
 );
 
-export const needsUserAction = message => Object.assign(
+const needsUserAction = message => Object.assign(
   continuationError("outcome_unknown", message),
   { noRetry: true },
 );

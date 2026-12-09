@@ -685,6 +685,9 @@ export function createAntigravityHandler({
         const current = continuationIdentity();
         return current.owner === owner || current.previousOwner === owner;
       };
+      const copilotAccountChangedError = () => httpError("The Copilot account changed during Antigravity continuation", 409);
+      const assertCopilotAccount = valid => { if (!valid) throw copilotAccountChangedError(); };
+      const assertCopilotContinuationOwner = () => assertCopilotAccount(sourceProfile?.("github") === gatewayProfile && ownsCopilotTurn());
       const previousModel = owner && !chatIdentity && journalIds.length && continuationStore ? await previousCopilotModel() : null;
       const legacyModels = previousModel && previousModel !== target.id ? [previousModel] : [];
       let identity = owner && (chatIdentity ?? continuationStore?.conversation(owner, target.id, journalIds, ownerInfo?.previousOwner, {
@@ -701,9 +704,7 @@ export function createAntigravityHandler({
           if (shared) identity = { ...identity, scope: shared };
         }
       }
-      if (chatIdentity && chatIdentity.owner !== owner) {
-        throw httpError("The Copilot account changed during Antigravity continuation", 409);
-      }
+      assertCopilotAccount(!chatIdentity || chatIdentity.owner === owner);
       const batchScope = agent && (identity?.scope || (gatewaySession && owner && gatewayProfile !== "codex:"
         ? JSON.stringify([owner, COPILOT_CONTINUATION_CHANNEL, gatewaySession])
         : null));
@@ -733,9 +734,7 @@ export function createAntigravityHandler({
       };
       if (reconnectKey && await takeOverGateway(reconnectKey, reconnectIdentity, request, identity?.aliases, async () => {
         const currentProfile = await guardSource?.(body, "github", abort.signal, gatewayIds);
-        if (currentProfile && currentProfile !== gatewayProfile) {
-          throw httpError("The Copilot account changed during Antigravity continuation", 409);
-        }
+        assertCopilotAccount(!currentProfile || currentProfile === gatewayProfile);
       }, previousDispatchKey)) {
         return;
       }
@@ -788,9 +787,7 @@ export function createAntigravityHandler({
       };
       if (batch.call) {
         const currentProfile = (hasConversation ? await guardSource?.(body, "github", abort.signal, gatewayIds) : undefined) ?? sourceProfile?.("github");
-        if (currentProfile !== gatewayProfile || continued && !ownsCopilotTurn()) {
-          throw httpError("The Copilot account changed during Antigravity continuation", 409);
-        }
+        assertCopilotAccount(currentProfile === gatewayProfile && (!continued || ownsCopilotTurn()));
         abort.signal.throwIfAborted();
         batch.claim?.();
         releaseInput();
@@ -922,9 +919,7 @@ export function createAntigravityHandler({
           };
         }
       }
-      if ((batchScope || inspection) && gatewayProfile !== verifiedProfile || toolHistory && !ownsCopilotTurn()) {
-        throw httpError("The Copilot account changed during Antigravity continuation", 409);
-      }
+      assertCopilotAccount(!((batchScope || inspection) && gatewayProfile !== verifiedProfile) && (!toolHistory || ownsCopilotTurn()));
       if (body.requestType === "agent" && (!gateway || hasConversation)) {
         state.commitBinding = prepareConversationBinding(body.model === target.id ? body : { ...body, model: target.id }, "github", profile, startedAt);
       }
@@ -942,15 +937,11 @@ export function createAntigravityHandler({
         }
         if (!continued?.finish) return serial ? startToolBatch(calls, opaque) : undefined;
         abort.signal.throwIfAborted();
-        if (sourceProfile?.("github") !== gatewayProfile || !ownsCopilotTurn()) {
-          throw httpError("The Copilot account changed during Antigravity continuation", 409);
-        }
+        assertCopilotContinuationOwner();
         return continued.finish(calls, opaque, serial ? (db, id, issued, reasoning) => startToolBatch(issued, reasoning, db, id) : undefined);
       };
       const savePendingCheckpoint = () => {
-        if (sourceProfile?.("github") !== gatewayProfile || !ownsCopilotTurn()) {
-          throw httpError("The Copilot account changed during Antigravity continuation", 409);
-        }
+        assertCopilotContinuationOwner();
         return inspection.saveCheckpoint(checkpoint.pending);
       };
       const saveChatCheckpoint = completion => {
@@ -997,11 +988,9 @@ export function createAntigravityHandler({
         ...(compacting ? {} : { onBodySent: releaseInput }),
         onUpstreamStart: () => bindAndDispatch("github", profile, () => {
           abort.signal.throwIfAborted();
-          if (verifiedProfile && sourceProfile && sourceProfile("github") !== verifiedProfile || inspection && !ownsCopilotTurn()) {
-            throw httpError("The Copilot account changed during Antigravity continuation", 409);
-          }
+          assertCopilotAccount(!(verifiedProfile && sourceProfile && sourceProfile("github") !== verifiedProfile) && (!inspection || ownsCopilotTurn()));
           if (continued?.begin && !dispatchStarted) {
-            if (!ownsCopilotTurn()) throw httpError("The Copilot account changed during Antigravity continuation", 409);
+            assertCopilotAccount(ownsCopilotTurn());
             if (continued.begin(converted.chat, claim, { atDispatch: true, requestId: currentRequestContext()?.requestId })) {
               counts.gateway_tool_idless_batches++;
             }
@@ -1015,7 +1004,7 @@ export function createAntigravityHandler({
       };
       state.phase = "upstream";
       abort.signal.throwIfAborted();
-      if (continued?.begin && !ownsCopilotTurn()) throw httpError("The Copilot account changed during Antigravity continuation", 409);
+      assertCopilotAccount(!continued?.begin || ownsCopilotTurn());
       if (reconnectKey && !handoff.start(gateway.launch, reconnectKey, { ...reconnectIdentity, turn: continued?.turn })) {
         throw antigravityReconnectBusy(
           reconnect.find(gateway.launch, reconnectKey)?.requestId
@@ -1063,7 +1052,7 @@ export function createAntigravityHandler({
       }
       if (handoffAtHeaders && (sourceProfile?.("github") !== gatewayProfile || !ownsCopilotTurn())) {
         await cancelSourceResponse(upstream).catch(() => {});
-        throw httpError("The Copilot account changed during Antigravity continuation", 409);
+        throw copilotAccountChangedError();
       }
       if (reconnectKey && stream && upstream.ok) {
         try {

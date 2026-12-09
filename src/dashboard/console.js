@@ -376,21 +376,26 @@
   if (!preferences) el("nightly-update").addEventListener("change", () => void change({ action: "nightly_update", enabled: el("nightly-update").checked }, el("nightly-update")));
   el("save-review").addEventListener("click", () => void change({ action: "provider", operation: "auto-review", provider: el("source-provider").value,
     model: el("source-review").value, auto_review_effort: el("source-review-effort").value || null }, el("save-review")));
-  // Only the small in-memory status snapshot is read at this cadence. Catalogs
-  // and retained usage keep their existing on-demand, bounded refresh policy.
+  // While live SSE is connected, suppress 2s status polling and keep the 16s
+  // periodic metadata sync; resume 2s fallback immediately if SSE disconnects.
   function schedule() {
     clearTimeout(timer);if (stopped || document.visibilityState !== "visible" || !dashboardRefresh.automatic) return;
+    const live = typeof liveActivity !== "undefined" && Boolean(liveActivity?.current);
     timer = setTimeout(async () => {
       if (document.visibilityState === "visible" && dashboardRefresh.automatic) {
         await refreshStatus();
-        if (++ticks % 8 === 0) {
+        if (live || ++ticks % 8 === 0) {
           await dashboardRefresh.refresh("auth", { force: true });
           if (settingsViews.includes(current)) await loadSettings();
         }
       }
       schedule();
-    }, 2000);
+    }, live ? 16000 : 2000);
   }
+  window.addEventListener("ccdx:live-state", event => {
+    if (!event.detail?.live && !stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();
+    schedule();
+  });
   window.addEventListener("hashchange", navigate);
   document.addEventListener("visibilitychange", () => {
     if (!stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();

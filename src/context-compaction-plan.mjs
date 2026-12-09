@@ -117,8 +117,11 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
           output.push(previous.role === "user"
             ? { role: "model", parts: [{ text: "[Earlier assistant response compressed in the summary above.]" }] }
             : { role: "user", parts: [{ text: "[Conversation continued]" }] });
-        } else if (protocol === "messages" && previous === summaryItem && previous?.role === "assistant" && item?.role === "assistant") {
-          output.push({ role: "user", content: "[Conversation continued]" });
+        } else if (protocol === "messages" && previous?.role && item?.role && previous.role === item.role
+          && (previous.role === "user" || previous.role === "assistant")) {
+          output.push(previous.role === "user"
+            ? { role: "assistant", content: "[Earlier assistant response compressed in the summary above.]" }
+            : { role: "user", content: "[Conversation continued]" });
         }
         output.push(item);
       };

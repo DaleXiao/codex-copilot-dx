@@ -139,10 +139,16 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
       else await spawnDetachedWindowsApp(app.target, spawnApp);
     } else if (!handled) opened = false;
     if (!opened) return { status: "open_failed", app: states[id] };
-    if (id === "antigravity") antigravityLaunch = launched;
+    if (id === "antigravity") setAntigravityLaunch(launched);
     evidence.clear(id);starting.set(id, now() + 10000);states[id] = { ...states[id], inspection: ++inspection, status: "starting", connection: "pending", needs_reload: false,
       ...(launched ? { launch_mode: launched.mode } : {}) };
     return { status: "opened", app: states[id], ...(launched ? { mode: launched.mode } : {}) };
+  }
+  function setAntigravityLaunch(next) {
+    if (antigravityLaunch?.gateway && antigravityLaunch !== next) {
+      try { antigravityLaunch.gateway.close?.(); } catch { /* Best-effort cleanup of superseded gateway. */ }
+    }
+    antigravityLaunch = next;
   }
   async function startVerifiedGateway(verified,prepare) {
     const gateway=await prepare(verified);
@@ -195,11 +201,11 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
           if(plan.status!=="prepared")return {status:plan.status};
           if(platform==="win32")await launchWindowsGemini(plan);
           else await exec(plan.command,plan.args,{encoding:"utf8",timeout:5000,maxBuffer:4096});
-          antigravityLaunch={app:verified.app,mode:"google"};
+          setAntigravityLaunch({app:verified.app,mode:"google"});
           return {status:"opened",mode:"google"};
         }
         if(verified.wsl)return {status:"route_conflict"};
-        antigravityLaunch=await startVerifiedGateway(verified,prepareGateway);
+        setAntigravityLaunch(await startVerifiedGateway(verified,prepareGateway));
         return {status:"opened",mode:antigravityLaunch.mode};
       });
     },

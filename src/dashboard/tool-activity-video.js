@@ -15,10 +15,11 @@
 
   function makeCompositor(onLost, onRestored) {
     const canvas = document.createElement("canvas");
-    const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false });
+    const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, preserveDrawingBuffer: true });
     if (!gl) return null;
-    let active = false;
+    let active = false, lastFrameTime = -1;
     function setup() {
+      lastFrameTime = -1;
       const program = gl.createProgram();
       const shaders = [
         [gl.VERTEX_SHADER, `
@@ -76,28 +77,39 @@
       if (video.videoWidth !== packedWidth || video.videoHeight !== crop.height) return null;
       const w = Math.min(crop.width, Math.max(1, Math.round(width)));
       const h = Math.min(crop.height, Math.max(1, Math.round(height)));
+      let resized = false;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
         gl.viewport(0, 0, w, h);
+        resized = true;
       }
+      const frameTime = Number.isFinite(video.currentTime) ? video.currentTime : -1;
+      if (!resized && frameTime >= 0 && frameTime === lastFrameTime) return canvas;
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      lastFrameTime = frameTime;
       return canvas;
     };
   }
 
   globalThis[pitStop ? "ccdxToolPitStop" : "ccdxToolRobot"] = (context, ready) => {
-    let poster, clip, compose, loading = false, moving = false;
+    let poster, posterLoading = false, clip, objectUrl = null, compose, loading = false, moving = false;
     const video = document.createElement("video");
     video.muted = true;
     video.playsInline = true;
     video.loop = true;
     video.addEventListener("loadeddata", ready);
-    void asset("webp").then(blob => createImageBitmap(blob)).then(image => {
-      poster = image;
-      ready();
-    }).catch(() => {});
+    function loadPoster() {
+      if (poster || posterLoading) return;
+      posterLoading = true;
+      void asset("webp").then(blob => createImageBitmap(blob)).then(image => {
+        poster = image;
+        posterLoading = false;
+        ready();
+      }).catch(() => { posterLoading = false; });
+    }
+    loadPoster();
 
     const draw = (_style, { time, width, height, dpr }) => {
       const scale = Math.min(width / sceneWidth, height / sceneHeight);
@@ -117,14 +129,26 @@
 
     function play() {
       if (!moving || !clip || !compose) return;
-      if (!video.src) video.src = URL.createObjectURL(clip);
+      if (!video.src) {
+        objectUrl = URL.createObjectURL(clip);
+        video.src = objectUrl;
+      }
       void video.play().catch(() => {});
     }
+    globalThis.addEventListener?.("pagehide", () => {
+      video.pause();
+      if (objectUrl) {
+        video.src = "";
+        URL.revokeObjectURL?.(objectUrl);
+        objectUrl = null;
+      }
+    });
     const ensureCompositor = () => (compose ||= makeCompositor(() => { video.pause(); }, () => { play();ready(); }));
     draw.setPlaying = value => {
       if (moving === value) return;
       moving = value;
       if (!moving) { video.pause();return; }
+      if (!poster) loadPoster();
       if (!ensureCompositor()) return;
       if (clip) { play();return; }
       if (loading) return;

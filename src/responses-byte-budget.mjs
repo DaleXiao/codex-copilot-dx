@@ -1,7 +1,10 @@
 import {
+  applyResponsesImageDrops,
+  collectDuplicateImageRefIndexes,
+  collectResponsesImageContainers,
+  imageOmissionMarkerPart,
   isResponsesToolOutputItem,
   readResponsesImagePart,
-  readResponsesToolOutputParts,
 } from "./responses-content.mjs";
 import { measureRequestStage } from "./stream-performance.mjs";
 
@@ -16,103 +19,24 @@ function bodyPayload(reqBody, assertActive) {
   });
 }
 
-function inlineImageIdentity(part) {
+function matchInlineImage(part) {
   const identity = readResponsesImagePart(part)?.identity;
-  return identity ? { kind: "inline:data", value: identity } : null;
-}
-
-function imageMarkerPart(record) {
-  if (record.kind === "message") {
-    return {
-      type: record.role === "assistant" ? "output_text" : "input_text",
-      text: IMAGE_OMISSION_TEXT,
-    };
-  }
-  return { type: record.usesAnthropicParts ? "text" : "input_text", text: IMAGE_OMISSION_TEXT };
+  return identity ? { identity: { kind: "inline:data", value: identity } } : null;
 }
 
 function collectResponseImages(inputItems, currentInputStart, assertActive) {
-  const records = [];
-  const refs = [];
-  const addContainer = (parts, options) => {
-    if (!Array.isArray(parts)) return;
-    const record = {
-      parts,
-      kind: options.kind,
-      role: options.role,
-      commit: options.commit,
-      stringified: options.stringified,
-      originalOutput: options.originalOutput,
-      usesAnthropicParts: false,
-    };
-    const before = refs.length;
-    for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
-      if ((partIndex & 63) === 0) assertActive?.();
-      const identity = inlineImageIdentity(parts[partIndex]);
-      if (!identity) continue;
-      if (parts[partIndex].type === "image") record.usesAnthropicParts = true;
-      refs.push({
-        record,
-        partIndex,
-        historical: options.historical,
-        identity,
-      });
-    }
-    if (refs.length > before) records.push(record);
-  };
-
-  const historyBoundary = Math.min(Math.max(0, currentInputStart), inputItems.length);
-  for (let itemIndex = 0; itemIndex < inputItems.length; itemIndex += 1) {
-    if ((itemIndex & 63) === 0) assertActive?.();
-    const item = inputItems[itemIndex];
-    if (!item || typeof item !== "object") continue;
-    const historical = itemIndex < historyBoundary;
-    const identity = inlineImageIdentity(item);
-    if (identity) {
-      const record = {
-        parts: inputItems,
-        partIndex: itemIndex,
-        kind: "top-level",
-        role: "user",
-        commit: null,
-        usesAnthropicParts: false,
-      };
-      refs.push({ record, partIndex: itemIndex, historical, identity });
-      records.push(record);
-    }
-    if (item.type === "message") {
-      addContainer(item.content, { kind: "message", role: item.role, historical });
-      continue;
-    }
-    const toolOutput = readResponsesToolOutputParts(item);
-    if (toolOutput) {
-      addContainer(toolOutput.parts, {
-        kind: "tool-output",
-        commit: toolOutput.commit,
-        historical,
-        stringified: typeof item.output === "string",
-        originalOutput: item.output,
-      });
-    }
-  }
-  return { records, refs };
+  return collectResponsesImageContainers(inputItems, {
+    assertActive,
+    currentInputStart,
+    matchPart: matchInlineImage,
+  });
 }
 
 function orderedHistoricalImageCandidates(refs, assertActive) {
-  const seenByKind = new Map();
-  const duplicates = [];
-  for (let index = refs.length - 1; index >= 0; index -= 1) {
-    if ((index & 63) === 0) assertActive?.();
-    const { kind, value } = refs[index].identity;
-    let seen = seenByKind.get(kind);
-    if (!seen) {
-      seen = new Set();
-      seenByKind.set(kind, seen);
-    }
-    if (seen.has(value) && refs[index].historical) duplicates.push(index);
-    else seen.add(value);
-  }
-  duplicates.sort((left, right) => left - right);
+  const duplicates = collectDuplicateImageRefIndexes(refs, {
+    assertActive,
+    includeRef: (ref) => ref.historical,
+  });
   const duplicateSet = new Set(duplicates);
   const remaining = refs.map((_, index) => index)
     .filter((index) => refs[index].historical && !duplicateSet.has(index));
@@ -158,7 +82,7 @@ function createRecordDropState(record, assertActive) {
       ? Buffer.byteLength(JSON.stringify(record.originalOutput))
       : compactBytes,
     elementBytes,
-    markerElementBytes: serializedPartBytes(imageMarkerPart(record), record.stringified),
+    markerElementBytes: serializedPartBytes(imageOmissionMarkerPart(record, IMAGE_OMISSION_TEXT), record.stringified),
     remainingCount,
     remainingElementBytes,
   };
@@ -204,40 +128,11 @@ function selectImageDrops(refs, bodyBytes, targetBytes, maxHistoricalImages = Nu
 }
 
 function applyImageDrops(records, refs, selected, assertActive) {
-  const byRecord = new Map();
-  let selectedIndex = 0;
-  for (const index of selected) {
-    if ((selectedIndex & 63) === 0) assertActive?.();
-    selectedIndex += 1;
-    const ref = refs[index];
-    let indexes = byRecord.get(ref.record);
-    if (!indexes) {
-      indexes = new Set();
-      byRecord.set(ref.record, indexes);
-    }
-    indexes.add(ref.partIndex);
-  }
-
-  for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
-    if ((recordIndex & 63) === 0) assertActive?.();
-    const record = records[recordIndex];
-    const indexes = byRecord.get(record);
-    if (!indexes) continue;
-    if (record.kind === "top-level") {
-      for (const index of indexes) {
-        record.parts[index] = {
-          type: "message",
-          role: "user",
-          content: [{ type: "input_text", text: IMAGE_OMISSION_TEXT }],
-        };
-      }
-      continue;
-    }
-    const kept = record.parts.filter((_, index) => !indexes.has(index));
-    if (!kept.length) kept.push(imageMarkerPart(record));
-    record.parts.splice(0, record.parts.length, ...kept);
-    record.commit?.();
-  }
+  applyResponsesImageDrops(records, refs, selected, {
+    assertActive,
+    markerText: IMAGE_OMISSION_TEXT,
+    replaceTopLevel: true,
+  });
 }
 
 function omitHistoricalToolOutputs(inputItems, currentInputStart, bodyBytes, targetBytes, assertActive) {
@@ -337,11 +232,15 @@ export function trimResponsesHistoricalImages(reqBody, {
     : Number.POSITIVE_INFINITY;
   const inputItems = Array.isArray(reqBody?.input) ? reqBody.input : [];
   let imagesOmitted = 0;
+  let lastHistoricalImages = 0;
+  let lastCurrentImages = 0;
 
   while (true) {
     assertActive?.();
     const { records, refs } = collectResponseImages(inputItems, currentInputStart, assertActive);
     const historicalImages = refs.reduce((count, ref) => count + (ref.historical ? 1 : 0), 0);
+    lastHistoricalImages = historicalImages;
+    lastCurrentImages = refs.length - historicalImages;
     if (bodyBytes <= byteLimit && historicalImages <= imageLimit) break;
     if (!historicalImages) break;
     const { selected } = selectImageDrops(refs, bodyBytes, byteLimit, imageLimit, assertActive);
@@ -351,17 +250,16 @@ export function trimResponsesHistoricalImages(reqBody, {
     ({ bodyText, bodyBytes } = bodyPayload(reqBody, assertActive));
   }
 
-  const stats = responsesHistoricalImageStats(inputItems, currentInputStart, { assertActive });
   return {
     bodyText,
     bodyBytes,
     targetBytes: byteLimit,
     maxHistoricalImages: imageLimit,
-    historicalImages: stats.historicalImages,
-    currentImages: stats.currentImages,
+    historicalImages: lastHistoricalImages,
+    currentImages: lastCurrentImages,
     imagesOmitted,
     overBudget: bodyBytes > byteLimit,
-    overImageBudget: stats.historicalImages > imageLimit,
+    overImageBudget: lastHistoricalImages > imageLimit,
     adapted: imagesOmitted > 0,
   };
 }

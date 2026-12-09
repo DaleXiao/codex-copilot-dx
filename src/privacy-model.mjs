@@ -15,7 +15,7 @@ export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx_data", bytes: 37124608, sha256: "0ba34216ceead01e0ae2dfd8e46d52b67e7aee80b04f722d9b758613a91c0067" },
   { name: "tokenizer.json", bytes: 1502881, sha256: "0cf3b235ef125658015a6c8026a5fe6f28088bf825101a990ec18a10200feef4" },
 ]);
-export const PRIVACY_DOWNLOAD_BYTES = PRIVACY_MODEL_FILES.reduce((n, file) => n + file.bytes, 0);
+const PRIVACY_DOWNLOAD_BYTES = PRIVACY_MODEL_FILES.reduce((n, file) => n + file.bytes, 0);
 export function privacyFailure(code, phase = "check", extra = {}) {
   const message = phase === "response" ? "Local privacy response restoration failed. The response was stopped; review Settings."
     : phase === "waiting" ? "Local privacy detection is still running. Nothing was sent; retry shortly to reuse its results."
@@ -32,6 +32,21 @@ export function privacyFailure(code, phase = "check", extra = {}) {
     jsonBody: { error: { type: "api_error", code: `ccdx_privacy_${code}`, message } } });
 }
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+async function digestFile(filePath) {
+  const hash = createHash("sha256");
+  const handle = await fs.open(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
 export function privacyPaths({ home = os.homedir(), env = process.env, platform = process.platform, arch = process.arch } = {}) {
   const root = path.join(env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache")), "codex-copilot-dx", "privacy");
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
@@ -93,13 +108,29 @@ export function createPrivacyModel(options = {}) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
     result.push([paths.legacyRunner, paths.legacyReceipt, "1.3.6"]);return result;
   }
+  async function pruneSupersededComponents() {
+    let entries;
+    try { entries = await fs.readdir(paths.components, { withFileTypes: true }); }
+    catch { return; }
+    const older = entries
+      .filter(entry => (entry.isDirectory() || entry.isSymbolicLink()) && stableVersion(entry.name) === entry.name && compareVersions(entry.name, paths.release) < 0)
+      .map(entry => entry.name)
+      .sort((a, b) => compareVersions(b, a));
+    const keep = new Set([paths.release]);
+    if (componentRelease) keep.add(componentRelease);
+    if (older.length) keep.add(older[0]);
+    for (const version of older) {
+      if (keep.has(version)) continue;
+      await fs.rm(path.join(paths.components, version), { recursive: true, force: true }).catch(() => {});
+    }
+  }
   async function verifiedComponent(current = false) {
     try {
-      for (const file of modelFiles) if (digest(await fs.readFile(path.join(paths.model, file.name))) !== file.sha256) return false;
+      for (const file of modelFiles) if (await digestFile(path.join(paths.model, file.name)) !== file.sha256) return false;
       for (const [runner, receiptFile, release] of candidates(current)) {
         try {
           const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
-          if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || digest(await fs.readFile(runner)) !== receipt.sha256) continue;
+          if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || await digestFile(runner) !== receipt.sha256) continue;
           const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
           if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) continue;
           return { runner, release };
@@ -135,7 +166,7 @@ export function createPrivacyModel(options = {}) {
         model_revision: PRIVACY_MODEL_REVISION, sha256: expected }) + "\n", { mode: 0o600 });
       for (const file of modelFiles) {
         const target = path.join(paths.model, file.name);
-        try { if (digest(await fs.readFile(target)) === file.sha256) { report({ downloaded_bytes: state.downloaded_bytes + file.bytes });continue; } } catch {}
+        try { if (await digestFile(target) === file.sha256) { report({ downloaded_bytes: state.downloaded_bytes + file.bytes });continue; } } catch {}
         const response = await fetchImpl(`https://huggingface.co/QuantumNous/astrlink-guard/resolve/${PRIVACY_MODEL_REVISION}/int8/${file.name}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]), redirect: "follow" });
         const host = response.url && new URL(response.url);
         if (!response.ok || host && (host.protocol !== "https:" || !/^(?:huggingface\.co|[a-z0-9.-]+\.(?:huggingface\.co|hf\.co))$/.test(host.hostname))) { await response.body?.cancel();throw privacyFailure("download_unavailable"); }
@@ -151,6 +182,7 @@ export function createPrivacyModel(options = {}) {
         } finally { await output.close().catch(() => {});await fs.rm(temp, { force: true }); }
       }
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
+      await pruneSupersededComponents();
       report({ state: background ? "staged" : "installed", error: null });
     })().catch(error => { if (signal.aborted || stopped) { report({ state: background ? null : "not_downloaded", error: null });throw privacyFailure("cancelled"); }report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });throw privacyFailure("download_unavailable"); })
       .finally(() => { install = null;downloadAbort = null; });
@@ -218,7 +250,7 @@ export function createPrivacyModel(options = {}) {
           const part = line.slice(0, end);line = line.slice(end + 1);
           try {
             const value = JSON.parse(part);
-            if (value.ready === true) { clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease !== paths.release && !upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
+            if (value.ready === true) { clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
             else if (jobs.has(value.id)) {
               const job = jobs.get(value.id);
               if (value.phase === "plan") {

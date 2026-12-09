@@ -101,7 +101,9 @@ export async function readBoundedResponseBuffer(response, {
     while (true) {
       const { done, value } = await readResponseChunk(reader, signal);
       if (done) break;
-      const chunk = Buffer.from(value);
+      const chunk = Buffer.isBuffer(value) ? value
+        : ArrayBuffer.isView(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          : Buffer.from(value);
       if (!total && chunk.length) onFirstChunk?.();
       total += chunk.length;
       if (total > limit) {

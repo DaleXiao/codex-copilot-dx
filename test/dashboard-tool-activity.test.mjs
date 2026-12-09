@@ -228,3 +228,98 @@ test("hidden, offscreen and reduced motion pause every style without changing it
     assert.equal(f.el("tool-state").textContent, "tool_processing:1");
   }
 });
+
+test("video compositor skips redundant texSubImage2D on unchanged video frame time and retries failed poster", async () => {
+  const requests = [], painted = [], poster = { width: 1120, height: 880 };
+  let posterAttempts = 0, uploads = 0, draws = 0, revoked = [];
+  const listeners = new Map();
+  const video = { readyState: 2, videoWidth: 1680, videoHeight: 880, currentTime: 1.25, addEventListener() {}, play() { return Promise.resolve(); }, pause() {} };
+  const gl = {
+    getProgramParameter: () => true, isContextLost: () => false,
+    texSubImage2D() { uploads++; }, drawArrays() { draws++; },
+  };
+  for (const method of ["createProgram", "createShader", "shaderSource", "compileShader", "attachShader", "deleteShader", "linkProgram", "useProgram",
+    "bindBuffer", "createBuffer", "bufferData", "getAttribLocation", "enableVertexAttribArray", "vertexAttribPointer", "bindTexture", "createTexture",
+    "texParameteri", "viewport", "texImage2D"]) gl[method] = () => {};
+  const surface = { getContext: () => gl };
+  class BlobURL extends URL {
+    static createObjectURL() { return "blob:fixture-video"; }
+    static revokeObjectURL(url) { revoked.push(url); }
+  }
+  const context = {
+    document: { currentScript: { src: "http://127.0.0.1/tool-activity-robot.js?v=fixture" }, createElement: tag => tag === "video" ? video : surface },
+    URL: BlobURL, createImageBitmap: async () => poster,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    fetch(url) {
+      requests.push(url.href);
+      if (url.pathname.endsWith(".webp") && ++posterAttempts === 1) return Promise.reject(new Error("transient poster error"));
+      return Promise.resolve({ ok: true, blob: async () => ({}) });
+    },
+  };
+  runInNewContext(videoScript, context);
+  const draw = context.ccdxToolRobot({ setTransform() {}, drawImage(frame) { painted.push(frame); } }, () => {});
+  await new Promise(setImmediate);
+  assert.equal(posterAttempts, 1);
+  draw.setPlaying(true);
+  await new Promise(setImmediate);
+  assert.equal(posterAttempts, 2);
+  draw("robot", { time: 1, width: 576, height: 360, dpr: 2 });
+  draw("robot", { time: 1.03, width: 576, height: 360, dpr: 2 });
+  assert.equal(uploads, 1);
+  assert.equal(draws, 1);
+  video.currentTime = 1.5;
+  draw("robot", { time: 1.25, width: 576, height: 360, dpr: 2 });
+  assert.equal(uploads, 2);
+  assert.equal(draws, 2);
+  listeners.get("pagehide")();
+  assert.deepEqual(revoked, ["blob:fixture-video"]);
+  assert.equal(video.src, "");
+});
+
+test("renderer script load failure clears pending slot so reselecting retries", () => {
+  const f = fixture("production", { deferLoad: true });
+  f.api.update(data([request()]), { live: true });
+  f.style("arm");
+  assert.equal(f.downloads.length, 2);
+  f.downloads[1].listeners.get("error")();
+  f.style("production");
+  f.style("arm");
+  assert.equal(f.downloads.length, 3);
+  assert.equal(f.downloads[2].src, "http://127.0.0.1/tool-activity-arm.js?v=fixture");
+});
+
+test("procedural activity renderers share ccdxToolGfx and draw every style without errors", () => {
+  const noop = () => {};
+  const makeCanvas = () => {
+    const canvas = { width: 320, height: 220 };
+    const ctx = {
+      canvas,
+      setTransform: noop, clearRect: noop, save: noop, restore: noop, translate: noop, scale: noop, transform: noop, rotate: noop,
+      beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, arc: noop, ellipse: noop, quadraticCurveTo: noop, bezierCurveTo: noop,
+      fill: noop, stroke: noop, fillRect: noop, strokeRect: noop, drawImage: noop, fillText: noop, setLineDash: noop, clip: noop, rect: noop,
+      getImageData: () => ({ data: new Uint8ClampedArray([100, 120, 140, 255]) }),
+    };
+    canvas.getContext = kind => kind === "2d" ? ctx : null;
+    return canvas;
+  };
+  class Path2D { arc = noop; moveTo = noop; lineTo = noop; closePath = noop; rect = noop; ellipse = noop; addPath = noop; quadraticCurveTo = noop; bezierCurveTo = noop; }
+  let createdCanvases = 0;
+  const sandbox = {
+    document: { getElementById: () => null, createElement: () => { createdCanvases++;return makeCanvas(); } },
+    Path2D, URL, performance: { now: () => 0 },
+  };
+  sandbox.globalThis = sandbox;
+  runInNewContext(script, sandbox);
+  assert.equal(createdCanvases, 0);
+  for (const [file, fn, styles] of [
+    ["../src/dashboard/tool-activity-machines.js", "ccdxToolMachines", ["production", "clock", "assembly", "sorter", "gantry", "rotary"]],
+    ["../src/dashboard/tool-activity-arm.js", "ccdxToolArm", ["arm"]],
+    ["../src/dashboard/tool-activity-warehouse.js", "ccdxToolWarehouse", ["warehouse"]],
+    ["../src/dashboard/tool-activity-loader.js", "ccdxToolLoader", ["loader"]],
+  ]) {
+    runInNewContext(readFileSync(new URL(file, import.meta.url), "utf8"), sandbox);
+    const draw = sandbox[fn](makeCanvas().getContext("2d"));
+    for (const style of styles) draw(style, { time: 1.5, width: 320, height: 220, dpr: 1, ink: "#224466", surface: "#ffffff" });
+  }
+  assert.ok(sandbox.ccdxToolGfx);
+});

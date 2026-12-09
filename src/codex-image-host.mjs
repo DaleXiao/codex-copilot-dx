@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -318,7 +319,7 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
   let inputPump = Promise.resolve(), outputPump = Promise.resolve();
   if (!stdio) { input.pipe(child.stdin);child.stdout.pipe(output, { end: false }); }
   else {
-    bridge = createImageHostBridge({ baseUrl, codexHome: path.resolve(env.CODEX_HOME || path.join(env.HOME || process.env.HOME, ".codex")), sendToCodex: write, onEvent: report });
+    bridge = createImageHostBridge({ baseUrl, codexHome: path.resolve(env.CODEX_HOME || path.join(env.HOME || process.env.HOME || os.homedir(), ".codex")), sendToCodex: write, onEvent: report });
     inputPump = pumpLines(input, (raw, wire) => {
       let message;try { message = JSON.parse(raw); } catch { return destination.write(wire); }
       const forward = next => next === message ? destination.write(wire) : write(next);

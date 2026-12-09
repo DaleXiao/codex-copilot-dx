@@ -118,7 +118,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   }
   async function sendRequest(url, body, options, api, { key, stream, requestModel, headers, serialized }) {
     const cooldown = body && !options.countTokens ? cooldowns[api] : null;
-    const recovery = cooldown?.enter();let observed = false;
+    const recovery = cooldown?.enter();let observed = false, retryRequest = null;
     try {
       let prepared;
       try { prepared = !closed && network && (network.healthy?.() ?? true) ? network : await getNetwork(options.signal); }
@@ -165,41 +165,38 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           if (retained && reason?.diagnostic_message) context?.onHttpError?.({ diagnostic_message: reason.diagnostic_message });
         }
         if (adapted && reason?.code === "ccdx_missing_call_id") {
-          const recovered = await request(url, adapted, { ...options, bodyText: undefined, compatibilityRetried: true }, api);
-          if (recovered.ok) Object.defineProperty(recovered, CALL_LESS_TOOL_RETRIED, { value: true });
-          return recovered;
-        }
-        if (schemaCandidate && reason?.code === "ccdx_tool_schema_root_unsupported") {
+          retryRequest = { body: adapted, marker: CALL_LESS_TOOL_RETRIED, value: true };
+        } else if (schemaCandidate && reason?.code === "ccdx_tool_schema_root_unsupported") {
           const compatibility = await adaptMessagesToolSchemas(body, { maxBytes: loadRuntimeConfig(env).maxSseBufferBytes });
           options.signal?.throwIfAborted();
           if (compatibility) {
-            const recovered = await request(url, compatibility.body, { ...options, bodyText: undefined, compatibilityRetried: true }, api);
-            if (recovered.ok) Object.defineProperty(recovered, MESSAGES_TOOL_GUARD, { value: compatibility.guard });
-            return recovered;
+            retryRequest = { body: compatibility.body, marker: MESSAGES_TOOL_GUARD, value: compatibility.guard };
           }
         }
-        if (adapted || schemaCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }
-        const code = `ccdx_api_http_${result.status}`;
-        const messagesRateLimit = api === "messages" && result.status === 429;
-        const safeHeaders = { "Content-Type": "application/json" };
-        const retry = messagesRateLimit ? upstreamRetryAfter(result.headers) : result.headers.get("retry-after");
-        for (const name of ["x-request-id", "x-correlation-id", "request-id"]) {
-          const value = result.headers.get(name);
-          if (value && /^[a-z\d_.:-]{1,80}$/i.test(value) && redactDiagnosticText(value) === value) { safeHeaders["X-Request-Id"] = value;break; }
+        if (!retryRequest) {
+          if (adapted || schemaCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }
+          const code = `ccdx_api_http_${result.status}`;
+          const messagesRateLimit = api === "messages" && result.status === 429;
+          const safeHeaders = { "Content-Type": "application/json" };
+          const retry = messagesRateLimit ? upstreamRetryAfter(result.headers) : result.headers.get("retry-after");
+          for (const name of ["x-request-id", "x-correlation-id", "request-id"]) {
+            const value = result.headers.get(name);
+            if (value && /^[a-z\d_.:-]{1,80}$/i.test(value) && redactDiagnosticText(value) === value) { safeHeaders["X-Request-Id"] = value;break; }
+          }
+          if (/^\d{1,8}$/.test(retry || "")) safeHeaders["Retry-After"] = retry;
+          else if (retry && Number.isFinite(Date.parse(retry))) safeHeaders["Retry-After"] = new Date(retry).toUTCString();
+          const requestId=currentRequestContext()?.requestId;
+          const contextOverflow = api === "messages" && ["context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
+          const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(requestModel||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
+          const errorType = messagesRateLimit ? "rate_limit_error"
+            : api === "messages" && ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code) ? "invalid_request_error" : "api_error";
+          const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,
+            ...(reason ? { upstream_code: reason.code, ...(reason.parameter ? { param: reason.parameter } : {}), ...(reason.maximum ? { maximum: reason.maximum } : {}) } : {}) } }), { status: result.status, headers: safeHeaders });
+          if (sourceLimit) Object.defineProperty(failure, SOURCE_LIMIT_EVIDENCE, { value: sourceLimit });
+          return failure;
         }
-        if (/^\d{1,8}$/.test(retry || "")) safeHeaders["Retry-After"] = retry;
-        else if (retry && Number.isFinite(Date.parse(retry))) safeHeaders["Retry-After"] = new Date(retry).toUTCString();
-        const requestId=currentRequestContext()?.requestId;
-        const contextOverflow = api === "messages" && ["context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
-        const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(requestModel||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
-        const errorType = messagesRateLimit ? "rate_limit_error"
-          : api === "messages" && ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code) ? "invalid_request_error" : "api_error";
-        const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,
-          ...(reason ? { upstream_code: reason.code, ...(reason.parameter ? { param: reason.parameter } : {}), ...(reason.maximum ? { maximum: reason.maximum } : {}) } : {}) } }), { status: result.status, headers: safeHeaders });
-        if (sourceLimit) Object.defineProperty(failure, SOURCE_LIMIT_EVIDENCE, { value: sourceLimit });
-        return failure;
       }
-      return result;
+      if (!retryRequest) return result;
     } catch (error) {
       const localAdmission = error.sourceQueue || error.origin === "source_admission";
       if (!observed) cooldown?.complete(recovery, localAdmission ? false : confirmedNetworkFailure(error), options.signal?.aborted === true || localAdmission);
@@ -212,6 +209,9 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       if (api === "gemini" && upstreamProvenNotSent(error)) proveUpstreamNotSent(failure);
       throw failure;
     }
+    const recovered = await request(url, retryRequest.body, { ...options, bodyText: undefined, compatibilityRetried: true }, api);
+    if (recovered.ok) Object.defineProperty(recovered, retryRequest.marker, { value: retryRequest.value });
+    return recovered;
   }
   async function discoverGemini({ signal }) {
     const models = new Map(), cursors = new Set(), checked_at = new Date().toISOString();

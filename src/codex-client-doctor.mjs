@@ -55,7 +55,7 @@ export async function inspectCodexClient({
     } catch { /* Cache contents are optional and never repaired by this read-only check. */ }
     try {
       // comm contains executable names, never command-line arguments or environments.
-      const { stdout } = await execFileFn("ps", ["-axo", "pid=,comm="], { timeout: 1500, maxBuffer: 256 * 1024, encoding: "utf8" });
+      const { stdout } = await execFileFn("ps", ["-axo", "pid=,comm="], { timeout: 1500, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
       const apps = parseRunningCodexApps(stdout);
       for (const app of apps) checks.push({ kind: "info", message: `Running ${app.name}: PID ${app.pids.join(", ")}; fully quit with Command-Q before reopening (closing the window may keep it running)` });
       if (!apps.length) checks.push({ kind: "info", message: "No running Codex/ChatGPT App process observed" });

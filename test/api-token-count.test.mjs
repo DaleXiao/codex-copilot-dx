@@ -123,3 +123,14 @@ test('large admitted counts also wait for a cold capability without sharing unre
  const inputs=[1,2,3].map(i=>counter.count({...body,messages:[{role:'user',content:'x'.repeat(2*1024*1024)+i}]}));
  assert.ok((await Promise.all(inputs)).every(x=>x.status===404));assert.equal(calls,1);
 });
+
+test('count responses strip stale content-encoding and content-length headers after decoding',async()=>{
+ const counter=createApiTokenCounter({request:async()=>new Response('{"input_tokens":7}',{
+  status:200,
+  headers:{'content-type':'application/json','content-encoding':'gzip','content-length':'999'},
+ })});
+ const response=await counter.count(body);
+ assert.equal(response.headers.get('content-encoding'),null);
+ assert.equal(response.headers.get('content-length'),null);
+ assert.deepEqual(await response.json(),{input_tokens:7});
+});

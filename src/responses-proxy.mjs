@@ -2,10 +2,13 @@ import { markToolActivity } from "./stream-performance.mjs";
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader } from "./source-response.mjs";
 import { responses as copilotResponses } from "./copilot.mjs";
 import {
+  abortErrorStatusCode,
+  isAbortLikeError,
   logRequestFailure,
   MAX_UPSTREAM_ERROR_BODY_BYTES,
   MAX_UPSTREAM_RESPONSES_SUCCESS_BODY_BYTES,
   readBoundedResponseText,
+  sendJsonError,
   sendUpstreamError,
   writeOrDrain,
 } from "./http-transport.mjs";
@@ -315,16 +318,29 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       if (!res.writableEnded) res.end();
       return { successful: Boolean(streamState.completed), compacted: false };
     } catch (error) {
-      markResponseErrorOrigin(["privacy", "source_admission"].includes(error.origin) ? error.origin : "transport");
+      const isStreamProtocolError = error?.jsonBody?.error?.type === "upstream_protocol_error";
+      const preHeaderJsonError = !headersSent && !res.headersSent && !isStreamProtocolError
+        && (Boolean(error?.jsonBody) || ["privacy", "source_admission"].includes(error?.origin) || Number.isFinite(error?.retryAfterMs));
+      const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(error?.origin)
+        ? error.origin
+        : preHeaderJsonError && error?.statusCode >= 400 && error.statusCode < 500
+          ? "client_validation"
+          : "transport";
+      markResponseErrorOrigin(origin);
       markStreamFailure();
       logRequestFailure("Responses", error, options.abort);
-      writeHeaders();
-      if (terminalWritten) {
-        if (!res.destroyed && !res.writableEnded) res.end();
+      if (preHeaderJsonError) {
+        const statusCode = isAbortLikeError(error) ? abortErrorStatusCode(options.abort?.reason) : (error?.statusCode || 502);
+        sendJsonError(res, error, statusCode);
       } else {
-        await endStreamWithError(res, error, options.abort, {
-          response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
-        });
+        writeHeaders();
+        if (terminalWritten) {
+          if (!res.destroyed && !res.writableEnded) res.end();
+        } else {
+          await endStreamWithError(res, error, options.abort, {
+            response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
+          });
+        }
       }
       return { successful: false, compacted: false };
     } finally {
@@ -365,6 +381,7 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
       : await readBoundedResponseText(resp, {
         maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
         label: "Copilot Responses error body",
+        signal: options.signal,
       });
     if (resp.ok && reqContext.surface === "responses_compact") {
       let response = parseResponsesCompactionResult(

@@ -424,7 +424,8 @@ async function summarizeUsageLogFiles(filePath, { warn = console.error, onRecord
   for (const candidate of [...archive, ...(archivedBackup ? [] : [rotatedFilePath(filePath)]), filePath]) {
     signal?.throwIfAborted();
     const compressed = archive.includes(candidate);
-    const stamp = compressed && archiveSelection && await archiveReadStamp(candidate);
+    const indexable = candidate !== filePath;
+    const stamp = indexable && archiveSelection && await archiveReadStamp(candidate);
     const indexed = stamp && archiveReadIndex.get(candidate);
     if (indexed && indexed.stamp === stamp && archiveSelection.excludes(indexed)) {
       for (const row of indexed.models.values()) {
@@ -487,37 +488,45 @@ const SUMMARY_CACHE_SETTLED_MS = 2000;
 let cachedSummary = null;
 const activeSummaries = createAbortAwareSingleflight();
 
-export async function usageSummaryVersion(filePath, { settled = true } = {}) {
+async function usageSummaryState(filePath) {
   try {
+    let settled = true;
+    const now = Date.now();
     const [files, archive] = await Promise.all([Promise.all([rotatedFilePath(filePath), filePath].map(async (file) => {
       try {
         const stat = await fs.promises.stat(file, { bigint: true });
         if (!stat.isFile()) return null;
         const recent = Math.max(Number(stat.mtimeMs), Number(stat.ctimeMs));
-        if (settled && Date.now() - recent < SUMMARY_CACHE_SETTLED_MS) return null;
+        if (now - recent < SUMMARY_CACHE_SETTLED_MS) settled = false;
         return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
       } catch (error) {
         if (error?.code === "ENOENT") return "missing";
         throw error;
       }
     })), usageArchiveFiles(filePath)]);
+    if (files.some((version) => version === null)) return { activeVersion: null, settledVersion: null };
     const metadata = await Promise.all(archive.map(async name => {
       const stat = await fs.promises.stat(name, { bigint: true });
       return [path.basename(name), stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
     }));
-    return files.some((version) => version === null) ? null : `${path.resolve(filePath)}\0${[...files, metadata.join(",")].join("|")}`;
-  } catch { return null; } // Uncacheable metadata never replaces the normal read/error path.
+    const activeVersion = `${path.resolve(filePath)}\0${[...files, metadata.join(",")].join("|")}`;
+    return { activeVersion, settledVersion: settled ? activeVersion : null };
+  } catch { return { activeVersion: null, settledVersion: null }; } // Uncacheable metadata never replaces the normal read/error path.
+}
+
+export async function usageSummaryVersion(filePath, { settled = true } = {}) {
+  const state = await usageSummaryState(filePath);
+  return settled ? state.settledVersion : state.activeVersion;
 }
 
 export async function summarizeUsageLogs(filePath = usageLogPath(), { warn = console.error, onRecord, onRecordTotals, recordFilter, archiveSelection, provider = "", signal } = {}) {
   if (provider && !isProviderId(provider)) throw new Error("Usage provider must be a valid provider ID");
   if (onRecord || onRecordTotals || recordFilter || archiveSelection || warn !== console.error)
     return summarizeUsageLogFiles(filePath, { warn, onRecord, onRecordTotals, recordFilter, archiveSelection, provider, signal });
-  const fileVersion = await usageSummaryVersion(filePath);
+  const { activeVersion, settledVersion: fileVersion } = await usageSummaryState(filePath);
   const version = fileVersion === null ? null : `${fileVersion}\0${provider}`;
   if (version === null) {
     cachedSummary = null;
-    const activeVersion = await usageSummaryVersion(filePath, { settled: false });
     if (!activeVersion) return summarizeUsageLogFiles(filePath, { warn, provider, signal });
     return structuredClone(await activeSummaries.run(`${activeVersion}\0${provider}`,
       sharedSignal => summarizeUsageLogFiles(filePath, { warn, provider, signal: sharedSignal }), { signal }));

@@ -1,4 +1,53 @@
 (() => {
+  const diagonal = Math.SQRT1_2;
+  const mix = (a, b, t) => a + (b - a) * t;
+  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+  const vec = {
+    add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+    sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+    scale: (a, k) => [a[0] * k, a[1] * k, a[2] * k],
+    dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+    cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+    len: a => Math.hypot(...a),
+    unit(a) { const d = Math.hypot(...a) || 1;return [a[0] / d, a[1] / d, a[2] / d]; },
+  };
+  let samplerCtx = null;
+  const rgbCache = new Map();
+  function rgb(value) {
+    if (rgbCache.has(value)) return rgbCache.get(value);
+    if (!samplerCtx) {
+      const pixel = document.createElement("canvas");
+      pixel.width = pixel.height = 1;
+      samplerCtx = pixel.getContext("2d", { willReadFrequently: true });
+    }
+    samplerCtx.clearRect(0, 0, 1, 1);
+    samplerCtx.fillStyle = value;
+    samplerCtx.fillRect(0, 0, 1, 1);
+    const out = Array.from(samplerCtx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+    if (rgbCache.size >= 64) rgbCache.clear();
+    rgbCache.set(value, out);
+    return out;
+  }
+  function toneMaker(inkColor, paperColor) {
+    const ink = rgb(inkColor), paper = rgb(paperColor), cache = new Map();
+    return {
+      ink,
+      paper,
+      tone(strength) {
+        if (!cache.has(strength)) cache.set(strength, "rgb(" + paper.map((c, i) => Math.round(mix(c, ink[i], strength))).join(",") + ")");
+        return cache.get(strength);
+      },
+    };
+  }
+  globalThis.ccdxToolGfx = {
+    diagonal,
+    mix,
+    clamp,
+    rgb,
+    toneMaker,
+    projectIso: ([x, y, z]) => [(x - y) * diagonal, (x + y) / 2 - z * diagonal],
+    vec,
+  };
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
   const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot", "pit-stop"];
@@ -100,9 +149,13 @@
     script.src = asset.href;
     script.addEventListener("load", () => {
       const create = globalThis[rendererFactories[name]];
-      if (typeof create !== "function") return;
+      if (typeof create !== "function") { renderers.delete(name);script.remove?.();return; }
       renderers.set(name, create(ctx, () => { if (rendererName() === name) refreshAnimation(); }));
       if (rendererName() === name) refreshAnimation();
+    }, { once: true });
+    script.addEventListener("error", () => {
+      renderers.delete(name);
+      script.remove?.();
     }, { once: true });
     document.head.append(script);
   }

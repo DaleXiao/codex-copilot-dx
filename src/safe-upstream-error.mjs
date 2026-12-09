@@ -59,7 +59,7 @@ export function classifyUpstreamError(value,status){
   if (code === "input_length_invalid") bounds.maximum = Number(range[1]);
   if (["input_length_invalid", "output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)
     && Number.isSafeInteger(error?.maximum) && error.maximum > 0 && error.maximum <= 100000000) bounds.maximum = error.maximum;
-  if (["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded"].includes(selected.code)) {
+  if (!bounds.maximum && ["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)) {
     const maximum = /maximum number of tokens allowed\s*\((\d[\d,]{0,11})\)/i.exec(text)?.[1]
       || /(?:maximum(?: (?:context length|number of tools|tokens))?(?: is| of)?|at most|must be (?:less than or equal to|<=)|最多|上限(?:为)?)\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])/i.exec(text)?.[1];
     const n = maximum && Number(maximum.replaceAll(",", ""));
@@ -93,10 +93,11 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
   if (activeReads >= MAX_ACTIVE_READS) { void cancelSourceResponse(response).catch(() => {});return null; }
   activeReads++;
   const deadline = performance.now() + timeoutMs;
-  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
-  const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  let reader, finished = false;
+  const controller = new AbortController();
+  let timer = null, reader, finished = false;
   try {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+    const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const length = Number(response.headers?.get?.("content-length"));
     if (Number.isFinite(length) && length > maxBytes) return null;
     reader = sourceResponseReader(response);const chunks = [];let bytes = 0;
@@ -105,7 +106,10 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
       const { done, value } = await readChunk(reader, readSignal);
       if (done) { finished = true;break; }
       if (Number.isFinite(value?.byteLength) && bytes + value.byteLength > maxBytes) return null;
-      const chunk = Buffer.from(value);bytes += chunk.length;
+      const chunk = Buffer.isBuffer(value) ? value
+        : ArrayBuffer.isView(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          : Buffer.from(value);
+      bytes += chunk.length;
       if (bytes > maxBytes) return null;
       chunks.push(chunk);
     }

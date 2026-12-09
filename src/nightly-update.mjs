@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { inspectPackageUpdateEnvironment } from './package-update.mjs';
-import { downloadRelease, createNpmReleaseFetch, protectInstallation, stableVersion, writePrivateLaunchers, privateUnixLauncher, remoteDownloadDenied } from './release-install.mjs';
+import { downloadRelease, createNpmReleaseFetch, protectInstallation, stableVersion, writePrivateLaunchers, privateUnixLauncher, remoteDownloadDenied, resolveNpmCliPath, runtimeVerificationScript } from './release-install.mjs';
 import { inspectWindowsCommand } from './windows-command.mjs';
 import { isVersionGreater } from './version.mjs';
 import { readBoundedResponseText } from './upstream-body.mjs';
@@ -24,9 +24,10 @@ export function installedUpdateEnvironment(options = {}) {
   const environment = inspectPackageUpdateEnvironment(options);
   if (environment.state !== 'matched') throw new Error('installation_not_owned');
   fs.accessSync(path.dirname(environment.target), fs.constants.W_OK);
-  const windows = (options.platform || process.platform) === 'win32';
-  const cli = windows ? path.win32.join(path.win32.dirname(environment.npm), 'node_modules/npm/bin/npm-cli.js') : fs.realpathSync(environment.npm);
-  if (!fs.statSync(cli).isFile()) throw new Error('npm_unavailable');
+  const platform = options.platform || process.platform;
+  const windows = platform === 'win32';
+  const cli = resolveNpmCliPath({ npm: environment.npm, env: options.env || process.env, platform, execPath: options.execPath });
+  if (!cli) throw new Error('npm_unavailable');
   if (windows) {
     if (inspectWindowsCommand({ packageRoot: environment.target }).status !== 'ready') throw new Error('command_not_owned');
   } else {
@@ -52,7 +53,7 @@ export async function lookupNightlyRelease(fetchImpl, { signal } = {}) {
   return {version,published_at:value.published_at};
 }
 export async function verifyNightlyRuntime(target, version, { signal, brokerRequired = false } = {}) {
-  const program = `const {createRequire}=require('node:module');const r=createRequire(${JSON.stringify(path.join(target,'package.json'))});const p=r('./package.json');if(p.name!=='codex-copilot-dx'||p.version!==${JSON.stringify(version)})throw Error('version');r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerRequired?"if(!r('@azure/msal-node-runtime').msalNodeRuntime)throw Error('broker');":''}}).catch(()=>process.exitCode=1);`;
+  const program = runtimeVerificationScript(target, version, { brokerRequired });
   await run(process.execPath,['-e',program],{signal,timeout:30000,maxBuffer:65536,windowsHide:true});
   const {stdout}=await run(process.execPath,[path.join(target,'bin/cli.mjs'),'version'],{signal,timeout:15000,maxBuffer:65536,windowsHide:true});
   if (!stdout.includes(`ccdx v${version} `)) throw new Error('command_version_invalid');

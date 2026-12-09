@@ -1,4 +1,9 @@
-import { readResponsesImagePart, readResponsesToolOutputParts } from "./responses-content.mjs";
+import {
+  applyResponsesImageDrops,
+  collectDuplicateImageRefIndexes,
+  collectResponsesImageContainers,
+  readResponsesImagePart,
+} from "./responses-content.mjs";
 
 const MAX_UPSTREAM_IMAGES = 50;
 
@@ -32,113 +37,8 @@ function imageIdentity(part) {
   return null;
 }
 
-function markerPart(record, maxImages) {
-  const text = `[Earlier image omitted to stay within the upstream ${maxImages}-image request limit.]`;
-  if (record.kind === "message") {
-    return {
-      type: record.role === "assistant" ? "output_text" : "input_text",
-      text,
-    };
-  }
-  return { type: record.usesAnthropicParts ? "text" : "input_text", text };
-}
-
-function addPartContainer(records, refs, parts, options) {
-  if (!Array.isArray(parts)) return;
-  const record = {
-    parts,
-    kind: options.kind,
-    role: options.role,
-    commit: options.commit,
-    usesAnthropicParts: false,
-  };
-  let found = false;
-  for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
-    if ((partIndex & 63) === 0) options.assertActive?.();
-    const part = parts[partIndex];
-    if (!isImagePart(part)) continue;
-    found = true;
-    if (part.type === "image") record.usesAnthropicParts = true;
-    refs.push({
-      record,
-      partIndex,
-      itemIndex: options.itemIndex,
-      identity: imageIdentity(part),
-    });
-  }
-  if (found) records.push(record);
-}
-
-function collectImages(inputItems, assertActive) {
-  const records = [];
-  const refs = [];
-  const topLevelRecord = {
-    parts: inputItems,
-    kind: "top-level",
-    role: "user",
-    commit: null,
-    usesAnthropicParts: false,
-  };
-  let hasTopLevelImages = false;
-
-  for (let itemIndex = 0; itemIndex < inputItems.length; itemIndex += 1) {
-    if ((itemIndex & 63) === 0) assertActive?.();
-    const item = inputItems[itemIndex];
-    if (!item || typeof item !== "object") continue;
-
-    if (isImagePart(item)) {
-      hasTopLevelImages = true;
-      refs.push({
-        record: topLevelRecord,
-        partIndex: itemIndex,
-        itemIndex,
-        identity: imageIdentity(item),
-      });
-    }
-
-    if (item.type === "message") {
-      addPartContainer(records, refs, item.content, {
-        assertActive,
-        kind: "message",
-        role: item.role,
-        itemIndex,
-      });
-    }
-
-    const toolOutput = readResponsesToolOutputParts(item);
-    if (!toolOutput) continue;
-    addPartContainer(records, refs, toolOutput.parts, {
-      assertActive,
-      kind: "tool-output",
-      itemIndex,
-      commit: toolOutput.commit,
-    });
-  }
-
-  if (hasTopLevelImages) records.push(topLevelRecord);
-  return { records, refs };
-}
-
-function applyDrops(records, refs, dropped, maxImages) {
-  const droppedByRecord = new Map();
-  for (const refIndex of dropped) {
-    const ref = refs[refIndex];
-    let indexes = droppedByRecord.get(ref.record);
-    if (!indexes) {
-      indexes = new Set();
-      droppedByRecord.set(ref.record, indexes);
-    }
-    indexes.add(ref.partIndex);
-  }
-
-  for (const record of records) {
-    const indexes = droppedByRecord.get(record);
-    if (!indexes) continue;
-    const kept = record.parts.filter((_, index) => !indexes.has(index));
-    if (!kept.length && record.kind !== "top-level") kept.push(markerPart(record, maxImages));
-    record.parts.splice(0, record.parts.length, ...kept);
-    record.commit?.();
-  }
+function matchImagePart(part) {
+  return isImagePart(part) ? { identity: imageIdentity(part) } : null;
 }
 
 export function enforceResponsesImageLimit(inputItems, {
@@ -155,34 +55,20 @@ export function enforceResponsesImageLimit(inputItems, {
   }
 
   assertActive?.();
-  const { records, refs } = collectImages(inputItems, assertActive);
+  const { records, refs } = collectResponsesImageContainers(inputItems, {
+    assertActive,
+    matchPart: matchImagePart,
+    shareTopLevelRecord: true,
+  });
   if (refs.length <= limit) {
     return { total: refs.length, kept: refs.length, omitted: 0, duplicates: 0, historicalOmitted: 0, currentOmitted: 0 };
   }
 
   const dropped = new Set();
-  const seenByKind = new Map();
-  const duplicateCandidates = [];
+  const duplicateCandidates = collectDuplicateImageRefIndexes(refs, { assertActive });
   let kept = refs.length;
   let duplicates = 0;
 
-  for (let index = refs.length - 1; index >= 0; index -= 1) {
-    if ((index & 63) === 0) assertActive?.();
-    const identity = refs[index].identity;
-    if (!identity) continue;
-    let seen = seenByKind.get(identity.kind);
-    if (!seen) {
-      seen = new Set();
-      seenByKind.set(identity.kind, seen);
-    }
-    if (seen.has(identity.value)) {
-      duplicateCandidates.push(index);
-    } else {
-      seen.add(identity.value);
-    }
-  }
-
-  duplicateCandidates.sort((left, right) => left - right);
   for (const index of duplicateCandidates) {
     if ((kept & 63) === 0) assertActive?.();
     if (kept <= limit) break;
@@ -209,7 +95,10 @@ export function enforceResponsesImageLimit(inputItems, {
   }
   beforeMutate({ historicalOmitted, currentOmitted });
   assertActive?.();
-  applyDrops(records, refs, dropped, limit);
+  applyResponsesImageDrops(records, refs, dropped, {
+    assertActive,
+    markerText: `[Earlier image omitted to stay within the upstream ${limit}-image request limit.]`,
+  });
   assertActive?.();
 
   return {

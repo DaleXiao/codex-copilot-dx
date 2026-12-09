@@ -291,3 +291,16 @@ test("provider-switch route recovery unwraps recovered reqContext cleanly withou
   assert.equal(routed.routePlan, targetPlan);
   assert.equal(routed.historyParentId, null);
 });
+
+test("recoverLocalCompaction preserves privacyRestore and protectCompactionResult hooks", async t => {
+  const f = fixture(t);
+  const privacyRestore = value => value;
+  const protectCompactionResult = value => value;
+  const recovered = await recoverLocalCompaction({
+    ...f.context,
+    privacyRestore,
+    protectCompactionResult,
+  }, { request: f.request, env: f.env });
+  assert.equal(recovered.reqContext.privacyRestore, privacyRestore);
+  assert.equal(recovered.reqContext.protectCompactionResult, protectCompactionResult);
+});

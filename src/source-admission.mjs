@@ -209,7 +209,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
     const delay = Math.max(0, readyAt(group, entry) - now());
     if (delay >= waitTimeoutMs) throw failure("ccdx_source_limited", "The source is limited. Retry after its recovery time.", delay, 429);
     const size = bytes === undefined ? typeof bodyText === "string" ? Math.max(1, Buffer.byteLength(bodyText)) : 1 : typeof bytes === "function" ? bytes() : bytes;
-    entry.bytes = Number.isSafeInteger(size) && size > 0 ? size : maxQueuedBytes + 1;
+    entry.bytes = Number.isSafeInteger(size) && size >= 0 ? Math.max(1, size) : maxQueuedBytes + 1;
     if (group.queue.length >= maxQueued || entry.bytes + queuedBytes > maxQueuedBytes) {
       group.rejected++;throw failure("ccdx_source_queue_full", "The source is busy and its waiting queue is full. Retry shortly.", Math.max(1000, delay));
     }
@@ -262,7 +262,12 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
           if (next.done) { finish(response.ok && (!cancelled || Boolean(state?.accepted)) && !options.signal?.aborted);controller.close();return; }
           if (response.status === 429 && !bodyObserved && errorBytes <= MAX_ERROR_BYTES) {
             errorBytes += next.value.byteLength;
-            if (errorBytes <= MAX_ERROR_BYTES) fragments.push(Buffer.from(next.value));else fragments = [];
+            if (errorBytes <= MAX_ERROR_BYTES) {
+              const chunk = Buffer.isBuffer(next.value) ? next.value
+                : ArrayBuffer.isView(next.value) ? Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength)
+                  : Buffer.from(next.value);
+              fragments.push(chunk);
+            } else fragments = [];
           }
           controller.enqueue(next.value);
         } catch (error) { finish(false);controller.error(error); }

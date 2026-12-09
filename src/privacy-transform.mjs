@@ -2,8 +2,7 @@ import { hash, createHmac } from "node:crypto";
 import { createPrivacyStream } from "./privacy-stream.mjs";
 export { createPrivacyStream };
 import { privacyFailure } from "./privacy-model.mjs";
-import { validatePrivacyFindings } from "./privacy-detection.mjs";
-export { validatePrivacyFindings };
+import { PRIVACY_UTF16_SPANS } from "./privacy-detection.mjs";
 import { markRequestObservation, markResponseTerminal } from "./stream-performance.mjs";
 
 const TOKEN_START = "{{CCDX_", tokenPattern = /\{\{CCDX_[a-f0-9]{24}\}\}/g;
@@ -50,109 +49,179 @@ function overlayToolStrings(target, source) {
   }
   return target;
 }
-function leaves(value, add, inArguments = false) {
+function step(prev, key) {
+  return { prev, key };
+}
+function setField(out, key, value) {
+  if (key === "__proto__") Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+  else out[key] = value;
+}
+function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) {
   if (typeof value === "string") return;
-  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) typeof value[i] === "string" ? add(value, i, value[i]) : leaves(value[i], add, inArguments);return; }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const nextPath = nestedEntry ? null : step(valuePath, i);
+      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry);
+      else leaves(value[i], nextPath, add, inArguments, nestedEntry);
+    }
+    return;
+  }
   if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
   if (!inArguments && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type))) return;
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue;
     if (!inArguments && kept.has(key)) continue;
     const item = value[key];
-    if (typeof item === "string") add(value, key, item);
-    else leaves(item, add, inArguments);
+    const nextPath = nestedEntry ? null : step(valuePath, key);
+    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry);
+    else leaves(item, nextPath, add, inArguments, nestedEntry);
   }
 }
 function requestTexts(body, protocol) {
   const items = [], nested = [];
-  const add = (parent, key, text) => {
+  const add = (parent, key, text, fieldPath, nestedEntry = null) => {
     if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
-      items.push({ parent, key, text, secret: typeof key === "string" && secretKeyPattern.test(key) });
+      items.push({ parent, key, text, path: fieldPath, nestedEntry, secret: typeof key === "string" && secretKeyPattern.test(key) });
   };
-  const text = (parent, key) => {
+  const text = (parent, key, fieldPath) => {
     const val = parent?.[key];
-    if (typeof val === "string") add(parent, key, val);
+    if (typeof val === "string") add(parent, key, val, fieldPath);
     else if (Array.isArray(val)) for (let i = 0; i < val.length; i++) {
       const block = val[i];
       if (!block) continue;
-      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text);
+      const blockPath = step(fieldPath, i);
+      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
       else if (block.type === "document") {
-        if (typeof block.title === "string") add(block, "title", block.title);
-        if (typeof block.context === "string") add(block, "context", block.context);
-        if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data);
-        else if (block.source?.type === "content") text(block.source, "content");
+        if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
+        if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
+        if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data, step(step(blockPath, "source"), "data"));
+        else if (block.source?.type === "content") text(block.source, "content", step(step(blockPath, "source"), "content"));
       }
     }
   };
-  const args = (parent, key) => {
+  const args = (parent, key, fieldPath) => {
     if (typeof parent[key] === "string") {
-      try { const value = JSON.parse(parent[key]);leaves(value, add, true);nested.push({ parent, key, value }); }
-      catch { throw privacyFailure("arguments_invalid"); }
-    } else leaves(parent[key], add, true);
+      try {
+        const original = parent[key];
+        const parsed = JSON.parse(original);
+        const box = { value: parsed };
+        const entry = { path: fieldPath, original, box, dirty: false };
+        if (typeof parsed === "string") add(box, "value", parsed, null, entry);
+        else leaves(parsed, null, add, true, entry);
+        nested.push(entry);
+      } catch { throw privacyFailure("arguments_invalid"); }
+    } else leaves(parent[key], fieldPath, add, true);
   };
-  const descriptions = value => {
+  const descriptions = (value, valuePath) => {
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) descriptions(value[i]);
+      for (let i = 0; i < value.length; i++) descriptions(value[i], step(valuePath, i));
       return;
     }
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue;
       const item = value[key];
-      if (key === "description" && typeof item === "string") add(value, key, item);
-      else if (item && typeof item === "object") descriptions(item);
+      const nextPath = step(valuePath, key);
+      if (key === "description" && typeof item === "string") add(value, key, item, nextPath);
+      else if (item && typeof item === "object") descriptions(item, nextPath);
     }
   };
-  descriptions(body.tools);
+  descriptions(body.tools, step(null, "tools"));
   if (protocol === "gemini") {
-    const request = body.request || {};
-    descriptions(request.tools);
-    for (const part of request.systemInstruction?.parts || []) if (typeof part?.text === "string") add(part, "text", part.text);
-    for (const content of request.contents || []) for (const part of content.parts || []) {
-      if (part?.thought) continue;
-      if (typeof part?.text === "string") add(part, "text", part.text);
-      if (part?.functionCall?.args) leaves(part.functionCall.args, add, true);
-      if (part?.functionResponse?.response) leaves(part.functionResponse.response, add, true);
+    const reqPath = step(null, "request"), request = body.request || {};
+    descriptions(request.tools, step(reqPath, "tools"));
+    const sysParts = request.systemInstruction?.parts;
+    if (Array.isArray(sysParts)) {
+      const sp = step(step(reqPath, "systemInstruction"), "parts");
+      for (let i = 0; i < sysParts.length; i++) {
+        if (typeof sysParts[i]?.text === "string") add(sysParts[i], "text", sysParts[i].text, step(step(sp, i), "text"));
+      }
+    }
+    const contents = request.contents;
+    if (Array.isArray(contents)) {
+      const cp = step(reqPath, "contents");
+      for (let c = 0; c < contents.length; c++) {
+        const parts = contents[c]?.parts;
+        if (!Array.isArray(parts)) continue;
+        const pp = step(step(cp, c), "parts");
+        for (let p = 0; p < parts.length; p++) {
+          const part = parts[p];
+          if (part?.thought) continue;
+          const itemPath = step(pp, p);
+          if (typeof part?.text === "string") add(part, "text", part.text, step(itemPath, "text"));
+          if (part?.functionCall?.args) leaves(part.functionCall.args, step(step(itemPath, "functionCall"), "args"), add, true);
+          if (part?.functionResponse?.response) leaves(part.functionResponse.response, step(step(itemPath, "functionResponse"), "response"), add, true);
+        }
+      }
     }
   } else if (protocol === "messages" || protocol === "chat") {
-    text(body, "system");
-    for (const message of body.messages || []) {
-      text(message, "content");
-      for (const call of message.tool_calls || []) if (call?.function?.arguments) args(call.function, "arguments");
-      if (Array.isArray(message.content)) for (const block of message.content) {
-        if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input");
-        if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content");
+    text(body, "system", step(null, "system"));
+    const messages = body.messages;
+    if (Array.isArray(messages)) {
+      const mp = step(null, "messages");
+      for (let m = 0; m < messages.length; m++) {
+        const message = messages[m];
+        if (!message || typeof message !== "object") continue;
+        const msgPath = step(mp, m);
+        text(message, "content", step(msgPath, "content"));
+        const calls = message.tool_calls;
+        if (Array.isArray(calls)) {
+          const tcp = step(msgPath, "tool_calls");
+          for (let c = 0; c < calls.length; c++) {
+            if (calls[c]?.function?.arguments) args(calls[c].function, "arguments", step(step(step(tcp, c), "function"), "arguments"));
+          }
+        }
+        if (Array.isArray(message.content)) {
+          const mcp = step(msgPath, "content");
+          for (let b = 0; b < message.content.length; b++) {
+            const block = message.content[b], bp = step(mcp, b);
+            if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"));
+            if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content", step(bp, "content"));
+          }
+        }
       }
     }
   } else {
-    text(body, "instructions");
-    if (typeof body.input === "string") add(body, "input", body.input);
-    else for (const item of body.input || []) {
-      if (item.type === "additional_tools" || item.type === "tool_search_output") descriptions(item.tools);
-      else if (item.type === "mcp_list_tools" && Array.isArray(item.tools)) {
-        for (const tool of item.tools) if (typeof tool?.description === "string") add(tool, "description", tool.description);
+    text(body, "instructions", step(null, "instructions"));
+    if (typeof body.input === "string") add(body, "input", body.input, step(null, "input"));
+    else if (Array.isArray(body.input)) {
+      const ip = step(null, "input");
+      for (let i = 0; i < body.input.length; i++) {
+        const item = body.input[i];
+        if (!item || typeof item !== "object") continue;
+        const itemPath = step(ip, i);
+        if (item.type === "additional_tools" || item.type === "tool_search_output") descriptions(item.tools, step(itemPath, "tools"));
+        else if (item.type === "mcp_list_tools" && Array.isArray(item.tools)) {
+          const tp = step(itemPath, "tools");
+          for (let t = 0; t < item.tools.length; t++) {
+            if (typeof item.tools[t]?.description === "string") add(item.tools[t], "description", item.tools[t].description, step(step(tp, t), "description"));
+          }
+        }
+        else if (item.type === "function_call") {
+          if (typeof item.arguments === "string" && item.arguments) args(item, "arguments", step(itemPath, "arguments"));
+          else if (item.arguments && typeof item.arguments === "object") leaves(item.arguments, step(itemPath, "arguments"), add, true);
+        }
+        else if (item.type === "mcp_call") {
+          if (typeof item.arguments === "string" && item.arguments) args(item, "arguments", step(itemPath, "arguments"));
+          else if (item.arguments && typeof item.arguments === "object") leaves(item.arguments, step(itemPath, "arguments"), add, true);
+          if (typeof item.output === "string" || Array.isArray(item.output)) text(item, "output", step(itemPath, "output"));
+          else if (item.output && typeof item.output === "object") leaves(item.output, step(itemPath, "output"), add, true);
+          if (typeof item.error === "string") add(item, "error", item.error, step(itemPath, "error"));
+        }
+        else if (item.type === "shell_call" || item.type === "local_shell_call") {
+          if (item.action && typeof item.action === "object") leaves(item.action, step(itemPath, "action"), add, false);
+        }
+        else if (item.type === "shell_call_output" || item.type === "local_shell_call_output") {
+          if (typeof item.output === "string") add(item, "output", item.output, step(itemPath, "output"));
+          else if (item.output && typeof item.output === "object") leaves(item.output, step(itemPath, "output"), add, false);
+        }
+        else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") text(item, "output", step(itemPath, "output"));
+        else if (item.type === "custom_tool_call") text(item, "input", step(itemPath, "input"));
+        else text(item, "content", step(itemPath, "content"));
       }
-      else if (item.type === "function_call") args(item, "arguments");
-      else if (item.type === "mcp_call") {
-        if (typeof item.arguments === "string" && item.arguments) args(item, "arguments");
-        else if (item.arguments && typeof item.arguments === "object") leaves(item.arguments, add, true);
-        if (typeof item.output === "string" || Array.isArray(item.output)) text(item, "output");
-        else if (item.output && typeof item.output === "object") leaves(item.output, add, true);
-        if (typeof item.error === "string") add(item, "error", item.error);
-      }
-      else if (item.type === "shell_call" || item.type === "local_shell_call") {
-        if (item.action && typeof item.action === "object") leaves(item.action, add, false);
-      }
-      else if (item.type === "shell_call_output" || item.type === "local_shell_call_output") {
-        if (typeof item.output === "string") add(item, "output", item.output);
-        else if (item.output && typeof item.output === "object") leaves(item.output, add, false);
-      }
-      else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") text(item, "output");
-      else if (item.type === "custom_tool_call") text(item, "input");
-      else text(item, "content");
     }
   }
-  if (protocol === "search") leaves(body.commands, add);
+  if (protocol === "search") leaves(body.commands, step(null, "commands"), add);
   return { items, nested };
 }
 function ruleSpans(text, personal) {
@@ -244,13 +313,6 @@ function modelSpanFits(text, start, end, label) {
     && /\b(?:function|class|const|let|var)\s+$/.test(text.slice(Math.max(0, start - 32), start))) return false;
   return true;
 }
-// JSON.rawJSON values are immutable and may hold exact tool numbers.
-function cloneExactJSON(value) {
-  if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-  if (Array.isArray(value)) return value.map(cloneExactJSON);
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneExactJSON(item)]));
-}
-
 // Convert UTF-8 byte offsets from a JS-encoded UTF-8 buffer into UTF-16 code unit
 // indices in linear time without allocating intermediate decoded strings.
 function utf8ByteToUtf16Offset(bytes, fromByte, fromUtf16, targetByte) {
@@ -263,19 +325,37 @@ function utf8ByteToUtf16Offset(bytes, fromByte, fromUtf16, targetByte) {
   return units;
 }
 
-function clonePrivacyRequest(body, protocol) {
-  if (protocol === "gemini") return cloneExactJSON(body);
-  try { return structuredClone(body); }
-  catch (error) {
-    if (protocol !== "chat" || error.name !== "DataCloneError") throw error;
-    // Gemini tool schemas can retain exact numeric literals in a Chat request.
-    return cloneExactJSON(body);
-  }
+function shallowCloneContainer(value) {
+  return Array.isArray(value) ? value.slice() : { ...value };
 }
+
+function cowSetPath(root, cloned, fieldPath, value) {
+  const keys = [];
+  for (let node = fieldPath; node; node = node.prev) keys.push(node.key);
+  let nextRoot = root;
+  if (!cloned.has(nextRoot)) {
+    nextRoot = shallowCloneContainer(nextRoot);
+    cloned.add(nextRoot);
+  }
+  let cur = nextRoot;
+  for (let i = keys.length - 1; i > 0; i--) {
+    const k = keys[i];
+    let child = cur[k];
+    if (!cloned.has(child)) {
+      child = shallowCloneContainer(child);
+      cloned.add(child);
+      setField(cur, k, child);
+    }
+    cur = child;
+  }
+  setField(cur, keys[0], value);
+  return nextRoot;
+}
+
 export async function maskPrivacyRequest(body, { protocol, client = "api", personal = false, secret, find, signal, onPlan, onTiming, rules = ruleSpans, seedMappings }) {
   const started=onTiming&&performance.now();
-  const { items } = requestTexts(body, protocol), texts = items.map(item => item.text);
-  let copy=body, target;
+  const { items, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
+  let copy = body, cloned = null;
   const bytes=texts.reduce((n,text)=>n+Buffer.byteLength(text),0);
   if (items.length > 8192 || bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
   const measure=onTiming&&bytes>=512*1024;
@@ -289,23 +369,32 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     if (item.secret) spans.push({ start: 0, end: item.text.length, kind: "secret" });
     const modelSpans = found[i];
     if (modelSpans && modelSpans.length) {
-      const textBytes = Buffer.from(item.text);
-      const isAscii = textBytes.length === item.text.length;
-      let cursorByte = 0, cursorUtf16 = 0;
-      for (const span of modelSpans) {
-        if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > textBytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
-        if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
-        let start, end;
-        if (isAscii) {
-          start = span.start;end = span.end;
-        } else {
-          if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
-          start = utf8ByteToUtf16Offset(textBytes, cursorByte, cursorUtf16, span.start);
-          end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
-          cursorByte = span.end;cursorUtf16 = end;
+      const preconverted = modelSpans[PRIVACY_UTF16_SPANS];
+      if (preconverted) {
+        for (const span of preconverted) {
+          if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
+          if (!modelSpanFits(item.text, span.start, span.end, span.label)) continue;
+          spans.push({ start: span.start, end: span.end, kind: span.label === "common_secret" ? "secret" : span.label });
         }
-        if (!modelSpanFits(item.text, start, end, span.label)) continue;
-        spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+      } else {
+        const textBytes = Buffer.from(item.text);
+        const isAscii = textBytes.length === item.text.length;
+        let cursorByte = 0, cursorUtf16 = 0;
+        for (const span of modelSpans) {
+          if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > textBytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
+          if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
+          let start, end;
+          if (isAscii) {
+            start = span.start;end = span.end;
+          } else {
+            if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
+            start = utf8ByteToUtf16Offset(textBytes, cursorByte, cursorUtf16, span.start);
+            end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
+            cursorByte = span.end;cursorUtf16 = end;
+          }
+          if (!modelSpanFits(item.text, start, end, span.label)) continue;
+          spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+        }
       }
     }
     if (!spans.length) continue;
@@ -330,20 +419,23 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       if (!values.has(token)) { total.bytes += Buffer.byteLength(value);if (values.size >= 8192 || total.bytes > 4 * 1024 * 1024) throw privacyFailure("mapping_limit");values.set(token, value); }
       output += item.text.slice(end, span.start) + token;end = span.end;total.count++;kinds[span.kind] = (kinds[span.kind] || 0) + 1;
     }
-    if(end){
-      if(!target){
-        copy=clonePrivacyRequest(body,protocol);
-        target=requestTexts(copy,protocol);
+    if (end) {
+      const masked = output + item.text.slice(end);
+      if (item.nestedEntry) {
+        setField(item.parent, item.key, masked);
+        item.nestedEntry.dirty = true;
+      } else {
+        copy = cowSetPath(copy, cloned ??= new Set(), item.path, masked);
       }
-      const field=target.items[i];
-      field.parent[field.key]=output+item.text.slice(end);
     }
   }
   tokenCache?.clear();
-  if(target)for(const item of target.nested){
-    const ordinary = JSON.stringify(item.value), original = item.parent[item.key];
-    item.parent[item.key] = ordinary !== original && possibleLossyNumber.test(original)
-      ? JSON.stringify(overlayToolStrings(parseToolArguments(original), item.value)) : ordinary;
+  for (const entry of nested) {
+    if (!entry.dirty) continue;
+    const ordinary = JSON.stringify(entry.box.value), original = entry.original;
+    const serialized = ordinary !== original && possibleLossyNumber.test(original)
+      ? JSON.stringify(overlayToolStrings(parseToolArguments(original), entry.box.value)) : ordinary;
+    copy = cowSetPath(copy, cloned ??= new Set(), entry.path, serialized);
   }
   if(measure)onTiming({ scan_ms: Math.round(scanEnd-started), detection_ms: Math.round(detectionEnd-scanEnd),
     merge_ms: Math.round(performance.now()-detectionEnd) });
@@ -359,10 +451,6 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     });
     return changed ? replaced : text;
   };
-  function setRestoredField(out, key, value) {
-    if (key === "__proto__") Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
-    else out[key] = value;
-  }
   function restoreValue(value, inToolData, observe) {
     if (typeof value === "string") return restoreText(value, observe);
     if (Array.isArray(value)) {
@@ -386,9 +474,9 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       else next = restoreValue(item, inToolData || key === "input" && TOOL_USE_BLOCK_TYPES.has(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe);
       if (next !== item && !out) {
         out = {};
-        for (let j = 0; j < i; j++) setRestoredField(out, keys[j], value[keys[j]]);
+        for (let j = 0; j < i; j++) setField(out, keys[j], value[keys[j]]);
       }
-      if (out) setRestoredField(out, key, next);
+      if (out) setField(out, key, next);
     }
     return out || value;
   }

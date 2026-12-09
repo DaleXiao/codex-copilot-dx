@@ -10,6 +10,16 @@ import { resolveNetworkRoute, networkProxyFor } from "./network-route.mjs";
 import { readBoundedResponseText } from "./http-transport.mjs";
 
 const execute = promisify(execFile);
+const MACOS_PROXY_CACHE_TTL_MS = 5000;
+let cachedMacosProxy = null;
+
+async function readMacosSystemProxy(signal) {
+  const now = Date.now();
+  if (cachedMacosProxy && now < cachedMacosProxy.expiresAt) return cachedMacosProxy.stdout;
+  const { stdout } = await execute("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal });
+  cachedMacosProxy = { stdout, expiresAt: Date.now() + MACOS_PROXY_CACHE_TTL_MS };
+  return stdout;
+}
 
 function fetchError(message) {
   return Object.assign(new Error(message), { statusCode: 503, code: "ccdx_copilot_web_fetch_unavailable" });
@@ -87,14 +97,51 @@ function requestPublicPage(target, signal, plan) {
   });
 }
 
+function replaceAnchorTags(html) {
+  const lower = html.toLowerCase();
+  let out = "", pos = 0;
+  while (pos < html.length) {
+    const start = lower.indexOf("<a", pos);
+    if (start < 0) { out += html.slice(pos); break; }
+    const nextChar = lower[start + 2];
+    if (nextChar && nextChar !== ">" && !/\s/.test(nextChar)) {
+      out += html.slice(pos, start + 2);
+      pos = start + 2;
+      continue;
+    }
+    const openEnd = html.indexOf(">", start + 2);
+    if (openEnd < 0) { out += html.slice(pos); break; }
+    const closeStart = lower.indexOf("</a", openEnd + 1);
+    if (closeStart < 0) { out += html.slice(pos); break; }
+    let closeEnd = closeStart + 3;
+    while (closeEnd < html.length && /\s/.test(html[closeEnd])) closeEnd++;
+    if (html[closeEnd] !== ">") {
+      out += html.slice(pos, openEnd + 1);
+      pos = openEnd + 1;
+      continue;
+    }
+    const attrs = html.slice(start + 2, openEnd);
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/i.exec(attrs);
+    if (!hrefMatch) {
+      out += html.slice(pos, openEnd + 1);
+      pos = openEnd + 1;
+      continue;
+    }
+    const href = hrefMatch[1] ?? hrefMatch[2];
+    const label = html.slice(openEnd + 1, closeStart).replace(/<[^>]*>/g, "").trim();
+    out += html.slice(pos, start) + `[${label}](${href})`;
+    pos = closeEnd + 1;
+  }
+  return out;
+}
+
 function pageText(value, mediaType) {
   if (mediaType !== "text/html" && mediaType !== "application/xhtml+xml") return value;
   const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
-  return value
+  const withoutIgnored = value
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|template|svg|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-    .replace(/<a\b[^>]*\bhref\s*=\s*["']([^"'\r\n]+)["'][^>]*>([\s\S]*?)<\/a\s*>/gi,
-      (_match, href, label) => "[" + label.replace(/<[^>]*>/g, "").trim() + "](" + href + ")")
+    .replace(/<(script|style|template|svg|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  return replaceAnchorTags(withoutIgnored)
     .replace(/<\/?(?:br|p|li|h[1-6]|tr|section|article|pre|div)\b[^>]*>/gi, "\n")
     .replace(/<[^>]*>/g, "")
     .replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (match, name) => {
@@ -110,7 +157,7 @@ export async function createCopilotPageReader({ urls, signal, resolve = lookup, 
   const lifecycle = new AbortController();
   let plan = resolveNetworkRoute({ env, checkApi: false });
   if (process.platform === "darwin" && (!plan.http || !plan.https)) {
-    const { stdout } = await execute("/usr/sbin/scutil", ["--proxy"], { encoding: "utf8", timeout: 2500, maxBuffer: 65536, signal });
+    const stdout = await readMacosSystemProxy(signal);
     plan = resolveNetworkRoute({ env, systemProxy: stdout, checkApi: false });
   }
   if (process.platform === "win32" && !plan.https && !plan.http && request === requestPublicPage)
@@ -135,8 +182,9 @@ export async function createCopilotPageReader({ urls, signal, resolve = lookup, 
           url = destination.href;continue;
         }
         const type = String(header("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+        const encoding = header("content-encoding");
         if (status < 200 || status >= 300 || !(type.startsWith("text/") || ["application/json", "application/xhtml+xml"].includes(type))
-          || ![undefined, "identity"].includes(header("content-encoding"))) {
+          || (encoding != null && encoding !== "identity")) {
           await close();throw fetchError("Page did not return a readable public document");
         }
         const text = await readBoundedResponseText(response instanceof Response ? response : new Response(Readable.toWeb(response),

@@ -56,7 +56,7 @@ export async function acquireSilentM365Token({ account = null, action = "token" 
 }
 
 async function main() {
-  const timer = setTimeout(() => { process.stdout.write(JSON.stringify({ error: { code: "m365_auth_timeout" } }));process.exit(1); }, 25000);
+  const timer = setTimeout(() => { process.stdout.write(JSON.stringify({ error: { code: "m365_auth_timeout" } }), () => process.exit(1)); }, 25000);
   try {
     if (process.stdin.isTTY || process.stdout.isTTY) throw fail("m365_private_pipe_required");
     let input = "";

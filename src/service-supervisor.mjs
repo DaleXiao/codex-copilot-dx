@@ -13,7 +13,7 @@ export function launchServiceWorker(target, { args = [], env = process.env, stat
   });
   let sequence=0,settled=false;const pending=new Map();
   let readyResolve,readyReject;const ready=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
-  const timer=setTimeout(()=>readyReject(new Error('startup_timeout')),90000);
+  const timer=setTimeout(()=>{fail(new Error('startup_timeout'));try{child.kill();}catch{}},90000);
   let exitedResolve;const exited=new Promise(resolve=>{exitedResolve=resolve;});
   const fail=error=>{if(!settled){settled=true;clearTimeout(timer);readyReject(error);}for(const entry of pending.values())entry.reject(error);pending.clear();};
   child.on('error',()=>{fail(new Error('worker_failed'));if(!child.pid)exitedResolve({code:1,signal:null});});
@@ -110,21 +110,25 @@ export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,pr
    const count=sample.activity.total;
    if(sample.busy||sample.antigravity_gateway_active||sample.activity.active>0||lastCount!==count){lastBusyAt=time;lastCount=count;}
    if(!nightlyWindow(date)||attemptedDay===nightlyDay(date)||time-lastBusyAt<NIGHTLY_IDLE_MS){publish('watching');return;}
+   const previousAttemptedDay=attemptedDay;
    attemptedDay=nightlyDay(date);controller=new AbortController();save();
+   const defer=nextCount=>{attemptedDay=previousAttemptedDay;lastBusyAt=now().getTime();if(nextCount!==undefined)lastCount=nextCount;save();};
    try{
     publish('checking');const release=await lookup({signal:controller.signal});
-    if(!enabled()||controller.signal.aborted)return;
+    if(!enabled()||controller.signal.aborted){defer();return;}
     if(!eligiblePatch(currentVersion(),release,time)||release.version===pausedVersion){publish('watching');return;}
     publish('preparing',{version:release.version});const candidate=await prepare(release,{signal:controller.signal});
     let latest;
     try{latest=await inspect();}catch(error){candidate.cleanup();throw error;}
-    if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.antigravity_gateway_active||latest.activity.active||latest.activity.total!==count){candidate.cleanup();publish('deferred');return;}
+    if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.antigravity_gateway_active||latest.activity.active||latest.activity.total!==count){candidate.cleanup();defer(latest.activity?.total);publish('deferred');return;}
     try{await apply(candidate,sample,{signal:controller.signal});publish('updated',{version:release.version});}
     catch(error){if(!controller.signal.aborted&&!['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)){pausedVersion=release.version;save();}throw error;}
    }catch(error){
+    const deferred=['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message);
+    if(controller.signal.aborted||deferred)defer();
     const known=['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_state_changed','candidate_unavailable','installation_changed','installation_restore_failed','startup_timeout','worker_exited','worker_failed','worker_timeout'];
     onFailure(known.includes(error.message)?error.message:'update_failed');
-    publish(controller.signal.aborted?'cancelled':['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)?'deferred':'paused');
+    publish(controller.signal.aborted?'cancelled':deferred?'deferred':'paused');
    }
    finally{controller=null;}
   })().catch(()=>publish('unavailable')).finally(()=>{controller=null;flight=null;});
@@ -141,8 +145,8 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
  const imageHostEntry=path.join(environment.target,'bin/codex-image-host.mjs');
  const start=(target,options={})=>pendingWorker=launch(target,{args,env:{...env,CCDX_SUPERVISED_IMAGE_HOST_ENTRY:imageHostEntry},...options,onPreference:enabled=>{if(!enabled)scheduler?.cancel();},onManualUpdate:()=>{void requestManualUpdate?.();}});
  const stop=()=>{if(stopping)return;stopping=true;timers.clearInterval(timer);scheduler?.cancel();manualController?.abort();void worker?.stop().catch(()=>{});if(pendingWorker!==worker)void pendingWorker?.stop().catch(()=>{});for(const item of retired)void item.worker.stop().catch(()=>{});};
- processObj.once('SIGINT',stop);processObj.once('SIGTERM',stop);
- if(processObj.platform!=='win32')processObj.once('SIGHUP',stop);
+ processObj.on('SIGINT',stop);processObj.on('SIGTERM',stop);
+ if(processObj.platform!=='win32')processObj.on('SIGHUP',stop);
  try{
   await verify(current.target,version,{brokerRequired:fs.existsSync(path.join(current.target,'node_modules/@azure/msal-node-runtime'))});
   if(stopping)return 0;
@@ -174,15 +178,17 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
       if(!release||!isVersionGreater(release.version,version)){worker.status({phase:'current',manual:true});return;}
       worker.status({phase:'preparing',version:release.version,manual:true});
       const candidate=await prepare(release,{environment,env,fetchImpl,signal:manualController.signal});
+      let promoted=false;
       try {
         const latest=await worker.call('inspect');
         if(latest.antigravity_gateway_active)throw new Error('antigravity_gateway_active');
         if(latest.busy||latest.activity?.active>0)throw new Error('service_busy');
         const effectiveBaseline=latest.fingerprint===baseline.fingerprint&&JSON.stringify(latest.business)===JSON.stringify(baseline.business)?latest:baseline;
         await installCandidate(candidate,effectiveBaseline,{signal:manualController.signal},true);
+        promoted=true;
         worker.status({phase:'updated',version,manual:true});
       }
-      catch(error){candidate.cleanup();throw error;}
+      catch(error){if(!promoted)candidate.cleanup();throw error;}
     })().catch(error=>{
       const phase=error.message==='antigravity_gateway_active'?'gateway_active':error.message==='service_busy'?'deferred':'failed';
       worker.status({phase,manual:true});
@@ -199,7 +205,8 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
    prepare:(release,options)=>prepare(release,{environment,env,...options,fetchImpl}),
    apply:installCandidate,
   });
-  timer=timers.setInterval(()=>scheduler.tick(),60000);timer.unref?.();
+  const reapRetired=async()=>{for(const item of [...retired]){try{await item.worker.stop();item.current.cleanup();retired.delete(item);}catch{}}};
+  timer=timers.setInterval(()=>retired.size?reapRetired().then(()=>scheduler.tick()):scheduler.tick(),60000);timer.unref?.();
   // An unexpected worker exit is reported once. A deliberate Ctrl+C never restarts it.
   while(!stopping){const observed=worker;await observed.exited;if(manualFlight)await manualFlight;if(scheduler.busy)await scheduler.wait();if(worker!==observed)continue;break;}
   const deliberate=stopping;stop();await scheduler.close();await worker.stop();return deliberate?0:1;

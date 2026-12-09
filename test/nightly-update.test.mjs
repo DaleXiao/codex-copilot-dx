@@ -17,7 +17,7 @@ test('nightly preparation recovers an npm policy refusal offline before touching
  const prefix=path.join(root,'global'),target=path.join(prefix,...(process.platform==='win32'?[]:['lib']),'node_modules/codex-copilot-dx');
  fs.mkdirSync(target,{recursive:true});fs.writeFileSync(path.join(target,'old.txt'),'old runtime');
  const make=extra=>{const b=Buffer.from(JSON.stringify({name:'codex-copilot-dx',version:'1.2.999',...extra})),h=Buffer.alloc(512);h.write('package/package.json');h.write(b.length.toString(8).padStart(11,'0'),124);h[156]=48;return gzipSync(Buffer.concat([h,b,Buffer.alloc((512-b.length%512)%512),Buffer.alloc(1024)]));};
- const normal=make({}),complete=make({ccdx_runtime:{schema:1,target:runtimeReleaseTarget()},bundleDependencies:['sharp','smol-toml','@azure/msal-node-runtime']});
+ const normal=make({}),complete=make({ccdx_runtime:{schema:1,target:runtimeReleaseTarget()},bundleDependencies:['sharp','smol-toml','ajv','@azure/msal-node-runtime']});
  const name='codex-copilot-dx-1.2.999',manifest=`${createHash('sha256').update(normal).digest('hex')}  ${name}.tgz\n${createHash('sha256').update(complete).digest('hex')}  ${name}-${runtimeReleaseTarget()}.tgz\n`;
  const calls=[],candidate=await prepareNightlyRelease({version:'1.2.999'},{environment:{prefix,target,npmCli:process.execPath},root:path.join(root,'candidate'),env:{},
   fetchImpl:async url=>new Response(url.endsWith('SHA256SUMS')?manifest:url.endsWith(`${name}.tgz`)?normal:complete),verify:async()=>{},
@@ -498,4 +498,23 @@ test('service worker resume skips handlers.resume when unreleased and resets dra
   assert.equal(worker.draining, false, 'draining must be cleared even after handlers.resume throws');
   failResume = false;
   assert.equal((await rpc('quiesce')).error, undefined);
+});
+
+test('deferred nightly attempt resets attempted_day so the same window can retry once idle returns', async () => {
+  let clock = localDate(), total = 0, checks = 0, applied = 0, cleaned = 0;
+  const phases = [];
+  const scheduler = createNightlyScheduler({
+    enabled: () => true, now: () => clock, currentVersion: () => '1.6.9',
+    inspect: async () => ({ busy: false, activity: { active: 0, total } }),
+    lookup: async () => { checks++; return { version: '1.6.10', published_at: new Date(+clock - 90000000).toISOString() }; },
+    prepare: async () => { if (checks === 1) total++; return { cleanup() { cleaned++; } }; },
+    apply: async () => { applied++; },
+    status: value => phases.push(value.phase),
+  });
+  await scheduler.tick();
+  for (let i = 0; i < 10; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
+  assert.equal(checks, 1); assert.equal(cleaned, 1); assert.equal(applied, 0); assert.equal(phases.at(-1), 'deferred');
+  for (let i = 0; i < 10; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
+  assert.equal(checks, 2); assert.equal(applied, 1); assert.equal(phases.at(-1), 'updated');
+  await scheduler.close();
 });

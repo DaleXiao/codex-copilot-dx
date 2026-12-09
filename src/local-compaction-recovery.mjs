@@ -282,6 +282,8 @@ export async function recoverLocalCompaction(reqContext, { request, env = proces
     prepared.currentInputStart = currentInputStart < 0 ? prepared.body.input.length : currentInputStart;
     prepared.surface = reqContext.surface;
     prepared.routePlan = reqContext.routePlan;
+    prepared.privacyRestore = reqContext.privacyRestore;
+    prepared.protectCompactionResult = reqContext.protectCompactionResult;
     transferred = true;
     return { reqContext: prepared, releasePreparation: release, recovery: { source: "local_codex_rollout", restored_items: restored.items.length,
       compaction_items_removed: 1, reasoning_items_removed: input.filter(item => item?.type === "reasoning").length,

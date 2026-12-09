@@ -482,3 +482,23 @@ test("Gemini leaves() skips JSON.rawJSON and thoughtSignature parts mask and res
   assert.equal(restored.candidates[0].content.parts[2].thoughtSignature, "sig-r2");
   session.release();
 });
+
+test("maskPrivacyRequest handles empty and string-literal tool arguments and preserves untouched history via COW", async () => {
+  const untouchedCall = { type: "function_call", name: "lookup", call_id: "c1", arguments: '{  "untouched" : 1, "big": 9007199254740993  }' };
+  const emptyCall = { type: "function_call", name: "ping", call_id: "c2", arguments: "" };
+  const stringArgCall = { type: "function_call", name: "echo", call_id: "c3", arguments: JSON.stringify(`token ${key}`) };
+  const untouchedMsg = { type: "message", role: "user", content: [{ type: "input_text", text: "ordinary text" }] };
+  const dirtyMsg = { type: "message", role: "user", content: [{ type: "input_text", text: `secret ${key}` }] };
+  const input = { model: "gpt-5", input: [untouchedMsg, untouchedCall, emptyCall, stringArgCall, dirtyMsg] };
+  const saved = structuredClone(input);
+
+  const session = await maskPrivacyRequest(input, { ...options, protocol: "responses" });
+  assert.deepEqual(input, saved, "original input must never be mutated");
+  assert.equal(session.body.input[0], untouchedMsg, "untouched message reference is shared via COW");
+  assert.equal(session.body.input[1], untouchedCall, "untouched function_call keeps byte-identical arguments");
+  assert.equal(session.body.input[2].arguments, "", "empty function_call.arguments is allowed");
+  assert.equal(JSON.parse(session.body.input[3].arguments).includes(key), false, "top-level string tool argument is masked");
+  assert.equal(session.restoreValue({ arguments: session.body.input[3].arguments }).arguments, stringArgCall.arguments);
+  assert.equal(session.body.input[4].content[0].text.includes(key), false);
+  session.release();
+});

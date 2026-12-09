@@ -35,8 +35,8 @@ try {
   const actualVersion = (await run(process.execPath, [npm, "--version"], { timeout: 10000 })).stdout.trim();
   assert.equal(actualVersion, "12.0.1");
   await artifact("codex-copilot-dx", oldVersion);
-  const source = await artifact("codex-copilot-dx", version, { sharp: "0.35.5", "smol-toml": "1.9.1" });
-  await artifact("sharp", "0.35.5", { "fixture-leaf": "1.0.0" });await artifact("smol-toml", "1.9.1");await artifact("fixture-leaf", "1.0.0");
+  const source = await artifact("codex-copilot-dx", version, { sharp: "0.35.5", "smol-toml": "1.9.1", ajv: "8.18.0" });
+  await artifact("sharp", "0.35.5", { "fixture-leaf": "1.0.0" });await artifact("smol-toml", "1.9.1");await artifact("ajv", "8.18.0");await artifact("fixture-leaf", "1.0.0");
   const full = path.join(root, "complete", "package");fs.mkdirSync(full, { recursive: true });
   fs.cpSync(source, full, { recursive: true });
   for (const [name, entry] of artifacts) {
@@ -49,7 +49,7 @@ try {
   fs.writeFileSync(path.join(native, "package.json"), JSON.stringify({ name: "@azure/msal-node-runtime", version: "0.20.6" }));
   const fullMeta = JSON.parse(fs.readFileSync(path.join(full, "package.json")));
   fullMeta.optionalDependencies = { "@azure/msal-node-runtime": "0.20.6" };
-  fullMeta.bundleDependencies = ["sharp", "smol-toml", "@azure/msal-node-runtime"];
+  fullMeta.bundleDependencies = ["sharp", "smol-toml", "ajv", "@azure/msal-node-runtime"];
   fullMeta.ccdx_runtime = { schema: 1, target: runtimeReleaseTarget() };
   fs.writeFileSync(path.join(full, "package.json"), JSON.stringify(fullMeta));
   const fullFile = path.join(root, "complete.tgz");await tar.c({ cwd: path.dirname(full), gzip: true, file: fullFile }, ["package"]);

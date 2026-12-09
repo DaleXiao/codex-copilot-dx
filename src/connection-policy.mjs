@@ -278,8 +278,11 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
       throw accessError("ccdx_connections_action_invalid");
     if (input.id === "m365" && input.enabled && env.CCDX_M365 === "0")
       throw accessError("ccdx_provider_environment_disabled", 409);
-    if (input.id === "m365" && !input.enabled && legacy.snapshot().m365.claude.requests?.active > 0)
-      throw accessError("ccdx_source_busy", 409);
+    if (input.id === "m365" && !input.enabled) {
+      const m365 = legacy.snapshot().m365;
+      if (m365.active_requests > 0 || m365.claude.requests?.active > 0)
+        throw accessError("ccdx_source_busy", 409);
+    }
     if (!input.enabled) {
       const impact = sourceImpact(input.id);
       if (input.impact_revision !== undefined && input.impact_revision !== impact.revision)

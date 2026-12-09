@@ -1,4 +1,5 @@
 import { cacheReadTokens, usageCacheHitRate, usageProvider } from "./usage-store.mjs";
+import { createCivilDateFormatter, parseUsageTimestamp } from "./usage-query.mjs";
 
 const DAY_MS = 86400000;
 const DAYS = 365;
@@ -6,8 +7,8 @@ const MAX_MODELS = 100;
 const TOKEN_FIELDS = ["input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "cache_hit_unknown_requests", "cache_hit_invalid_requests", "cache_hit_known_requests", "cache_hit_input_tokens", "cache_hit_read_tokens"];
 
 export function createUsageAnalytics({ timeZone = "UTC", now = Date.now(), qualifyProviders = false, from: rangeFrom = "", to: rangeTo = "" } = {}) {
-  const formatter = new Intl.DateTimeFormat("sv-SE", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
-  const today = rangeTo || formatter.format(new Date(now));
+  const formatter = createCivilDateFormatter(timeZone);
+  const today = rangeTo || formatter.format(now);
   const end = Date.parse(`${today}T00:00:00Z`);
   const start = Math.max(end - (DAYS - 1) * DAY_MS, rangeFrom ? Date.parse(rangeFrom) : -Infinity);
   const from = new Date(start).toISOString().slice(0, 10);
@@ -50,11 +51,11 @@ export function createUsageAnalytics({ timeZone = "UTC", now = Date.now(), quali
   return {
     advanceTime(value) { now = value; },
     record(record, summary) {
-      const timestamp = typeof record.ts === "string" ? Date.parse(record.ts) : NaN;
+      const timestamp = parseUsageTimestamp(record.ts);
       if (!Number.isFinite(timestamp) || timestamp > now) { undated += 1; return; }
       first = Math.min(first, timestamp);
       last = Math.max(last, timestamp);
-      const date = formatter.format(new Date(timestamp));
+      const date = formatter.format(timestamp);
       if (date > today) return;
       let point = date < from ? earlier : dates.get(date);
       if (!point) { point = { requests: 0, byModel: new Map() }; dates.set(date, point); }
@@ -66,7 +67,7 @@ export function createUsageAnalytics({ timeZone = "UTC", now = Date.now(), quali
       add(point.byModel.get(model), summary.totals);
     },
     snapshot() {
-      const firstDate = Number.isFinite(first) ? formatter.format(new Date(first)) : null;
+      const firstDate = Number.isFinite(first) ? formatter.format(first) : null;
       const days = Array.from({ length: Math.floor((end - start) / DAY_MS) + 1 }, (_, index) => {
         const date = new Date(start + index * DAY_MS).toISOString().slice(0, 10);
         const point = dates.get(date);
@@ -77,9 +78,9 @@ export function createUsageAnalytics({ timeZone = "UTC", now = Date.now(), quali
           models: point ? [...point.byModel].map(([model, values]) => ({ model, ...row(values) })) : [],
         };
       });
-      return { time_zone: formatter.resolvedOptions().timeZone, from, to: today, first_date: firstDate,
+      return { time_zone: formatter.timeZone, from, to: today, first_date: firstDate,
         ...(earlier.requests ? { earlier: { date: "earlier", before: from, available: true, ...row(earlier), models: [...earlier.byModel].map(([model, values]) => ({ model, ...row(values) })) } } : {}),
-        last_date: Number.isFinite(last) ? formatter.format(new Date(last)) : null,
+        last_date: Number.isFinite(last) ? formatter.format(last) : null,
         undated_records: undated, models_truncated: modelsTruncated, models: [...models].sort(), days };
     },
   };

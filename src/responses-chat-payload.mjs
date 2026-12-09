@@ -110,9 +110,11 @@ export async function prepareResponsesChatPayload(reqContext, {
     responsesPayload = { bodyText: prepared.bodyText, bodyBytes: prepared.bodyBytes };
     adapted = prepared.adapted;
     stage = prepared.stage;
-    finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
-    assertActive?.();
-    finalChat = jsonPayload(finalChatReq, assertActive);
+    if (prepared.adapted) {
+      finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
+      assertActive?.();
+      finalChat = jsonPayload(finalChatReq, assertActive);
+    }
   }
 
   while (finalChat.bodyBytes > limit) {

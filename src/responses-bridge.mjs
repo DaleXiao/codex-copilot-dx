@@ -429,6 +429,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     await onError(resp.status, await readBoundedResponseText(resp, {
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
       label: "Copilot Chat error body",
+      signal,
     }), undefined, resp);
     return false;
   }

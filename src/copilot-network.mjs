@@ -4,6 +4,19 @@ import { proveUpstreamNotSent } from "./source-transport.mjs";
 const PROXY_REVISION_MS = 30_000;
 const MAX_TARGETS = 12;
 
+function waitReadyWithSignal(ready, signal) {
+  if (!signal) return ready;
+  if (signal.aborted) return Promise.reject(proveUpstreamNotSent(signal.reason));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(proveUpstreamNotSent(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+    ready.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 export function createCopilotNetwork({ env = process.env, now = Date.now, create = createApiNetwork, platform = process.platform,
   initTimeoutMs = platform === "win32" ? 30_000 : 3500 } = {}) {
   const entries = new Map();
@@ -42,7 +55,7 @@ export function createCopilotNetwork({ env = process.env, now = Date.now, create
         entries.set(key, current);
         entry = current;
       }
-      const network = await entry.ready;
+      const network = await waitReadyWithSignal(entry.ready, init.signal);
       if (init.signal?.aborted) throw proveUpstreamNotSent(init.signal.reason);
       if (!network.healthy() && attempt === 0) continue;
       return network.fetch(url, init);

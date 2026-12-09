@@ -17,6 +17,7 @@ import {
 import { status } from "./status.mjs";
 import { cancelResponseBody } from "./auth-device-flow.mjs";
 import { abortError, isAbortError, waitForSingleflight } from "./async-signal.mjs";
+import { readBoundedResponseText } from "./upstream-body.mjs";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -264,7 +265,22 @@ export function createCopilotTokenSession({
         transient: response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500,
       });
     }
-    const data = await response.json();
+    let data;
+    try {
+      if (response?.body || typeof response?.text === "function") {
+        const text = await readBoundedResponseText(response, {
+          maxBytes: 256 * 1024,
+          label: "Copilot token response",
+          signal,
+        });
+        data = JSON.parse(text);
+      } else {
+        data = await response.json();
+      }
+    } catch (error) {
+      if (!isAbortError(error, signal)) throw transientRefreshError(error);
+      throw error;
+    }
     const identity = await identityForToken(credentials.token, credentials.identity, {
       home: resolvedHome,
       fetchImpl,

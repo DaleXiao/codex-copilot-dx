@@ -436,3 +436,25 @@ test("model-side cancellation during disable does not retry and respawn the work
   await assert.rejects(detection.find(["hello"]), { code: "ccdx_privacy_cancelled" });
   assert.equal(calls, 1);
 });
+
+test("shared waiters report accurate wait timing even when an earlier waiter omitted onWait", async t => {
+  const now = t.mock.method(performance, "now");
+  let time = 0;
+  now.mock.mockImplementation(() => time);
+  const calls = [];
+  const detection = createPrivacyDetection({ find: texts => new Promise(resolve => calls.push({ texts, resolve })) }, { maxConcurrent: 1 });
+  t.after(() => detection.close());
+  const blocker = detection.find(["blocker"]);
+  const firstNoWait = detection.find(["shared-text"]);
+  time = 10;
+  const observed = [];
+  const secondWithWait = detection.find(["shared-text"], { onWait: value => observed.push(value) });
+  time = 30;
+  calls[0].resolve([[]]);
+  await blocker;
+  await waitFor(() => calls.length === 2);
+  time = 55;
+  calls[1].resolve([[]]);
+  await Promise.all([firstNoWait, secondWithWait]);
+  assert.deepEqual(observed, [{ queueMs: 20, engineMs: 25 }]);
+});

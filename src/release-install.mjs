@@ -112,7 +112,7 @@ export async function downloadRelease(tag, { fetchImpl = fetch, directory, signa
   const metadata = packageMetadata(bytes, { complete });
   if (metadata.version !== version) throw new Error("Release package version does not match its tag");
   if (complete && (metadata.ccdx_runtime?.schema !== 1 || metadata.ccdx_runtime.target !== target
-    || !Array.isArray(metadata.bundleDependencies) || !["sharp", "smol-toml", "@azure/msal-node-runtime"].every(name => metadata.bundleDependencies.includes(name)))) {
+    || !Array.isArray(metadata.bundleDependencies) || !["sharp", "smol-toml", "ajv", "@azure/msal-node-runtime"].every(name => metadata.bundleDependencies.includes(name)))) {
     throw new Error("Complete Release package does not match this runtime or lacks bundled dependencies");
   }
   const file = path.join(directory, name);fs.writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });return { file, name, version, complete };
@@ -164,7 +164,7 @@ export function protectInstallation({ target, prefix, platform = process.platfor
       if (finalized) return;
       try {
         for (const { file, copy, existed } of saved) {
-          fs.rmSync(file, { recursive: true, force: true });
+          fs.rmSync(file, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
           if (existed) copyEntry(copy, file);
         }
       } catch (error) {
@@ -178,8 +178,57 @@ export function protectInstallation({ target, prefix, platform = process.platfor
   };
 }
 
+export function resolveNpmCliPath({ npm, env = process.env, platform = process.platform, execPath = process.execPath } = {}) {
+  const windows = platform === "win32";
+  const paths = windows ? path.win32 : path;
+  const isFile = file => { try { return Boolean(file) && fs.statSync(file).isFile(); } catch { return false; } };
+  const fromBinary = binary => {
+    if (!binary) return null;
+    if (!windows) {
+      try {
+        const real = fs.realpathSync(binary);
+        return isFile(real) ? real : null;
+      } catch { return null; }
+    }
+    const dir = paths.dirname(binary);
+    for (const candidate of [
+      paths.join(dir, "node_modules", "npm", "bin", "npm-cli.js"),
+      paths.join(dir, "..", "node_modules", "npm", "bin", "npm-cli.js"),
+    ]) if (isFile(candidate)) return candidate;
+    return null;
+  };
+  const candidates = [];
+  if (npm) candidates.push(fromBinary(npm));
+  const envCli = String(env?.npm_execpath || "").trim();
+  if (envCli && /\.[cm]?js$/i.test(envCli) && isFile(envCli)) candidates.push(envCli);
+  if (execPath && platform === process.platform) {
+    const execDir = paths.dirname(execPath);
+    const siblings = windows
+      ? [paths.join(execDir, "node_modules", "npm", "bin", "npm-cli.js")]
+      : [paths.join(execDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")];
+    for (const candidate of siblings) if (isFile(candidate)) candidates.push(candidate);
+  }
+  if (!npm) {
+    const search = Object.entries(env || {}).find(([key]) => key.toLowerCase() === "path")?.[1] || "";
+    const found = search.split(windows ? ";" : ":").filter(Boolean)
+      .map(dir => paths.join(dir.replace(/^"|"$/g, ""), windows ? "npm.cmd" : "npm"))
+      .find(isFile);
+    if (found) candidates.push(fromBinary(found));
+  }
+  return candidates.find(Boolean) || null;
+}
+
+export function runtimeVerificationScript(target, version, { brokerRequired = false } = {}) {
+  const pkgFile = JSON.stringify(path.join(target, "package.json"));
+  const expectedVersion = JSON.stringify(version);
+  const brokerCheck = brokerRequired
+    ? "if(!r('@azure/msal-node-runtime').msalNodeRuntime)throw Error('Native broker unavailable');"
+    : "";
+  return `const {createRequire}=require('node:module');const r=createRequire(${pkgFile});const pkg=r('./package.json');if(pkg.name!=='codex-copilot-dx'||pkg.version!==${expectedVersion})throw Error('Version mismatch');r('smol-toml');r('ajv');r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerCheck}}).catch(e=>{console.error(e.message);process.exitCode=1});`;
+}
+
 export function verifyPackageRuntime(target, version, { brokerRequired = false } = {}) {
-  const code = `const {createRequire}=require('node:module');const r=createRequire(${JSON.stringify(path.join(target, "package.json"))});const pkg=r('./package.json');if(pkg.name!=='codex-copilot-dx'||pkg.version!==${JSON.stringify(version)})throw Error('Version mismatch');r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerRequired ? "if(!r('@azure/msal-node-runtime').msalNodeRuntime)throw Error('Native broker unavailable');" : ""}}).catch(e=>{console.error(e.message);process.exitCode=1});`;
+  const code = runtimeVerificationScript(target, version, { brokerRequired });
   execFileSync(process.execPath, ["-e", code], { timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
   const output = execFileSync(process.execPath, [path.join(target, "bin", "cli.mjs"), "version"], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
   if (!output.includes(`ccdx v${version} `)) throw new Error("Installed command version could not be verified");

@@ -222,3 +222,41 @@ test("compaction summary insertion alternates roles for gemini and messages", ()
   const msgOut = compactionItems(msgPlan.rewrite("summary"), "messages");
   assert.equal(msgOut.map(item => item.role).join(","), "user,assistant,user");
 });
+
+test("Messages compression inserts an assistant bridge when later assistant turns are omitted between human turns", () => {
+  const body = { model: "m", messages: [
+    { role: "user", content: "turn 1" },
+    { role: "assistant", content: "answer 1" },
+    { role: "user", content: "turn 2" },
+    { role: "assistant", content: "answer 2" },
+    { role: "user", content: "turn 3" },
+  ] };
+  const plan = planContextCompaction(body, { protocol: "messages", ...limits });
+  const out = compactionItems(plan.rewrite("summary"), "messages");
+  assert.equal(out.map(item => item.role).join(","), "user,assistant,user,assistant,user");
+});
+
+test("compaction active slot is released if AbortSignal.any throws synchronously", async () => {
+  const service = createContextCompactionService({ enabled: () => true });
+  const body = { model: "m", input: [
+    { type: "message", role: "user", content: "start" },
+    { type: "message", role: "assistant", content: "old fact" },
+    { type: "message", role: "user", content: "next" },
+  ] };
+  await assert.rejects(
+    service.run({
+      body,
+      protocol: "responses",
+      scope: "test",
+      key: "k".repeat(32),
+      source: "api",
+      client: "codex",
+      inputLimit: 16000,
+      nativeCompaction: false,
+      summarize: async () => ({ text: "sum" }),
+      options: { signal: "not-a-signal" },
+    }),
+    { code: "ccdx_compaction_failed" },
+  );
+  assert.equal(service.snapshot().active_recoveries, 0);
+});

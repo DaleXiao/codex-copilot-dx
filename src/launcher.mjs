@@ -1,5 +1,6 @@
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { installedWindowsPredictionApp, windowsPredictionAppProcesses } from "./native-prediction-windows.mjs";
 import { status } from "./status.mjs";
@@ -10,10 +11,14 @@ export { ensureAuth } from "./auth.mjs";
 
 // Prefer the Codex bundle identifier, then fall back to its known app paths.
 const CODEX_BUNDLE_ID = "com.openai.codex";
-const APP_PATH_CANDIDATES = [
-  "/Applications/Codex.app",
-  "/Applications/ChatGPT.app",
-];
+function appPathCandidates(home = os.homedir()) {
+  return [
+    "/Applications/Codex.app",
+    "/Applications/ChatGPT.app",
+    path.join(home, "Applications", "Codex.app"),
+    path.join(home, "Applications", "ChatGPT.app"),
+  ];
+}
 
 export function autoLaunchEnabled(env = process.env, options = {}) {
   const raw = env.CCDX_AUTO_LAUNCH;
@@ -37,12 +42,12 @@ function tryOpen(args, { spawnImpl = spawn } = {}) {
 }
 
 // Build the ordered list of launch attempts: bundle id first, then paths.
-export function launchAttempts() {
-  return [["-b", CODEX_BUNDLE_ID], ...APP_PATH_CANDIDATES.map((path) => [path])];
+export function launchAttempts({ home = os.homedir() } = {}) {
+  return [["-b", CODEX_BUNDLE_ID], ...appPathCandidates(home).map((candidate) => [candidate])];
 }
 
-export function macPredictionAppProcesses(app, { exec = execFileSync } = {}) {
-  if (!APP_PATH_CANDIDATES.includes(app)) throw new Error("Unknown macOS prediction App");
+export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.homedir() } = {}) {
+  if (!appPathCandidates(home).includes(app)) throw new Error("Unknown macOS prediction App");
   const options = { encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 };
   const listing = exec("/bin/ps", ["-axo", "pid=,comm="], options);
   const rows = [];
@@ -128,10 +133,11 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
   const imageArgs = platform === "darwin" && imageHost?.env?.CODEX_CLI_PATH
     ? ["--env", "CODEX_CLI_PATH=" + imageHost.env.CODEX_CLI_PATH] : [];
   if (imageArgs.length) log(status("info", "Image host configured for the next Codex launch and new chats; a running App is not restarted"));
-  const imageApp = imageArgs.length && APP_PATH_CANDIDATES.includes(imageHost.app) ? imageHost.app : null;
+  const appCandidates = appPathCandidates();
+  const imageApp = imageArgs.length && appCandidates.includes(imageHost.app) ? imageHost.app : null;
   const warnRunningImageApp = () => log(status("warn", "Codex is already running. If the image tool is missing, fully quit the App and start it through CCDX."));
   const extraArgs = isPredictionPacUrl(predictionPacUrl)
-    && APP_PATH_CANDIDATES.includes(predictionApp)
+    && appCandidates.includes(predictionApp)
     ? ["--args", `--proxy-pac-url=${predictionPacUrl}`] : [];
   if (extraArgs.length) {
     try {
@@ -168,7 +174,7 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
     try { if (macAppProcesses(imageApp).length) warnRunningImageApp(); }
     catch { log(status("warn", "Could not check the running Codex App. If the image tool is missing, start the App through CCDX after quitting it.")); }
   }
-  const attempts = imageArgs.length && APP_PATH_CANDIDATES.includes(imageHost.app) ? [[imageHost.app]] : launchAttempts();
+  const attempts = imageApp ? [[imageApp]] : launchAttempts();
   for (const attempt of attempts) {
     const args = [...attempt, ...imageArgs, ...extraArgs];
     if (await tryOpen(args, { spawnImpl })) {

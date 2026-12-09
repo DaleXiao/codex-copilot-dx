@@ -24,7 +24,7 @@ export const isAntigravityUserInput = item => item?.role === "user" && Array.isA
   && item.parts.every(part => part && Object.keys(part).length === 1 && (typeof part.text === "string" || imageInput(part)))
   && item.parts.some(part => typeof part.text === "string" ? part.text.trim() : imageInput(part));
 
-export function serializedHistoryItem(item) {
+function serializedHistoryItem(item) {
   if (item?.role !== "model" || !Array.isArray(item.parts)) {
     return canonical(item) ?? "null";
   }

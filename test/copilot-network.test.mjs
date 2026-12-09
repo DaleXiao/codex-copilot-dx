@@ -107,3 +107,13 @@ test("Copilot network rebuilds when a freshly acquired transport is unhealthy be
   assert.equal(builds, 2);
   assert.deepEqual(used, [2]);
 });
+
+test("Copilot network honours caller abort while waiting for transport initialization", async () => {
+  const held = Promise.withResolvers();
+  const fetch = createCopilotNetwork({ now: () => 0, env: {}, create: () => held.promise });
+  const controller = new AbortController();
+  const pending = fetch("https://example.test/chat/completions", { method: "POST", body: "fixture", signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  held.resolve({ healthy: () => true, fetch: async () => Response.json({ ok: true }), retire() {}, close() {} });
+});

@@ -83,3 +83,11 @@ test("concurrent error bodies are bounded; excess failures fall back immediately
   assert.equal(await readSafeUpstreamReason(extra), null);assert.equal(cancelled, 1);
   controllers.forEach(controller => controller.abort());await Promise.all(jobs);assert.equal(cancelled, 5);
 });
+
+test("context_window_exceeded extracts text maximum without overwriting structured error.maximum", () => {
+  const fromText = classifyUpstreamError({ error: { code: "context_window_exceeded", message: "Maximum context length is 128000 tokens." } }, 400);
+  assert.equal(fromText?.code, "context_window_exceeded");
+  assert.equal(fromText?.maximum, 128000);
+  const structured = classifyUpstreamError({ error: { code: "context_window_exceeded", maximum: 200000, message: "Maximum context length is 128000 tokens." } }, 400);
+  assert.equal(structured?.maximum, 200000);
+});

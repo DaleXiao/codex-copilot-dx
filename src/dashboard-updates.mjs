@@ -1,8 +1,6 @@
-import fs from "node:fs";
-import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createNpmReleaseFetch, stableVersion } from "./release-install.mjs";
+import { createNpmReleaseFetch, resolveNpmCliPath, stableVersion } from "./release-install.mjs";
 import { isVersionGreater } from "./version.mjs";
 import { ADAPTER_VERSION } from "./running-adapter.mjs";
 import { readBoundedResponseText } from "./upstream-body.mjs";
@@ -11,13 +9,9 @@ const API = "https://api.github.com/repos/DaleXiao/codex-copilot-dx/releases";
 const run = promisify(execFile);
 
 async function releaseFetch() {
-  const env = process.env, windows = process.platform === "win32", paths = windows ? path.win32 : path;
-  const search = Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] || "";
-  const npm = search.split(windows ? ";" : ":").filter(Boolean)
-    .map(directory => paths.join(directory.replace(/^"|"$/g, ""), windows ? "npm.cmd" : "npm"))
-    .find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
-  if (!npm) throw new Error("npm unavailable");
-  const cli = windows ? paths.join(paths.dirname(npm), "node_modules", "npm", "bin", "npm-cli.js") : fs.realpathSync(npm);
+  const env = process.env;
+  const cli = resolveNpmCliPath({ env });
+  if (!cli) throw new Error("npm unavailable");
   // Read only the installer's named network settings, off the service event loop.
   const { stdout } = await run(process.execPath, [cli, "config", "get", "--global", "https-proxy", "proxy", "noproxy", "cafile", "strict-ssl", "offline"],
     { env, encoding: "utf8", timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true });

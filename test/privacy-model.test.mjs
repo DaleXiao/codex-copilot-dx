@@ -348,3 +348,14 @@ test("stop+reload during async load never spawns duplicate workers or clobbers t
   assert.deepEqual(await model.find(["ok"]), [[]]);
   assert.equal(model.snapshot().state, "ready");
 });
+
+test("installing the current component prunes superseded versions older than N-1 while preserving rollback", async t => {
+  const f = await fixture(t, { release: "1.6.7" });
+  for (const old of ["1.3.8", "1.3.9", "1.3.13"]) {
+    await fs.mkdir(path.join(f.model.paths.components, old), { recursive: true });
+    await fs.writeFile(path.join(f.model.paths.components, old, f.model.paths.name), "old");
+  }
+  await f.model.download();
+  const remaining = (await fs.readdir(f.model.paths.components)).sort();
+  assert.deepEqual(remaining, ["1.6.7", PRIVACY_COMPONENT_RELEASE].sort());
+});

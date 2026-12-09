@@ -444,7 +444,7 @@ export function createResponsesHandler(options) {
         };
         if (streaming) {
           let streamResponseHeaders = null;
-          const streamMetadata = { response: {}, model, sequenceNumber: 0 };
+          const streamMetadata = { response: {}, model: upstreamModel, sequenceNumber: 0 };
           const keepalive = createSseKeepalive({ res, signal: abort.signal, intervalMs: keepaliveIntervalMs });
           let successful;
           try { successful = await forwardToChat(chatReq, async (event, data) => {
@@ -464,7 +464,7 @@ export function createResponsesHandler(options) {
               ? data.sequence_number + 1 : streamMetadata.sequenceNumber + 1;
             if (event === "response.completed" || event === "response.incomplete") {
               if (event === "response.completed") rememberResponseHistory(prepared, prepared.privacyRestore?.(data.response) || data.response);
-              recordResponsesUsage({ surface: prepared.surface, mode: "stream", model, response: data.response, event: data });
+              recordResponsesUsage({ surface: prepared.surface, mode: "stream", model: upstreamModel, response: data.response, event: data });
             }
             return true;
           }, () => { if (!res.writableEnded) res.end(); }, async (statusCode, errMsg, error, upstreamResponse) => {
@@ -488,7 +488,7 @@ export function createResponsesHandler(options) {
                 response: { ...streamMetadata.response, object: "response", status: "incomplete", output: [],
                   incomplete_details: { reason: "invalid_tool_call" } } };
               await writeOrDrain(res, `event: response.incomplete\ndata: ${JSON.stringify(incomplete)}\n\n`, { signal: AbortSignal.timeout(1000) }).catch(() => false);
-              markResponseTerminal("incomplete", { model, origin: "carbon_tool_validation", reason: "invalid_tool_call" });
+              markResponseTerminal("incomplete", { model: upstreamModel, origin: "carbon_tool_validation", reason: "invalid_tool_call" });
               if (!res.destroyed && !res.writableEnded) res.end();
               return;
             }
@@ -530,6 +530,7 @@ export function createResponsesHandler(options) {
               : await readBoundedResponseText(upstream, {
                 maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
                 label: "Copilot Chat error body",
+                signal: abort.signal,
               });
             if (!upstream.ok) {
               markResponseErrorOrigin("upstream_http");
@@ -537,14 +538,14 @@ export function createResponsesHandler(options) {
               sendUpstreamError(res, upstream, data);
               return;
             }
-            const response = chatToResponses(JSON.parse(data), model, { toolChoice, ...(carbonBridge ? { toolAdapter: carbonBridge } : {}) });
+            const response = chatToResponses(JSON.parse(data), upstreamModel, { toolChoice, ...(carbonBridge ? { toolAdapter: carbonBridge } : {}) });
             markToolActivity(response);
             markResponseTerminal(response.status, {
-              model: response.model || model, origin: "chat_completion", reason: response.incomplete_details?.reason,
+              model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason,
             });
             rememberResponseHistory(prepared, prepared.privacyRestore?.(response) || response);
             if (response.status === "completed") imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));
-            recordResponsesUsage({ surface: prepared.surface, mode: "json", model, response, event: response });
+            recordResponsesUsage({ surface: prepared.surface, mode: "json", model: upstreamModel, response, event: response });
             res.writeHead(200, safeUpstreamResponseHeaders(upstream.headers, {
               contentType: "application/json",
             }));

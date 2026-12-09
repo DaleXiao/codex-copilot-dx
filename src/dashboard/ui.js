@@ -566,7 +566,7 @@ const dashboardRefresh = globalThis.ccdxRefresh.createController({
 });
 
 const autoRefreshKey = "ccdx.dashboard.autoRefresh";
-let liveCompleted = null;
+let liveCompleted = null, liveConnected = false;
 const liveActivity = globalThis.ccdxLive.create({
   visible: () => document.visibilityState === "visible",
   apply: data => {
@@ -578,6 +578,11 @@ const liveActivity = globalThis.ccdxLive.create({
   },
   tick: () => globalThis.ccdxDashboardFlow?.tick(),
   state: value => {
+    const nextLive = value === "live";
+    if (nextLive !== liveConnected) {
+      liveConnected = nextLive;
+      globalThis.dispatchEvent?.(new CustomEvent("ccdx:live-state", { detail: { live: liveConnected } }));
+    }
     if (value === "live") {
       element("connection").className = "badge good";
       globalThis.ccdxIcons?.set(element("connection"), "service_reachable", "connected");

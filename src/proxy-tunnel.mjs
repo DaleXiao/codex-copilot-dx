@@ -24,6 +24,34 @@ function readSocket(socket, ready, maxBytes = 16 * 1024) {
   });
 }
 
+function encodeSocks5Address(hostname) {
+  const ipVersion = net.isIP(hostname);
+  if (ipVersion === 4) {
+    return Buffer.from([1, ...hostname.split(".").map(Number)]);
+  }
+  if (ipVersion === 6) {
+    let addr = hostname.toLowerCase();
+    const lastColon = addr.lastIndexOf(":");
+    if (addr.includes(".")) {
+      const ipv4 = addr.slice(lastColon + 1).split(".").map(Number);
+      addr = `${addr.slice(0, lastColon)}:${((ipv4[0] << 8) | ipv4[1]).toString(16)}:${((ipv4[2] << 8) | ipv4[3]).toString(16)}`;
+    }
+    const [headRaw, tailRaw] = addr.split("::");
+    const head = headRaw ? headRaw.split(":") : [];
+    const tail = tailRaw !== undefined && tailRaw ? tailRaw.split(":") : [];
+    const groups = tailRaw !== undefined
+      ? [...head, ...new Array(8 - head.length - tail.length).fill("0"), ...tail]
+      : head;
+    const out = Buffer.alloc(17);
+    out[0] = 4;
+    for (let i = 0; i < 8; i++) out.writeUInt16BE(Number.parseInt(groups[i], 16), 1 + i * 2);
+    return out;
+  }
+  const host = Buffer.from(hostname);
+  if (host.length > 255) throw new Error("Proxy target hostname is too long");
+  return Buffer.concat([Buffer.from([3, host.length]), host]);
+}
+
 async function connectProxy(target, route, timeoutMs, pending) {
   const proxy = route.url;
   const targetPort = Number(target.port || (target.protocol === "http:" ? 80 : 443));
@@ -37,9 +65,11 @@ async function connectProxy(target, route, timeoutMs, pending) {
   try {
     await new Promise((resolve, reject) => {
       const event = proxy.protocol === "https:" ? "secureConnect" : "connect";
-      const failed = (error) => { socket.off(event, connected); reject(error); };
-      const connected = () => { socket.off("error", failed); resolve(); };
-      socket.once(event, connected); socket.once("error", failed);
+      const cleanup = () => { socket.off(event, connected); socket.off("error", failed); socket.off("close", closed); socket.off("end", closed); };
+      const failed = (error) => { cleanup(); reject(error); };
+      const closed = () => { cleanup(); reject(new Error("Proxy closed the connection")); };
+      const connected = () => { cleanup(); resolve(); };
+      socket.once(event, connected); socket.once("error", failed); socket.once("close", closed); socket.once("end", closed);
     });
     if (proxy.protocol.startsWith("socks5")) {
       const user = Buffer.from(decodeURIComponent(proxy.username)), password = Buffer.from(decodeURIComponent(proxy.password));
@@ -53,14 +83,13 @@ async function connectProxy(target, route, timeoutMs, pending) {
         socket.write(Buffer.concat([Buffer.from([1, user.length]), user, Buffer.from([password.length]), password]));
         const result = await auth; if (result[0] !== 1 || result[1] !== 0) throw new Error("SOCKS5 proxy authentication failed");
       }
-      const host = Buffer.from(target.hostname.replace(/^\[|\]$/g, ""));
-      if (host.length > 255) throw new Error("Proxy target hostname is too long");
+      const targetAddress = encodeSocks5Address(target.hostname.replace(/^\[|\]$/g, ""));
       const response = readSocket(socket, b => {
         if (b.length < 5) return null;
         const size = b[3] === 1 ? 10 : b[3] === 4 ? 22 : b[3] === 3 ? 7 + b[4] : 5;
         return b.length >= size ? size : null;
       });
-      socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([targetPort >> 8, targetPort & 255])]));
+      socket.write(Buffer.concat([Buffer.from([5, 1, 0]), targetAddress, Buffer.from([targetPort >> 8, targetPort & 255])]));
       const result = await response;
       if (result[0] !== 5 || result[1] !== 0 || ![1, 3, 4].includes(result[3])) throw new Error("SOCKS5 proxy rejected the connection");
     } else {

@@ -87,8 +87,18 @@ export function createNativeImagesHandler({ client, acquireRequest, privacy, env
       if (context) { context.provider = "github";context.streamPerformance?.setProvider?.("github"); }
       abort.setTimeout(timeoutMs);
       const forward = input => client.images(operation, { ...body, prompt: input.input }, { signal: abort.signal, sourceBodyManaged: true });
-      const call = privacy?.wrap ? privacy.wrap(forward, { res, protocol: "responses", client: "codex" }) : forward;
-      const response = await call({ input: body.prompt }, { signal: abort.signal });
+      let response, session = null;
+      try {
+        if (privacy?.prepareSession) {
+          session = await privacy.prepareSession({ input: body.prompt }, { protocol: "responses", client: "codex", signal: abort.signal });
+          response = await forward({ input: session?.body?.input ?? body.prompt });
+        } else {
+          const call = privacy?.wrap ? privacy.wrap(forward, { res, protocol: "responses", client: "codex" }) : forward;
+          response = await call({ input: body.prompt }, { signal: abort.signal });
+        }
+      } finally {
+        session?.release();
+      }
       if (!response.ok) {
         metrics.failed++;
         // The upstream request has finished. Do not hold image concurrency or

@@ -531,3 +531,45 @@ test("pre-header client abort records status 0 and handler.busy reflects active 
   assert.equal(snap.requests.status_2xx, 0);
   assert.equal(snap.requests.aborted, 1);
 });
+
+test("providerCatalog native catalog failure returns 503 without unhandled rejection", async () => {
+  const providerCatalog = Object.assign(() => ({ data: [] }), { needsNativeCatalog: true });
+  const target = {
+    id: "openai",
+    profileId: () => "p1",
+    codexCatalog: providerCatalog,
+    client: {
+      listModels: async () => ({ status: 200, body: JSON.stringify({ data: [{ id: "m1" }] }) }),
+    },
+    registry: { generation: 1, models: null, setModels() {} },
+  };
+  const result = await invokeAdapter({
+    providerRuntime: {
+      current: () => target,
+      snapshot: () => ({}),
+    },
+    codexModelCatalog: {
+      load: async () => { throw new Error("catalog offline"); },
+    },
+  }, { method: "GET", url: "/v1/models?client_version=1.0.0" });
+  assert.equal(result.status, 503);
+  assert.equal(JSON.parse(result.text).error.code, "ccdx_codex_model_catalog_unavailable");
+});
+
+test("adapter honors options.env upstreamTimeoutMs when explicit timeout is omitted", async () => {
+  let aborted = false;
+  const result = await invokeAdapter({
+    env: { CCDX_UPSTREAM_TIMEOUT_MS: "20" },
+    responsesFn: (_body, { signal, onUpstreamStart }) => {
+      onUpstreamStart();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+    },
+  }, { body: { model: "gpt-5.6-sol", stream: false, input: "hello" } });
+  assert.equal(aborted, true);
+  assert.equal(result.status, 504);
+});

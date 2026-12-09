@@ -41,6 +41,15 @@ try {
   for (const arch of ["x64", "arm64", "x86"]) {
     if (arch !== process.arch) fs.rmSync(path.join(native, keep, arch), { recursive: true, force: true });
   }
+  const NON_RUNTIME_FILE = /\.(?:[cm]?ts|d\.[cm]?ts|[cm]?js\.map|d\.[cm]?ts\.map)$/i;
+  (function stripNonRuntime(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) stripNonRuntime(full);
+      else if (entry.isFile() && NON_RUNTIME_FILE.test(entry.name)) fs.rmSync(full, { force: true });
+    }
+  })(path.join(stage, "node_modules"));
   const metadata = { ...pkg, bundleDependencies: required, os: [process.platform], cpu: [process.arch],
     ccdx_runtime: { schema: 1, target, lock_sha256: createHash("sha256").update(fs.readFileSync(path.join(root, "package-lock.json"))).digest("hex") } };
   fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify(metadata, null, 2) + "\n");

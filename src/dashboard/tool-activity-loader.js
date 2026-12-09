@@ -1,18 +1,12 @@
 (() => {
   "use strict";
   globalThis.ccdxToolLoader = ctx => {
+    const { mix, clamp, rgb: color, toneMaker, vec: { add, sub, scale: mul, dot, cross, unit } } = globalThis.ccdxToolGfx;
     const period=12.6, tau=2*Math.PI;
     const truckX=.45, truckY=3.0, spacing=10.4, wheelRadius=.63;
-    const clip=(x,l=0,h=1)=>Math.max(l,Math.min(h,x));
-    const mix=(a,b,t)=>a+(b-a)*t;
+    const clip=(x,l=0,h=1)=>clamp(x,l,h);
     const smooth=t=>{t=clip(t);return t*t*(3-2*t);};
     const at=(t,a,b)=>smooth((t-a)/(b-a));
-    const add=(a,b)=>a.map((x,i)=>x+b[i]);
-    const sub=(a,b)=>a.map((x,i)=>x-b[i]);
-    const mul=(a,s)=>a.map(x=>x*s);
-    const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-    const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-    const unit=a=>mul(a,1/(Math.hypot(...a)||1));
     const blend=(a,b,t)=>a.map((x,i)=>mix(x,b[i],t));
     const rand=(n)=>{const x=Math.sin(n*127.1+31.7)*43758.5453;return x-Math.floor(x);};
     const frame=(x,y,z,angle)=>{
@@ -421,23 +415,12 @@
       }
     }
 
-    const sample = document.createElement("canvas");
-    sample.width = sample.height = 1;
-    const pixel = sample.getContext("2d", { willReadFrequently: true });
-    function color(value) {
-      pixel.clearRect(0, 0, 1, 1);
-      pixel.fillStyle = value;
-      pixel.fillRect(0, 0, 1, 1);
-      return Array.from(pixel.getImageData(0, 0, 1, 1).data).slice(0, 3);
-    }
-
     return (_style, { time, width, height, dpr, ink, surface }) => {
       if (!(width > 0) || !(height > 0)) return;
       const key = ink + "|" + surface;
       if (key !== paletteKey) {
-        const paper = color(surface), accent = color(ink);
+        const { ink: accent, paper, tone } = toneMaker(ink, surface);
         const dark = dot(paper, [.2126, .7152, .0722]) < 115;
-        const tone = strength => "rgb(" + paper.map((x, i) => Math.round(mix(x, accent[i], strength))).join(",") + ")";
         palette = { ...palettes[dark ? "dark" : "light"], paper: surface, fine: tone(.10), lane: tone(.055), line: tone(.29) };
         if (accent.every(value => value === accent[0]) && paper.every(value => value === paper[0])) {
           for (const [name, value] of Object.entries(palette)) {

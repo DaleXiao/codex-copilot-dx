@@ -59,7 +59,7 @@
     el("fix-prediction").addEventListener("click", () => void prediction("repair"));
     el("prediction-open").addEventListener("click", () => appButton("prediction", el("prediction-open")));
     el("prediction-setup").addEventListener("click", () => void prediction("setup"));
-    el("prediction-remove").addEventListener("click", () => { if (window.confirm(globalThis.ccdxLanguage.format("prediction_remove_confirm"))) void prediction("remove"); });
+    el("prediction-remove").addEventListener("click", async () => { if (await globalThis.ccdxConfirmAction("feature_remove", "prediction_remove_confirm")) void prediction("remove"); });
     el("decoded-limit").addEventListener("input", () => { limitDirty = true; });
     const saveLimit = async mib => {
       const data = await change({ action: "decoded_limit", mib }, el(mib === null ? "decoded-limit-default" : "decoded-limit-save"));

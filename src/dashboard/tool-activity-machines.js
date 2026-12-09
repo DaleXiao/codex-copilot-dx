@@ -1,29 +1,17 @@
 (() => {
   "use strict";
+  const { diagonal, mix, projectIso: project, toneMaker } = globalThis.ccdxToolGfx;
   const palette = (inkColor, paperColor) => {
-    const sampler = document.createElement("canvas");sampler.width=1;sampler.height=1;
-    const sample = sampler.getContext("2d",{willReadFrequently:true});
-    const rgb = value => {
-      sample.clearRect(0,0,1,1);sample.fillStyle=value;sample.fillRect(0,0,1,1);
-      return [...sample.getImageData(0,0,1,1).data.slice(0,3)];
-    };
-    const ink = rgb(inkColor), paper = rgb(paperColor), colors = new Map();
-    const tone = strength => {
-      if (!colors.has(strength)) colors.set(strength, "rgb(" + paper.map((x,i) => Math.round(mix(x,ink[i],strength))).join(",") + ")");
-      return colors.get(strength);
-    };
+    const { tone } = toneMaker(inkColor, paperColor);
     return { paper: paperColor, ink: inkColor, line: tone(.79), soft: tone(.58), metal: tone(.08),
       side: tone(.17), flank: tone(.27), recess: tone(.37), shadow: tone(.07) };
   };
-  const diagonal = Math.SQRT1_2;
   const tau = Math.PI * 2;
   const wrap = (value, period) => ((value % period) + period) % period;
-  const mix = (a, b, amount) => a + (b - a) * amount;
   function segment(value, start, end) {
     const t = Math.min(1, Math.max(0, (value - start) / (end - start)));
     return t * t * (3 - 2 * t);
   }
-  const project = ([x, y, z]) => [(x - y) * diagonal, (x + y) / 2 - z * diagonal];
 
   function renderer(context, width, height, colors, kind) {
     const scale = Math.min(width / (kind === "clock" ? 208 : 305), height / (kind === "clock" ? 161 : kind === "rotary" ? 190 : 218));

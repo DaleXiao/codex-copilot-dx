@@ -45,8 +45,8 @@
   }
   el("m365-accounts-refresh").addEventListener("click", () => void loadAccounts());
   el("m365-account-choice").addEventListener("change", syncAccountControls);
-  el("m365-account-apply").addEventListener("click", () => {
-    if (settings?.providers?.m365?.account && !window.confirm(globalThis.ccdxLanguage.format("company_account_confirm"))) return;
+  el("m365-account-apply").addEventListener("click", async () => {
+    if (settings?.providers?.m365?.account && !await globalThis.ccdxConfirmAction("use_this_account", "company_account_confirm")) return;
     void change({ action: "provider", operation: "account", account_id: el("m365-account-choice").value }, el("m365-account-apply"));
   });
   function navigate() {
@@ -314,13 +314,13 @@
   });
   if (!preferences) el("terminal-color-theme").addEventListener("change", () => void change({ action: "color_theme", theme: el("terminal-color-theme").value }, el("terminal-color-theme")));
   el("save-history").addEventListener("click", () => void change({ action: "history_limit", mib: Number(el("history-limit").value) }, el("save-history")));
-  el("clean-history").addEventListener("click", () => {
-    if (window.confirm(globalThis.ccdxLanguage.format("clear_inactive_codex_conversation_data_older_continuation_ids_ma"))) void change({ action: "history_clean" }, el("clean-history"));
+  el("clean-history").addEventListener("click", async () => {
+    if (await globalThis.ccdxConfirmAction("clear_inactive_buffer", "clear_inactive_codex_conversation_data_older_continuation_ids_ma")) void change({ action: "history_clean" }, el("clean-history"));
   });
 
-  el("m365-enabled").addEventListener("change", () => {
+  el("m365-enabled").addEventListener("change", async () => {
     const operation = el("m365-enabled").checked ? "on" : "off";
-    if (operation === "off" && !window.confirm(globalThis.ccdxLanguage.format("confirm_disable_m365"))) {
+    if (operation === "off" && !await globalThis.ccdxConfirmAction("enable_service", "confirm_disable_m365")) {
       el("m365-enabled").checked = settings?.providers?.m365?.enabled === true;return;
     }
     void change({ action: "provider", operation }, el("m365-enabled"));
@@ -376,21 +376,26 @@
   if (!preferences) el("nightly-update").addEventListener("change", () => void change({ action: "nightly_update", enabled: el("nightly-update").checked }, el("nightly-update")));
   el("save-review").addEventListener("click", () => void change({ action: "provider", operation: "auto-review", provider: el("source-provider").value,
     model: el("source-review").value, auto_review_effort: el("source-review-effort").value || null }, el("save-review")));
-  // Only the small in-memory status snapshot is read at this cadence. Catalogs
-  // and retained usage keep their existing on-demand, bounded refresh policy.
+  // While live SSE is connected, suppress 2s status polling and keep the 16s
+  // periodic metadata sync; resume 2s fallback immediately if SSE disconnects.
   function schedule() {
     clearTimeout(timer);if (stopped || document.visibilityState !== "visible" || !dashboardRefresh.automatic) return;
+    const live = typeof liveActivity !== "undefined" && Boolean(liveActivity?.current);
     timer = setTimeout(async () => {
       if (document.visibilityState === "visible" && dashboardRefresh.automatic) {
         await refreshStatus();
-        if (++ticks % 8 === 0) {
+        if (live || ++ticks % 8 === 0) {
           await dashboardRefresh.refresh("auth", { force: true });
           if (settingsViews.includes(current)) await loadSettings();
         }
       }
       schedule();
-    }, 2000);
+    }, live ? 16000 : 2000);
   }
+  window.addEventListener("ccdx:live-state", event => {
+    if (!event.detail?.live && !stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();
+    schedule();
+  });
   window.addEventListener("hashchange", navigate);
   document.addEventListener("visibilitychange", () => {
     if (!stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();

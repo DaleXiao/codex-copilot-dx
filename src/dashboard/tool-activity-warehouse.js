@@ -1,13 +1,8 @@
 (() => {
   "use strict";
-  const d=Math.SQRT1_2,tau=2*Math.PI,Z=[0,0,1],X=[1,0,0],Y=[0,1,0],camera=[.5,.5,d];
-  const limit=(n,a,b)=>Math.max(a,Math.min(n,b));
-  const mix=(a,b,t)=>a+(b-a)*t;
-  const project=([x,y,z])=>[(x-y)*d,(x+y)*.5-z*d];
+  const { diagonal: d, mix, clamp: limit, toneMaker, projectIso: project, vec: { add: plus, scale, dot } } = globalThis.ccdxToolGfx;
+  const tau=2*Math.PI,Z=[0,0,1],X=[1,0,0],Y=[0,1,0],camera=[.5,.5,d];
   const depth=([x,y,z])=>(x+y)*.5+z*d;
-  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-  const plus=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
-  const scale=(a,s)=>a.map(n=>n*s);
   const identity=p=>p;
   function placement([x,y],angle,z=0) {
     const c=Math.cos(angle),s=Math.sin(angle);
@@ -17,11 +12,11 @@
   const [aisleX,aisleY]=[162,112];
   const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
   const jobs=[
-    {kind:"cartons",name:"纸箱托盘",home:[19,aisleY],from:[54,aisleY],stop:[108,aisleY],
+    {kind:"cartons",home:[19,aisleY],from:[54,aisleY],stop:[108,aisleY],
       through:[[219,aisleY]],delivery:[[270,aisleY],[270,157]],park:[270,197],start:0,color:"amber"},
-    {kind:"totes",name:"周转箱托盘",home:[aisleX,209],from:[aisleX,184],stop:[aisleX,163],
+    {kind:"totes",home:[aisleX,209],from:[aisleX,184],stop:[aisleX,163],
       through:[[aisleX,61]],delivery:[[81,61]],park:[34,61],start:.55,color:"sage"},
-    {kind:"crate",name:"木箱托盘",home:[304,61],from:[270,61],stop:[216,61],
+    {kind:"crate",home:[304,61],from:[270,61],stop:[216,61],
       through:[[aisleX,61],[aisleX,176]],delivery:[[64,176]],park:[24,176],start:1.1,color:"edge"},
   ];
   const direction=(a,b)=>Math.atan2(b[1]-a[1],b[0]-a[0]);
@@ -306,14 +301,7 @@
     }
   }
   function palette(ink,surface){
-    const pixel=document.createElement("canvas");pixel.width=pixel.height=1;
-    const sampler=pixel.getContext("2d",{willReadFrequently:true});
-    const rgb=value=>{
-      sampler.fillStyle=value;sampler.fillRect(0,0,1,1);
-      return Array.from(sampler.getImageData(0,0,1,1).data).slice(0,3);
-    };
-    const a=rgb(ink),p=rgb(surface);
-    const tone=s=>"rgb("+p.map((c,i)=>Math.round(mix(c,a[i],s))).join(",")+")";
+    const { tone } = toneMaker(ink, surface);
     return {ink,edge:tone(.82),fine:tone(.64),floor:tone(.09),joint:tone(.23),shadow:tone(.16),
       deck:tone(.12),steel:tone(.19),heel:tone(.51),kraft:tone(.21),wood:tone(.30),tote:tone(.34),
       tape:tone(.08),sage:ink,amber:tone(.75),"paper-label":surface,belt:tone(.4)};

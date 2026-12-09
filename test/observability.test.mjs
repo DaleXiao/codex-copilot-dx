@@ -213,6 +213,18 @@ test("dashboard assets serve on loopback without initializing image tools or aff
   const head = await invoke(handler, { method: "HEAD", url: "/", ...request });
   assert.equal(head.statusCode, 200);
   assert.equal(head.body, "");
+  const poster = await invoke(handler, { url: "/tool-activity-robot.webp", ...request });
+  assert.equal(poster.statusCode, 200);
+  assert.equal(poster.headers["Content-Type"], "image/webp");
+  assert.ok(Number(poster.headers["Content-Length"]) > 0);
+  assert.ok(poster.headers.ETag);
+  const posterHead = await invoke(handler, { method: "HEAD", url: "/tool-activity-robot.webp", ...request });
+  assert.equal(posterHead.statusCode, 200);
+  assert.equal(posterHead.headers["Content-Length"], poster.headers["Content-Length"]);
+  assert.equal(posterHead.body, "");
+  const posterCached = await invoke(handler, { url: "/tool-activity-robot.webp", headers: { ...request.headers, "if-none-match": poster.headers.ETag } });
+  assert.equal(posterCached.statusCode, 304);
+  assert.equal(posterCached.body, "");
   assert.equal(metrics.snapshot().total, 0);
   const snapshot = await invoke(handler, { url: ADAPTER_STATUS_PATH, ...request });
   assert.equal(JSON.parse(snapshot.body).image_generation.native, true);assert.equal(JSON.parse(snapshot.body).image_generation.total, 0);

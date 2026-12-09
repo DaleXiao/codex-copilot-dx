@@ -1,19 +1,12 @@
 (() => {
   "use strict";
   // One fixed camera and one set of 3D joint coordinates for the entire assembly.
-  const tau = 2 * Math.PI, diagonal = Math.SQRT1_2;
+  const { diagonal, clamp, rgb: sampleRgb, toneMaker, projectIso: project, vec } = globalThis.ccdxToolGfx;
+  const { add, sub, scale, dot, cross, len, unit } = vec;
+  const tau = 2 * Math.PI;
   const camera = [.5,.5,diagonal];
   const X = [1,0,0], Y = [0,1,0], Z = [0,0,1];
-  const add = (a,b) => [a[0]+b[0],a[1]+b[1],a[2]+b[2]];
-  const sub = (a,b) => [a[0]-b[0],a[1]-b[1],a[2]-b[2]];
-  const scale = (a,k) => [a[0]*k,a[1]*k,a[2]*k];
-  const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-  const len = a => Math.hypot(...a);
-  const unit = a => scale(a,1/len(a));
   const mix = (a,b,s) => add(a,scale(sub(b,a),s));
-  const clamp = (x,lo,hi) => Math.min(hi,Math.max(lo,x));
-  const project = ([x,y,z]) => [(x-y)*diagonal,(x+y)/2-z*diagonal];
   const radial = (u,v,angle) => add(scale(u,Math.cos(angle)),scale(v,Math.sin(angle)));
   const withZ = ([x,y],z) => [x,y,z];
 
@@ -297,16 +290,7 @@
   }
 
   function palette(ink, paper) {
-    const pixel = document.createElement("canvas");
-    pixel.width=pixel.height=1;
-    const sampler = pixel.getContext("2d", { willReadFrequently:true });
-    const rgb = value => {
-      sampler.fillStyle=value;
-      sampler.fillRect(0,0,1,1);
-      return Array.from(sampler.getImageData(0,0,1,1).data).slice(0,3);
-    };
-    const a=rgb(ink), b=rgb(paper);
-    const tone = amount => "rgb("+b.map((c,i)=>Math.round(c+(a[i]-c)*amount)).join(",")+")";
+    const { tone } = toneMaker(ink, paper);
     const colors={paper,ink,edge:tone(.82),fine:tone(.59),metal:tone(.11),
       "dark-metal":tone(.25),recess:tone(.44),sensor:ink};
     for(let i=0;i<7;i++) colors["shade"+i]=tone(.36-i*.048);
@@ -349,14 +333,11 @@
       const index=gl.getAttribLocation(program,name);
       gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,3,gl.FLOAT,false,24,offset);
     }
-    const pixel=document.createElement("canvas");pixel.width=pixel.height=1;
-    const sampler=pixel.getContext("2d",{willReadFrequently:true});
     const rgb=new Map();
     const colorFor=(key,colors)=>{
       if(!rgb.has(key)){
-        sampler.fillStyle=colors[key]??key;sampler.fillRect(0,0,1,1);
-        const rgba=sampler.getImageData(0,0,1,1).data;
-        rgb.set(key,[rgba[0]/255,rgba[1]/255,rgba[2]/255]);
+        const [r,g,b]=sampleRgb(colors[key]??key);
+        rgb.set(key,[r/255,g/255,b/255]);
       }
       return rgb.get(key);
     };

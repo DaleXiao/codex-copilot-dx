@@ -758,3 +758,8 @@ test("node --test updates runtime usage without writing to the default usage log
   assert.equal(runtimeUsageSnapshot().records, before + 1);
   assert.deepEqual(await fs.readFile(target).catch(error => { if (error.code !== "ENOENT") throw error;return null; }), previous);
 });
+
+test("usageLogPath respects XDG_DATA_HOME when CCDX_USAGE_PATH is unset", () => {
+  assert.equal(usageLogPath({ XDG_DATA_HOME: "/tmp/custom-xdg" }), path.join("/tmp/custom-xdg", "codex-copilot-dx", "usage.jsonl"));
+  assert.equal(usageLogPath({ CCDX_USAGE_PATH: "/tmp/explicit.jsonl", XDG_DATA_HOME: "/tmp/custom-xdg" }), "/tmp/explicit.jsonl");
+});

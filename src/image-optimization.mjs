@@ -179,7 +179,7 @@ function imageDigest(value, encoding) {
   return createHash("sha256").update(value, encoding).digest("base64url");
 }
 
-function imageOptimizationKey(digest, mime, constraints, quality) {
+function imageOptimizationKey(digest, mime, constraints, quality, force = false) {
   return [
     digest,
     mime,
@@ -188,6 +188,7 @@ function imageOptimizationKey(digest, mime, constraints, quality) {
     constraints.maxArea || "",
     quality,
     IMAGE_ENCODER_CONFIG,
+    force ? "force" : "",
   ].join(":");
 }
 
@@ -195,6 +196,7 @@ export async function optimizeImageDataUrl(dataUrl, {
   maxDim = IMG_MAX_DIM,
   quality = IMG_QUALITY,
   model,
+  force = false,
   signal,
 } = {}) {
   if (IMG_OPT_DISABLED) return dataUrl;
@@ -211,7 +213,7 @@ export async function optimizeImageDataUrl(dataUrl, {
   // Hash decoded source bytes without retaining a decoded Buffer. Cache hits
   // therefore bypass both Sharp and the global image work queue.
   const digest = imageDigest(encoded, "base64");
-  const optimizationKey = imageOptimizationKey(digest, mime, constraints, outputQuality);
+  const optimizationKey = imageOptimizationKey(digest, mime, constraints, outputQuality, force);
 
   try {
     return await imageResultCache.getOrCreate(optimizationKey, (sharedSignal) => (
@@ -228,7 +230,7 @@ export async function optimizeImageDataUrl(dataUrl, {
         const target = fitImageDimensions(sourceWidth, sourceHeight, constraints);
         const resizeRequired = target
           && (target.width < sourceWidth || target.height < sourceHeight);
-        if (raw.length < IMG_MIN_BYTES && !resizeRequired) return dataUrl;
+        if (!force && raw.length < IMG_MIN_BYTES && !resizeRequired) return dataUrl;
         const resizeOptions = target
           ? { ...target, fit: "inside", withoutEnlargement: true }
           : {

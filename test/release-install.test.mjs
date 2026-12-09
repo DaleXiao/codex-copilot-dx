@@ -22,7 +22,7 @@ test("release download verifies SHA256, package identity and tag before writing"
 });
 test("complete releases require the selected platform and bundled runtime dependencies", async t => {
   const target = "win32-arm64", name = `codex-copilot-dx-1.2.1-${target}.tgz`, root = directory(t);
-  const extra = { ccdx_runtime: { schema: 1, target }, bundleDependencies: ["sharp", "smol-toml", "@azure/msal-node-runtime"] };
+  const extra = { ccdx_runtime: { schema: 1, target }, bundleDependencies: ["sharp", "smol-toml", "ajv", "@azure/msal-node-runtime"] };
   const fetchPackage = bytes => async url => new Response(url.endsWith("SHA256SUMS") ? `${createHash("sha256").update(bytes).digest("hex")}  ${name}\n` : bytes);
   const bytes = artifact("1.2.1", "codex-copilot-dx", extra);
   const packed = await downloadRelease("v1.2.1", { directory: root, platform: "win32", arch: "arm64", complete: true, fetchImpl: fetchPackage(bytes) });

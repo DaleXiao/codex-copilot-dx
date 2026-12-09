@@ -37,12 +37,13 @@ export function parseWindowsAntigravityManifest(value) {
 }
 
 async function configuredReleaseFetch(env) {
-  const [{ inspectPackageUpdateEnvironment }, { createNpmReleaseFetch }] = await Promise.all([
+  const [{ inspectPackageUpdateEnvironment }, { createNpmReleaseFetch, resolveNpmCliPath }] = await Promise.all([
     import("./package-update.mjs"), import("./release-install.mjs"),
   ]);
   const { npm } = inspectPackageUpdateEnvironment({ env });
-  if (!npm) throw new Error("Configured npm downloader is unavailable");
-  return createNpmReleaseFetch(path.win32.join(path.win32.dirname(npm), "node_modules/npm/bin/npm-cli.js"), { env });
+  const cli = resolveNpmCliPath({ npm, env });
+  if (!cli) throw new Error("Configured npm downloader is unavailable");
+  return createNpmReleaseFetch(cli, { env });
 }
 
 export function createWindowsAntigravityManifest({ getFetch = configuredReleaseFetch, now = Date.now, persistent = false } = {}) {

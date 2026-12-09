@@ -234,12 +234,15 @@ export function reconcileClaudeConfiguration(operations, { restore = false, rest
       if (restore) writeM365Json(journalPath, nextJournal);
     } catch (error) {
       for (const entry of pending.reverse()) {
-        const latest = read(entry.file);
-        if (!latest.bytes?.equals(entry.bytes)) continue;
-        if (entry.state.exists) atomicWriteFileSync(entry.file, entry.state.bytes, { mode: 0o600 });
-        else fs.unlinkSync(entry.file);
+        try {
+          const latest = read(entry.file);
+          if (!latest.bytes?.equals(entry.bytes)) continue;
+          if (entry.state.exists) atomicWriteFileSync(entry.file, entry.state.bytes, { mode: 0o600 });
+          else fs.unlinkSync(entry.file);
+        } catch { /* Continue restoring remaining files and the ownership journal. */ }
       }
-      writeM365Json(journalPath, oldJournal);throw error;
+      try { writeM365Json(journalPath, oldJournal); } catch { /* Best-effort journal rollback. */ }
+      throw error;
     }
     return { changed: pending.length > 0, preserved: [...new Set(skipped)].length, remaining: nextJournal.operations.filter(forClient).length };
   });

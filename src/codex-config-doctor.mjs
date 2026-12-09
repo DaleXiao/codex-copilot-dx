@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import os from "node:os";
 import { codexPaths } from "./codex-paths.mjs";
 import { codexBaseUrlManaged } from "./codex-api-config.mjs";
@@ -9,6 +8,9 @@ import { computeUpdatedCodexConfig, initialCodexConfig } from "./config.mjs";
 import { adapterBaseUrl } from "./running-adapter.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync, atomicWriteFilePairSync } from "./atomic-file.mjs";
+import { readBoundedFileSync } from "./bounded-file.mjs";
+
+const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 
 const MANAGED_KEYS = [
   "openai_base_url",
@@ -95,7 +97,7 @@ export function inspectCodexConfig({ home = os.homedir(), env: processEnv = proc
   const filePath = codexPaths({ env: processEnv, home }).config;
   let content;
   try {
-    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(filePath));
+    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readBoundedFileSync(filePath, { maxBytes: MAX_CODEX_CONFIG_BYTES }));
   } catch (error) {
     if (error?.code === "ENOENT") {
       return [
@@ -179,7 +181,7 @@ export function repairCodexConfig(options = {}) {
       return { status: "preserved", changed: false };
     }
     let content = null;
-    try { content = fs.readFileSync(file, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    try { content = readBoundedFileSync(file, { encoding: "utf8", maxBytes: MAX_CODEX_CONFIG_BYTES }); } catch (error) { if (error.code !== "ENOENT") throw error; }
     if (options.expectedRevision !== undefined && options.expectedRevision !== (content === null ? "missing" : createHash("sha256").update(content).digest("hex"))) {
       throw Object.assign(new Error("config_preview_changed"), { code: "config_preview_changed", statusCode: 409 });
     }

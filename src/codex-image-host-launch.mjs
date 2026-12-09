@@ -27,8 +27,8 @@ export async function prepareImageHostLaunch({ env = process.env, home, platform
   const codex = path.join(app.app, "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex");
   if (!fs.statSync(codex).isFile()) throw new Error("The verified App has no native Codex runtime");
   const result = await exec(codex, ["--version"], { encoding: "utf8", timeout: 3000, maxBuffer: 4096 });
-  const match = /codex-cli\s+0\.(\d+)\./.exec(String(result?.stdout ?? result));
-  if (!match || Number(match[1]) < 166) throw new Error("Native host tools require Codex 0.166 or later");
+  const match = /codex-cli\s+(\d+)\.(\d+)\./.exec(String(result?.stdout ?? result));
+  if (!match || (Number(match[1]) === 0 && Number(match[2]) < 166)) throw new Error("Native host tools require Codex 0.166 or later");
   for (const value of [node, entry, codex]) if (!path.isAbsolute(value) || /[\0\r\n]/.test(value)) throw new Error("Invalid image host executable path");
   if (fs.existsSync(wrapper) && !fs.readFileSync(wrapper, "utf8").startsWith(PREFIX)) throw new Error("Image host launcher ownership conflict; existing file preserved");
   const hostCommand = [node, entry, "--codex", codex, "--base-url", adapterBaseUrl(host, port) + "/v1", "--"].map(quote).join(" ");

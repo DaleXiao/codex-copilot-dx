@@ -1,9 +1,18 @@
 import { execFile } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { isPredictionPacUrl } from "./prediction-pac.mjs";
 
 const execute = promisify(execFile);
-const apps = new Set(["/Applications/Codex.app", "/Applications/ChatGPT.app"]);
+function supportedCodexApp(app, home = os.homedir()) {
+  return [
+    "/Applications/Codex.app",
+    "/Applications/ChatGPT.app",
+    path.join(home, "Applications", "Codex.app"),
+    path.join(home, "Applications", "ChatGPT.app"),
+  ].includes(app);
+}
 
 // AppKit asks an existing application to quit normally or become active. It
 // never launches a new process and never force-quits an application.
@@ -16,9 +25,9 @@ function run(argv) {
   return sent ? "sent" : "refused";
 }`;
 
-export async function inspectCodexApp(app, hosts = [], { platform = process.platform, exec = execute, predictionPacUrl } = {}) {
+export async function inspectCodexApp(app, hosts = [], { platform = process.platform, exec = execute, predictionPacUrl, home = os.homedir() } = {}) {
   if (platform !== "darwin") return { status: "unsupported" };
-  if (!apps.has(app)) throw new Error("Unrecognized Codex App path");
+  if (!supportedCodexApp(app, home)) throw new Error("Unrecognized Codex App path");
   const result = await exec("/bin/ps", ["-axo", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 3000, maxBuffer: 4 * 1024 * 1024 });
   const processes = new Map();
   for (const line of String(result?.stdout ?? result).split("\n")) {
@@ -55,8 +64,8 @@ export async function inspectCodexApp(app, hosts = [], { platform = process.plat
     tool_registration: linked.some(host => host.threads?.length) ? "observed" : "unconfirmed" };
 }
 
-export async function controlCodexApp(app, pid, action, { platform = process.platform, exec = execute } = {}) {
-  if (platform !== "darwin" || !apps.has(app) || !Number.isSafeInteger(pid) || pid <= 0 || !["quit", "activate"].includes(action)) {
+export async function controlCodexApp(app, pid, action, { platform = process.platform, exec = execute, home = os.homedir() } = {}) {
+  if (platform !== "darwin" || !supportedCodexApp(app, home) || !Number.isSafeInteger(pid) || pid <= 0 || !["quit", "activate"].includes(action)) {
     throw new Error("Invalid Codex App control request");
   }
   const result = await exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", appScript, String(pid), app, action],

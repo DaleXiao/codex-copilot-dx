@@ -23,17 +23,17 @@ function owned(file, kind, body) {
   fs.writeFileSync(file, (kind === "helper" ? `// ccdx:image-helper:${hash}\n` : `<!-- ccdx:image-${kind}:${hash} -->\n`) + body);
 }
 
-test("upgrade retires owned MCP, credential, skill, references and helper while preserving historical image files", t => {
+test("upgrade retires owned MCP, credential, skill, references, helper and legacy images directory", t => {
   const f = fixture(t), skill = path.join(path.dirname(f.codexPath), "skills", "ccdx-image");
   const other = '[mcp_servers.other]\ncommand = "keep"\n';
   fs.writeFileSync(f.codexPath, 'openai_base_url = "http://127.0.0.1:2026/v1"\n' + oldServer + other);
   for (const [file, kind] of [["SKILL.md", "skill"], ["scripts/generate.mjs", "helper"], ["references/editing.md", "reference"], ["references/helper.md", "reference"]]) owned(path.join(skill, file), kind, "original CCDX guidance\n");
   const saved = path.join(f.home, ".local", "share", "codex-copilot-dx", "images", "image.png");fs.mkdirSync(path.dirname(saved), { recursive: true });fs.writeFileSync(saved, "historical pixels");
   const result = retireLegacyImages(f);
-  assert.equal(result.preserved, false);assert.equal(result.credentialRemoved, true);
+  assert.equal(result.preserved, false);assert.equal(result.credentialRemoved, true);assert.equal(result.imagesRemoved, true);
   assert.equal(fs.existsSync(f.provider), false);assert.equal(fs.existsSync(skill), false);
   const config = parse(fs.readFileSync(f.codexPath, "utf8"));assert.equal(config.mcp_servers.ccdx_image, undefined);assert.equal(config.mcp_servers.other.command, "keep");
-  assert.equal(fs.readFileSync(saved, "utf8"), "historical pixels");
+  assert.equal(fs.existsSync(path.dirname(saved)), false);
   assert.equal(retireLegacyImages(f).changed, false);
 });
 

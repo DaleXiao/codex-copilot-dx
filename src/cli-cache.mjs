@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import os from "node:os";
 import { ADAPTER_CACHE_PATH } from "./cache-control.mjs";
+import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
 import { adapterBaseUrl } from "./running-adapter.mjs";
 import {
   MIB,
@@ -141,6 +142,11 @@ export async function runCacheCommand({
       const cleared = result.cleaned.response_history;
       output.write(`Cleared response history: ${cleared.entries} entries, ${mib(cleared.bytes)}\n`);
       output.write("Saved Codex transcripts and generated image files were not deleted.\n");
+    }
+    const runtimes = await pruneNightlyRuntimes(nightlyRuntimeRoot({ home }), { pruneLegacyUnowned: true })
+      .catch(() => ({ removed: 0, kept: 0 }));
+    if (runtimes.removed > 0) {
+      output.write(`Removed stale runtime snapshots: ${runtimes.removed}\n`);
     }
     return result;
   }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { inspectPackageUpdateEnvironment } from './package-update.mjs';
-import { downloadRelease, createNpmReleaseFetch, protectInstallation, stableVersion, writePrivateLaunchers, privateUnixLauncher, remoteDownloadDenied } from './release-install.mjs';
+import { downloadRelease, createNpmReleaseFetch, protectInstallation, stableVersion, writePrivateLaunchers, privateUnixLauncher, remoteDownloadDenied, resolveNpmCliPath, runtimeVerificationScript } from './release-install.mjs';
 import { inspectWindowsCommand } from './windows-command.mjs';
 import { isVersionGreater } from './version.mjs';
 import { readBoundedResponseText } from './upstream-body.mjs';
@@ -24,9 +24,10 @@ export function installedUpdateEnvironment(options = {}) {
   const environment = inspectPackageUpdateEnvironment(options);
   if (environment.state !== 'matched') throw new Error('installation_not_owned');
   fs.accessSync(path.dirname(environment.target), fs.constants.W_OK);
-  const windows = (options.platform || process.platform) === 'win32';
-  const cli = windows ? path.win32.join(path.win32.dirname(environment.npm), 'node_modules/npm/bin/npm-cli.js') : fs.realpathSync(environment.npm);
-  if (!fs.statSync(cli).isFile()) throw new Error('npm_unavailable');
+  const platform = options.platform || process.platform;
+  const windows = platform === 'win32';
+  const cli = resolveNpmCliPath({ npm: environment.npm, env: options.env || process.env, platform, execPath: options.execPath });
+  if (!cli) throw new Error('npm_unavailable');
   if (windows) {
     if (inspectWindowsCommand({ packageRoot: environment.target }).status !== 'ready') throw new Error('command_not_owned');
   } else {
@@ -52,7 +53,7 @@ export async function lookupNightlyRelease(fetchImpl, { signal } = {}) {
   return {version,published_at:value.published_at};
 }
 export async function verifyNightlyRuntime(target, version, { signal, brokerRequired = false } = {}) {
-  const program = `const {createRequire}=require('node:module');const r=createRequire(${JSON.stringify(path.join(target,'package.json'))});const p=r('./package.json');if(p.name!=='codex-copilot-dx'||p.version!==${JSON.stringify(version)})throw Error('version');r('sharp')({create:{width:1,height:1,channels:3,background:'white'}}).png().toBuffer().then(()=>{${brokerRequired?"if(!r('@azure/msal-node-runtime').msalNodeRuntime)throw Error('broker');":''}}).catch(()=>process.exitCode=1);`;
+  const program = runtimeVerificationScript(target, version, { brokerRequired });
   await run(process.execPath,['-e',program],{signal,timeout:30000,maxBuffer:65536,windowsHide:true});
   const {stdout}=await run(process.execPath,[path.join(target,'bin/cli.mjs'),'version'],{signal,timeout:15000,maxBuffer:65536,windowsHide:true});
   if (!stdout.includes(`ccdx v${version} `)) throw new Error('command_version_invalid');
@@ -150,12 +151,33 @@ async function hasRuntimePayload(directory) {
   return false;
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
+async function listRunningProcessCommands({ platform = process.platform, exec = run } = {}) {
+  try {
+    if (platform === 'win32') {
+      const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }'],
+      { encoding: 'utf8', timeout: 3000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+      return String(stdout || '');
+    }
+    const { stdout } = await exec('/bin/ps', ['-axo', 'args='], { encoding: 'utf8', timeout: 3000, maxBuffer: 4 * 1024 * 1024 });
+    return String(stdout || '');
+  } catch { return null; }
+}
+
+export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime, pruneLegacyUnowned = false, isDirectoryInUse } = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
   catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0 };throw error; }
-  let removed = 0, kept = 0;
+  let removed = 0, kept = 0, processCommandsPromise = null;
+  const legacyInUse = async directory => {
+    if (typeof isDirectoryInUse === 'function') return Boolean(await isDirectoryInUse(directory));
+    processCommandsPromise ||= listRunningProcessCommands();
+    const listing = await processCommandsPromise;
+    if (listing === null) return true;
+    const resolved = path.resolve(directory);
+    return listing.includes(directory) || listing.includes(resolved);
+  };
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
@@ -166,7 +188,8 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
       catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const dirStat = await fs.promises.lstat(directory);
-        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= minAgeMs && !await hasRuntimePayload(directory)) {
+        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= minAgeMs
+          && (!await hasRuntimePayload(directory) || (pruneLegacyUnowned && !await legacyInUse(directory)))) {
           await removeRuntimeDirectory(directory);removed++;
         } else kept++;
         continue;

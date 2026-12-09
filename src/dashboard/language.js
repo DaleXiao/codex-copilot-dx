@@ -34,6 +34,7 @@
     "tool_style_warehouse": ["Warehouse pallet robots","仓库托盘机器人"],
     "tool_style_loader": ["Wheel loader","装载机装煤"],
     "tool_style_robot": ["Robot typing","机器人打字"],
+    "tool_style_pit-stop": ["F1 pit stop", "F1 进站"],
     "tool_style_production": ["Production line", "工业生产线"],
     "tool_style_clock": ["Gear clock", "齿轮钟表"],
     "tool_style_assembly": ["Assembly line","装配线"],

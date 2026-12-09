@@ -1,13 +1,14 @@
 (() => {
   const script = new URL(document.currentScript.src);
-  const sceneWidth = 1600, sceneHeight = 1000;
-  const crop = { x: 224, y: 96, width: 1120, height: 880 };
+  const pitStop = script.pathname === "/tool-activity-pit-stop.js";
+  const sceneWidth = pitStop ? 960 : 1600, sceneHeight = pitStop ? 480 : 1000;
+  const crop = pitStop ? { x: 0, y: 0, width: 960, height: 480 } : { x: 224, y: 96, width: 1120, height: 880 };
   const packedWidth = crop.width * 1.5;
   function asset(extension) {
     const url = new URL(script);
-    url.pathname = `/tool-activity-robot.${extension}`;
+    url.pathname = script.pathname.replace(/\.js$/, `.${extension}`);
     return fetch(url, { redirect: "error" }).then(response => {
-      if (!response.ok) throw new Error("Robot preview unavailable");
+      if (!response.ok) throw new Error("Activity preview unavailable");
       return response.blob();
     });
   }
@@ -76,7 +77,7 @@
     };
   }
 
-  globalThis.ccdxToolRobot = (context, ready) => {
+  globalThis[pitStop ? "ccdxToolPitStop" : "ccdxToolRobot"] = (context, ready) => {
     let poster, clip, compose, loading = false, moving = false;
     const video = document.createElement("video");
     video.muted = true;

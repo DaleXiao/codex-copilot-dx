@@ -13,7 +13,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     });
   });
   const baselineStyles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
-  const styles = [...baselineStyles, "loader", "robot"];
+  const styles = [...baselineStyles, "loader", "robot", "pit-stop"];
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
   assert.equal(await page.locator("#tool-style").inputValue(), "production");
   assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
@@ -94,11 +94,11 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     document.getElementById("tool-stage").dataset.style === "loader");
   assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
   assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
-    .some(entry => /\/tool-activity-robot\.(?:webp|mp4)$/.test(new URL(entry.name).pathname))), false);
+    .some(entry => /\/tool-activity-(?:robot|pit-stop)\.(?:webp|mp4)$/.test(new URL(entry.name).pathname))), false);
   await page.evaluate(() => {
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function (...args) {
-      if (this instanceof HTMLVideoElement && this.src.startsWith("blob:")) window.__robotVideo = this;
+      if (this instanceof HTMLVideoElement && this.src.startsWith("blob:")) window.__activityVideo = this;
       return play.apply(this, args);
     };
   });
@@ -111,8 +111,8 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
   assert.equal(await page.locator("#tool-stage").getAttribute("data-style"), "robot");
   if (await page.evaluate(() => Boolean(document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"')
     && document.createElement("canvas").getContext("webgl")))) {
-    await page.waitForFunction(() => window.__robotVideo?.currentTime > 0.12);
-    assert.equal(await page.evaluate(() => window.__robotVideo.videoWidth), 1680);
+    await page.waitForFunction(() => window.__activityVideo?.currentTime > 0.12);
+    assert.equal(await page.evaluate(() => window.__activityVideo.videoWidth), 1680);
     await page.waitForFunction(() => {
       const canvas = document.getElementById("tool-canvas"), context = canvas.getContext("2d");
       const scale = Math.min(canvas.width / 1600, canvas.height / 1000);
@@ -121,10 +121,46 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       return alpha(235, 110) <= 8 && alpha(800, 540) >= 240;
     });
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.waitForFunction(() => document.getElementById("tool-activity").dataset.paused === "true" && window.__robotVideo.paused,
+    await page.waitForFunction(() => document.getElementById("tool-activity").dataset.paused === "true" && window.__activityVideo.paused,
       undefined, { polling: 50 });
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    await page.waitForFunction(() => !window.__robotVideo.paused, undefined, { polling: 50 });
+    await page.waitForFunction(() => !window.__activityVideo.paused, undefined, { polling: 50 });
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.selectOption("#tool-style", "pit-stop");
+  const hasRedCar = () => {
+    const canvas = document.getElementById("tool-canvas");
+    const { width, height } = canvas;
+    const data = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+    let red = 0;
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index] > 140 && data[index] > data[index + 1] * 1.65 && data[index] > data[index + 2] * 1.55 && data[index + 3] > 225) red++;
+    }
+    return red > width * height * .004 && data[3] === 0;
+  };
+  await page.waitForFunction(hasRedCar);
+  assert.equal(await page.locator("#tool-activity").getAttribute("data-paused"), "true");
+  assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
+    .some(entry => new URL(entry.name).pathname === "/tool-activity-pit-stop.mp4")), false);
+  const appearance = await page.evaluate(() => globalThis.ccdxDashboardTheme.snapshot());
+  for (const palette of ["green", "klein", "pink", "mono", "paper"]) {
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(values => globalThis.ccdxDashboardTheme.preview(values), { palette, theme });
+      assert.equal(await page.evaluate(hasRedCar), true, `Red F1 body and transparency in ${palette} ${theme}`);
+    }
+  }
+  await page.evaluate(values => globalThis.ccdxDashboardTheme.preview(values), appearance);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  if (await page.evaluate(() => Boolean(document.createElement("video").canPlayType('video/mp4; codecs="avc1.640028"')
+    && document.createElement("canvas").getContext("webgl")))) {
+    await page.waitForFunction(() => window.__activityVideo?.videoWidth === 1440 && window.__activityVideo.currentTime > .2);
+    await page.waitForFunction(hasRedCar);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(() => window.__activityVideo.paused && document.getElementById("tool-activity").dataset.paused === "true",
+      undefined, { polling: 50 });
+    await page.waitForFunction(hasRedCar);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.waitForFunction(() => !window.__activityVideo.paused, undefined, { polling: 50 });
   }
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");

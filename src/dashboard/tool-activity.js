@@ -1,7 +1,8 @@
 (() => {
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
-  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot"];
+  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot", "pit-stop"];
+  const videoStyles = ["robot", "pit-stop"];
   const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
   const randomIntervalMs = 1800;
   const disclosure = el("tool-disclosure"), content = el("tool-activity-content");
@@ -13,7 +14,7 @@
   const renderers = new Map();
   let order = [], styleIndex = 0;
   const currentStyle = () => state.style === "random" ? order[styleIndex] : state.style;
-  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", machines: "ccdxToolMachines" };
+  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", "pit-stop": "ccdxToolPitStop", machines: "ccdxToolMachines" };
   const rendererName = () => { const style = currentStyle();return Object.hasOwn(rendererFactories, style) ? style : "machines"; };
   try { const saved = localStorage.getItem(storageKey);if (choices.has(saved)) state.style = saved; } catch {}
   function shuffleStyles() {
@@ -51,7 +52,7 @@
   function draw(now = performance.now()) {
     const drawMachine = renderers.get(rendererName());
     if (!drawMachine || !box.width || !box.height) return;
-    const dpr = Math.min(devicePixelRatio || 1, currentStyle() === "robot" ? 2 : 1.5), width = box.width, height = box.height;
+    const dpr = Math.min(devicePixelRatio || 1, videoStyles.includes(currentStyle()) ? 2 : 1.5), width = box.width, height = box.height;
     const w = Math.round(width * dpr), h = Math.round(height * dpr);
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w;canvas.height = h; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, w, h);
@@ -62,7 +63,7 @@
   function animate(now) {
     raf = 0;
     if (!shown() || motion.matches || state.style === "off" || !animating()) {
-      if (rendererName() === "robot") refreshAnimation();
+      if (videoStyles.includes(rendererName())) refreshAnimation();
       return;
     }
     if (state.style === "random" && styleIndex < order.length - 1 && now - start >= randomIntervalMs) {
@@ -75,9 +76,10 @@
   }
   function refreshAnimation() {
     cancelAnimationFrame(raf);raf = 0;
-    const ready = shown() && state.style !== "off" && renderers.get(rendererName());
+    const selected = rendererName();
+    const ready = shown() && state.style !== "off" && renderers.get(selected);
     const moving = Boolean(ready && !motion.matches && animating());
-    renderers.get("robot")?.setPlaying?.(moving && rendererName() === "robot");
+    for (const name of videoStyles) renderers.get(name)?.setPlaying?.(moving && name === selected);
     root.dataset.paused = String(!moving);
     if (!ready) {
       if (shown() && state.style !== "off" && ctx) {
@@ -207,7 +209,7 @@
   document.addEventListener("visibilitychange", () => { if (shown()) render();refreshAnimation(); });
   globalThis.addEventListener("pagehide", () => {
     cancelAnimationFrame(raf);raf = 0;
-    renderers.get("robot")?.setPlaying?.(false);
+    for (const name of videoStyles) renderers.get(name)?.setPlaying?.(false);
     root.dataset.paused = "true";
   });
   globalThis.addEventListener("pageshow", refreshAnimation);

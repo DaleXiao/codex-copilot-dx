@@ -19,9 +19,12 @@ export const DASHBOARD_ASSETS = new Map([
   ["/tool-activity-arm.js", ["./dashboard/tool-activity-arm.js", "text/javascript; charset=utf-8"]],
   ["/tool-activity-warehouse.js", ["./dashboard/tool-activity-warehouse.js", "text/javascript; charset=utf-8"]],
   ["/tool-activity-loader.js", ["./dashboard/tool-activity-loader.js", "text/javascript; charset=utf-8"]],
-  ["/tool-activity-robot.js", ["./dashboard/tool-activity-robot.js", "text/javascript; charset=utf-8"]],
+  ["/tool-activity-robot.js", ["./dashboard/tool-activity-video.js", "text/javascript; charset=utf-8"]],
   ["/tool-activity-robot.webp", ["./dashboard/tool-activity-robot.webp", "image/webp"]],
   ["/tool-activity-robot.mp4", ["./dashboard/tool-activity-robot.mp4", "video/mp4"]],
+  ["/tool-activity-pit-stop.js", ["./dashboard/tool-activity-video.js", "text/javascript; charset=utf-8"]],
+  ["/tool-activity-pit-stop.webp", ["./dashboard/tool-activity-pit-stop.webp", "image/webp"]],
+  ["/tool-activity-pit-stop.mp4", ["./dashboard/tool-activity-pit-stop.mp4", "video/mp4"]],
   ["/tool-activity.js", ["./dashboard/tool-activity.js", "text/javascript; charset=utf-8"]],
   ["/usage.js", ["./dashboard/usage.js", "text/javascript; charset=utf-8"]],
   ["/context.js", ["./dashboard/context.js", "text/javascript; charset=utf-8"]],
@@ -41,7 +44,7 @@ export const DASHBOARD_ASSETS = new Map([
 ]);
 const STANDALONE = new Set(["/language.js", "/language-en.js", "/language-boot.js", "/theme.js", "/connections.js", "/usage.js", "/context.js", "/flow.js",
   "/tool-activity.js", "/animation.js", "/tools.js", "/gemini.js", "/privacy.js", "/features.js", "/updates.js", "/bark.js",
-  "/tool-activity-machines.js", "/tool-activity-arm.js", "/tool-activity-warehouse.js", "/tool-activity-loader.js", "/tool-activity-robot.js"]);
+  "/tool-activity-machines.js", "/tool-activity-arm.js", "/tool-activity-warehouse.js", "/tool-activity-loader.js", "/tool-activity-robot.js", "/tool-activity-pit-stop.js"]);
 export const DASHBOARD_BUNDLE_ASSETS = [...DASHBOARD_ASSETS].filter(([name, [, type]]) =>
   type.startsWith("text/javascript") && !STANDALONE.has(name)).map(([name]) => name);
 export const DASHBOARD_PATHS = new Set([...DASHBOARD_ASSETS.keys(), "/dashboard.js"]);

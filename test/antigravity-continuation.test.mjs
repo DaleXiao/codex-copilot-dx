@@ -19,8 +19,8 @@ function fixture(t) {
     for (const storage of stores) storage.close();
     fs.rmSync(home, { recursive: true, force: true });
   });
-  return { options, open() {
-    const storage = createAntigravityContinuationStore(options);
+  return { options, open(extra) {
+    const storage = createAntigravityContinuationStore(options, extra);
     stores.push(storage);
     return storage;
   } };
@@ -789,10 +789,9 @@ test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, an
 });
 
 test("capacity reclamation prunes oldest settled scopes first while preserving unresolved recoveries", t => {
-  const { options } = fixture(t);
+  const { open } = fixture(t);
   let clock = 1_000_000;
-  const store = createAntigravityContinuationStore(options, { now: () => clock, maxBytes: 12_000 });
-  t.after(() => store.close());
+  const store = open({ now: () => clock, maxBytes: 12_000 });
   const owner = "owner", payload = { blob: "x".repeat(2_000) };
 
   // Seed oldest settled scope, older unresolved scope, and newer settled scope.
@@ -813,9 +812,8 @@ test("capacity reclamation prunes oldest settled scopes first while preserving u
 });
 
 test("single-scope capacity pressure trims historical opaque reasoning while keeping tool verification and replay fences", t => {
-  const { options } = fixture(t);
-  const store = createAntigravityContinuationStore(options, { maxBytes: 22_000 });
-  t.after(() => store.close());
+  const { open } = fixture(t);
+  const store = open({ maxBytes: 22_000 });
   const engine = createAntigravityContinuation(store), owner = "owner", scope = "long-active-scope";
   const contents = [];
   for (let turn = 0; turn < 7; turn++) {
@@ -844,9 +842,8 @@ test("single-scope capacity pressure trims historical opaque reasoning while kee
 });
 
 test("capacity error rolls back atomically and preserves existing records when nothing can be reclaimed", t => {
-  const { options } = fixture(t);
-  const store = createAntigravityContinuationStore(options, { maxBytes: 4_000 });
-  t.after(() => store.close());
+  const { open } = fixture(t);
+  const store = open({ maxBytes: 4_000 });
   const owner = "owner";
   store.change("protected", owner, db => db.put("attempt", "a1", "sent", { info: "x".repeat(1_000) }));
   assert.throws(

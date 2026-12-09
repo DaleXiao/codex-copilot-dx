@@ -196,7 +196,7 @@ export function validateAntigravityChatHistory(request, { verifyTools, allowsUna
 }
 
 const DEFAULT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-export const GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS = 2048;
+const GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS = 2048;
 const GEMINI4_MODEL = /^gemini-4(?:-|$)/i;
 
 // Gemini 4 models default to high thinking that counts against max_completion_tokens;
@@ -370,7 +370,7 @@ export function mergeChatUsage(previous, value) {
   return next;
 }
 
-export function chatReasoningTokens(usage) {
+function chatReasoningTokens(usage) {
   const reasoning = usage?.completion_tokens_details?.reasoning_tokens ?? usage?.reasoning_tokens;
   return validCount(reasoning) && (!validCount(usage.completion_tokens) || reasoning <= usage.completion_tokens) ? reasoning : undefined;
 }

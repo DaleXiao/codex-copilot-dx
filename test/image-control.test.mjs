@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createImageHostState } from "../src/image-host-state.mjs";
-import { controlImage, checkImageConnection } from "../src/image-control.mjs";
+import { controlImage, checkImageConnection, createImageHostState } from "../src/image-control.mjs";
 import { ADAPTER_PROTOCOL_VERSION } from "../src/running-adapter.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
 

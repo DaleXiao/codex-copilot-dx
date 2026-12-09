@@ -8,8 +8,8 @@ import { withFileLock } from "./lock.mjs";
 import { readUserSettings } from "./user-settings.mjs";
 import { createAntigravityContinuationStore } from "./antigravity-continuation-store.mjs";
 
-export const ANTIGRAVITY_CATALOG_SLOT_CAPACITY = 100;
-export const ANTIGRAVITY_CATALOG_SLOT_WARN_THRESHOLD = 80;
+const ANTIGRAVITY_CATALOG_SLOT_CAPACITY = 100;
+const ANTIGRAVITY_CATALOG_SLOT_WARN_THRESHOLD = 80;
 
 export const antigravityCatalogKeys = {
   models: "gemini_antigravity_models",

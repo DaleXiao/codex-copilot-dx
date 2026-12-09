@@ -317,11 +317,6 @@ function responseHistoryChain(responseId) {
   return { chain, rootId: chain[0]?.rootId };
 }
 
-export function responseHistoryMaterializedBytes(responseId) {
-  const { chain } = responseHistoryChain(responseId);
-  return chain.reduce((bytes, entry) => bytes + entry.bytes, 0);
-}
-
 export function acquireResponseHistorySnapshot(responseId, { assertActive, signal } = {}) {
   assertActive?.();
   if (signal?.aborted) throw signal.reason || new DOMException("The operation was aborted", "AbortError");

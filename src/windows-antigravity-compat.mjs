@@ -1,7 +1,21 @@
 import path from "node:path";
 import { mkdir } from "node:fs/promises";
+import { atomicWriteFile } from "./atomic-file.mjs";
+import { readBoundedFile } from "./bounded-file.mjs";
 import { readBoundedResponseText } from "./upstream-body.mjs";
-import { boundedReadManifestPath, readManifestCache, writeManifestCache } from "./windows-antigravity-cache.mjs";
+import { userSettingsPath } from "./user-settings.mjs";
+
+function boundedReadManifestPath(options) {
+  return path.join(path.dirname(userSettingsPath(options)), "windows-antigravity-compat.json");
+}
+
+async function readManifestCache(file, maxBytes) {
+  return JSON.parse(await readBoundedFile(file, { maxBytes, encoding: "utf8" }));
+}
+
+function writeManifestCache(file, value) {
+  return atomicWriteFile(file, JSON.stringify(value), { mode: 0o600, preserveMode: false });
+}
 
 export const windowsAntigravityManifestUrl = "https://raw.githubusercontent.com/DaleXiao/codex-copilot-dx/antigravity-compat/windows-antigravity.json";
 const refreshIntervalMs = 5 * 60 * 1000;

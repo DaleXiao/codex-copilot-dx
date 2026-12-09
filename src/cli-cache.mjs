@@ -1,9 +1,10 @@
 import { createInterface } from "node:readline/promises";
 import os from "node:os";
 import { ADAPTER_CACHE_PATH } from "./cache-control.mjs";
-import { MIB, RESPONSE_HISTORY_DEFAULT_MIB } from "./cache-limits.mjs";
 import { adapterBaseUrl } from "./running-adapter.mjs";
 import {
+  MIB,
+  RESPONSE_HISTORY_DEFAULT_MIB,
   readUserSettings,
   responseHistoryLimitPreference,
   writeResponseHistoryLimitMib,

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-export const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
+const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
 export const MAX_TOKEN_FILE_BYTES = 64 * 1024;
 export const MAX_MODEL_CACHE_FILE_BYTES = 9 * 1024 * 1024;
 

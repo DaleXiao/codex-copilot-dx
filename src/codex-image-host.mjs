@@ -5,8 +5,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 
-export const IMAGE_HOST_NAMESPACE = "ccdx_images";
-export const IMAGE_HOST_TOOL = Object.freeze({
+const IMAGE_HOST_NAMESPACE = "ccdx_images";
+const IMAGE_HOST_TOOL = Object.freeze({
   type: "namespace", name: IMAGE_HOST_NAMESPACE,
   description: "Codex host image generation and editing through CCDX. Generated images appear in the native image gallery.",
   tools: [{ type: "function", name: "imagegen", deferLoading: false,

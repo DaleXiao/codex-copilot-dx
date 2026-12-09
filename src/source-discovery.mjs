@@ -19,7 +19,7 @@ const joinEndpoint = (base, protocol) => {
 };
 
 // Foreign credentials and executable settings never enter the returned draft.
-export function discoveredProviderConfig(tool, row) {
+function discoveredProviderConfig(tool, row) {
   if (tool === "magpie") {
     if (row.forgot === true) return null;
     const endpoints = Object.fromEntries(Object.entries({ messages: row.anthropic, responses: row.responses, chat: row.chat })

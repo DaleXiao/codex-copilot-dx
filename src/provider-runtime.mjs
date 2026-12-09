@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import path from "node:path";
 import { providerDescriptors } from "./provider-descriptors.mjs";
-import { autoReviewPreference, writeAutoReviewModel, servicePreferences } from "./user-settings.mjs";
+import { autoReviewPreference, writeAutoReviewModel, servicePreferences, userSettingsPath } from "./user-settings.mjs";
+import { readBoundedFileSync } from "./bounded-file.mjs";
+import { atomicWriteFile } from "./atomic-file.mjs";
 import { createContextCompactionService } from "./context-compaction.mjs";
 import { autoReviewReasoningEfforts, DEFAULT_CODEX_AUTO_REVIEW_MODEL, responsesModelIdsFromCopilotModels } from "./models.mjs";
 import { publicModelCatalog } from "./provider-metadata.mjs";
@@ -18,9 +21,50 @@ import { readAccessSettings } from "./access-settings.mjs";
 import { createStreamPerformanceMetrics } from "./stream-performance.mjs";
 import { M365_API_HOST } from "./providers/m365-endpoint.mjs";
 import { m365CatalogDiagnostic, m365CatalogMessage } from "./providers/m365-catalog-diagnostic.mjs";
-import { admittedSource } from "./source-admission.mjs";
-import { createRuntimeSourceAdmission } from "./source-admission-state.mjs";
+import { admittedSource, createSourceAdmission } from "./source-admission.mjs";
 import { createApplicationEvidence } from "./application-evidence.mjs";
+
+function createRuntimeSourceAdmission({ persistSourceState = false, ...options } = {}) {
+  if (!persistSourceState) return createSourceAdmission();
+  const file = path.join(path.dirname(userSettingsPath(options)), "source-capacity.json");
+  let learned = {}, dirty = false, timer, writing = Promise.resolve();
+  try {
+    const saved = JSON.parse(readBoundedFileSync(file, { maxBytes: 16384, encoding: "utf8" }));
+    if (saved.version === 1 && saved.entries && Object.keys(saved.entries).length <= 64) {
+      learned = Object.fromEntries(Object.entries(saved.entries).filter(([key, value]) =>
+        /^[a-f0-9]{64}$/.test(key) && Number.isSafeInteger(value.limit) && value.limit > 0 && value.limit <= 128 && Number.isFinite(value.at)));
+    }
+  } catch { /* Disposable capacity metadata is relearned; source configuration is never rewritten. */ }
+  const flush = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (!dirty) return writing;
+    dirty = false;
+    const text = JSON.stringify({ version: 1, entries: learned }) + "\n";
+    writing = writing.catch(() => {}).then(() => atomicWriteFile(file, text)).catch(() => {});
+    return writing;
+  };
+  const scheduler = createSourceAdmission({
+    learned,
+    onStable(key, limit) {
+      delete learned[key];
+      learned[key] = { limit, at: Date.now() };
+      while (Object.keys(learned).length > 64) delete learned[Object.keys(learned)[0]];
+      dirty = true;
+      if (!timer) {
+        timer = setTimeout(flush, 1000);
+        timer.unref?.();
+      }
+    },
+  });
+  return {
+    ...scheduler,
+    async close() {
+      scheduler.close();
+      await flush();
+    },
+  };
+}
 
 const unavailable = reason => Object.assign(new Error(`Microsoft 365 is unavailable (${reason}); GitHub routing was not substituted`),
   { code: reason, statusCode: 503 });

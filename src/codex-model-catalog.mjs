@@ -47,9 +47,9 @@ export const CODEX_APP_BINARY_PATHS = [
   path.join(os.homedir(), "Applications", "Codex.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
   path.join(os.homedir(), "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
 ];
-export const CODEX_MODEL_CATALOG_TIMEOUT_MS = 5_000;
-export const CODEX_MODEL_CATALOG_MAX_BUFFER = 8 * 1024 * 1024;
-export const CODEX_MODEL_CATALOG_FAILURE_BACKOFF_MS = 5_000;
+const CODEX_MODEL_CATALOG_TIMEOUT_MS = 5_000;
+const CODEX_MODEL_CATALOG_MAX_BUFFER = 8 * 1024 * 1024;
+const CODEX_MODEL_CATALOG_FAILURE_BACKOFF_MS = 5_000;
 
 function objectRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

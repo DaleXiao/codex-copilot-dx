@@ -2,7 +2,6 @@ import { createAccountTools } from "./account-tools.mjs";
 import { createLocalTools } from "./local-tools.mjs";
 import { createRequestAbort, readJsonBody } from "./http-transport.mjs";
 
-export const TOOL_PATHS = new Set(["/_ccdx/ui/account", "/_ccdx/ui/checks"]);
 export function createDashboardTools(options = {}) {
   const accounts = options.accountTools || createAccountTools({ ...options, onChanged: options.credentialsChanged });
   const local = options.localTools || createLocalTools(options);

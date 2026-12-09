@@ -1,9 +1,8 @@
 import os from "node:os";
 import { validateGithubToken } from "./auth.mjs";
-import { AUTH_PROFILE_CODEX, readAuthProfileCredentials } from "./auth-profile.mjs";
+import { AUTH_PROFILE_CODEX, profileRouting, readAuthProfileCredentials } from "./auth-profile.mjs";
 import { buildHeaders, FALLBACK_VSCODE_VERSION, parseApiBase } from "./copilot.mjs";
 import { MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedResponseText } from "./http-transport.mjs";
-import { profileRouting } from "./profile-routing.mjs";
 import { abortError, awaitWithSignal } from "./auth-device-flow.mjs";
 
 const DEFAULT_COPILOT_CATALOG_TIMEOUT_MS = 30 * 1000;

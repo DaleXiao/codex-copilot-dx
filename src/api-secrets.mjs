@@ -4,11 +4,11 @@ import { spawn } from "node:child_process";
 import { accessSettingsPath, accessError } from "./access-settings.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
-import { windowsPowerShellEnvironment } from "./windows-process.mjs";
+import { windowsPowerShellEnvironment } from "./windows-command.mjs";
 import { privateHelperEnvironment } from "./private-helper-environment.mjs";
 
 const SERVICE = "codex-copilot-dx.manual-api";
-export function secretProcess(command, args, input = "", env = process.env) {
+function secretProcess(command, args, input = "", env = process.env) {
   return new Promise((resolve, reject) => {
     const privateEnv = privateHelperEnvironment(env);
     const child = spawn(command, args, { env: process.platform === "win32" ? windowsPowerShellEnvironment(privateEnv) : privateEnv,

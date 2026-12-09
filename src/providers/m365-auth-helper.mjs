@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { normalizeBrokerAccounts, chooseM365Account, windowsAccountHint } from "./m365-accounts.mjs";
 
-export const M365_CLIENT_ID = "aebc6443-996d-45c2-90f0-388ff96faa56";
+const M365_CLIENT_ID = "aebc6443-996d-45c2-90f0-388ff96faa56";
 export const M365_RESOURCE = "42c8f7bd-c7a8-4ba9-bc1c-91edfb716247";
 const AUTHORITY = "https://login.microsoftonline.com/organizations";
 const fail = code => Object.assign(new Error(code), { code });

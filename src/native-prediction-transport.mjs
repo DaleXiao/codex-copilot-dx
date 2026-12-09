@@ -7,10 +7,10 @@ import { operationErrorDetails } from "./operation-error.mjs";
 import { PREDICTION_PAC_PATH, predictionProxyExpression } from "./prediction-pac.mjs";
 import { BOOTSTRAP_CACHE_HINT_HEADER, normalizeBootstrapCacheHint } from "./native-prediction-overlay.mjs";
 
-export const PREDICTION_HOSTS = Object.freeze(["chatgpt.com", "ab.chatgpt.com"]);
+const PREDICTION_HOSTS = Object.freeze(["chatgpt.com", "ab.chatgpt.com"]);
 const CONFIG_LIMIT = 16 * 1024 * 1024;
 const REQUEST_LIMIT = 512 * 1024;
-export const PREDICTION_HEADER_LIMIT = 64 * 1024;
+const PREDICTION_HEADER_LIMIT = 64 * 1024;
 const decoders = { gzip: promisify(gunzip), deflate: promisify(inflate), br: promisify(brotliDecompress) };
 
 export function predictionRoute(host, pathname) {

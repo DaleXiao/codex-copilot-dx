@@ -1,7 +1,7 @@
 import { isProviderId } from "./provider-metadata.mjs";
 
 // Internal composition metadata, never a loader for third-party code.
-export const PROVIDER_DEFINITIONS = Object.freeze([
+const PROVIDER_DEFINITIONS = Object.freeze([
   Object.freeze({ id: "github", name: "GitHub Copilot", codex: true, modelSelection: false }),
   Object.freeze({ id: "m365", name: "Microsoft 365", codex: true, modelSelection: true }),
 ]);

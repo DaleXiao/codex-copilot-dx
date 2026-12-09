@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPrivacyDetection } from "../src/privacy-detection.mjs";
-import { validatePrivacyFindings } from "../src/privacy-findings.mjs";
+import { createPrivacyDetection, validatePrivacyFindings } from "../src/privacy-detection.mjs";
 import { privacyFailure } from "../src/privacy-model.mjs";
 const tick = () => new Promise(setImmediate);
 async function waitFor(check) { for (let at=0;at<60&&!check();at++) await tick();assert.ok(check()); }

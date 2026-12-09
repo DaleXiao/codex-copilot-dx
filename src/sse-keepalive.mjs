@@ -1,4 +1,4 @@
-export const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 
 // Downstream-only SSE frames. Never read upstream, alter its deadlines, or
 // write before valid stream headers / between pieces of a partially written frame.

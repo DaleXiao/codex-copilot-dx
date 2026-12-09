@@ -787,3 +787,72 @@ test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, an
   recovered.finish([]);
   recovered.end();
 });
+
+test("capacity reclamation prunes oldest settled scopes first while preserving unresolved recoveries", t => {
+  const { options } = fixture(t);
+  let clock = 1_000_000;
+  const store = createAntigravityContinuationStore(options, { now: () => clock, maxBytes: 12_000 });
+  t.after(() => store.close());
+  const owner = "owner", payload = { blob: "x".repeat(2_000) };
+
+  // Seed oldest settled scope, older unresolved scope, and newer settled scope.
+  store.change("settled-oldest", owner, db => db.put("attempt", "a1", "complete", payload));
+  clock += 2 * 60 * 60 * 1000;
+  store.change("unresolved-older", owner, db => db.put("attempt", "a2", "tool_wait", payload));
+  clock += 2 * 60 * 60 * 1000;
+  store.change("settled-newer", owner, db => db.put("attempt", "a3", "complete", payload));
+  clock += 2 * 60 * 60 * 1000;
+
+  // Pushing current scope past soft/hard watermark reclaims settled-oldest first, never unresolved-older.
+  store.change("current", owner, db => db.put("attempt", "a4", "complete", payload));
+  store.change("current", owner, db => db.put("attempt", "a5", "complete", payload));
+
+  assert.equal(store.view("settled-oldest", owner, db => db.get("attempt", "a1")), undefined);
+  assert.ok(store.view("unresolved-older", owner, db => db.get("attempt", "a2")), "unresolved scope must be preserved");
+  assert.ok(store.view("current", owner, db => db.get("attempt", "a5")), "current scope write must succeed");
+});
+
+test("single-scope capacity pressure trims historical opaque reasoning while keeping tool verification and replay fences", t => {
+  const { options } = fixture(t);
+  const store = createAntigravityContinuationStore(options, { maxBytes: 22_000 });
+  t.after(() => store.close());
+  const engine = createAntigravityContinuation(store), owner = "owner", scope = "long-active-scope";
+  const contents = [];
+  for (let turn = 0; turn < 7; turn++) {
+    contents.push(user("round " + turn));
+    const context = engine.prepare(scope, owner, { contents });
+    const returned = turn ? [{ role: "tool", tool_call_id: "call-" + (turn - 1), content: "{}" }] : [];
+    if (turn) assert.equal(context.verifyTools(contents.at(-3).parts), true);
+    context.begin({ messages: returned });
+    const call = { id: "call-" + turn, name: "lookup", args: { turn } };
+    context.finish([call], { value: `opaque-${turn}-` + "z".repeat(3_000), ids: [call.id] });
+    context.end();
+    contents.push({ role: "model", parts: [{ functionCall: call }] },
+      { role: "user", parts: [{ functionResponse: { name: call.name, id: call.id, response: {} } }] });
+  }
+  const verify = engine.prepare(scope, owner, { contents });
+  // Turn 0 tool verification & anti-forgery remain intact even after its opaque blob was trimmed.
+  assert.equal(verify.verifyTools(contents[1].parts), true);
+  assert.equal(verify.verifyTools([{ functionCall: { ...contents[1].parts[0].functionCall, args: { turn: 999 } } }]), null);
+  assert.equal(verify.verifyTools(contents.at(-2).parts), true);
+  const chat = { messages: [{ role: "assistant", tool_calls: [{ id: "call-0" }] }, { role: "assistant", tool_calls: [{ id: "call-6" }] }] };
+  const attached = verify.attachReasoning(chat);
+  assert.equal(attached.messages[0].reasoning_opaque, undefined, "oldest historical opaque blob should be trimmed under pressure");
+  assert.ok(attached.messages[1].reasoning_opaque?.startsWith("opaque-6-"), "recent opaque reasoning should remain intact");
+  assert.throws(() => verify.begin({ messages: [{ role: "tool", tool_call_id: "call-0", content: "{}" }] }),
+    { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
+test("capacity error rolls back atomically and preserves existing records when nothing can be reclaimed", t => {
+  const { options } = fixture(t);
+  const store = createAntigravityContinuationStore(options, { maxBytes: 4_000 });
+  t.after(() => store.close());
+  const owner = "owner";
+  store.change("protected", owner, db => db.put("attempt", "a1", "sent", { info: "x".repeat(1_000) }));
+  assert.throws(
+    () => store.change("protected", owner, db => db.put("attempt", "a2", "sent", { info: "y".repeat(3_500) })),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_capacity" },
+  );
+  assert.equal(store.view("protected", owner, db => db.get("attempt", "a1")?.value.info.length), 1_000);
+  assert.equal(store.view("protected", owner, db => db.get("attempt", "a2")), undefined);
+});

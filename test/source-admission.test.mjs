@@ -172,3 +172,17 @@ test("rolling back to a deployment does not admit feedback from an earlier reque
   assert.equal(scheduler.snapshot()[0].active, 0);
   assert.deepEqual(scheduler.snapshot()[0].model_limits, []);
 });
+
+test("zero-byte queued requests are admitted instead of failing with queue full", async t => {
+  const scheduler = createSourceAdmission({ initialLimit: 1, maxQueuedBytes: 64 });
+  t.after(() => scheduler.close());
+  const first = Promise.withResolvers();
+  const active = scheduler.run(descriptor("github"), () => first.promise);
+  await flush();
+  const queued = scheduler.run(descriptor("github"), async () => Response.json({ ok: true }), { bytes: () => 0 });
+  first.resolve(Response.json({ ok: 1 }));
+  const firstRes = await active;
+  assert.equal(firstRes.status, 200);
+  await firstRes.text();
+  assert.deepEqual(await (await queued).json(), { ok: true });
+});

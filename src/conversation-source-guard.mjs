@@ -53,8 +53,13 @@ export function createConversationSourceGuard(options = {}) {
         if (prepared?.handled) { cache = owners;return prepared; }
         if (owners[key] && owners[key] !== owner && owners[key] !== previous && (identified || hasHistory)) throw accessError("ccdx_conversation_source_changed", 409);
         if (owners[key] !== owner) {
-          owners[key] = owner;while (Object.keys(owners).length > 1024) delete owners[Object.keys(owners)[0]];
+          delete owners[key];
+          owners[key] = owner;
+          while (Object.keys(owners).length > 1024) delete owners[Object.keys(owners)[0]];
           await atomicWriteFile(file, JSON.stringify(owners) + "\n", { mode: 0o600 });
+        } else {
+          delete owners[key];
+          owners[key] = owner;
         }
         cache = owners;
         return prepared;

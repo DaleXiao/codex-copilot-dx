@@ -99,6 +99,7 @@ export function createCopilotClientRuntime({
     let body = await readBoundedResponseText(response, {
       maxBytes: MAX_UPSTREAM_MODEL_CATALOG_BYTES,
       label: "Copilot model catalog",
+      signal,
     });
     if (response.ok && !signal.aborted) {
       try {

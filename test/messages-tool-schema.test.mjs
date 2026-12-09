@@ -165,3 +165,26 @@ test("adapted Messages tool input is validated after privacy restoration", async
     assert.equal(JSON.stringify(f.calls).includes(secret), false);assert.equal(text.includes(secret), true);
   }
 });
+
+test("tool schema adaptation reuses cached validators across Draft-07, Draft-2020-12, and repeated $id schemas", async () => {
+  const draft7 = { name: "browser", input_schema: { ...schema, $id: "https://example.test/schema-dup" } };
+  const draft2020 = {
+    name: "browser2020",
+    input_schema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      $id: "https://example.test/schema-dup",
+      oneOf: [
+        { type: "object", properties: { mode: { const: "a" } }, required: ["mode"], additionalProperties: false },
+        { type: "object", properties: { mode: { const: "b" } }, required: ["mode"], additionalProperties: false },
+      ],
+    },
+  };
+  const first = await adaptMessagesToolSchemas({ tools: [draft7, draft2020] });
+  const second = await adaptMessagesToolSchemas({ tools: [draft7, draft2020] });
+  assert.ok(first?.guard && second?.guard);
+  assert.doesNotThrow(() => second.guard.validateMessage(JSON.stringify(message({ code: "ok" }))));
+  assert.throws(() => second.guard.validateMessage(JSON.stringify(message({ code: "ok", completion_summary: "bad" }))), { code: "ccdx_tool_input_invalid" });
+  const msg2020 = input => JSON.stringify({ id: "msg_test", type: "message", role: "assistant", model: "fixture", content: [{ type: "tool_use", id: "tool_2", name: "browser2020", input }], stop_reason: "tool_use" });
+  assert.doesNotThrow(() => second.guard.validateMessage(msg2020({ mode: "a" })));
+  assert.throws(() => second.guard.validateMessage(msg2020({ mode: "c" })), { code: "ccdx_tool_input_invalid" });
+});

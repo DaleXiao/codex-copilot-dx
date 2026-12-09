@@ -165,6 +165,7 @@ export async function openCopilotResponse(reqContext, upstream = copilotResponse
       const errorText = await readBoundedResponseText(resp, {
         maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
         label: "Copilot Responses error body",
+        signal: options.signal,
       });
       options.assertPrepareActive?.();
       if (reqContext.surface !== "responses_compact" && !usedPolicies.has("call-less-tool-output") && isMissingCallIdError(resp.status, errorText)) {

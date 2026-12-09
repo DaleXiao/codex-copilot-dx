@@ -1,6 +1,6 @@
 import { errorEvidenceText } from "./operation-error.mjs";
 import { removeNativeImageTools as applyCopilotResponsesRequestPolicies } from "./responses-image-tools.mjs";
-export { removeNativeImageTools as applyCopilotResponsesRequestPolicies, isNativeImageTool as isCopilotImageNamespaceTool } from "./responses-image-tools.mjs";
+export { removeNativeImageTools as applyCopilotResponsesRequestPolicies } from "./responses-image-tools.mjs";
 
 function cloneJson(value) {
   return value === undefined ? undefined : structuredClone(value);

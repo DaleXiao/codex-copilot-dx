@@ -158,3 +158,19 @@ test("Copilot page reader is closed when a page fetch fails", async () => {
     settings: { external_web_access: true } }), /fetch failed/);
   assert.equal(closed, true);
 });
+
+test("Copilot page reader parses pathological unclosed anchors in linear time and accepts missing content-encoding", async t => {
+  const url = "https://docs.example.test/anchors";
+  const malicious = "<a ".repeat(4000) + '<a href="/ok">Safe</a>';
+  const reader = await createCopilotPageReader({
+    urls: [url],
+    env: { HTTPS_PROXY: "http://proxy.example.test:8080", HTTP_PROXY: "http://proxy.example.test:8080" },
+    resolve: async () => [{ address: "8.8.8.8", family: 4 }],
+    request: async () => new Response(malicious, { headers: new Headers({ "content-type": "text/html" }) }),
+  });
+  t.after(() => reader.close());
+  const started = performance.now();
+  const text = await reader.read(url);
+  assert.ok(performance.now() - started < 1000);
+  assert.match(text, /\[Safe\]\(\/ok\)/);
+});

@@ -55,7 +55,11 @@ export function createApiTokenCounter({ request, now = Date.now }) {
             }
             const text = await readBoundedResponseText(response, { maxBytes: 64 * 1024, label: "API token count", signal });
             if (response.ok) observe(scope, 200);
-            return { identity: flight.identity, status: response.status, headers: [...response.headers], text };
+            const headers = [...response.headers].filter(([name]) => {
+              const lower = name.toLowerCase();
+              return lower !== "content-encoding" && lower !== "content-length";
+            });
+            return { identity: flight.identity, status: response.status, headers, text };
           } finally { if (joinable && flights.get(key) === flight) { flights.delete(key);bytes -= flight.bytes; } }
         };
         try {

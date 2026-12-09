@@ -207,3 +207,25 @@ test('contended conversation admission keeps timers moving and cancellation pres
   signal.abort();await rejected;assert.equal(fs.readFileSync(file, 'utf8'), before);
   fs.unlinkSync(file + '.lock');await guard('codex', 'source-new', { input: 'new input' }, { session_id: 'new-session' }, 'a'.repeat(64));
 });
+
+test("stripping a thinking-only assistant turn merges adjacent user turns", async t => {
+  const f = await fixture(t);
+  const input = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      user("Remember PRIVATE-ALPHA"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "ONLY-THOUGHT", signature: "SIG" }] },
+      user("Continue"),
+    ],
+  };
+  const plan = await f.prepare("source-two", input);
+  assert.equal(input.messages.length, 1);
+  assert.equal(input.messages[0].role, "user");
+  assert.deepEqual(input.messages[0].content, [
+    { type: "text", text: "Remember PRIVATE-ALPHA" },
+    { type: "text", text: "Continue" },
+  ]);
+  await plan.commit();
+  plan.release();
+});

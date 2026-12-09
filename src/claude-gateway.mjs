@@ -532,7 +532,7 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
             ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, clientModel, toolGuard, restoreToolInput)
             : createMessagesObserver(observe, config.maxSseBufferBytes, clientModel);
           const reader = sourceResponseReader(upstream);
-          let draining = false;
+          let draining = false, downstreamClosed = false;
           try {
             while (true) {
               let next;try { next = await reader.read(); } catch (error) { failSourceRead(reader);throw error; }
@@ -540,12 +540,23 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
               tracker?.upstreamActivity();abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
               const frames = observer.write(value);
               if (commitState) await commitOutput();
-              if (!await writeFrameBatches(res, frames, abort.signal)) break;
+              if (!await writeFrameBatches(res, frames, abort.signal)) { downstreamClosed = true;break; }
               if (sawStop || failedEvent) break;
             }
-            const tail = observer.finish();
-            if (commitState) await commitOutput();
-            await writeFrameBatches(res, tail, abort.signal);
+            if (!downstreamClosed) {
+              const tail = observer.finish();
+              if (commitState) await commitOutput();
+              if (!await writeFrameBatches(res, tail, abort.signal)) downstreamClosed = true;
+            }
+            if (downstreamClosed) {
+              if (!sawStop && !failedEvent) {
+                deliveryCancelled = true;
+                outcome = "cancelled";
+                terminalOrigin = "client_disconnect";
+                markRequestObservation({ delivery_cancelled: 1 });
+              }
+              return;
+            }
             if (!sawStop && !failedEvent) throw new Error("Claude stream ended before message_stop");
             if (!res.writableEnded) res.end();
             if (sawStop && !failedEvent && !abort.signal.aborted && !res.destroyed) {

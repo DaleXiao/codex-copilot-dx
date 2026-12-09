@@ -121,19 +121,33 @@ function checkHistory(body, counting) {
     fail("ccdx_history_transfer_tool_incomplete", "Finish the current tool operation before switching. No tool was repeated.", pending.size ? "tool_call_pending" : "active_tool_turn");
   }
 }
+function contentBlocks(content) {
+  return Array.isArray(content) ? content : [{ type: "text", text: String(content) }];
+}
 function project(body, count) {
-  let removed = 0, index = 0;
-  body.messages = body.messages.map(message => {
-    if (message.role === "system") return message;
+  let removed = 0, index = 0, droppedAssistant = false;
+  const projected = [];
+  const pushMessage = message => {
+    if (droppedAssistant && message.role === "user" && projected.at(-1)?.role === "user") {
+      const previous = projected[projected.length - 1];
+      projected[projected.length - 1] = { ...previous, content: [...contentBlocks(previous.content), ...contentBlocks(message.content)] };
+    } else {
+      projected.push(message);
+    }
+    droppedAssistant = false;
+  };
+  for (const message of body.messages) {
+    if (message.role === "system") { projected.push(message);continue; }
     const start = index;index += Array.isArray(message.content) ? Math.max(1, message.content.length) : 1;
-    if (start >= count || message.role !== "assistant") return message;
+    if (start >= count || message.role !== "assistant") { pushMessage(message);continue; }
     const out = { ...message };delete out.reasoning_content;
     if (Array.isArray(message.content)) {
       out.content = message.content.filter((part, offset) => { if (start + offset >= count || !thinking(part)) return true;removed++;return false; });
-      if (!out.content.length) return null;
+      if (!out.content.length) { droppedAssistant = true;continue; }
     }
-    return out;
-  }).filter(Boolean);
+    pushMessage(out);
+  }
+  body.messages = projected;
   return removed;
 }
 

@@ -266,7 +266,12 @@ func TestCoreMLBucketsMatchBaselineScoresAndRunConcurrently(t *testing.T) {
 	if m.ml == nil || m.ml.Device != "Neural Engine" {
 		t.Skipf("CoreML Neural Engine unavailable (ml=%v, err=%v)", m.ml, m.MLErr)
 	}
-	m.warmCompactBucketsSync()
+	for i, spec := range coremlCompactSpecs {
+		if m.mlBuckets[i].Load() != nil {
+			t.Fatalf("initial load blocked on compact bucket %d", spec.seqLen)
+		}
+	}
+	m.compileCompactBuckets(m.openReadyCompactBuckets())
 	for i, spec := range coremlCompactSpecs {
 		if bm := m.mlBuckets[i].Load(); bm == nil || bm.SeqLen != spec.seqLen || bm.Device != "Neural Engine" {
 			t.Fatalf("compact bucket %d (%+v) did not open on Neural Engine: %+v", i, spec, bm)

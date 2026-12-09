@@ -134,11 +134,6 @@ func Load(dir string) (*Model, error) {
 		m.ml, m.MLErr = ml, mlErr
 	} else {
 		m.ml, m.MLErr = openCoreML(dir, nt)
-		if m.ml != nil && coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
-			m.bucketWarmOnce.Do(func() {
-				m.warmCompactBucketsSync()
-			})
-		}
 	}
 	return m, nil
 }
@@ -195,14 +190,6 @@ func (m *Model) compileCompactBuckets(indices []int) {
 		})
 	}
 	wg.Wait()
-}
-
-func (m *Model) warmCompactBucketsSync() {
-	if !coreml.Available || m.dir == "" || m.ml == nil || !coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
-		return
-	}
-	missing := m.openReadyCompactBuckets()
-	m.compileCompactBuckets(missing)
 }
 
 func (m *Model) warmCompactBucketsAsync() {

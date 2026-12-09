@@ -26,7 +26,56 @@ export function omitLegacyAntigravityTools(contents, from, through) {
   return omitted ? kept : null;
 }
 
-export function canonicalAntigravityJSON(input) {
+function canonicalizeValue(value) {
+  if (value === null || typeof value !== "object" || JSON.isRawJSON(value)) return value;
+  if (typeof value.toJSON === "function") return null;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const next = canonicalizeValue(item);
+      if (next === null && item !== null) return null;
+      if (next !== item) changed = true;
+      out[i] = next;
+    }
+    return changed ? out : value;
+  }
+  const keys = Object.keys(value);
+  let sorted = true;
+  for (let i = 1; i < keys.length; i++) {
+    if (keys[i - 1] > keys[i]) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) {
+    let changed = false;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const item = value[key];
+      const next = canonicalizeValue(item);
+      if (next === null && item !== null) return null;
+      if (next !== item) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return value;
+  }
+  const ordered = sorted ? keys : keys.slice().sort();
+  const out = Object.create(null);
+  for (let i = 0; i < ordered.length; i++) {
+    const key = ordered[i];
+    const item = value[key];
+    const next = canonicalizeValue(item);
+    if (next === null && item !== null) return null;
+    out[key] = next;
+  }
+  return out;
+}
+
+function canonicalAntigravityJSONFallback(input) {
   return JSON.stringify(input, (_key, value) => {
     if (!isObject(value) || JSON.isRawJSON(value)) return value;
     const keys = Object.keys(value);
@@ -35,6 +84,12 @@ export function canonicalAntigravityJSON(input) {
     }
     return value;
   });
+}
+
+export function canonicalAntigravityJSON(input) {
+  const normalized = canonicalizeValue(input);
+  if (normalized === null && input !== null) return canonicalAntigravityJSONFallback(input);
+  return JSON.stringify(normalized);
 }
 
 // Project Antigravity history at the Copilot boundary. Keep the original

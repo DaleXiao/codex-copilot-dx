@@ -6,7 +6,18 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
-import { createAntigravityContinuation, antigravityHistoryDigests } from "../src/antigravity-continuation.mjs";
+import {
+  createAntigravityContinuation,
+  antigravityHistoryDigests,
+  prepareAntigravityCopilotHistory,
+} from "../src/antigravity-continuation.mjs";
+import {
+  createHistoryDigestTape,
+  historyDigestTape,
+  historyDigests,
+  recoveryHistoryItem,
+} from "../src/antigravity-continuation-digest.mjs";
+import { canonicalAntigravityJSON } from "../src/antigravity-history.mjs";
 import { createAntigravityToolBatches } from "../src/antigravity-tool-batches.mjs";
 import { antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 
@@ -820,4 +831,77 @@ test("capacity error rolls back atomically and preserves existing records when n
   );
   assert.equal(store.view("protected", owner, db => db.get("attempt", "a1")?.value.info.length), 1_000);
   assert.equal(store.view("protected", owner, db => db.get("attempt", "a2")), undefined);
+});
+
+test("HistoryDigestTape matches reference historyDigests across strides, recovery items, slices, and non-enumerable attachment", () => {
+  const contents = [];
+  for (let i = 0; i < 40; i++) {
+    const suffix = i === 18 ? "\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>" : "";
+    contents.push(user(`<USER_REQUEST>\nTurn ${i}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nt=${i}\n</ADDITIONAL_METADATA>${suffix}`));
+    contents.push({
+      role: "model",
+      parts: [
+        { text: `think-${i}-a`, thought: true, thoughtSignature: "sig-a" },
+        { text: `think-${i}-b`, thought: true },
+        { text: `answer-${i}-a`, thought_signature: "sig-b" },
+        { text: `answer-${i}-b` },
+        ...(i % 5 === 0 ? [{ functionCall: { id: `call-${i}`, name: "lookup", args: { z: 2, a: 1, nested: { b: true, a: [3, 2, 1] } } } }] : []),
+      ],
+    });
+    if (i % 5 === 0) {
+      contents.push({ role: "user", parts: [{ functionResponse: { id: `call-${i}`, name: "lookup", response: { ok: true, i } } }] });
+    }
+  }
+  const lengths = [-1, 0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 64, contents.length, contents.length + 5];
+  const expected = antigravityHistoryDigests(contents, lengths.filter(n => n >= 0));
+  const tape = createHistoryDigestTape(contents);
+
+  // Query partial, then full, then out-of-order subsets against checkpointed tape.
+  assert.deepEqual(tape.digests([17, 1, 0, -1, 16, contents.length + 5]), antigravityHistoryDigests(contents, [0, 1, 16, 17]));
+  assert.deepEqual(tape.digests(lengths), expected);
+  assert.deepEqual(tape.digests([64, 32, 15, 33]), antigravityHistoryDigests(contents, [15, 32, 33, 64]));
+  for (const len of [0, 1, 15, 16, 17, 32, 48, contents.length]) {
+    assert.equal(tape.digestAt(len), expected.get(len));
+  }
+
+  // Slice digest parity (used by checkpointTail, durableRecoveryCut, compactedBoundary, historyTails).
+  for (const [from, to] of [[0, 1], [0, 3], [14, 18], [contents.length - 3, contents.length]]) {
+    assert.equal(tape.sliceDigest(from, to), antigravityHistoryDigests(contents.slice(from, to), [to - from]).get(to - from));
+  }
+
+  // Recovery digest parity across <USER_SETTINGS_CHANGE> boundary.
+  const expectedRecovery = historyDigests(contents, [0, 16, 36, 40, contents.length], recoveryHistoryItem);
+  assert.deepEqual(tape.recoveryDigests([contents.length, 40, 36, 16, 0, -2]), expectedRecovery);
+
+  // prepareAntigravityCopilotHistory attaches tape non-enumerably without altering public keys.
+  const prepared = prepareAntigravityCopilotHistory(contents);
+  assert.deepEqual(Object.keys(prepared).sort(), ["boundaries", "contents", "digest"]);
+  assert.ok(historyDigestTape(prepared));
+  assert.equal(prepared.digest, antigravityHistoryDigests(prepared.contents, [prepared.contents.length]).get(prepared.contents.length));
+});
+
+test("canonicalAntigravityJSON matches replacer-sorted JSON across rawJSON, toJSON, and own __proto__ properties", () => {
+  const reference = value => JSON.stringify(value, (_key, item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item) || JSON.isRawJSON?.(item)) return item;
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+  });
+  const protoCarrier = Object.create(null);
+  protoCarrier.z = 1;
+  protoCarrier["__proto__"] = { b: 2, a: 1 };
+  protoCarrier.a = "first";
+  const samples = [
+    null,
+    true,
+    42,
+    "hello",
+    undefined,
+    [3, { b: 1, a: 2 }, undefined, null],
+    { z: 1, a: { d: 4, c: undefined, b: [1, { y: 2, x: 1 }] }, m: JSON.rawJSON("9007199254740993123456") },
+    { toJSON() { return { z: 9, a: 1 }; } },
+    { nested: { date: new Date("2026-01-02T03:04:05.000Z"), raw: JSON.rawJSON("1.00") } },
+    protoCarrier,
+  ];
+  for (const sample of samples) {
+    assert.equal(canonicalAntigravityJSON(sample), reference(sample));
+  }
 });

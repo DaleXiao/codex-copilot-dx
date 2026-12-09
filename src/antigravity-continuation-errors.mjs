@@ -1,0 +1,114 @@
+import { continuationError } from "./antigravity-continuation-store.mjs";
+
+export const CONTINUATION_BLOCKERS = ["sent", "unknown", "recovery", "tool_wait"];
+
+const rejectionStatuses = new Set([400, 401, 403, 404, 409, 413, 422, 429]);
+
+export const isAntigravitySourceRejection = status => rejectionStatuses.has(status);
+
+export const withPriorRequest = (error, attempt) => {
+  if (attempt?.value?.requestId) error.reconnectRequestId = attempt.value.requestId;
+  return error;
+};
+
+export const recoveryCommand = id => "ccdx app antigravity recover --id " + id.slice(0, 8);
+
+export const replay = () => continuationError(
+  "already_sent",
+  "CCDX already received this request. Send a new message in the original Antigravity conversation to continue.",
+);
+
+export const previousGenerationFailure = attempt => Object.assign(
+  continuationError(
+    "previous_generation_failed",
+    "Copilot reported a generation failure for this request. Send a new message to continue from confirmed history.",
+  ),
+  { reconnectRequestId: attempt.value.requestId },
+);
+
+export const needsUserAction = message => Object.assign(
+  continuationError("outcome_unknown", message),
+  { noRetry: true },
+);
+
+export const unresolved = id => needsUserAction(id
+  ? "CCDX has an unfinished turn. Run " + recoveryCommand(id) + ", then send a new message in the original Antigravity conversation."
+  : "CCDX has an unfinished turn. Send a new message in the original Antigravity conversation.");
+
+export const newMessageRequired = () => needsUserAction(
+  "The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
+);
+
+export const stillRunning = () => continuationError(
+  "outcome_unknown",
+  "The previous turn is still running. Wait for it to finish or stop it in Antigravity, then send a new message.",
+);
+
+export const historyUnverified = () => continuationError(
+  "history_unverified",
+  "CCDX could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.",
+);
+
+export const turnChanged = () => needsUserAction(
+  "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.",
+);
+
+export const headerTimeout = () => continuationError(
+  "header_timeout",
+  "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
+  504,
+);
+
+export const undeliveredReply = () => Object.assign(
+  continuationError(
+    "reply_not_delivered",
+    "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
+    504,
+  ),
+  { noRetry: true },
+);
+
+export const headerBusy = () => Object.assign(
+  continuationError("header_busy", "This Antigravity request is still waiting for the source response.", 503),
+  { retryAfterMs: 1000 },
+);
+
+export const legacyRecoveryPending = id => continuationError(
+  "legacy_recovery_pending",
+  "The old conversation recovery was interrupted. Run " + recoveryCommand(id) + ", then send a new message in the original Antigravity conversation.",
+);
+
+export function sourceRejection(row, source, dispatchIdentity) {
+  if (row?.state !== "rejected") return null;
+  const remaining = row.value.retryAt - Date.now();
+  const status = remaining > 0
+    ? 429
+    : dispatchIdentity && row.value.dispatchIdentity === dispatchIdentity
+      ? row.value.pendingRefusal
+      : null;
+  if (!isAntigravitySourceRejection(status)) return null;
+  return Object.assign(
+    continuationError(
+      status === 429 ? "source_limited" : "source_refused",
+      `${source} generation was refused (HTTP ${status})`,
+      status,
+    ),
+    {
+      origin: "upstream_http",
+      reconnectRequestId: row.value.requestId,
+      ...(status === 429 ? { retryAfterMs: remaining } : {}),
+    },
+  );
+}
+
+export function dispatchIsAlive(record) {
+  const pid = record?.value?.workerPid;
+  if (record?.state !== "sent" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== "ESRCH";
+  }
+}

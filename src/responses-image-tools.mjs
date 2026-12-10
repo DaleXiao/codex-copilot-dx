@@ -1,4 +1,4 @@
-export function isNativeImageTool(tool, { collisionFallback = false } = {}) {
+function isNativeImageTool(tool, { collisionFallback = false } = {}) {
   if (!tool || typeof tool !== "object") return false;
   const type = String(tool.type || "").toLowerCase();
   if (["image_gen", "image_generation"].includes(type)) return true;

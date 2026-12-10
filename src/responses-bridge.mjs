@@ -1,4 +1,4 @@
-import { markToolActivity } from "./stream-performance.mjs";
+import { cloneJson } from "./copilot-responses-policy.mjs";
 import { randomUUID } from "node:crypto";
 import { chatCompletions } from "./copilot.mjs";
 import { webSseData } from "./stream.mjs";
@@ -29,13 +29,10 @@ import {
   markResponseErrorOrigin,
   markResponseTerminal,
   markStreamFailure,
+  markToolActivity,
   markUpstreamActivity,
   markUpstreamHeaders,
 } from "./stream-performance.mjs";
-
-function cloneJson(value) {
-  return value === undefined ? undefined : structuredClone(value);
-}
 
 function chatImagePart(part) {
   if (!part || typeof part !== "object") return null;
@@ -83,17 +80,25 @@ function chatCompatibilityError(kind, itemType) {
   return error;
 }
 
-export function omitOptionalHostedSearch(body) {
+export function omitOptionalHostedSearch(body, { mutate = false, onRequired = () => chatCompatibilityError("tool", "web_search") } = {}) {
   const search = tool => tool?.type === "web_search" || tool?.type === "web_search_preview";
-  if (!Array.isArray(body.tools)) return body;
+  if (!Array.isArray(body?.tools)) return body;
   const tools = body.tools.filter(tool => !search(tool));
   const choice = body.tool_choice;
-  if (search(choice) || choice === "required" && body.tools.length && !tools.length) throw chatCompatibilityError("tool", "web_search");
+  if (search(choice) || choice === "required" && body.tools.length && !tools.length) throw onRequired();
   if (tools.length === body.tools.length) return body;
-  if (choice?.type !== "allowed_tools" || !Array.isArray(choice.tools)) return { ...body, tools };
-  const allowed = choice.tools.filter(tool => !search(tool));
-  if (!allowed.length && choice.mode === "required") throw chatCompatibilityError("tool", "web_search");
-  return { ...body, tools, tool_choice: allowed.length ? { ...choice, tools: allowed } : "none" };
+  let nextChoice = choice;
+  if (choice?.type === "allowed_tools" && Array.isArray(choice.tools)) {
+    const allowed = choice.tools.filter(tool => !search(tool));
+    if (!allowed.length && choice.mode === "required") throw onRequired();
+    nextChoice = allowed.length ? { ...choice, tools: allowed } : "none";
+  }
+  if (mutate) {
+    body.tools = tools;
+    if (nextChoice !== choice) body.tool_choice = nextChoice;
+    return body;
+  }
+  return nextChoice !== choice ? { ...body, tools, tool_choice: nextChoice } : { ...body, tools };
 }
 
 function displayReasoningItem(item) {
@@ -398,76 +403,23 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
   return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 
-export async function forwardToChat(chatReq, emitEvent, onDone, onError, options = {}) {
-  delete chatReq.max_tokens;
-  const requestModel = chatReq.model || "unknown";
-  let upstreamReq = withChatStreamUsage(chatReq);
-  // Retain names only, not the request's schemas, images or message history.
-  const declaredToolNames = new Set((Array.isArray(upstreamReq.tools) ? upstreamReq.tools : [])
-    .map((tool) => tool?.function?.name).filter((name) => typeof name === "string" && name));
-  const allowed = allowedToolNames(upstreamReq.tool_choice), allowedRequired = upstreamReq.tool_choice?.allowed_tools?.mode === "required";
-  const allowedPrefix = name => !name || [...allowed].some(candidate => candidate.startsWith(name));
-  let {
-    abort,
-    bodyText,
-    chatCompletionsFn: configuredChatCompletionsFn,
-    onUpstreamResponse,
-    onUpstreamStart,
-    releaseRequest,
-    signal,
-    streamIdleTimeoutMs,
-    toolAdapter,
-  } = options;
-  options = undefined;
-  if (upstreamReq !== chatReq) bodyText = undefined;
-  let resp;
-  try {
-    const chatCompletionsFn = configuredChatCompletionsFn || chatCompletions;
-    try {
-      onUpstreamStart?.();
-      resp = await chatCompletionsFn(upstreamReq, {
-        sourceBodyManaged: true,
-        signal,
-        bodyText,
-        onUpstreamStart,
-      });
-      markUpstreamHeaders(resp.status);
-    } finally {
-      bodyText = undefined;
-      chatReq = undefined;
-      upstreamReq = undefined;
-      releaseRequest?.();
-    }
-  } catch (e) {
-    const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(e?.origin) ? e.origin : "transport";
-    markResponseErrorOrigin(origin);
-    markStreamFailure();
-    const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
-    await onError(statusCode, e?.message || "Upstream request failed", e);
-    return false;
-  }
-  if (!resp.ok) {
-    markResponseErrorOrigin("upstream_http");
-    markStreamFailure();
-    await onError(resp.status, await readBoundedResponseText(resp, {
-      maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
-      label: "Copilot Chat error body",
-      signal,
-    }), undefined, resp);
-    return false;
-  }
-  try {
-    await requireUpstreamEventStream(resp);
-  } catch (error) {
-    markResponseErrorOrigin("transport");
-    markStreamFailure();
-    await onError(error.statusCode, error.message, error);
-    return false;
-  }
-  onUpstreamResponse?.(resp);
-  abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+function errorOriginOf(error) {
+  return ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(error?.origin) ? error.origin : "transport";
+}
+
+function createChatToResponsesStream({
+  emitEvent,
+  requestModel,
+  declaredToolNames,
+  allowed,
+  allowedRequired,
+  toolAdapter,
+}) {
   const respId = `resp_${uid()}`;
   const createdAt = Math.floor(Date.now() / 1000);
+  const allowedPrefix = name => !name || [...allowed].some(candidate => candidate.startsWith(name));
+  const toolCalls = new Map();
+  const toolArgumentGuard = new ToolArgumentDeltaGuard();
   let actualModel = requestModel;
   let finishReason = null;
   let fullText = "";
@@ -475,17 +427,8 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
   let reasoningItem = null;
   let nextOutputIndex = 0;
   let usage, reportedChatUsage;
-  const toolCalls = new Map();
-  const toolArgumentGuard = new ToolArgumentDeltaGuard();
-  const downstreamClosed = Symbol("downstream-closed");
-  const configuredEmitEvent = emitEvent;
-  emitEvent = async (...args) => {
-    const written = await configuredEmitEvent(...args);
-    if (written === false) throw downstreamClosed;
-    if (args[1]?.item || args[1]?.response?.output) markToolActivity(args[1]);
-    return written;
-  };
   let performanceOutputSeen = false;
+
   const markPerformanceOutput = () => {
     if (performanceOutputSeen) return;
     performanceOutputSeen = true;
@@ -540,14 +483,44 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     if (!reasoningItem) {
       reasoningItem = { id: chatReasoningId(), outputIndex: nextOutputIndex++, text: "" };
       const { id, outputIndex } = reasoningItem;
-      await emitEvent("response.output_item.added", { output_index: outputIndex, item: { type:"reasoning", id, summary:[] } });
-      await emitEvent("response.reasoning_summary_part.added", { item_id:id, output_index:outputIndex, summary_index:0, part:{ type:"summary_text", text:"" } });
+      await emitEvent("response.output_item.added", { output_index: outputIndex, item: { type: "reasoning", id, summary: [] } });
+      await emitEvent("response.reasoning_summary_part.added", { item_id: id, output_index: outputIndex, summary_index: 0, part: { type: "summary_text", text: "" } });
     }
     reasoningItem.text += text;
-    await emitEvent("response.reasoning_summary_text.delta", { item_id:reasoningItem.id, output_index:reasoningItem.outputIndex, summary_index:0, delta:text });
+    await emitEvent("response.reasoning_summary_text.delta", { item_id: reasoningItem.id, output_index: reasoningItem.outputIndex, summary_index: 0, delta: text });
   }
 
-  const emitTerminal = async () => {
+  async function applyToolCallDeltas(toolCallDeltas) {
+    for (const tc of toolCallDeltas) {
+      const { tool, created } = await ensureToolCall(tc);
+      if (tc.id) { tool.callId = tc.id; if (toolAdapter) tool.upstreamIdKnown = true; }
+      if (!created && tc.function?.name) {
+        const name = tc.function.name;
+        let completeRepeat = name === tool.name && declaredToolNames.has(name);
+        if (completeRepeat) {
+          // An overlap may be a real fragment of a longer declared name.
+          for (const declared of declaredToolNames) {
+            if (declared.startsWith(tool.name + name)) { completeRepeat = false; break; }
+          }
+        }
+        if (!completeRepeat) tool.name += name;
+      }
+      if (allowed && !allowedPrefix(tool.name)) throw disallowedUpstreamTool();
+      const argumentDelta = tc.function?.arguments;
+      toolArgumentGuard.observe(tool.outputIndex, argumentDelta);
+      if (argumentDelta) {
+        tool.arguments += argumentDelta;
+        if (!toolAdapter) await emitEvent("response.function_call_arguments.delta", {
+          output_index: tool.outputIndex,
+          item_id: tool.id,
+          delta: argumentDelta,
+        });
+      }
+      if (toolAdapter) await toolAdapter.update(tool, emitEvent);
+    }
+  }
+
+  async function emitTerminal() {
     const terminal = chatTerminal(finishReason);
     const hasTool = toolCalls.size > 0 && [...toolCalls.values()].every(tool => tool.name);
     checkGeminiTerminal(requestModel, actualModel, finishReason, Boolean(fullText.trim()), hasTool);
@@ -557,12 +530,12 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     const output = [];
     if (reasoningItem) {
       const { id, text, outputIndex } = reasoningItem;
-      const part = { type:"summary_text", text };
-      const item = { type:"reasoning", id, summary:[part] };
-      const details = { item_id:id, output_index:outputIndex, summary_index:0 };
+      const part = { type: "summary_text", text };
+      const item = { type: "reasoning", id, summary: [part] };
+      const details = { item_id: id, output_index: outputIndex, summary_index: 0 };
       await emitEvent("response.reasoning_summary_text.done", { ...details, text });
       await emitEvent("response.reasoning_summary_part.done", { ...details, part });
-      await emitEvent("response.output_item.done", { output_index:outputIndex, item });
+      await emitEvent("response.output_item.done", { output_index: outputIndex, item });
       output[outputIndex] = item;
     }
     if (messageItem) {
@@ -615,30 +588,15 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       model: actualModel, origin: "chat_completion", reason: terminal.incomplete_details?.reason,
     });
     return terminal.status === "completed";
-  };
+  }
 
-  try {
-    await emitEvent("response.created", { response: { id: respId, object: "response", created_at: createdAt, status: "in_progress", model: actualModel, output: [] } });
-    for await (const eventData of webSseData(resp, {
-      onChunk: () => {
-        markUpstreamActivity();
-      },
-    })) {
-      const data = eventData.trim();
-      if (!data) continue;
-      if (data === "[DONE]") { const completed = await emitTerminal();if (completed) sourceResponseAccepted(resp);onDone();return completed; }
-      let parsed;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        throw invalidUpstreamStream(
-          "Upstream Chat Completions SSE event contained invalid JSON",
-          "upstream_stream_json_invalid",
-        );
-      }
-      const upstreamError = upstreamChatStreamError(parsed);
-      if (upstreamError) sourceResponseFailed(resp);
-      if (upstreamError) throw upstreamError;
+  return {
+    get actualModel() { return actualModel; },
+    emitCreated() {
+      return emitEvent("response.created", { response: { id: respId, object: "response", created_at: createdAt, status: "in_progress", model: actualModel, output: [] } });
+    },
+    emitTerminal,
+    async handleEvent(parsed, abort, streamIdleTimeoutMs) {
       if (parsed.model) actualModel = parsed.model;
       if (parsed.usage) {
         reportedChatUsage = {
@@ -653,11 +611,12 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
       if (choice?.finish_reason && choice.finish_reason !== finishReason) abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
       if (choice?.finish_reason) finishReason = choice.finish_reason;
       const delta = choice?.delta;
-      if (!delta) continue;
+      if (!delta) return;
       const parts = messageParts(delta);
-      if (parts.length || delta.reasoning_content || typeof delta.reasoning_text === "string" && delta.reasoning_text ||
-        Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => call?.function?.arguments))
+      if (parts.length || delta.reasoning_content || typeof delta.reasoning_text === "string" && delta.reasoning_text
+        || Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => call?.function?.arguments)) {
         abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+      }
       if (isGeminiModelId(requestModel) || isGeminiModelId(actualModel)) {
         if (parts.some(part => !part.thought && part.text.trim())) markPerformanceOutput();
       } else if (parts.length || isChatOutputDelta(delta)) markPerformanceOutput();
@@ -669,45 +628,121 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
           await emitEvent("response.output_text.delta", { item_id: message.id, output_index: message.outputIndex, content_index: 0, delta: text });
         }
       }
-      if (delta.tool_calls) {
-        for (const tc of delta.tool_calls) {
-          const { tool, created } = await ensureToolCall(tc);
-          if (tc.id) { tool.callId = tc.id;if (toolAdapter) tool.upstreamIdKnown = true; }
-          if (!created && tc.function?.name) {
-            const name = tc.function.name;
-            let completeRepeat = name === tool.name && declaredToolNames.has(name);
-            if (completeRepeat) {
-              // An overlap may be a real fragment of a longer declared name.
-              for (const declared of declaredToolNames) {
-                if (declared.startsWith(tool.name + name)) { completeRepeat = false; break; }
-              }
-            }
-            if (!completeRepeat) tool.name += name;
-          }
-          if (allowed && !allowedPrefix(tool.name)) throw disallowedUpstreamTool();
-          const argumentDelta = tc.function?.arguments;
-          toolArgumentGuard.observe(tool.outputIndex, argumentDelta);
-          if (argumentDelta) {
-            tool.arguments += argumentDelta;
-            if (!toolAdapter) await emitEvent("response.function_call_arguments.delta", {
-              output_index: tool.outputIndex,
-              item_id: tool.id,
-              delta: argumentDelta,
-            });
-          }
-          if (toolAdapter) await toolAdapter.update(tool, emitEvent);
-        }
+      if (delta.tool_calls) await applyToolCallDeltas(delta.tool_calls);
+    },
+  };
+}
+
+export async function forwardToChat(chatReq, emitEvent, onDone, onError, options = {}) {
+  delete chatReq.max_tokens;
+  const requestModel = chatReq.model || "unknown";
+  let upstreamReq = withChatStreamUsage(chatReq);
+  // Retain names only, not the request's schemas, images or message history.
+  const declaredToolNames = new Set((Array.isArray(upstreamReq.tools) ? upstreamReq.tools : [])
+    .map((tool) => tool?.function?.name).filter((name) => typeof name === "string" && name));
+  const allowed = allowedToolNames(upstreamReq.tool_choice), allowedRequired = upstreamReq.tool_choice?.allowed_tools?.mode === "required";
+  let {
+    abort,
+    bodyText,
+    chatCompletionsFn: configuredChatCompletionsFn,
+    onUpstreamResponse,
+    onUpstreamStart,
+    releaseRequest,
+    signal,
+    streamIdleTimeoutMs,
+    toolAdapter,
+  } = options;
+  options = undefined;
+  if (upstreamReq !== chatReq) bodyText = undefined;
+  let resp;
+  try {
+    const chatCompletionsFn = configuredChatCompletionsFn || chatCompletions;
+    try {
+      onUpstreamStart?.();
+      resp = await chatCompletionsFn(upstreamReq, {
+        sourceBodyManaged: true,
+        signal,
+        bodyText,
+        onUpstreamStart,
+      });
+      markUpstreamHeaders(resp.status);
+    } finally {
+      bodyText = undefined;
+      chatReq = undefined;
+      upstreamReq = undefined;
+      releaseRequest?.();
+    }
+  } catch (e) {
+    markResponseErrorOrigin(errorOriginOf(e));
+    markStreamFailure();
+    const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
+    await onError(statusCode, e?.message || "Upstream request failed", e);
+    return false;
+  }
+  if (!resp.ok) {
+    markResponseErrorOrigin("upstream_http");
+    markStreamFailure();
+    await onError(resp.status, await readBoundedResponseText(resp, {
+      maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+      label: "Copilot Chat error body",
+      signal,
+    }), undefined, resp);
+    return false;
+  }
+  try {
+    await requireUpstreamEventStream(resp);
+  } catch (error) {
+    markResponseErrorOrigin("transport");
+    markStreamFailure();
+    await onError(error.statusCode, error.message, error);
+    return false;
+  }
+  onUpstreamResponse?.(resp);
+  abort?.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+  const downstreamClosed = Symbol("downstream-closed");
+  const configuredEmitEvent = emitEvent;
+  const wrappedEmitEvent = async (...args) => {
+    const written = await configuredEmitEvent(...args);
+    if (written === false) throw downstreamClosed;
+    if (args[1]?.item || args[1]?.response?.output) markToolActivity(args[1]);
+    return written;
+  };
+  const stream = createChatToResponsesStream({
+    emitEvent: wrappedEmitEvent,
+    requestModel,
+    declaredToolNames,
+    allowed,
+    allowedRequired,
+    toolAdapter,
+  });
+
+  try {
+    await stream.emitCreated();
+    for await (const eventData of webSseData(resp, { onChunk: () => { markUpstreamActivity(); } })) {
+      const data = eventData.trim();
+      if (!data) continue;
+      if (data === "[DONE]") { const completed = await stream.emitTerminal(); if (completed) sourceResponseAccepted(resp); onDone(); return completed; }
+      let parsed;
+      try {
+        parsed = JSON.parse(data);
+      } catch {
+        throw invalidUpstreamStream(
+          "Upstream Chat Completions SSE event contained invalid JSON",
+          "upstream_stream_json_invalid",
+        );
       }
+      const upstreamError = upstreamChatStreamError(parsed);
+      if (upstreamError) { sourceResponseFailed(resp); throw upstreamError; }
+      await stream.handleEvent(parsed, abort, streamIdleTimeoutMs);
     }
     abort?.signal?.throwIfAborted?.();
   } catch (e) {
     if (e === downstreamClosed) {
-      markResponseTerminal("cancelled", { model: actualModel, origin: "client_disconnect" });
+      markResponseTerminal("cancelled", { model: stream.actualModel, origin: "client_disconnect" });
       await cancelSourceResponse(resp).catch(() => {});
       return false;
     }
-    const origin = ["privacy", "source_admission", "upstream_http", "upstream_event"].includes(e?.origin) ? e.origin : "transport";
-    markResponseErrorOrigin(origin);
+    markResponseErrorOrigin(errorOriginOf(e));
     markStreamFailure();
     const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
     await onError(statusCode, e?.message || "upstream stream error", e);

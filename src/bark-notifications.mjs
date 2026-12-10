@@ -13,7 +13,7 @@ import { readBoundedResponseText } from "./http-transport.mjs";
 import { userSettingsPath } from "./user-settings.mjs";
 import { ANTIGRAVITY_STOP_SIGNAL } from "./antigravity-stop-hook.mjs";
 
-const DEFAULTS = { enabled: false, minutes: 30, title: "", body: "", language: "en" };
+const DEFAULTS = { enabled: false, minutes: 30, title: "", body: "", include_session_name: false, language: "en" };
 const ID = /^[a-zA-Z0-9-]{1,120}$/;
 const ROLLOUT = /^rollout-[^/\\]+\.jsonl$/;
 const CLAUDE_SESSION = /^local_[0-9a-f-]{36}\.json$/i;
@@ -84,7 +84,7 @@ async function completions(file, since) {
         || turn.root_turn_id && turn.root_turn_id !== turn.turn_id
         || turn.status != null && turn.status !== "completed") return [];
       const id = createHash("sha256").update(meta.payload.id + "/" + turn.turn_id).digest("hex");
-      return [{ id, time, duration: turn.duration_ms, application: "codex" }];
+      return [{ id, time, duration: turn.duration_ms, application: "codex", sessionId: meta.payload.id }];
     });
   } finally { await handle.close(); }
 }
@@ -101,15 +101,31 @@ async function claudeCompletion(file, since, previousCount) {
     || !Number.isSafeInteger(start) || !Number.isSafeInteger(time) || time < since || time <= start
     || Number.isSafeInteger(session.errorAt) && session.errorAt >= start) return { count };
   const id = createHash("sha256").update("claude_app/" + session.sessionId + "/" + count).digest("hex");
-  return { count, event: { id, time, duration: time - start, application: "claude_app" } };
+  return { count, event: { id, time, duration: time - start, application: "claude_app", sessionName: session.title } };
 }
 
-function notificationMessage(settings, event) {
+async function readCodexSessionName(directory, id) {
+  try {
+    const text = await readBoundedFile(path.join(directory, "session_index.jsonl"), { encoding: "utf8", maxBytes: 4 * MB });
+    const lines = text.split("\n");
+    for (let index = lines.length - 1; index >= 0; index--) {
+      if (!lines[index].includes(id)) continue;
+      const entry = record(lines[index]);
+      if (entry?.id === id) return entry.thread_name;
+    }
+  } catch { return undefined; }
+}
+
+function notificationMessage(settings, event, sessionName) {
   const { name, icon } = APPS[event.application];
   const zh = settings.language === "zh";
-  return { title: settings.title || (zh ? name + " 任务完成" : name + " task completed"),
-    body: settings.body || (zh ? "一个 " + name + " 任务已完成。" : "A " + name + " task has finished."),
-    icon: ICONS + icon, group: "CCDX" };
+  const chars = typeof sessionName === "string" ? [...sessionName.replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, " ").trim().slice(0, 242)] : [];
+  const label = chars.length > 120 ? chars.slice(0, 119).join("") + "…" : chars.join("");
+  const description = label
+    ? (zh ? "请查看「" + label + "」的结果。" : "Please check the result for “" + label + "”.")
+    : (zh ? "请在 " + name + " 中查看结果。" : "Please check the result in " + name + ".");
+  return { title: settings.title || (zh ? "[" + name + "] 任务完成" : "[" + name + "] has completed the task"),
+    body: settings.body || description, icon: ICONS + icon, group: "CCDX" };
 }
 
 async function antigravityCompletion(file, size, row, since) {
@@ -135,15 +151,16 @@ async function antigravityCompletion(file, size, row, since) {
     if (!Number.isFinite(time) || !Number.isFinite(start) || time < since || time < start
       || Date.parse(row.last_modified_time) < time) return null;
     const id = createHash("sha256").update("antigravity/" + row.conversation_id + "/" + startIndex).digest("hex");
-    return { id, time, duration: time - start, application: "antigravity" };
+    return { id, time, duration: time - start, application: "antigravity", sessionName: row.title };
   } finally { await handle.close(); }
 }
 
-async function antigravityIdleConversations(file) {
+async function antigravityIdleConversations(file, includeSessionName) {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    return db.prepare(`SELECT conversation_id, last_user_input_step_index, last_user_input_time, last_modified_time, step_count
+    const hasTitle = includeSessionName && db.prepare("PRAGMA table_info(conversation_summaries)").all().some(column => column.name === "title");
+    return db.prepare(`SELECT conversation_id, last_user_input_step_index, last_user_input_time, last_modified_time, step_count${hasTitle ? ", title" : ""}
       FROM conversation_summaries
       WHERE status = 'CASCADE_RUN_STATUS_IDLE' AND not_fully_idle = 0 AND killed = 0
         AND nesting_depth = 0 AND COALESCE(parent_conversation_id, '') = ''
@@ -155,9 +172,10 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   secretStore = createApiSecretStore({ env, home, platform }), now = Date.now, scanIntervalMs = 10000 } = {}) {
   const folder = path.dirname(userSettingsPath({ env, home }));
   const file = path.join(folder, "bark.json"), ledger = path.join(folder, "bark-delivered.json");
+  const codex = codexPaths({ env, home }).directory;
   const claude = claudeClientPaths({ env, home, platform });
   const sources = [
-    { directory: path.join(codexPaths({ env, home }).directory, "sessions"), pattern: ROLLOUT, application: "codex" },
+    { directory: path.join(codex, "sessions"), pattern: ROLLOUT, application: "codex" },
     ...[...new Set([claude.threep, claude.normal])].map(file => ({
       directory: path.join(path.dirname(file), "claude-code-sessions"), pattern: CLAUDE_SESSION, application: "claude_app",
     })),
@@ -181,7 +199,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       const title = legacy && ["Codex task completed", "Codex 任务完成"].includes(value.title) ? "" : value.title;
       const body = legacy && ["A long Codex task has finished.", "一个 Codex 长任务已完成。"].includes(value.body) ? "" : value.body;
       return { enabled: value.enabled && Boolean(ref), minutes: value.minutes, title, body, language: zh ? "zh" : "en", ref,
-        transport: value.transport === "https" ? "https" : undefined };
+        include_session_name: value.include_session_name === true, transport: value.transport === "https" ? "https" : undefined };
     } catch { return { ...DEFAULTS }; }
   }
 
@@ -237,12 +255,17 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     try {
       const destination = parseBarkUrl(await secretStore.get(snapshot.ref));
       if (closed || snapshot !== settings) return;
+      let sessionName;
+      if (snapshot.include_session_name && !snapshot.body) {
+        sessionName = event.sessionId ? await readCodexSessionName(codex, event.sessionId) : event.sessionName;
+        if (closed || snapshot !== settings) return;
+      }
       try { if (!claim(event)) return; }
       catch { lastResult = "ledger_failed";return; }
       const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]);
       const result = await fetchImpl(destination.endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" }, redirect: "error", signal,
-        body: JSON.stringify({ device_key: destination.deviceKey, ...notificationMessage(snapshot, event) }),
+        body: JSON.stringify({ device_key: destination.deviceKey, ...notificationMessage(snapshot, event, sessionName) }),
       });
       const reply = await readBoundedResponseText(result, { maxBytes: 4096, label: "Bark response", signal });
       if (!closed && snapshot === settings) lastResult = result.ok && record(reply)?.code === 200 ? "sent" : "failed";
@@ -267,9 +290,10 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         if (error.code !== "ENOENT") throw error;
         return null;
       });
-      const stamp = [file, db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs,
+      const includeSessionName = snapshot.include_session_name && !snapshot.body;
+      const stamp = [includeSessionName, file, db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs,
         wal?.dev, wal?.ino, wal?.size, wal?.mtimeNs, wal?.ctimeNs].join(":");
-      if (antigravityCatalog?.stamp !== stamp) antigravityCatalog = { stamp, rows: await antigravityIdleConversations(file) };
+      if (antigravityCatalog?.stamp !== stamp) antigravityCatalog = { stamp, rows: await antigravityIdleConversations(file, includeSessionName) };
       rows = antigravityCatalog.rows;
     } catch { antigravityCatalog = undefined;return false; }
     for (const row of rows) {
@@ -353,8 +377,8 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   }
 
   function snapshot() {
-    const { enabled, minutes, title, body, ref } = settings;
-    return { enabled, minutes, title, body, sources: Object.keys(APPS), configured: Boolean(ref), watching, delivery: lastResult,
+    const { enabled, minutes, title, body, include_session_name, ref } = settings;
+    return { enabled, minutes, title, body, include_session_name, sources: Object.keys(APPS), configured: Boolean(ref), watching, delivery: lastResult,
       insecure: Boolean(ref && insecureRef?.ref === ref && insecureRef.http) };
   }
 
@@ -362,17 +386,17 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   schedule(0);
   return {
     snapshot,
-    async save({ enabled, minutes, title, body, url = "", language = settings.language }) {
+    async save({ enabled, minutes, title, body, include_session_name = settings.include_session_name, url = "", language = settings.language }) {
       if (typeof enabled !== "boolean" || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 10080
         || typeof title !== "string" || title.length > 160 || typeof body !== "string" || body.length > 500
-        || typeof url !== "string" || !["en", "zh"].includes(language)) throw invalid();
+        || typeof include_session_name !== "boolean" || typeof url !== "string" || !["en", "zh"].includes(language)) throw invalid();
       const prior = settings.ref;
       const replacement = url.trim() !== "";
       if (replacement && !parseBarkUrl(url).endpoint.startsWith("https:")) throw new Error("ccdx_bark_https_required");
       if (enabled && !replacement && !prior) throw invalid();
       const ref = replacement ? randomBytes(16).toString("hex") : prior;
       if (replacement) await secretStore.set(ref, url.trim());
-      const next = { enabled, minutes, title: title.trim(), body: body.trim(), language, ref,
+      const next = { enabled, minutes, title: title.trim(), body: body.trim(), include_session_name, language, ref,
         transport: replacement ? "https" : settings.transport };
       try {
         fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -382,7 +406,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         throw error;
       }
       if (replacement && prior) await secretStore.remove(prior).catch(() => {});
-      watching = false;lastResult = null;settings = next;since = now();scanned.clear();
+      watching = false;lastResult = null;settings = next;since = now();scanned.clear();antigravityCatalog = undefined;
       watchAntigravityStop();
       schedule(0);
       return snapshot();

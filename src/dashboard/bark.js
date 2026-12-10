@@ -9,6 +9,7 @@
       if (!data || dirty || saving) return;
       for (const key of ["minutes", "title", "body"]) fields[key].value = data[key];
       fields.enabled.checked = data.enabled;
+      fields.include_session_name.checked = data.include_session_name === true;
       fields.url.value = "";
       const apps = (data.sources || []).map(id => globalThis.ccdxLanguage.format("bark_source_" + id)).join(", ");
       if (apps) globalThis.ccdxLanguage.set(el("bark-sources"), "bark_active_sources", { apps });
@@ -32,6 +33,7 @@
       try {
         data = await api({ action: "bark", enabled: fields.enabled.checked, minutes: fields.minutes.valueAsNumber,
           title: fields.title.value, body: fields.body.value, url: fields.url.value,
+          include_session_name: fields.include_session_name.checked,
           language: document.documentElement.lang.startsWith("zh") ? "zh" : "en" });
         dirty = false;notice = "bark_saved";
       } catch (error) {

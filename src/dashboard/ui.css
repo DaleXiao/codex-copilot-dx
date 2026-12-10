@@ -751,6 +751,8 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 #bark-settings fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
 .bark-toggle { display: inline-flex; align-items: center; gap: 10px; min-height: var(--control-height); cursor: pointer; }
 #bark-sources { margin: 4px 0 16px; }
+.bark-session-name { margin-top: 12px; }
+#bark-session-name-hint { margin: 4px 0 0; }
 .bark-fields { display: grid; grid-template-columns: minmax(11rem, max-content) minmax(0, 1fr); align-items: center; gap: 10px 18px; }
 .bark-fields input { box-sizing: border-box; width: 100%; min-width: 0; height: var(--control-height); padding: 7px 9px; font: inherit; color: var(--text); background: var(--page); border: 1px solid var(--border); }
 .bark-fields input[type="number"] { max-width: 8rem; }

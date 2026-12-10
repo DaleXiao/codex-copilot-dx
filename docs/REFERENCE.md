@@ -373,7 +373,7 @@ Settings separates saved preferences from effective state. Auto-save applies cha
 
 Use the button beside the CCDX wordmark to collapse the sidebar to icons. Hover over or focus an icon to see its page name. Escape dismisses the tooltip. The browser remembers the layout for this dashboard address. The current page stays selected when the sidebar changes width.
 
-**Settings → Bark notifications** is collapsed by default. Enable it and paste the URL containing the device key from Bark. The minimum duration defaults to 30 minutes. Zero includes every eligible completed turn. Leave the title and description blank to use the name of the app that finished. The phone retrieves the matching public PNG from [Lobe Icons](https://github.com/lobehub/lobe-icons).
+**Settings → Bark notifications** is collapsed by default. Enable it and paste the URL containing the device key from Bark. The minimum duration defaults to 30 minutes. Zero includes every eligible completed turn. Automatic titles identify the app that finished. Turn on **Include the conversation name in notifications** to add the local name to the automatic description when available. This option defaults to off, and the name may appear on your lock screen. A custom title or description takes precedence for that field. The phone retrieves the matching public PNG from [Lobe Icons](https://github.com/lobehub/lobe-icons).
 
 New Bark URLs require HTTPS. Existing HTTP addresses remain usable with a settings warning. If a custom reverse-proxy prefix makes a copied URL ambiguous, use `https://host/prefix/push?device_key=KEY`. CCDX removes the query before sending and passes the key in the push body.
 

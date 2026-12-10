@@ -1098,6 +1098,8 @@ try {
         await barkTitle.press("Enter");
         assert.equal(await page.locator("#bark-heading img").count(), 0);
         assert.equal(await page.locator("#bark-enabled").isChecked(), false);
+        const barkSessionName = page.locator("#bark-include-session-name");
+        assert.equal(await barkSessionName.isChecked(), false);
         assert.equal(await page.locator("#bark-minutes").inputValue(), "30");
         assert.equal(await page.locator("#bark-url").getAttribute("type"), "password");
         const supportedBark = await page.locator("#bark-sources").innerText();
@@ -1110,6 +1112,7 @@ try {
         });
         assert.equal(barkGeometry.fieldsAligned && barkGeometry.fits && barkGeometry.switchGap <= 20, true);
         for (const value of [45, 30]) {
+          await barkSessionName.setChecked(value === 45);
           await page.locator("#bark-minutes").fill(String(value));
           const savedBark = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/settings") && response.request().method() === "POST");
           await page.locator("#bark-settings button[type=submit]").click();
@@ -1118,6 +1121,7 @@ try {
           await page.waitForFunction(() => /Saved|已保存/i.test(document.getElementById("bark-status").textContent));
           assert.equal(serviceControl.snapshot().bark.minutes, value);
           assert.equal(serviceControl.snapshot().bark.enabled, false);
+          assert.equal(serviceControl.snapshot().bark.include_session_name, value === 45);
         }
         await barkTitle.press("Enter");
         await page.locator("#preferences-auto").uncheck();await settlePreferences();

@@ -40,16 +40,16 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
   const database = new DatabaseSync(path.join(antigravity, "conversation_summaries.db"));
   database.exec(`CREATE TABLE conversation_summaries (
     conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, nesting_depth INTEGER,
-    parent_conversation_id TEXT, last_user_input_step_index INTEGER, last_user_input_time TEXT, last_modified_time TEXT, step_count INTEGER
+    parent_conversation_id TEXT, last_user_input_step_index INTEGER, last_user_input_time TEXT, last_modified_time TEXT, step_count INTEGER, title TEXT
   )`);
-  const update = database.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const update = database.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   let clock = Date.now();
   const old = clock - 3600000;
   const sessionId = "local_11111111-1111-1111-1111-111111111111";
   const claudeFile = path.join(claude, sessionId + ".json");
   const claudeTurn = (completedTurns, options = {}) => fs.writeFile(claudeFile, JSON.stringify({
     sessionId, createdAt: old, completedTurns, latestUserFrameAt: clock - 120000,
-    lastTurnEdgeAt: clock, title: "local private preview", ...options,
+    lastTurnEdgeAt: clock, title: "  Claude\n Code review  ", ...options,
   }));
   await claudeTurn(3, { lastTurnEdgeAt: old, latestUserFrameAt: old - 120000 });
   const keys = new Map(), pushes = [];
@@ -58,7 +58,7 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
     async fetchImpl(_address, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
   });
   t.after(async () => { bark.close();database.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
-  await bark.save({ enabled: true, minutes: 1, title: "", body: "", url, language: "zh" });
+  await bark.save({ enabled: true, minutes: 1, title: "", body: "", include_session_name: true, url, language: "zh" });
   for (let attempt = 0; !bark.snapshot().watching && attempt < 60; attempt++) await delay(20);
   assert.deepEqual(bark.snapshot().sources, ["codex", "claude_app", "antigravity"]);
 
@@ -74,7 +74,7 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
   };
   await Promise.all([voice(active), voice(failed, { type: "ERROR_MESSAGE" }), voice(cancelled), voice(child)]);
   const row = (id, { busy = 0, killed = 0, depth = 0, count = 2, parent = "" } = {}) =>
-    update.run(id, "CASCADE_RUN_STATUS_IDLE", busy, killed, depth, parent, 0, start, finish, count);
+    update.run(id, "CASCADE_RUN_STATUS_IDLE", busy, killed, depth, parent, 0, start, finish, count, "网关联调");
   row(active, { busy: 1 });
   row(failed);
   row(cancelled, { killed: 1 });
@@ -99,11 +99,11 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
   await delay(200);
   assert.equal(pushes.length, 2);
   const actual = Object.fromEntries(pushes.map(item => [item.title, item]));
-  for (const [name, icon] of [["Claude", "claude-color.png"], ["Antigravity", "antigravity-color.png"]]) {
-    const payload = actual[name + " 任务完成"];
+  for (const [name, icon, sessionName] of [["Claude", "claude-color.png", "Claude Code review"], ["Antigravity", "antigravity-color.png", "网关联调"]]) {
+    const payload = actual["[" + name + "] 任务完成"];
     assert.ok(payload);
     assert.equal(payload.icon, "https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png/light/" + icon);
-    assert.equal(payload.body, "一个 " + name + " 任务已完成。");
+    assert.equal(payload.body, "请查看「" + sessionName + "」的结果。");
   }
   assert.doesNotMatch(JSON.stringify(pushes), /private (user input|reply|preview)/);
 });
@@ -128,7 +128,7 @@ test("the native Antigravity Stop command wakes Bark before its regular scan", a
     async fetchImpl(_address, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
   });
   t.after(async () => { bark.close();database.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
-  await bark.save({ enabled: true, minutes: 30, title: "", body: "", url });
+  await bark.save({ enabled: true, minutes: 30, title: "", body: "", include_session_name: true, url });
   for (let attempt = 0; !bark.snapshot().watching && attempt < 60; attempt++) await delay(20);
   assert.equal(bark.snapshot().watching, true);
 
@@ -158,7 +158,8 @@ test("the native Antigravity Stop command wakes Bark before its regular scan", a
     .run(id, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0, "", 0, start, finish, 2);
   await run(JSON.stringify(event));
   for (let attempt = 0; !pushes.length && attempt < 60; attempt++) await delay(30);
-  assert.equal(pushes[0]?.title, "Antigravity task completed");
+  assert.equal(pushes[0]?.title, "[Antigravity] has completed the task");
+  assert.equal(pushes[0]?.body, "Please check the result in Antigravity.");
   await run(JSON.stringify(event));
   await delay(100);
   assert.equal(pushes.length, 1);
@@ -265,6 +266,57 @@ test("Bark is opt-in, applies the minimum whole-turn duration and shares durable
   assert.equal(collected.length, 2);
   assert.equal(a.snapshot().minutes, 5);
   assert.equal(a.snapshot().watching, false);
+});
+
+test("Codex session names are opt-in, matched by ID, and used only in the default description", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-session-name-"));
+  const codex = path.join(home, "codex");
+  const sessions = path.join(codex, "sessions");
+  await fs.mkdir(sessions, { recursive: true });
+  const env = { CODEX_HOME: codex, XDG_CONFIG_HOME: path.join(home, "settings") };
+  const index = path.join(codex, "session_index.jsonl");
+  await fs.writeFile(index, line({ id: "our-session", thread_name: "Old name" })
+    + line({ id: "our-session", thread_name: "  1.6.12\nrelease review  " })
+    + line({ id: "other-session", thread_name: "Wrong conversation" }) + '{"id":"our-session",');
+  const pushes = [];
+  let clock = Date.now();
+  const options = { env, home, now: () => clock, scanIntervalMs: 15,
+    secretStore: { async get() { return url; }, async set() {} },
+    async fetchImpl(_address, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
+  };
+  let bark = createBarkNotifications(options);
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true }); });
+  const settings = { enabled: true, minutes: 0, title: "", body: "" };
+  async function finish(sessionId) {
+    const count = pushes.length + 1;
+    clock += 100;
+    await fs.writeFile(path.join(sessions, "rollout-" + count + ".jsonl"),
+      line({ type: "session_meta", payload: { id: sessionId } })
+      + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
+        payload: { type: "task_complete", turn_id: "turn-" + count, duration_ms: 1, last_agent_message: "Private reply" } }));
+    for (let attempt = 0; pushes.length < count && attempt < 60; attempt++) await delay(20);
+    assert.equal(pushes.length, count);
+    const { title, body } = pushes.at(-1);
+    return { title, body };
+  }
+  const automaticTitle = "[Codex] has completed the task";
+  await assert.rejects(bark.save({ ...settings, url, include_session_name: "true" }), /ccdx_bark_invalid/);
+  assert.equal((await bark.save({ ...settings, url })).include_session_name, false);
+  assert.deepEqual(await finish("our-session"), { title: automaticTitle, body: "Please check the result in Codex." });
+
+  await bark.save({ ...settings, include_session_name: true });
+  await bark.close();
+  bark = createBarkNotifications(options);
+  assert.equal(bark.snapshot().include_session_name, true);
+  assert.deepEqual(await finish("our-session"), { title: automaticTitle, body: "Please check the result for “1.6.12 release review”." });
+  assert.deepEqual(await finish("missing-session"), { title: automaticTitle, body: "Please check the result in Codex." });
+
+  await bark.save({ ...settings, body: "My own description" });
+  assert.equal(bark.snapshot().include_session_name, true);
+  assert.deepEqual(await finish("our-session"), { title: automaticTitle, body: "My own description" });
+  await bark.save({ ...settings, title: "My own title" });
+  assert.deepEqual(await finish("our-session"), { title: "My own title", body: "Please check the result for “1.6.12 release review”." });
+  assert.doesNotMatch(JSON.stringify(pushes), /Wrong conversation|Private reply|our-session|missing-session/);
 });
 
 test("existing HTTP destinations still work and the newest Claude session survives the scan limit", async t => {

@@ -13,6 +13,8 @@
     bark_minutes: ["Minimum duration (minutes)", "最短任务时长（分钟）"],
     bark_title: ["Notification title", "消息标题"],
     bark_body: ["Notification description", "消息描述"],
+    bark_include_session_name: ["Include the conversation name in notifications", "在通知中显示会话名"],
+    bark_session_name_hint: ["The conversation name may appear on your lock screen.", "启用后，会话名可能显示在锁屏上。"],
     bark_title_default: ["Automatic", "自动生成"],
     bark_body_default: ["Automatic", "自动生成"],
     bark_waiting: ["Waiting for local completion records.", "正在等待本机任务完成记录。"],

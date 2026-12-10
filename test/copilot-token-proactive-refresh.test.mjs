@@ -215,3 +215,62 @@ test("invalidateCredentials and resetForTests discard stale in-flight proactive 
     assert.equal(session.runtimeStatus().token_refresh_in_flight, false);
   }
 });
+
+test("short-TTL or clock-skewed tokens clamp proactive refresh lead and never spin-refresh", async (t) => {
+  const origLog = console.log;
+  console.log = () => {};
+  t.after(() => { console.log = origLog; });
+
+  // 1) Very short TTL (3 minutes, less than default 5-minute proactive lead):
+  // must NOT trigger proactive refresh loop on every call; sync refresh handles < 60s.
+  let clock = 1_700_000_000_000;
+  let calls = 0;
+  const shortSession = makeSession(t, {
+    now: () => clock,
+    fetchImpl: async () => {
+      calls += 1;
+      return tokenResponse(`tok_short_${calls}`, Math.floor(clock / 1000) + 180);
+    },
+  });
+  assert.equal(await shortSession.getToken(), "tok_short_1");
+  assert.equal(calls, 1);
+  // Repeated calls immediately and at +60s (120s left) must NOT start proactive refresh.
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await shortSession.getToken(), "tok_short_1");
+    await new Promise((r) => setImmediate(r));
+  }
+  clock += 60 * 1000;
+  assert.equal(await shortSession.getToken(), "tok_short_1");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1);
+  assert.equal(shortSession.runtimeStatus().token_refresh_in_flight, false);
+  // Entering the 60s sync window refreshes normally once.
+  clock += 70 * 1000;
+  assert.equal(await shortSession.getToken(), "tok_short_2");
+  assert.equal(calls, 2);
+
+  // 2) Medium-short TTL (8 minutes = 480s): proportional 25% lead = 120s (> 60s sync lead).
+  clock = 1_700_000_000_000;
+  let medCalls = 0;
+  const medSession = makeSession(t, {
+    now: () => clock,
+    fetchImpl: async () => {
+      medCalls += 1;
+      return tokenResponse(`tok_med_${medCalls}`, Math.floor(clock / 1000) + 480);
+    },
+  });
+  assert.equal(await medSession.getToken(), "tok_med_1");
+  assert.equal(medCalls, 1);
+  // At 4 minutes remaining (would trigger un-clamped 5m lead, but outside clamped 2m lead): no refresh.
+  clock += 4 * 60 * 1000;
+  assert.equal(await medSession.getToken(), "tok_med_1");
+  assert.equal(medCalls, 1);
+  // At 90 seconds remaining (inside clamped 2m lead, outside 60s sync lead): triggers background refresh once.
+  clock += 2.5 * 60 * 1000;
+  assert.equal(await medSession.getToken(), "tok_med_1");
+  assert.equal(medCalls, 2);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(await medSession.getToken(), "tok_med_2");
+  assert.equal(medCalls, 2);
+});

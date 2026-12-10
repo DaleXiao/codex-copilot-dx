@@ -525,7 +525,7 @@ test("headers received before the deadline start a bounded delivery window for a
       assert.equal(cancelled,true);
     }
     const reply=await invoke(f.handler,request,{gateway}).done;
-    assert.equal(reply.status,reattach?200:504,reply.text);
+    assert.equal(reply.status,reattach?200:409,reply.text);
     assert.match(reply.text,reattach?/reply retained/:/could not confirm delivery/);
     assert.equal(reply.res.headers["x-should-retry"],reattach?undefined:"false");
     assert.equal(calls,1);
@@ -1226,7 +1226,11 @@ test("the native provider preserves pre-send proof without releasing ambiguous d
     const request=nativeInput("native-pre-send-"+proven),options={gateway:{...gateway,method:"generateContent"}};
     assert.equal((await invoke(handler,request,options).done).status,502);
     const retry=await invoke(handler,request,options).done;
-    assert.equal(retry.status,proven?200:504,retry.text);
+    assert.equal(retry.status,proven?200:409,retry.text);
+    if(!proven){
+      assert.equal(retry.res.headers["x-should-retry"],"false");
+      assert.match(retry.text,/connection to the source dropped before response headers arrived/);
+    }
     assert.equal(attempts,proven?2:1);
   }
 });
@@ -2411,7 +2415,8 @@ test("detached Chat tool-only and GenAI thought-only terminals require a recipie
     t.mock.timers.tick(61_000);
     await original.done;
     const retry = await invoke(f.handler, request, { gateway }).done;
-    assert.equal(retry.status, 504, `${mode}: ${retry.text}`);
+    assert.equal(retry.status, 409, `${mode}: ${retry.text}`);
+    assert.equal(retry.res.headers["x-should-retry"], "false", mode);
     assert.match(retry.text, /could not confirm delivery/, mode);
     assert.equal(calls, 1, mode);
   }
@@ -3030,7 +3035,7 @@ test("zero-output post-headers stream_idle_timeout records reply_not_delivered w
       ? { model: modelAlias, stream: true, tools, messages: [{ role: "system", content: "sys" }, ...texts.map(text => ({ role: "user", content: text }))] }
       : { sessionId, tools, contents: texts.map(text => ({ role: "user", parts: [{ text }] })) };
 
-    // 1) Zero-output stream_idle_timeout -> exact & synthetic retries get 504 reply_not_delivered (noRetry) without redispatching.
+    // 1) Zero-output stream_idle_timeout -> exact & synthetic retries get 409 reply_not_delivered (noRetry) without redispatching.
     const t1 = framed(`zero timeout ${mode}`, "11:00");
     const first = await bounded(invoke(handler, build(`zero-${mode}`, [t1]), { gateway }).done);
     assert.equal(first.res.destroyed, true, mode);
@@ -3038,13 +3043,13 @@ test("zero-output post-headers stream_idle_timeout records reply_not_delivered w
 
     behavior = "ok";
     const exactRetry = await invoke(handler, build(`zero-${mode}`, [t1]), { gateway }).done;
-    assert.equal(exactRetry.status, 504, `${mode}: ${exactRetry.text}`);
+    assert.equal(exactRetry.status, 409, `${mode}: ${exactRetry.text}`);
     assert.equal(exactRetry.res.headers["x-should-retry"], "false", mode);
     assert.match(exactRetry.text, /could not confirm delivery/, mode);
     assert.equal(calls, 1, mode);
 
     const autoRetry = await invoke(handler, build(`zero-${mode}`, [t1, "The generation failed. Try again."]), { gateway }).done;
-    assert.equal(autoRetry.status, 504, `${mode}: ${autoRetry.text}`);
+    assert.equal(autoRetry.status, 409, `${mode}: ${autoRetry.text}`);
     assert.equal(autoRetry.res.headers["x-should-retry"], "false", mode);
     assert.match(autoRetry.text, /could not confirm delivery/, mode);
     assert.equal(calls, 1, mode);
@@ -3068,7 +3073,7 @@ test("zero-output post-headers stream_idle_timeout records reply_not_delivered w
     assert.equal(calls, 3, mode);
   }
 
-  // 3) Native Gemini zero-output stream_idle_timeout also records 504 reply_not_delivered without duplicate upstream dispatch.
+  // 3) Native Gemini zero-output stream_idle_timeout also records 409 reply_not_delivered without duplicate upstream dispatch.
   let nativeCalls = 0;
   const { handler: nativeHandler, gateway: nativeGateway } = nativeGatewayFixture(t, async (_input, options) => {
     options.onUpstreamStart();
@@ -3084,7 +3089,7 @@ test("zero-output post-headers stream_idle_timeout records reply_not_delivered w
   assert.equal(nativeFirst.res.destroyed, true);
   assert.equal(nativeCalls, 1);
   const nativeRetry = await invoke(nativeHandler, nativeReq, { gateway: nativeGateway }).done;
-  assert.equal(nativeRetry.status, 504, nativeRetry.text);
+  assert.equal(nativeRetry.status, 409, nativeRetry.text);
   assert.equal(nativeRetry.res.headers["x-should-retry"], "false");
   assert.match(nativeRetry.text, /could not confirm delivery/);
   assert.equal(nativeCalls, 1);
@@ -3396,4 +3401,53 @@ test("deliverCopilotJsonReply persists pending checkpoint once for compacting ch
   release.resolve();
   assert.equal((await pending).status, 200);
   assert.equal(handler.busy(), false);
+});
+
+test("pre-header upstream ECONNRESET returns 502 then 409 noRetry transport conflict without looping", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-econnreset-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+  let calls = 0, fail = true;
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store,
+    continuationOwner: () => "owner",
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => alias,
+    client: {
+      async chatCompletions(_value, options) {
+        await options.onUpstreamStart();
+        calls++;
+        if (fail) throw Object.assign(new Error("fetch failed: ECONNRESET"), { code: "ECONNRESET" });
+        return sse("recovered cleanly");
+      },
+    },
+  });
+  const gateway = { launch: {}, method: "streamGenerateContent", model: alias };
+  const turn1 = framed("run audit", "12:00");
+  const request1 = { sessionId: "econnreset-session", contents: [{ role: "user", parts: [{ text: turn1 }] }] };
+
+  const first = await invoke(handler, request1, { gateway }).done;
+  assert.equal(first.status, 502, first.text);
+  assert.equal(calls, 1);
+
+  fail = false;
+  const retry = await invoke(handler, request1, { gateway }).done;
+  assert.equal(retry.status, 409, retry.text);
+  assert.equal(retry.res.headers["x-should-retry"], "false");
+  assert.match(retry.text, /connection to the source dropped before response headers arrived/);
+  assert.equal(calls, 1);
+
+  const recovered = await invoke(handler, {
+    sessionId: "econnreset-session",
+    contents: [
+      { role: "user", parts: [{ text: turn1 }] },
+      { role: "user", parts: [{ text: framed("continue", "12:01") }] },
+    ],
+  }, { gateway }).done;
+  assert.equal(recovered.status, 200, recovered.text);
+  assert.match(recovered.text, /recovered cleanly/);
+  assert.equal(calls, 2);
 });

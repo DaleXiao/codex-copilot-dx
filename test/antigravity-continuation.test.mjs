@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
@@ -37,18 +38,24 @@ function fixture(t) {
   } };
 }
 
-test("pre-header recovery permits only one proven undispatched retry and reports a terminal timeout otherwise", t => {
+test("pre-header recovery permits only one proven undispatched retry and reports a terminal conflict otherwise", t => {
   const { open } = fixture(t), owner = "owner", scope = "scope";
   const engine = createAntigravityContinuation(open());
   const request = { contents: [user("fixture")] };
   const first = engine.prepare(scope,owner,request,[],true,"dispatch-key");
   first.begin({messages:[]});
-  first.end();
-  assert.throws(()=>engine.prepare(scope,owner,request,[],true,"changed-key"),{statusCode:504});
+  first.end({ preHeaderFailure: "timeout" });
+  assert.throws(
+    ()=>engine.prepare(scope,owner,request,[],true,"changed-key"),
+    { statusCode: 409, code: "ccdx_antigravity_continuation_header_timeout", noRetry: true, origin: "transport", message: /timed out before the source responded/ },
+  );
   const retry=engine.prepare(scope,owner,request,[],true,"dispatch-key");
   retry.begin({messages:[]});
-  retry.end();
-  assert.throws(()=>engine.prepare(scope,owner,request,[],true,"dispatch-key"),{statusCode:504});
+  retry.end({ preHeaderFailure: "disconnected" });
+  assert.throws(
+    ()=>engine.prepare(scope,owner,request,[],true,"dispatch-key"),
+    { statusCode: 409, code: "ccdx_antigravity_continuation_header_timeout", noRetry: true, origin: "transport", message: /connection to the source dropped before response headers arrived/ },
+  );
 });
 
 test("in-flight turns do not hide an older actionable recovery", t => {
@@ -765,7 +772,7 @@ test("unframed Code Assist and Chat retries retain the text-only recovery policy
   }
 });
 
-test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, and unframed retries while keeping one-turn recovery", t => {
+test("deliveryLost surfaces 409 reply_not_delivered across exact, repackaged, and unframed retries while keeping one-turn recovery", t => {
   const { open } = fixture(t), engine = createAntigravityContinuation(open()), owner = "owner", scope = "delivery-loss-scope";
   const framed = (text, time) => user(`<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`);
   const tools = [{ functionDeclarations: [{ name: "lookup" }] }];
@@ -780,16 +787,16 @@ test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, an
 
   assert.throws(
     () => prepare(turn1),
-    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+    { statusCode: 409, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true, origin: "transport" },
   );
   assert.throws(
     () => prepare([...turn1, user("The generation failed. Try again.")]),
-    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+    { statusCode: 409, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true, origin: "transport" },
   );
   // Same authored USER_REQUEST + metadata with appended settings context still maps to reply_not_delivered via attempt-index.
   assert.throws(
     () => prepare([user(`${turn1[0].parts[0].text}\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>`)]),
-    { statusCode: 504, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true },
+    { statusCode: 409, code: "ccdx_antigravity_continuation_reply_not_delivered", reconnectRequestId: "req-zero-timeout", noRetry: true, origin: "transport" },
   );
 
   const recovered = prepare([...turn1, user("The generation failed. Try again."), framed("try again cleanly", "10:02")]);
@@ -799,12 +806,20 @@ test("deliveryLost surfaces 504 reply_not_delivered across exact, repackaged, an
   recovered.end();
 });
 
+function incompressibleText(seed, length) {
+  let out = "";
+  for (let i = 0; out.length < length; i++) {
+    out += createHash("sha256").update(`${seed}:${i}`).digest("base64url");
+  }
+  return out.slice(0, length);
+}
+
 test("capacity reclamation keeps recent settled proofs and overdue unresolved turns", t => {
   const { open } = fixture(t);
   const day = 24 * 60 * 60 * 1000;
   let clock = day;
   const store = open({ now: () => clock, maxBytes: 10_500 });
-  const owner = "owner", payload = { blob: "x".repeat(2000) };
+  const owner = "owner", payload = { blob: incompressibleText("cap", 2_500) };
   store.change("expired", owner, db => db.put("attempt", "done", "complete", payload));
   store.change("waiting", owner, db => db.put("attempt", "tool", "tool_wait", payload));
   clock += 91 * day - 1;
@@ -824,13 +839,77 @@ test("capacity error rolls back atomically and preserves existing records when n
   const { open } = fixture(t);
   const store = open({ maxBytes: 4_000 });
   const owner = "owner";
-  store.change("protected", owner, db => db.put("attempt", "a1", "sent", { info: "x".repeat(1_000) }));
+  const first = incompressibleText("first", 1_000);
+  const second = incompressibleText("second", 3_500);
+  store.change("protected", owner, db => db.put("attempt", "a1", "sent", { info: first }));
   assert.throws(
-    () => store.change("protected", owner, db => db.put("attempt", "a2", "sent", { info: "y".repeat(3_500) })),
+    () => store.change("protected", owner, db => db.put("attempt", "a2", "sent", { info: second })),
     { statusCode: 503, code: "ccdx_antigravity_continuation_capacity" },
   );
   assert.equal(store.view("protected", owner, db => db.get("attempt", "a1")?.value.info.length), 1_000);
   assert.equal(store.view("protected", owner, db => db.get("attempt", "a2")), undefined);
+});
+
+test("capacity pressure LRU-evicts oldest inactive completed scopes beyond 24h while keeping recent and active scopes", t => {
+  const { open } = fixture(t);
+  const hour = 60 * 60 * 1000;
+  const day = 24 * hour;
+  let clock = 10 * day;
+  const store = open({ now: () => clock, maxBytes: 10_500 });
+  const owner = "owner";
+  const blob = seed => ({ blob: incompressibleText(seed, 2_500) });
+
+  // Oldest inactive completed scope (5 days old) -> eligible for pressure LRU eviction.
+  store.change("oldest-done", owner, db => db.put("attempt", "a1", "complete", blob("oldest")));
+  clock += day;
+  // Unresolved waiting scope (4 days old) -> NEVER evicted despite age.
+  store.change("waiting-scope", owner, db => db.put("attempt", "w1", "tool_wait", blob("waiting")));
+  clock += 3 * day + 23 * hour;
+  // Recent settled scope (1 hour old, inside 24h grace window) -> protected.
+  store.change("recent-done", owner, db => db.put("tools", "t1", "verified", blob("recent")));
+  clock += hour;
+  // Current scope write pushes total past maxBytes -> evicts oldest-done down below 85% target.
+  store.change("current", owner, db => db.put("attempt", "c1", "sent", blob("current")));
+
+  assert.equal(store.view("oldest-done", owner, db => db.get("attempt", "a1")), undefined);
+  assert.equal(store.view("waiting-scope", owner, db => db.get("attempt", "w1"))?.state, "tool_wait");
+  assert.equal(store.view("recent-done", owner, db => db.get("tools", "t1"))?.state, "verified");
+  assert.equal(store.view("current", owner, db => db.get("attempt", "c1"))?.state, "sent");
+});
+
+test("proofLookup invalidates across external SQLite connections via data_version and on transaction rollback", t => {
+  const { open } = fixture(t);
+  const storeA = open();
+  const storeB = open();
+  const owner = "owner", scope = "shared-scope";
+
+  storeA.change(scope, owner, db => {
+    db.put("tools", "k1", "verified", { fingerprint: "v1" });
+    db.put("wire-model", "model", "verified", { id: "model-v1" });
+  });
+  // Warm storeA's proofLookup and referencedModels caches.
+  assert.deepEqual(storeA.view(scope, owner, db => db.get("tools", "k1")?.value), { fingerprint: "v1" });
+  assert.deepEqual(storeA.view(scope, owner, db => db.getMany("tools", ["k1"]).get("k1")?.value), { fingerprint: "v1" });
+  assert.deepEqual(storeA.referencedModels(), ["model-v1"]);
+
+  // External connection updates tools & wire-model.
+  storeB.change(scope, owner, db => {
+    db.put("tools", "k1", "verified", { fingerprint: "v2" });
+    db.put("wire-model", "model", "verified", { id: "model-v2" });
+  });
+
+  // storeA detects PRAGMA data_version change and returns fresh values.
+  assert.deepEqual(storeA.view(scope, owner, db => db.get("tools", "k1")?.value), { fingerprint: "v2" });
+  assert.deepEqual(storeA.view(scope, owner, db => db.getMany("tools", ["k1"]).get("k1")?.value), { fingerprint: "v2" });
+  assert.deepEqual(storeA.referencedModels(), ["model-v2"]);
+
+  // Rolled-back transaction must not leak uncommitted proofLookup entries.
+  assert.throws(() => storeA.change(scope, owner, db => {
+    db.put("tools", "k2", "verified", { fingerprint: "temp" });
+    assert.deepEqual(db.get("tools", "k2")?.value, { fingerprint: "temp" });
+    throw new Error("abort-tx");
+  }));
+  assert.equal(storeA.view(scope, owner, db => db.get("tools", "k2")), undefined);
 });
 
 test("HistoryDigestTape matches reference historyDigests across strides, recovery items, slices, and non-enumerable attachment", () => {

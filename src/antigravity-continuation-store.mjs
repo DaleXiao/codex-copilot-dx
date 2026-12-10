@@ -11,7 +11,7 @@ import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { httpError } from "./http-errors.mjs";
 
 const require = createRequire(import.meta.url);
-const MAX_BYTES = 128 * 1024 * 1024;
+const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const MAX_PROOF_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_PROOF_CACHE_ENTRIES = 4096;
@@ -21,6 +21,9 @@ const CACHEABLE_PROOF_KINDS = new Set(["tools", "submitted", "issued", "tool-ind
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const SCOPE_RETENTION_MS = 91 * DAY;
+const RECENT_SCOPE_GRACE_MS = 24 * HOUR;
+const PRESSURE_EVICT_TARGET_RATIO = 0.85;
+const LEGACY_VACUUM_FREELIST_THRESHOLD = 1024;
 
 export function continuationError(reason, message, status = 409) {
   return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
@@ -33,17 +36,18 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, closed = false, prunedAt = null, incrementalVacuum = false, writeVersion = 0;
+  let db, key, closed = false, prunedAt = null, incrementalVacuum = false;
   let findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery;
   let hasHistoryStmt, listKindStmt, listBoundedStmt, upsertScopeStmt, insertScopeIgnoreStmt;
   let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
-  let pruneOldScopesStmt, dataVersionStmt;
+  let pruneOldScopesStmt, evictOldestScopeStmt, deleteScopeStmt, dataVersionStmt, freelistCountStmt, autoVacuumStmt;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
+  const proofLookup = new Map();
   let recentProofBytes = 0;
-  let cacheStampValue = "";
+  let lastDataVersion = null;
   let referencedModelsCache = null;
 
   function open() {
@@ -184,7 +188,14 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         SELECT 1 FROM records WHERE scope=scopes.id AND (
           (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
         ))`);
+      evictOldestScopeStmt = handle.prepare(`SELECT id FROM scopes WHERE accessed < ? AND id <> ? AND NOT EXISTS (
+        SELECT 1 FROM records WHERE scope=scopes.id AND (
+          (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
+        )) ORDER BY accessed ASC LIMIT 1`);
+      deleteScopeStmt = handle.prepare("DELETE FROM scopes WHERE id=?");
       dataVersionStmt = handle.prepare("PRAGMA data_version");
+      freelistCountStmt = handle.prepare("PRAGMA freelist_count");
+      autoVacuumStmt = handle.prepare("PRAGMA auto_vacuum");
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -195,27 +206,44 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     catch (error) { throw isContinuationError(error) || Number.isInteger(error?.statusCode) ? error : unavailable(); }
   };
   const hash = (label, value) => createHmac("sha256", key).update(label).update("\0").update(value).digest("hex");
-  function refreshReadCache() {
-    const stamp = `${writeVersion}:${dataVersionStmt.get().data_version}`;
-    if (stamp !== cacheStampValue) {
-      cacheStampValue = stamp;
-      referencedModelsCache = null;
+  const proofLookupKey = (scope, kind, record) => `${scope}\0${kind}\0${record}`;
+  function clearReadCaches() {
+    proofLookup.clear();
+    referencedModelsCache = null;
+  }
+  function syncExternalVersion() {
+    const version = dataVersionStmt.get().data_version;
+    if (version !== lastDataVersion) {
+      lastDataVersion = version;
+      clearReadCaches();
     }
+  }
+  function lookupProof(scope, kind, record) {
+    const hit = proofLookup.get(proofLookupKey(scope, kind, record));
+    if (!hit) return undefined;
+    const cached = recentProofs.get(hit.binding);
+    if (cached) {
+      recentProofs.delete(hit.binding);
+      recentProofs.set(hit.binding, cached);
+    }
+    return { id: hit.id, state: hit.state, value: hit.value };
   }
   const proofBodyTag = body => body.length <= INLINE_PROOF_BODY_MAX_CHARS
     ? body
     : createHash("sha256").update(body).digest("base64");
-  function read(row) {
+  function read(row, { populateLookup = false } = {}) {
     if (!row) return row;
     const binding = JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, row.state]);
-    // SQLite still supplies the current row on every check. Immutable/read-only
-    // proof records with identical authenticated ciphertext reuse their decode.
+    // Immutable/read-only proof records reuse decoded values via recentProofs
+    // (ciphertext-verified) and data_version-guarded proofLookup.
     const cacheable = CACHEABLE_PROOF_KINDS.has(row.kind) && row.body.length <= MAX_PROOF_CACHE_ROW_CHARS;
+    const lookupKey = cacheable ? proofLookupKey(row.scope, row.kind, row.id) : null;
     const tag = cacheable ? proofBodyTag(row.body) : null;
     const cached = cacheable ? recentProofs.get(binding) : undefined;
     if (cached && cached.tag === tag) {
       recentProofs.delete(binding);
       recentProofs.set(binding, cached);
+      if (populateLookup) proofLookup.set(lookupKey, { id: row.id, state: row.state, value: cached.value, binding });
       return { id: row.id, state: row.state, value: cached.value };
     }
     const value = parseAntigravityJSON(openContextCompaction(row.body, { key, scope: binding, maxBytes: MAX_RECORD_BYTES }));
@@ -224,11 +252,14 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       if (cached) { recentProofBytes -= cached.bytes; recentProofs.delete(binding); }
       while (recentProofs.size >= MAX_PROOF_CACHE_ENTRIES || (recentProofs.size > 0 && recentProofBytes + bytes > MAX_PROOF_CACHE_BYTES)) {
         const oldestKey = recentProofs.keys().next().value;
-        recentProofBytes -= recentProofs.get(oldestKey).bytes;
+        const evicted = recentProofs.get(oldestKey);
+        recentProofBytes -= evicted.bytes;
         recentProofs.delete(oldestKey);
+        if (proofLookup.get(evicted.lookupKey)?.binding === oldestKey) proofLookup.delete(evicted.lookupKey);
       }
-      recentProofs.set(binding, { tag, value, bytes });
+      recentProofs.set(binding, { tag, value, bytes, lookupKey });
       recentProofBytes += bytes;
+      if (populateLookup) proofLookup.set(lookupKey, { id: row.id, state: row.state, value, binding });
     }
     return { id: row.id, state: row.state, value };
   }
@@ -242,14 +273,36 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   }
   function maintainStorage() {
     try {
+      if (!incrementalVacuum) {
+        const freelist = freelistCountStmt.get()?.freelist_count ?? 0;
+        if (freelist >= LEGACY_VACUUM_FREELIST_THRESHOLD) {
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+          incrementalVacuum = autoVacuumStmt.get()?.auto_vacuum === 2;
+        }
+      }
       if (incrementalVacuum) db.exec("PRAGMA incremental_vacuum(64);");
       db.exec("PRAGMA wal_checkpoint(PASSIVE);");
     } catch { /* Best-effort post-commit reclamation; data is already durable. */ }
   }
   function enforceCapacity(scope, onReclaimed) {
     if (storageBytesStmt.get().bytes <= maxBytes) return;
-    // Apply the existing retention policy under pressure as well as during daily pruning.
-    if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) onReclaimed?.();
+    // Apply the existing retention policy under pressure, then LRU-evict oldest inactive
+    // completed scopes beyond the recent-scope grace window while keeping active/waiting turns.
+    let reclaimed = false;
+    if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) reclaimed = true;
+    if (storageBytesStmt.get().bytes > maxBytes) {
+      const targetBytes = Math.floor(maxBytes * PRESSURE_EVICT_TARGET_RATIO);
+      const cutoff = now() - RECENT_SCOPE_GRACE_MS;
+      while (storageBytesStmt.get().bytes > targetBytes) {
+        const candidate = evictOldestScopeStmt.get(cutoff, scope);
+        if (!candidate || deleteScopeStmt.run(candidate.id).changes === 0) break;
+        reclaimed = true;
+      }
+    }
+    if (reclaimed) {
+      clearReadCaches();
+      onReclaimed?.();
+    }
     if (storageBytesStmt.get().bytes > maxBytes)
       throw continuationError("capacity", "Antigravity continuation storage is full. Existing conversation records were kept.", 503);
   }
@@ -264,12 +317,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   function transaction(fn) {
     db.exec("BEGIN IMMEDIATE");
     try {
+      syncExternalVersion();
       const value = fn();
       db.exec("COMMIT");
-      writeVersion++;
       return value;
     } catch (error) {
       db.exec("ROLLBACK");
+      clearReadCaches();
       throw error;
     }
   }
@@ -277,21 +331,36 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   function scoped(scope, owner, onReclaimed) {
     const id = scopeId(scope);
     return {
-      get(kind, record) { return read(findRecord.get(id, kind, record)); },
+      get(kind, record) {
+        if (CACHEABLE_PROOF_KINDS.has(kind)) {
+          const hit = lookupProof(id, kind, record);
+          if (hit) return hit;
+        }
+        return read(findRecord.get(id, kind, record), { populateLookup: true });
+      },
       hasHistory() {
         return Boolean(hasHistoryStmt.get(id));
       },
       getMany(kind, records) {
         const keys = [...new Set(records)], matches = new Map();
-        for (let i = 0; i < keys.length; i += 80) {
-          const batch = keys.slice(i, i + 80);
+        const cacheable = CACHEABLE_PROOF_KINDS.has(kind);
+        const missing = cacheable ? [] : keys;
+        if (cacheable) {
+          for (const record of keys) {
+            const hit = lookupProof(id, kind, record);
+            if (hit) matches.set(record, hit);
+            else missing.push(record);
+          }
+        }
+        for (let i = 0; i < missing.length; i += 80) {
+          const batch = missing.slice(i, i + 80);
           let query = recordQueries.get(batch.length);
           if (!query) {
             query = db.prepare(`SELECT * FROM records WHERE scope=? AND kind=? AND id IN (${batch.map(() => "?").join(",")})`);
             recordQueries.set(batch.length, query);
           }
           const rows = query.all(id, kind, ...batch);
-          for (const row of rows) matches.set(row.id, read(row));
+          for (const row of rows) matches.set(row.id, read(row, { populateLookup: true }));
         }
         return matches;
       },
@@ -307,7 +376,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         } else {
           rows = listKindStmt.all(id, kind);
         }
-        return rows.map(read);
+        return rows.map(row => read(row, { populateLookup: true }));
       },
       listBounded(kind, states, maxRows, maxBytes) {
         const rows = [];
@@ -317,19 +386,23 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           if (rows.length === maxRows || bytes > maxBytes) return null;
           rows.push(row);
         }
-        return rows.filter(row => states.includes(row.state)).sort((a, b) => a.rowid - b.rowid).map(read);
+        return rows.filter(row => states.includes(row.state)).sort((a, b) => a.rowid - b.rowid).map(row => read(row, { populateLookup: true }));
       },
       put(kind, record, state, value) {
         const body = sealContextCompaction(JSON.stringify(value), {
-          key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES,
+          key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES, compress: true,
         });
         const time = now();
         upsertScopeStmt.run(id, ownerId(owner), time, HOUR);
         upsertRecordStmt.run(id, kind, record, state, body);
+        if (CACHEABLE_PROOF_KINDS.has(kind)) proofLookup.delete(proofLookupKey(id, kind, record));
+        if (kind === "wire-model") referencedModelsCache = null;
         enforceCapacity(id, onReclaimed);
       },
       remove(kind, record) {
         deleteRecordStmt.run(id, kind, record);
+        if (CACHEABLE_PROOF_KINDS.has(kind)) proofLookup.delete(proofLookupKey(id, kind, record));
+        if (kind === "wire-model") referencedModelsCache = null;
       },
       bindAliases(keys, { createScope = false } = {}) {
         if (createScope && keys.length) insertScopeIgnoreStmt.run(id, ownerId(owner), now());
@@ -425,7 +498,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     referencedModels() {
       if (!db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
-        refreshReadCache();
+        syncExternalVersion();
         if (referencedModelsCache) return referencedModelsCache.slice();
         const models = new Set();
         for (const row of wireModelsStmt.all()) {
@@ -436,14 +509,22 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         return referencedModelsCache.slice();
       });
     },
-    view(scope, owner, fn) { return guarded(() => fn(scoped(scope, owner))); },
+    view(scope, owner, fn) {
+      return guarded(() => {
+        syncExternalVersion();
+        return fn(scoped(scope, owner));
+      });
+    },
     change(scope, owner, fn) {
       return guarded(() => {
         const time = now(), pruneDue = prunedAt === null || time - prunedAt >= DAY;
         const currentScopeId = scopeId(scope);
         let reclaimed = false;
         const value = transaction(() => {
-          if (pruneDue) reclaimed = pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, currentScopeId).changes > 0;
+          if (pruneDue && pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, currentScopeId).changes > 0) {
+            reclaimed = true;
+            clearReadCaches();
+          }
           return fn(scoped(scope, owner, () => { reclaimed = true; }));
         });
         if (pruneDue) prunedAt = time;
@@ -472,7 +553,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
         const value = { ...record.value };
         const body = sealContextCompaction(JSON.stringify(value), {
-          key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,
+          key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES, compress: true,
         });
         updateRecordStateBodyStmt.run(state, body, row.scope, row.kind, row.id);
       }));
@@ -484,14 +565,14 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       hasHistoryStmt = listKindStmt = listBoundedStmt = upsertScopeStmt = insertScopeIgnoreStmt = undefined;
       upsertRecordStmt = deleteRecordStmt = storageBytesStmt = findAccountLinkStmt = insertAccountLinkStmt = undefined;
       findScopeOwnerStmt = updateScopeOwnerStmt = wireModelsStmt = findArmAttemptStmt = updateRecordStateBodyStmt = undefined;
-      pruneOldScopesStmt = dataVersionStmt = undefined;
+      pruneOldScopesStmt = evictOldestScopeStmt = deleteScopeStmt = dataVersionStmt = freelistCountStmt = autoVacuumStmt = undefined;
       incrementalVacuum = false;
-      writeVersion = 0;
-      cacheStampValue = "";
+      lastDataVersion = null;
       referencedModelsCache = null;
       recordQueries.clear();
       listStateQueries.clear();
       recentProofs.clear();
+      proofLookup.clear();
       recentProofBytes = 0;
     },
   };

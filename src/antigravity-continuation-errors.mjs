@@ -53,19 +53,24 @@ export const turnChanged = () => needsUserAction(
   "The conversation changed while this request was running. Send a new message in the original Antigravity conversation.",
 );
 
-export const headerTimeout = () => continuationError(
-  "header_timeout",
-  "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
-  504,
+export const headerTimeout = preHeaderFailure => Object.assign(
+  continuationError(
+    "header_timeout",
+    preHeaderFailure === "disconnected"
+      ? "The connection to the source dropped before response headers arrived. Send a new message in the original Antigravity conversation to continue from confirmed progress."
+      : "The connection timed out before the source responded. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
+    409,
+  ),
+  { noRetry: true, origin: "transport" },
 );
 
 export const undeliveredReply = () => Object.assign(
   continuationError(
     "reply_not_delivered",
     "The source responded, but CCDX could not confirm delivery. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
-    504,
+    409,
   ),
-  { noRetry: true },
+  { noRetry: true, origin: "transport" },
 );
 
 export const headerBusy = () => Object.assign(

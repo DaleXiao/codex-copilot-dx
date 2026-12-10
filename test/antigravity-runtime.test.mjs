@@ -1863,7 +1863,7 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
   assert.equal(handler.snapshot().stream_performance.active_requests.length, 0);
 
   // Case 2: detached flight expires delivery window -> original retains upstream_headers + delivery_cancelled without 499 http_error;
-  // subsequent 504 retry retains reconnect_request_id and resolved model in http_errors.
+  // subsequent 409 retry retains reconnect_request_id, transport origin, and resolved model in http_errors.
   started = Promise.withResolvers();source = Promise.withResolvers();
   const turn2 = { sessionId: "obs-expired", contents: [{ role: "user", parts: [{ text: "fixture" }] }] };
   const expired = callGateway(turn2);
@@ -1881,10 +1881,11 @@ test("detached gateway flights retain post-detach lifecycle and link 504 failure
   assert.equal(afterExpiry.http_errors.recent.some(row => row.request_id === expiredResult.requestId), false);
 
   const failedRetry = await callGateway(turn2).done;
-  assert.equal(failedRetry.status, 504, failedRetry.text);
+  assert.equal(failedRetry.status, 409, failedRetry.text);
   await new Promise(setImmediate);
   const httpFailure = handler.snapshot().http_errors.recent.find(row => row.request_id === failedRetry.requestId);
   assert.equal(httpFailure?.code, "ccdx_antigravity_continuation_reply_not_delivered");
+  assert.equal(httpFailure?.origin, "transport");
   assert.equal(httpFailure?.model, "gemini-4-carbon");
   assert.equal(httpFailure?.reconnect_request_id, expiredResult.requestId);
 

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
 
 export const MAX_OPAQUE_LENGTH = 1024 * 1024;
 const MAX_CACHE_BYTES = 8 * 1024 * 1024;
@@ -14,10 +15,7 @@ export function compatibleOpaqueReasoningModel(storedModel, targetModel, allowFa
 
 function toolPayload({ name, args }) {
   if (typeof name !== "string" || !name || !args || typeof args !== "object" || Array.isArray(args)) return null;
-  return JSON.stringify([name, args], (_key, value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value) || JSON.isRawJSON(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-  });
+  return canonicalAntigravityJSON([name, args]);
 }
 
 const digest = payload => createHash("sha256").update(payload).digest("hex");

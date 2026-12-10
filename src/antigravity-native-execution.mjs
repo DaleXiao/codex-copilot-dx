@@ -52,39 +52,73 @@ import {
   writeInformationalFrame,
 } from "./antigravity-handler-helpers.mjs";
 
-export async function executeGooglePassthrough({
-  req,
-  res,
-  state,
-  body,
-  method,
-  generation,
-  compacting,
-  context,
-  sessionHint,
-  route,
-  local,
-  catalogSequence,
-  abort,
-  counts,
-  catalog,
-  nativeWindows,
-  configDeps,
-  compaction,
-  sourceAdmission,
-  applicationEvidence,
-  fetchGoogle,
-  googleOrigin,
-  upstreamTimeoutMs,
-  streamIdleTimeoutMs,
-  releaseInput,
-  captureUsage,
-  confirmBinding,
-  recordTerminal,
-}) {
+async function publishGoogleCatalog(runtime, turn, upstream) {
+  const { counts, catalog, nativeWindows, configDeps } = runtime;
+  const { req, res, abort, catalogSequence } = turn;
+  const value = JSON.parse(await readBoundedResponseText(upstream, { maxBytes: 8 * 1024 * 1024, signal: abort.signal, label: "Google model catalog" }));
+  const omitted = [];
+  const merged = await configDeps.withCatalogIdentifiers(identifiers => {
+    const latest = configDeps.requestSettings?.();
+    if (!configDeps.enabled(latest)) throw httpError("Antigravity integration is disabled", 503);
+    const grouped = configDeps.groupCapable(req.headers["user-agent"]);
+    const merge = (saved, unavailable) => mergeAntigravityModels(
+      value,
+      configDeps.models(saved),
+      configDeps.selectedModels(saved),
+      configDeps.defaultModel(saved),
+      configDeps.nativeModels(saved),
+      grouped,
+      identifiers,
+      unavailable,
+    );
+    // A user can sync before an already running App reads its first
+    // catalog from the upgraded service. Reserve its previous choices first.
+    if (!identifiers.size && latest?.catalog_seed) merge({ ...latest, ...latest.catalog_seed });
+    return merge(latest, omitted);
+  }, abort.signal);
+  counts.catalog++;
+  if (catalogSequence > catalog.published) {
+    catalog.published = catalogSequence;
+    catalog.omitted = omitted;
+    nativeWindows.clear();
+    for (const [id, entry] of Object.entries(value.models || {}).slice(0, 256)) {
+      if (Number.isSafeInteger(entry?.maxTokens) && entry.maxTokens > 0) {
+        nativeWindows.set(id, entry.maxTokens);
+        if (typeof entry.model === "string") nativeWindows.set(entry.model, entry.maxTokens);
+      }
+    }
+    const defaults = new Map();
+    for (const [id, group] of Object.entries(merged.groupedModels || {})) {
+      if (!id.startsWith(ANTIGRAVITY_MODEL_PREFIX) || Object.hasOwn(value.groupedModels ?? {}, id)) continue;
+      const routes = groupedAntigravityRoutes(id, group, merged.models);
+      if (routes.defaultAlias) defaults.set(id, routes.defaultAlias);
+    }
+    catalog.groupCount = defaults.size;
+    if (defaults.size) catalog.groupedDefaults = defaults;
+    catalog.defaultSupported = hasAntigravityAgentDefault(value);
+    catalog.defaultModel = catalog.defaultSupported && merged.defaultAgentModelId.startsWith(ANTIGRAVITY_MODEL_PREFIX)
+      ? merged.defaultAgentModelId
+      : null;
+    catalog.models = Object.keys(merged.models).filter(id => !defaults.has(id)
+      && (id.startsWith(ANTIGRAVITY_MODEL_PREFIX) || id.startsWith(ANTIGRAVITY_NATIVE_PREFIX)));
+  }
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(merged));
+}
+
+// Google native passthrough intentionally never invokes local privacy.
+export async function executeGooglePassthrough(runtime, turn) {
+  const {
+    counts, nativeWindows, compaction, sourceAdmission, applicationEvidence,
+    fetchGoogle, googleOrigin, upstreamTimeoutMs, streamIdleTimeoutMs,
+  } = runtime;
+  const {
+    req, res, state, method, generation, compacting, context, sessionHint,
+    route, local, abort, releaseInput, captureUsage, confirmBinding, recordTerminal,
+  } = turn;
   counts.google++;
   if (generation) {
-    state.usageModel = body.model;
+    state.usageModel = turn.body.model;
     state.usageProvider = "google";
     state.usageMode = method === "streamGenerateContent" ? "sse" : "json";
     if (context) {
@@ -92,7 +126,7 @@ export async function executeGooglePassthrough({
       context.streamPerformance?.setProvider?.("google");
     }
     observeContextSession(null, { session_id: sessionHint }, { profileId: () => "google:gemini-native" }, "gemini");
-    context?.streamPerformance?.observeToolInput?.(body.request, "gemini");
+    context?.streamPerformance?.observeToolInput?.(turn.body.request, "gemini");
     markRequestObservation({ usage_state: "pending" });
   }
   const open = async (value, options = {}) => {
@@ -134,72 +168,24 @@ export async function executeGooglePassthrough({
   state.phase = "upstream";
   const upstream = compacting && compaction
     ? await compaction.run({
-      body,
+      body: turn.body,
       protocol: "gemini",
-      scope: JSON.stringify(["gemini", "google", createHash("sha256").update(req.headers.authorization || "").update(String(body.project || "")).digest("hex")]),
+      scope: JSON.stringify(["gemini", "google", createHash("sha256").update(req.headers.authorization || "").update(String(turn.body.project || "")).digest("hex")]),
       source: "google",
       client: "gemini",
-      model: body.model,
-      inputLimit: nativeWindows.get(body.model),
-      outputAllowance: antigravityProtocolNumber(body.request?.generationConfig?.maxOutputTokens) || 0,
+      model: turn.body.model,
+      inputLimit: nativeWindows.get(turn.body.model),
+      outputAllowance: antigravityProtocolNumber(turn.body.request?.generationConfig?.maxOutputTokens) || 0,
       native: open,
       options: { signal: abort.signal },
-      summarize: compactionSummarizer(body, "gemini", (value, options) => open(value, { ...options, internal: true })),
+      summarize: compactionSummarizer(turn.body, "gemini", (value, options) => open(value, { ...options, internal: true })),
       onActivity: () => abort.setTimeout(streamIdleTimeoutMs, "compaction_idle_timeout"),
     })
-    : await open(body);
+    : await open(turn.body);
   releaseInput();
   if (!upstream.ok) markResponseErrorOrigin("upstream_http");
   if (method === "fetchAvailableModels" && upstream.ok) {
-    const value = JSON.parse(await readBoundedResponseText(upstream, { maxBytes: 8 * 1024 * 1024, signal: abort.signal, label: "Google model catalog" }));
-    const omitted = [];
-    const merged = await configDeps.withCatalogIdentifiers(identifiers => {
-      const latest = configDeps.requestSettings?.();
-      if (!configDeps.enabled(latest)) throw httpError("Antigravity integration is disabled", 503);
-      const grouped = configDeps.groupCapable(req.headers["user-agent"]);
-      const merge = (saved, unavailable) => mergeAntigravityModels(
-        value,
-        configDeps.models(saved),
-        configDeps.selectedModels(saved),
-        configDeps.defaultModel(saved),
-        configDeps.nativeModels(saved),
-        grouped,
-        identifiers,
-        unavailable,
-      );
-      // A user can sync before an already running App reads its first
-      // catalog from the upgraded service. Reserve its previous choices first.
-      if (!identifiers.size && latest?.catalog_seed) merge({ ...latest, ...latest.catalog_seed });
-      return merge(latest, omitted);
-    }, abort.signal);
-    counts.catalog++;
-    if (catalogSequence > catalog.published) {
-      catalog.published = catalogSequence;
-      catalog.omitted = omitted;
-      nativeWindows.clear();
-      for (const [id, entry] of Object.entries(value.models || {}).slice(0, 256)) {
-        if (Number.isSafeInteger(entry?.maxTokens) && entry.maxTokens > 0) {
-          nativeWindows.set(id, entry.maxTokens);
-          if (typeof entry.model === "string") nativeWindows.set(entry.model, entry.maxTokens);
-        }
-      }
-      const defaults = new Map();
-      for (const [id, group] of Object.entries(merged.groupedModels || {})) {
-        if (!id.startsWith(ANTIGRAVITY_MODEL_PREFIX) || Object.hasOwn(value.groupedModels ?? {}, id)) continue;
-        const routes = groupedAntigravityRoutes(id, group, merged.models);
-        if (routes.defaultAlias) defaults.set(id, routes.defaultAlias);
-      }
-      catalog.groupCount = defaults.size;
-      if (defaults.size) catalog.groupedDefaults = defaults;
-      catalog.defaultSupported = hasAntigravityAgentDefault(value);
-      catalog.defaultModel = catalog.defaultSupported && merged.defaultAgentModelId.startsWith(ANTIGRAVITY_MODEL_PREFIX)
-        ? merged.defaultAgentModelId
-        : null;
-      catalog.models = Object.keys(merged.models).filter(id => !defaults.has(id)
-        && (id.startsWith(ANTIGRAVITY_MODEL_PREFIX) || id.startsWith(ANTIGRAVITY_NATIVE_PREFIX)));
-    }
-    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    res.end(JSON.stringify(merged));
+    await publishGoogleCatalog(runtime, turn, upstream);
     return;
   }
   const nativeStreaming = /text\/event-stream/i.test(upstream.headers.get("content-type") || "");
@@ -287,27 +273,15 @@ export async function executeGooglePassthrough({
   res.end();
 }
 
-export async function executeNativeCountTokens({
-  res,
-  state,
-  body,
-  config,
-  gatewayIds,
-  cascadeId,
-  abort,
-  resolveNativeModel,
-  guardSource,
-  privacy,
-  onPrivacyWarmCancel,
-  upstreamTimeoutMs,
-  releaseInput,
-}) {
-  const selected = resolveNativeModel(body.model, config);
+export async function executeNativeCountTokens(runtime, turn) {
+  const { resolveNativeModel, guardSource, privacy, upstreamTimeoutMs } = runtime;
+  const { res, state, config, gatewayIds, cascadeId, abort, onPrivacyWarmCancel, releaseInput } = turn;
+  const selected = resolveNativeModel(turn.body.model, config);
   if (!selected) throw httpError("The selected Gemini source is unavailable", 503);
-  if (!body.request) throw httpError("Invalid Gemini token count request", 400);
-  if (gatewayIds?.length) await guardSource?.(body, selected.source, abort.signal, gatewayIds, { checkOnly: true });
-  else if (cascadeId) await guardSource?.(body, selected.source, abort.signal);
-  const input = { model: selected.model, request: body.request };
+  if (!turn.body.request) throw httpError("Invalid Gemini token count request", 400);
+  if (gatewayIds?.length) await guardSource?.(turn.body, selected.source, abort.signal, gatewayIds, { checkOnly: true });
+  else if (cascadeId) await guardSource?.(turn.body, selected.source, abort.signal);
+  const input = { model: selected.model, request: turn.body.request };
   state.session = privacy?.prepareSession
     ? await privacy.prepareSession(input, { protocol: "gemini", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
     : passthroughPrivacySession(input);
@@ -330,59 +304,210 @@ export async function executeNativeCountTokens({
   res.end(JSON.stringify({ totalTokens: value.totalTokens }));
 }
 
-export async function executeCustomNativeGemini({
-  req,
-  res,
-  state,
-  body,
-  config,
-  method,
-  gateway,
-  handoff,
-  compacting,
-  context,
-  sessionHint,
-  gatewayIds,
-  hasConversation,
-  deferredBinding,
-  startedAt,
-  abort,
-  counts,
-  reconnect,
-  continuation,
-  continuationStore,
-  resolveNativeModel,
-  checkSource,
-  prepareConversationBinding,
-  takeOverGateway,
-  bindAndDispatch,
-  privacy,
-  onPrivacyWarmCancel,
-  compaction,
-  applicationEvidence,
-  upstreamTimeoutMs,
-  streamIdleTimeoutMs,
-  keepaliveIntervalMs,
-  generationReply,
-  releaseInput,
-  captureUsage,
-  confirmBinding,
-  recordTerminal,
+function createNativeStreamRestorer(session, stream) {
+  const candidateText = stream && session.count ? new Map() : null;
+  const textFragments = index => {
+    let restorer = candidateText.get(index);
+    if (!restorer) {
+      if (candidateText.size >= 32) throw httpError("Too many active Gemini candidates for privacy restoration", 502);
+      restorer = createPrivacyTextFragments(session);
+      candidateText.set(index, restorer);
+    }
+    return restorer;
+  };
+  return value => {
+    if (!candidateText || !Array.isArray(value?.candidates)) return session.restoreValue(value);
+    let anyChanged = false;
+    const candidates = value.candidates.map((candidate, position) => {
+      const index = candidate?.index ?? position;
+      if (!Number.isSafeInteger(index) || index < 0) throw httpError("Invalid Gemini candidate index", 502);
+      const rawParts = candidate?.content?.parts;
+      if (!Array.isArray(rawParts) && !candidate?.finishReason) return session.restoreValue(candidate);
+      let partsChanged = false;
+      const parts = [];
+      if (Array.isArray(rawParts)) {
+        for (const part of rawParts) {
+          if (part && typeof part.text === "string" && !part.thought) {
+            const nextText = textFragments(index).push(part.text);
+            if (nextText !== part.text) partsChanged = true;
+            parts.push(nextText === part.text ? part : { ...part, text: nextText });
+          } else {
+            if (part?.functionCall) {
+              const tail = candidateText.get(index)?.finish();
+              if (tail) { parts.push({ text: tail }); partsChanged = true; }
+            }
+            const restoredPart = session.restoreValue(part);
+            if (restoredPart !== part) partsChanged = true;
+            parts.push(restoredPart);
+          }
+        }
+      }
+      if (candidate?.finishReason) {
+        const tail = candidateText.get(index)?.finish();
+        candidateText.delete(index);
+        if (tail) { parts.push({ text: tail }); partsChanged = true; }
+      }
+      const { content, ...candidateMeta } = candidate;
+      const restoredMeta = session.restoreValue(candidateMeta);
+      if (!partsChanged && restoredMeta === candidateMeta) return candidate;
+      anyChanged = true;
+      return {
+        ...restoredMeta,
+        ...(partsChanged ? { content: { role: "model", ...content, parts } } : content !== undefined ? { content } : {}),
+      };
+    });
+    const { candidates: _candidates, ...envelopeMeta } = value;
+    const restoredEnvelope = session.restoreValue(envelopeMeta);
+    return anyChanged || restoredEnvelope !== envelopeMeta ? { ...restoredEnvelope, candidates } : value;
+  };
+}
+
+function createNativeReplyEmitter(runtime, turn, {
+  stream, upstream, nativeKey, nativeTurn, boundedTrailer, candidateCount, candidateTerminals,
 }) {
-  const selected = resolveNativeModel(body.model, config);
+  const { streamIdleTimeoutMs } = runtime;
+  const { res, state, handoff, abort, generationReply, captureUsage, confirmBinding, recordTerminal } = turn;
+  const restoreStreamReply = createNativeStreamRestorer(state.session, stream);
+  const progress = {
+    nativeOutputStarted: false,
+    hasOutput: false,
+    hasToolCalls: false,
+    deliveredContent: false,
+    terminalDelivered: false,
+  };
+  const emit = async value => {
+    if (!progress.terminalDelivered) abort.signal.throwIfAborted();
+    const event = googleUsageEvent(value);
+    if (event) captureUsage(event);
+    if (progress.terminalDelivered) {
+      // Optional usage after the delivered terminal must not keep the
+      // client blocked on a second write or extend the trailer deadline.
+      if (event && !value?.error && !value.candidates?.length && !res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
+        res.write("data: " + JSON.stringify(generationReply(state.session.restoreValue(value))) + "\n\n");
+      }
+      return;
+    }
+    if (value?.error) throw httpError("Gemini stream ended with an upstream error", 502);
+    const reply = restoreStreamReply(value);
+    const candidates = reply?.candidates || [];
+    if (candidates.some(candidate => candidate.content?.parts?.some(part => part?.functionCall))) progress.hasToolCalls = true;
+    const visible = candidates.some(candidate => candidate.content?.parts?.some(visibleGeminiPart));
+    const blocked = geminiPromptBlocked(reply);
+    const terminal = geminiFinish(candidates);
+    if (terminal && candidateTerminals) {
+      for (const candidate of candidates) {
+        const index = candidate.index ?? 0;
+        if (candidate.finishReason && Number.isInteger(index) && index >= 0 && index < candidateCount) {
+          candidateTerminals.set(index, candidate.finishReason);
+        }
+      }
+    }
+    const allCandidatesFinished = candidateTerminals?.size === candidateCount;
+    const hasTerminal = blocked || terminal && (!candidateTerminals || allCandidatesFinished);
+    // A frame containing native parts may carry a thought signature even
+    // if the App has no text to show yet. Preserve its delivery fence.
+    const commits = blocked || candidates.some(carriesGeminiState);
+    if (stream && commits) abort.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
+    if (visible && !progress.hasOutput) {
+      progress.hasOutput = true;
+      markAntigravityProgress("upstream_first_content");
+      markFirstOutput("delta");
+    }
+    if (blocked) {
+      state.finish = "content_filter";
+      state.outcome = "incomplete";
+      sourceResponseAccepted(upstream);
+    } else if (hasTerminal) {
+      state.finish = allCandidatesFinished ? [...candidateTerminals.values()].find(reason => reason !== "STOP") || "STOP" : terminal;
+      state.outcome = (allCandidatesFinished ? state.finish === "STOP" : candidates.every(candidate => candidate.finishReason === "STOP"))
+        ? "completed"
+        : "incomplete";
+      if (state.outcome === "completed" && !progress.hasOutput) throw emptyNativeReply();
+      sourceResponseAccepted(upstream);
+    }
+    const wrapped = JSON.stringify(generationReply(reply));
+    if (stream) {
+      if (nativeKey && !progress.nativeOutputStarted) {
+        if (!commits) {
+          await writeInformationalFrame(handoff, "data: " + wrapped + "\n\n", state.keepalive, abort.signal);
+          return;
+        }
+        if (!await handoff.deliver(abort.signal)) {
+          nativeTurn?.headersReceived?.({ replyNotDelivered: true });
+          throw httpError("The Antigravity reply delivery window ended", 499);
+        }
+        progress.nativeOutputStarted = true;
+      }
+      if (hasTerminal && state.commitBinding) {
+        await confirmBinding(boundedTrailer ? undefined : streamIdleTimeoutMs);
+        state.commitBinding = null;
+      }
+      state.keepalive?.activity();
+      if (!await writeOrDrain(res, "data: " + wrapped + "\n\n", { signal: abort.signal })) {
+        throw httpError("Antigravity client disconnected", 499);
+      }
+      if (visible || hasTerminal || candidates.some(candidate => candidate.content?.parts?.some(part => part?.thoughtSignature || part?.thought_signature))) {
+        state.deliveredStreamOutput = true;
+      }
+      if (boundedTrailer && hasTerminal) {
+        nativeTurn?.finish();
+        progress.terminalDelivered = true;
+        abort.clearTimeout();
+        state.keepalive?.stop();
+      }
+    } else {
+      if (nativeKey && !await handoff.deliver(abort.signal)) {
+        nativeTurn?.headersReceived({ replyNotDelivered: true });
+        throw httpError("The Antigravity reply delivery window ended", 499);
+      }
+      if (state.commitBinding) await confirmBinding();
+      markToolActivity(reply, "gemini");
+      if (visible && !progress.deliveredContent) {
+        progress.deliveredContent = true;
+        markAntigravityProgress("downstream_first_content");
+      }
+      recordTerminal(state.outcome, geminiTerminalDetails(state.finish, { hasToolCalls: progress.hasToolCalls, origin: "upstream_response" }));
+      res.writeHead(200, safeUpstreamResponseHeaders(upstream.headers, { contentType: "application/json" }));
+      markAntigravityProgress("downstream_headers");
+      res.end(wrapped);
+      return;
+    }
+    markToolActivity(reply, "gemini");
+    if (visible && !progress.deliveredContent) {
+      progress.deliveredContent = true;
+      markAntigravityProgress("downstream_first_content");
+    }
+  };
+  return { emit, progress };
+}
+
+export async function executeCustomNativeGemini(runtime, turn) {
+  const {
+    counts, reconnect, continuation, continuationStore, resolveNativeModel,
+    prepareConversationBinding, privacy, compaction, applicationEvidence,
+    upstreamTimeoutMs, streamIdleTimeoutMs, keepaliveIntervalMs,
+  } = runtime;
+  const {
+    req, res, state, config, method, gateway, handoff, compacting, context,
+    sessionHint, gatewayIds, hasConversation, deferredBinding, startedAt, abort,
+    checkSource, takeOverGateway, bindAndDispatch, onPrivacyWarmCancel,
+    releaseInput, confirmBinding, recordTerminal,
+  } = turn;
+  const selected = resolveNativeModel(turn.body.model, config);
   if (!selected) throw httpError("The selected Gemini source is unavailable", 503);
-  if (!["agent", "checkpoint", "summarization", "title"].includes(body.requestType)) {
+  if (!["agent", "checkpoint", "summarization", "title"].includes(turn.body.requestType)) {
     throw httpError("Unsupported native Gemini request type", 400);
   }
   const profile = !gateway || hasConversation ? await checkSource(selected.source) : undefined;
-  if (body.requestType === "agent" && (!gateway || hasConversation)) {
-    state.commitBinding = prepareConversationBinding(body, selected.source, profile, startedAt);
+  if (turn.body.requestType === "agent" && (!gateway || hasConversation)) {
+    state.commitBinding = prepareConversationBinding(turn.body, selected.source, profile, startedAt);
   }
   const stream = method === "streamGenerateContent";
   const source = selected.transport;
-  const candidateCount = antigravityProtocolNumber(body.request.generationConfig?.candidateCount) ?? 1;
+  const candidateCount = antigravityProtocolNumber(turn.body.request.generationConfig?.candidateCount) ?? 1;
   const boundedTrailer = gateway && stream && Number.isSafeInteger(candidateCount) && candidateCount > 0;
   const candidateTerminals = boundedTrailer && candidateCount > 1 ? new Map() : null;
+  const maxOutputTokens = antigravityProtocolNumber(turn.body.request.generationConfig?.maxOutputTokens) || 0;
   state.usageProvider = selected.source;
   state.usageModel = selected.model;
   state.usageMode = stream ? "sse" : "json";
@@ -391,31 +516,31 @@ export async function executeCustomNativeGemini({
     context.streamPerformance?.setProvider?.(selected.source);
   }
   observeContextSession(null, { session_id: sessionHint }, source, "gemini");
-  context?.streamPerformance?.observeToolInput?.(body.request, "gemini");
+  context?.streamPerformance?.observeToolInput?.(turn.body.request, "gemini");
   markResponseModel(selected.model, { configuredModel: true });
   markRequestObservation({ usage_state: "pending", context_window_tokens: selected.maxTokens });
   const owner = profile || source.profileId?.("gemini");
-  const nativeIdentity = handoff && !compacting && owner && gatewayIds?.length && continuationStore.conversation(owner, body.model, gatewayIds);
-  const nativeKey = nativeIdentity && method + ":" + antigravityReconnectKey(owner, owner, nativeIdentity.scope, body.model, body.request);
+  const nativeIdentity = handoff && !compacting && owner && gatewayIds?.length && continuationStore.conversation(owner, turn.body.model, gatewayIds);
+  const nativeKey = nativeIdentity && method + ":" + antigravityReconnectKey(owner, owner, nativeIdentity.scope, turn.body.model, turn.body.request);
   const nativeFlight = nativeKey && { owner, ids: gatewayIds, scope: nativeIdentity.scope, requestId: context?.requestId };
   if (nativeKey && await takeOverGateway(
     nativeKey,
     nativeFlight,
-    body.request,
+    turn.body.request,
     nativeIdentity.aliases,
     deferredBinding ? () => bindAndDispatch(selected.source, profile, () => {}) : undefined,
   )) {
     return;
   }
   const nativeTurn = nativeKey
-    ? continuation.prepareNative(nativeIdentity.scope, owner, body.request, nativeIdentity.aliases, nativeFlight.requestId, nativeKey)
+    ? continuation.prepareNative(nativeIdentity.scope, owner, turn.body.request, nativeIdentity.aliases, nativeFlight.requestId, nativeKey)
     : undefined;
   if (nativeTurn) state.continued = nativeTurn;
-  const original = {
+  let original = {
     model: selected.model,
     request: nativeTurn?.recovering
-      ? { ...body.request, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } }
-      : body.request,
+      ? { ...turn.body.request, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } }
+      : turn.body.request,
   };
   const open = (value, options = {}) => source.client.gemini(value, {
     ...options,
@@ -433,6 +558,7 @@ export async function executeCustomNativeGemini({
   state.session = privacy?.prepareSession
     ? await privacy.prepareSession(original, { protocol: "gemini", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
     : passthroughPrivacySession(original);
+  original = null;
   state.phase = "upstream";
   if (nativeKey && !handoff.start(gateway.launch, nativeKey, { ...nativeFlight, turn: nativeTurn?.turn })) {
     throw antigravityReconnectBusy(
@@ -449,7 +575,7 @@ export async function executeCustomNativeGemini({
       model: selected.model,
       client: "gemini",
       inputLimit: selected.maxTokens,
-      outputAllowance: antigravityProtocolNumber(body.request.generationConfig?.maxOutputTokens) || 0,
+      outputAllowance: maxOutputTokens,
       native: open,
       summarize: compactionSummarizer(state.session.body, "gemini", (value, options) => open(value, { ...options, internal: true })),
       options: { signal: abort.signal },
@@ -491,7 +617,7 @@ export async function executeCustomNativeGemini({
     return;
   }
   const events = [];
-  let nativeOutputStarted = false, receivedBytes = false, hasOutput = false, hasToolCalls = false, deliveredContent = false, terminalDelivered = false;
+  let receivedBytes = false;
   const observeBytes = () => {
     if (!receivedBytes) {
       receivedBytes = true;
@@ -500,164 +626,9 @@ export async function executeCustomNativeGemini({
   };
   if (nativeTurn) state.recordDeliveryLoss = () => nativeTurn.headersReceived({ replyNotDelivered: true });
   const observe = createGoogleResponseObserver({ streaming: stream, onEvent: value => events.push(value), parseJSON: parseAntigravityJSON });
-  const candidateText = stream && state.session.count ? new Map() : null;
-  const textFragments = index => {
-    let restorer = candidateText.get(index);
-    if (!restorer) {
-      if (candidateText.size >= 32) throw httpError("Too many active Gemini candidates for privacy restoration", 502);
-      restorer = createPrivacyTextFragments(state.session);
-      candidateText.set(index, restorer);
-    }
-    return restorer;
-  };
-  const restoreStreamReply = value => {
-    if (!candidateText || !Array.isArray(value?.candidates)) return state.session.restoreValue(value);
-    let anyChanged = false;
-    const candidates = value.candidates.map((candidate, position) => {
-      const index = candidate?.index ?? position;
-      if (!Number.isSafeInteger(index) || index < 0) throw httpError("Invalid Gemini candidate index", 502);
-      const rawParts = candidate?.content?.parts;
-      if (!Array.isArray(rawParts) && !candidate?.finishReason) return state.session.restoreValue(candidate);
-      let partsChanged = false;
-      const parts = [];
-      if (Array.isArray(rawParts)) {
-        for (const part of rawParts) {
-          if (part && typeof part.text === "string" && !part.thought) {
-            const nextText = textFragments(index).push(part.text);
-            if (nextText !== part.text) partsChanged = true;
-            parts.push(nextText === part.text ? part : { ...part, text: nextText });
-          } else {
-            if (part?.functionCall) {
-              const tail = candidateText.get(index)?.finish();
-              if (tail) { parts.push({ text: tail }); partsChanged = true; }
-            }
-            const restoredPart = state.session.restoreValue(part);
-            if (restoredPart !== part) partsChanged = true;
-            parts.push(restoredPart);
-          }
-        }
-      }
-      if (candidate?.finishReason) {
-        const tail = candidateText.get(index)?.finish();
-        candidateText.delete(index);
-        if (tail) { parts.push({ text: tail }); partsChanged = true; }
-      }
-      const { content, ...candidateMeta } = candidate;
-      const restoredMeta = state.session.restoreValue(candidateMeta);
-      if (!partsChanged && restoredMeta === candidateMeta) return candidate;
-      anyChanged = true;
-      return {
-        ...restoredMeta,
-        ...(partsChanged ? { content: { role: "model", ...content, parts } } : content !== undefined ? { content } : {}),
-      };
-    });
-    const { candidates: _candidates, ...envelopeMeta } = value;
-    const restoredEnvelope = state.session.restoreValue(envelopeMeta);
-    return anyChanged || restoredEnvelope !== envelopeMeta ? { ...restoredEnvelope, candidates } : value;
-  };
-  const emit = async value => {
-    if (!terminalDelivered) abort.signal.throwIfAborted();
-    const event = googleUsageEvent(value);
-    if (event) captureUsage(event);
-    if (terminalDelivered) {
-      // Optional usage after the delivered terminal must not keep the
-      // client blocked on a second write or extend the trailer deadline.
-      if (event && !value?.error && !value.candidates?.length && !res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
-        res.write("data: " + JSON.stringify(generationReply(state.session.restoreValue(value))) + "\n\n");
-      }
-      return;
-    }
-    if (value?.error) throw httpError("Gemini stream ended with an upstream error", 502);
-    const reply = restoreStreamReply(value);
-    const candidates = reply?.candidates || [];
-    if (candidates.some(candidate => candidate.content?.parts?.some(part => part?.functionCall))) hasToolCalls = true;
-    const visible = candidates.some(candidate => candidate.content?.parts?.some(visibleGeminiPart));
-    const blocked = geminiPromptBlocked(reply);
-    const terminal = geminiFinish(candidates);
-    if (terminal && candidateTerminals) {
-      for (const candidate of candidates) {
-        const index = candidate.index ?? 0;
-        if (candidate.finishReason && Number.isInteger(index) && index >= 0 && index < candidateCount) {
-          candidateTerminals.set(index, candidate.finishReason);
-        }
-      }
-    }
-    const allCandidatesFinished = candidateTerminals?.size === candidateCount;
-    const hasTerminal = blocked || terminal && (!candidateTerminals || allCandidatesFinished);
-    // A frame containing native parts may carry a thought signature even
-    // if the App has no text to show yet. Preserve its delivery fence.
-    const commits = blocked || candidates.some(carriesGeminiState);
-    if (stream && commits) abort.setTimeout(streamIdleTimeoutMs, "stream_idle_timeout");
-    if (visible && !hasOutput) {
-      hasOutput = true;
-      markAntigravityProgress("upstream_first_content");
-      markFirstOutput("delta");
-    }
-    if (blocked) {
-      state.finish = "content_filter";
-      state.outcome = "incomplete";
-      sourceResponseAccepted(upstream);
-    } else if (hasTerminal) {
-      state.finish = allCandidatesFinished ? [...candidateTerminals.values()].find(reason => reason !== "STOP") || "STOP" : terminal;
-      state.outcome = (allCandidatesFinished ? state.finish === "STOP" : candidates.every(candidate => candidate.finishReason === "STOP"))
-        ? "completed"
-        : "incomplete";
-      if (state.outcome === "completed" && !hasOutput) throw emptyNativeReply();
-      sourceResponseAccepted(upstream);
-    }
-    const wrapped = JSON.stringify(generationReply(reply));
-    if (stream) {
-      if (nativeKey && !nativeOutputStarted) {
-        if (!commits) {
-          await writeInformationalFrame(handoff, "data: " + wrapped + "\n\n", state.keepalive, abort.signal);
-          return;
-        }
-        if (!await handoff.deliver(abort.signal)) {
-          nativeTurn?.headersReceived?.({ replyNotDelivered: true });
-          throw httpError("The Antigravity reply delivery window ended", 499);
-        }
-        nativeOutputStarted = true;
-      }
-      if (hasTerminal && state.commitBinding) {
-        await confirmBinding(boundedTrailer ? undefined : streamIdleTimeoutMs);
-        state.commitBinding = null;
-      }
-      state.keepalive?.activity();
-      if (!await writeOrDrain(res, "data: " + wrapped + "\n\n", { signal: abort.signal })) {
-        throw httpError("Antigravity client disconnected", 499);
-      }
-      if (visible || hasTerminal || candidates.some(candidate => candidate.content?.parts?.some(part => part?.thoughtSignature || part?.thought_signature))) {
-        state.deliveredStreamOutput = true;
-      }
-      if (boundedTrailer && hasTerminal) {
-        nativeTurn?.finish();
-        terminalDelivered = true;
-        abort.clearTimeout();
-        state.keepalive?.stop();
-      }
-    } else {
-      if (nativeKey && !await handoff.deliver(abort.signal)) {
-        nativeTurn?.headersReceived({ replyNotDelivered: true });
-        throw httpError("The Antigravity reply delivery window ended", 499);
-      }
-      if (state.commitBinding) await confirmBinding();
-      markToolActivity(reply, "gemini");
-      if (visible && !deliveredContent) {
-        deliveredContent = true;
-        markAntigravityProgress("downstream_first_content");
-      }
-      recordTerminal(state.outcome, geminiTerminalDetails(state.finish, { hasToolCalls, origin: "upstream_response" }));
-      res.writeHead(200, safeUpstreamResponseHeaders(upstream.headers, { contentType: "application/json" }));
-      markAntigravityProgress("downstream_headers");
-      res.end(wrapped);
-      return;
-    }
-    markToolActivity(reply, "gemini");
-    if (visible && !deliveredContent) {
-      deliveredContent = true;
-      markAntigravityProgress("downstream_first_content");
-    }
-  };
+  const { emit, progress } = createNativeReplyEmitter(runtime, turn, {
+    stream, upstream, nativeKey, nativeTurn, boundedTrailer, candidateCount, candidateTerminals,
+  });
   try {
     if (!upstream.body || stream && !/^text\/event-stream/i.test(upstream.headers.get("content-type") || "")) {
       throw httpError("Expected a Gemini response stream", 502);
@@ -683,13 +654,13 @@ export async function executeCustomNativeGemini({
           try {
             next = await reader.read();
           } catch (error) {
-            if (terminalDelivered) break;
+            if (progress.terminalDelivered) break;
             throw error;
           }
           if (next.done) {
-            if (observe.finish().unavailable && !terminalDelivered) throw httpError("Invalid Gemini stream", 502);
+            if (observe.finish().unavailable && !progress.terminalDelivered) throw httpError("Invalid Gemini stream", 502);
             for (const value of events.splice(0)) await emit(value);
-            if (candidateTerminals && !terminalDelivered) sourceResponseFailed(upstream);
+            if (candidateTerminals && !progress.terminalDelivered) sourceResponseFailed(upstream);
             observeSourceRead(reader, next);
             break;
           }
@@ -698,9 +669,9 @@ export async function executeCustomNativeGemini({
           markUpstreamActivity();
           observe.push(next.value);
           for (const value of events.splice(0)) await emit(value);
-          if (terminalDelivered && !trailerTimer) trailerTimer = setTimeout(stopReading, NATIVE_USAGE_TRAILER_MS);
+          if (progress.terminalDelivered && !trailerTimer) trailerTimer = setTimeout(stopReading, NATIVE_USAGE_TRAILER_MS);
         }
-        if (!terminalDelivered) abort.signal.throwIfAborted();
+        if (!progress.terminalDelivered) abort.signal.throwIfAborted();
       } finally {
         clearTimeout(trailerTimer);
         abort.signal.removeEventListener("abort", stopReading);
@@ -720,18 +691,18 @@ export async function executeCustomNativeGemini({
       }
       await emit(value);
     }
-    if (candidateTerminals && !terminalDelivered) throw httpError("Gemini response ended before all candidates finished", 502);
+    if (candidateTerminals && !progress.terminalDelivered) throw httpError("Gemini response ended before all candidates finished", 502);
     if (!state.outcome) throw httpError("Gemini response ended without a terminal result", 502);
-    if (state.outcome === "completed" && !hasOutput) throw emptyNativeReply();
-    if (!terminalDelivered) nativeTurn?.finish();
+    if (state.outcome === "completed" && !progress.hasOutput) throw emptyNativeReply();
+    if (!progress.terminalDelivered) nativeTurn?.finish();
     if (stream) {
       if (state.commitBinding) await confirmBinding();
-      recordTerminal(state.outcome, geminiTerminalDetails(state.finish, { hasToolCalls, origin: "upstream_response" }));
+      recordTerminal(state.outcome, geminiTerminalDetails(state.finish, { hasToolCalls: progress.hasToolCalls, origin: "upstream_response" }));
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   } catch (error) {
-    state.interruptedGatewayStream = Boolean(gateway && stream && !terminalDelivered);
-    if (!terminalDelivered) sourceResponseFailed(upstream);
+    state.interruptedGatewayStream = Boolean(gateway && stream && !progress.terminalDelivered);
+    if (!progress.terminalDelivered) sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream).catch(() => {});
     markResponseErrorOrigin("upstream_event");
     throw error;

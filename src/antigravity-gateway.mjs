@@ -82,18 +82,8 @@ function listenOnLoopback(srv, port) {
 }
 
 function closeLoopbackListener(srv) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = () => { if (!settled) { settled = true; resolve(); } };
-    if (!srv || !srv.listening) { finish(); return; }
-    try {
-      srv.close(finish);
-      srv.closeIdleConnections?.();
-      srv.closeAllConnections?.();
-    } catch {
-      finish();
-    }
-  });
+  if (!srv.listening) return Promise.resolve();
+  return new Promise((resolve, reject) => srv.close(error => error ? reject(error) : resolve()));
 }
 
 export async function startAntigravityGateway({ handle, models, protocol = "genai", restore = null, ownsDirectory = true, createServerImpl = createServer }) {
@@ -112,6 +102,7 @@ export async function startAntigravityGateway({ handle, models, protocol = "gena
   const requests = new WeakSet();
   let seen = restore?.observation ? { ...restore.observation } : undefined;
   let inFlight = 0;
+  let openConnections = 0;
   let directory = restore ? restore.directory : undefined;
   let caPath = restore ? restore.caPath : undefined;
   let directoryOwned = ownsDirectory === true;
@@ -119,7 +110,9 @@ export async function startAntigravityGateway({ handle, models, protocol = "gena
   let suspended = false;
   let activePort = restore ? restore.port : 0;
 
-  const createListener = () => createServerImpl({ ...credentials, minVersion: "TLSv1.2", headersTimeout: 10_000, requestTimeout: 0 }, (req, res) => {
+  const busy = () => !closed && inFlight > 0;
+  const handoffBusy = () => !closed && (openConnections > 0 || busy());
+  const handleRequest = (req, res) => {
     const auth = Buffer.from(typeof req.headers.authorization === "string" ? req.headers.authorization : "");
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected) || !isLoopbackAddress(req.socket.remoteAddress)
       || !req.headers.host || !isLoopbackHostHeader(req.headers.host) || Object.hasOwn(req.headers, "origin")) {
@@ -149,7 +142,16 @@ export async function startAntigravityGateway({ handle, models, protocol = "gena
       res.end('{"error":{"code":500,"message":"Antigravity gateway could not process the request"}}');
     };
     try { Promise.resolve(handle(req, res)).catch(fail); } catch { fail(); }
-  });
+  };
+  const createListener = () => {
+    const listener = createServerImpl({ ...credentials, minVersion: "TLSv1.2", headersTimeout: 10_000, requestTimeout: 0 }, handleRequest);
+    // An idle TLS connection may still be pooled by the client. Let it close before rebinding the port.
+    listener.on("connection", socket => {
+      openConnections += 1;
+      socket.once("close", () => { openConnections -= 1; });
+    });
+    return listener;
+  };
 
   let server = createListener();
   const close = () => {
@@ -181,14 +183,15 @@ export async function startAntigravityGateway({ handle, models, protocol = "gena
       protocol,
       owns: req => !closed && !suspended && requests.has(req),
       active: () => !closed && !suspended,
-      busy: () => !closed && inFlight > 0,
+      busy,
+      handoffBusy,
       observation: () => closed ? null : seen,
       observe(scope) {
         if (!closed && (!seen || scope === "inference" && seen.scope !== "inference")) seen = { scope, at: new Date().toISOString() };
       },
       exportHandoff() {
         if (closed) return null;
-        if (inFlight > 0) throw new Error("antigravity_gateway_active");
+        if (handoffBusy()) throw new Error("antigravity_gateway_active");
         return {
           version: 1,
           port: activePort,
@@ -203,7 +206,7 @@ export async function startAntigravityGateway({ handle, models, protocol = "gena
       },
       async suspend() {
         if (closed || suspended) return;
-        if (inFlight > 0) throw new Error("antigravity_gateway_active");
+        if (handoffBusy()) throw new Error("antigravity_gateway_active");
         suspended = true;
         directoryOwned = false;
         await closeLoopbackListener(server);

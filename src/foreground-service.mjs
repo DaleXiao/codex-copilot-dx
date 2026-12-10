@@ -429,9 +429,9 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         exportState: () => ({ ...activeServer.ccdxExportState(), providers: providerRuntime.exportPrivateState() }),
         importState: async state => { await activeServer.ccdxImportState(state);providerRuntime.importPrivateState(state.providers); },
         release: async () => {
+          await activeServer.ccdxReleaseGateway?.();
           terminalConsole.pause();await flushUsageWrites();await LOGGING.cleanup();
           LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } });LOGGING.setTerminalSink(() => {});
-          await activeServer.ccdxReleaseGateway?.();
           await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });await earlyIntegration.pauseForUpdate();
         },
         resume: async () => {

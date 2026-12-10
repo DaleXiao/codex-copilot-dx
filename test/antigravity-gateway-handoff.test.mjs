@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
@@ -10,7 +11,7 @@ import { createApplicationControl } from "../src/application-control.mjs";
 import { startAdapter } from "../src/adapter.mjs";
 import { switchServiceVersion } from "../src/service-supervisor.mjs";
 
-function requestGateway({ url, apiKey, ca, method = "GET", reqPath = "/v1beta/models" }) {
+function requestGateway({ url, apiKey, ca, agent = false, method = "GET", reqPath = "/v1beta/models" }) {
   const parsed = new URL(url);
   return new Promise((resolve, reject) => {
     const req = https.request({
@@ -19,22 +20,39 @@ function requestGateway({ url, apiKey, ca, method = "GET", reqPath = "/v1beta/mo
       path: reqPath,
       method,
       ca,
+      agent,
       headers: { Authorization: `Bearer ${apiKey}` },
     }, res => {
       const chunks = [];
       res.on("data", chunk => chunks.push(chunk));
-      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8"), reused: req.reusedSocket }));
     });
     req.on("error", reject);
     req.end();
   });
 }
 
-test("startAntigravityGateway hands off exact port, TLS cert, Bearer token, and CA file ownership across listeners", async t => {
+function observeGatewayConnection() {
+  let closed;
+  return {
+    createServerImpl(options, handle) {
+      const server = https.createServer(options, handle);
+      server.once("connection", socket => { closed = new Promise(resolve => socket.once("close", resolve)); });
+      return server;
+    },
+    get closed() { return closed; },
+  };
+}
+
+test("gateway defers handoff until the pooled connection closes, then preserves the endpoint and CA ownership", async t => {
   let owner = "old";
+  const connection = observeGatewayConnection();
+  const agent = new https.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
   const oldGateway = await startAntigravityGateway({
     protocol: "genai",
     models: ["ccdx-copilot-gpt-5.4-high"],
+    createServerImpl: connection.createServerImpl,
     handle(req, res) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ owner, url: req.url }));
@@ -47,15 +65,31 @@ test("startAntigravityGateway hands off exact port, TLS cert, Bearer token, and 
   const caPath = oldGateway.environment.AGY_LLM_GATEWAY_CA_CERT;
   const ca = fs.readFileSync(caPath, "utf8");
 
-  const first = await requestGateway({ url, apiKey, ca });
-  assert.equal(first.status, 200);
-  assert.equal(JSON.parse(first.body).owner, "old");
-
   oldGateway.observe("inference");
   const handoff = oldGateway.exportHandoff();
   validateAntigravityGatewayHandoff(handoff);
   assert.equal(handoff.observation.scope, "inference");
 
+  const firstFree = once(agent, "free");
+  const first = await requestGateway({ url, apiKey, ca, agent });
+  assert.equal(first.status, 200);
+  assert.equal(JSON.parse(first.body).owner, "old");
+  await firstFree;
+  assert.equal(oldGateway.busy(), false, "an idle connection does not count as an active request");
+  assert.equal(oldGateway.handoffBusy(), true, "an idle Keep-Alive connection still belongs to the old gateway");
+  assert.throws(() => oldGateway.exportHandoff(), { message: "antigravity_gateway_active" });
+  await assert.rejects(() => oldGateway.suspend(), { message: "antigravity_gateway_active" });
+
+  const secondFree = once(agent, "free");
+  const reused = await requestGateway({ url, apiKey, ca, agent });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.status, 200);
+  assert.equal(JSON.parse(reused.body).owner, "old");
+  await secondFree;
+
+  agent.destroy();
+  await connection.closed;
+  assert.equal(oldGateway.handoffBusy(), false);
   await oldGateway.suspend();
   assert.equal(oldGateway.active(), false);
   assert.equal(fs.existsSync(caPath), true, "suspend must preserve loopback.pem for new worker");
@@ -79,9 +113,9 @@ test("startAntigravityGateway hands off exact port, TLS cert, Bearer token, and 
   oldGateway.close();
   assert.equal(fs.existsSync(caPath), true, "closing retired worker after commit must not delete loopback.pem");
 
-  const second = await requestGateway({ url, apiKey, ca });
-  assert.equal(second.status, 200);
-  assert.equal(JSON.parse(second.body).owner, "new");
+  const after = await requestGateway({ url, apiKey, ca });
+  assert.equal(after.status, 200);
+  assert.equal(JSON.parse(after.body).owner, "new");
 
   newGateway.close();
   assert.equal(fs.existsSync(caPath), false, "closing committed owner removes loopback.pem");
@@ -124,8 +158,10 @@ test("in-flight gateway request marks gateway busy and blocks exportHandoff/susp
   let releaseResponse;
   let requestArrived;
   const arrived = new Promise(resolve => { requestArrived = resolve; });
+  const connection = observeGatewayConnection();
   const gateway = await startAntigravityGateway({
     protocol: "genai",
+    createServerImpl: connection.createServerImpl,
     handle(_req, res) {
       requestArrived();
       releaseResponse = () => { res.writeHead(200); res.end("done"); };
@@ -146,7 +182,7 @@ test("in-flight gateway request marks gateway busy and blocks exportHandoff/susp
   releaseResponse();
   const reply = await pendingReq;
   assert.equal(reply.status, 200);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await connection.closed;
   assert.equal(gateway.busy(), false);
 });
 

@@ -5,5 +5,6 @@
 - Improve Antigravity continuation storage under pressure while retaining existing recoverable history.
 - Detect stale Codex image launchers and improve the repair and diagnostic output.
 - Avoid premature background refreshes for short-lived Copilot tokens.
+- Manage an opt-in macOS background service with `ccdx service`. Supervised updates wait for Antigravity gateway connections to close before handing off its endpoint.
 
-Unverified: Windows hardware and live Antigravity continuation.
+Unverified: Windows hardware, live Antigravity continuation, and LaunchAgent management on an installed service.

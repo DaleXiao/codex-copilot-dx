@@ -595,7 +595,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   function commitGateway(){
     gateway?.commitOwnership?.();
   }
-  return {handle,snapshot,action,busy:()=>handler.busy()||gateway?.busy?.()===true,gatewayBusy:()=>gateway?.busy?.()===true||handler.busy(),
+  return {handle,snapshot,action,busy:()=>handler.busy()||gateway?.busy?.()===true,
+    gatewayBusy:()=>gateway?.handoffBusy?.()===true||handler.busy(),
     exportGatewayState,importGatewayState,releaseGateway,resumeGateway,promoteGateway,commitGateway,
     close(){stagedGateway=null;gateway?.close();continuationStore.close();web?.close()}};
 }

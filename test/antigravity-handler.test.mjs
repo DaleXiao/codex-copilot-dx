@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {createAntigravityHandler,restoreChatGatewayFrame} from "../src/antigravity-handler.mjs";
+import {deliverCopilotJsonReply} from "../src/antigravity-copilot-stream.mjs";
 import {createAntigravityContinuationStore} from "../src/antigravity-continuation-store.mjs";
 import {antigravityCopilotModels,mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {summarizeUsage} from "../src/usage-store.mjs";
@@ -3332,4 +3333,67 @@ test("Chat gateway compaction on toolless conversation binds checkpoint alias an
   }, { gateway }).done;
   assert.equal(resumed.status, 200, resumed.text);
   assert.equal(JSON.parse(resumed.text).choices[0].message.content, "migrated ok");
+});
+
+test("deliverCopilotJsonReply persists pending checkpoint once for compacting chatGateway replies and handler.busy tracks in-flight requests", async () => {
+  for (const chatGateway of [true, false]) {
+    let pendingSaves = 0, chatSaves = 0;
+    const chunks = [];
+    const res = {
+      writeHead() {},
+      end(value) { chunks.push(String(value)); },
+    };
+    const upstream = Response.json({
+      id: "chat-1",
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "<summary>ok</summary>" } }],
+    });
+    await deliverCopilotJsonReply({
+      res,
+      state: { session: { count: 0, restoreValue: value => structuredClone(value) } },
+      upstream,
+      converted: { originalNames: new Map() },
+      target: { id: alias, model: "gemini-4-carbon" },
+      gateway: {},
+      chatGateway,
+      compacting: true,
+      handoff: null,
+      reconnectKey: null,
+      continued: false,
+      scope: null,
+      checkpoint: { pending: true },
+      abort: new AbortController(),
+      opaqueReasoning: { remember() {} },
+      generationReply: value => ({ response: value }),
+      captureUsage() {},
+      finishContinuation: () => null,
+      savePendingCheckpoint: () => { pendingSaves++; return "<!--ccdx-pending-->"; },
+      saveChatCheckpoint: () => { chatSaves++; return "<!--ccdx-chat-->"; },
+      confirmBinding: async () => {},
+      recordTerminal() {},
+    });
+    assert.equal(pendingSaves, 1);
+    assert.equal(chatSaves, chatGateway ? 1 : 0);
+    const bodyText = chunks.join("");
+    assert.match(bodyText, /<!--ccdx-pending-->/);
+    if (chatGateway) assert.match(bodyText, /<!--ccdx-chat-->/);
+  }
+
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { handler } = fixture({
+    client: {
+      async chatCompletions(_value, options) {
+        options.onUpstreamStart();
+        entered.resolve();
+        await release.promise;
+        return sse("done");
+      },
+    },
+  });
+  assert.equal(handler.busy(), false);
+  const pending = invoke(handler, body()).done;
+  await entered.promise;
+  assert.equal(handler.busy(), true);
+  release.resolve();
+  assert.equal((await pending).status, 200);
+  assert.equal(handler.busy(), false);
 });

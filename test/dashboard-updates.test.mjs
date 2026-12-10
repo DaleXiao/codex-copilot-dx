@@ -94,3 +94,16 @@ test("fallback installation commands validate versions and preserve shell/npm se
     assert.equal(result.status, 0, result.stderr);
   }
 });
+
+test("non-OK release lookup preserves rate_limited status even if body.cancel rejects", async () => {
+  const check = createDashboardUpdateStatus({
+    currentVersion: "1.2.3",
+    fetchFactory: async () => async () => ({
+      ok: false,
+      status: 429,
+      body: { cancel: async () => { throw new Error("cancel failed"); } },
+    }),
+  });
+  const result = await check();
+  assert.equal(result.status, "rate_limited");
+});

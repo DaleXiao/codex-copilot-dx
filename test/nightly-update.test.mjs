@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
+import { eligiblePatch, lookupNightlyRelease, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -517,4 +517,17 @@ test('deferred nightly attempt resets attempted_day so the same window can retry
   for (let i = 0; i < 10; i++) { clock = new Date(+clock + 60000); await scheduler.tick(); }
   assert.equal(checks, 2); assert.equal(applied, 1); assert.equal(phases.at(-1), 'updated');
   await scheduler.close();
+});
+
+test('lookupNightlyRelease preserves release_unavailable when cancelling a non-OK body rejects', async () => {
+  let cancelled = 0;
+  await assert.rejects(
+    lookupNightlyRelease(async () => ({
+      ok: false,
+      status: 503,
+      body: { cancel: async () => { cancelled++; throw new Error('cancel boom'); } },
+    })),
+    { message: 'release_unavailable' },
+  );
+  assert.equal(cancelled, 1);
 });

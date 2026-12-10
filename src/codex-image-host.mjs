@@ -97,7 +97,7 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
       const response = await fetchImpl(baseUrl.replace(/\/v1$/, "/_ccdx/ui/settings"), {
         headers: { "X-CCDX-Dashboard": "1" }, signal: AbortSignal.timeout(1000),
       });
-      if (!response.ok) return false;
+      if (!response.ok) { await response.body?.cancel?.().catch(() => {}); return false; }
       const settings = await boundedJson(response);return settings.features?.image?.enabled === true;
     } catch { return false; }
   });

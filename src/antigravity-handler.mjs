@@ -1274,6 +1274,7 @@ export function createAntigravityHandler({
     reconnect.replaceLaunch(previous, next);
   };
   handler.continuation = continuation;
+  handler.busy = () => active > 0;
   handler.snapshot = config => {
     const queue = acquireControl.diagnostics();
     return {

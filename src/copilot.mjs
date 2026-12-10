@@ -241,16 +241,15 @@ export function getVSCodeVersion() {
 // Refresh the VS Code version asynchronously; keep the fallback on failure.
 export async function refreshVSCodeVersion() {
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
     const resp = await fetch(
       "https://update.code.visualstudio.com/api/update/darwin-arm64/stable/latest",
-      { signal: ctrl.signal },
+      { signal: AbortSignal.timeout(5000) },
     );
-    clearTimeout(timer);
     if (resp.ok) {
       cachedVersion = parseVSCodeVersion(await resp.json());
       debugLog(`VS Code version: ${cachedVersion}`);
+    } else {
+      await resp.body?.cancel?.().catch(() => {});
     }
   } catch {
     // Keep the fallback quietly.

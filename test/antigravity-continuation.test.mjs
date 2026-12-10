@@ -959,3 +959,19 @@ test("parallel tool interruption with multi-message trailing user input keeps pa
   // The abandoned original 2-call group can still identify the conversation in scopeForChat.
   assert.equal(continuation.scopeForChat(owner, model, [calls], { acceptCopilotModel: true }), scope);
 });
+
+test("continuation store avoids per-call existsSync checks after opening the database", t => {
+  const { open, options } = fixture(t);
+  const store = open();
+  assert.deepEqual(store.linkedCredentials("owner"), []);
+  assert.deepEqual(store.referencedModels(), []);
+  assert.deepEqual(store.recoveryRows("owner"), []);
+  assert.equal(fs.existsSync(path.join(options.home, ".config", "codex-copilot-dx", "antigravity-continuation.sqlite")), false);
+
+  store.conversation("owner", "ccdx-copilot-gemini-4-carbon-high", ["chat:open-once"]);
+  const spy = t.mock.method(fs, "existsSync");
+  assert.deepEqual(store.linkedCredentials("owner"), []);
+  assert.deepEqual(store.referencedModels(), []);
+  assert.deepEqual(store.recoveryRows("owner"), []);
+  assert.equal(spy.mock.callCount(), 0);
+});

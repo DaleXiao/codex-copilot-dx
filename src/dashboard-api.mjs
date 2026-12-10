@@ -392,8 +392,9 @@ export async function handleDashboardApi(req, res, pathname, {
     let selection;
     try { selection = createUsageQuery({ provider, model: query.get("model") || "", purpose: query.get("purpose") || "", days: query.get("days") || "all", from: query.get("from") || "", to: query.get("to") || "", timeZone: query.get("time_zone") || "UTC" }); }
     catch (error) { sendJson(res, 400, { error: error.message });return; }
+    const wantAnalytics = query.get("analytics") === "1";
     let analytics = null;
-    if (query.get("analytics") === "1") {
+    if (wantAnalytics && usageSummaryFn) {
       try {
         const timeZone = query.get("time_zone") || "UTC";
         if (timeZone.length > 100) throw new Error("Invalid time zone");
@@ -411,14 +412,14 @@ export async function handleDashboardApi(req, res, pathname, {
         if (observedModels.size < 100) observedModels.add(provider ? record.model || "unknown" : `${usageProvider(record)} / ${record.model || "unknown"}`);
         return selection.matches(record);
       };
-      const analysis = (analytics || filtered) && !usageSummaryFn
+      const analysis = (wantAnalytics || filtered) && !usageSummaryFn
         ? await analyzeUsageLogs(undefined, { provider, model: selection.filters.model, purpose: selection.filters.purpose,
           from: selection.filters.from, to: selection.filters.to, timeZone: selection.filters.time_zone, signal: abort.signal }) : null;
       const summary = analysis?.summary || await (usageSummaryFn || (options => summarizeUsageLogs(undefined, { ...options, signal: abort.signal })))({ provider,
         ...(filtered ? { recordFilter } : {}), ...(analytics ? { onRecord: analytics.record } : {}) });
       const availableModels = analysis?.analytics.models || (observedModels.size ? [...observedModels].sort() : Object.keys(provider ? summary.byModel : summary.bySourceModel || summary.byModel).sort().slice(0, 100));
       if (!abort.signal.aborted) sendJson(res, 200, { source: "local_usage_log", provider: provider || "all", providers: summary.providers, filters: selection.filters, available_models: availableModels,
-        ...usageTable(summary), storage: { ...usageLoggingStats(), archive_read_failures: summary.archive_read_failures || 0 }, ...(analytics ? { analytics: analysis?.analytics || analytics.snapshot() } : {}) });
+        ...usageTable(summary), storage: { ...usageLoggingStats(), archive_read_failures: summary.archive_read_failures || 0 }, ...(wantAnalytics ? { analytics: analysis?.analytics || analytics.snapshot() } : {}) });
     } catch {
       if (!abort.signal.aborted) sendJson(res, 500, { error: "Could not read local usage summary" });
     } finally { abort.cleanup(); }

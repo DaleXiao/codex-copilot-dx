@@ -29,6 +29,7 @@ const OVERSIZE_IMAGE_PROFILES = [
 const IMAGE_ENCODER_CONFIG = "webp:v1:effort=4:autorotate=1:fit=inside:without_enlargement=1";
 const imageResultCache = createBoundedResultCache({ maxBytes: IMG_CACHE_MAX_BYTES });
 let sharpImport = null;
+let sharpImporter = () => import("sharp");
 
 function positiveInt(value, fallback, max = Number.MAX_SAFE_INTEGER) {
   const n = Number.parseInt(value, 10);
@@ -165,14 +166,21 @@ export function clearImageOptimizationCache() {
   return removed;
 }
 
-export function resetImageOptimizationCacheForTests() {
+export function resetImageOptimizationCacheForTests({ sharpImporter: nextImporter } = {}) {
   imageResultCache.clear();
+  sharpImport = null;
+  sharpImporter = typeof nextImporter === "function" ? nextImporter : () => import("sharp");
 }
 
 async function sharp() {
-  sharpImport ||= import("sharp");
-  const mod = await sharpImport;
-  return mod.default || mod;
+  const pending = (sharpImport ||= Promise.resolve().then(() => sharpImporter()));
+  try {
+    const mod = await pending;
+    return mod.default || mod;
+  } catch (error) {
+    if (sharpImport === pending) sharpImport = null;
+    throw error;
+  }
 }
 
 function imageDigest(value, encoding) {

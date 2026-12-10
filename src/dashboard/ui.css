@@ -144,7 +144,6 @@ th, td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--border); white-
 th:last-child, td:last-child { padding-right: 0; }
 tbody tr:last-child td { border-bottom: 0; }
 td { color: var(--table-text); }
-.usage-table th:not(:first-child), .usage-table td:not(:first-child) { text-align: right; }
 .usage-table tr.total-row td { color: var(--accent); font-weight: 700; }
 .lower { margin-top: 11px; padding: 18px; }
 .lower ol { list-style: none; margin: 16px 0 0; padding: 0; }
@@ -925,11 +924,27 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .column-table { table-layout: fixed; }
 .column-table th[data-width="compact"] { width:min(14ch, 16%); }
 .column-table th[data-width="balanced"] { width:min(22ch, 22%); }
-.usage-table td:nth-child(n+2),
-#source-requests-body td:nth-child(n+3), #provider-requests td:nth-child(n+3) {
+/* Numeric columns share the same edge for the heading and the values. */
+.usage-table > :is(thead,tbody) > tr > :is(th,td):nth-child(n+2):not([colspan]),
+table:has(> :is(#source-requests-body,#provider-requests)) > :is(thead,tbody) > tr > :is(th,td):nth-child(n+3):not([colspan]),
+table:has(> #failure-history-body) > :is(thead,tbody) > tr > :is(th,td):nth-child(4):not([colspan]),
+table:has(> :is(#context-compactions,#provider-auth)) > :is(thead,tbody) > tr > :is(th,td):last-child:not([colspan]),
+#connection-sync-result table > :is(thead,tbody) > tr > :is(th,td):nth-child(n+2):nth-child(-n+4):not([colspan]) {
   font-variant-numeric:tabular-nums; text-align:right;
 }
-.usage-table th:nth-child(n+2) { text-align:right; }
+table:has(> #source-requests-body) { min-width: 660px; }
+:lang(en) table:has(> #source-requests-body) { min-width: 720px; }
+table:has(> #provider-requests) { min-width: 425px; }
+@media (min-width:651px) {
+  .binding-table > :is(thead,tbody) > tr > :is(th,td):nth-child(3):not([colspan]) {
+    font-variant-numeric:tabular-nums; text-align:right;
+  }
+}
+@container (width > 745px) {
+  .connection-model-table > :is(thead,tbody) > tr > :is(th,td):nth-child(3):not([colspan]) {
+    font-variant-numeric:tabular-nums; text-align:right;
+  }
+}
 @media (max-width:700px) {
   .column-table th[data-width="compact"] { width:min(12ch, 19%); }
   .column-table th[data-width="balanced"] { width:min(18ch, 23%); }

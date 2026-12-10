@@ -9,6 +9,7 @@ import { chatUsageForResponses } from "./usage-normalization.mjs";
 import { isGeminiModelId } from "./models.mjs";
 import {
   abortErrorStatusCode,
+  httpError,
   isAbortLikeError,
   MAX_UPSTREAM_ERROR_BODY_BYTES,
   readBoundedResponseText,
@@ -354,6 +355,19 @@ function disallowedUpstreamTool() {
   return invalidUpstreamStream("Upstream did not honor the allowed tools", "upstream_tool_not_allowed");
 }
 
+export function invalidChatResponsesResponse(message) {
+  const error = httpError(message, 502);
+  error.code = "ccdx_invalid_responses_response";
+  error.jsonBody = {
+    error: {
+      message,
+      type: "upstream_error",
+      code: error.code,
+    },
+  };
+  return error;
+}
+
 export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {}) {
   const id = `resp_${uid()}`, choice = chatResp.choices?.[0], msg = choice?.message, output = [];
   const terminal = chatTerminal(choice?.finish_reason);
@@ -369,9 +383,18 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
     output.push(thought ? { type: "reasoning", id: chatReasoningId(), summary: [{ type: "summary_text", text }] }
       : { type: "message", id: `msg_${uid()}`, role: "assistant", status: terminal.status, content: [{ type: "output_text", text }] });
   }
-  if (msg?.tool_calls) for (const tc of msg.tool_calls) output.push(toolAdapter
-    ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name: tc.function?.name, arguments: tc.function?.arguments }, terminal.status)
-    : { type: "function_call", id: tc.id, call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments, status: terminal.status });
+  if (msg?.tool_calls != null && !Array.isArray(msg.tool_calls))
+    throw invalidChatResponsesResponse("Upstream Chat returned invalid tool calls");
+  for (const tc of msg?.tool_calls || []) {
+    if (typeof tc?.id !== "string" || !tc.id || typeof tc.function?.name !== "string"
+      || !tc.function.name || typeof tc.function.arguments !== "string") {
+      throw invalidChatResponsesResponse("Upstream Chat returned an invalid tool call");
+    }
+    const { name, arguments: args } = tc.function;
+    output.push(toolAdapter
+      ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name, arguments: args }, terminal.status)
+      : { type: "function_call", id: tc.id, call_id: tc.id, name, arguments: args, status: terminal.status });
+  }
   return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 

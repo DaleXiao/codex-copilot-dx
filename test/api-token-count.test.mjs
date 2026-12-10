@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApiTokenCounter } from '../src/providers/api-token-count.mjs';
 import { createApiProvider } from '../src/providers/api.mjs';
+import { trackSourceResponse } from '../src/source-response.mjs';
 
 test('Messages counting and generation send the same reasoning and tool controls', async () => {
  const sent=[],provider=createApiProvider({env:{},secrets:{get:async()=> 'synthetic-key'},config:{id:'api_wire',name:'Wire',base_url:'https://example.test/v1',endpoints:{messages:'https://example.test/v1/messages'},auth_header:'bearer',secret_ref:'a'.repeat(32),models:[{id:'wire-model',protocols:['messages']}]},
@@ -133,4 +134,36 @@ test('count responses strip stale content-encoding and content-length headers af
  assert.equal(response.headers.get('content-encoding'),null);
  assert.equal(response.headers.get('content-length'),null);
  assert.deepEqual(await response.json(),{input_tokens:7});
+});
+
+test('count 404 and post-response abort release source lease via cancelSourceResponse even if cancel rejects', async () => {
+ const releases = [];
+ const makeResponse = status => {
+  const body = new ReadableStream({
+   pull() {},
+   cancel() { return Promise.reject(new Error('cancel boom')); },
+  });
+  const response = new Response(body, { status });
+  trackSourceResponse(response, {
+   released: false,
+   release(ok) { this.released = true; releases.push(ok); },
+   observe() {},
+  });
+  return response;
+ };
+ const counter404 = createApiTokenCounter({ request: async () => makeResponse(404) });
+ const reply404 = await counter404.count(body);
+ assert.equal(reply404.status, 404);
+ assert.equal(releases.length, 1);
+
+ const controller = new AbortController();
+ const counterAbort = createApiTokenCounter({
+  request: async () => {
+   const response = makeResponse(200);
+   controller.abort(new DOMException('client gone', 'AbortError'));
+   return response;
+  },
+ });
+ await assert.rejects(counterAbort.count(body, { signal: controller.signal }), { name: 'AbortError' });
+ assert.equal(releases.length, 2);
 });

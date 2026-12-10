@@ -579,7 +579,7 @@ export function createAdapterHandler(options = {}) {
   handler.busy = () => {
     let antigravityBusy = false;
     if (antigravity) {
-      try { antigravityBusy = (antigravity.snapshot().activity.active || 0) > 0; }
+      try { antigravityBusy = typeof antigravity.busy === "function" ? antigravity.busy() : (antigravity.snapshot().activity.active || 0) > 0; }
       catch { antigravityBusy = true; }
     }
     const routes = requestMetrics.snapshot().by_route;

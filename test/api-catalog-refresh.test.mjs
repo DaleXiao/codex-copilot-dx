@@ -70,3 +70,26 @@ test('catalog Retry-After is honored even on explicit refresh; source revisions 
  await assert.rejects(refresh.refresh('api'));now+=60001;await assert.rejects(refresh.refresh('api',true));assert.equal(calls,1);
  version='two';refresh.invalidate();await assert.rejects(refresh.refresh('api',true));assert.equal(calls,2);await refresh.close();
 });
+
+test("discover releases source admission and preserves catalog HTTP error when non-OK body cancel rejects", async () => {
+  const scheduler = createSourceAdmission({ initialLimit: 1, maxQueued: 0 });
+  let cancelled = 0;
+  const source = admittedSource(createApiProvider({
+    config: { id: "api_cancel_err", name: "Fixture", base_url: "https://fixture.test/v1",
+      endpoints: { responses: "https://fixture.test/v1/responses" }, models: [{ id: "m", protocols: ["responses"] }], secret_ref: "a".repeat(32) },
+    env: {}, secrets: { get: async () => "synthetic-key" },
+    networkFactory: async () => ({ close() {}, async fetch() {
+      const body = new ReadableStream({
+        pull() {},
+        cancel() { cancelled++; return Promise.reject(new Error("stream cancel boom")); },
+      });
+      return new Response(body, { status: 429, headers: { "Retry-After": "90" } });
+    } }),
+  }), scheduler);
+  try {
+    await assert.rejects(source.discover(), error =>
+      error.code === "ccdx_api_catalog_http_429" && error.retryAfterMs === 90000);
+    assert.equal(cancelled, 1);
+    assert.ok(scheduler.snapshot().every(row => row.in_flight === 0));
+  } finally { source.close(); scheduler.close(); }
+});

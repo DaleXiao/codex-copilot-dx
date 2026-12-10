@@ -618,3 +618,24 @@ test("Claude gateway restores masked tokens inside tool_use input kept keys via 
   await response.json();
   assert.equal(usedRestoreToolValue, 1);
 });
+
+test("Claude gateway ignores trailing malformed bytes after message_stop without emitting error", async t => {
+  const g = await gateway(t, async () => new Response([
+    `data: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}`,
+    "",
+    `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "ok" } })}`,
+    "",
+    `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } })}`,
+    "",
+    `data: ${JSON.stringify({ type: "message_stop" })}`,
+    "",
+    "data: {trailing-unterminated",
+  ].join("\n"), { headers: { "Content-Type": "text/event-stream" } }));
+  const response = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /"type":"message_stop"/);
+  assert.doesNotMatch(body, /event: error/);
+  assert.equal(g.server.snapshot().completed, 1);
+  assert.equal(g.server.snapshot().failed, 0);
+});

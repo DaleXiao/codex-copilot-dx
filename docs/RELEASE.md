@@ -1,11 +1,8 @@
-# CCDX 1.6.10
+# CCDX 1.6.11
 
-- Connect the F1 car’s front suspension to the chassis and wheel hubs throughout the pit-stop animation.
-- Preserve Responses history and privacy settings during compaction recovery, and return the upstream error when a reply has yet to start.
-- Improve Claude and provider cancellation, source switching, and tool schema handling.
-- Improve local masking for native image prompts and reduce repeated work when preparing protected requests.
-- Improve service update recovery, packaged runtime checks, and retained usage queries.
-- Reduce dashboard polling during live updates and stream F1 and robot media without keeping the files in service memory.
-- Keep Antigravity tool history validation and account ownership checks consistent across entry points.
+- Align numeric values with their headings across WebUI tables, including source counts, model context and failure history.
+- Improve Claude and Responses stream completion, error reporting and custom-source review settings.
+- Reduce idle work in privacy status, usage analytics and Antigravity continuation.
+- Improve proxy and provider cancellation and recover from transient image processing startup failures.
 
-Unverified: visual playback on Windows hardware and live upstream or native client replays.
+Unverified: native client playback on Windows hardware and live upstream replays.

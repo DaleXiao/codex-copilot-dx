@@ -2276,3 +2276,45 @@ test("gateway snapshot avoids hardcoded Google copy, refreshes stale last_operat
   assert.equal(flaggedWait?.interrupted, true);
   runtime.close();
 });
+
+test("antigravity runtime exposes lightweight busy() reflecting active requests", async t => {
+  const f = fixture(t, "stopped");
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const runtime = f.createRuntime({
+    ...f.options,
+    client: {
+      async chatCompletions(_body, options) {
+        options.onUpstreamStart();
+        entered.resolve();
+        await release.promise;
+        return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      },
+    },
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  assert.equal(runtime.busy(), false);
+
+  const req = Readable.from([Buffer.from(JSON.stringify({
+    model: "ccdx-copilot-gemini-4-carbon-high",
+    requestType: "agent",
+    request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+  }))]);
+  req.method = "POST";
+  req.url = "/antigravity/v1internal:streamGenerateContent?alt=sse";
+  req.headers = { host: "127.0.0.1:2026", "content-type": "application/json", authorization: "Bearer GOOGLE_FIXTURE" };
+  req.socket = { remoteAddress: "127.0.0.1" };
+  const res = {
+    destroyed: false, writableEnded: false, headersSent: false, statusCode: 200,
+    writeHead(status) { this.statusCode = status; this.headersSent = true; return this; },
+    flushHeaders() {},
+    write() { return true; },
+    end() { this.writableEnded = true; },
+    on() { return this; }, once() { return this; }, off() { return this; }, emit() { return false; },
+  };
+  const pending = runtime.handle(req, res);
+  await entered.promise;
+  assert.equal(runtime.busy(), true);
+  release.resolve();
+  await pending;
+  assert.equal(runtime.busy(), false);
+});

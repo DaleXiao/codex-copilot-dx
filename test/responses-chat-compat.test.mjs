@@ -187,3 +187,11 @@ test("Responses to Chat drops redundant empty user placeholders without removing
   assert.deepEqual(messages[2].content[0].cache_control, { type: "ephemeral" });
   assert.deepEqual(responsesToChat({ input: [input[1]] }).messages, [{ role: "user", content: "" }]);
 });
+
+test("chatToResponses rejects malformed tool calls without emitting a completed tool item", () => {
+  for (const call of [null, { id: "call_missing_fn" }, { id: "call_missing_args", function: { name: "lookup" } }]) {
+    assert.throws(() => chatToResponses({
+      choices: [{ finish_reason: "tool_calls", message: { tool_calls: [call] } }],
+    }, "gpt-4o"), { statusCode: 502, code: "ccdx_invalid_responses_response" });
+  }
+});

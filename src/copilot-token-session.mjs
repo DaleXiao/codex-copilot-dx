@@ -78,6 +78,7 @@ export function createCopilotTokenSession({
 
   let apiBase = defaultApiBase;
   let copilotToken = null;
+  let copilotTokenIssuedAt = 0;
   let copilotTokenExpiry = 0;
   let refreshFlight = null;
   let tokenSourceKey = null;
@@ -193,11 +194,13 @@ export function createCopilotTokenSession({
       error.transient = true;
       throw error;
     }
+    const issuedAt = nowFn();
     copilotToken = data.token;
     apiBase = nextApiBase;
+    copilotTokenIssuedAt = issuedAt;
     copilotTokenExpiry = typeof data.expires_at === "number"
       ? data.expires_at * 1000
-      : nowFn() + 25 * 60 * 1000;
+      : issuedAt + 25 * 60 * 1000;
     tokenSourceKey = sourceKey;
     githubFingerprint = fingerprint;
     if (normalizedIdentity) githubIdentity = normalizedIdentity;
@@ -358,8 +361,12 @@ export function createCopilotTokenSession({
     const now = nowFn();
     const allowCurrent = options.home === undefined || fixedHome !== undefined;
     if (canUseCached(sourceKey, now, allowCurrent) && now < copilotTokenExpiry - SYNC_REFRESH_LEAD_MS) {
-      if (proactiveRefreshLeadMs > SYNC_REFRESH_LEAD_MS
-        && now >= copilotTokenExpiry - proactiveRefreshLeadMs
+      const ttl = copilotTokenExpiry - copilotTokenIssuedAt;
+      const effectiveProactiveLeadMs = ttl > SYNC_REFRESH_LEAD_MS * 2
+        ? Math.min(proactiveRefreshLeadMs, Math.floor(ttl * 0.25))
+        : 0;
+      if (effectiveProactiveLeadMs > SYNC_REFRESH_LEAD_MS
+        && now >= copilotTokenExpiry - effectiveProactiveLeadMs
         && now >= proactiveRetryAt
         && !options.signal?.aborted) {
         if (refreshFlight?.controller.signal.aborted) refreshFlight = null;
@@ -419,6 +426,7 @@ export function createCopilotTokenSession({
     sessionEpoch += 1;
     refreshFlight?.controller.abort();
     copilotToken = null;
+    copilotTokenIssuedAt = 0;
     copilotTokenExpiry = 0;
     refreshFlight = null;
     tokenSourceKey = null;
@@ -433,7 +441,7 @@ export function createCopilotTokenSession({
     sessionEpoch += 1;
     refreshFlight?.controller.abort();
     refreshFlight = null;
-    copilotToken = null; copilotTokenExpiry = 0; refreshRetryAt = 0; proactiveRetryAt = 0;
+    copilotToken = null; copilotTokenIssuedAt = 0; copilotTokenExpiry = 0; refreshRetryAt = 0; proactiveRetryAt = 0;
     // Keep the account binding. Switching accounts still requires a restart.
   }
 

@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { githubTokenPath } from "../src/auth.mjs";
-import { cacheModelEndpoints, chatCompletions, computeInitiator, computeVision, buildHeaders, getCachedModelEndpoints, parseVSCodeVersion, FALLBACK_VSCODE_VERSION, responsesEndpointPath, optimizeImageDataUrl, optimizeImagesInBody, prepareResponsesPayload, summarizeReqBody, createTaskLimiter, parseImageConcurrency, parseUpstreamRetries, parseUpstreamRetryDelayMs, resetModelEndpointCacheForTests, runWithConcurrency, fetchCopilotUpstream, responses, listModels, getCopilotToken, resetCopilotTokenForTests } from "../src/copilot.mjs";
-import { fitImageDimensions, imageConstraintsForModel } from "../src/image-optimization.mjs";
+import { cacheModelEndpoints, chatCompletions, computeInitiator, computeVision, buildHeaders, getCachedModelEndpoints, parseVSCodeVersion, refreshVSCodeVersion, FALLBACK_VSCODE_VERSION, responsesEndpointPath, optimizeImageDataUrl, optimizeImagesInBody, prepareResponsesPayload, summarizeReqBody, createTaskLimiter, parseImageConcurrency, parseUpstreamRetries, parseUpstreamRetryDelayMs, resetModelEndpointCacheForTests, runWithConcurrency, fetchCopilotUpstream, responses, listModels, getCopilotToken, resetCopilotTokenForTests } from "../src/copilot.mjs";
+import { fitImageDimensions, imageConstraintsForModel, resetImageOptimizationCacheForTests } from "../src/image-optimization.mjs";
 import { canonicalInlineImageIdentity, readResponsesImagePart } from "../src/responses-content.mjs";
 
 function jsonResp(status, body) {
@@ -1520,4 +1520,47 @@ test("getCopilotToken: refuses a silent account switch after the GitHub token ch
     console.log = originalLog;
     resetCopilotTokenForTests();
   }
+});
+
+test("refreshVSCodeVersion uses AbortSignal.timeout and cancels non-OK bodies safely", async t => {
+  let cancelled = 0, receivedSignal = null;
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (_url, init) => {
+    receivedSignal = init?.signal;
+    return {
+      ok: false,
+      status: 503,
+      body: { cancel: async () => { cancelled++; throw new Error("cancel failed"); } },
+    };
+  };
+  const version = await refreshVSCodeVersion();
+  assert.equal(typeof version, "string");
+  assert.equal(cancelled, 1);
+  assert.ok(receivedSignal instanceof AbortSignal);
+});
+
+test("optimizeImageDataUrl clears cached sharp import after transient failure and succeeds on retry", async t => {
+  let attempts = 0;
+  resetImageOptimizationCacheForTests({
+    sharpImporter: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("transient sharp load error");
+      return { default: sharp };
+    },
+  });
+  t.after(() => resetImageOptimizationCacheForTests());
+
+  const png = await sharp({
+    create: { width: 64, height: 64, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
+  }).png().toBuffer();
+  const dataUrl = `data:image/png;base64,${png.toString("base64")}`;
+
+  const first = await optimizeImageDataUrl(dataUrl, { force: true, maxDim: 32 });
+  assert.equal(first, dataUrl);
+  assert.equal(attempts, 1);
+
+  const second = await optimizeImageDataUrl(dataUrl, { force: true, maxDim: 32 });
+  assert.equal(attempts, 2);
+  assert.ok(second.startsWith("data:image/webp;base64,"));
 });

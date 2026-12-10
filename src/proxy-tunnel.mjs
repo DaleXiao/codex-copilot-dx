@@ -161,9 +161,11 @@ export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs
       const secure = tls.connect({ ...options, socket, rejectUnauthorized: true });
       pending.add(secure);
       const timer = setTimeout(() => secure.destroy(Object.assign(new Error("Proxy target TLS timed out"), { code: "ETIMEDOUT", syscall: "connect" })), Math.max(1, deadline - Date.now()));
-      const fail = (error) => { clearTimeout(timer); pending.delete(secure); secure.off("secureConnect", done); callback(error); };
-      const done = () => { clearTimeout(timer); pending.delete(secure); secure.off("error", fail); callback(null, secure); };
-      secure.once("error", fail); secure.once("secureConnect", done); secure.resume();
+      const cleanup = () => { clearTimeout(timer); pending.delete(secure); secure.off("error", fail); secure.off("close", closedEarly); secure.off("secureConnect", done); };
+      const fail = (error) => { cleanup(); callback(error); };
+      const closedEarly = () => { cleanup(); callback(new Error("Proxy closed the TLS connection")); };
+      const done = () => { cleanup(); callback(null, secure); };
+      secure.once("error", fail); secure.once("close", closedEarly); secure.once("secureConnect", done); secure.resume();
     }, callback);
     return undefined;
   };

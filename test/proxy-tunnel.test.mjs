@@ -257,3 +257,17 @@ test("default proxy agent bounds idle sockets and immediately destroys peer-clos
   assert.equal((await request(noTimerAgent)).status, 200);
   assert.equal(connects, 4);
 });
+
+test("TLS handshake over CONNECT fails promptly if proxy closes the tunnel cleanly", { timeout: 5000 }, async t => {
+  const proxy = http.createServer();
+  proxy.on("connect", (_req, socket) => {
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    socket.end();
+  });
+  const port = await listening(t, proxy);
+  const agent = createProxyAgent(resolveNetworkRoute({ env: { HTTPS_PROXY: `http://127.0.0.1:${port}` } }), { timeoutMs: 3000 });
+  t.after(() => agent.destroy());
+  const started = Date.now();
+  await assert.rejects(request(agent), /closed|disconnected|socket|ECONNRESET|TLS/i);
+  assert.ok(Date.now() - started < 1500, "TLS handshake should not wait for full proxy timeout on EOF");
+});

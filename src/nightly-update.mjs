@@ -46,7 +46,7 @@ export async function lookupNightlyRelease(fetchImpl, { signal } = {}) {
     signal: AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(10000)]), redirect:'error',
     headers:{Accept:'application/vnd.github+json','User-Agent':'codex-copilot-dx'},
   });
-  if (!response.ok) { await response.body?.cancel();throw new Error('release_unavailable'); }
+  if (!response.ok) { await response.body?.cancel?.().catch(() => {});throw new Error('release_unavailable'); }
   const value = JSON.parse(await readBoundedResponseText(response,{maxBytes:128*1024,signal,label:'Release metadata'}));
   const version = stableVersion(value.tag_name);
   if (!version || value.draft !== false || value.prerelease !== false || !Number.isFinite(Date.parse(value.published_at))) throw new Error('release_invalid');

@@ -279,3 +279,24 @@ test("image host bridge bounds pending requests, idle threads, generated history
   while (responses.length === afterClose) await new Promise(resolve => setImmediate(resolve));
   assert.equal(responses.at(-1).result.success, false);
 });
+
+test("settings probe cancels non-OK response bodies cleanly before reporting image generation disabled", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-host-probe-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let cancelled = 0;
+  const bridge = createImageHostBridge({
+    baseUrl: "http://127.0.0.1:1/v1",
+    codexHome: path.join(root, "profile"),
+    sendToCodex() {},
+    fetchImpl: async () => ({
+      ok: false,
+      status: 500,
+      body: { cancel: async () => { cancelled++; throw new Error("cancel failed"); } },
+    }),
+  });
+  t.after(() => bridge.close());
+  await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+  const forwarded = await bridge.client({ id: 2, method: "thread/start", params: { cwd: root } });
+  assert.equal(forwarded.params.dynamicTools, undefined);
+  assert.equal(cancelled, 1);
+});

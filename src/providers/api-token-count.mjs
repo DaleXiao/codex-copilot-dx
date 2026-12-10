@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
 import { readBoundedResponseText } from "../http-transport.mjs";
+import { cancelSourceResponse } from "../source-response.mjs";
 
 // One API/key configuration owns these bounded observations and operations.
 // Unknown capabilities share their first real count, not another inference.
@@ -48,9 +49,9 @@ export function createApiTokenCounter({ request, now = Date.now }) {
                   try { item.errorHeaders?.(status); } catch {}
                 }
               } });
-            if (signal?.aborted) { await response.body?.cancel();throw signal.reason; }
+            if (signal?.aborted) { await cancelSourceResponse(response).catch(() => {});throw signal.reason; }
             if (response.status === 404) {
-              await response.body?.cancel();observe(scope, 404);const result = missed();
+              await cancelSourceResponse(response).catch(() => {});observe(scope, 404);const result = missed();
               return { identity: flight.identity, status: 404, headers: [...result.headers], text: await result.text() };
             }
             const text = await readBoundedResponseText(response, { maxBytes: 64 * 1024, label: "API token count", signal });

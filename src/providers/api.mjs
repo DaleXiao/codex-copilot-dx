@@ -309,7 +309,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       for (let page = 0; page < 25; page++) {
       const response = await request(url, undefined, { signal }, catalogProtocol);
       if (!response.ok) {
-        await response.body?.cancel();const error = accessError(`ccdx_api_catalog_http_${response.status}`, response.status === 401 || response.status === 403 ? response.status : 502);
+        await cancelSourceResponse(response).catch(() => {});const error = accessError(`ccdx_api_catalog_http_${response.status}`, response.status === 401 || response.status === 403 ? response.status : 502);
         const retry = response.headers.get("retry-after"), delay = /^\d{1,8}$/.test(retry || "") ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
         if (Number.isFinite(delay) && delay > 0) error.retryAfterMs = Math.min(delay, 86400000);throw error;
       }

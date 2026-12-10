@@ -11,6 +11,20 @@ import {
 test("one command grammar exposes grouped management and rejects removed entrypoints", () => {
   assert.equal(parseCliArgs([]).command, "start");
   assert.equal(parseCliArgs(["--no-browser"]).noBrowser, true);
+  assert.equal(parseCliArgs(["--daemon"]).command, "start");
+  assert.equal(parseCliArgs(["--daemon"]).daemon, true);
+  assert.equal(parseCliArgs(["start", "--daemon", "--no-browser"]).daemon, true);
+  assert.equal(parseCliArgs(["service"]).command, "help");
+  assert.equal(parseCliArgs(["service"]).helpTopic, "service");
+  for (const action of ["install", "uninstall", "start", "stop", "status"]) {
+    const parsed = parseCliArgs(["service", action, "--format", "json"]);
+    assert.equal(parsed.command, "service");
+    assert.equal(parsed.action, action);
+    assert.equal(parsed.outputFormat, "json");
+  }
+  assert.match(cliHelp("ccdx", "service"), /LaunchAgent/);
+  assert.match(cliHelp(), /--daemon/);
+  assert.match(cliHelp(), /service\s+Manage background LaunchAgent/);
   assert.equal(parseCliArgs(["--version"]).command, "version");
   assert.equal(parseCliArgs(["status"]).group, "status");
   assert.equal(parseCliArgs(["usage", "--format", "table"]).flags.format, "table");

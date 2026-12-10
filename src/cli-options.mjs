@@ -6,7 +6,7 @@ export function parseCliArgs(input = []) {
   let args = [...input];
   if (
     !args.length ||
-    (args[0].startsWith("--") && ["--no-browser", "--verbose", "--show-request-id"].includes(args[0]))
+    (args[0].startsWith("--") && ["--no-browser", "--verbose", "--show-request-id", "--daemon"].includes(args[0]))
   )
     args.unshift("start");
   if (["--version", "-v"].includes(args[0])) args[0] = "version";
@@ -20,7 +20,7 @@ export function parseCliArgs(input = []) {
       throw new Error(`Unknown help topic: ${help.join(" ")}`);
     return base({ command: "help", helpTopic: help.join(" ") });
   }
-  if (["app", "config", "source", "compact"].includes(args[0]) && args.length === 1)
+  if (["app", "config", "source", "compact", "service"].includes(args[0]) && args.length === 1)
     return base({ command: "help", helpTopic: args[0] });
   const parsed = parseManagedCommand(args);
   return base(parsed.dispatch || parsed);

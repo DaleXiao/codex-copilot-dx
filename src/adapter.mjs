@@ -639,12 +639,29 @@ export function createAdapterHandler(options = {}) {
     const activeRequests = ACTIVE_MODEL_ROUTES.some(route => (routes[route]?.active || 0) > 0);
     return optionalRoutes.busy() || options.providerRuntime?.busy?.() === true || nativeImages.stats().active > 0 || activeRequests || antigravityBusy;
   };
-  handler.exportState = () => ({ version: 1, history: exportResponseHistory(), optional: optionalRoutes.exportState() });
+  handler.exportState = () => {
+    const antigravityGateway = antigravity?.exportGatewayState?.() || null;
+    return {
+      version: 1,
+      history: exportResponseHistory(),
+      optional: optionalRoutes.exportState(),
+      ...(antigravityGateway ? { antigravityGateway } : {}),
+    };
+  };
   handler.importState = async state => {
     if (state?.version !== 1) throw new Error("Unsupported service-state version");
     importResponseHistory(state.history);
     await optionalRoutes.importState(state.optional);
+    if (state.antigravityGateway) {
+      const runtime = await geminiRuntime();
+      runtime.importGatewayState(state.antigravityGateway);
+    }
   };
+  handler.gatewayBusy = () => antigravity?.gatewayBusy?.() === true;
+  handler.releaseGateway = async () => { await antigravity?.releaseGateway?.(); };
+  handler.resumeGateway = async () => { await antigravity?.resumeGateway?.(); };
+  handler.promoteGateway = async () => { await antigravity?.promoteGateway?.(); };
+  handler.commitGateway = () => { antigravity?.commitGateway?.(); };
   handler.cleanup = () => {
     disposed = true;
     activityEvents.close();
@@ -677,6 +694,11 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   server.ccdxBusy = handler.busy;
   server.ccdxExportState = handler.exportState;
   server.ccdxImportState = handler.importState;
+  server.ccdxGatewayBusy = handler.gatewayBusy;
+  server.ccdxReleaseGateway = handler.releaseGateway;
+  server.ccdxResumeGateway = handler.resumeGateway;
+  server.ccdxPromoteGateway = handler.promoteGateway;
+  server.ccdxCommitGateway = handler.commitGateway;
   if (handoffState) await handler.importState(handoffState);
   const cleanupTerminalActivity = () => {
     if (ownsTerminalActivity) terminalActivity?.cleanup?.();

@@ -182,6 +182,27 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
       try { signalProcess(launch.pid, 0);return true; }
       catch (error) { return error?.code !== "ESRCH"; }
     },
+    exportAntigravityLaunch() {
+      const launch = antigravityLaunch;
+      if (!launch?.gateway) return null;
+      return {
+        app: typeof launch.app === "string" ? launch.app : null,
+        mode: typeof launch.mode === "string" ? launch.mode : null,
+        pid: Number.isSafeInteger(launch.pid) && launch.pid > 0 ? launch.pid : null,
+      };
+    },
+    restoreAntigravityLaunch(launch) {
+      if (!launch?.gateway) return;
+      antigravityLaunch = {
+        app: typeof launch.app === "string" ? launch.app : null,
+        mode: typeof launch.mode === "string" ? launch.mode : null,
+        pid: Number.isSafeInteger(launch.pid) && launch.pid > 0 ? launch.pid : null,
+        gateway: launch.gateway,
+      };
+      if (antigravityLaunch.mode) {
+        states.antigravity = { ...states.antigravity, launch_mode: antigravityLaunch.mode };
+      }
+    },
     async previewAntigravity() {
       const state = await check("antigravity", true);
       if (state.status !== "stopped") return { status: state.status === "running" ? "needs_app_relaunch" : state.status };

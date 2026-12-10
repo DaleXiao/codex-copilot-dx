@@ -18,13 +18,28 @@ export const MANAGED_COMMANDS = [
   command(
     "start",
     "Start the local gateway",
-    { "--show-request-id": "flag", "--no-browser": "flag", "--verbose": "flag" },
+    { "--show-request-id": "flag", "--no-browser": "flag", "--verbose": "flag", "--daemon": "flag" },
     flags => ({
       command: "start",
       showRequestId: !!flags.show_request_id,
       noBrowser: !!flags.no_browser,
       verbose: !!flags.verbose,
+      daemon: !!flags.daemon,
     })
+  ),
+  ...["install", "uninstall", "start", "stop", "status"].map(action =>
+    command(
+      `service ${action}`,
+      ({
+        install: "Install the macOS background LaunchAgent service",
+        uninstall: "Stop and remove the macOS background LaunchAgent service",
+        start: "Start the installed macOS LaunchAgent service",
+        stop: "Stop the running macOS LaunchAgent service",
+        status: "Show macOS LaunchAgent and local gateway status",
+      })[action],
+      read,
+      flags => ({ command: "service", action, outputFormat: flags.format })
+    )
   ),
   command("version", "Show the installed version", {}, () => ({ command: "version" })),
   command("web", "Open the local Web UI", {}, () => ({ command: "web" })),
@@ -307,6 +322,8 @@ const extras = {
     "Default checks are read-only. Explicit online/compatibility checks and owned repairs have separate options.",
   update:
     "check does not install. Updates preserve npm policy. --allow-remote permits URL downloads for the entire dependency tree for this installation only.\nFinish tasks before changing the active installation; restart normally afterward.",
+  service:
+    "Manages a per-user macOS LaunchAgent so CCDX survives terminal closure (SIGHUP) and starts on login.\nOnly safe startup variables (CCDX_DAEMON, PATH, optional ADAPTER_HOST/ADAPTER_PORT) are written to the plist; credentials are never stored there.\nuninstall stops and removes only the LaunchAgent plist; saved settings, auth and logs are kept.",
 };
 export function managedCommandHelp(parts) {
   if (!MANAGED_COMMANDS.some(item => item.path[0] === parts[0])) return null;
@@ -342,5 +359,5 @@ export function managedCommandHelp(parts) {
   );
 }
 export function rootCommandHelp() {
-  return `Usage:\n  ccdx [start] [--show-request-id] [--no-browser] [--verbose]\n\nCommon:\n  status             Show service state; --details expands diagnostics\n  web                Open local management tools\n  requests           Show retained model requests and failures\n  usage              Show recorded token usage\n  compact            Inspect and control context compression\n  doctor             Check local setup; deeper checks are explicit\n\nManage:\n  source             Accounts, APIs, catalogs and client authorization\n  app                Client model plans, sync and app-specific features\n  config             Service and terminal preferences\n\nUpdate:\n  update check       Check without installing\n  update github|npm  Install; restart the service normally afterward\n  version            Show installed package version\n\nHelp:\n  ccdx <command> --help\n  ccdx help app codex prediction\n\nStart preserves owned client setup. Automatic Codex opening is off by default; enable it on the Codex page or with config set codex_auto_launch true.\nCLI output stays in English. Read-only commands do not start a service.`;
+  return `Usage:\n  ccdx [start] [--show-request-id] [--no-browser] [--verbose] [--daemon]\n\nCommon:\n  status             Show service state; --details expands diagnostics\n  service            Manage background LaunchAgent service (macOS)\n  web                Open local management tools\n  requests           Show retained model requests and failures\n  usage              Show recorded token usage\n  compact            Inspect and control context compression\n  doctor             Check local setup; deeper checks are explicit\n\nManage:\n  source             Accounts, APIs, catalogs and client authorization\n  app                Client model plans, sync and app-specific features\n  config             Service and terminal preferences\n\nUpdate:\n  update check       Check without installing\n  update github|npm  Install; restart the service normally afterward\n  version            Show installed package version\n\nHelp:\n  ccdx <command> --help\n  ccdx help app codex prediction\n\nStart preserves owned client setup. Automatic Codex opening is off by default; enable it on the Codex page or with config set codex_auto_launch true.\nCLI output stays in English. Read-only commands do not start a service.`;
 }

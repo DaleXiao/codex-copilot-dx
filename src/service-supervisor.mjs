@@ -68,6 +68,7 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
     candidate.setWorker?.(next.child?.pid);
     const ready=await next.ready;
     if(ready.version!==candidate.version||!matches(ready))throw new Error('candidate_state_changed');
+    if(before.antigravity_gateway_present&&ready.antigravity_gateway_handoff!==true)throw new Error('antigravity_gateway_active');
     if(!healthy(ready))throw new Error('candidate_unavailable');
     if(cancelled())throw new Error('update_cancelled');
     transaction=await candidate.install();
@@ -144,9 +145,11 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
  let stopping=false,worker,pendingWorker,timer,scheduler,manualFlight=null,manualController=null,requestManualUpdate;const retired=new Set();
  const imageHostEntry=path.join(environment.target,'bin/codex-image-host.mjs');
  const start=(target,options={})=>pendingWorker=launch(target,{args,env:{...env,CCDX_SUPERVISED_IMAGE_HOST_ENTRY:imageHostEntry},...options,onPreference:enabled=>{if(!enabled)scheduler?.cancel();},onManualUpdate:()=>{void requestManualUpdate?.();}});
+ const daemonMode=args.includes('--daemon')||/^(1|true|yes)$/i.test(String(env.CCDX_DAEMON||'').trim());
  const stop=()=>{if(stopping)return;stopping=true;timers.clearInterval(timer);scheduler?.cancel();manualController?.abort();void worker?.stop().catch(()=>{});if(pendingWorker!==worker)void pendingWorker?.stop().catch(()=>{});for(const item of retired)void item.worker.stop().catch(()=>{});};
+ const sighupHandler=daemonMode?()=>{}:stop;
  processObj.on('SIGINT',stop);processObj.on('SIGTERM',stop);
- if(processObj.platform!=='win32')processObj.on('SIGHUP',stop);
+ if(processObj.platform!=='win32')processObj.on('SIGHUP',sighupHandler);
  try{
   await verify(current.target,version,{brokerRequired:fs.existsSync(path.join(current.target,'node_modules/@azure/msal-node-runtime'))});
   if(stopping)return 0;
@@ -211,5 +214,5 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
   while(!stopping){const observed=worker;await observed.exited;if(manualFlight)await manualFlight;if(scheduler.busy)await scheduler.wait();if(worker!==observed)continue;break;}
   const deliberate=stopping;stop();await scheduler.close();await worker.stop();return deliberate?0:1;
  }catch(error){if(!worker&&!stopping)throw error;if(!stopping)log('[WARN] Nightly supervisor could not continue; run ccdx again.');const deliberate=stopping;stop();return deliberate?0:1;}
- finally{timers.clearInterval(timer);processObj.off('SIGINT',stop);processObj.off('SIGTERM',stop);if(processObj.platform!=='win32')processObj.off('SIGHUP',stop);if(stopping)await worker?.stop();if(manualFlight)await manualFlight;for(const item of retired){try{await item.worker.stop();item.current.cleanup();}catch{}}current.cleanup();}
+ finally{timers.clearInterval(timer);processObj.off('SIGINT',stop);processObj.off('SIGTERM',stop);if(processObj.platform!=='win32')processObj.off('SIGHUP',sighupHandler);if(stopping)await worker?.stop();if(manualFlight)await manualFlight;for(const item of retired){try{await item.worker.stop();item.current.cleanup();}catch{}}current.cleanup();}
 }

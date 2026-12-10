@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { accessSettingsPath } from "./access-settings.mjs";
-import { atomicWriteFile } from "./atomic-file.mjs";
+import { atomicWriteFile, atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { httpError } from "./http-errors.mjs";
-import { withFileLock } from "./lock.mjs";
-import { readUserSettings } from "./user-settings.mjs";
+import { withFileLock, withFileLockSync } from "./lock.mjs";
+import { readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { createAntigravityContinuationStore } from "./antigravity-continuation-store.mjs";
 
 const ANTIGRAVITY_CATALOG_SLOT_CAPACITY = 100;
@@ -93,6 +93,17 @@ export function inspectAntigravityCatalogIdentifiers(options = {}) {
   }
 }
 
+export function clearObsoleteAntigravityCatalogSeed(options = {}) {
+  const settingsFile = userSettingsPath(options);
+  if (!fs.existsSync(settingsFile)) return false;
+  return withFileLockSync(`${settingsFile}.lock`, () => {
+    const saved = readUserSettings({ ...options, strict: true });
+    if (!Object.hasOwn(saved, antigravityCatalogKeys.seed)) return false;
+    delete saved[antigravityCatalogKeys.seed];
+    return atomicWriteFileIfChangedSync(settingsFile, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
+  });
+}
+
 export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepModels = [], isAppStopped, signal } = {}) {
   const file = antigravityCatalogIdentifiersPath(options);
   if (!fs.existsSync(file)) {
@@ -104,10 +115,12 @@ export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepMod
     return { status: "app_running", before: state.count, after: state.count, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
   }
   const keep = new Set(Array.isArray(keepModels) || keepModels instanceof Set ? [...keepModels].filter(id => typeof id === "string" && id) : []);
+  let hasObsoleteSeed = false;
   try {
     const saved = readUserSettings({ ...options, strict: true });
-    const { active, staged, prior } = readAntigravityCatalogChoices(saved);
-    for (const choice of [active, staged, prior]) {
+    const { active, staged } = readAntigravityCatalogChoices(saved);
+    hasObsoleteSeed = Object.hasOwn(saved, antigravityCatalogKeys.seed);
+    for (const choice of [active, staged]) {
       if (!choice) continue;
       if (Array.isArray(choice.selected_models)) for (const id of choice.selected_models) keep.add(id);
       if (choice.default_model) keep.add(choice.default_model);
@@ -155,12 +168,18 @@ export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepMod
     if (!entries) return { status: "preserved", before: null, after: null, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
     const kept = entries.filter(([id]) => keep.has(id));
     if (kept.length === entries.length) {
+      if (entries.length > 0 && hasObsoleteSeed && (typeof isAppStopped !== "function" || await isAppStopped() === true)) {
+        try { clearObsoleteAntigravityCatalogSeed(options); } catch {}
+      }
       return { status: "unchanged", before: entries.length, after: entries.length, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
     }
     if (typeof isAppStopped === "function" && await isAppStopped() !== true) {
       return { status: "app_running", before: entries.length, after: entries.length, removed: 0, capacity: ANTIGRAVITY_CATALOG_SLOT_CAPACITY };
     }
     await atomicWriteFile(file, JSON.stringify(Object.fromEntries(kept)) + "\n", { mode: 0o600 });
+    if (entries.length > 0 && hasObsoleteSeed) {
+      try { clearObsoleteAntigravityCatalogSeed(options); } catch {}
+    }
     return {
       status: "fixed_verified",
       before: entries.length,
@@ -173,6 +192,7 @@ export async function pruneAntigravityCatalogIdentifiers(options = {}, { keepMod
 
 export function createAntigravityCatalogIdentifiers(options) {
   const file = antigravityCatalogIdentifiersPath(options);
+  let seedChecked = false;
   return (merge, signal) => withFileLock(file + ".lock", async () => {
     let saved = {};
     try { saved = JSON.parse(await readBoundedFile(file, { maxBytes: 32 * 1024, encoding: "utf8" })); }
@@ -181,6 +201,12 @@ export function createAntigravityCatalogIdentifiers(options) {
     if (!entries) throw httpError("Invalid Antigravity catalog identifiers", 409);
     const identifiers = new Map(entries), catalog = merge(identifiers);
     if (identifiers.size !== entries.length) await atomicWriteFile(file, JSON.stringify(Object.fromEntries(identifiers)) + "\n", { mode: 0o600 });
+    if (!seedChecked && identifiers.size > 0) {
+      try {
+        clearObsoleteAntigravityCatalogSeed(options);
+        seedChecked = true;
+      } catch { /* Never fail catalog reads if user settings cannot be updated. */ }
+    }
     return catalog;
   }, { timeoutMs: 1000, signal });
 }

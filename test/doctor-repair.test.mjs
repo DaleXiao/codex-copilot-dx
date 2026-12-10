@@ -176,7 +176,7 @@ test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Ant
   assert.equal(Object.keys(JSON.parse(fs.readFileSync(slotsPath, "utf8"))).length, 91);
   fs.writeFileSync(routesPath, savedRoutes, { mode: 0o600 });
 
-  // Stopped Antigravity safely reclaims only the 85 unreferenced retired slots.
+  // Stopped Antigravity safely reclaims unreferenced retired slots and obsolete catalog seed.
   const stoppedChecks = await repairDoctor({
     ...baseRepairOptions,
     inspectAntigravityApp: async () => ({ status: "stopped", pids: [] }),
@@ -184,32 +184,77 @@ test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Ant
   const stoppedSlot = stoppedChecks.find(check => check.id === "antigravity-catalog-slots");
   assert.equal(stoppedSlot?.kind, "ok");
   assert.equal(stoppedSlot?.result, "fixed_verified");
-  assert.match(stoppedSlot?.message, /Reclaimed 85 unreferenced Antigravity model slot\(s\) \(91\/100 -> 6\/100\)/);
+  assert.match(stoppedSlot?.message, /Reclaimed 86 unreferenced Antigravity model slot\(s\) \(91\/100 -> 5\/100\)/);
   const remaining = JSON.parse(fs.readFileSync(slotsPath, "utf8"));
   assert.deepEqual(remaining, {
     "ccdx-copilot-selected-high": "MODEL_PLACEHOLDER_M585",
     "ccdx-copilot-default-high": "MODEL_PLACEHOLDER_M586",
     "ccdx-copilot-pending-high": "MODEL_PLACEHOLDER_M587",
-    "ccdx-copilot-seed-high": "MODEL_PLACEHOLDER_M588",
     "ccdx-copilot-conversation-high": "MODEL_PLACEHOLDER_M589",
     "ccdx-copilot-continuation-high": "MODEL_PLACEHOLDER_M590",
   });
+  const updatedSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  assert.equal(Object.hasOwn(updatedSettings, "gemini_antigravity_catalog_seed"), false);
 });
 
-test("doctor --fix cleans stale partial snapshots and preserves complete runtimes without leases", async t => {
+test("createAntigravityCatalogIdentifiers clears obsolete gemini_antigravity_catalog_seed once persisted", async t => {
+  const f = fixture(t);
+  const configDir = path.join(f.home, ".config");
+  const env = { XDG_CONFIG_HOME: configDir, APPDATA: configDir };
+  const { userSettingsPath } = await import("../src/user-settings.mjs");
+  const { createAntigravityCatalogIdentifiers } = await import("../src/antigravity-catalog-state.mjs");
+  const settingsPath = userSettingsPath({ home: f.home, env });
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({
+    gemini_antigravity_models: ["ccdx-copilot-active-high"],
+    gemini_antigravity_catalog_seed: { selected_models: ["ccdx-copilot-seed-high"], default_model: null, native_source: null },
+  }), { mode: 0o600 });
+
+  const withIdentifiers = createAntigravityCatalogIdentifiers({ home: f.home, env });
+  // Empty identifier table preserves seed until identifiers are actually written.
+  await withIdentifiers(() => "empty");
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(settingsPath, "utf8")), "gemini_antigravity_catalog_seed"), true);
+  // Persisting at least one identifier retires the obsolete one-time seed.
+  await withIdentifiers(identifiers => {
+    identifiers.set("ccdx-copilot-active-high", "MODEL_PLACEHOLDER_M500");
+    return "populated";
+  });
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(settingsPath, "utf8")), "gemini_antigravity_catalog_seed"), false);
+});
+
+test("doctor --fix cleans stale partial and verified-unused legacy unowned runtimes while preserving active, recent, or unverified snapshots", async t => {
   const f = fixture(t);
   const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
   const oldOrphan = path.join(root, "current-old999");
+  const activeOrphan = path.join(root, "current-run555");
   const recentOrphan = path.join(root, "current-new888");
   const incomplete = path.join(root, "current-inc777");
   fs.mkdirSync(incomplete, { recursive: true });
-  for (const dir of [oldOrphan, recentOrphan]) {
+  for (const dir of [oldOrphan, activeOrphan, recentOrphan]) {
     fs.mkdirSync(path.join(dir, "codex-copilot-dx"), { recursive: true });
     fs.writeFileSync(path.join(dir, "codex-copilot-dx", "package.json"), '{"version":"1.6.4"}');
   }
   const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
   fs.utimesSync(oldOrphan, ancient, ancient);
+  fs.utimesSync(activeOrphan, ancient, ancient);
   fs.utimesSync(incomplete, ancient, ancient);
+
+  // If process inspection fails, complete legacy unowned runtimes are preserved.
+  const failClosed = await repairDoctor({
+    ...f,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    listProcessCommands: async () => null,
+  });
+  assert.match(failClosed.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
+  assert.equal(fs.existsSync(incomplete), false);
+  assert.equal(fs.existsSync(oldOrphan), true);
+  assert.equal(fs.existsSync(activeOrphan), true);
+
+  // With verified process table, unused >24h orphan is reclaimed while active and recent ones survive.
   const checks = await repairDoctor({
     ...f,
     command: () => ({ status: "not_applicable" }),
@@ -217,12 +262,86 @@ test("doctor --fix cleans stale partial snapshots and preserves complete runtime
     inspectConfig: () => [],
     savedToken: () => "fixture",
     predictionSettings: () => ({ enabled: false }),
+    listProcessCommands: async () => [`node ${path.join(activeOrphan, "codex-copilot-dx", "bin", "cli.mjs")}`],
   });
   const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
   assert.equal(runtimeCheck?.kind, "ok");
   assert.equal(runtimeCheck?.result, "fixed_verified");
-  assert.match(runtimeCheck.message, /removed 1 stale directory/);
-  assert.equal(fs.existsSync(oldOrphan), true);
-  assert.equal(fs.existsSync(incomplete), false);
+  assert.match(runtimeCheck.message, /removed 1 stale directory \(2 preserved\)/);
+  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.equal(fs.existsSync(activeOrphan), true);
   assert.equal(fs.existsSync(recentOrphan), true);
+});
+
+test("doctor --fix refreshes stale native image host launchers before reclaiming runtime snapshots and preserves referenced snapshots on failure", async t => {
+  const f = fixture(t);
+  const configDir = path.join(f.home, ".config");
+  const env = { XDG_CONFIG_HOME: configDir };
+  const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
+  const snapDir = path.join(root, "current-684f2b");
+  const snapEntry = path.join(snapDir, "codex-copilot-dx", "bin", "codex-image-host.mjs");
+  const stableEntry = path.join(f.home, "installed", "bin", "codex-image-host.mjs");
+  const fakeCodex = path.join(f.home, "ChatGPT.app", "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex");
+  for (const file of [snapEntry, stableEntry, fakeCodex]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "fixture");
+  }
+  fs.writeFileSync(path.join(snapDir, "codex-copilot-dx", "package.json"), '{"version":"1.6.4"}');
+  const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(snapDir, ancient, ancient);
+
+  const { imageHostLauncherPath, inspectImageHostLauncher, prepareImageHostLaunch } = await import("../src/codex-image-host-launch.mjs");
+  const launcherPath = imageHostLauncherPath({ home: f.home, env });
+  fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+  fs.writeFileSync(launcherPath, `#!/bin/sh\n# CCDX native image host\nif [ -f '${snapEntry}' ]; then\n  exec '${process.execPath}' '${snapEntry}' '--codex' '${fakeCodex}' '--base-url' 'http://127.0.0.1:2026/v1' '--' "$@"\nfi\nexec '${fakeCodex}' "$@"\n`, { mode: 0o700 });
+
+  // When launcher refresh fails (e.g. App unavailable), snapshot referenced by launcher must NOT be deleted.
+  const failedChecks = await repairDoctor({
+    home: f.home, env, platform: "darwin",
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
+    prepareImageLauncher: async () => { throw new Error("App unavailable"); },
+    listProcessCommands: async () => [],
+  });
+  assert.equal(failedChecks.find(check => check.id === "image-host-launcher")?.kind, "warn");
+  assert.equal(fs.existsSync(snapDir), true, "snapshot referenced by unrefreshed launcher must be excluded from pruning");
+
+  // When launcher refresh succeeds, wrapper updates to stable entry and stale snapshot is reclaimed.
+  const okChecks = await repairDoctor({
+    home: f.home, env, platform: "darwin",
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
+    prepareImageLauncher: opts => prepareImageHostLaunch({
+      ...opts,
+      entry: stableEntry,
+      node: process.execPath,
+      discoverApp: async () => ({ app: path.join(f.home, "ChatGPT.app") }),
+      exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+    }),
+    listProcessCommands: async () => [],
+  });
+  assert.equal(okChecks.find(check => check.id === "image-host-launcher")?.result, "fixed_verified");
+  assert.equal(okChecks.find(check => check.id === "nightly-runtimes")?.result, "fixed_verified");
+  assert.equal(fs.existsSync(snapDir), false, "unreferenced stale snapshot should be cleaned after launcher refresh");
+
+  // Custom non-CCDX launcher is preserved without overwriting.
+  fs.writeFileSync(launcherPath, "#!/bin/sh\nexec /custom/codex \"$@\"\n", { mode: 0o700 });
+  const customChecks = await repairDoctor({
+    home: f.home, env, platform: "darwin",
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  });
+  assert.equal(customChecks.find(check => check.id === "image-host-launcher")?.result, "preserved");
+  assert.match(fs.readFileSync(launcherPath, "utf8"), /\/custom\/codex/);
 });

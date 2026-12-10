@@ -68,6 +68,14 @@ export async function inspectCodexClient({
       checks.push({ kind: "info", message: `Running adapter ${data.version}; upstream model directory source: ${source}` });
       const prediction = data.client_integrations?.prediction;
       if (prediction?.environment) checks.push({ kind: prediction.environment.status === "adapted" ? "info" : "warn", message: formatPredictionEnvironment(prediction.environment) });
+      if (prediction?.configured && prediction.bridge === "running" && prediction.client_route === "unknown" && prediction.persistence === "preserved") {
+        checks.push({
+          id: "prediction-launch",
+          kind: "info",
+          message: "Prediction bridge is running, but Codex App has not reported a routed request because persistent Preferences were preserved; open Codex via CCDX so it receives --proxy-pac-url",
+          fix: "ccdx app codex prediction open",
+        });
+      }
       const catalog = data.models?.client_catalog;
       const observed = catalog?.last_request;
       if (!catalog) {

@@ -9,6 +9,7 @@ import { adapterBaseUrl } from "./running-adapter.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync, atomicWriteFilePairSync } from "./atomic-file.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readAccessSettings } from "./access-settings.mjs";
 
 const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 
@@ -153,6 +154,26 @@ export function inspectCodexConfig({ home = os.homedir(), env: processEnv = proc
         : env.OPENAI_API_KEY === "dummy"
           ? { kind: "ok", message: "Codex shell OPENAI_API_KEY uses the dummy placeholder" }
           : { kind: "warn", message: "Codex shell OPENAI_API_KEY differs from the dummy placeholder (value hidden)" });
+    if (typeof env.ANTHROPIC_BASE_URL === "string") {
+      const base = adapterBaseUrl(host, port);
+      const normalized = env.ANTHROPIC_BASE_URL.trim().replace(/\/+$/, "");
+      if (normalized === base || normalized === `${base}/anthropic` || normalized === `${base}/v1`) {
+        let claudeActive = false;
+        try {
+          const access = readAccessSettings({ home, env: processEnv });
+          claudeActive = ["claude_app", "claude_code"].some(id => {
+            const client = access?.clients?.[id];
+            return client?.enabled === true && (Boolean(client.source) || (Array.isArray(client.deployments) && client.deployments.length > 0));
+          });
+        } catch { claudeActive = true; }
+        if (!claudeActive) {
+          checks.push({
+            kind: "warn",
+            message: "Unmanaged Codex shell ANTHROPIC_BASE_URL points to CCDX while Claude clients have no active source; review [shell_environment_policy.set] manually (not modified by CCDX)",
+          });
+        }
+      }
+    }
   }
 
   const features = field(config, "features");

@@ -24,6 +24,16 @@ export const isAntigravityUserInput = item => item?.role === "user" && Array.isA
   && item.parts.every(part => part && Object.keys(part).length === 1 && (typeof part.text === "string" || imageInput(part)))
   && item.parts.some(part => typeof part.text === "string" ? part.text.trim() : imageInput(part));
 
+function isPlainTextModelPart(part) {
+  let hasText = false;
+  for (const key in part) {
+    if (!Object.hasOwn(part, key)) continue;
+    if (key === "text") hasText = true;
+    else if (key !== "thought") return false;
+  }
+  return hasText && typeof part.text === "string";
+}
+
 function serializedHistoryItem(item) {
   if (item?.role !== "model" || !Array.isArray(item.parts)) {
     return canonical(item) ?? "null";
@@ -34,15 +44,18 @@ function serializedHistoryItem(item) {
       parts.push(part);
       continue;
     }
-    const { thoughtSignature, thought_signature, ...payload } = part;
-    const fields = Object.keys(payload);
-    if (!fields.length && (thoughtSignature || thought_signature)) continue;
-    if (typeof payload.text === "string" && fields.every(key => key === "text" || key === "thought")) {
+    let payload = part;
+    const hasSig = Object.hasOwn(part, "thoughtSignature") || Object.hasOwn(part, "thought_signature");
+    if (hasSig) {
+      const { thoughtSignature, thought_signature, ...rest } = part;
+      if (!Object.keys(rest).length && (thoughtSignature || thought_signature)) continue;
+      payload = rest;
+    }
+    if (isPlainTextModelPart(payload)) {
       if (!payload.text) continue;
       const previous = parts.at(-1);
       const thought = payload.thought === true;
-      if (previous && Object.keys(previous).every(key => key === "text" || key === "thought")
-        && typeof previous.text === "string" && Boolean(previous.thought) === thought) {
+      if (previous && isPlainTextModelPart(previous) && Boolean(previous.thought) === thought) {
         previous.text += payload.text;
       } else {
         parts.push({ text: payload.text, ...(thought ? { thought } : {}) });

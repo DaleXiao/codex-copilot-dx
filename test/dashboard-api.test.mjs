@@ -500,3 +500,12 @@ test("model and provider network diagnostics expose fixed cause codes without ra
   assert.equal(models.status, 502);assert.deepEqual(models.body.diagnostic.network, expected);
   assert.doesNotMatch(JSON.stringify([providers.body, models.body]), /NEVER_EXPOSE|private-stage/);
 });
+
+test("dashboard usage analytics works on the default log path and validates timezone", async () => {
+  const handler = createAdapterHandler({});
+  const ok = await invoke(handler, { url: "/_ccdx/ui/usage?analytics=1&time_zone=UTC" });
+  assert.equal(ok.status, 200);
+  assert.ok(ok.body.analytics && Array.isArray(ok.body.analytics.days));
+  const bad = await invoke(handler, { url: "/_ccdx/ui/usage?analytics=1&time_zone=Invalid%2FZone" });
+  assert.equal(bad.status, 400);
+});

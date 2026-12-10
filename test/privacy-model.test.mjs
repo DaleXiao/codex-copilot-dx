@@ -359,3 +359,28 @@ test("installing the current component prunes superseded versions older than N-1
   const remaining = (await fs.readdir(f.model.paths.components)).sort();
   assert.deepEqual(remaining, ["1.6.7", PRIVACY_COMPONENT_RELEASE].sort());
 });
+
+test("idle snapshot caches filesystem probes within TTL and invalidates on managed transitions", async t => {
+  let clock = 10_000;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-snap-ttl-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const model = createPrivacyModel({
+    home, env: {}, now: () => clock, snapshotCacheTtlMs: 2_000,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+
+  assert.equal(model.snapshot().state, "not_downloaded");
+  // External files appear on disk: cached within TTL, detected once TTL expires.
+  await fs.mkdir(model.paths.model, { recursive: true });
+  await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  await fs.mkdir(path.dirname(model.paths.runner), { recursive: true });
+  await fs.writeFile(model.paths.runner, runner);
+  clock += 1_000;
+  assert.equal(model.snapshot().state, "not_downloaded");
+  clock += 1_000;
+  assert.equal(model.snapshot().state, "installed");
+  // Managed removal invalidates the snapshot cache immediately without waiting for TTL.
+  await model.remove();
+  assert.equal(model.snapshot().state, "not_downloaded");
+});

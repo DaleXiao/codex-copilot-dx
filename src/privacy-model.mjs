@@ -78,12 +78,13 @@ export function createPrivacyModel(options = {}) {
   const retryMaxMs = Number.isSafeInteger(options.retryMaxMs) && options.retryMaxMs >= retryBaseMs ? options.retryMaxMs : Math.max(retryBaseMs, 600_000);
   const jobTimeoutMs = Number.isSafeInteger(options.jobTimeoutMs) && options.jobTimeoutMs > 0 ? options.jobTimeoutMs : 300_000;
   const cancelGraceMs = Number.isSafeInteger(options.cancelGraceMs) && options.cancelGraceMs > 0 ? options.cancelGraceMs : 5_000;
+  const snapshotCacheTtlMs = Number.isSafeInteger(options.snapshotCacheTtlMs) && options.snapshotCacheTtlMs >= 0 ? options.snapshotCacheTtlMs : 2_000;
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
   let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, line = "", stopped = false;
-  let consecutiveFailures = 0, retryAt = 0;
+  let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity;
   let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, error: null };
   const jobs = new Map();
-  const set = next => { state = { ...state, ...next };changed(); };
+  const set = next => { installProbeAt = -Infinity;state = { ...state, ...next };changed(); };
   const resetBackoff = () => { consecutiveFailures = 0;retryAt = 0; };
   const recordFailure = () => {
     if (stopped || retryBaseMs === 0) return;
@@ -140,6 +141,7 @@ export function createPrivacyModel(options = {}) {
     } catch { return false; }
   }
   async function installed({ current = false } = {}) {
+    installProbeAt = -Infinity;
     return Boolean(await verifiedComponent(current));
   }
   async function download({ background = false } = {}) {
@@ -169,7 +171,7 @@ export function createPrivacyModel(options = {}) {
         try { if (await digestFile(target) === file.sha256) { report({ downloaded_bytes: state.downloaded_bytes + file.bytes });continue; } } catch {}
         const response = await fetchImpl(`https://huggingface.co/QuantumNous/astrlink-guard/resolve/${PRIVACY_MODEL_REVISION}/int8/${file.name}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]), redirect: "follow" });
         const host = response.url && new URL(response.url);
-        if (!response.ok || host && (host.protocol !== "https:" || !/^(?:huggingface\.co|[a-z0-9.-]+\.(?:huggingface\.co|hf\.co))$/.test(host.hostname))) { await response.body?.cancel();throw privacyFailure("download_unavailable"); }
+        if (!response.ok || host && (host.protocol !== "https:" || !/^(?:huggingface\.co|[a-z0-9.-]+\.(?:huggingface\.co|hf\.co))$/.test(host.hostname))) { await response.body?.cancel?.().catch(() => {});throw privacyFailure("download_unavailable"); }
         const temp = target + "." + randomUUID(), hash = createHash("sha256"), output = await fs.open(temp, "wx", 0o600);let total = 0;
         try {
           for await (const bytes of response.body || []) {
@@ -358,12 +360,16 @@ export function createPrivacyModel(options = {}) {
   }
   function snapshot() {
     if (!child && !install && ["installed", "not_downloaded"].includes(state.state)) {
-      try {
-        const runner = candidates().find(([file]) => fsSync.existsSync(file))?.[0];
-        const stat = fsSync.lstatSync(runner || paths.runner);
-        const cached = stat.isFile() && stat.size > 0 && stat.size <= 16 * 1024 * 1024 && modelFiles.every(file => fsSync.lstatSync(path.join(paths.model, file.name)).size === file.bytes);
-        state = { ...state, state: cached ? "installed" : "not_downloaded" };
-      } catch { state = { ...state, state: "not_downloaded" }; }
+      const currentNow = now();
+      if (currentNow - installProbeAt >= snapshotCacheTtlMs) {
+        installProbeAt = currentNow;
+        try {
+          const runner = candidates().find(([file]) => fsSync.existsSync(file))?.[0];
+          const stat = fsSync.lstatSync(runner || paths.runner);
+          const cached = stat.isFile() && stat.size > 0 && stat.size <= 16 * 1024 * 1024 && modelFiles.every(file => fsSync.lstatSync(path.join(paths.model, file.name)).size === file.bytes);
+          state = { ...state, state: cached ? "installed" : "not_downloaded" };
+        } catch { state = { ...state, state: "not_downloaded" }; }
+      }
     }
     return { ...state, component_release: componentRelease, target_component_release: paths.release,
       pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,

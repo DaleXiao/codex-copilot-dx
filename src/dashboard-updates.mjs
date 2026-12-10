@@ -26,7 +26,7 @@ export function createDashboardUpdateStatus({ currentVersion = ADAPTER_VERSION, 
     const response = await fetchImpl(`${API}/${suffix}`, { signal, redirect: "error",
       headers: { Accept: "application/vnd.github+json", "User-Agent": "codex-copilot-dx", "X-GitHub-Api-Version": "2022-11-28" } });
     if (!response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel?.().catch(() => {});
       throw Object.assign(new Error("Release metadata unavailable"), { code: [403, 429].includes(response.status) ? "rate_limited" : "unavailable" });
     }
     const value = JSON.parse(await readBoundedResponseText(response, { maxBytes: 128 * 1024, signal, label: "Release metadata" }));

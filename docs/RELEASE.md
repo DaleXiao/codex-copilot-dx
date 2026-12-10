@@ -1,10 +1,5 @@
-# CCDX 1.6.12
+# CCDX 1.6.13
 
-- Keep large counts on one line in the WebUI usage table with compact units such as K, M, and B. Hover to see the exact value or open Details in the narrow layout.
+- Keep HTTP failure labels on one line in Recent requests. Open Details to see the HTTP status code.
 
-- Bark notifications identify the app that completed the task. Turn on conversation names to include them in the automatic description when available.
-
-- Refresh an expiring Copilot token in the background while the current token remains usable.
-- Reduce repeated reads of verified Antigravity tool history and redundant settings reads in dashboard status.
-
-Unverified: native browser playback on Windows hardware and Bark delivery to a physical phone.
+Unverified: WebUI playback on Windows hardware.

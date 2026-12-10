@@ -181,7 +181,7 @@ function dashboardSnapshot() {
       image_generation: { succeeded: 0, active: 0, failed: 0, delivery_failures: 0 },
       stream_performance: { active_requests: flowRequests, active_total: flowRequests.length, recent_requests: [...extraRequests, { at: "2026-10-21T05:51:08Z", request_id: "synthetic-recent", provider: "github", model: "gpt-test", outcome: "completed",
         context: { payload_bytes: 1048576, images: 0, input_tokens: 150, context_window_tokens: 1000, source_queue_ms: 20, body_queue: { wait_ms: 108247, outcome: "admitted", reason: "body_budget", length_known: false, requested_bytes: 33554432, active_bytes: 211918, limit_bytes: 33554432 } } },
-        { request_id: "synthetic-unknown", model: "<script>not-html</script>", outcome: "completed", context: {} }], by_route: { responses: {
+        { request_id: "synthetic-unknown", model: "<script>not-html</script>", outcome: "failed", http_status: 409, context: {} }], by_route: { responses: {
         ttft_ms: { avg: 1250, samples: 3, p50: 1400, p95: 2000, percentiles_estimated: true }, output_tokens_per_second: { avg: 123.4, samples: 2, unit: "token/s" },
       } } },
       response_failures: { recent:[{provider:"m365",code:"synthetic_error",model:"gpt-test",retried:false}] },
@@ -824,6 +824,17 @@ try {
         assert.equal(await page.locator("#context-body > tr:not(.request-detail-row)").count(), 2);
         assert.equal(await page.locator("#context-body script").count(), 0);
         assert.match(await page.locator("#context-body").innerText(), /<script>not-html<\/script>/);
+        const failedRow = page.locator("#context-body > tr").filter({ has: page.locator('[data-request-key="synthetic-unknown"]') });
+        const failureLabel = failedRow.locator(".state-warning [data-i18n=request_http_failure]");
+        assert.equal(await failureLabel.innerText(), language === "zh" ? "请求失败" : "Request failed");
+        assert.equal(await failureLabel.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+        const failedDetailsButton = failedRow.locator(".request-disclosure");
+        const failedDetails = page.locator("#context-body .request-detail-row").filter({ hasText: "synthetic-unknown" });
+        await failedDetailsButton.press("Enter");
+        assert.equal(await failedDetails.isVisible(), true);
+        assert.equal(await failedDetails.locator("dd.request-error-code").innerText(), "409");
+        await failedDetailsButton.press("Space");
+        assert.equal(await failedDetails.isVisible(), false);
         const trigger = page.locator('#context-body .request-disclosure[data-request-key="synthetic-recent"]');
         const metadata = page.locator("#context-body .request-detail-row").filter({ hasText: "synthetic-recent" });
         await trigger.scrollIntoViewIfNeeded();

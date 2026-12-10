@@ -304,12 +304,15 @@ main { align-self: start; }
 .request-detail-fields .request-detail-wide { grid-column:1 / -1; }
 .request-detail-fields dt { color:var(--muted); }
 .request-detail-fields dd { margin:0; overflow-wrap:anywhere; min-width:0; }
+.request-detail-fields .request-error-code { color:var(--bad); }
 .request-disclosure { min-height:0; padding:4px 8px; white-space:nowrap; }
 .recent-requests-table th.recent-request-time { width:13ch; }
 .recent-requests-table th.recent-request-duration { width:15ch; }
 .recent-requests-table th.recent-request-app { width:17%; }
 .recent-requests-table th.recent-request-result { width:17%; }
 .recent-requests-table th:last-child { width:10ch; }
+.recent-request-result[data-i18n="request_http_failure"],
+.recent-request-result [data-i18n="request_http_failure"] { white-space:nowrap; }
 .snapshot-meta { justify-content: flex-start; margin-top: 14px; line-height: 1.7; }
 .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .client-overview { grid-template-columns: 1fr; }

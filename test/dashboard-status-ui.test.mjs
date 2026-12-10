@@ -93,6 +93,11 @@ test("request-context rows are lazy, bounded, text-only and distinguish missing 
   assert.equal(detail(detailRows[1], "source_queue_wait"), "20 ms");
   assert.equal(detail(detailRows[1], "client_tool_errors_received"), "2", "Explicit tool errors remain separate from model completion");
   assert.match(nodes.get("context-note").textContent, /2 completed, 0 incomplete, 1 failed/);
+  renderContext({ recent_requests: [{ outcome: "failed", http_status: 409 }] });
+  const [httpFailure, httpFailureDetails] = nodes.get("context-body").children;
+  assert.equal(httpFailure.children[4].textContent, "Request failed");
+  assert.equal(httpFailureDetails.hidden, true);
+  assert.equal(detail(httpFailureDetails, "http_status"), "409");
   for (const [result, label] of [["admitted", "Admitted"], ["timed_out", "Queue timed out"], ["aborted", "Wait cancelled"]]) {
     renderContext({ recent_requests: [{ outcome: result === "admitted" ? "completed" : "failed", context: { body_queue: {
       wait_ms: 108247, outcome: result, reason: "body_budget", length_known: false, requested_bytes: 33554432, active_bytes: 211918, limit_bytes: 33554432,

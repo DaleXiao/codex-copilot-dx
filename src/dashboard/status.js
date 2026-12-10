@@ -527,8 +527,8 @@
         if (request.rejection_reason) {
           if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], "request_access_blocked", "unavailable");else localize(row.children[4], "request_access_blocked");
         } else if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], wireFailure ? "request_http_failure" : outcome.toLowerCase(),
-          wireFailure ? "warning" : globalThis.ccdxIcons.kind(outcome.toLowerCase()), wireFailure ? { status: request.http_status } : {});
-        else if (wireFailure) localize(row.children[4], "request_http_failure", { status: request.http_status });
+          wireFailure ? "warning" : globalThis.ccdxIcons.kind(outcome.toLowerCase()));
+        else if (wireFailure) localize(row.children[4], "request_http_failure");
         const disclosure = document.createElement("button"), detailRow = document.createElement("tr"),
           cell = document.createElement("td"), fields = document.createElement("dl");
         const key = String(request.request_id || `${request.at || ""}/${request.provider || ""}/${request.model || ""}`).slice(0, 256);
@@ -593,6 +593,7 @@
           ...(context.client_tool_errors_received > 0 ? [["client_tool_errors_received", number(context.client_tool_errors_received)]] : [])]) {
           const term = document.createElement("dt"), detail = document.createElement("dd");localize(term, key);
           if (value?.key) localize(detail, value.key, value.values);else detail.textContent = value;
+          if (wireFailure && key === "http_status") detail.className = "request-error-code";
           const pair = document.createElement("div");
           if (["request_id", "client_request_id", "body_queue_wait", "upstream_transport_error", "requested_model", "privacy"].includes(key)) pair.className = "request-detail-wide";
           pair.append(term, detail);fields.append(pair);

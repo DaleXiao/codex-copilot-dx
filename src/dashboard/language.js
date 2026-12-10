@@ -756,7 +756,7 @@
     "model_outcome": ["Model result", "模型结果"],
     "attempts": ["Attempts", "尝试次数"],
     "last_success": ["Last success", "最后成功"],
-    "request_http_failure": ["Request failed (HTTP {status})", "请求失败（HTTP {status}）"],
+    "request_http_failure": ["Request failed", "请求失败"],
     "catalog_cause_sign_in_rejected": ["Microsoft 365 rejected the sign-in. Check account access.", "Microsoft 365 拒绝了登录，请检查账号权限。"],
     "catalog_cause_entra_access_disabled": ["Copilot CLI Entra access is not enabled for this account.", "此账号尚未开通 Copilot CLI Entra 访问。"],
     "catalog_cause_access_denied": ["Microsoft 365 denied access to the model list.", "Microsoft 365 拒绝访问模型列表。"],

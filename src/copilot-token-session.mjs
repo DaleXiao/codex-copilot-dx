@@ -20,6 +20,9 @@ import { abortError, isAbortError, waitForSingleflight } from "./async-signal.mj
 import { readBoundedResponseText } from "./upstream-body.mjs";
 
 const GITHUB_API = "https://api.github.com";
+const SYNC_REFRESH_LEAD_MS = 60 * 1000;
+const PROACTIVE_REFRESH_LEAD_MS = 5 * 60 * 1000;
+const PROACTIVE_RETRY_BACKOFF_MS = 15 * 1000;
 
 function refreshError(message, { statusCode, transient = false } = {}) {
   const error = new Error(message);
@@ -61,6 +64,8 @@ export function createCopilotTokenSession({
   defaultApiBase,
   parseApiBase,
   fetchCopilotUpstream,
+  proactiveRefreshLeadMs = PROACTIVE_REFRESH_LEAD_MS,
+  now: nowFn = Date.now,
 } = {}) {
   const hasIsolatedTokenPath = typeof configuredTokenPath === "function"
     || (typeof configuredTokenPath === "string" && configuredTokenPath.trim().length > 0);
@@ -79,6 +84,8 @@ export function createCopilotTokenSession({
   let githubFingerprint = "";
   let githubIdentity = null;
   let refreshRetryAt = 0;
+  let proactiveRetryAt = 0;
+  let sessionEpoch = 0;
 
   const resolveHome = (home) => fixedHome || home || os.homedir();
   const usesDefaultTokenStore = configuredTokenPath === undefined && typeof readGithubCredentials !== "function";
@@ -190,11 +197,12 @@ export function createCopilotTokenSession({
     apiBase = nextApiBase;
     copilotTokenExpiry = typeof data.expires_at === "number"
       ? data.expires_at * 1000
-      : Date.now() + 25 * 60 * 1000;
+      : nowFn() + 25 * 60 * 1000;
     tokenSourceKey = sourceKey;
     githubFingerprint = fingerprint;
     if (normalizedIdentity) githubIdentity = normalizedIdentity;
     refreshRetryAt = 0;
+    proactiveRetryAt = 0;
     console.log(status("ok", `${copilotProfileLabel(profile)} token refreshed`));
     return copilotToken;
   }
@@ -206,6 +214,7 @@ export function createCopilotTokenSession({
     fetchImpl = tokenFetchImpl,
     tokenRetryOptions,
   } = {}) {
+    const epoch = sessionEpoch;
     const resolvedHome = resolveHome(home);
     const credentials = await loadCredentials(resolvedHome);
     let response;
@@ -230,6 +239,7 @@ export function createCopilotTokenSession({
           validateSavedToken: true,
         });
         if (imported?.validation?.copilotTokenData?.token) {
+          if (signal?.aborted || epoch !== sessionEpoch) throw abortError(signal);
           const explicit = imported.source?.type === "env" || imported.source?.type === "token-file";
           return cacheTokenData(imported.validation.copilotTokenData, {
             sourceKey: credentials.sourceKey,
@@ -286,7 +296,7 @@ export function createCopilotTokenSession({
       fetchImpl,
       signal,
     });
-    if (signal?.aborted) throw abortError(signal);
+    if (signal?.aborted || epoch !== sessionEpoch) throw abortError(signal);
     const token = cacheTokenData(data, {
       sourceKey: credentials.sourceKey,
       githubToken: credentials.token,
@@ -296,18 +306,67 @@ export function createCopilotTokenSession({
     return token;
   }
 
-  function canUseCached(sourceKey, now = Date.now(), allowCurrent = false) {
+  function canUseCached(sourceKey, now = nowFn(), allowCurrent = false) {
     return Boolean(copilotToken
       && (tokenSourceKey === sourceKey || allowCurrent)
       && now < copilotTokenExpiry);
   }
 
+  function startRefreshFlight(sourceKey, options, home, allowCurrent, { proactive = false } = {}) {
+    const now = nowFn();
+    const controller = new AbortController();
+    const tokenRetryOptions = options.tokenRetryOptions
+      ?? (canUseCached(sourceKey, now, allowCurrent) ? { retries: 0 } : undefined);
+    const flight = {
+      key: sourceKey,
+      controller,
+      waiters: proactive ? 1 : 0,
+      foreground: !proactive,
+      settled: false,
+      promise: null,
+    };
+    flight.promise = refresh({ ...options, home, signal: controller.signal, tokenRetryOptions })
+      .catch((error) => {
+        const fallbackNow = nowFn();
+        if (!flight.foreground) {
+          if (canUseCached(sourceKey, fallbackNow, allowCurrent)) {
+            proactiveRetryAt = Math.min(copilotTokenExpiry, fallbackNow + PROACTIVE_RETRY_BACKOFF_MS);
+          }
+          throw error;
+        }
+        if (error?.transient && canUseCached(sourceKey, fallbackNow, allowCurrent)) {
+          refreshRetryAt = Math.min(copilotTokenExpiry, fallbackNow + 5000);
+          const profileLabel = copilotProfileLabel(profile);
+          console.warn(status("warn", `${profileLabel} token refresh failed temporarily; using the existing token until ${new Date(copilotTokenExpiry).toISOString()} (${error.message})`));
+          return copilotToken;
+        }
+        throw error;
+      })
+      .finally(() => {
+        flight.settled = true;
+        if (proactive) flight.waiters = Math.max(0, flight.waiters - 1);
+        if (refreshFlight === flight) refreshFlight = null;
+      });
+    if (proactive) flight.promise.catch(() => {});
+    refreshFlight = flight;
+    return flight;
+  }
+
   function getToken(options = {}) {
     const home = resolveHome(options.home);
     const sourceKey = resolveTokenPath(home);
-    const now = Date.now();
+    const now = nowFn();
     const allowCurrent = options.home === undefined || fixedHome !== undefined;
-    if (canUseCached(sourceKey, now, allowCurrent) && now < copilotTokenExpiry - 60000) return Promise.resolve(copilotToken);
+    if (canUseCached(sourceKey, now, allowCurrent) && now < copilotTokenExpiry - SYNC_REFRESH_LEAD_MS) {
+      if (proactiveRefreshLeadMs > SYNC_REFRESH_LEAD_MS
+        && now >= copilotTokenExpiry - proactiveRefreshLeadMs
+        && now >= proactiveRetryAt
+        && !options.signal?.aborted) {
+        if (refreshFlight?.controller.signal.aborted) refreshFlight = null;
+        if (!refreshFlight) startRefreshFlight(sourceKey, options, home, allowCurrent, { proactive: true });
+      }
+      return Promise.resolve(copilotToken);
+    }
     if (canUseCached(sourceKey, now, allowCurrent) && now < refreshRetryAt) return Promise.resolve(copilotToken);
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
 
@@ -317,26 +376,9 @@ export function createCopilotTokenSession({
       flight = null;
     }
     if (!flight) {
-      const controller = new AbortController();
-      const tokenRetryOptions = options.tokenRetryOptions
-        ?? (canUseCached(sourceKey, now, allowCurrent) ? { retries: 0 } : undefined);
-      flight = { key: sourceKey, controller, waiters: 0, settled: false, promise: null };
-      flight.promise = refresh({ ...options, home, signal: controller.signal, tokenRetryOptions })
-        .catch((error) => {
-          const fallbackNow = Date.now();
-          if (error?.transient && canUseCached(sourceKey, fallbackNow, allowCurrent)) {
-            refreshRetryAt = Math.min(copilotTokenExpiry, fallbackNow + 5000);
-            const profileLabel = copilotProfileLabel(profile);
-            console.warn(status("warn", `${profileLabel} token refresh failed temporarily; using the existing token until ${new Date(copilotTokenExpiry).toISOString()} (${error.message})`));
-            return copilotToken;
-          }
-          throw error;
-        })
-        .finally(() => {
-          flight.settled = true;
-          if (refreshFlight === flight) refreshFlight = null;
-        });
-      refreshFlight = flight;
+      flight = startRefreshFlight(sourceKey, options, home, allowCurrent);
+    } else {
+      flight.foreground = true;
     }
     return waitForSingleflight(flight, options.signal);
   }
@@ -350,7 +392,7 @@ export function createCopilotTokenSession({
       const savedIdentity = credentials.identity || (typeof readProfileGithubIdentity === "function"
         ? await readProfileGithubIdentity(credentials.token, { profile, home: resolveHome(home), tokenPath: resolveTokenPath(home) })
         : usesDefaultTokenStore ? readGithubTokenMetadata(resolveHome(home), credentials.token) : null);
-      if (copilotToken || refreshFlight || data.expires_at * 1000 <= Date.now() + 60000
+      if (copilotToken || refreshFlight || data.expires_at * 1000 <= nowFn() + SYNC_REFRESH_LEAD_MS
         || credentials.token !== imported.token || !identity || !savedIdentity
         || !githubIdentitiesEqual(savedIdentity, identity)
         || githubIdentity && !githubIdentitiesEqual(githubIdentity, identity)) return false;
@@ -359,7 +401,7 @@ export function createCopilotTokenSession({
     } catch { return false; } // Normal refresh remains responsible for credential/transport errors.
   }
 
-  function runtimeStatus(now = Date.now()) {
+  function runtimeStatus(now = nowFn()) {
     let upstreamHost = "unknown";
     try { upstreamHost = new URL(apiBase).hostname; } catch {}
     return {
@@ -374,6 +416,7 @@ export function createCopilotTokenSession({
   }
 
   function resetForTests() {
+    sessionEpoch += 1;
     refreshFlight?.controller.abort();
     copilotToken = null;
     copilotTokenExpiry = 0;
@@ -382,13 +425,15 @@ export function createCopilotTokenSession({
     githubFingerprint = "";
     githubIdentity = null;
     refreshRetryAt = 0;
+    proactiveRetryAt = 0;
     apiBase = defaultApiBase;
   }
 
   function invalidateCredentials() {
+    sessionEpoch += 1;
     refreshFlight?.controller.abort();
     refreshFlight = null;
-    copilotToken = null;copilotTokenExpiry = 0;refreshRetryAt = 0;
+    copilotToken = null; copilotTokenExpiry = 0; refreshRetryAt = 0; proactiveRetryAt = 0;
     // Keep the account binding. Switching accounts still requires a restart.
   }
 

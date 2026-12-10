@@ -23,30 +23,22 @@ import {
   writeInformationalFrame,
 } from "./antigravity-handler-helpers.mjs";
 
-export async function deliverCopilotJsonReply({
-  res,
-  state,
-  upstream,
-  converted,
-  target,
-  gateway,
-  chatGateway,
-  compacting,
-  handoff,
-  reconnectKey,
-  continued,
-  scope,
-  checkpoint,
-  abort,
-  opaqueReasoning,
-  generationReply,
-  captureUsage,
-  finishContinuation,
-  savePendingCheckpoint,
-  saveChatCheckpoint,
-  confirmBinding,
-  recordTerminal,
-}) {
+async function flushPrivacyPartTails(thoughtText, text, emit, includeText = true) {
+  const thoughtTail = thoughtText?.finish();
+  if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
+    throw httpError("Antigravity client disconnected", 499);
+  }
+  if (!includeText) return;
+  const tail = text.finish();
+  if (tail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: tail }] } }] } })) {
+    throw httpError("Antigravity client disconnected", 499);
+  }
+}
+
+export async function deliverCopilotJsonReply(runtime, turn, reply) {
+  const { opaqueReasoning } = runtime;
+  const { res, state, gateway, chatGateway, compacting, handoff, abort, generationReply, captureUsage, confirmBinding, recordTerminal } = turn || runtime;
+  const { upstream, converted, target, reconnectKey, continued, scope, checkpoint, finishContinuation, savePendingCheckpoint, saveChatCheckpoint } = reply || runtime;
   const data = JSON.parse(await readBoundedResponseText(upstream, { maxBytes: MAX_REPLY, signal: abort.signal, label: "Copilot response" }));
   const usage = mergeChatUsage(null, data.usage);
   captureUsage(data, usage);
@@ -89,34 +81,65 @@ export async function deliverCopilotJsonReply({
   res.end(response);
 }
 
-export async function deliverCopilotStreamReply({
-  res,
-  state,
-  upstream,
-  converted,
-  target,
-  toolsAllowed,
-  gateway,
-  chatGateway,
-  compacting,
-  handoff,
-  reconnectKey,
-  continuation,
-  continued,
-  batchScope,
-  scope,
-  checkpoint,
-  abort,
-  opaqueReasoning,
-  copilotStreamIdleMs,
-  keepaliveIntervalMs,
-  captureUsage,
-  finishContinuation,
-  savePendingCheckpoint,
-  saveChatCheckpoint,
-  confirmBinding,
-  recordTerminal,
-}) {
+async function finishChatGatewayStream(ctx) {
+  const {
+    res, state, target, compacting, reconnectKey, checkpoint, abort, copilotStreamIdleMs,
+    finishContinuation, savePendingCheckpoint, saveChatCheckpoint, confirmBinding, recordTerminal,
+    candidate, chatFinish, chatId, summaryText, emittedCalls, opaque, text, refusal, reasoningFragments,
+    ensureOutputStarted,
+  } = ctx;
+  await ensureOutputStarted();
+  const calls = emittedCalls || [];
+  finishContinuation(calls, opaque, false);
+  state.outcome = candidate.finishReason === "STOP" ? "completed" : "incomplete";
+  if (state.commitBinding) await confirmBinding(copilotStreamIdleMs);
+  const id = chatId ?? "chatcmpl-" + randomUUID();
+  let tail = text.finish();
+  if (chatFinish === "stop" && compacting) {
+    tail += saveChatCheckpoint(summaryText + tail) + (checkpoint?.pending ? savePendingCheckpoint() : "");
+  }
+  const refusalTail = refusal?.finish();
+  const reasoningTails = reasoningFragments
+    ? [...reasoningFragments].map(([field, restorer]) => [field, restorer.finish()]).filter(([, value]) => value)
+    : [];
+  if (tail || refusalTail || reasoningTails.length) {
+    const frame = nativeChatReply(id, target.id, [], null);
+    if (tail) frame.choices[0].delta.content = tail;
+    if (refusalTail) frame.choices[0].delta.refusal = refusalTail;
+    for (const [field, value] of reasoningTails) frame.choices[0].delta[field] = value;
+    if (!await writeOrDrain(res, "data: " + JSON.stringify(frame) + "\n\n", { signal: abort.signal })) {
+      throw httpError("Antigravity client disconnected", 499);
+    }
+    if (tail || refusalTail) {
+      state.deliveredChatContent = true;
+      state.deliveredStreamOutput = true;
+      markFirstOutput("delta");
+    }
+  }
+  if (calls.length) {
+    markToolActivity({ candidates: [{ content: { parts: calls.map(functionCall => ({ functionCall })) } }] }, "gemini");
+    markFirstOutput("delta");
+    if (!await writeOrDrain(res, "data: " + JSON.stringify(nativeChatReply(id, target.id, calls, null)) + "\n\n", { signal: abort.signal })) {
+      throw httpError("Antigravity client disconnected", 499);
+    }
+    state.deliveredStreamOutput = true;
+  }
+  const terminal = nativeChatReply(id, target.id, [], chatFinish);
+  const usage = state.usageEvent?.usage ? "data: " + JSON.stringify({ ...terminal, choices: [], usage: state.usageEvent.usage }) + "\n\n" : "";
+  if (!await writeOrDrain(res, "data: " + JSON.stringify(terminal) + "\n\n" + usage + "data: [DONE]\n\n", { signal: abort.signal })) {
+    throw httpError("Antigravity client disconnected", 499);
+  }
+  state.deliveredStreamOutput = true;
+  recordTerminal(state.outcome, geminiTerminalDetails(candidate.finishReason, { hasToolCalls: calls.length > 0, origin: "chat_completion" }));
+}
+
+export async function deliverCopilotStreamReply(runtime, turn, reply) {
+  const { continuation, opaqueReasoning, keepaliveIntervalMs } = runtime;
+  const { res, state, gateway, chatGateway, compacting, handoff, abort, captureUsage, confirmBinding, recordTerminal } = turn || runtime;
+  const {
+    upstream, converted, target, toolsAllowed, reconnectKey, continued, batchScope, scope,
+    checkpoint, copilotStreamIdleMs, finishContinuation, savePendingCheckpoint, saveChatCheckpoint,
+  } = reply || runtime;
   if (!upstream.body) {
     sourceResponseFailed(upstream);
     markResponseErrorOrigin("upstream_event");
@@ -151,6 +174,9 @@ export async function deliverCopilotStreamReply({
     outputStarted = true;
     return true;
   };
+  const ensureOutputStarted = async () => {
+    if (reconnectKey && !outputStarted && !await startOutput()) throw httpError("Antigravity client disconnected", 499);
+  };
   const emit = async chunk => {
     const candidate = chunk.response?.candidates?.[0];
     const wire = "data: " + JSON.stringify(gateway ? chunk.response : chunk) + "\n\n";
@@ -162,8 +188,7 @@ export async function deliverCopilotStreamReply({
       if (!await startOutput()) return false;
     }
     state.keepalive.activity();
-    const writing = writeOrDrain(res, wire, { signal: abort.signal });
-    const written = await writing;
+    const written = await writeOrDrain(res, wire, { signal: abort.signal });
     if (written && candidate?.finishReason) state.deliveredStreamOutput = true;
     if (written && !deliveredContent && candidate?.content?.parts?.some(part => part.functionCall || !part.thought && part.text)) {
       deliveredContent = true;
@@ -208,12 +233,11 @@ export async function deliverCopilotStreamReply({
     onError: (error, detail) => {
       markResponseErrorOrigin("upstream_event");
       const reason = safeUpstreamReason(detail?.code, 200, { stream: true }) || safeUpstreamReason(detail?.type, 200, { stream: true });
-      const upstreamHeaders = upstream.headers;
       currentRequestContext()?.onHttpError?.({
         code: error.code,
         origin: "upstream_event",
         model_error: true,
-        headers: upstreamHeaders,
+        headers: upstream.headers,
         ...(reason ? { upstream_code: reason.code } : {}),
       });
       error.message = reason?.message || "The model source reported an error while streaming.";
@@ -224,16 +248,7 @@ export async function deliverCopilotStreamReply({
       if (part.functionCall) {
         sawStreamToolCall = true;
         if (!gateway && !continued) markFirstOutput("delta");
-        if (!chatGateway) {
-          const thoughtTail = thoughtText?.finish();
-          if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
-            throw httpError("Antigravity client disconnected", 499);
-          }
-          const tail = text.finish();
-          if (tail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: tail }] } }] } })) {
-            throw httpError("Antigravity client disconnected", 499);
-          }
-        }
+        if (!chatGateway) await flushPrivacyPartTails(thoughtText, text, emit, true);
         Object.assign(part, session.restoreToolValue(part));
         if ((scope || continued || gateway) && (!emittedCalls || emittedCalls.length <= 256)) {
           (emittedCalls ||= []).push(part.functionCall);
@@ -242,10 +257,7 @@ export async function deliverCopilotStreamReply({
         if (part.thought) {
           if (thoughtText) part.text = thoughtText.push(part.text);
         } else {
-          const thoughtTail = thoughtText?.finish();
-          if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
-            throw httpError("Antigravity client disconnected", 499);
-          }
+          await flushPrivacyPartTails(thoughtText, text, emit, false);
           part.text = text.push(part.text);
           if (part.text) markFirstOutput("delta");
         }
@@ -286,49 +298,12 @@ export async function deliverCopilotStreamReply({
         }
       }
       if (candidate?.finishReason) {
-        if (reconnectKey && !outputStarted && !await startOutput()) throw httpError("Antigravity client disconnected", 499);
-        const calls = emittedCalls || [];
-        finishContinuation(calls, opaque, false);
-        state.outcome = candidate.finishReason === "STOP" ? "completed" : "incomplete";
-        if (state.commitBinding) await confirmBinding(copilotStreamIdleMs);
-        const id = chatId ?? "chatcmpl-" + randomUUID();
-        let tail = text.finish();
-        if (chatFinish === "stop" && compacting) {
-          tail += saveChatCheckpoint(summaryText + tail) + (checkpoint?.pending ? savePendingCheckpoint() : "");
-        }
-        const refusalTail = refusal?.finish();
-        const reasoningTails = reasoningFragments
-          ? [...reasoningFragments].map(([field, restorer]) => [field, restorer.finish()]).filter(([, value]) => value)
-          : [];
-        if (tail || refusalTail || reasoningTails.length) {
-          const frame = nativeChatReply(id, target.id, [], null);
-          if (tail) frame.choices[0].delta.content = tail;
-          if (refusalTail) frame.choices[0].delta.refusal = refusalTail;
-          for (const [field, value] of reasoningTails) frame.choices[0].delta[field] = value;
-          if (!await writeOrDrain(res, "data: " + JSON.stringify(frame) + "\n\n", { signal: abort.signal })) {
-            throw httpError("Antigravity client disconnected", 499);
-          }
-          if (tail || refusalTail) {
-            state.deliveredChatContent = true;
-            state.deliveredStreamOutput = true;
-            markFirstOutput("delta");
-          }
-        }
-        if (calls.length) {
-          markToolActivity({ candidates: [{ content: { parts: calls.map(functionCall => ({ functionCall })) } }] }, "gemini");
-          markFirstOutput("delta");
-          if (!await writeOrDrain(res, "data: " + JSON.stringify(nativeChatReply(id, target.id, calls, null)) + "\n\n", { signal: abort.signal })) {
-            throw httpError("Antigravity client disconnected", 499);
-          }
-          state.deliveredStreamOutput = true;
-        }
-        const terminal = nativeChatReply(id, target.id, [], chatFinish);
-        const usage = state.usageEvent?.usage ? "data: " + JSON.stringify({ ...terminal, choices: [], usage: state.usageEvent.usage }) + "\n\n" : "";
-        if (!await writeOrDrain(res, "data: " + JSON.stringify(terminal) + "\n\n" + usage + "data: [DONE]\n\n", { signal: abort.signal })) {
-          throw httpError("Antigravity client disconnected", 499);
-        }
-        state.deliveredStreamOutput = true;
-        recordTerminal(state.outcome, geminiTerminalDetails(candidate.finishReason, { hasToolCalls: calls.length > 0, origin: "chat_completion" }));
+        await finishChatGatewayStream({
+          res, state, target, compacting, reconnectKey, checkpoint, abort, copilotStreamIdleMs,
+          finishContinuation, savePendingCheckpoint, saveChatCheckpoint, confirmBinding, recordTerminal,
+          candidate, chatFinish, chatId, summaryText, emittedCalls, opaque, text, refusal, reasoningFragments,
+          ensureOutputStarted,
+        });
       }
       continue;
     }
@@ -337,19 +312,12 @@ export async function deliverCopilotStreamReply({
       continue;
     }
     if (candidate?.finishReason) {
-      const thoughtTail = thoughtText?.finish();
-      if (thoughtTail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: thoughtTail, thought: true }] } }] } })) {
-        throw httpError("Antigravity client disconnected", 499);
-      }
-      const tail = text.finish();
-      if (tail && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: tail }] } }] } })) {
-        throw httpError("Antigravity client disconnected", 499);
-      }
+      await flushPrivacyPartTails(thoughtText, text, emit, true);
       if (gatewayToolChunks.length) {
         gatewayTerminal = chunk;
         continue;
       }
-      if (reconnectKey && !outputStarted && !await startOutput()) throw httpError("Antigravity client disconnected", 499);
+      await ensureOutputStarted();
       finishContinuation([], undefined, false);
       if (checkpoint?.pending && candidate.finishReason === "STOP"
         && !await emit({ response: { candidates: [{ index: 0, content: { role: "model", parts: [{ text: savePendingCheckpoint() }] } }] } })) {
@@ -367,7 +335,7 @@ export async function deliverCopilotStreamReply({
   if (gatewayTerminal) {
     // A detached flight may finish while the new listener is still
     // waiting for its App. Bind the recipient before staging its tools.
-    if (reconnectKey && !outputStarted && !await startOutput()) throw httpError("Antigravity client disconnected", 499);
+    await ensureOutputStarted();
     // An unscoped turn that sent no reply can still report why no tools
     // were issued. After text delivery, a clean EOF can look like success.
     if (continuation && !batchScope && !deliveredContent) state.interruptedGatewayStream = false;

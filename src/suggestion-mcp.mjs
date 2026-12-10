@@ -33,7 +33,7 @@ function reply(request) {
   return { jsonrpc: "2.0", id, result };
 }
 
-export function runSuggestionStdio({ input = process.stdin, output = process.stdout } = {}) {
+function runSuggestionStdio({ input = process.stdin, output = process.stdout } = {}) {
   let decoder = new StringDecoder("utf8"), line = "", bytes = 0, closed = false;
   const close = () => { closed = true; input.destroy(); };
   const write = value => {

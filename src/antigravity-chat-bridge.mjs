@@ -34,8 +34,68 @@ function unsupportedPart(part, messageIndex, partIndex) {
   return invalid(location + "Unsupported Gemini message part.", 400, "ccdx_antigravity_message_part");
 }
 
+// Scan JSON text outside string literals (jumping over strings via indexOf) to
+// detect any number literal whose String(Number(s)) could differ from s
+// (exponents, -0, trailing fractional zeros, <1e-6 decimals, or >=15 digits).
+function hasLossyJsonNumber(text) {
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 34) { // '"'
+      i++;
+      while (i < len) {
+        const quote = text.indexOf("\"", i);
+        if (quote < 0) return true;
+        let backslashes = 0;
+        for (let k = quote - 1; k >= i && text.charCodeAt(k) === 92; k--) backslashes++;
+        i = quote;
+        if ((backslashes & 1) === 0) break;
+        i++;
+      }
+      continue;
+    }
+    if ((ch >= 48 && ch <= 57) || ch === 45) { // '0'..'9' or '-'
+      const negative = ch === 45;
+      if (negative) i++;
+      let digits = 0, frac = false, zeroLead = false, fracZeros = 0, sigAfterDot = false, lastZero = false;
+      if (i < len && text.charCodeAt(i) === 48) {
+        zeroLead = true;
+        digits = 1;
+        i++;
+        if (i < len && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) return true;
+      } else {
+        while (i < len) {
+          const d = text.charCodeAt(i);
+          if (d >= 48 && d <= 57) { digits++; i++; } else break;
+        }
+      }
+      if (i < len && text.charCodeAt(i) === 46) { // '.'
+        frac = true;
+        i++;
+        while (i < len) {
+          const d = text.charCodeAt(i);
+          if (d >= 48 && d <= 57) {
+            digits++;
+            lastZero = d === 48;
+            if (!sigAfterDot) { if (d === 48) fracZeros++; else sigAfterDot = true; }
+            i++;
+          } else break;
+        }
+      }
+      const next = i < len ? text.charCodeAt(i) : 0;
+      if (next === 101 || next === 69) return true; // 'e' or 'E'
+      if (negative && zeroLead && !sigAfterDot) return true; // -0 / -0.0
+      if (frac && (lastZero || (zeroLead && fracZeros >= 6))) return true;
+      if (digits >= 15) return true;
+      i--;
+    }
+  }
+  return false;
+}
+
 // Preserve the spelling of numbers which JavaScript cannot round-trip.
 export function parseAntigravityJSON(text) {
+  if (typeof text === "string" && !hasLossyJsonNumber(text)) return JSON.parse(text);
   return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
     ? JSON.rawJSON(context.source) : value);
 }

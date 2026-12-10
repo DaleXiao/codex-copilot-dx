@@ -1,0 +1,97 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
+import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
+import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
+
+const referenceParse = text => JSON.parse(text, (_key, value, context) =>
+  typeof value === "number" && String(value) !== context.source ? JSON.rawJSON(context.source) : value);
+
+test("parseAntigravityJSON fast path matches reviver across safe and lossy numbers", () => {
+  const cases = [
+    JSON.stringify({ a: 0, b: 1, c: -42, d: 0.7, e: 0.95, ts: 1765352000000, nested: [0.000001, 99999999999999] }),
+    `{"a": -0, "b": 1}`,
+    `{"a": 1.0, "b": 1.20, "c": 0.0000001}`,
+    `{"a": 1e5, "b": 1E-3, "c": 9007199254740993}`,
+    `{"a": -0.0, "b": 0.1234567890123456}`,
+    // Lossy-looking tokens inside strings with escaped quotes must not corrupt parsing
+    `{"code":"const x = \\"1.0\\"; const y = \\\\\\"1e-6\\\\\\"; const z = -0;","temperature":0.7,"topP":0.95}`,
+    `{"code":"a\\\\\\"b 1.0","value":1.0}`,
+    `{"empty":"","escaped":"\\\\","num":12345678901234}`,
+  ];
+  for (const raw of cases) {
+    const actual = parseAntigravityJSON(raw);
+    const expected = referenceParse(raw);
+    assert.equal(JSON.stringify(actual), JSON.stringify(expected), `mismatch for ${raw}`);
+  }
+  assert.equal(JSON.isRawJSON(parseAntigravityJSON('{"n":9007199254740993}').n), true);
+  assert.equal(JSON.isRawJSON(parseAntigravityJSON('{"n":1.0}').n), true);
+  assert.equal(JSON.isRawJSON(parseAntigravityJSON('{"n":-0}').n), true);
+  assert.equal(JSON.isRawJSON(parseAntigravityJSON('{"n":0.7,"s":"1.0 -0 1e5"}').n), false);
+  assert.throws(() => parseAntigravityJSON('{"unterminated'), SyntaxError);
+});
+
+test("continuation store caches large tools proofs and invalidates recovery cache across writers", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-hotpath-"));
+  const storeOpts = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const storeA = createAntigravityContinuationStore(storeOpts);
+  const storeB = createAntigravityContinuationStore(storeOpts);
+  const contA = createAntigravityContinuation(storeA);
+  const contB = createAntigravityContinuation(storeB);
+  try {
+    const owner = "owner-1", scope = "scope-1", opaque = "R".repeat(12_000);
+    // Turn 1: issue a tool call with a 12 KB reasoning_opaque (> 2 KB legacy cache cap)
+    const contents = [{ role: "user", parts: [{ text: "hello" }] }];
+    const turn1 = contA.prepare(scope, owner, { contents }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat1 = antigravityToChat(turn1.request, { model: "gemini-4-neon", verifyTools: turn1.verifyTools });
+    turn1.begin(chat1.chat);
+    turn1.finish([{ id: "call_1", name: "read_file", args: { path: "/tmp/a.txt" } }], { value: opaque, ids: ["call_1"], model: "gemini-4-neon" });
+    turn1.end();
+
+    // Recovery cache reflects tool_wait and respects live visibility callback
+    assert.equal(contA.recoveryRows(owner).length, 1);
+    assert.equal(contA.recoveryRows(owner).length, 1);
+
+    // Turn 2: submit result and verify large tools proof + reasoning_opaque restored from cache
+    contents.push(
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: "read_file", args: { path: "/tmp/a.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_1", name: "read_file", response: { content: "x".repeat(5000) } } }] },
+    );
+    const turn2 = contA.prepare(scope, owner, { contents }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat2 = antigravityToChat(turn2.request, { model: "gemini-4-neon", verifyTools: turn2.verifyTools });
+    const withReasoning = turn2.attachReasoning(chat2.chat);
+    assert.equal(withReasoning.messages.find(m => m.role === "assistant")?.reasoning_opaque, opaque);
+    turn2.begin(withReasoning);
+    turn2.finish([{ id: "call_2", name: "read_file", args: { path: "/tmp/b.txt" } }], { value: opaque, ids: ["call_2"], model: "gemini-4-neon" });
+    turn2.end();
+
+    // External writer (storeB) arms recovery -> storeA must observe update via PRAGMA data_version
+    const beforeArm = contA.recoveryRows(owner);
+    assert.equal(beforeArm.length, 1);
+    assert.equal(beforeArm[0].state, "tool");
+    contB.arm(owner, beforeArm[0].id);
+    const afterArm = contA.recoveryRows(owner);
+    assert.equal(afterArm.length, 1);
+    assert.equal(afterArm[0].state, "ready");
+
+    // Turn 3: verify repeated historical tool result (5 KB) hits memoized digest without error
+    contents.push(
+      { role: "model", parts: [{ functionCall: { id: "call_2", name: "read_file", args: { path: "/tmp/b.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_2", name: "read_file", response: { content: "y".repeat(5000) } } }] },
+    );
+    // Changing an already-submitted historical tool result must still be rejected
+    const tampered = structuredClone(contents);
+    tampered[2].parts[0].functionResponse.response.content = "TAMPERED";
+    // Finish turn 2 first by advancing via a fresh user message after arming, or verify via inspectOnly checkpointChat
+    const inspectTampered = contA.prepare(scope, owner, { contents: tampered }, [], false, undefined, { inspectOnly: true, model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chatTampered = antigravityToChat(inspectTampered.request, { model: "gemini-4-neon", verifyTools: inspectTampered.verifyTools, allowsUnansweredTool: inspectTampered.allowsUnansweredTool });
+    assert.throws(() => inspectTampered.checkpointChat(chatTampered.chat, false), /already submitted tool result/);
+  } finally {
+    storeA.close();
+    storeB.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

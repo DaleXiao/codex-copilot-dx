@@ -59,6 +59,9 @@ export function createToolProofSession({
   let restoredDigest;
   let restoredPosition = 0;
   let restoredIds = false;
+  let wireModelLoaded = false;
+  let wireModel;
+  let prefetchedTools;
 
   const waitingParts = waiting?.state === "tool_wait" && contents[boundary]?.parts;
 
@@ -167,68 +170,115 @@ export function createToolProofSession({
     return readToolProof(db, toolKey(saved.ids));
   }
 
+  function readWireModel(db) {
+    if (!wireModelLoaded) {
+      wireModel = db.get("wire-model", "model")?.value ?? null;
+      wireModelLoaded = true;
+    }
+    return wireModel;
+  }
+
   function reasoningMatchesModel(db, proof) {
     if (!proof?.value) return false;
     if (!upstreamModel) return true;
     if (proof.model) return compatibleOpaqueReasoningModel(proof.model, upstreamModel, allowFamily);
-    const marker = db.get("wire-model", "model")?.value;
+    const marker = wireModelLoaded ? wireModel : readWireModel(db);
     if (marker?.upstreamModel) return compatibleOpaqueReasoningModel(marker.upstreamModel, upstreamModel, allowFamily);
     if (marker?.id) return !model || compatibleOpaqueReasoningModel(marker.id, model, allowFamily);
     return !previousModel || !model || compatibleOpaqueReasoningModel(previousModel, model, allowFamily);
   }
 
+  function prefetchToolProofs(extraKey) {
+    if (prefetchedTools) return;
+    const keys = new Set();
+    if (extraKey) keys.add(extraKey);
+    for (const item of contents) {
+      if (item?.role !== "model" || !Array.isArray(item.parts) || item.parts === parallelParts) continue;
+      const calls = item.parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
+      const ids = calls.length ? durableToolIds(calls) : null;
+      if (ids) keys.add(index("call-ids", ids));
+    }
+    prefetchedTools = new Map();
+    if (!keys.size) return;
+    store.view(scope, owner, db => {
+      readWireModel(db);
+      const rows = db.getMany("tools", [...keys]);
+      for (const key of keys) {
+        const row = rows.get(key);
+        prefetchedTools.set(key, row?.state === "verified" ? row.value : null);
+      }
+    });
+  }
+
+  function recordVerifiedTools(db, parts, calls, proof, fromHistory, verifiedBatch) {
+    const tools = matchDurableToolTurn(proof, calls);
+    if (tools) {
+      if (hasOmittedIds()) {
+        (verifiedToolGroups ??= new WeakMap()).set(parts, { calls, recovered: tools });
+        if (!repeatedPayload) {
+          const payload = proof.issued.length === 1
+            ? proof.issued[0].payload
+            : JSON.stringify(proof.issued.map(call => call.payload).sort());
+          verifiedPayloads ??= new Set();
+          repeatedPayload = verifiedPayloads.has(payload);
+          verifiedPayloads.add(payload);
+        }
+      }
+      for (const call of proof.issued) {
+        verifiedCalls.add(call.id);
+        if (fromHistory) (historicalReceipts ??= new Set()).add(call.id);
+        if (call.sourceId) sourceIds.set(call.id, call.sourceId);
+      }
+      if (reasoningMatchesModel(db, proof)) {
+        reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
+      }
+    }
+    if (!tools && verifiedBatch) for (const call of calls) verifiedCalls.add(call.id);
+    return tools || verifiedBatch || null;
+  }
+
   function verifyTools(parts, verifiedBatch = false) {
     if (inspected.has(parts)) return inspected.get(parts);
     const calls = parts.flatMap(part => part?.functionCall ? [part.functionCall] : []);
-    const match = store.view(scope, owner, db => {
-      if (!calls.length) return null;
-      const ids = durableToolIds(calls);
-      let proof, fromHistory = false;
-      if (parts === parallelParts) proof = parallelProof;
-      else if (ids) proof = readToolProof(db, index("call-ids", ids));
-      else {
-        const explicit = calls.filter(call => typeof call.id === "string" && call.id).map(call => index("issued-call", call.id));
-        const refs = new Set([...db.getMany("issued", explicit).values()].map(row => row.value.ref).filter(Boolean));
-        if (refs.size === 1) proof = readToolProof(db, refs.values().next().value);
-        if (!proof && parts === waitingParts) {
-          const waitingProof = readToolProof(db, toolKey(waiting.value.ids));
-          if (matchDurableToolTurn(waitingProof, calls)) proof = waitingProof;
-        }
-        if (!proof) {
-          const payloads = durableToolPayloads(calls);
-          const indexed = payloads && db.get("tool-index", index("call-payload", payloads))?.value;
-          if (indexed?.ref) proof = readToolProof(db, indexed.ref);
-          else if (indexed?.ref === null) {
-            proof = historicalToolProof(db, parts, calls);
-            fromHistory = Boolean(proof);
+    if (!calls.length) {
+      inspected.set(parts, null);
+      return null;
+    }
+    const ids = durableToolIds(calls);
+    let match;
+    if (parts !== parallelParts && ids) {
+      const key = index("call-ids", ids);
+      prefetchToolProofs(key);
+      if (prefetchedTools.has(key)) {
+        match = recordVerifiedTools(null, parts, calls, prefetchedTools.get(key), false, verifiedBatch);
+      }
+    }
+    if (match === undefined) {
+      match = store.view(scope, owner, db => {
+        let proof, fromHistory = false;
+        if (parts === parallelParts) proof = parallelProof;
+        else if (ids) proof = readToolProof(db, index("call-ids", ids));
+        else {
+          const explicit = calls.filter(call => typeof call.id === "string" && call.id).map(call => index("issued-call", call.id));
+          const refs = new Set([...db.getMany("issued", explicit).values()].map(row => row.value.ref).filter(Boolean));
+          if (refs.size === 1) proof = readToolProof(db, refs.values().next().value);
+          if (!proof && parts === waitingParts) {
+            const waitingProof = readToolProof(db, toolKey(waiting.value.ids));
+            if (matchDurableToolTurn(waitingProof, calls)) proof = waitingProof;
+          }
+          if (!proof) {
+            const payloads = durableToolPayloads(calls);
+            const indexed = payloads && db.get("tool-index", index("call-payload", payloads))?.value;
+            if (indexed?.ref) proof = readToolProof(db, indexed.ref);
+            else if (indexed?.ref === null) {
+              proof = historicalToolProof(db, parts, calls);
+              fromHistory = Boolean(proof);
+            }
           }
         }
-      }
-      const tools = matchDurableToolTurn(proof, calls);
-      if (tools) {
-        if (hasOmittedIds()) {
-          (verifiedToolGroups ??= new WeakMap()).set(parts, { calls, recovered: tools });
-          if (!repeatedPayload) {
-            const payload = proof.issued.length === 1
-              ? proof.issued[0].payload
-              : JSON.stringify(proof.issued.map(call => call.payload).sort());
-            verifiedPayloads ??= new Set();
-            repeatedPayload = verifiedPayloads.has(payload);
-            verifiedPayloads.add(payload);
-          }
-        }
-        for (const call of proof.issued) {
-          verifiedCalls.add(call.id);
-          if (fromHistory) (historicalReceipts ??= new Set()).add(call.id);
-          if (call.sourceId) sourceIds.set(call.id, call.sourceId);
-        }
-        if (reasoningMatchesModel(db, proof)) {
-          reasoning.set(JSON.stringify(proof.issued.map(call => call.id).sort()), proof.value);
-        }
-      }
-      if (!tools && verifiedBatch) for (const call of calls) verifiedCalls.add(call.id);
-      return tools || verifiedBatch || null;
-    });
+        return recordVerifiedTools(db, parts, calls, proof, fromHistory, verifiedBatch);
+      });
+    }
     inspected.set(parts, match);
     return match;
   }
@@ -312,9 +362,15 @@ export function createInspectOnlyContinuation({
   legacyProjection,
   toolSession,
   index,
+  toolResultDigest,
 }) {
   const { verifiedCalls, verifyTools, restoreSettledHistory, attachReasoning } = toolSession;
   const pendingIds = new Set(waiting?.state === "tool_wait" ? waiting.value.ids : []);
+  const digestResult = toolResultDigest || (content => {
+    let parsed;
+    try { parsed = parseAntigravityJSON(content); } catch {}
+    return index("tool-result", canonical(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { output: content }));
+  });
   return {
     request,
     legacyProjection,
@@ -338,12 +394,7 @@ export function createInspectOnlyContinuation({
             if (!verifiedCalls.has(message.tool_call_id) || !currentResult && receipt?.state !== "sent") {
               throw continuationError("tool_receipt_missing", "CCDX could not verify the submitted result of this earlier Antigravity tool call.");
             }
-            let parsedResult;
-            try { parsedResult = parseAntigravityJSON(message.content); } catch {}
-            const canonicalResult = canonical(parsedResult && typeof parsedResult === "object" && !Array.isArray(parsedResult)
-              ? parsedResult
-              : { output: message.content });
-            if (!currentResult && receipt.value.digest !== index("tool-result", canonicalResult)) {
+            if (!currentResult && receipt.value.digest !== digestResult(message.content)) {
               throw continuationError("tool_result_conflict", "Antigravity changed an already submitted tool result.");
             }
           }

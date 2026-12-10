@@ -71,7 +71,7 @@ export async function deliverCopilotJsonReply({
   }
   state.outcome = result.candidates[0].finishReason === "STOP" ? "completed" : "incomplete";
   recordTerminal(state.outcome, geminiTerminalDetails(result.candidates[0].finishReason, { hasToolCalls: calls.length > 0, origin: "chat_completion" }));
-  if (checkpoint?.pending && state.outcome === "completed") parts.push({ text: savePendingCheckpoint() });
+  if (!chatGateway && checkpoint?.pending && state.outcome === "completed") parts.push({ text: savePendingCheckpoint() });
   markToolActivity(restored, "gemini");
   const chatReply = chatGateway && state.session.restoreValue(data);
   if (chatReply && choice.finish_reason === "stop" && compacting && typeof chatReply.choices[0].message.content === "string") {

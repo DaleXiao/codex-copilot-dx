@@ -538,5 +538,5 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     return snapshot();
   }
-  return {handle,snapshot,action,close(){gateway?.close();continuationStore.close();web?.close()}};
+  return {handle,snapshot,action,busy:()=>handler.busy(),close(){gateway?.close();continuationStore.close();web?.close()}};
 }

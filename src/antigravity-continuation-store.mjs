@@ -387,11 +387,11 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       });
     },
     linkedCredentials(owner) {
-      if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => linkedCredentials(owner));
     },
     referencedModels() {
-      if (!fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      if (!db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
         const models = new Set();
         for (const row of wireModelsStmt.all()) {
@@ -417,7 +417,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       });
     },
     recoveryRows(owner, visible = () => true, migrationId = null) {
-      if (!owner || !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
+      if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
         const recoveries = [];
         for (const row of recoveryQuery.iterate(ownerId(owner), migrationId, migrationId)) {

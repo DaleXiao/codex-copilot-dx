@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { createCopilotClient } from "../src/copilot.mjs";
@@ -572,4 +575,32 @@ test("adapter honors options.env upstreamTimeoutMs when explicit timeout is omit
   }, { body: { model: "gpt-5.6-sol", stream: false, input: "hello" } });
   assert.equal(aborted, true);
   assert.equal(result.status, 504);
+});
+
+test("adapter handler.busy prefers lightweight antigravity.busy() over antigravity.snapshot()", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-adapter-agy-busy-"));
+  const handler = createAdapterHandler({
+    env: {},
+    dashboardOptions: { home },
+  });
+  t.after(() => {
+    handler.cleanup?.();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  // Trigger lazy initialization of the Antigravity runtime via /antigravity/ route.
+  const init = await invokeAdapterRequest({}, Object.assign(Readable.from([]), {
+    method: "GET",
+    url: "/antigravity/unknown",
+    headers: { host: "127.0.0.1:2026" },
+    socket: { remoteAddress: "127.0.0.1" },
+  }), handler);
+  assert.equal(init.status, 503);
+  assert.equal(typeof handler.snapshot().gemini.activity?.active, "number");
+
+  const readSpy = t.mock.method(fs, "readFileSync");
+  const statSpy = t.mock.method(fs, "statSync");
+  assert.equal(handler.busy(), false);
+  assert.equal(handler.busy(), false);
+  assert.equal(readSpy.mock.callCount(), 0);
+  assert.equal(statSpy.mock.callCount(), 0);
 });

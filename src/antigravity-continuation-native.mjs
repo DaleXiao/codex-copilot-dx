@@ -33,7 +33,7 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
         const error = active.has(id) || dispatchIsAlive(existing) === true ? headerBusy()
           : existing.state === "complete" ? replay()
           : existing.value.replyNotDelivered ? undeliveredReply()
-          : existing.value.awaitingHeaders ? headerTimeout()
+          : existing.value.awaitingHeaders ? headerTimeout(existing.value.preHeaderFailure)
           : unresolved(existing.id);
         error.reconnectRequestId = existing.value.requestId;
         throw error;
@@ -101,9 +101,19 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
       notSent() { update("rejected", { awaitingHeaders: false }); },
       finish() { update("complete", { awaitingHeaders: false }); },
       recoveryCode() { return begun && !settled ? id.slice(0, 8) : null; },
-      end() {
-        try { update("unknown"); }
-        finally { active.delete(id); }
+      end({ preHeaderFailure } = {}) {
+        try {
+          if (!begun || settled) return;
+          store.change(scope, owner, db => {
+            const row = db.get("attempt", id);
+            if (row?.state !== "sent") throw turnChanged();
+            db.put("attempt", id, "unknown", {
+              ...row.value,
+              ...(row.value.awaitingHeaders && preHeaderFailure ? { preHeaderFailure } : {}),
+            });
+          });
+          settled = true;
+        } finally { active.delete(id); }
       },
     };
   };

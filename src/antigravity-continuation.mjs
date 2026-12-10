@@ -74,7 +74,10 @@ function throwExistingAttemptError(existing, active) {
     throw withPriorRequest(undeliveredReply(), existing);
   }
   if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent")) {
-    throw withPriorRequest(active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout(), existing);
+    throw withPriorRequest(
+      active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout(existing.value.preHeaderFailure),
+      existing,
+    );
   }
   if (existing.state === "unknown" || existing.state === "recovery") throw withPriorRequest(newMessageRequired(), existing);
   if (existing.state === "sent") {
@@ -824,11 +827,16 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
         });
         finished = true;
       },
-      end() {
+      end({ preHeaderFailure } = {}) {
         if (!active.delete(id) || finished) return;
         store.change(scope, owner, db => {
           const entry = db.get("attempt", id);
-          if (entry?.state === "sent") db.put("attempt", id, "unknown", entry.value);
+          if (entry?.state === "sent") {
+            db.put("attempt", id, "unknown", {
+              ...entry.value,
+              ...(entry.value.awaitingHeaders && preHeaderFailure ? { preHeaderFailure } : {}),
+            });
+          }
         });
       },
     };

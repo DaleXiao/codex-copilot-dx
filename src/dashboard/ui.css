@@ -954,6 +954,9 @@ table:has(> #provider-requests) { min-width: 425px; }
 .dense-table { table-layout: fixed; }
 .dense-table :is(th,td) { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 .usage-table th:first-child { width: 26%; }
+.usage-table tbody td:not(:first-child):not([colspan]) { white-space: nowrap; overflow-wrap: normal; }
+.table-wrap:has(> .usage-table) { position:relative; }
+@media (min-width:701px) { .usage-table { min-width:620px; } }
 .failure-table th:last-child { width: 38%; }
 .failure-table td :is(dt,dd) { overflow-wrap: anywhere; }
 .failure-table details > :is(dl,p) { contain: none; }

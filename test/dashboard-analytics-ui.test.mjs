@@ -197,6 +197,35 @@ test("custom source labels can change without changing usage keys, totals or sel
   assert.deepEqual(rows.map(row => row.model), records.map(record => `${record.provider} / same-model`));
 });
 
+test("usage rows shorten large counts and retain exact values for assistive technology and narrow details", async () => {
+  const total = { model: "TOTAL", requests: 90_225, input_tokens: 18_226_763_807, cache_read_tokens: 16_444_237_540,
+    cache_write_input_tokens: null, output_tokens: 49_076_294, total_tokens: 18_275_847_737,
+    cache_hit_rate: .953, cache_hit_rate_partial: true };
+  const row = { ...total, model: "sample", requests: 100_000, input_tokens: 999_995, cache_read_tokens: 0 };
+  const h = harness({ fetchFn: url => url.includes("/_ccdx/ui/usage")
+    ? { ok: true, json: async () => ({ source: "local_usage_log", total, rows: [row], model_count: 1 }) }
+    : undefined });
+  await flush();
+  const [summary, model] = h.nodes.get("usage-body").children;
+  assert.equal(summary.children[1].textContent, total.requests.toLocaleString());
+  for (const [index, value, expected] of [[2, total.input_tokens, "18.23B"], [5, total.output_tokens, "49.08M"], [6, total.total_tokens, "18.28B"]]) {
+    const cell = summary.children[index];
+    assert.equal(cell.children[0].textContent, expected);
+    assert.equal(cell.children[0].getAttribute("aria-hidden"), "true");
+    assert.equal(cell.children[1].className, "sr-only");
+    assert.equal(cell.children[1].textContent, value.toLocaleString());
+    assert.equal(cell.getAttribute("title"), value.toLocaleString());
+  }
+  assert.equal(summary.children[4].textContent, "—");
+  assert.equal(summary.children[7].textContent, "~95.3%");
+  assert.equal(model.children[1].children[0].textContent, "100K");
+  assert.equal(model.children[2].children[0].textContent, "1M");
+  assert.equal(model.children[3].textContent, "0");
+  const narrow = summary.children[0].children[0].children[1];
+  assert.equal(narrow.children[5].children[1].textContent, total.total_tokens.toLocaleString());
+  assert.equal(total.input_tokens, 18_226_763_807);
+});
+
 test("language switch preserves unsaved animation, chart nodes/selection and expanded failures without fetching", async () => {
   let copied;
   const h = harness({ language: true, clipboard: async (value) => { copied = value; } });

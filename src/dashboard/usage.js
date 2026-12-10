@@ -1,4 +1,7 @@
 (() => {
+  const usageCounts = ["requests", "input_tokens", "cache_read_tokens", "cache_write_input_tokens", "output_tokens", "total_tokens"];
+  const compactUsageCount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+
   function curvePath(points) {
     return points.map(([x, y], index) => {
       if (!index) return `M${x},${y}`;
@@ -24,7 +27,7 @@
     function usageValues(row) {
       const rate = Number.isFinite(row.cache_hit_rate) && row.cache_hit_rate >= 0 && row.cache_hit_rate <= 1
         ? `${row.cache_hit_rate_partial ? "~" : ""}${(row.cache_hit_rate * 100).toFixed(1)}%` : "—";
-      return [modelLabel(row.model), number(row.requests), number(row.input_tokens), number(row.cache_read_tokens), number(row.cache_write_input_tokens), number(row.output_tokens), number(row.total_tokens), rate];
+      return [modelLabel(row.model), ...usageCounts.map(key => number(row[key])), rate];
     }
     
     let usageData = null;
@@ -127,10 +130,21 @@
       if (total.requests > 0) {
         for (const [index, row] of [total, ...rows].entries()) {
           const values = usageValues(row), entry = tableRow(values, { total: index === 0 });
+          for (const [offset, key] of usageCounts.entries()) {
+            const count = Number(row[key]);
+            if (!Number.isFinite(count) || count < 100_000) continue;
+            const cell = entry.children[offset + 1], exact = values[offset + 1];
+            const abbreviation = document.createElement("span"), accessible = document.createElement("span");
+            abbreviation.setAttribute("aria-hidden", "true");
+            abbreviation.textContent = compactUsageCount.format(count);
+            accessible.className = "sr-only";accessible.textContent = exact;
+            cell.setAttribute("title", exact);
+            cell.replaceChildren(abbreviation, accessible);
+          }
           const mobile = document.createElement("details"), summary = document.createElement("summary"), stats = document.createElement("dl");
           mobile.className = "usage-row-details";stats.className = "usage-row-stats";
           localize(summary, "tools_details");
-          for (const [column, key] of [[1, "usage_records"], [2, "input"], [3, "cache_read"], [4, "cache_write"], [5, "output"], [7, "cache_hit"]]) {
+          for (const [column, key] of [[1, "usage_records"], [2, "input"], [3, "cache_read"], [4, "cache_write"], [5, "output"], [6, "total"], [7, "cache_hit"]]) {
             const field = document.createElement("div"), name = document.createElement("dt"), value = document.createElement("dd");
             localize(name, key);value.textContent = values[column];field.append(name, value);stats.append(field);
           }

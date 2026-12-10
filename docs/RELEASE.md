@@ -1,8 +1,5 @@
-# CCDX 1.6.11
+# CCDX 1.6.12
 
-- Align numeric values with their headings across WebUI tables, including source counts, model context and failure history.
-- Improve Claude and Responses stream completion, error reporting and custom-source review settings.
-- Reduce idle work in privacy status, usage analytics and Antigravity continuation.
-- Improve proxy and provider cancellation and recover from transient image processing startup failures.
+- Keep large counts on one line in the WebUI usage table with compact units such as K, M, and B. Hover to see the exact value or open Details in the narrow layout.
 
-Unverified: native client playback on Windows hardware and live upstream replays.
+Unverified: native browser playback on Windows hardware.

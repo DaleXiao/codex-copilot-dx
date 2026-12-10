@@ -62,6 +62,24 @@ if (CLI.command === "update-managed") {
     process.exit(0);
   } catch (error) { console.error(status("err", error.message));process.exit(1); }
 }
+if (CLI.command === "service") {
+  try {
+    const { runServiceCommand } = await import("../src/cli-service.mjs");
+    const address = parseAdapterAddressOptions(process.env);
+    const { output } = await runServiceCommand({
+      action: CLI.action,
+      outputFormat: CLI.outputFormat,
+      host: address.adapterHost,
+      port: address.adapterPort,
+    });
+    if (output) console.log(output);
+    process.exit(0);
+  } catch (error) {
+    if (CLI.outputFormat === "json") console.log(JSON.stringify({ error: { code: error.code || "ccdx_service_failed", message: error.message } }));
+    else console.error(status("err", error.message));
+    process.exit(1);
+  }
+}
 if (CLI.command === "web") {
   try {
     const { runWebCommand } = await import("../src/cli-web.mjs");

@@ -1,6 +1,7 @@
 import { status } from "./status.mjs";
 import { checkForUpdate } from "./version.mjs";
 import { parseAdapterProbeOptions, parseRuntimeOptions } from "./cli-options.mjs";
+import { isDaemonMode } from "./service-daemon.mjs";
 
 export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
   if (CLI.command === "doctor") {
@@ -142,9 +143,11 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       return versionModule.then(monitor => monitor?.refresh());
     },
   };
+  const daemonMode = isDaemonMode(CLI, process.env);
+  const ignoreSighup = () => {};
   async function launchDashboard() {
     try {
-      const result = await openDashboard(webUiUrl, { enabled: !CLI.noBrowser && servicePreferences().open_webui });
+      const result = await openDashboard(webUiUrl, { enabled: !CLI.noBrowser && !daemonMode && servicePreferences().open_webui });
       if (result.state === "unavailable") console.warn(startupCheck("warn", "Dashboard", `Could not open browser. Open ${webUiUrl}`));
     } catch (error) { console.warn(startupCheck("warn", "Dashboard", error.message)); }
   }
@@ -204,8 +207,8 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         if (!predictionPacUrl) console.warn(status("warn", "Restart ccdx to activate the newly enabled prediction bridge"));
       }
     } catch (error) { console.warn(status("warn", error.message)); }
-    const imageHost = codexEnabled && imageEnabled && autoLaunchEnabled() ? await (await clientIntegrations()).imageHostLaunch() : null;
-    if (codexEnabled) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
+    const imageHost = codexEnabled && imageEnabled && !daemonMode && autoLaunchEnabled() ? await (await clientIntegrations()).imageHostLaunch() : null;
+    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
       onPredictionRoute: route => { launchRoute = route; }, log: startupLogger("App") });
     console.log(predictionStartupCheck({ configured: predictionConfigured, bridge: predictionPacUrl ? "running" : "unknown", launch_route: launchRoute }));
     console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
@@ -280,7 +283,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     const predictionSetup = codexEnabled && !serviceWorker?.warming ? runInBackground(() => earlyIntegration.start({ autoSetup: !serviceWorker?.preserving })) : Promise.resolve(null);
     const m365Setup = runInBackground(() => providerRuntime.start());
     if (providerRuntime.selection().codex === "github") {
-      try { await ensureAuth({ log: startupLogger("Sign-in"), interactive: serviceWorker?.preserving !== true,
+      try { await ensureAuth({ log: startupLogger("Sign-in"), interactive: serviceWorker?.preserving !== true && !daemonMode,
         onImportedAuth: imported => profileRuntime.codexClient.reuseVerifiedAuth(imported) }); }
       catch (error) { if (serviceWorker?.preserving) throw error;console.warn(startupCheck("warn", "Sign-in", "Sign-in unavailable. Use the dashboard or ccdx source github login; saved credentials kept.")); }
     } else {
@@ -357,8 +360,8 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     const persistentRoute = await nativePrediction?.prepareRoute();
 
     // Launch Codex when available. A running App is never forcibly restarted.
-    const imageHost = codexEnabled && imageEnabled && autoLaunchEnabled() ? await clientIntegration.imageHostLaunch() : null;
-    if (codexEnabled) await openCodex({ predictionPacUrl: nativePrediction?.pacUrl, predictionApp: nativePrediction?.app, predictionProfile: nativePrediction?.profile, imageHost,
+    const imageHost = codexEnabled && imageEnabled && !daemonMode && autoLaunchEnabled() ? await clientIntegration.imageHostLaunch() : null;
+    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl: nativePrediction?.pacUrl, predictionApp: nativePrediction?.app, predictionProfile: nativePrediction?.profile, imageHost,
       preparePredictionRoute: () => nativePrediction?.prepareRoute(), persistedPredictionRoute: persistentRoute?.status === "installed",
       onPredictionRoute: route => clientIntegration?.launched(route), log: startupLogger("App") });
     console.log(predictionStartupCheck(clientIntegration?.snapshot().prediction));
@@ -412,7 +415,10 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     };
     process.once("SIGINT", () => { void shutdown("SIGINT"); });
     process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
-    if (process.platform !== "win32") process.once("SIGHUP", () => { void shutdown("SIGHUP"); });
+    if (process.platform !== "win32") {
+      if (daemonMode) process.on("SIGHUP", ignoreSighup);
+      else process.once("SIGHUP", () => { void shutdown("SIGHUP"); });
+    }
     await compressionSetup;
     if (serviceWorker) {
       const { clientStateFingerprint, serviceBusinessState } = await import("./service-worker.mjs");
@@ -425,10 +431,12 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         release: async () => {
           terminalConsole.pause();await flushUsageWrites();await LOGGING.cleanup();
           LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } });LOGGING.setTerminalSink(() => {});
+          await activeServer.ccdxReleaseGateway?.();
           await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });await earlyIntegration.pauseForUpdate();
         },
         resume: async () => {
           if (!activeServer.listening) await new Promise((resolve, reject) => { activeServer.once("error", reject);activeServer.listen(ADAPTER_PORT, ADAPTER_HOST, () => { activeServer.off("error", reject);resolve(); }); });
+          await activeServer.ccdxResumeGateway?.();
           if (codexEnabled) { await earlyIntegration.start({ autoSetup: false });earlyIntegration.setPredictionActive(servicePreferences().prediction_enabled); }
           await LOGGING.cleanup();try { LOGGING = configureLogging(); } catch { LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } }); }
           terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
@@ -436,9 +444,11 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         promote: async () => {
           await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });
           await new Promise((resolve, reject) => { activeServer.once("error", reject);activeServer.listen(ADAPTER_PORT, ADAPTER_HOST, () => { activeServer.off("error", reject);resolve(); }); });
+          await activeServer.ccdxPromoteGateway?.();
           if (codexEnabled) { nativePrediction = await earlyIntegration.start({ autoSetup: false });await nativePrediction?.prepareRoute();earlyIntegration.setPredictionActive(servicePreferences().prediction_enabled); }
         },
         activate: async () => {
+          activeServer.ccdxCommitGateway?.();
           await LOGGING.cleanup();try { LOGGING = configureLogging(); } catch { LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } }); }
           terminalConsole.start();LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
           earlyIntegration.retireImages();
@@ -447,8 +457,12 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         inspect: () => {
           const data = activeServer.ccdxSnapshot(), routes = data.requests.by_route;
           let fingerprint = null;try { fingerprint = clientStateFingerprint(); } catch {}
+          const gatewayRunning = data.gemini?.enterprise_gateway_running === true && serviceControl.applicationControl.antigravityGatewayInUse();
+          const gatewayBusy = activeServer.ccdxGatewayBusy?.() === true;
           return { version: LOCAL_VERSION, fingerprint, business: serviceBusinessState(providerRuntime),
-            antigravity_gateway_active: data.gemini?.enterprise_gateway_running === true && serviceControl.applicationControl.antigravityGatewayInUse(),
+            antigravity_gateway_active: gatewayRunning && gatewayBusy,
+            antigravity_gateway_present: gatewayRunning,
+            antigravity_gateway_handoff: true,
             busy: !fingerprint || activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || data.models.refresh_in_flight === true || data.model_activity.active === null || data.model_activity.active > 0,
             health: { github: profileRuntime.codexClient.runtimeStatus().token_cached === true && !profileModels.codexRegistry.lastError,
               m365: data.providers?.m365?.state === "ready", prediction: earlyIntegration.bridgeHealthy() },

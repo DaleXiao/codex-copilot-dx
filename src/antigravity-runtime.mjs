@@ -24,7 +24,7 @@ import {httpError} from "./http-errors.mjs";
 import {boundedDiagnosticText} from "./diagnostic-text.mjs";
 import {sendJsonError, readBoundedResponseText} from "./http-transport.mjs";
 import {markResponseErrorOrigin,markResponseTerminal} from "./stream-performance.mjs";
-import {ANTIGRAVITY_GATEWAY_PREFIX,antigravityGatewayRoute,startAntigravityGateway} from "./antigravity-gateway.mjs";
+import {ANTIGRAVITY_GATEWAY_PREFIX,antigravityGatewayRoute,startAntigravityGateway,validateAntigravityGatewayHandoff} from "./antigravity-gateway.mjs";
 import {createAntigravityBindings, validModel} from "./antigravity-bindings.mjs";
 import {antigravityCascadeId} from "./antigravity-tool-batches.mjs";
 import {antigravityCatalogKeys, readAntigravityCatalogChoices, writeAntigravityCatalogChoice,
@@ -100,7 +100,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   const continuationStore=createAntigravityContinuationStore(options);
   const catalogIdentifiers=createAntigravityCatalogIdentifiers(options);
   const web=searchFn?null:createCopilotWeb({client,readToken});
-  let app={status:"unknown"},route=null,lastOperation=null,gateway,gatewayRevision,gatewayDiscoversCatalog=false;
+  let app={status:"unknown"},route=null,lastOperation=null,gateway,gatewayRevision,gatewayDiscoversCatalog=false,stagedGateway=null;
   const bindings=createAntigravityBindings(options,guard);
   const settingsFile=userSettingsPath(options);
   let settingsVersion, settingsSnapshot;
@@ -538,5 +538,64 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     }
     return snapshot();
   }
-  return {handle,snapshot,action,busy:()=>handler.busy(),close(){gateway?.close();continuationStore.close();web?.close()}};
+  function exportGatewayState(){
+    if(!gateway?.active?.())return null;
+    const listener=gateway.exportHandoff?.();
+    if(!listener)return null;
+    return {
+      listener,
+      discoversCatalog:gatewayDiscoversCatalog===true,
+      revision:typeof gatewayRevision==="string"?gatewayRevision:null,
+      launch:applicationControl?.exportAntigravityLaunch?.()||null,
+    };
+  }
+  function importGatewayState(state){
+    if(!state){stagedGateway=null;return;}
+    validateAntigravityGatewayHandoff(state.listener);
+    stagedGateway={
+      listener:state.listener,
+      discoversCatalog:state.discoversCatalog===true,
+      revision:typeof state.revision==="string"?state.revision:null,
+      launch:state.launch&&typeof state.launch==="object"?{
+        app:typeof state.launch.app==="string"?state.launch.app:null,
+        mode:typeof state.launch.mode==="string"?state.launch.mode:null,
+        pid:Number.isSafeInteger(state.launch.pid)&&state.launch.pid>0?state.launch.pid:null,
+      }:null,
+    };
+  }
+  async function releaseGateway(){
+    if(gateway)await gateway.suspend?.();
+  }
+  async function resumeGateway(){
+    if(gateway)await gateway.resume?.();
+  }
+  async function promoteGateway(){
+    if(!stagedGateway)return false;
+    const pending=stagedGateway;
+    stagedGateway=null;
+    const listener=await startGateway({
+      handle:handleGatewayRequest||handle,
+      protocol:pending.listener.protocol,
+      models:pending.listener.models,
+      restore:pending.listener,
+      ownsDirectory:false,
+    });
+    if(gateway){
+      handler.replaceGatewayLaunch(gateway,listener);
+      gateway.close();
+    }
+    gateway=listener;
+    gatewayDiscoversCatalog=pending.discoversCatalog;
+    gatewayRevision=pending.revision;
+    if(pending.launch&&applicationControl?.restoreAntigravityLaunch){
+      applicationControl.restoreAntigravityLaunch({...pending.launch,gateway:listener});
+    }
+    return true;
+  }
+  function commitGateway(){
+    gateway?.commitOwnership?.();
+  }
+  return {handle,snapshot,action,busy:()=>handler.busy()||gateway?.busy?.()===true,gatewayBusy:()=>gateway?.busy?.()===true||handler.busy(),
+    exportGatewayState,importGatewayState,releaseGateway,resumeGateway,promoteGateway,commitGateway,
+    close(){stagedGateway=null;gateway?.close();continuationStore.close();web?.close()}};
 }

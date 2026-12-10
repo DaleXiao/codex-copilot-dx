@@ -1,4 +1,5 @@
 import { httpError } from "./http-errors.mjs";
+import { cloneJson } from "./copilot-responses-policy.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { loadRuntimeConfig, parsePositiveInteger, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import { currentRequestContext } from "./request-context.mjs";
@@ -18,10 +19,6 @@ function readableHistoryKey(id) {
   if (previous === current) return current;
   if (histories.has(current) && histories.has(previous)) throw httpError("previous_response_id is ambiguous across providers; replay the full plaintext conversation", 400);
   return histories.has(current) ? current : previous;
-}
-
-function cloneJson(value) {
-  return value === undefined ? undefined : structuredClone(value);
 }
 
 function jsonStringByteLength(value) {

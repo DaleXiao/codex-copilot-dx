@@ -1,8 +1,11 @@
 import { responses as copilotResponses } from "./copilot.mjs";
 import {
+  finalizeEncryptedHistoryRebase,
   isEncryptedContentVerificationError,
   isConnectionOwnedInputError,
   isImageNamespaceCollisionError,
+  sanitizeConnectionOwnedReasoningRequest,
+  sanitizeEncryptedReasoningRequest,
   sanitizeImageNamespaceCollisionRequest,
 } from "./copilot-responses-policy.mjs";
 import {
@@ -10,11 +13,6 @@ import {
   readBoundedResponseText,
 } from "./http-transport.mjs";
 import { httpError } from "./http-errors.mjs";
-import {
-  finalizeEncryptedHistoryRebase,
-  sanitizeEncryptedReasoningRequest,
-  sanitizeConnectionOwnedReasoningRequest,
-} from "./responses-request.mjs";
 import { responseFailureDetails } from "./response-failures.mjs";
 import { status } from "./status.mjs";
 import { markUpstreamHeaders } from "./stream-performance.mjs";

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
 import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
@@ -34,7 +36,7 @@ test("parseAntigravityJSON fast path matches reviver across safe and lossy numbe
   assert.throws(() => parseAntigravityJSON('{"unterminated'), SyntaxError);
 });
 
-test("continuation store caches large tools proofs and invalidates recovery cache across writers", () => {
+test("continuation store caches large tool proofs and observes recovery updates across writers", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-hotpath-"));
   const storeOpts = { env: { XDG_CONFIG_HOME: dir }, home: dir };
   const storeA = createAntigravityContinuationStore(storeOpts);
@@ -51,7 +53,7 @@ test("continuation store caches large tools proofs and invalidates recovery cach
     turn1.finish([{ id: "call_1", name: "read_file", args: { path: "/tmp/a.txt" } }], { value: opaque, ids: ["call_1"], model: "gemini-4-neon" });
     turn1.end();
 
-    // Recovery cache reflects tool_wait and respects live visibility callback
+    // Recovery listing reflects tool_wait
     assert.equal(contA.recoveryRows(owner).length, 1);
     assert.equal(contA.recoveryRows(owner).length, 1);
 
@@ -68,7 +70,7 @@ test("continuation store caches large tools proofs and invalidates recovery cach
     turn2.finish([{ id: "call_2", name: "read_file", args: { path: "/tmp/b.txt" } }], { value: opaque, ids: ["call_2"], model: "gemini-4-neon" });
     turn2.end();
 
-    // External writer (storeB) arms recovery -> storeA must observe update via PRAGMA data_version
+    // External writer (storeB) arms recovery -> storeA must observe the update
     const beforeArm = contA.recoveryRows(owner);
     assert.equal(beforeArm.length, 1);
     assert.equal(beforeArm[0].state, "tool");
@@ -92,6 +94,28 @@ test("continuation store caches large tools proofs and invalidates recovery cach
   } finally {
     storeA.close();
     storeB.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recovery rows stop after collecting the latest 20 visible attempts", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-recovery-rows-"));
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const store = createAntigravityContinuationStore(options);
+  let database;
+  try {
+    const owner = "owner";
+    for (let i = 0; i <= 20; i++) {
+      store.change("scope-" + i, owner, db => db.put("attempt", "ticket-" + i, "tool_wait", { i }));
+    }
+    const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+    database = new DatabaseSync(file);
+    database.prepare("UPDATE records SET body = ? WHERE id = ?").run("unreadable older record", "ticket-0");
+    assert.deepEqual(store.recoveryRows(owner).map(row => row.record.value.i),
+      Array.from({ length: 20 }, (_, i) => 20 - i));
+  } finally {
+    database?.close();
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

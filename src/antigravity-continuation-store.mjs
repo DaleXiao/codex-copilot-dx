@@ -17,8 +17,6 @@ const MAX_PROOF_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_PROOF_CACHE_ENTRIES = 4096;
 const MAX_PROOF_CACHE_ROW_CHARS = 2 * 1024 * 1024;
 const INLINE_PROOF_BODY_MAX_CHARS = 4096;
-const MAX_RECOVERY_CACHE_ROWS = 64;
-const MAX_RECOVERY_CACHE_KEYS = 16;
 const CACHEABLE_PROOF_KINDS = new Set(["tools", "submitted", "issued", "tool-index", "wire-model", "rewrite", "migration"]);
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -46,7 +44,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const recentProofs = new Map();
   let recentProofBytes = 0;
   let cacheStampValue = "";
-  const recoveryCache = new Map();
   let referencedModelsCache = null;
 
   function open() {
@@ -80,7 +77,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       incrementalVacuum = handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 2;
       handle.exec(`
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
       `);
       handle.exec(`
@@ -202,7 +199,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const stamp = `${writeVersion}:${dataVersionStmt.get().data_version}`;
     if (stamp !== cacheStampValue) {
       cacheStampValue = stamp;
-      recoveryCache.clear();
       referencedModelsCache = null;
     }
   }
@@ -458,47 +454,12 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     recoveryRows(owner, visible = () => true, migrationId = null) {
       if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
-        refreshReadCache();
-        const account = ownerId(owner);
-        const cacheKey = `${account}\0${migrationId ?? ""}`;
-        const readEntryScope = entry => (kind, id) => {
-          if (kind === "migration" && id === migrationId) {
-            if (!entry.hasMigration) {
-              entry.migration = read(findRecord.get(entry.scope, kind, id));
-              entry.hasMigration = true;
-            }
-            return entry.migration;
-          }
-          return read(findRecord.get(entry.scope, kind, id));
-        };
-        const cached = recoveryCache.get(cacheKey);
-        if (cached) {
-          const recoveries = [];
-          for (const entry of cached) {
-            if (!visible(entry.record, readEntryScope(entry))) continue;
-            recoveries.push({ record: entry.record, scope: entry.scope, kind: entry.kind });
-            if (recoveries.length === 20) break;
-          }
-          return recoveries;
-        }
         const recoveries = [];
-        const entries = [];
-        let cacheable = true;
-        for (const row of recoveryQuery.iterate(account, migrationId, migrationId)) {
-          const entry = { record: read(row), scope: row.scope, kind: row.kind, hasMigration: false, migration: undefined };
-          if (cacheable) {
-            if (entries.length < MAX_RECOVERY_CACHE_ROWS) entries.push(entry);
-            else cacheable = false;
-          }
-          if (recoveries.length === 20 && !cacheable) break;
-          if (recoveries.length < 20 && visible(entry.record, readEntryScope(entry))) {
-            recoveries.push({ record: entry.record, scope: entry.scope, kind: entry.kind });
-            if (recoveries.length === 20 && !cacheable) break;
-          }
-        }
-        if (cacheable) {
-          if (recoveryCache.size >= MAX_RECOVERY_CACHE_KEYS) recoveryCache.delete(recoveryCache.keys().next().value);
-          recoveryCache.set(cacheKey, entries);
+        for (const row of recoveryQuery.iterate(ownerId(owner), migrationId, migrationId)) {
+          const record = read(row);
+          if (!visible(record, (kind, id) => read(findRecord.get(row.scope, kind, id)))) continue;
+          recoveries.push({ record, scope: row.scope, kind: row.kind });
+          if (recoveries.length === 20) break;
         }
         return recoveries;
       });
@@ -528,7 +489,6 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       writeVersion = 0;
       cacheStampValue = "";
       referencedModelsCache = null;
-      recoveryCache.clear();
       recordQueries.clear();
       listStateQueries.clear();
       recentProofs.clear();

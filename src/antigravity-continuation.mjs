@@ -94,7 +94,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
     if (typeof content !== "string") return index("tool-result", canonicalToolResultContent(content));
     const cacheKey = content.length <= INLINE_TOOL_RESULT_KEY_MAX_CHARS
       ? "s:" + content
-      : "h:" + createHash("sha256").update(content).digest("base64");
+      : "h:" + createHash("sha256").update(content, "utf16le").digest("base64");
     const cached = toolResultDigestCache.get(cacheKey);
     if (cached !== undefined) {
       toolResultDigestCache.delete(cacheKey);

@@ -369,9 +369,14 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
     output.push(thought ? { type: "reasoning", id: chatReasoningId(), summary: [{ type: "summary_text", text }] }
       : { type: "message", id: `msg_${uid()}`, role: "assistant", status: terminal.status, content: [{ type: "output_text", text }] });
   }
-  if (msg?.tool_calls) for (const tc of msg.tool_calls) output.push(toolAdapter
-    ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name: tc.function?.name, arguments: tc.function?.arguments }, terminal.status)
-    : { type: "function_call", id: tc.id, call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments, status: terminal.status });
+  if (Array.isArray(msg?.tool_calls)) for (const tc of msg.tool_calls) {
+    if (!tc || typeof tc !== "object") continue;
+    const name = typeof tc.function?.name === "string" ? tc.function.name : "";
+    const args = typeof tc.function?.arguments === "string" ? tc.function.arguments : "";
+    output.push(toolAdapter
+      ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name, arguments: args }, terminal.status)
+      : { type: "function_call", id: tc.id, call_id: tc.id, name, arguments: args, status: terminal.status });
+  }
   return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 

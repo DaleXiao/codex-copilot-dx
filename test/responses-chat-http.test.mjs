@@ -339,3 +339,68 @@ test("HTTP non-stream Responses chat bridge rejects an irreducible oversized bod
 test("HTTP streaming Responses chat bridge rejects an irreducible oversized body locally", async () => {
   await assertChatBridgeRejectsOversizedCurrentInput(true);
 });
+
+test("HTTP non-stream Responses chat bridge returns structured 502 on invalid JSON payloads", async () => {
+  for (const body of ["<html>bad gateway</html>", "[]", "\"text\""]) {
+    const result = await invokeAdapter({
+      chatCompletionsFn: async () => new Response(body, { status: 200, headers: { "Content-Type": "application/json" } }),
+    }, {
+      body: { model: "gpt-4o", stream: false, input: "hello" },
+    });
+    assert.equal(result.status, 502);
+    assert.equal(JSON.parse(result.text).error.code, "ccdx_invalid_responses_response");
+  }
+});
+
+test("resolveProvider maps providerPreference auto_review_model and auto_review_effort", async () => {
+  const { createResponsesHandler } = await import("../src/responses-handler.mjs");
+  const { createRoutePlan } = await import("../src/route-plan.mjs");
+  const { EventEmitter } = await import("node:events");
+  let upstreamBody;
+  const customProvider = {
+    id: "custom-test",
+    compatibility: {},
+    applyRequestPolicies() {},
+    selectModel(_body, { upstreamModel }) {
+      return { upstreamModel, forceResponses: true };
+    },
+    route(_body, { upstreamModel, surface }) {
+      return createRoutePlan({ disposition: "relay", origin: "ccdx", profile: "custom", protocol: "openai-responses", model: upstreamModel, surface });
+    },
+    registry: {
+      find: async (id) => ({ id, supported_endpoints: ["/responses"], model_picker_enabled: true, policy: { state: "enabled" } }),
+    },
+    client: {
+      responses: async (body) => {
+        upstreamBody = structuredClone(body);
+        return Response.json({ id: "resp_review", status: "completed", output: [] });
+      },
+      responsesCompact: async () => Response.json({ id: "resp_compact", status: "completed", output: [] }),
+      chatCompletions: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+      getCachedModelEndpoints: () => ["/responses"],
+    },
+  };
+  const handler = createResponsesHandler({
+    acquireRequest: () => () => {},
+    resolveProvider: () => customProvider,
+    providerPreference: () => ({ auto_review_model: "gpt-review-custom", auto_review_effort: "medium" }),
+    keepaliveIntervalMs: 5000,
+    requestBodyTimeoutMs: 5000,
+    streamHandshakeTimeoutMs: 5000,
+    streamIdleTimeoutMs: 5000,
+    upstreamTimeoutMs: 5000,
+  });
+  const req = Readable.from([Buffer.from(JSON.stringify({ model: "codex-auto-review", stream: false, input: "review this" }))]);
+  req.method = "POST";
+  req.url = "/v1/responses";
+  req.headers = { "content-type": "application/json" };
+  const res = new EventEmitter();
+  res.destroyed = false; res.writableEnded = false; res.headersSent = false; res.statusCode = 200;
+  res.setHeader = () => {};
+  res.writeHead = (code) => { res.statusCode = code; res.headersSent = true; return res; };
+  res.end = () => { res.writableEnded = true; res.emit("finish"); };
+  await handler(req, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(upstreamBody.model, "gpt-review-custom");
+  assert.equal(upstreamBody.reasoning?.effort, "medium");
+});

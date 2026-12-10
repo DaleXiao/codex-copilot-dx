@@ -510,3 +510,25 @@ test("native Responses function and custom tool inputs use the same blank-delta 
     assert.doesNotMatch(result.text, /response\.completed/);
   }
 });
+
+test("Responses SSE transformer keeps sequence numbers monotonic when another item's delta bypasses held completion", async () => {
+  const { createResponseSseTransformer } = await import("../src/responses-sse.mjs");
+  const transformer = createResponseSseTransformer({
+    completed: null, incomplete: null, failure: null, sawTerminal: false, sawOutput: false,
+    response: {}, model: "gpt-5.6-sol", lastSequence: -1, toolArgumentGuard: new ToolArgumentDeltaGuard(), messageIds: new Map(),
+  });
+  const frame = (event) => Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  const chunks = [
+    transformer.push(frame({ type: "response.created", sequence_number: 0, response: { id: "resp_seq", status: "in_progress", output: [] } })),
+    transformer.push(frame({ type: "response.function_call_arguments.done", sequence_number: 1, item_id: "fc_1", output_index: 0, arguments: "" })),
+    transformer.push(frame({ type: "response.function_call_arguments.delta", sequence_number: 2, item_id: "fc_2", output_index: 1, delta: "{\"b\":2}" })),
+    transformer.push(frame({ type: "response.completed", sequence_number: 3, response: { id: "resp_seq", status: "completed", output: [
+      { type: "function_call", id: "fc_1", call_id: "call_1", name: "a", arguments: "{\"a\":1}" },
+      { type: "function_call", id: "fc_2", call_id: "call_2", name: "b", arguments: "{\"b\":2}" },
+    ] } })),
+    transformer.finish(),
+  ].filter(Boolean);
+  const output = Buffer.concat(chunks).toString("utf8");
+  const sequences = [...output.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json).sequence_number);
+  assert.deepEqual(sequences, [0, 2, 3, 4]);
+});

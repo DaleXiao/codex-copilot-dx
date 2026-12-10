@@ -665,3 +665,19 @@ test("HTTP compact route honors the Codex auto-review model override", async () 
   assert.equal(upstreamBody.stream, false);
   assert.deepEqual(upstreamBody.input.at(-1), { type: "compaction_trigger" });
 });
+
+test("HTTP compact failure records error origin in stream performance metrics", async () => {
+  const { createStreamPerformanceMetrics } = await import("../src/stream-performance.mjs");
+  const streamPerformanceMetrics = createStreamPerformanceMetrics();
+  const response = await invokeAdapter({
+    streamPerformanceMetrics,
+    responsesCompactFn: async () => { throw new Error("upstream compact socket reset"); },
+  }, {
+    url: "/v1/responses/compact",
+    body: { model: "gpt-5.6-sol", input: "compact me" },
+  });
+  assert.equal(response.status, 502);
+  const route = streamPerformanceMetrics.snapshot().by_route.responses_compact;
+  assert.equal(route.terminal_outcomes.by_origin.transport?.unknown, 1);
+  assert.equal(route.terminal_outcomes.by_origin.unclassified, undefined);
+});

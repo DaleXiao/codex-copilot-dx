@@ -543,7 +543,7 @@ export function createClaudeGatewayHandler({ provider, apiKey, desktopAliases = 
               if (!await writeFrameBatches(res, frames, abort.signal)) { downstreamClosed = true;break; }
               if (sawStop || failedEvent) break;
             }
-            if (!downstreamClosed) {
+            if (!downstreamClosed && !sawStop && !failedEvent) {
               const tail = observer.finish();
               if (commitState) await commitOutput();
               if (!await writeFrameBatches(res, tail, abort.signal)) downstreamClosed = true;

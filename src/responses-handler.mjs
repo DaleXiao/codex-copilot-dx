@@ -3,6 +3,7 @@ import { defaultGithubProvider } from "./providers/github.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
 import {
   createRequestAbort,
+  httpError,
   logRequestFailure,
   MAX_DECODED_BODY_BYTES,
   MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES,
@@ -125,7 +126,17 @@ function resolveActiveProvider(options, parsed, req) {
       responsesCompactFn: selectedProvider.client.responsesCompact,
       chatCompletionsFn: selectedProvider.client.chatCompletions,
       getCachedModelEndpointsFn: selectedProvider.client.getCachedModelEndpoints,
-      autoReviewModelResolver: () => options.providerPreference?.(selectedProvider.id),
+      autoReviewModelResolver: () => {
+        const preference = options.providerPreference?.(selectedProvider.id);
+        if (!preference) return undefined;
+        if (Object.hasOwn(preference, "model") || Object.hasOwn(preference, "reasoningEffort")) return preference;
+        return {
+          model: preference.auto_review_model,
+          reasoningEffort: preference.auto_review_effort === undefined
+            ? (Object.hasOwn(selectedProvider, "defaultReviewEffort") ? selectedProvider.defaultReviewEffort : "low")
+            : preference.auto_review_effort,
+        };
+      },
       openAIModelEnv: selectedProvider.id !== "github"
         ? { ...options.openAIModelEnv, CCDX_AUTO_REVIEW_MODEL: "" }
         : options.openAIModelEnv,
@@ -229,11 +240,24 @@ function createResponsesLifecycle(req, res, now) {
   };
 }
 
-function reportResponsesFailure(res, abort, error, applyAdaptiveTimeout) {
+function invalidChatResponsesResponse(message) {
+  const error = httpError(message, 502);
+  error.code = "ccdx_invalid_responses_response";
+  error.jsonBody = {
+    error: {
+      message,
+      type: "upstream_error",
+      code: error.code,
+    },
+  };
+  return error;
+}
+
+function reportResponsesFailure(res, abort, error, applyAdaptiveTimeout, label = "Responses") {
   const responseError = applyAdaptiveTimeout(error);
   markResponseErrorOrigin(responseError?.origin === "privacy" ? "privacy" : responseError?.statusCode >= 400 && responseError.statusCode < 500
     ? "client_validation" : "transport");
-  logRequestFailure("Responses", responseError, abort);
+  logRequestFailure(label, responseError, abort);
   sendJsonError(res, responseError, 502);
 }
 
@@ -538,7 +562,16 @@ export function createResponsesHandler(options) {
               sendUpstreamError(res, upstream, data);
               return;
             }
-            const response = chatToResponses(JSON.parse(data), upstreamModel, { toolChoice, ...(carbonBridge ? { toolAdapter: carbonBridge } : {}) });
+            let parsedChat;
+            try {
+              parsedChat = JSON.parse(data);
+            } catch {
+              throw invalidChatResponsesResponse("Copilot Chat returned invalid JSON");
+            }
+            if (!parsedChat || typeof parsedChat !== "object" || Array.isArray(parsedChat)) {
+              throw invalidChatResponsesResponse("Copilot Chat returned an invalid JSON payload");
+            }
+            const response = chatToResponses(parsedChat, upstreamModel, { toolChoice, ...(carbonBridge ? { toolAdapter: carbonBridge } : {}) });
             markToolActivity(response);
             markResponseTerminal(response.status, {
               model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason,
@@ -664,9 +697,7 @@ export function createResponsesCompactHandler(options) {
       if (result?.compacted) imagePressure?.clear?.(responseHistoryPressureRootId(prepared));
       else if (result?.upstreamStatus === 408) markCompactTimeout();
     } catch (error) {
-      const responseError = applyAdaptiveTimeout(error);
-      logRequestFailure("Responses compact", responseError, abort);
-      sendJsonError(res, responseError, 502);
+      reportResponsesFailure(res, abort, error, applyAdaptiveTimeout, "Responses compact");
     } finally {
       releaseUpstreamPayload();
       releaseHistorySnapshot();

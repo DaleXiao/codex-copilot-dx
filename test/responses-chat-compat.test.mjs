@@ -187,3 +187,22 @@ test("Responses to Chat drops redundant empty user placeholders without removing
   assert.deepEqual(messages[2].content[0].cache_control, { type: "ephemeral" });
   assert.deepEqual(responsesToChat({ input: [input[1]] }).messages, [{ role: "user", content: "" }]);
 });
+
+test("chatToResponses tolerates malformed tool_calls entries without throwing TypeError", () => {
+  const response = chatToResponses({
+    choices: [{
+      finish_reason: "tool_calls",
+      message: {
+        tool_calls: [
+          null,
+          { id: "call_missing_fn" },
+          { id: "call_valid", function: { name: "lookup", arguments: "{\"q\":1}" } },
+        ],
+      },
+    }],
+  }, "gpt-4o");
+  assert.equal(response.status, "completed");
+  assert.equal(response.output.length, 2);
+  assert.deepEqual(response.output[0], { type: "function_call", id: "call_missing_fn", call_id: "call_missing_fn", name: "", arguments: "", status: "completed" });
+  assert.deepEqual(response.output[1], { type: "function_call", id: "call_valid", call_id: "call_valid", name: "lookup", arguments: "{\"q\":1}", status: "completed" });
+});

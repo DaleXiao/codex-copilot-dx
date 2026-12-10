@@ -264,8 +264,8 @@ export function createResponseSseTransformer(state) {
         retainedBytes += Buffer.byteLength(event.delta);
         if (retainedBytes > MAX_SSE_BUFFER_BYTES) throw httpError("Upstream Responses tool completion exceeds SSE buffer limit", 502);
         fragments.push(event.delta);
-        reorder = true;
       }
+      reorder = true;
       return forwardEvent(frame, contentLength, chunk, eventName, event, false);
     }
     if (!held) return forwardEvent(frame, contentLength, chunk, eventName, event, false);

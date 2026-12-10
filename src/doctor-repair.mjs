@@ -30,7 +30,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
   inspectAntigravityApp = inspectGeminiApp,
   inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
-  pruneRuntimes = pruneNightlyRuntimes, listProcessCommands,
+  pruneRuntimes = pruneNightlyRuntimes,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -117,9 +117,6 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
     const launcherExcluded = currentLauncher?.runtime_snapshot ? [currentLauncher.runtime_snapshot] : [];
     const result = await pruneRuntimes(root, {
       exclude: [...activeRuntimeExclude(root), ...launcherExcluded],
-      reclaimLegacyUnowned: true,
-      platform,
-      ...(listProcessCommands ? { listProcessCommands } : {}),
     });
     const removed = Number(result?.removed) || 0;
     const kept = Number(result?.kept) || 0;

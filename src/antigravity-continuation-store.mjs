@@ -21,9 +21,6 @@ const CACHEABLE_PROOF_KINDS = new Set(["tools", "submitted", "issued", "tool-ind
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const SCOPE_RETENTION_MS = 91 * DAY;
-const RECENT_SCOPE_GRACE_MS = 24 * HOUR;
-const PRESSURE_EVICT_TARGET_RATIO = 0.85;
-const LEGACY_VACUUM_FREELIST_THRESHOLD = 1024;
 
 export function continuationError(reason, message, status = 409) {
   return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
@@ -41,7 +38,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   let hasHistoryStmt, listKindStmt, listBoundedStmt, upsertScopeStmt, insertScopeIgnoreStmt;
   let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
-  let pruneOldScopesStmt, evictOldestScopeStmt, deleteScopeStmt, dataVersionStmt, freelistCountStmt, autoVacuumStmt;
+  let pruneOldScopesStmt, dataVersionStmt;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
@@ -188,14 +185,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         SELECT 1 FROM records WHERE scope=scopes.id AND (
           (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
         ))`);
-      evictOldestScopeStmt = handle.prepare(`SELECT id FROM scopes WHERE accessed < ? AND id <> ? AND NOT EXISTS (
-        SELECT 1 FROM records WHERE scope=scopes.id AND (
-          (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
-        )) ORDER BY accessed ASC LIMIT 1`);
-      deleteScopeStmt = handle.prepare("DELETE FROM scopes WHERE id=?");
       dataVersionStmt = handle.prepare("PRAGMA data_version");
-      freelistCountStmt = handle.prepare("PRAGMA freelist_count");
-      autoVacuumStmt = handle.prepare("PRAGMA auto_vacuum");
     } catch (error) { handle.close();throw error; }
     key = secret;
     db = handle;
@@ -273,33 +263,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   }
   function maintainStorage() {
     try {
-      if (!incrementalVacuum) {
-        const freelist = freelistCountStmt.get()?.freelist_count ?? 0;
-        if (freelist >= LEGACY_VACUUM_FREELIST_THRESHOLD) {
-          db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
-          incrementalVacuum = autoVacuumStmt.get()?.auto_vacuum === 2;
-        }
-      }
       if (incrementalVacuum) db.exec("PRAGMA incremental_vacuum(64);");
       db.exec("PRAGMA wal_checkpoint(PASSIVE);");
     } catch { /* Best-effort post-commit reclamation; data is already durable. */ }
   }
   function enforceCapacity(scope, onReclaimed) {
     if (storageBytesStmt.get().bytes <= maxBytes) return;
-    // Apply the existing retention policy under pressure, then LRU-evict oldest inactive
-    // completed scopes beyond the recent-scope grace window while keeping active/waiting turns.
-    let reclaimed = false;
-    if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) reclaimed = true;
-    if (storageBytesStmt.get().bytes > maxBytes) {
-      const targetBytes = Math.floor(maxBytes * PRESSURE_EVICT_TARGET_RATIO);
-      const cutoff = now() - RECENT_SCOPE_GRACE_MS;
-      while (storageBytesStmt.get().bytes > targetBytes) {
-        const candidate = evictOldestScopeStmt.get(cutoff, scope);
-        if (!candidate || deleteScopeStmt.run(candidate.id).changes === 0) break;
-        reclaimed = true;
-      }
-    }
-    if (reclaimed) {
+    if (pruneOldScopesStmt.run(now() - SCOPE_RETENTION_MS, scope).changes > 0) {
       clearReadCaches();
       onReclaimed?.();
     }
@@ -390,7 +360,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       },
       put(kind, record, state, value) {
         const body = sealContextCompaction(JSON.stringify(value), {
-          key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES, compress: true,
+          key, scope: JSON.stringify(["antigravity-continuation", id, kind, record, state]), maxBytes: MAX_RECORD_BYTES,
         });
         const time = now();
         upsertScopeStmt.run(id, ownerId(owner), time, HOUR);
@@ -553,7 +523,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
         const value = { ...record.value };
         const body = sealContextCompaction(JSON.stringify(value), {
-          key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES, compress: true,
+          key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,
         });
         updateRecordStateBodyStmt.run(state, body, row.scope, row.kind, row.id);
       }));
@@ -565,7 +535,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       hasHistoryStmt = listKindStmt = listBoundedStmt = upsertScopeStmt = insertScopeIgnoreStmt = undefined;
       upsertRecordStmt = deleteRecordStmt = storageBytesStmt = findAccountLinkStmt = insertAccountLinkStmt = undefined;
       findScopeOwnerStmt = updateScopeOwnerStmt = wireModelsStmt = findArmAttemptStmt = updateRecordStateBodyStmt = undefined;
-      pruneOldScopesStmt = evictOldestScopeStmt = deleteScopeStmt = dataVersionStmt = freelistCountStmt = autoVacuumStmt = undefined;
+      pruneOldScopesStmt = dataVersionStmt = undefined;
       incrementalVacuum = false;
       lastDataVersion = null;
       referencedModelsCache = null;

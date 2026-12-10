@@ -1,63 +1,30 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 export const CCDX_COMPACTION_PREFIX = "ccdx-compaction-v1:";
-export const CCDX_COMPACTION_COMPRESSED_PREFIX = "ccdx-compaction-v1z:";
 export const CCDX_NATIVE_COMPACTION_PREFIX = "ccdx-native-compaction-v1:";
 const MAX_TEXT_BYTES = 512 * 1024, MAX_MAPPING_BYTES = 8 * 1024 * 1024;
-const MIN_COMPRESS_BYTES = 256, MIN_COMPRESS_SAVINGS = 32, MAX_KEY_CACHE = 8;
 const fail = () => Object.assign(new Error("The CCDX compression state is invalid or belongs to another connection; the original conversation was kept."), { code: "ccdx_compaction_state_invalid", statusCode: 409 });
-const keyCache = new Map();
 const keyFor = key => {
   if (typeof key !== "string" || key.length < 32) throw fail();
-  let derived = keyCache.get(key);
-  if (!derived) {
-    derived = createHash("sha256").update("ccdx-context-compaction-v1\0").update(key).digest();
-    if (keyCache.size >= MAX_KEY_CACHE) keyCache.delete(keyCache.keys().next().value);
-    keyCache.set(key, derived);
-  }
-  return derived;
+  return createHash("sha256").update("ccdx-context-compaction-v1\0").update(key).digest();
 };
 
-export function sealContextCompaction(text, { key, scope, maxBytes = MAX_TEXT_BYTES, compress = false } = {}) {
-  const limit = Math.min(maxBytes, MAX_MAPPING_BYTES);
-  if (typeof text !== "string" || !text.trim() || typeof scope !== "string" || !scope) throw fail();
-  const raw = Buffer.from(text, "utf8");
-  if (raw.length > limit) throw fail();
-  let plain = raw, compressed = false;
-  if (compress && raw.length >= MIN_COMPRESS_BYTES) {
-    const deflated = deflateRawSync(raw, { level: 1 });
-    if (deflated.length < raw.length - MIN_COMPRESS_SAVINGS) {
-      plain = deflated;
-      compressed = true;
-    }
-  }
-  const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", keyFor(key), nonce);
-  cipher.setAAD(Buffer.from(compressed ? scope + "\0z" : scope));
-  const encoded = Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
-  return (compressed ? CCDX_COMPACTION_COMPRESSED_PREFIX : CCDX_COMPACTION_PREFIX) + encoded.toString("base64url");
+export function sealContextCompaction(text, { key, scope, maxBytes = MAX_TEXT_BYTES } = {}) {
+  if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > Math.min(maxBytes, MAX_MAPPING_BYTES) || typeof scope !== "string" || !scope) throw fail();
+  const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", keyFor(key), nonce);cipher.setAAD(Buffer.from(scope));
+  const encoded = Buffer.concat([nonce, cipher.update(text, "utf8"), cipher.final(), cipher.getAuthTag()]);
+  return CCDX_COMPACTION_PREFIX + encoded.toString("base64url");
 }
 
 export function openContextCompaction(value, { key, scope, maxBytes = MAX_TEXT_BYTES } = {}) {
   try {
-    const limit = Math.min(maxBytes, MAX_MAPPING_BYTES);
-    const compressed = typeof value === "string" && value.startsWith(CCDX_COMPACTION_COMPRESSED_PREFIX);
-    const prefix = compressed
-      ? CCDX_COMPACTION_COMPRESSED_PREFIX
-      : typeof value === "string" && value.startsWith(CCDX_COMPACTION_PREFIX)
-        ? CCDX_COMPACTION_PREFIX
-        : null;
-    if (!prefix || value.length > (limit + 28) * 4 / 3 + prefix.length + 4 || typeof scope !== "string" || !scope) throw fail();
-    const payload = value.slice(prefix.length);
+    if (typeof value !== "string" || !value.startsWith(CCDX_COMPACTION_PREFIX) || value.length > (Math.min(maxBytes, MAX_MAPPING_BYTES) + 28) * 4 / 3 + CCDX_COMPACTION_PREFIX.length + 4
+      || typeof scope !== "string" || !scope) throw fail();
+    const payload = value.slice(CCDX_COMPACTION_PREFIX.length);
     if (!/^[\w-]+$/.test(payload)) throw fail();
     const encoded = Buffer.from(payload, "base64url");if (encoded.length <= 28 || encoded.toString("base64url") !== payload) throw fail();
-    const decipher = createDecipheriv("aes-256-gcm", keyFor(key), encoded.subarray(0, 12));
-    decipher.setAAD(Buffer.from(compressed ? scope + "\0z" : scope));
-    decipher.setAuthTag(encoded.subarray(-16));
-    const plain = Buffer.concat([decipher.update(encoded.subarray(12, -16)), decipher.final()]);
-    const bytes = compressed ? inflateRawSync(plain, { maxOutputLength: limit }) : plain;
-    if (bytes.length > limit) throw fail();
-    const text = bytes.toString("utf8");if (!text.trim()) throw fail();return text;
+    const decipher = createDecipheriv("aes-256-gcm", keyFor(key), encoded.subarray(0, 12));decipher.setAAD(Buffer.from(scope));decipher.setAuthTag(encoded.subarray(-16));
+    const text = Buffer.concat([decipher.update(encoded.subarray(12, -16)), decipher.final()]).toString("utf8");if (!text.trim()) throw fail();return text;
   } catch { throw fail(); }
 }
 

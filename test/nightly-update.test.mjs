@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, inspectNightlyRuntimes, listActiveProcessCommands, lookupNightlyRelease, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
+import { eligiblePatch, inspectNightlyRuntimes, lookupNightlyRelease, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -532,29 +532,7 @@ test('lookupNightlyRelease preserves release_unavailable when cancelling a non-O
   assert.equal(cancelled, 1);
 });
 
-test('listActiveProcessCommands validates self presence and fails closed on errors', async () => {
-  const selfPid = process.pid;
-  const darwin = await listActiveProcessCommands({
-    platform: 'darwin',
-    exec: async () => ({ stdout: `  1 /sbin/launchd\n ${selfPid} /usr/local/bin/node /tmp/test.mjs\n` }),
-  });
-  assert.deepEqual(darwin, ['/sbin/launchd', '/usr/local/bin/node /tmp/test.mjs']);
-  assert.equal(await listActiveProcessCommands({
-    platform: 'darwin',
-    exec: async () => ({ stdout: '  1 /sbin/launchd\n' }),
-  }), null, 'missing self PID must fail closed');
-  const win = await listActiveProcessCommands({
-    platform: 'win32',
-    exec: async () => ({ stdout: `4\tSystem\r\n${selfPid}\tnode.exe C:\\\\ccdx\\\\cli.mjs\r\n` }),
-  });
-  assert.deepEqual(win, ['System', 'node.exe C:\\\\ccdx\\\\cli.mjs']);
-  assert.equal(await listActiveProcessCommands({
-    platform: 'linux',
-    exec: async () => { throw new Error('ps failed'); },
-  }), null);
-});
-
-test('inspectNightlyRuntimes and reclaimLegacyUnowned require age >= 24h and verified unused process table', async t => {
+test('inspectNightlyRuntimes reports older unowned snapshots without reclaiming them', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-legacy-prune-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const unused = path.join(root, 'current-old111');
@@ -577,24 +555,10 @@ test('inspectNightlyRuntimes and reclaimLegacyUnowned require age >= 24h and ver
   assert.equal(summary.partial, 1);
 
   // Default prune preserves both complete unowned runtimes.
-  await pruneNightlyRuntimes(root, { listProcessCommands: async () => [] });
+  await pruneNightlyRuntimes(root);
   assert.equal(fs.existsSync(unused), true);
   assert.equal(fs.existsSync(inUse), true);
   assert.equal(fs.existsSync(partial), false);
 
-  // Opt-in legacy reclaim with null process table fails closed.
-  await pruneNightlyRuntimes(root, { reclaimLegacyUnowned: true, listProcessCommands: async () => null });
-  assert.equal(fs.existsSync(unused), true);
-  assert.equal(fs.existsSync(inUse), true);
-
-  // Opt-in legacy reclaim removes verified unused >24h snapshot while keeping active and fresh ones.
-  const pruned = await pruneNightlyRuntimes(root, {
-    reclaimLegacyUnowned: true,
-    listProcessCommands: async () => [`/opt/homebrew/bin/node ${path.join(inUse, 'codex-copilot-dx', 'bin', 'cli.mjs')}`],
-  });
-  assert.equal(pruned.removed, 1);
-  assert.equal(pruned.kept, 2);
-  assert.equal(fs.existsSync(unused), false);
-  assert.equal(fs.existsSync(inUse), true);
   assert.equal(fs.existsSync(fresh), true);
 });

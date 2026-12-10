@@ -1,12 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { planContextCompaction, compactionItems } from "../src/context-compaction-plan.mjs";
-import {
-  CCDX_COMPACTION_PREFIX,
-  CCDX_COMPACTION_COMPRESSED_PREFIX,
-  sealContextCompaction,
-  openContextCompaction,
-} from "../src/context-compaction-seal.mjs";
+import { sealContextCompaction, openContextCompaction } from "../src/context-compaction-seal.mjs";
 import { summaryRequest, readCompactionSummary } from "../src/context-compaction-wire.mjs";
 import { createContextCompactionService, expandGatewayCompaction, COMPACTION_USAGE_RECORDED, isCompactionRequest } from "../src/context-compaction.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
@@ -64,32 +59,6 @@ test("the gateway seal is self-contained and rejects tampering or another connec
   assert.notEqual(sealContextCompaction(text, { key, scope }), token);
   for (const [value, options] of [[token, { key: "b".repeat(64), scope }], [token, { key, scope: "another" }], [token.slice(0, -4) + "aaaa", { key, scope }], ["vendor:opaque", { key, scope }]])
     assert.throws(() => openContextCompaction(value, options), { code: "ccdx_compaction_state_invalid" });
-});
-
-test("compressed gateway seal shrinks large records, enforces maxBytes on inflate, and authenticates compression mode", () => {
-  const key = "c".repeat(64), scope = "continuation:scope";
-  const small = "short payload";
-  const smallToken = sealContextCompaction(small, { key, scope, compress: true });
-  assert.ok(smallToken.startsWith(CCDX_COMPACTION_PREFIX));
-  assert.equal(openContextCompaction(smallToken, { key, scope }), small);
-
-  const large = JSON.stringify({ fingerprint: "abc", value: "reasoning-segment-".repeat(400) });
-  const plainToken = sealContextCompaction(large, { key, scope, compress: false });
-  const compressedToken = sealContextCompaction(large, { key, scope, compress: true });
-  assert.ok(plainToken.startsWith(CCDX_COMPACTION_PREFIX));
-  assert.ok(compressedToken.startsWith(CCDX_COMPACTION_COMPRESSED_PREFIX));
-  assert.ok(compressedToken.length < plainToken.length / 4);
-  assert.equal(openContextCompaction(plainToken, { key, scope }), large);
-  assert.equal(openContextCompaction(compressedToken, { key, scope }), large);
-
-  // Prefix swapping must fail AAD authentication.
-  const swappedToPlain = CCDX_COMPACTION_PREFIX + compressedToken.slice(CCDX_COMPACTION_COMPRESSED_PREFIX.length);
-  const swappedToCompressed = CCDX_COMPACTION_COMPRESSED_PREFIX + plainToken.slice(CCDX_COMPACTION_PREFIX.length);
-  assert.throws(() => openContextCompaction(swappedToPlain, { key, scope }), { code: "ccdx_compaction_state_invalid" });
-  assert.throws(() => openContextCompaction(swappedToCompressed, { key, scope }), { code: "ccdx_compaction_state_invalid" });
-
-  // Inflated output exceeding maxBytes is rejected (zip-bomb defense).
-  assert.throws(() => openContextCompaction(compressedToken, { key, scope, maxBytes: 512 }), { code: "ccdx_compaction_state_invalid" });
 });
 
 test("summary jobs preserve the selected model and reasoning while carrying no executable tools", () => {

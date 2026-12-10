@@ -339,8 +339,8 @@ test("collectDoctorChecks reports stale image host launcher, stale runtimes, and
     home, env, platform: "darwin", checkAdapter: false,
     inspectNightlyRuntimesFn: async () => ({ total: 3, staleLeased: 0, partial: 0, legacyUnowned: 2 }),
   });
-  const rtWarn = runtimeChecks.find(check => check.id === "nightly-runtimes");
-  assert.equal(rtWarn?.kind, "warn");
-  assert.equal(rtWarn?.fix, "ccdx doctor --fix");
-  assert.match(rtWarn?.message, /2 stale or legacy unowned directories/);
+  const runtimeCheck = runtimeChecks.find(check => check.id === "nightly-runtimes");
+  assert.equal(runtimeCheck?.kind, "ok");
+  assert.equal(runtimeCheck?.fix, undefined);
+  assert.match(runtimeCheck?.message, /older runtime snapshots kept because they lack a lease: 2/);
 });

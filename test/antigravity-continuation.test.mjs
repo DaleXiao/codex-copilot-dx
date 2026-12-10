@@ -818,7 +818,7 @@ test("capacity reclamation keeps recent settled proofs and overdue unresolved tu
   const { open } = fixture(t);
   const day = 24 * 60 * 60 * 1000;
   let clock = day;
-  const store = open({ now: () => clock, maxBytes: 10_500 });
+  const store = open({ now: () => clock, maxBytes: 11_200 });
   const owner = "owner", payload = { blob: incompressibleText("cap", 2_500) };
   store.change("expired", owner, db => db.put("attempt", "done", "complete", payload));
   store.change("waiting", owner, db => db.put("attempt", "tool", "tool_wait", payload));
@@ -850,31 +850,28 @@ test("capacity error rolls back atomically and preserves existing records when n
   assert.equal(store.view("protected", owner, db => db.get("attempt", "a2")), undefined);
 });
 
-test("capacity pressure LRU-evicts oldest inactive completed scopes beyond 24h while keeping recent and active scopes", t => {
+test("capacity pressure preserves completed scopes inside the retention window", t => {
   const { open } = fixture(t);
   const hour = 60 * 60 * 1000;
   const day = 24 * hour;
   let clock = 10 * day;
-  const store = open({ now: () => clock, maxBytes: 10_500 });
+  const store = open({ now: () => clock, maxBytes: 11_200 });
   const owner = "owner";
   const blob = seed => ({ blob: incompressibleText(seed, 2_500) });
 
-  // Oldest inactive completed scope (5 days old) -> eligible for pressure LRU eviction.
   store.change("oldest-done", owner, db => db.put("attempt", "a1", "complete", blob("oldest")));
   clock += day;
-  // Unresolved waiting scope (4 days old) -> NEVER evicted despite age.
   store.change("waiting-scope", owner, db => db.put("attempt", "w1", "tool_wait", blob("waiting")));
   clock += 3 * day + 23 * hour;
-  // Recent settled scope (1 hour old, inside 24h grace window) -> protected.
   store.change("recent-done", owner, db => db.put("tools", "t1", "verified", blob("recent")));
   clock += hour;
-  // Current scope write pushes total past maxBytes -> evicts oldest-done down below 85% target.
-  store.change("current", owner, db => db.put("attempt", "c1", "sent", blob("current")));
+  assert.throws(() => store.change("current", owner, db => db.put("attempt", "c1", "sent", blob("current"))),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_capacity" });
 
-  assert.equal(store.view("oldest-done", owner, db => db.get("attempt", "a1")), undefined);
+  assert.equal(store.view("oldest-done", owner, db => db.get("attempt", "a1"))?.state, "complete");
   assert.equal(store.view("waiting-scope", owner, db => db.get("attempt", "w1"))?.state, "tool_wait");
   assert.equal(store.view("recent-done", owner, db => db.get("tools", "t1"))?.state, "verified");
-  assert.equal(store.view("current", owner, db => db.get("attempt", "c1"))?.state, "sent");
+  assert.equal(store.view("current", owner, db => db.get("attempt", "c1")), undefined);
 });
 
 test("proofLookup invalidates across external SQLite connections via data_version and on transaction rollback", t => {

@@ -333,13 +333,17 @@ export async function collectDoctorChecks({
   if (fs.existsSync(runtimeRoot)) {
     try {
       const runtimes = await inspectNightlyRuntimesFn(runtimeRoot);
-      const reclaimable = (runtimes?.staleLeased || 0) + (runtimes?.partial || 0) + (runtimes?.legacyUnowned || 0);
-      if (reclaimable > 0) {
+      const reclaimable = (runtimes?.staleLeased || 0) + (runtimes?.partial || 0);
+      const legacy = runtimes?.legacyUnowned || 0;
+      if (reclaimable || legacy) {
         checks.push({
           id: "nightly-runtimes",
-          kind: "warn",
-          message: `Runtime snapshots: ${reclaimable} stale or legacy unowned ${reclaimable === 1 ? "directory" : "directories"} present; run ccdx doctor --fix to clean verified unused snapshots`,
-          fix: "ccdx doctor --fix",
+          kind: reclaimable ? "warn" : "ok",
+          message: [
+            reclaimable && `Stale runtime snapshots eligible for cleanup: ${reclaimable}.`,
+            legacy && `Complete older runtime snapshots kept because they lack a lease: ${legacy}.`,
+          ].filter(Boolean).join(" "),
+          ...(reclaimable ? { fix: "ccdx doctor --fix" } : {}),
         });
       }
     } catch { /* Read-only runtime inspection is best-effort. */ }

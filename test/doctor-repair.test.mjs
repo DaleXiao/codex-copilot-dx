@@ -222,7 +222,7 @@ test("createAntigravityCatalogIdentifiers clears obsolete gemini_antigravity_cat
   assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(settingsPath, "utf8")), "gemini_antigravity_catalog_seed"), false);
 });
 
-test("doctor --fix cleans stale partial and verified-unused legacy unowned runtimes while preserving active, recent, or unverified snapshots", async t => {
+test("doctor --fix cleans stale partial runtimes and preserves complete snapshots without an ownership record", async t => {
   const f = fixture(t);
   const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
   const oldOrphan = path.join(root, "current-old999");
@@ -239,22 +239,6 @@ test("doctor --fix cleans stale partial and verified-unused legacy unowned runti
   fs.utimesSync(activeOrphan, ancient, ancient);
   fs.utimesSync(incomplete, ancient, ancient);
 
-  // If process inspection fails, complete legacy unowned runtimes are preserved.
-  const failClosed = await repairDoctor({
-    ...f,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-    listProcessCommands: async () => null,
-  });
-  assert.match(failClosed.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
-  assert.equal(fs.existsSync(incomplete), false);
-  assert.equal(fs.existsSync(oldOrphan), true);
-  assert.equal(fs.existsSync(activeOrphan), true);
-
-  // With verified process table, unused >24h orphan is reclaimed while active and recent ones survive.
   const checks = await repairDoctor({
     ...f,
     command: () => ({ status: "not_applicable" }),
@@ -262,14 +246,12 @@ test("doctor --fix cleans stale partial and verified-unused legacy unowned runti
     inspectConfig: () => [],
     savedToken: () => "fixture",
     predictionSettings: () => ({ enabled: false }),
-    listProcessCommands: async () => [`node ${path.join(activeOrphan, "codex-copilot-dx", "bin", "cli.mjs")}`],
   });
-  const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
-  assert.equal(runtimeCheck?.kind, "ok");
-  assert.equal(runtimeCheck?.result, "fixed_verified");
-  assert.match(runtimeCheck.message, /removed 1 stale directory \(2 preserved\)/);
-  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.match(checks.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
+  assert.equal(fs.existsSync(incomplete), false);
+  assert.equal(fs.existsSync(oldOrphan), true);
   assert.equal(fs.existsSync(activeOrphan), true);
+
   assert.equal(fs.existsSync(recentOrphan), true);
 });
 
@@ -305,12 +287,11 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
     predictionSettings: () => ({ enabled: false }),
     inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
     prepareImageLauncher: async () => { throw new Error("App unavailable"); },
-    listProcessCommands: async () => [],
   });
   assert.equal(failedChecks.find(check => check.id === "image-host-launcher")?.kind, "warn");
   assert.equal(fs.existsSync(snapDir), true, "snapshot referenced by unrefreshed launcher must be excluded from pruning");
 
-  // When launcher refresh succeeds, wrapper updates to stable entry and stale snapshot is reclaimed.
+  // When launcher refresh succeeds, the wrapper updates to the installed entry.
   const okChecks = await repairDoctor({
     home: f.home, env, platform: "darwin",
     command: () => ({ status: "not_applicable" }),
@@ -326,11 +307,9 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
       discoverApp: async () => ({ app: path.join(f.home, "ChatGPT.app") }),
       exec: async () => ({ stdout: "codex-cli 0.166.0" }),
     }),
-    listProcessCommands: async () => [],
   });
   assert.equal(okChecks.find(check => check.id === "image-host-launcher")?.result, "fixed_verified");
-  assert.equal(okChecks.find(check => check.id === "nightly-runtimes")?.result, "fixed_verified");
-  assert.equal(fs.existsSync(snapDir), false, "unreferenced stale snapshot should be cleaned after launcher refresh");
+  assert.equal(fs.existsSync(snapDir), true, "an older snapshot without a lease remains available");
 
   // Custom non-CCDX launcher is preserved without overwriting.
   fs.writeFileSync(launcherPath, "#!/bin/sh\nexec /custom/codex \"$@\"\n", { mode: 0o700 });

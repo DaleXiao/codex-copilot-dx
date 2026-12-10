@@ -7,93 +7,24 @@ import { createApiNetwork } from "../src/providers/api-network.mjs";
 import { fetchCopilotUpstream } from "../src/copilot.mjs";
 import { proveUpstreamNotSent, upstreamProvenNotSent } from "../src/source-transport.mjs";
 
-test("rechecking the same proxy route reuses its Copilot connection pool without blocking callers", async () => {
-  let clock = 0, builds = 0, retires = 0, probes = 0, unchanged = true;
-  let probeGate = null;
-  const used = [];
+test("rechecking the same proxy route reuses its Copilot connection pool", async () => {
+  let clock = 0, builds = 0, retires = 0, unchanged = true;
   const fetch = createCopilotNetwork({ now: () => clock, env: {}, create: async () => {
-    const id = ++builds;
-    return {
-      healthy: () => true,
-      routeUnchanged: async () => {
-        probes++;
-        if (probeGate) await probeGate.promise;
-        return unchanged;
-      },
-      fetch: async () => { used.push(id); return Response.json({ id }); },
-      retire: () => { retires++; },
-    };
+    builds++;
+    return { healthy: () => true, routeUnchanged: async () => unchanged,
+      fetch: async () => Response.json({ reused: true }), retire: () => { retires++; } };
   } });
   const request = () => fetch("https://example.test/chat/completions", { method: "POST", body: "fixture" });
   await request();
-  assert.equal(builds, 1);
-
-  // Expired route recheck runs singleflight in background without blocking foreground requests.
-  probeGate = Promise.withResolvers();
   clock = 31000;
   await Promise.all([request(), request()]);
-  assert.equal(probes, 1, "concurrent requests must share a single background route probe");
   assert.equal(builds, 1);
   assert.equal(retires, 0);
-  probeGate.resolve();
-  probeGate = null;
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(builds, 1);
-  assert.equal(retires, 0);
-
-  // When background probe detects a route change, it swaps in a fresh pool and retires the old one.
   unchanged = false;
   clock += 31000;
   await request();
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
   assert.equal(builds, 2);
   assert.equal(retires, 1);
-  await request();
-  assert.equal(used.at(-1), 2);
-});
-
-test("background route revalidation errors keep healthy pools with backoff and avoid unhandled rejections", async (t) => {
-  const unhandled = [];
-  const onUnhandled = reason => unhandled.push(reason);
-  process.on("unhandledRejection", onUnhandled);
-  t.after(() => process.off("unhandledRejection", onUnhandled));
-
-  let clock = 0, builds = 0, retires = 0, failCreate = false;
-  const fetch = createCopilotNetwork({ now: () => clock, env: {}, create: async () => {
-    if (failCreate) throw new Error("transient proxy failure");
-    const id = ++builds;
-    return {
-      healthy: () => true,
-      routeUnchanged: async () => false,
-      fetch: async () => Response.json({ id }),
-      retire: () => { retires++; },
-    };
-  } });
-  const request = () => fetch("https://example.test/chat/completions", { method: "POST", body: "fixture" });
-  await request();
-  assert.equal(builds, 1);
-
-  failCreate = true;
-  clock = 31000;
-  const res = await request();
-  assert.equal(res.status, 200);
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(builds, 1);
-  assert.equal(retires, 0);
-  assert.equal(unhandled.length, 0);
-
-  // After backoff expires and create recovers, replacement succeeds cleanly.
-  failCreate = false;
-  clock += 6000;
-  await request();
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(builds, 2);
-  assert.equal(retires, 1);
-  assert.equal(unhandled.length, 0);
 });
 
 test("Windows Copilot pools keep an extended request deadline separate from the default", async () => {

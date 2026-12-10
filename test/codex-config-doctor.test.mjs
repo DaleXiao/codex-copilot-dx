@@ -144,3 +144,35 @@ test("doctor reports unsafe startup edits without throwing or revealing configur
   assert.doesNotMatch(JSON.stringify(checks), /sensitive-value/);
   assert.deepEqual(fs.readFileSync(file), before);
 });
+
+test("doctor warns read-only when unmanaged ANTHROPIC_BASE_URL points to CCDX with inactive Claude clients", async (t) => {
+  const base = initialCodexConfig(2026, "127.0.0.1");
+  const content = base.replace(
+    'OPENAI_API_KEY = "dummy"',
+    'OPENAI_API_KEY = "dummy"\nANTHROPIC_BASE_URL = "http://127.0.0.1:2026"\nANTHROPIC_AUTH_TOKEN = "sensitive-anthropic-secret"',
+  );
+  const { home, file } = fixture(t, content);
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+  const before = fs.readFileSync(file);
+  const checks = inspectCodexConfig({ home, env });
+  const warn = checks.find(check => check.kind === "warn" && /ANTHROPIC_BASE_URL/.test(check.message));
+  assert.ok(warn, "should warn when unmanaged ANTHROPIC_BASE_URL points to CCDX without active Claude client");
+  assert.doesNotMatch(JSON.stringify(checks), /sensitive-anthropic-secret/);
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  // Repair must never delete unmanaged ANTHROPIC_* keys.
+  const { repairCodexConfig } = await import("../src/codex-config-doctor.mjs");
+  const repaired = repairCodexConfig({ home, env });
+  assert.equal(repaired.status, "unchanged");
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  // Once a Claude client has an active source, the warning disappears.
+  const { accessSettingsPath, defaultAccessSettings } = await import("../src/access-settings.mjs");
+  const accessFile = accessSettingsPath({ home, env });
+  fs.mkdirSync(path.dirname(accessFile), { recursive: true });
+  const activeAccess = defaultAccessSettings();
+  activeAccess.clients.claude_code.source = "m365";
+  fs.writeFileSync(accessFile, JSON.stringify(activeAccess));
+  const afterChecks = inspectCodexConfig({ home, env });
+  assert.equal(afterChecks.some(check => /ANTHROPIC_BASE_URL/.test(check.message)), false);
+});

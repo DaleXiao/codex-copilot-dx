@@ -10,6 +10,7 @@ import { requestPredictionFix } from "./native-prediction-fix.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
 import { inspectGeminiApp } from "./gemini-app.mjs";
+import { inspectImageHostLauncher, prepareImageHostLaunch } from "./codex-image-host-launch.mjs";
 import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
 
 const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
@@ -28,7 +29,8 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
   inspectAntigravityApp = inspectGeminiApp,
-  pruneRuntimes = pruneNightlyRuntimes,
+  inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
+  pruneRuntimes = pruneNightlyRuntimes, listProcessCommands,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -87,11 +89,37 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         message: "Antigravity model catalog slots preserved; review Antigravity settings and conversation files" };
     });
   }
+  let currentLauncher = null;
+  if (platform === "darwin") {
+    try { currentLauncher = inspectImageLauncher({ home, env, host, port, platform }); } catch { currentLauncher = null; }
+    if (currentLauncher?.exists) {
+      await run("image-host-launcher", async () => {
+        if (currentLauncher.valid) {
+          return { kind: "ok", result: "unchanged", message: "Native image host launcher unchanged and verified" };
+        }
+        if (!currentLauncher.owned) {
+          return { kind: "warn", result: "preserved", message: "Custom or unreadable native image host launcher preserved; review manually" };
+        }
+        const prepared = await prepareImageLauncher({ home, env, host, port, platform });
+        if (!prepared) {
+          return { kind: "info", result: "preserved", message: "Native image host is disabled; stale launcher preserved without modification" };
+        }
+        currentLauncher = inspectImageLauncher({ home, env, host, port, platform });
+        return currentLauncher.valid
+          ? { kind: "ok", result: "fixed_verified", message: "Native image host launcher refreshed and verified" }
+          : { kind: "warn", result: "needs_review", message: `Native image host launcher still reports ${currentLauncher.status}; review manually` };
+      });
+    }
+  }
   await run("nightly-runtimes", async () => {
     const root = nightlyRuntimeRoot({ home });
     if (!fs.existsSync(root)) return { kind: "info", result: "unchanged", message: "Runtime snapshots: none present" };
+    const launcherExcluded = currentLauncher?.runtime_snapshot ? [currentLauncher.runtime_snapshot] : [];
     const result = await pruneRuntimes(root, {
-      exclude: activeRuntimeExclude(root),
+      exclude: [...activeRuntimeExclude(root), ...launcherExcluded],
+      reclaimLegacyUnowned: true,
+      platform,
+      ...(listProcessCommands ? { listProcessCommands } : {}),
     });
     const removed = Number(result?.removed) || 0;
     const kept = Number(result?.kept) || 0;

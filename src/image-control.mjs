@@ -1,7 +1,6 @@
-import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { adapterBaseUrl, ADAPTER_PROTOCOL_VERSION } from "./running-adapter.mjs";
-import { imageHostLauncherPath } from "./codex-image-host-launch.mjs";
+import { inspectImageHostLauncher } from "./codex-image-host-launch.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
 import { readBoundedResponseText } from "./upstream-body.mjs";
 import { controlCodexLaunch } from "./codex-launch-control.mjs";
@@ -17,13 +16,14 @@ export async function checkImageConnection({ host = "127.0.0.1", port = 2026, fe
   } catch { return { state: "unreachable", scope: "node_loopback", app_path: "unconfirmed" }; }
 }
 
-export async function controlImage(operation, { connection = checkImageConnection, readSummary = imageSetupSummary, ...options } = {}) {
+export async function controlImage(operation, { connection = checkImageConnection, readSummary = imageSetupSummary, inspectLauncher = inspectImageHostLauncher, ...options } = {}) {
   if (!["check", "repair", "open", "focus", "restart"].includes(operation)) throw new Error("Unknown image control");
   if (operation === "check") {
     const checked = await controlCodexLaunch("check", { ...options, readSummary, intent: "image" });
     const summary = readSummary({ ...options, models: options.models || [] });
+    const launcher = inspectLauncher(options);
     return { status: "checked", connection: await connection({ host: options.host, port: options.port }),
-      launcher_present: fs.existsSync(imageHostLauncherPath(options)), runtime: options.state?.snapshot(), app: checked.app, ...summary };
+      launcher_present: launcher.exists, launcher, runtime: options.state?.snapshot(), app: checked.app, ...summary };
   }
   return controlCodexLaunch(operation, { ...options, readSummary, intent: "image" });
 }

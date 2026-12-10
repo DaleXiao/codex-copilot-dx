@@ -20,6 +20,9 @@ import { readPredictionSettings } from "./native-prediction-profile.mjs";
 import { inspectPredictionEnvironment } from "./native-prediction-environment.mjs";
 import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
+import { inspectImageHostLauncher } from "./codex-image-host-launch.mjs";
+import { autoLaunchEnabled } from "./launcher.mjs";
+import { inspectNightlyRuntimes, nightlyRuntimeRoot } from "./nightly-update.mjs";
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
@@ -198,6 +201,8 @@ export async function collectDoctorChecks({
   readPredictionSettingsFn = readPredictionSettings,
   inspectPredictionEnvironmentFn = inspectPredictionEnvironment,
   readImageProviderConfigFn = imageSetupSummary,
+  inspectImageHostLauncherFn = inspectImageHostLauncher,
+  inspectNightlyRuntimesFn = inspectNightlyRuntimes,
   inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
   providerControlFn,
 } = {}) {
@@ -224,12 +229,41 @@ export async function collectDoctorChecks({
     else if (["darwin", "win32"].includes(platform)) {
       const environment = inspectPredictionEnvironmentFn({ env, platform });
       checks.push({ kind: environment.summary.tls.extra_ca === "unreadable_or_invalid" ? "warn" : "info", message: formatPredictionEnvironment(environment.summary) });
+      if (environment.summary?.network?.type && environment.summary.network.type !== "direct" && !autoLaunchEnabled(env, { home })) {
+        checks.push({
+          id: "prediction-launch",
+          kind: "info",
+          message: `Prediction proxy (${environment.summary.network.source}/${environment.summary.network.type}) preserves Codex Preferences without persistent PAC and Codex auto-launch is off; open Codex via CCDX so it receives --proxy-pac-url`,
+          fix: "ccdx app codex prediction open",
+        });
+      }
     } else checks.push({ kind: "warn", message: "Native predictions require macOS or Windows; existing settings preserved" });
   } catch { checks.push({ kind: "warn", message: "Prediction environment could not be verified; existing routing and trust settings preserved", fix: "ccdx app codex prediction status" }); }
   try {
     const image = readImageProviderConfigFn({ home, env, strict: true });
     checks.push({ kind: "info", message: image?.configured ? "Native images use GitHub Copilot; no provider request was made" : "Native images need GitHub Copilot access" });
   } catch { checks.push({ kind: "warn", message: "Image provider configuration is invalid; core service is unaffected", fix: "ccdx app codex image status" }); }
+  if (platform === "darwin") {
+    try {
+      const launcher = inspectImageHostLauncherFn({ home, env, host, port, platform });
+      if (launcher?.exists) {
+        if (launcher.valid) {
+          checks.push({ id: "image-host-launcher", kind: "ok", message: "Native image host launcher is ready" });
+        } else if (launcher.status === "custom") {
+          checks.push({ id: "image-host-launcher", kind: "info", message: "Native image host launcher is custom/user-managed; preserved" });
+        } else {
+          checks.push({
+            id: "image-host-launcher",
+            kind: "warn",
+            message: `Native image host launcher needs refresh (${launcher.status}); run ccdx doctor --fix`,
+            fix: "ccdx doctor --fix",
+          });
+        }
+      }
+    } catch {
+      checks.push({ id: "image-host-launcher", kind: "warn", message: "Native image host launcher could not be inspected; existing file preserved" });
+    }
+  }
   const updateEnvironment = inspectUpdateEnvironmentFn();
   const updateMessage = updateEnvironment.state === "different" ? "npm update target differs from this CCDX installation; review PATH/prefix before updating"
       : updateEnvironment.state === "unavailable" ? "npm update environment could not be verified; installer settings were not changed"
@@ -289,9 +323,26 @@ export async function collectDoctorChecks({
     }
     const inspectClient = inspectCodexClientFn || (await import("./codex-client-doctor.mjs")).inspectCodexClient;
     for (const check of await inspectClient({ home, host, port, fetchImpl, running })) {
+      if (check.id === "prediction-launch" && checks.some(previous => previous.id === "prediction-launch")) continue;
       if (!check.message?.startsWith("Prediction environment:") || !checks.some(previous =>
         previous.kind === check.kind && previous.message === check.message)) checks.push(check);
     }
+  }
+
+  const runtimeRoot = nightlyRuntimeRoot({ home });
+  if (fs.existsSync(runtimeRoot)) {
+    try {
+      const runtimes = await inspectNightlyRuntimesFn(runtimeRoot);
+      const reclaimable = (runtimes?.staleLeased || 0) + (runtimes?.partial || 0) + (runtimes?.legacyUnowned || 0);
+      if (reclaimable > 0) {
+        checks.push({
+          id: "nightly-runtimes",
+          kind: "warn",
+          message: `Runtime snapshots: ${reclaimable} stale or legacy unowned ${reclaimable === 1 ? "directory" : "directories"} present; run ccdx doctor --fix to clean verified unused snapshots`,
+          fix: "ccdx doctor --fix",
+        });
+      }
+    } catch { /* Read-only runtime inspection is best-effort. */ }
   }
 
   const antigravitySlots = inspectAntigravityCatalogIdentifiersFn({ home, env });

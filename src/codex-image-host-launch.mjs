@@ -1,25 +1,111 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { userSettingsPath, servicePreferences } from "./user-settings.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
+import { readBoundedFileSync } from "./bounded-file.mjs";
 import { installedPredictionApp } from "./native-prediction-app.mjs";
 import { adapterBaseUrl } from "./running-adapter.mjs";
+import { nightlyRuntimeRoot } from "./nightly-update.mjs";
 
 const execute = promisify(execFile);
 const PREFIX = "#!/bin/sh\n# CCDX native image host\n";
 const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
+export function defaultImageHostEntry(env = process.env) {
+  return (env.CCDX_SUPERVISED_SERVICE === "1" && env.CCDX_SUPERVISED_IMAGE_HOST_ENTRY) ||
+    fileURLToPath(new URL("../bin/codex-image-host.mjs", import.meta.url));
+}
+
 export function imageHostLauncherPath(options = {}) {
   return path.join(path.dirname(userSettingsPath(options)), "native-image-host", "codex-cli");
 }
 
+function parseSingleQuotedTokens(text) {
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+    if (i >= text.length) break;
+    if (text[i] !== "'") return null;
+    i++;
+    let value = "";
+    let closed = false;
+    while (i < text.length) {
+      if (text[i] === "'") {
+        if (text.startsWith("'\"'\"'", i)) {
+          value += "'";
+          i += 5;
+          continue;
+        }
+        i++;
+        closed = true;
+        break;
+      }
+      value += text[i++];
+    }
+    if (!closed) return null;
+    tokens.push(value);
+  }
+  return tokens;
+}
+
+function runtimeSnapshotForPath(target, runtimeRoot) {
+  if (!target) return null;
+  const resolvedRoot = path.resolve(runtimeRoot);
+  const rel = path.relative(resolvedRoot, path.resolve(target));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const top = rel.split(path.sep)[0];
+  return top && /^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(top) ? path.join(resolvedRoot, top) : null;
+}
+
+export function inspectImageHostLauncher({
+  env = process.env, home = os.homedir(), platform = process.platform, host = "127.0.0.1", port = 2026,
+  entry = defaultImageHostEntry(env),
+} = {}) {
+  const wrapper = imageHostLauncherPath({ env, home });
+  const base = { applicable: platform === "darwin", exists: false, owned: false, valid: false, path: wrapper,
+    node: null, entry: null, codex: null, base_url: null, runtime_snapshot: null };
+  if (platform !== "darwin") return { ...base, valid: true, status: "not_applicable" };
+  if (!fs.existsSync(wrapper)) return { ...base, status: "missing" };
+  let content;
+  try { content = readBoundedFileSync(wrapper, { encoding: "utf8", maxBytes: 16384 }); }
+  catch { return { ...base, exists: true, status: "unreadable" }; }
+  if (!content.startsWith(PREFIX)) return { ...base, exists: true, status: "custom" };
+  const lines = content.slice(PREFIX.length).split(/\r?\n/).filter(Boolean);
+  if (lines.length !== 4 || !lines[0].startsWith("if [ -f ") || !lines[0].endsWith(" ]; then")
+    || !lines[1].startsWith("  exec ") || !lines[1].endsWith(' "$@"')
+    || lines[2] !== "fi"
+    || !lines[3].startsWith("exec ") || !lines[3].endsWith(' "$@"')) {
+    return { ...base, exists: true, owned: true, status: "invalid" };
+  }
+  const ifTokens = parseSingleQuotedTokens(lines[0].slice("if [ -f ".length, -" ]; then".length));
+  const execTokens = parseSingleQuotedTokens(lines[1].slice("  exec ".length, -' "$@"'.length));
+  const fallbackTokens = parseSingleQuotedTokens(lines[3].slice("exec ".length, -' "$@"'.length));
+  if (!ifTokens || ifTokens.length !== 1 || !fallbackTokens || fallbackTokens.length !== 1
+    || !execTokens || execTokens.length !== 7 || execTokens[2] !== "--codex" || execTokens[4] !== "--base-url" || execTokens[6] !== "--"
+    || ifTokens[0] !== execTokens[1] || fallbackTokens[0] !== execTokens[3]) {
+    return { ...base, exists: true, owned: true, status: "invalid" };
+  }
+  const [parsedNode, parsedEntry, , parsedCodex, , parsedBaseUrl] = execTokens;
+  const runtimeRoot = nightlyRuntimeRoot({ home });
+  const snapshotDir = runtimeSnapshotForPath(parsedEntry, runtimeRoot);
+  const details = { ...base, exists: true, owned: true, node: parsedNode, entry: parsedEntry, codex: parsedCodex,
+    base_url: parsedBaseUrl, runtime_snapshot: snapshotDir };
+  if (!fs.existsSync(parsedNode)) return { ...details, status: "stale_node" };
+  if (!fs.existsSync(parsedEntry)) return { ...details, status: "stale_entry" };
+  if (snapshotDir && path.resolve(parsedEntry) !== path.resolve(entry)) return { ...details, status: "stale_entry" };
+  if (!fs.existsSync(parsedCodex)) return { ...details, status: "stale_codex" };
+  if (parsedBaseUrl !== adapterBaseUrl(host, port) + "/v1") return { ...details, status: "stale_base_url" };
+  return { ...details, valid: true, status: "ready" };
+}
+
 export async function prepareImageHostLaunch({ env = process.env, home, platform = process.platform, host = "127.0.0.1", port = 2026,
   discoverApp = installedPredictionApp, exec = execute, node = process.execPath,
-  entry = (env.CCDX_SUPERVISED_SERVICE === "1" && env.CCDX_SUPERVISED_IMAGE_HOST_ENTRY) ||
-    fileURLToPath(new URL("../bin/codex-image-host.mjs", import.meta.url)) } = {}) {
+  entry = defaultImageHostEntry(env) } = {}) {
   if (platform !== "darwin" || !servicePreferences({ env, home }).image_enabled) return null;
   const wrapper = imageHostLauncherPath({ env, home });
   if (env.CODEX_CLI_PATH?.trim() && path.resolve(env.CODEX_CLI_PATH) !== wrapper) throw new Error("A custom Codex CLI route is already configured; image host setup was preserved");

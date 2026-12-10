@@ -9,7 +9,9 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { execFileSync } from "node:child_process";
 import { addImageHostTool, createImageHostBridge, imageHostBaseUrl, runCodexImageHost } from "../src/codex-image-host.mjs";
-import { prepareImageHostLaunch } from "../src/codex-image-host-launch.mjs";
+import { prepareImageHostLaunch, inspectImageHostLauncher, imageHostLauncherPath } from "../src/codex-image-host-launch.mjs";
+import { createClientIntegration } from "../src/client-integration.mjs";
+import { controlImage } from "../src/image-control.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJ1sAAAAASUVORK5CYII=", "base64");
@@ -299,4 +301,89 @@ test("settings probe cancels non-OK response bodies cleanly before reporting ima
   const forwarded = await bridge.client({ id: 2, method: "thread/start", params: { cwd: root } });
   assert.equal(forwarded.params.dynamicTools, undefined);
   assert.equal(cancelled, 1);
+});
+
+test("inspectImageHostLauncher classifies ready, stale, transient snapshot, custom, and invalid wrappers", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-inspect-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = { XDG_CONFIG_HOME: path.join(root, "cfg") };
+  const app = path.join(root, "O'App.app");
+  const codex = path.join(app, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+  const stableEntry = path.join(root, "stable/bin/codex-image-host.mjs");
+  const snapDir = path.join(root, ".local/share/codex-copilot-dx/runtime/current-684f2b");
+  const snapEntry = path.join(snapDir, "codex-copilot-dx/bin/codex-image-host.mjs");
+  for (const file of [codex, stableEntry, snapEntry]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "fixture");
+  }
+
+  assert.equal(inspectImageHostLauncher({ home: root, env, platform: "linux" }).status, "not_applicable");
+  assert.equal(inspectImageHostLauncher({ home: root, env, platform: "darwin" }).status, "missing");
+
+  const launch = await prepareImageHostLaunch({
+    home: root, env, platform: "darwin", node: process.execPath, entry: stableEntry,
+    discoverApp: async () => ({ app }), exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+  });
+  const ready = inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry });
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.valid, true);
+  assert.equal(ready.entry, stableEntry);
+  assert.equal(ready.codex, codex);
+
+  // Port mismatch -> stale_base_url
+  assert.equal(inspectImageHostLauncher({ home: root, env, platform: "darwin", port: 9999, entry: stableEntry }).status, "stale_base_url");
+
+  // Wrapper pinned to transient runtime snapshot -> stale_entry + runtime_snapshot recorded
+  await prepareImageHostLaunch({
+    home: root, env, platform: "darwin", node: process.execPath, entry: snapEntry,
+    discoverApp: async () => ({ app }), exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+  });
+  const transient = inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry });
+  assert.equal(transient.status, "stale_entry");
+  assert.equal(transient.valid, false);
+  assert.equal(transient.runtime_snapshot, path.resolve(snapDir));
+
+  // Missing entry -> stale_entry
+  await fs.rm(snapEntry);
+  assert.equal(inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry }).status, "stale_entry");
+
+  // Invalid CCDX wrapper body -> invalid
+  await fs.writeFile(launch.env.CODEX_CLI_PATH, "#!/bin/sh\n# CCDX native image host\nbroken\n");
+  assert.equal(inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry }).status, "invalid");
+
+  // Custom wrapper -> custom
+  await fs.writeFile(launch.env.CODEX_CLI_PATH, "#!/bin/sh\nexec /custom/codex \"$@\"\n");
+  const custom = inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry });
+  assert.equal(custom.status, "custom");
+  assert.equal(custom.owned, false);
+
+  // controlImage("check") exposes launcher diagnostics alongside launcher_present
+  const checked = await controlImage("check", {
+    home: root, env, platform: "darwin",
+    connection: async () => ({ state: "verified" }),
+    readSummary: () => ({ enabled: true, configured: true }),
+    inspectLauncher: () => ({ exists: true, owned: true, valid: false, status: "stale_entry" }),
+    inspect: async () => ({ status: "stopped" }),
+  });
+  assert.equal(checked.launcher_present, true);
+  assert.equal(checked.launcher.status, "stale_entry");
+
+  // createClientIntegration.refreshImageHostLauncher refreshes stale owned wrappers regardless of auto-launch
+  let prepareCalls = 0;
+  const integration = createClientIntegration({
+    port: 2026, host: "127.0.0.1",
+    inspectImageLauncher: () => ({ applicable: true, exists: true, owned: true, valid: false, status: "stale_entry" }),
+    prepareImageLauncher: async () => { prepareCalls++; return { env: { CODEX_CLI_PATH: imageHostLauncherPath({ home: root, env }) } }; },
+  });
+  await integration.refreshImageHostLauncher({ home: root, env, platform: "darwin" });
+  assert.equal(prepareCalls, 1);
+
+  let skippedCalls = 0;
+  const cleanIntegration = createClientIntegration({
+    port: 2026, host: "127.0.0.1",
+    inspectImageLauncher: () => ({ applicable: true, exists: true, owned: true, valid: true, status: "ready" }),
+    prepareImageLauncher: async () => { skippedCalls++; return null; },
+  });
+  await cleanIntegration.refreshImageHostLauncher({ home: root, env, platform: "darwin" });
+  assert.equal(skippedCalls, 0);
 });

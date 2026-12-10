@@ -11,6 +11,7 @@ import { runPredictionOperation } from "./prediction-operations.mjs";
 // The CLI composes the services; this module owns optional client integration
 // lifecycle. It never forwards model requests or depends on dashboard rendering.
 export function createClientIntegration({ port, host, info = () => {}, warning = () => {}, configLog,
+  inspectImageLauncher, prepareImageLauncher,
   startPrediction = async options => {
     const preparation = options.environment ? { configured: true, environment: options.environment }
       : await runPredictionOperation("startup", { autoSetup: options.autoSetup, env: process.env, platform: process.platform });
@@ -19,7 +20,7 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
   } } = {}) {
   const prediction = createPredictionState();
   let native = null;
-  let operation = null, operationName = null, closed = false;
+  let operation = null, operationName = null, closed = false, launcherRefresh = null;
   let pendingRoutePid = null, codexSetup = null;
   async function startPredictionBridge(expectedPort, environment, autoSetup = false) {
     const started = await startPrediction({ state: prediction, warning: info,
@@ -53,17 +54,40 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     operation = Promise.resolve().then(task).finally(() => { operation = null;operationName = null; });
     return operation;
   }
+  function refreshImageHostLauncher(options = {}) {
+    if (closed) return Promise.resolve(null);
+    if (launcherRefresh) return launcherRefresh;
+    launcherRefresh = (async () => {
+      const platform = options.platform ?? process.platform;
+      if (platform !== "darwin") return null;
+      try {
+        const mod = (!inspectImageLauncher || !prepareImageLauncher) ? await import("./codex-image-host-launch.mjs") : null;
+        const inspect = inspectImageLauncher || mod.inspectImageHostLauncher;
+        const prepare = prepareImageLauncher || mod.prepareImageHostLaunch;
+        const current = inspect({ host, port, ...options });
+        if (!current?.applicable || !current.owned || current.valid) return null;
+        if (!servicePreferences(options).image_enabled) return null;
+        return await prepare({ host, port, ...options });
+      } catch (error) {
+        warning(`Native image host launcher refresh skipped: ${error.message}`);
+        return null;
+      }
+    })().finally(() => { launcherRefresh = null; });
+    return launcherRefresh;
+  }
   function retireImages() {
     try {
       const retired = retireLegacyImages({ adapterPort: port, adapterHost: host });
       if (retired.preserved) warning("User-modified legacy image files were preserved; review them manually. The old image service is retired.");
     } catch { warning("Legacy image cleanup was incomplete; review the old image files before the next CCDX start. The old image service is retired."); }
+    runInBackground(() => refreshImageHostLauncher());
   }
   return {
     async imageHostLaunch(options = {}) {
-      try { return await (await import("./codex-image-host-launch.mjs")).prepareImageHostLaunch({ host, port, ...options }); }
+      try { return await (prepareImageLauncher || (await import("./codex-image-host-launch.mjs")).prepareImageHostLaunch)({ host, port, ...options }); }
       catch (error) { warning(error.message);return null; }
     },
+    refreshImageHostLauncher,
     retireImages,
     async configure({ initialModels } = {}) {
       try {

@@ -296,3 +296,51 @@ test("collectDoctorChecks reports Antigravity model catalog slot usage, warnings
   assert.equal(corruptSlot?.kind, "warn");
   assert.match(corruptSlot?.message, /could not be read/);
 });
+
+test("collectDoctorChecks reports stale image host launcher, stale runtimes, and non-direct prediction launch guidance", async () => {
+  const home = configuredHome();
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+
+  // F-04: non-direct proxy + prediction enabled + codex_auto_launch off -> prediction-launch guidance.
+  const proxyEnv = {
+    summary: { status: "adapted", network: { source: "system HTTPS", type: "http", bypass_rules: 0, cidr_rules: 0 }, tls: { extra_ca: "not_set" } },
+  };
+  const nonDirect = await collectDoctorChecks({
+    home, env, platform: "darwin", checkAdapter: false,
+    readPredictionSettingsFn: () => ({ enabled: true }),
+    inspectPredictionEnvironmentFn: () => proxyEnv,
+    inspectImageHostLauncherFn: () => ({ applicable: true, exists: true, owned: true, valid: false, status: "stale_entry" }),
+  });
+  const launchHint = nonDirect.find(check => check.id === "prediction-launch");
+  assert.equal(launchHint?.kind, "info");
+  assert.equal(launchHint?.fix, "ccdx app codex prediction open");
+  assert.match(launchHint?.message, /--proxy-pac-url/);
+
+  // F-02: stale launcher warns with doctor --fix hint.
+  const launcherWarn = nonDirect.find(check => check.id === "image-host-launcher");
+  assert.equal(launcherWarn?.kind, "warn");
+  assert.equal(launcherWarn?.fix, "ccdx doctor --fix");
+  assert.match(launcherWarn?.message, /stale_entry/);
+
+  // Direct proxy or codex_auto_launch on does not emit prediction-launch hint.
+  const direct = await collectDoctorChecks({
+    home, env: { ...env, CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", checkAdapter: false,
+    readPredictionSettingsFn: () => ({ enabled: true }),
+    inspectPredictionEnvironmentFn: () => proxyEnv,
+    inspectImageHostLauncherFn: () => ({ applicable: true, exists: true, owned: true, valid: true, status: "ready" }),
+  });
+  assert.equal(direct.some(check => check.id === "prediction-launch"), false);
+  assert.equal(direct.find(check => check.id === "image-host-launcher")?.kind, "ok");
+
+  // F-03: stale/legacy unowned runtime snapshots warn with doctor --fix hint.
+  const runtimeRoot = path.join(home, ".local", "share", "codex-copilot-dx", "runtime");
+  fs.mkdirSync(runtimeRoot, { recursive: true });
+  const runtimeChecks = await collectDoctorChecks({
+    home, env, platform: "darwin", checkAdapter: false,
+    inspectNightlyRuntimesFn: async () => ({ total: 3, staleLeased: 0, partial: 0, legacyUnowned: 2 }),
+  });
+  const rtWarn = runtimeChecks.find(check => check.id === "nightly-runtimes");
+  assert.equal(rtWarn?.kind, "warn");
+  assert.equal(rtWarn?.fix, "ccdx doctor --fix");
+  assert.match(rtWarn?.message, /2 stale or legacy unowned directories/);
+});

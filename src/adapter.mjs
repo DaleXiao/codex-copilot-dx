@@ -16,7 +16,7 @@ import { createLocalPrivacy } from "./local-privacy.mjs";
 import { status } from "./status.mjs";
 import { exportResponseHistory, importResponseHistory } from "./response-history.mjs";
 import { createTerminalActivityIndicator } from "./terminal-activity.mjs";
-import {runtimeStatusSummary} from "./status-summary.mjs";
+import { runtimeStatusSummary } from "./status-summary.mjs";
 import { ADAPTER_HEALTH_PATH, ADAPTER_PREDICTION_FIX_PATH, adapterHealthPayload } from "./running-adapter.mjs";
 import { ACTIVITY_EVENTS_PATH, createActivityEvents } from "./activity-events.mjs";
 import { runtimeUsageSnapshot } from "./usage-store.mjs";
@@ -28,10 +28,7 @@ import { createResponseFailureDiagnostics, createHttpFailureDiagnostics, buildHt
 import { createFailureHistory } from "./failure-history.mjs";
 import { ADAPTER_CACHE_PATH } from "./cache-control.mjs";
 import { loadRuntimeConfig, parsePositiveInteger, parseTimerMs } from "./runtime-config.mjs";
-import {
-  logRequestFailure,
-  sendJsonError,
-} from "./http-transport.mjs";
+import { logRequestFailure, sendJsonError } from "./http-transport.mjs";
 import { httpError } from "./http-errors.mjs";
 import { createRequestAdmission } from "./request-admission.mjs";
 import { PROVIDER_MANAGEMENT_PATH, handleProviderManagement } from "./provider-management.mjs";
@@ -53,9 +50,7 @@ export {
   responseHistoryStats,
 } from "./response-history.mjs";
 export { forwardToChat, responsesToChat } from "./responses-bridge.mjs";
-export {
-  openCopilotResponse,
-} from "./copilot-responses-compat.mjs";
+export { openCopilotResponse } from "./copilot-responses-compat.mjs";
 export {
   isEncryptedContentVerificationError,
   isImageNamespaceCollisionError,
@@ -111,10 +106,7 @@ export function requestPath(reqUrl) {
 }
 
 function sendRetiredClaudeSurface(res) {
-  res.writeHead(410, {
-    "Content-Type": "application/json",
-    "Cache-Control": "no-store",
-  });
+  res.writeHead(410, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify({
     type: "error",
     error: {
@@ -125,21 +117,239 @@ function sendRetiredClaudeSurface(res) {
   }));
 }
 
+function readPrivacyStatus(privacy) {
+  try { return privacy.snapshot(); }
+  catch { return { state: "error", error: "ccdx_privacy_settings_invalid" }; }
+}
+
+function readGeminiStatus(antigravity, options) {
+  try {
+    if (antigravity) return antigravity.snapshot();
+    const saved = readUserSettings({ env: options.env, home: options.dashboardOptions?.home });
+    return {
+      configured: Object.hasOwn(saved, "gemini_antigravity_enabled"),
+      enabled: saved.gemini_antigravity_enabled === true,
+      route_observed: false,
+    };
+  } catch {
+    return { enabled: false, error: "ccdx_antigravity_settings_invalid" };
+  }
+}
+
+function buildActivitySnapshot({ options, requestMetrics, streamPerformanceMetrics, nativeImages, privacy, httpErrors, responseFailures }) {
+  const requests = requestMetrics.snapshot(), image = nativeImages.stats();
+  const active = ACTIVE_MODEL_ROUTES.reduce((sum, route) => sum + (requests.by_route[route]?.active || 0), image?.active || 0);
+  const claude = options.providerRuntime?.claudePerformance?.activitySnapshot?.();
+  return {
+    ...adapterHealthPayload(),
+    scope: "activity",
+    uptime_ms: Math.round(process.uptime() * 1000),
+    local_privacy: readPrivacyStatus(privacy),
+    model_activity: { active },
+    requests,
+    runtime_usage: runtimeUsageSnapshot(),
+    stream_performance: streamPerformanceMetrics.activitySnapshot(),
+    ...(claude ? { providers: { claude: { requests: { performance: claude } } } } : {}),
+    http_errors: httpErrors.snapshot(),
+    response_failures: responseFailures.snapshot(),
+  };
+}
+
+function buildStatusSnapshot({
+  options, requestMetrics, streamPerformanceMetrics, acquireRequest, imagePressure,
+  responseFailures, nativeImages, codexModelRegistry, codexClient, codexModelCatalog,
+  privacy, httpErrors, failureHistory, getAntigravity,
+}) {
+  const snapshot = runtimeStatusPayload({
+    metrics: requestMetrics, streamPerformance: streamPerformanceMetrics, admission: acquireRequest,
+    imagePressure, responseFailures, imageGeneration: nativeImages.stats(),
+    modelRegistry: codexModelRegistry, codexClient, codexModelCatalog,
+    clientIntegrations: options.clientIntegrationSnapshot?.(),
+  });
+  const providers = options.providerRuntime?.snapshot();
+  if (providers?.codex_provider === "m365") {
+    snapshot.routing = { ...snapshot.routing, responses: "m365" };
+    snapshot.models = {
+      ...snapshot.models,
+      models: providers.m365.models?.gpt || 0,
+      source: providers.m365.models?.source || "unavailable",
+      provider: "m365",
+      refresh_in_flight: providers.m365.refresh_in_flight === true,
+    };
+  }
+  if (providers?.codex_provider?.startsWith("api_")) {
+    const source = providers.connections.providers.find(entry => entry.id === providers.codex_provider);
+    snapshot.routing = { ...snapshot.routing, responses: providers.codex_provider };
+    snapshot.models = {
+      ...snapshot.models,
+      provider: providers.codex_provider,
+      source: "configured",
+      models: source?.codex_model_count || 0,
+      refresh_in_flight: false,
+    };
+  }
+  snapshot.local_privacy = readPrivacyStatus(privacy);
+  const gemini = readGeminiStatus(getAntigravity(), options);
+  return {
+    ...snapshot,
+    gemini,
+    http_errors: { ...httpErrors.snapshot(), history: failureHistory.snapshot() },
+    ...(providers ? { providers } : {}),
+  };
+}
+
+function applyCodexProviderContext(req, target, providerRuntime) {
+  const context = currentRequestContext();
+  if (!context) return;
+  context.clientHeaders = {
+    session_id: typeof req.headers.session_id === "string" ? req.headers.session_id : undefined,
+    "session-id": typeof req.headers["session-id"] === "string" ? req.headers["session-id"] : undefined,
+    "x-conversation-id": typeof req.headers["x-conversation-id"] === "string" ? req.headers["x-conversation-id"] : undefined,
+  };
+  if (!(req.method === "POST" && providerRuntime.hasModelBindings?.())) {
+    context.provider = target.id;
+    context.streamPerformance?.setProvider?.(target.id);
+    context.finishProvider = providerRuntime.track?.(target);
+    Object.assign(context, providerRuntime.historyContext?.(req.headers, target));
+  }
+}
+
+function createRequestLifecycle(req, res, pathname, requestId, options, { requestMetrics, streamPerformanceMetrics, httpErrors }) {
+  const routeName = classifyAdapterRoute(req.method, pathname);
+  const trackRequest = routeName !== "antigravity_control"
+    && !NON_TRACKED_PATHS.has(pathname)
+    && !DASHBOARD_API_PATHS.has(pathname)
+    && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname));
+  const complete = trackRequest ? requestMetrics.begin(routeName) : () => {};
+  const purpose = requestPurpose(req.headers["x-ccdx-purpose"]);
+  const attribution = routeName === "responses" || routeName === "responses_compact" ? hostedCodexAttribution(req.headers) : undefined;
+  const streamPerformance = trackRequest && !isDiscoveryRequest(req.method, pathname)
+    ? streamPerformanceMetrics.begin(routeName, {
+      requestId, purpose,
+      application: attribution?.execution_engine || requestApplication(req.headers, routeName === "antigravity" ? "gemini_app" : "api"),
+      attribution,
+    })
+    : null;
+  let finishTerminalActivity = () => {};
+  if (trackRequest && !isDiscoveryRequest(req.method, pathname) && TERMINAL_ACTIVITY_ROUTES.has(routeName)) {
+    try {
+      const finish = options.terminalActivity?.beginRequest?.();
+      if (typeof finish === "function") finishTerminalActivity = finish;
+    } catch {}
+  }
+  const applicationEvidenceScope = req.method === "GET" && pathname === "/v1/models" ? "catalog"
+    : req.method === "POST" && (pathname === "/v1/responses" || pathname === "/v1/responses/compact") ? "inference" : null;
+  const applicationEvidenceAt = applicationEvidenceScope ? Date.now() : 0;
+  let requestFinished = false;
+  let httpEvidence = {};
+  let trackedResponse = res;
+  let detachTrackedResponse = () => {};
+  let context;
+  const finishRequest = ({ statusCode = 0, aborted = false } = {}) => {
+    if (requestFinished) return;
+    requestFinished = true;
+    detachTrackedResponse();
+    if (trackRequest && !context?.suppressHttpErrorRecord && (statusCode >= 400 || httpEvidence.model_error === true)) {
+      try {
+        httpErrors.record(buildHttpFailureDetails({
+          ...httpEvidence, statusCode, route: routeName, requestId, model: context?.model || context?.requestedModel,
+          method: KNOWN_HTTP_METHODS.has(req.method) ? req.method : "OTHER",
+          target: routeName === "antigravity" || KNOWN_FAILURE_TARGETS.has(pathname) ? pathname : "unrecognized_path",
+          request_options: context?.requestOptions, upstream_attempts: streamPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
+          attempt_timings: streamPerformance?.attemptTimings?.(),
+          requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || requestApplication(req.headers),
+          verified_application: context?.verifiedApplication,
+          capability_cached: context?.countObservation?.cached, shared_upstream: context?.countObservation?.shared || context?.claudeHealthProbe?.reused,
+        }));
+      } catch {}
+    }
+    const modelError = httpEvidence.model_error === true;
+    try { complete({ statusCode, aborted, modelError }); } catch {}
+    try {
+      streamPerformance?.finish({
+        failed: aborted || statusCode >= 400 || modelError, aborted, statusCode,
+        rejectionReason: httpEvidence.reason || (httpEvidence.code === "ccdx_client_source_disabled" ? httpEvidence.code : undefined),
+      });
+    } catch {}
+    try { finishTerminalActivity(); } catch {}
+    try { context?.finishProvider?.(); } catch {}
+    if (applicationEvidenceScope && !aborted && statusCode >= 200 && statusCode < 300) {
+      options.providerRuntime?.applicationEvidence?.accept(req, "codex", applicationEvidenceScope, applicationEvidenceAt);
+      if (context?.noteReviewModel && !httpEvidence.model_error) {
+        try { context.noteReviewModel(); } catch { /* Optional model observation must not affect request completion. */ }
+      }
+    }
+  };
+  const containUnexpectedError = (error) => {
+    try { finishRequest({ statusCode: res.statusCode >= 400 ? res.statusCode : 500 }); } catch {}
+    const safeCause = error instanceof Error ? error : new Error("Unexpected adapter failure");
+    try { logRequestFailure("Adapter", safeCause); } catch {}
+    try {
+      const safeError = httpError("Internal adapter error", 500);
+      safeError.jsonBody = { error: { message: safeError.message, type: "server_error", code: "ccdx_internal_error" } };
+      sendJsonError(res, safeError, 500);
+    } catch {
+      try { res.destroy?.(); } catch {}
+    }
+  };
+  const trackResponse = (target) => {
+    if (requestFinished) return;
+    detachTrackedResponse();
+    trackedResponse = target;
+    if (!trackRequest || typeof target?.once !== "function") {
+      detachTrackedResponse = () => {};
+      return;
+    }
+    const onFinish = () => finishRequest({ statusCode: target.statusCode });
+    const onClose = () => {
+      if (target !== res && target.statusCode === undefined) return;
+      const aborted = !target.writableFinished && !target.writableEnded;
+      finishRequest({ statusCode: aborted && target.headersSent === false ? 0 : target.statusCode, aborted });
+    };
+    target.once("finish", onFinish);
+    target.once("close", onClose);
+    detachTrackedResponse = () => {
+      target.off?.("finish", onFinish);
+      target.off?.("close", onClose);
+    };
+  };
+  trackResponse(res);
+  context = {
+    requestId, attribution, purpose, pathname, route: routeName,
+    showRequestId: options.showRequestId === true,
+    includeHttpErrorDetails: options.includeHttpErrorDetails === true || process.env.CCDX_HTTP_ERROR_DETAILS === "1",
+    streamPerformance, upstreamAttempts: 0,
+    provider: undefined, finishProvider: undefined, historyNamespace: undefined,
+    historyTransferNamespace: undefined, onHistoryStored: undefined, clientHeaders: undefined,
+    trackResponse,
+    finishDetachedResponse: ({ statusCode = 0, aborted = true } = {}) => {
+      if (trackedResponse !== res && trackedResponse.statusCode === undefined) finishRequest({ statusCode, aborted });
+    },
+    onHttpError: evidence => { httpEvidence = { ...httpEvidence, ...evidence }; },
+  };
+  return {
+    context,
+    containUnexpectedError,
+    finishIfDetachedPending() {
+      if (trackedResponse !== res && !requestFinished && trackedResponse.statusCode === undefined) {
+        finishRequest({ statusCode: 0, aborted: true });
+      }
+    },
+  };
+}
+
 // Shared request handler. Keeping this separate from the listener makes the
 // complete HTTP routing layer testable without opening a local port.
 export function createAdapterHandler(options = {}) {
   const codexClient = options.codexClient || options.providerRuntime?.source?.("github")?.client || defaultCopilotClient;
   // Keep the established injection names because Responses may still use the
   // internal Chat Completions compatibility path for upstream models that need it.
-  const chatCompletionsFn = options.codexChatCompletionsFn
-    || options.chatCompletionsFn
-    || codexClient.chatCompletions;
+  const chatCompletionsFn = options.codexChatCompletionsFn || options.chatCompletionsFn || codexClient.chatCompletions;
   const responsesFn = options.responsesFn || codexClient.responses;
   const responsesCompactFn = options.responsesCompactFn || codexClient.responsesCompact;
   const listModelsFn = options.listModelsFn || codexClient.listModels;
   const codexModelCatalog = options.codexModelCatalog;
-  const getCachedModelEndpointsFn = options.getCachedModelEndpointsFn
-    || codexClient.getCachedModelEndpoints;
+  const getCachedModelEndpointsFn = options.getCachedModelEndpointsFn || codexClient.getCachedModelEndpoints;
   const codexModelRegistry = options.codexModelRegistry || options.modelRegistry;
   const openAIModelEnv = options.openAIModelEnv || process.env;
   const runtimeConfig = options.env ? loadRuntimeConfig(options.env) : ADAPTER_RUNTIME_CONFIG;
@@ -156,30 +366,40 @@ export function createAdapterHandler(options = {}) {
   const imagePressure = options.imagePressure || createResponsesImagePressureController();
   const responseFailures = options.responseFailures || createResponseFailureDiagnostics();
   const privacy = options.privacy || options.providerRuntime?.privacy || createLocalPrivacy({ env: options.env, home: options.dashboardOptions?.home });
-  const compaction = options.compaction || options.providerRuntime?.compaction || createContextCompactionService({ enabled() {
-    try { return readUserSettings({ env: options.env, home: options.dashboardOptions?.home, strict: true }).context_compaction_enabled !== false; } catch { return false; }
-  } });
-  const compactionOptions = { compaction, compactionKey: options.compactionKey || (() => readClientGatewayKeys({ env: options.env, home: options.dashboardOptions?.home, create: false }).codex) };
+  const compaction = options.compaction || options.providerRuntime?.compaction || createContextCompactionService({
+    enabled() {
+      try { return readUserSettings({ env: options.env, home: options.dashboardOptions?.home, strict: true }).context_compaction_enabled !== false; }
+      catch { return false; }
+    },
+  });
+  const compactionOptions = {
+    compaction,
+    compactionKey: options.compactionKey || (() => readClientGatewayKeys({ env: options.env, home: options.dashboardOptions?.home, create: false }).codex),
+  };
   let carbonSearch = null, carbonSearchLoading = null, copilotWeb = null;
   let antigravity = null, antigravityLoading = null, disposed = false;
   const geminiRuntime = async () => {
     if (!antigravityLoading) antigravityLoading = (async () => {
       const { createAntigravityRuntime } = await import("./antigravity-runtime.mjs");
-      const created = createAntigravityRuntime({ client: codexClient, models: () => codexModelRegistry?.models || [], privacy, compaction, acquireRequest,
-        handleGatewayRequest: (req,res) => handler(req,res),
+      const created = createAntigravityRuntime({
+        client: codexClient, models: () => codexModelRegistry?.models || [], privacy, compaction, acquireRequest,
+        handleGatewayRequest: (req, res) => handler(req, res),
         applicationControl: options.dashboardOptions?.serviceControl?.applicationControl,
         sourceAdmission: options.providerRuntime?.sourceAdmission,
         nativeSources: () => options.providerRuntime?.antigravitySources?.() || [],
         getSource: id => options.providerRuntime?.source?.(id),
         applicationEvidence: options.providerRuntime?.applicationEvidence,
-        ...(options.providerRuntime?.dashboardCatalog?{refreshModels:async()=>{
-          const result=await options.providerRuntime.dashboardCatalog({provider:"github"});
-          if(!result)throw httpError("GitHub model catalog refresh is unavailable",503);
-        }}:{}),
+        ...(options.providerRuntime?.dashboardCatalog ? {
+          refreshModels: async () => {
+            const result = await options.providerRuntime.dashboardCatalog({ provider: "github" });
+            if (!result) throw httpError("GitHub model catalog refresh is unavailable", 503);
+          },
+        } : {}),
         env: options.env, home: options.dashboardOptions?.home, requestBodyTimeoutMs, upstreamTimeoutMs, streamIdleTimeoutMs,
         streamIdleTimeoutConfigured: parseTimerMs((options.env || process.env).CCDX_STREAM_IDLE_TIMEOUT_MS, 0) > 0,
         copilotTimeoutMs: runtimeConfig.antigravityCopilotTimeoutMs,
-        ...options.antigravityOptions });
+        ...options.antigravityOptions,
+      });
       if (disposed) { created.close?.(); throw httpError("Adapter has been closed", 503); }
       antigravity = created;
       return created;
@@ -200,10 +420,13 @@ export function createAdapterHandler(options = {}) {
       }
       if (disposed) { createdWeb?.close?.(); throw httpError("Adapter has been closed", 503); }
       copilotWeb = createdWeb;
-      carbonSearch = createCarbonSearchHandler({ acquireRequest, privacy, requestBodyTimeoutMs, upstreamTimeoutMs,
+      carbonSearch = createCarbonSearchHandler({
+        acquireRequest, privacy, requestBodyTimeoutMs, upstreamTimeoutMs,
         searchFn: options.carbonSearchFn || copilotWeb.search,
-        resolveProvider: options.providerRuntime ? (body, request) =>
-          options.providerRuntime.resolveCodex?.(body, request) || options.providerRuntime.current(request) : undefined });
+        resolveProvider: options.providerRuntime
+          ? (body, request) => options.providerRuntime.resolveCodex?.(body, request) || options.providerRuntime.current(request)
+          : undefined,
+      });
       return carbonSearch;
     })().catch((error) => {
       carbonSearchLoading = null;
@@ -213,68 +436,48 @@ export function createAdapterHandler(options = {}) {
   };
   const failureHistory = createFailureHistory({ file: options.failureHistoryFile });
   const httpErrors = createHttpFailureDiagnostics({ history: failureHistory });
-  const nativeImages = createNativeImagesHandler({ client: codexClient, acquireRequest, privacy, env: options.env, home: options.dashboardOptions?.home,
+  const nativeImages = createNativeImagesHandler({
+    client: codexClient, acquireRequest, privacy, env: options.env, home: options.dashboardOptions?.home,
     models: options.imageModels || (() => options.providerRuntime?.imageModels?.().models || imageModelCatalog(codexModelRegistry?.models)),
     selection: options.imageSelection || (options.providerRuntime?.imageModels ? () => options.providerRuntime.imageModels().selected_model : undefined),
-    requestBodyTimeoutMs, timeoutMs: options.imageTimeoutMs, enabled: options.imagesEnabled, allowed: options.imagesAllowed });
-  const optionalRoutes = createOptionalRoutes({ ...options, dashboardOptions: { ...options.dashboardOptions,
-    geminiFn: async (input, baseUrl) => (await geminiRuntime()).action(input, baseUrl),
-    privacy,
-    contextSnapshotFn: () => {
-      const snapshots = [streamPerformanceMetrics.contextSnapshot?.(), options.providerRuntime?.claudePerformance?.contextSnapshot?.()];
-      const combine = name => snapshots.flatMap((data, index) => (data?.[name] || []).map(entry => ({ ...entry, id: `${index}-${entry.id}` })));
-      return { source: "run_context", sessions: combine("sessions"), unassigned: combine("unassigned") };
-    },
-    credentialsChanged: options.dashboardOptions?.credentialsChanged || (() => codexClient.invalidateCredentials?.()),
-    ...(options.providerRuntime ? { providerCatalogFn: input => options.providerRuntime.dashboardCatalog(input),
-      providerStateFn: () => options.providerRuntime.dashboardProviders(),
-      providerAccountsFn: () => options.providerRuntime.action({ action: "accounts" }),
-      connectionsFn: input => options.providerRuntime.manageConnections(input) } : {}) } });
-  function privacyStatus() {
-    try { return privacy.snapshot(); }
-    catch { return { state: "error", error: "ccdx_privacy_settings_invalid" }; }
-  }
-  const activityEvents = createActivityEvents({
-    sources: [requestMetrics, streamPerformanceMetrics, options.providerRuntime?.claudePerformance, privacy],
-    snapshot: () => {
-      const requests = requestMetrics.snapshot(), image = nativeImages.stats();
-      const active = ACTIVE_MODEL_ROUTES.reduce((sum, route) => sum + (requests.by_route[route]?.active || 0), image?.active || 0);
-      const claude = options.providerRuntime?.claudePerformance?.activitySnapshot?.();
-      return { ...adapterHealthPayload(), scope: "activity", uptime_ms: Math.round(process.uptime() * 1000), local_privacy: privacyStatus(),
-        model_activity: { active }, requests, runtime_usage: runtimeUsageSnapshot(),
-        stream_performance: streamPerformanceMetrics.activitySnapshot(),
-        ...(claude ? { providers: { claude: { requests: { performance: claude } } } } : {}),
-        http_errors: httpErrors.snapshot(), response_failures: responseFailures.snapshot() };
+    requestBodyTimeoutMs, timeoutMs: options.imageTimeoutMs, enabled: options.imagesEnabled, allowed: options.imagesAllowed,
+  });
+  const optionalRoutes = createOptionalRoutes({
+    ...options,
+    dashboardOptions: {
+      ...options.dashboardOptions,
+      geminiFn: async (input, baseUrl) => (await geminiRuntime()).action(input, baseUrl),
+      privacy,
+      contextSnapshotFn: () => {
+        const snapshots = [streamPerformanceMetrics.contextSnapshot?.(), options.providerRuntime?.claudePerformance?.contextSnapshot?.()];
+        const combine = name => snapshots.flatMap((data, index) => (data?.[name] || []).map(entry => ({ ...entry, id: `${index}-${entry.id}` })));
+        return { source: "run_context", sessions: combine("sessions"), unassigned: combine("unassigned") };
+      },
+      credentialsChanged: options.dashboardOptions?.credentialsChanged || (() => codexClient.invalidateCredentials?.()),
+      ...(options.providerRuntime ? {
+        providerCatalogFn: input => options.providerRuntime.dashboardCatalog(input),
+        providerStateFn: () => options.providerRuntime.dashboardProviders(),
+        providerAccountsFn: () => options.providerRuntime.action({ action: "accounts" }),
+        connectionsFn: input => options.providerRuntime.manageConnections(input),
+      } : {}),
     },
   });
-  let statusSnapshot;
+  const activityEvents = createActivityEvents({
+    sources: [requestMetrics, streamPerformanceMetrics, options.providerRuntime?.claudePerformance, privacy],
+    snapshot: () => buildActivitySnapshot({ options, requestMetrics, streamPerformanceMetrics, nativeImages, privacy, httpErrors, responseFailures }),
+  });
+  const statusSnapshot = () => buildStatusSnapshot({
+    options, requestMetrics, streamPerformanceMetrics, acquireRequest, imagePressure,
+    responseFailures, nativeImages, codexModelRegistry, codexClient, codexModelCatalog,
+    privacy, httpErrors, failureHistory, getAntigravity: () => antigravity,
+  });
   const managementHandler = createManagementHandler({
     activityEvents,
     summarySnapshot: () => runtimeStatusSummary(requestMetrics.snapshot(), nativeImages.stats().active),
-    nativePredictionPac: options.nativePredictionPac, fixPrediction: options.fixPrediction, requestBodyTimeoutMs,
-    statusSnapshot: statusSnapshot = () => {
-      const snapshot = runtimeStatusPayload({ metrics: requestMetrics, streamPerformance: streamPerformanceMetrics, admission: acquireRequest,
-        imagePressure, responseFailures, imageGeneration: nativeImages.stats(),
-        modelRegistry: codexModelRegistry, codexClient, codexModelCatalog,
-        clientIntegrations: options.clientIntegrationSnapshot?.() });
-      const providers = options.providerRuntime?.snapshot();
-      if (providers?.codex_provider === "m365") {
-        snapshot.routing = { ...snapshot.routing, responses: "m365" };
-        snapshot.models = { ...snapshot.models, models: providers.m365.models?.gpt || 0,
-          source: providers.m365.models?.source || "unavailable", provider: "m365",
-          refresh_in_flight: providers.m365.refresh_in_flight === true };
-      }
-      if (providers?.codex_provider?.startsWith("api_")) {
-        const source = providers.connections.providers.find(entry => entry.id === providers.codex_provider);
-        snapshot.routing = { ...snapshot.routing, responses: providers.codex_provider };
-        snapshot.models = { ...snapshot.models, provider: providers.codex_provider, source: "configured", models: source?.codex_model_count || 0, refresh_in_flight: false };
-      }
-      snapshot.local_privacy = privacyStatus();
-      let gemini;
-      try { const saved=readUserSettings({env:options.env,home:options.dashboardOptions?.home});gemini=antigravity?antigravity.snapshot():{configured:Object.hasOwn(saved,"gemini_antigravity_enabled"),enabled:saved.gemini_antigravity_enabled===true,route_observed:false}; }
-      catch { gemini={enabled:false,error:"ccdx_antigravity_settings_invalid"}; }
-      return { ...snapshot, gemini, http_errors: { ...httpErrors.snapshot(), history: failureHistory.snapshot() }, ...(providers ? { providers } : {}) };
-    },
+    nativePredictionPac: options.nativePredictionPac,
+    fixPrediction: options.fixPrediction,
+    requestBodyTimeoutMs,
+    statusSnapshot,
   });
   const sharedResponsesOptions = {
     ...compactionOptions,
@@ -295,10 +498,7 @@ export function createAdapterHandler(options = {}) {
   };
   const createResponsesHandlerPair = (overrides) => {
     const config = { ...sharedResponsesOptions, ...overrides };
-    return {
-      responses: createResponsesHandler(config),
-      compact: createResponsesCompactHandler(config),
-    };
+    return { responses: createResponsesHandler(config), compact: createResponsesCompactHandler(config) };
   };
   const githubHandlers = createResponsesHandlerPair({
     provider: options.provider || options.providerRuntime?.github,
@@ -337,19 +537,20 @@ export function createAdapterHandler(options = {}) {
   }
   const dispatch = async (req, res, pathname) => {
     if (options.isDraining?.() && pathname !== ADAPTER_STATUS_PATH && pathname !== ADAPTER_HEALTH_PATH) {
-      res.setHeader("Retry-After", "1");sendJsonError(res, httpError("CCDX is switching versions; retry shortly", 503));return;
+      res.setHeader("Retry-After", "1");
+      sendJsonError(res, httpError("CCDX is switching versions; retry shortly", 503));
+      return;
     }
     if (pathname === "/v1/alpha/search") {
-      if (req.method !== "POST") { res.setHeader?.("Allow", "POST");sendJsonError(res, httpError("Search requires POST", 405));return; }
-      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Search requires native local clients", 403));return; }
+      if (req.method !== "POST") { res.setHeader?.("Allow", "POST"); sendJsonError(res, httpError("Search requires POST", 405)); return; }
+      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Search requires native local clients", 403)); return; }
       return (await carbonSearchHandler())(req, res);
     }
     if (pathname.startsWith("/anthropic/")) {
-      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Claude requires native local clients", 403));return; }
-      if (!options.providerRuntime?.handleClaude) { sendJsonError(res, httpError("Claude is not configured", 503));return; }
+      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Claude requires native local clients", 403)); return; }
+      if (!options.providerRuntime?.handleClaude) { sendJsonError(res, httpError("Claude is not configured", 503)); return; }
       const original = req.url;
-      const query = new URL(req.url, "http://localhost").search;
-      req.url = pathname.slice("/anthropic".length) + query;
+      req.url = pathname.slice("/anthropic".length) + new URL(req.url, "http://localhost").search;
       try { return await options.providerRuntime.handleClaude(req, res); }
       catch (error) { return sendJsonError(res, error, error.statusCode || 502); }
       finally { req.url = original; }
@@ -359,15 +560,14 @@ export function createAdapterHandler(options = {}) {
       sendJsonError(res, httpError("Invalid local gateway host", 403), 403);
       return;
     }
-    if (req.method === "POST" && INFERENCE_PATHS.has(pathname)
-      && Object.hasOwn(req.headers || {}, "origin")) {
+    if (req.method === "POST" && INFERENCE_PATHS.has(pathname) && Object.hasOwn(req.headers || {}, "origin")) {
       const error = httpError("Browser origins are not allowed for inference", 403);
       error.jsonBody = { error: { message: error.message, type: "invalid_request_error", code: "ccdx_browser_origin_forbidden" } };
       sendJsonError(res, error, 403);
       return;
     }
     if (IMAGE_PATHS.has(pathname)) {
-      if (req.method !== "POST") { res.setHeader?.("Allow", "POST");sendJsonError(res, httpError("Images require POST", 405));return; }
+      if (req.method !== "POST") { res.setHeader?.("Allow", "POST"); sendJsonError(res, httpError("Images require POST", 405)); return; }
       return nativeImages(req, res, pathname.split("/").at(-1));
     }
     if (isOptionalRoute(req.method, pathname)) return optionalRoutes.handle(req, res, pathname);
@@ -377,57 +577,33 @@ export function createAdapterHandler(options = {}) {
     let target;
     if (CODEX_PROVIDER_PATHS.has(pathname) && options.providerRuntime) {
       try { target = options.providerRuntime.current(req); }
-      catch (error) { sendJsonError(res, error, 503);return; }
-      const context = currentRequestContext();
-      if (context) {
-        context.clientHeaders = {
-          session_id: typeof req.headers.session_id === "string" ? req.headers.session_id : undefined,
-          "session-id": typeof req.headers["session-id"] === "string" ? req.headers["session-id"] : undefined,
-          "x-conversation-id": typeof req.headers["x-conversation-id"] === "string" ? req.headers["x-conversation-id"] : undefined,
-        };
-        if (!(req.method === "POST" && options.providerRuntime.hasModelBindings?.())) {
-          context.provider = target.id;
-          context.streamPerformance?.setProvider?.(target.id);
-          context.finishProvider = options.providerRuntime.track?.(target);
-          Object.assign(context, options.providerRuntime.historyContext?.(req.headers, target));
-        }
-      }
+      catch (error) { sendJsonError(res, error, 503); return; }
+      applyCodexProviderContext(req, target, options.providerRuntime);
     }
 
-    if (req.method === "POST" && pathname === "/v1/responses") {
-      return handlersFor(target).responses(req, res);
-    }
-
-    if (req.method === "POST" && pathname === "/v1/responses/compact") {
-      return handlersFor(target).compact(req, res);
-    }
-
+    if (req.method === "POST" && pathname === "/v1/responses") return handlersFor(target).responses(req, res);
+    if (req.method === "POST" && pathname === "/v1/responses/compact") return handlersFor(target).compact(req, res);
     if (req.method === "GET" && pathname === "/v1/models") {
       const { serveAdapterModels } = await import("./adapter-models-route.mjs");
-      return serveAdapterModels(req, res, { target, currentTarget: options.providerRuntime && (() => options.providerRuntime.current(req)),
+      return serveAdapterModels(req, res, {
+        target, currentTarget: options.providerRuntime && (() => options.providerRuntime.current(req)),
         codexModelRegistry, codexModelCatalog, listModelsFn, upstreamTimeoutMs,
-        managedBindings: options.providerRuntime?.hasModelBindings?.(), cachedModelsTimeoutMs: options.cachedModelsTimeoutMs });
+        managedBindings: options.providerRuntime?.hasModelBindings?.(), cachedModelsTimeoutMs: options.cachedModelsTimeoutMs,
+      });
     }
-
     if (req.method === "POST" && (pathname === "/v1/messages/count_tokens" || pathname === "/v1/messages")) {
       return sendRetiredClaudeSurface(res);
     }
-
     if (pathname.startsWith("/antigravity/")) return (await geminiRuntime()).handle(req, res);
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not found" }));
   };
-  const dispatchRequest = typeof options.dispatchRequestForTests === "function"
-    ? options.dispatchRequestForTests
-    : dispatch;
+  const dispatchRequest = typeof options.dispatchRequestForTests === "function" ? options.dispatchRequestForTests : dispatch;
 
   const handler = (req, res) => {
     const requestId = createRequestId();
-    if (typeof res.setHeader === "function") {
-      res.setHeader("X-Request-Id", requestId);
-    } else if (res.headers && typeof res.headers === "object") {
-      res.headers["X-Request-Id"] = requestId;
-    }
+    if (typeof res.setHeader === "function") res.setHeader("X-Request-Id", requestId);
+    else if (res.headers && typeof res.headers === "object") res.headers["X-Request-Id"] = requestId;
     let pathname;
     try {
       pathname = requestPath(req.url);
@@ -436,140 +612,17 @@ export function createAdapterHandler(options = {}) {
       res.end(JSON.stringify({ error: "Invalid request target" }));
       return;
     }
-
-    const routeName = classifyAdapterRoute(req.method, pathname);
-    const trackRequest = routeName !== "antigravity_control"
-      && !NON_TRACKED_PATHS.has(pathname)
-      && !DASHBOARD_API_PATHS.has(pathname)
-      && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname));
-    const complete = trackRequest ? requestMetrics.begin(routeName) : () => {};
-    const purpose = requestPurpose(req.headers["x-ccdx-purpose"]);
-    const attribution = routeName === "responses" || routeName === "responses_compact" ? hostedCodexAttribution(req.headers) : undefined;
-    const streamPerformance = trackRequest && !isDiscoveryRequest(req.method, pathname) ? streamPerformanceMetrics.begin(routeName, { requestId, purpose,
-      application: attribution?.execution_engine || requestApplication(req.headers, routeName === "antigravity" ? "gemini_app" : "api"), attribution }) : null;
-    let finishTerminalActivity = () => {};
-    if (trackRequest && !isDiscoveryRequest(req.method, pathname) && TERMINAL_ACTIVITY_ROUTES.has(routeName)) {
-      try {
-        const finish = options.terminalActivity?.beginRequest?.();
-        if (typeof finish === "function") finishTerminalActivity = finish;
-      } catch {}
-    }
-    const applicationEvidenceScope = req.method === "GET" && pathname === "/v1/models" ? "catalog"
-      : req.method === "POST" && (pathname === "/v1/responses" || pathname === "/v1/responses/compact") ? "inference" : null;
-    const applicationEvidenceAt = applicationEvidenceScope ? Date.now() : 0;
-    let requestFinished = false;
-    let httpEvidence = {}, context;
-    let trackedResponse = res;
-    let detachTrackedResponse = () => {};
-    const finishRequest = ({ statusCode = 0, aborted = false } = {}) => {
-      if (requestFinished) return;
-      requestFinished = true;
-      detachTrackedResponse();
-      if (trackRequest && !context?.suppressHttpErrorRecord && (statusCode >= 400 || httpEvidence.model_error === true)) {
-        try { httpErrors.record(buildHttpFailureDetails({ ...httpEvidence, statusCode, route: routeName, requestId, model: context?.model || context?.requestedModel,
-          method: KNOWN_HTTP_METHODS.has(req.method) ? req.method : "OTHER",
-          target: routeName === "antigravity" || KNOWN_FAILURE_TARGETS.has(pathname) ? pathname : "unrecognized_path",
-          request_options: context?.requestOptions, upstream_attempts: streamPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
-          attempt_timings: streamPerformance?.attemptTimings?.(),
-          requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || requestApplication(req.headers),
-          verified_application: context?.verifiedApplication,
-          capability_cached: context?.countObservation?.cached, shared_upstream: context?.countObservation?.shared || context?.claudeHealthProbe?.reused,
-        })); } catch {}
-      }
-      const modelError = httpEvidence.model_error === true;
-      try { complete({ statusCode, aborted, modelError }); } catch {}
-      try { streamPerformance?.finish({ failed: aborted || statusCode >= 400 || modelError, aborted, statusCode,
-        rejectionReason: httpEvidence.reason || (httpEvidence.code === "ccdx_client_source_disabled" ? httpEvidence.code : undefined) }); } catch {}
-      try { finishTerminalActivity(); } catch {}
-      try { context?.finishProvider?.(); } catch {}
-      if (applicationEvidenceScope && !aborted && statusCode >= 200 && statusCode < 300) {
-        options.providerRuntime?.applicationEvidence?.accept(req, "codex", applicationEvidenceScope, applicationEvidenceAt);
-        if (context?.noteReviewModel && !httpEvidence.model_error)
-          try { context.noteReviewModel(); } catch { /* Optional model observation must not affect request completion. */ }
-      }
-    };
-    const containUnexpectedError = (error) => {
-      try { finishRequest({ statusCode: res.statusCode >= 400 ? res.statusCode : 500 }); } catch {}
-      const safeCause = error instanceof Error ? error : new Error("Unexpected adapter failure");
-      try { logRequestFailure("Adapter", safeCause); } catch {}
-      try {
-        const safeError = httpError("Internal adapter error", 500);
-        safeError.jsonBody = {
-          error: {
-            message: safeError.message,
-            type: "server_error",
-            code: "ccdx_internal_error",
-          },
-        };
-        sendJsonError(res, safeError, 500);
-      } catch {
-        try { res.destroy?.(); } catch {}
-      }
-    };
-    const trackResponse = (target) => {
-      if (requestFinished) return;
-      detachTrackedResponse();
-      trackedResponse = target;
-      if (!trackRequest || typeof target?.once !== "function") {
-        detachTrackedResponse = () => {};
-        return;
-      }
-      const onFinish = () => finishRequest({ statusCode: target.statusCode });
-      const onClose = () => {
-        if (target !== res && target.statusCode === undefined) return;
-        const aborted = !target.writableFinished && !target.writableEnded;
-        finishRequest({
-          statusCode: aborted && target.headersSent === false ? 0 : target.statusCode,
-          aborted,
-        });
-      };
-      target.once("finish", onFinish);
-      target.once("close", onClose);
-      detachTrackedResponse = () => {
-        target.off?.("finish", onFinish);
-        target.off?.("close", onClose);
-      };
-    };
-    trackResponse(res);
-
+    const lifecycle = createRequestLifecycle(req, res, pathname, requestId, options, {
+      requestMetrics, streamPerformanceMetrics, httpErrors,
+    });
     try {
-      context = {
-        requestId,
-        attribution,
-        purpose,
-        pathname,
-        route: routeName,
-        showRequestId: options.showRequestId === true,
-        includeHttpErrorDetails: options.includeHttpErrorDetails === true || process.env.CCDX_HTTP_ERROR_DETAILS === "1",
-        streamPerformance,
-        upstreamAttempts: 0,
-        provider: undefined,
-        finishProvider: undefined,
-        historyNamespace: undefined,
-        historyTransferNamespace: undefined,
-        onHistoryStored: undefined,
-        clientHeaders: undefined,
-        trackResponse,
-        finishDetachedResponse: ({ statusCode = 0, aborted = true } = {}) => {
-          if (trackedResponse !== res && trackedResponse.statusCode === undefined) {
-            finishRequest({ statusCode, aborted });
-          }
-        },
-        onHttpError: evidence => { httpEvidence = { ...httpEvidence, ...evidence }; },
-      };
-      const result = runWithRequestContext(context, () => dispatchRequest(req, res, pathname));
+      const result = runWithRequestContext(lifecycle.context, () => dispatchRequest(req, res, pathname));
       if (result && typeof result.then === "function") {
-        return result.catch((error) => {
-          containUnexpectedError(error);
-        }).finally(() => {
-          if (trackedResponse !== res && !requestFinished && trackedResponse.statusCode === undefined) {
-            finishRequest({ statusCode: 0, aborted: true });
-          }
-        });
+        return result.catch(lifecycle.containUnexpectedError).finally(lifecycle.finishIfDetachedPending);
       }
       return result;
     } catch (error) {
-      containUnexpectedError(error);
+      lifecycle.containUnexpectedError(error);
     }
   };
   handler.snapshot = statusSnapshot;
@@ -589,7 +642,8 @@ export function createAdapterHandler(options = {}) {
   handler.exportState = () => ({ version: 1, history: exportResponseHistory(), optional: optionalRoutes.exportState() });
   handler.importState = async state => {
     if (state?.version !== 1) throw new Error("Unsupported service-state version");
-    importResponseHistory(state.history);await optionalRoutes.importState(state.optional);
+    importResponseHistory(state.history);
+    await optionalRoutes.importState(state.optional);
   };
   handler.cleanup = () => {
     disposed = true;
@@ -606,7 +660,9 @@ export function createAdapterHandler(options = {}) {
 // Public server entry point.
 
 export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}) {
-  const handoffState = options.handoffState;options = { ...options };delete options.handoffState;
+  const handoffState = options.handoffState;
+  options = { ...options };
+  delete options.handoffState;
   const ownsTerminalActivity = !Object.hasOwn(options, "terminalActivity");
   const terminalActivity = ownsTerminalActivity
     ? createTerminalActivityIndicator({ theme: options.terminalAnimationTheme })

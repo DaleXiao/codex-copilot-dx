@@ -21,7 +21,7 @@ function loadTheme(storage) {
   const document = {
     documentElement: root,
     addEventListener(name, callback) { listeners.set(name, callback); },
-    getElementById(id) { return id === "favicon" ? favicon : id === "web-color-theme" ? select : id === "web-color-note" ? note : button; },
+    getElementById(id) { return id === "favicon" ? favicon : id === "web-color-theme" ? select : id === "web-appearance-note" ? note : button; },
   };
   runInNewContext(script, { document, localStorage: storage, encodeURIComponent });
   listeners.get("DOMContentLoaded")();
@@ -122,7 +122,7 @@ test("palette restores before paint, remains independent of mode and reports fai
   assert.equal(f.root.dataset.theme,"dark");assert.equal(saved.get("ccdx.dashboard.palette"),"green");
   const blocked=loadTheme({getItem:()=>null,setItem(){throw Error("denied");}});
   blocked.select.value="klein";blocked.select.change({target:blocked.select});
-  assert.equal(blocked.root.dataset.palette,"klein");assert.equal(blocked.note.textContent,"theme_tab_only");
+  assert.equal(blocked.root.dataset.palette,"klein");assert.equal(blocked.note.textContent,"theme_color_tab_only");
 });
 
 test("pink restores before paint, changes mode independently and persists without service access", () => {

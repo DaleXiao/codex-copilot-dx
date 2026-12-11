@@ -598,7 +598,10 @@
           if (["request_id", "client_request_id", "body_queue_wait", "upstream_transport_error", "requested_model", "privacy"].includes(key)) pair.className = "request-detail-wide";
           pair.append(term, detail);fields.append(pair);
         }
-        cell.append(fields);detailRow.append(cell);
+        const note = document.createElement("p");
+        note.className = "hint";
+        localize(note, "http_2xx_model_completed");
+        cell.append(fields, note);detailRow.append(cell);
         row.children[5].append(disclosure);body.append(row, detailRow);
       }
       if (restoredSummary) {

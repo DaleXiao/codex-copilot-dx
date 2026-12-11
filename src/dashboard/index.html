@@ -48,7 +48,7 @@
           <div id="application-launch" hidden>
             <div class="application-launch-buttons">
               <button type="button" id="application-open"><span aria-hidden="true">↗</span><span id="application-open-label" data-i18n="application_open">Open app</span></button>
-              <button type="button" id="application-launch-options" aria-label="Launch mode" data-i18n-label="antigravity_launch_options" aria-haspopup="menu" aria-expanded="false" aria-controls="antigravity-launch-menu" hidden><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <button type="button" id="application-launch-options" aria-label="Launch mode" data-i18n-label="antigravity_launch_options" aria-haspopup="menu" aria-expanded="false" aria-controls="antigravity-launch-menu" hidden></button>
             </div>
             <div id="antigravity-launch-menu" role="menu" aria-labelledby="application-launch-options" hidden>
               <button type="button" id="antigravity-open-google" role="menuitemradio" aria-checked="false" tabindex="-1"><span data-i18n="antigravity_google_mode">Google sign-in</span><span class="launch-check" aria-hidden="true">✓</span></button>
@@ -122,7 +122,7 @@
           <div class="section-actions">
             <label><span data-i18n="auto_review_model">Review model</span><select id="source-review"></select></label>
             <label><span data-i18n="thinking_level">Thinking level</span><select id="source-review-effort"></select></label>
-            <button id="save-review" type="button" data-i18n="save_review">Save review settings</button>
+            <button id="save-review" class="action-primary" type="button" data-i18n="save_review">Save review settings</button>
           </div>
           <p id="review-control-note" class="hint" role="status"></p>
         </section>
@@ -197,7 +197,7 @@
               <div class="section-actions"><label><span data-i18n="gemini_copilot_timeout">Copilot response-header timeout (s)</span> <input id="gemini-copilot-timeout" data-i18n-placeholder="limit_default" placeholder="Use default" type="number" min="1" max="600" step="1" inputmode="numeric" disabled></label><span id="gemini-timeout-lock" class="hint" data-i18n="controlled_by_environment" hidden>Set at startup</span>
                 <label><span data-i18n="gemini_copilot_stream_idle_timeout">Copilot stream idle timeout (s)</span> <input id="gemini-copilot-stream-idle-timeout" data-i18n-placeholder="limit_default" placeholder="Use default" type="number" min="1" max="600" step="1" inputmode="numeric" disabled></label><span id="gemini-stream-idle-timeout-lock" class="hint" data-i18n="controlled_by_environment" hidden>Set at startup</span>
                 <label id="gemini-native-source-field" hidden><span data-i18n="gemini_native_source">Custom Gemini source</span> <select id="gemini-native-source" disabled></select></label></div>
-              <div class="section-actions"><button id="gemini-save" type="submit" data-i18n="api_save" disabled>Save</button><button id="gemini-sync" type="button" data-i18n="gemini_sync_settings" disabled>Sync settings</button><button id="gemini-cancel" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button><button id="gemini-use-app-default" type="button" data-i18n="gemini_use_app_default" hidden>Use app default</button></div>
+              <div class="section-actions"><button id="gemini-save" class="action-primary" type="submit" data-i18n="api_save" disabled>Save</button><button id="gemini-sync" class="action-secondary" type="button" data-i18n="gemini_sync_settings" disabled>Sync to app</button><button id="gemini-cancel" class="action-text" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button><button id="gemini-use-app-default" type="button" data-i18n="gemini_use_app_default" hidden>Use app default</button></div>
             </form>
             <p id="gemini-default-note" class="hint" role="status" hidden></p>
             <p id="gemini-gateway-limit" class="hint" role="status" hidden></p>
@@ -296,7 +296,7 @@
             <div class="connection-checks" id="source-allowed-apps" role="group" aria-labelledby="source-app-access-heading"></div>
             <p class="hint" data-i18n="source_apps_hint">Choose models on the app page after granting access.</p>
             <p id="source-access-warning" class="hint" role="status" hidden></p>
-            <div class="section-actions"><button id="source-access-save" type="submit" data-i18n="api_save" disabled>Save</button><button id="source-access-cancel" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button></div>
+            <div class="section-actions"><button id="source-access-save" class="action-primary" type="submit" data-i18n="api_save" disabled>Save</button><button id="source-access-cancel" class="action-text" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button></div>
             <p id="source-access-note" class="hint" role="status" aria-live="polite"></p>
           </form>
           <details class="tool-details" id="source-concurrency"><summary data-i18n="source_concurrency">Concurrency (Auto)</summary>
@@ -340,7 +340,7 @@
           <section class="panel dashboard-section">
             <h2 data-i18n="tools_codex_connection">Codex connection</h2>
             <div class="section-actions"><button id="preview-config-repair" type="button" data-i18n="tools_review_repair">Review repair</button></div>
-            <section id="config-repair-preview" class="tool-flow" hidden><h3 data-i18n="tools_repair_preview">Repair preview</h3><dl id="config-repair-fields" class="failure-detail"></dl><pre id="config-preview-details" class="tool-code"></pre><div class="section-actions"><button id="apply-config-repair" type="button" data-i18n="tools_apply_repair">Back up and repair</button><button id="cancel-config-repair" type="button" data-i18n="cancel">Cancel</button></div></section>
+            <section id="config-repair-preview" class="tool-flow" hidden><h3 data-i18n="tools_repair_preview">Repair preview</h3><dl id="config-repair-fields" class="failure-detail"></dl><pre id="config-preview-details" class="tool-code"></pre><div class="section-actions"><button id="apply-config-repair" class="action-primary" type="button" data-i18n="tools_apply_repair">Back up and repair</button><button id="cancel-config-repair" type="button" data-i18n="cancel">Cancel</button></div></section>
           </section>
           <details class="panel dashboard-section" id="runtime-diagnostics"><summary data-i18n="runtime_details">RUNTIME DETAILS</summary>
         <section class="diagnostic-section"><h2 data-i18n="process_listener">LOCAL SERVICE</h2><p id="process-state" class="table-note"></p><p id="process-memory" class="hint"></p><p id="process-queues" class="hint"></p><p id="process-notice" class="hint" role="status"></p></section>
@@ -383,7 +383,7 @@
               <form id="usage-range-form" class="section-actions">
                 <label><span data-i18n="usage_range_start">Start date</span> <input type="date" id="usage-range-from" required></label>
                 <label><span data-i18n="usage_range_end">End date</span> <input type="date" id="usage-range-to" required></label>
-                <button type="submit" data-i18n="usage_range_apply">Apply date range</button>
+                <button type="submit" data-i18n="usage_range_apply">Apply</button>
               </form>
               <ul id="usage-range-details" hidden></ul>
             </details>
@@ -428,7 +428,7 @@
             <div class="flow-hub-column"><button id="flow-hub" type="button" data-i18n-label="flow_show_all" aria-label="Show all requests"><b>CCDX</b></button></div>
             <div class="flow-column"><p class="flow-column-title" data-i18n="flow_sources_models">Sources / models</p><div id="flow-models"></div></div>
           </div></div>
-          <div class="flow-caption"><span id="flow-caption" data-i18n="flow_status_unknown">Status unavailable</span><button id="flow-clear" type="button" data-i18n="flow_show_all" hidden>Show all</button><button id="flow-more" type="button" hidden>More models</button></div>
+          <div class="flow-caption"><span id="flow-caption" data-i18n="flow_status_unknown">Status unavailable</span><button id="flow-clear" class="action-text" type="button" data-i18n="flow_show_all" hidden>Show all</button><button id="flow-more" type="button" hidden>More models</button></div>
         </section>
         <section id="tool-activity" class="panel dashboard-section" aria-labelledby="tool-title" data-paused="true">
           <div class="panel-heading tool-heading">
@@ -456,9 +456,9 @@
           <div class="table-wrap"><table class="dense-table column-table"><thead><tr><th scope="col" data-i18n="client">App</th><th scope="col" data-i18n="source">Source</th><th scope="col" data-i18n="upstream_wait_headers">Wait for headers</th><th scope="col" data-i18n="request_after_headers">First usable output after headers</th></tr></thead><tbody id="request-latency-body"></tbody></table></div>
         </details>
         <details class="panel dashboard-section" id="request-context" open>
-          <summary data-i18n="recent_request_context">RECENT REQUESTS</summary>
+          <summary data-i18n="recent_request_context">Recent requests</summary>
           <div class="table-wrap"><table class="recent-requests-table dense-table column-table"><thead><tr><th scope="col" class="recent-request-time" data-i18n="time">Time</th><th scope="col" class="recent-request-duration" data-i18n="request_total_time">Total time</th><th scope="col" class="recent-request-app" data-i18n="client">App</th><th scope="col" class="recent-request-model" data-i18n="model">MODEL</th><th scope="col" class="recent-request-result" data-i18n="outcome">RESULT</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="context-body"><tr><td colspan="6" data-i18n="no_observed_request_metadata">No request records yet.</td></tr></tbody></table></div>
-          <details class="tool-details"><summary data-i18n="record_scope">Record scope</summary><p id="context-note" class="table-note">—</p><p class="hint" data-i18n="recent_upstream_request_metadata_not_exact_live_session_occupanc">No prompts or images are stored. — means unavailable data.</p><p class="hint" data-i18n="http_2xx_model_completed">HTTP status and model outcome are recorded separately.</p></details>
+          <details class="tool-details"><summary data-i18n="record_scope">Record scope</summary><p id="context-note" class="table-note">—</p><p class="hint" data-i18n="recent_upstream_request_metadata_not_exact_live_session_occupanc">No prompts or images are stored. — means unavailable data.</p></details>
         </details>
         <details class="lower" id="recent-failures" open>
           <summary class="panel-heading"><h2 data-i18n="recent_inference_http_failures">RECENT REQUEST ISSUES</h2><span id="failure-count">requests + events</span></summary>
@@ -472,13 +472,14 @@
   <section class="panel dashboard-section" aria-labelledby="web-appearance-title">
     <h2 id="web-appearance-title" data-i18n="appearance_web_appearance">Web appearance</h2>
     <div class="appearance-row">
-      <div class="appearance-label"><label for="web-color-theme" data-i18n="appearance_color_theme">Color theme</label><p id="web-color-note" role="status" data-i18n="theme_saved_browser">Saved in this browser.</p></div>
+      <div class="appearance-label"><label for="web-color-theme" data-i18n="appearance_color_theme">Color theme</label></div>
       <select id="web-color-theme" class="appearance-select"><option value="green" data-i18n="appearance_classic_green">Classic green (default)</option><option value="klein" data-i18n="appearance_klein_blue">Klein blue</option><option value="pink" data-i18n="appearance_soft_pink">Soft pink</option><option value="mono" data-i18n="appearance_pure_white">Pure white</option><option value="paper" data-i18n="appearance_grid_paper">Grid paper</option></select>
     </div>
     <div class="appearance-row">
-      <div class="appearance-label"><label for="web-font" data-i18n="appearance_web_font">WebUI font</label><p id="web-font-note" role="status" data-i18n="theme_saved_browser">Saved in this browser.</p></div>
+      <div class="appearance-label"><label for="web-font" data-i18n="appearance_web_font">WebUI font</label></div>
       <select id="web-font" class="appearance-select"><option value="inter" data-i18n="appearance_inter">Inter (default)</option><option value="system" data-i18n="appearance_system_sans">System Sans</option><option value="mono" data-i18n="appearance_classic_mono">Mono (classic)</option></select>
     </div>
+    <p id="web-appearance-note" class="appearance-note" role="status" data-i18n="theme_saved_browser">Saved in this browser.</p>
   </section>
 
   <section class="panel dashboard-section" id="terminal-appearance" aria-labelledby="terminal-appearance-title">
@@ -545,7 +546,7 @@
             <div id="nightly-rules" hidden><dl class="nightly-rules"><div><dt data-i18n="nightly_window">Update window</dt><dd data-i18n="nightly_window_value">00:00–04:00 local time</dd></div><div><dt data-i18n="nightly_when">When to update</dt><dd data-i18n="nightly_when_value">Idle for 10 minutes, after checks pass</dd></div><div><dt data-i18n="nightly_versions">Versions</dt><dd data-i18n="nightly_versions_value">Stable patches released at least 24 hours ago</dd></div><div><dt data-i18n="nightly_failure">If an update fails</dt><dd data-i18n="nightly_failure_value">Try restoring the previous version and pause this update</dd></div></dl></div>
           </div>
           <p id="update-state" class="hint" role="status" data-i18n="reading">READING</p>
-          <div class="section-actions"><button id="install-update" type="button" data-i18n="update_install_now" disabled>Install update</button><span id="manual-update-note" class="hint" role="status"></span></div><details class="tool-details" id="update-advanced"><summary data-i18n="advanced_terminal">Advanced: terminal commands</summary><div id="update-command-row" class="update-command"><code id="update-command">ccdx update github</code><button type="button" id="copy-update" data-i18n="copy_command">Copy command</button></div>
+          <div class="section-actions"><button id="install-update" class="action-primary" type="button" data-i18n="update_install_now" disabled>Install update</button><span id="manual-update-note" class="hint" role="status"></span></div><details class="tool-details" id="update-advanced"><summary data-i18n="advanced_terminal">Advanced: terminal commands</summary><div id="update-command-row" class="update-command"><code id="update-command">ccdx update github</code><button type="button" id="copy-update" data-i18n="copy_command">Copy command</button></div>
           <p class="hint" data-i18n="update_restart">Run in your terminal, then restart CCDX.</p>
           <p id="update-checked" class="refresh-time"></p>
           <details class="update-install"><summary data-i18n="update_install_help">Update failed? View full installation commands</summary><p class="hint" data-i18n="update_install_hint">Download the official installer. No Git required.</p>
@@ -615,7 +616,7 @@
               <label class="bark-toggle bark-session-name"><input id="bark-include-session-name" name="include_session_name" type="checkbox" role="switch" aria-describedby="bark-session-name-hint"><span data-i18n="bark_include_session_name">Include the conversation name in notifications</span></label>
               <p id="bark-session-name-hint" class="hint" data-i18n="bark_session_name_hint">The conversation name may appear on your lock screen.</p>
               <p id="bark-transport-warning" class="hint" data-i18n="bark_insecure" hidden>This saved Bark URL uses HTTP. Replace it with HTTPS to protect the device key.</p>
-              <div class="section-actions"><button type="submit" data-i18n="api_save">Save</button><span id="bark-status" role="status" aria-live="polite"></span></div>
+              <div class="section-actions"><button type="submit" class="action-primary" data-i18n="api_save">Save</button><span id="bark-status" role="status" aria-live="polite"></span></div>
             </fieldset>
           </form>
         </details>
@@ -647,7 +648,7 @@
           <div class="preferences-row"><div><label for="preferences-auto" data-i18n="preferences_auto">Save changes automatically</label></div><input id="preferences-auto" type="checkbox" role="switch" disabled checked></div>
           <div class="preferences-row preferences-separator"><div><p class="hint" data-i18n="preferences_reset_hint">Back up saved settings before restoring.</p></div><button id="preferences-reset" type="button" disabled data-i18n="preferences_reset">Restore defaults</button></div>
           <div id="preferences-backup" class="preferences-row preferences-separator" hidden><div><span data-i18n="preferences_backup">Settings before restore</span><p id="preferences-backup-time" class="hint"></p></div><button id="preferences-restore" type="button" data-i18n="preferences_restore">Restore backup</button></div>
-          <div id="preferences-manual" class="preferences-row preferences-separator" hidden><span id="preferences-manual-note" class="hint"></span><div class="connection-actions"><button id="preferences-discard" type="button" data-i18n="preferences_discard">Discard changes</button><button id="preferences-save" type="button" data-i18n="preferences_save">Save changes</button></div></div>
+          <div id="preferences-manual" class="preferences-row preferences-separator" hidden><span id="preferences-manual-note" class="hint"></span><div class="connection-actions"><button id="preferences-discard" class="action-text" type="button" data-i18n="preferences_discard">Discard changes</button><button id="preferences-save" type="button" data-i18n="preferences_save">Save changes</button></div></div>
           <div class="section-actions"><button id="preferences-retry" type="button" hidden data-i18n="view_retry">Retry</button><p id="preferences-error" class="hint" role="alert"></p></div>
         </section>
         <dialog id="preferences-dialog" class="preferences-dialog" aria-labelledby="preferences-dialog-title">

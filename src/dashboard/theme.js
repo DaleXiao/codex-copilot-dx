@@ -19,9 +19,10 @@
   };
   function sync() {
     const select = document.getElementById("web-color-theme");if (select) select.value = palette;
-    label(document.getElementById("web-color-note"), saved ? "theme_saved_browser" : "theme_tab_only");
     const fontSelect = document.getElementById("web-font");if (fontSelect) fontSelect.value = font;
-    label(document.getElementById("web-font-note"), fontSaved ? "theme_saved_browser" : "theme_tab_only");
+    const appearanceNote = document.getElementById("web-appearance-note");
+    if (appearanceNote) label(appearanceNote, saved && fontSaved ? "theme_saved_browser" : !saved && !fontSaved
+      ? "theme_tab_only" : saved ? "theme_font_tab_only" : "theme_color_tab_only");
   }
   const applyTheme = () => {
     document.documentElement.dataset.theme = theme;

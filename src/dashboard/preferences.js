@@ -43,7 +43,7 @@
       else label("preferences-error", error);
       el("save-animation").hidden = true;
       if (appearance) theme()?.preview(appearance);
-      if (appearance) label("web-color-note", "preferences_appearance_preview");
+      if (appearance) label("web-appearance-note", "preferences_appearance_preview");
       else theme()?.sync();
       label("terminal-color-note", Object.hasOwn(draft, "terminal_color_theme") ? "preferences_terminal_preview"
         : terminalMode === "status" ? "terminal_theme_applied" : "terminal_theme_unavailable");

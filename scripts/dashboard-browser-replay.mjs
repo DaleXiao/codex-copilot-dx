@@ -843,9 +843,15 @@ try {
         assert.equal(await failureLabel.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
         const failedDetailsButton = failedRow.locator(".request-disclosure");
         const failedDetails = page.locator("#context-body .request-detail-row").filter({ hasText: "synthetic-unknown" });
+        const closedChevron = await failedDetailsButton.evaluate(node => getComputedStyle(node, "::before").transform);
+        assert.equal(closedChevron, "none");
+        assert.equal(await failedDetailsButton.innerText(), language === "zh" ? "详情" : "Details");
         await failedDetailsButton.press("Enter");
         assert.equal(await failedDetails.isVisible(), true);
         assert.equal(await failedDetails.locator("dd.request-error-code").innerText(), "409");
+        assert.equal(await failedDetails.locator('[data-i18n="http_2xx_model_completed"]').isVisible(), true);
+        await page.clock.fastForward(250);
+        assert.notEqual(await failedDetailsButton.evaluate(node => getComputedStyle(node, "::before").transform), closedChevron);
         await failedDetailsButton.press("Space");
         assert.equal(await failedDetails.isVisible(), false);
         const trigger = page.locator('#context-body .request-disclosure[data-request-key="synthetic-recent"]');
@@ -1116,6 +1122,7 @@ try {
         assert.equal(await page.locator("#privacy-settings").evaluate(node => node.previousElementSibling.id), "version-updates");
         assert.equal(await page.locator("#settings-preferences").evaluate(node => node.previousElementSibling.id), "request-limits");
         const barkPanel = page.locator("#bark-notifications");
+        assert.equal(await page.locator("#web-appearance-note").count(), 1);
         assert.equal(await barkPanel.evaluate(node => node.open), false);
         assert.equal(await page.locator("#bark-settings").isVisible(), false);
         const barkTitle = barkPanel.locator("summary");
@@ -1499,8 +1506,12 @@ try {
           await page.route(match,routeLaunch);
           const toggle=page.locator("#application-launch-options"), menu=page.locator("#antigravity-launch-menu");
           assert.equal(await page.locator("#application-launch > #application-state").count(),1,"Antigravity's status stays with the launch controls");
-          const button=await toggle.boundingBox(), arrow=await toggle.locator("svg").boundingBox();
-          assert.ok(Math.abs((button.y+button.height/2)-(arrow.y+arrow.height/2))<1,"The launch arrow is vertically centered");
+          const arrow = await toggle.evaluate(node => {
+            const mark = getComputedStyle(node, "::before");
+            return { width: mark.width, height: mark.height, mask: mark.maskImage, alignment: getComputedStyle(node).alignItems };
+          });
+          assert.deepEqual([arrow.width, arrow.height, arrow.alignment], ["14px", "14px", "center"]);
+          assert.ok(arrow.mask.startsWith("url("), "The launch menu uses the shared chevron");
           await page.evaluate(()=>window.dispatchEvent(new CustomEvent("ccdx-gemini-state",{detail:{
             application:{status:"running",connection:"observed",inspection:Number.MAX_SAFE_INTEGER},
           }})));

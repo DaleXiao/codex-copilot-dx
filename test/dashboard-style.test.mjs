@@ -14,18 +14,18 @@ test("every script and stylesheet referenced by the dashboard is served", async 
 });
 
 test("dashboard section headings share typography, including collapsible context and analytics", () => {
-  assert.match(css, /\.card h2, \.panel h2, \.lower h2, \.panel > summary, \.analytics-section > summary \{[^}]*color: var\(--heading\); font-size: 11px; font-weight: 700; letter-spacing: \.08em; line-height: 1\.6; margin: 0;/);
-  assert.match(css, /table \{[^}]*font-size: 11px;/);
-  assert.match(css, /\.hint \{[^}]*font-size: 11px;/);
-  assert.match(css, /\.table-note \{[^}]*font-size: 11px;/);
+  assert.match(css, /--type-section:14px;.*--type-body:13px;.*--type-meta:12px;/);
+  assert.match(css, /\.card h2, \.panel h2, \.lower h2, \.panel > summary, \.analytics-section > summary \{[^}]*font-size: var\(--type-section\); font-weight: var\(--weight-emphasis\);/);
+  assert.match(css, /table \{[^}]*font-size: var\(--type-body\);/);
+  assert.match(css, /\.hint, \.table-note, \.stats dt \{ font-size: var\(--type-meta\);/);
 });
 
 test("all native disclosures use one chevron rule without duplicate markers", () => {
   assert.match(css, /details > summary \{[^}]*grid-template-columns: auto minmax\(0, 1fr\);[^}]*list-style: none;/);
   assert.match(css, /details > summary::-webkit-details-marker \{ display: none; \}/);
   assert.match(css, /details > summary::marker \{ content: ""; \}/);
-  assert.match(css, /details > summary::before \{ content: "";[^}]*mask: url\("data:image\/svg\+xml/);
-  assert.match(css, /details\[open\]:not\(\[data-disclosure-closing\]\) > summary::before \{ transform: rotate\(180deg\); \}/);
+  assert.match(css, /details > summary::before, \.request-disclosure::before, #application-launch-options::before \{\s*content: "";[^}]*mask: url\("data:image\/svg\+xml/);
+  assert.match(css, /details\[open\]:not\(\[data-disclosure-closing\]\) > summary::before,\s*:is\(\.request-disclosure,#application-launch-options\)\[aria-expanded="true"\]::before \{ transform: rotate\(180deg\); \}/);
   assert.doesNotMatch(css, /content: "[+−]"/);
   assert.doesNotMatch(css, /summary h2::before/);
   assert.match(css, /\.settings-panel > summary \{ display: grid; grid-template-columns: auto minmax\(0, 1fr\) auto; \}/);

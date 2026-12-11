@@ -104,6 +104,7 @@ export function createPrivacyDetection(model, {
   batchBytes = PRIVACY_BATCH_BYTES, maxCacheBytes = 4 * 1024 * 1024, maxCacheEntries = 5000,
   maxPendingBytes = 16 * 1024 * 1024, maxPendingEntries = 8192, maxConcurrent = 2,
   maxWarmBytes = Math.min(DEFAULT_MAX_WARM_BYTES, maxPendingBytes), maxWarmRequests = DEFAULT_MAX_WARM_REQUESTS,
+  persistentCache = null,
 } = {}) {
   if (!Number.isSafeInteger(batchBytes) || batchBytes < 1) throw new Error("Invalid privacy batch budget");
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) throw new Error("Invalid privacy concurrency budget");
@@ -130,11 +131,22 @@ export function createPrivacyDetection(model, {
     }
     request.entries.clear();
   }
-  function get(key) {
-    const entry = cache.get(key);if (!entry) return undefined;
-    cache.delete(key);cache.set(key, entry);stats.cache_hits++;return entry.found;
+  function get(key, text) {
+    const entry = cache.get(key);
+    if (entry) {
+      cache.delete(key);cache.set(key, entry);stats.cache_hits++;return entry.found;
+    }
+    if (persistentCache && typeof text === "string") {
+      const persisted = persistentCache.lookup(key, text, validatePrivacyFindings);
+      if (persisted !== undefined) {
+        put(key, persisted, { fromDisk: true });
+        stats.cache_hits++;
+        return persisted;
+      }
+    }
+    return undefined;
   }
-  function put(key, found) {
+  function put(key, found, { fromDisk = false } = {}) {
     if (closed) return;
     const offsets = found[PRIVACY_UTF16_SPANS];
     const bytes = found.length ? Buffer.byteLength(JSON.stringify(found)) + 128
@@ -146,6 +158,7 @@ export function createPrivacyDetection(model, {
     while (cache.size > maxCacheEntries || cacheBytes > maxCacheBytes) {
       const oldest = cache.keys().next().value;cacheBytes -= cache.get(oldest).bytes;cache.delete(oldest);
     }
+    if (!fromDisk && persistentCache) persistentCache.record(key, stored);
   }
   function finish(entry, found, error) {
     if (entry.done) return;
@@ -279,7 +292,7 @@ export function createPrivacyDetection(model, {
       return partial;
     };
     for (const text of texts) {
-      const key = hash("sha256", text, "hex"), known = get(key);
+      const key = hash("sha256", text, "hex"), known = get(key, text);
       onKey?.(text, key);
       if (known !== undefined) {
         results.push(known);
@@ -288,13 +301,13 @@ export function createPrivacyDetection(model, {
       }
       // A UTF-16 code unit encodes to at most three UTF-8 bytes.
       if (splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
-        const assembledKey = "joined:" + key, complete = get(assembledKey);
+        const assembledKey = "joined:" + key, complete = get(assembledKey, text);
         if (complete !== undefined) { results.push(complete);slots?.push({ kind: "cached", value: complete });continue; }
         const pieces = splitLargeText(text);
         if (pieces) {
           const pieceLookups = pieces.map(piece => {
             const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
-            return lookup(piece.text, pieceKey, get(pieceKey));
+            return lookup(piece.text, pieceKey, get(pieceKey, piece.text));
           });
           (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value) });
           slots?.push({ kind: "assembly", key: assembledKey, text, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
@@ -408,16 +421,18 @@ export function createPrivacyDetection(model, {
   }
   return {
     find, cancelQueued,
-    clearCache() { cache.clear();cacheBytes = 0; },
+    clearCache() { cache.clear();cacheBytes = 0;persistentCache?.clear(); },
     snapshot: () => ({ ...stats, cache_entries: cache.size, cache_bytes: cacheBytes, pending_texts: flights.size, pending_bytes: pendingBytes,
       warm_requests: warmingRequests.size, warm_bytes: currentWarmBytes(), max_warm_bytes: maxWarmBytes,
-      max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent }),
+      max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent,
+      ...(persistentCache ? { disk_cache: persistentCache.snapshot() } : {}) }),
     busy: () => running > 0 || flights.size > 0,
     close() {
       closed = true;
       cancelQueued();
       for (const entry of flights.values()) finish(entry, null, privacyFailure("engine_unavailable"));
       cache.clear();cacheBytes = 0;
+      persistentCache?.close();
     },
   };
 }

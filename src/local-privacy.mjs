@@ -5,9 +5,10 @@ import { DEFAULT_PRIVACY_MODE, PRIVACY_MODES, readUserSettings, userSettingsPath
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
-import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
+import { createPrivacyModel, privacyFailure, privacyPaths, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, PRIVACY_RULE_CACHE_MIN_LENGTH, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
+import { createPrivacyDetectionCacheStore } from "./privacy-detection-cache-store.mjs";
 import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
 const WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS = 45_000;
@@ -21,13 +22,20 @@ export function createLocalPrivacy(options = {}) {
   const balancedWaitMs = Number.isSafeInteger(options.balancedWaitMs) && options.balancedWaitMs > 0 ? options.balancedWaitMs : BALANCED_NORMAL_WAIT_MS;
   const behindWaitMs = Number.isSafeInteger(options.behindWaitMs) && options.behindWaitMs > 0 ? options.behindWaitMs : BALANCED_BEHIND_WAIT_MS;
   const behindDurationMs = Number.isSafeInteger(options.behindDurationMs) && options.behindDurationMs > 0 ? options.behindDurationMs : BALANCED_BEHIND_DURATION_MS;
+  const env = options.env ?? process.env;
   const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
   const rules = createPrivacyRuleCache();
-  const detection = createPrivacyDetection(model, options);
-  const splitWindowsAntigravity = (options.env ?? process.env).CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
+  const diskCache = createPrivacyDetectionCacheStore(options);
+  const detection = createPrivacyDetection(model, { ...options, persistentCache: diskCache });
+  const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   let generation = 0, pending = null, disposed = false, lastResponse = null;
   let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
-  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false, mode: DEFAULT_PRIVACY_MODE };
+  const resolvePersistCache = saved => env.CCDX_PRIVACY_PERSIST_CACHE === "1"
+    ? true
+    : env.CCDX_PRIVACY_PERSIST_CACHE === "0"
+      ? false
+      : saved.privacy_persist_cache === true;
+  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false, mode: DEFAULT_PRIVACY_MODE, persist_cache: env.CCDX_PRIVACY_PERSIST_CACHE === "1" };
   let cachedPolicy;
   const settings = () => {
     const file = userSettingsPath(settingsOptions), stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
@@ -38,9 +46,27 @@ export function createLocalPrivacy(options = {}) {
     if (previous && cachedPolicy.file === file && stat.ino !== 0n && previous.ino === stat.ino && previous.dev === stat.dev
       && previous.mtimeNs === stat.mtimeNs && previous.ctimeNs === stat.ctimeNs && previous.size === stat.size && previous.mode === stat.mode) return cachedPolicy.policy;
     const saved = readUserSettings(settingsOptions);
-    const policy = { enabled: saved.privacy_enabled === true, personal: saved.privacy_personal === true, mode: saved.privacy_mode ?? DEFAULT_PRIVACY_MODE };
+    const policy = { enabled: saved.privacy_enabled === true, personal: saved.privacy_personal === true, mode: saved.privacy_mode ?? DEFAULT_PRIVACY_MODE, persist_cache: resolvePersistCache(saved) };
     cachedPolicy = { file, stat, policy };return policy;
   };
+  function syncDiskCache(saved, { allowLoadKey = false } = {}) {
+    if (disposed) return;
+    if (saved.enabled && saved.persist_cache) {
+      if (!keyLoaded) {
+        if (!allowLoadKey) return;
+        loadKey();
+      }
+      const detector = model.snapshot?.() || {};
+      const modelRevision = options.modelRevision ?? PRIVACY_MODEL_REVISION;
+      const componentRelease = options.componentRelease
+        || detector.component_release
+        || detector.target_component_release
+        || privacyPaths(options).release;
+      diskCache.activate({ keyBytes: secret, modelRevision, componentRelease });
+    } else {
+      diskCache.deactivateAndWipe();
+    }
+  }
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
   const snapshot = () => { const saved = settings(), detector = model.snapshot(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
     effective_enabled: saved.enabled && detector.state === "ready",
@@ -67,9 +93,10 @@ export function createLocalPrivacy(options = {}) {
   }
   const find = (texts, options) => detection.find(texts, options);
   async function prepare(body, { protocol, client, signal, res, policy, onSession, onPrivacyWarmCancel } = {}) {
-    const saved = policy || settings();if (!saved.enabled) return body;
+    const saved = policy || settings();if (!saved.enabled) { if (diskCache.isActive()) diskCache.deactivateAndWipe();return body; }
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
+    syncDiskCache(saved, { allowLoadKey: true });
     markRequestPhase("privacy");
     const start = performance.now();
     const balanced = saved.mode === "balanced";
@@ -156,7 +183,7 @@ export function createLocalPrivacy(options = {}) {
       } else current.sessions.push(session);
   }
   async function action(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text"].includes(key))) throw privacyFailure("action_invalid");
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
       if (typeof input.text !== "string" || Buffer.byteLength(input.text) > 8192 || model.snapshot().state !== "ready") throw privacyFailure("preview_unavailable");
       const start = performance.now(), session = await maskPrivacyRequest({ input: input.text }, { protocol: "responses", client: "preview", personal: settings().personal, secret, find });
@@ -165,10 +192,14 @@ export function createLocalPrivacy(options = {}) {
     const before = settings();if (input.revision !== revision(before)) throw privacyFailure("settings_changed");
     if (input.action === "personal") {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
+    } else if (input.action === "persist_cache") {
+      if (typeof input.persist_cache !== "boolean") throw privacyFailure("action_invalid");
+      save({ privacy_persist_cache: input.persist_cache }, input.revision);
+      syncDiskCache(settings(), { allowLoadKey: false });
     } else if (input.action === "mode") {
       if (!PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");behindUntil = 0;save({ privacy_mode: input.mode }, input.revision);
     } else if (input.action === "disable" || input.action === "remove") {
-      generation++;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);detection.cancelQueued();model.stop();
+      generation++;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);detection.cancelQueued();diskCache.deactivateAndWipe();model.stop();
       if (input.action === "remove") { await model.remove();detection.clearCache(); }
     } else if (input.action === "enable") {
       if (input.mode !== undefined && !PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");
@@ -180,6 +211,7 @@ export function createLocalPrivacy(options = {}) {
         if (current !== generation) return;
         await model.load();if (current !== generation) return;
         save({ privacy_enabled: true, ...(requestedMode ? { privacy_mode: requestedMode } : {}) }, input.revision);
+        syncDiskCache(settings(), { allowLoadKey: false });
       })();pending = work;
       void work.catch(error => { if (current === generation) actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable"; }).finally(() => { if (pending === work) pending = null;changes.changed(); });
     } else throw privacyFailure("action_invalid");
@@ -187,7 +219,9 @@ export function createLocalPrivacy(options = {}) {
   }
   function warm() {
     const current = generation;
-    if (settings().enabled) {
+    const saved = settings();
+    if (!saved.enabled || !saved.persist_cache) diskCache.deactivateAndWipe();
+    if (saved.enabled) {
       void model.load().catch(error => { if (current !== generation || !settings().enabled) return;actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable";changes.changed(); });
     }
   }
@@ -216,6 +250,6 @@ export function createLocalPrivacy(options = {}) {
       return [...entries];
     },
     async importResponseMappings(res, entries) { const session = await restorePrivacyMappings(entries);if (session.count) attachSession(res, session); },
-    settingsChanged() { actionError = null;if (!settings().enabled) { generation++;behindUntil = 0;detection.cancelQueued();model.stop(); }else warm();changes.changed(); },
+    settingsChanged() { actionError = null;const saved = settings();syncDiskCache(saved, { allowLoadKey: false });if (!saved.enabled) { generation++;behindUntil = 0;detection.cancelQueued();model.stop(); }else warm();changes.changed(); },
     close() { disposed = true;generation++;detection.close();model.close();rules.clear();secret.fill(0); } };
 }

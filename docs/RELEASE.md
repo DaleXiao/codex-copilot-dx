@@ -1,7 +1,8 @@
-# CCDX 1.6.15
+# CCDX 1.6.16
 
-- Use locally bundled Geist as the default WebUI font and offer a neutral theme alongside existing themes.
-- Put request totals above the live flow, filter recent results, and align each row vertically.
-- Give model names more room in the model selection table.
+- Reduce local redaction startup work on Apple silicon by deferring Core ML warmup until it is needed.
+- Reuse recent rule-based redaction results for short text.
+- Reuse verified Antigravity history digests across turns and record preparation timings for troubleshooting.
+- Allow `ccdx doctor --fix` to reclaim unused pages in older Antigravity continuation databases after CCDX is stopped.
 
 Unverified: native Windows hardware.

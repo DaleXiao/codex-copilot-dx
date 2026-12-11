@@ -59,11 +59,11 @@ test("versioned compatible components survive an unavailable upgrade without pre
   assert.equal(f.model.snapshot().state, "ready");assert.equal(f.model.snapshot().component_release, "1.3.9");
 });
 
-test("a verified 1.6.7 component stays usable until the 1.6.8 artifact is available", async t => {
-  const f = await fixture(t, { release: "1.6.7", holdDownload: true });
+test("a verified 1.6.8 component stays usable until the matching update is available", async t => {
+  const f = await fixture(t, { release: "1.6.8", holdDownload: true });
   await f.model.load();
   const previousRunner = f.spawned();
-  assert.equal(f.model.snapshot().component_release, "1.6.7");
+  assert.equal(f.model.snapshot().component_release, "1.6.8");
   assert.equal(await f.model.installed({ current: true }), false);
   f.releaseDownload();
   await f.model.download({ background: true });
@@ -404,6 +404,13 @@ test("model snapshot surfaces bounded device_error from native ready payload and
 
   f.model.stop();
   assert.equal(f.model.snapshot().device_error, null);
+
+  payload = { ready: true, backend: "CoreML", device_error: f.model.paths.model + " Bearer synthetic-secret" };
+  await f.model.load();
+  assert.match(f.model.snapshot().device_error, /^\[privacy cache\]/);
+  assert.match(f.model.snapshot().device_error, /Bearer \[redacted\]/);
+  assert.ok(!f.model.snapshot().device_error.includes(f.model.paths.root));
+  f.model.stop();
 
   payload = { ready: true, backend: "CoreML", device: "Neural Engine" };
   await f.model.load();

@@ -324,3 +324,50 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
   assert.equal(customChecks.find(check => check.id === "image-host-launcher")?.result, "preserved");
   assert.match(fs.readFileSync(launcherPath, "utf8"), /\/custom\/codex/);
 });
+
+test("doctor warns on legacy auto_vacuum=NONE continuation DB and doctor --fix migrates only when adapter is stopped", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { accessSettingsPath } = await import("../src/access-settings.mjs");
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
+  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');");
+  db.close();
+
+  const doctorChecks = await collectDoctorChecks({
+    home: f.home, env, checkAdapter: false,
+    inspectUpdateEnvironmentFn: () => ({ state: "matched" }),
+    inspectCredentialPermissionsFn: () => "private",
+  });
+  const warn = doctorChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(warn?.kind, "warn");
+  assert.equal(warn?.fix, "ccdx doctor --fix");
+
+  const baseRepair = {
+    home: f.home, env,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  };
+
+  // Running adapter refuses VACUUM migration.
+  const busyChecks = await repairDoctor({ ...baseRepair, adapterRunning: true });
+  const busyRes = busyChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(busyRes?.kind, "warn");
+  assert.equal(busyRes?.result, "needs_service_stop");
+
+  // Stopped adapter migrates cleanly to incremental auto_vacuum.
+  const fixedChecks = await repairDoctor({ ...baseRepair, adapterRunning: false });
+  const fixedRes = fixedChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(fixedRes?.kind, "ok");
+  assert.equal(fixedRes?.result, "fixed_verified");
+
+  const verifyDb = new DatabaseSync(file, { readOnly: true });
+  assert.equal(verifyDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
+  assert.equal(verifyDb.prepare("SELECT body FROM t WHERE id = 1").get().body, "hello");
+  verifyDb.close();
+});

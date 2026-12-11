@@ -20,7 +20,9 @@ try {
     assert.equal(response.status, 200);const bytes = Buffer.from(await response.arrayBuffer());assert.equal(bytes.length, file.bytes);
     assert.equal(createHash("sha256").update(bytes).digest("hex"), file.sha256);await fs.writeFile(path.join(model, file.name), bytes);
   }
-  const start = performance.now();child = spawn(path.join(directory, name), [model], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const start = performance.now();
+  const env = { ...process.env, ...(process.platform === "darwin" ? { HOME: temporary, CFFIXED_USER_HOME: temporary } : {}) };
+  child = spawn(path.join(directory, name), [model], { env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const read = async () => { const result = await Promise.race([lines.next(), new Promise((_, reject) => { const timer = setTimeout(() => reject(Error("Native component timed out")), 60000);timer.unref(); })]);assert.equal(result.done, false);return JSON.parse(result.value); };
   const ready = await read();assert.equal(ready.ready, true);assert.equal(ready.window_plan, true);results.push({ stage: "load", ms: Math.round(performance.now() - start), backend: ready.backend || "CPU", device: ready.device });

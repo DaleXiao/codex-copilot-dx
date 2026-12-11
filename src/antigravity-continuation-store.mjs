@@ -547,3 +547,117 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     },
   };
 }
+
+function continuationStorageFile(options = {}) {
+  return path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+}
+
+function sqliteFileBytes(file) {
+  let total = 0;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try { total += fs.statSync(file + suffix).size; } catch {}
+  }
+  return total;
+}
+
+export function inspectAntigravityContinuationStorage(options = {}) {
+  const file = continuationStorageFile(options);
+  if (!fs.existsSync(file)) {
+    return {
+      exists: false,
+      valid: true,
+      file,
+      autoVacuum: null,
+      needsVacuumMigration: false,
+      bytes: 0,
+      pageCount: 0,
+      pageSize: 0,
+      freelistPages: 0,
+    };
+  }
+  const bytes = sqliteFileBytes(file);
+  let handle;
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    handle = new DatabaseSync(file, { readOnly: true });
+    const autoVacuum = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+    const pageCount = Number(handle.prepare("PRAGMA page_count").get()?.page_count ?? 0);
+    const pageSize = Number(handle.prepare("PRAGMA page_size").get()?.page_size ?? 0);
+    const freelistPages = Number(handle.prepare("PRAGMA freelist_count").get()?.freelist_count ?? 0);
+    return {
+      exists: true,
+      valid: autoVacuum >= 0,
+      file,
+      autoVacuum,
+      needsVacuumMigration: autoVacuum === 0 && pageCount > 0,
+      bytes,
+      pageCount,
+      pageSize,
+      freelistPages,
+    };
+  } catch {
+    return {
+      exists: true,
+      valid: false,
+      file,
+      autoVacuum: null,
+      needsVacuumMigration: false,
+      bytes,
+      pageCount: 0,
+      pageSize: 0,
+      freelistPages: 0,
+    };
+  } finally {
+    try { handle?.close(); } catch {}
+  }
+}
+
+export function migrateAntigravityContinuationStorage(options = {}) {
+  const file = continuationStorageFile(options);
+  if (!fs.existsSync(file)) {
+    return { status: "not_applicable", changed: false, file, autoVacuum: null, beforeBytes: 0, afterBytes: 0 };
+  }
+  const beforeBytes = sqliteFileBytes(file);
+  let handle;
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    handle = new DatabaseSync(file);
+    handle.exec("PRAGMA busy_timeout = 500;");
+    const current = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+    if (current === 2) {
+      return { status: "unchanged", changed: false, file, autoVacuum: 2, beforeBytes, afterBytes: beforeBytes };
+    }
+    if (current !== 0) {
+      return { status: "preserved", changed: false, file, autoVacuum: current, beforeBytes, afterBytes: beforeBytes };
+    }
+    handle.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    if (process.platform !== "win32") {
+      try { fs.chmodSync(file, 0o600); } catch {}
+    }
+    const verified = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+    handle.close();
+    handle = undefined;
+    const afterBytes = sqliteFileBytes(file);
+    return {
+      status: verified === 2 ? "fixed_verified" : "needs_review",
+      changed: verified === 2,
+      file,
+      autoVacuum: verified,
+      beforeBytes,
+      afterBytes,
+    };
+  } catch (error) {
+    const msg = String(error?.message || "");
+    const busy = error?.errcode === 5 || error?.errcode === 6 || /database is locked|database is busy/i.test(msg);
+    return {
+      status: busy ? "busy" : "needs_review",
+      changed: false,
+      file,
+      autoVacuum: null,
+      beforeBytes,
+      afterBytes: sqliteFileBytes(file),
+    };
+  } finally {
+    try { handle?.close(); } catch {}
+  }
+}

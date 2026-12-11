@@ -6,7 +6,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
-import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
+import {
+  createAntigravityContinuationStore,
+  inspectAntigravityContinuationStorage,
+  migrateAntigravityContinuationStorage,
+} from "../src/antigravity-continuation-store.mjs";
 import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
 import {
   antigravityHistoryDigests,
@@ -173,4 +177,62 @@ test("history digest tape reuses cached stride checkpoints across append-only tu
   assert.equal(historyDigestTape(afterEvict).reusedStrides, 0);
   assert.equal(afterEvict.digest, prepared3.digest);
   clearHistoryDigestPrefixCache();
+});
+
+test("inspectAntigravityContinuationStorage and migrateAntigravityContinuationStorage convert legacy auto_vacuum=0 DBs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-vacuum-"));
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+  try {
+    assert.equal(inspectAntigravityContinuationStorage(options).exists, false);
+
+    // Build a legacy SQLite DB with auto_vacuum = 0 (NONE) and freed pages.
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const legacy = new DatabaseSync(file);
+    legacy.exec("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE records (id INTEGER PRIMARY KEY, body TEXT);");
+    const insert = legacy.prepare("INSERT INTO records VALUES (?, ?)");
+    for (let i = 0; i < 120; i++) insert.run(i, "x".repeat(4000));
+    legacy.exec("DELETE FROM records WHERE id >= 5;");
+    legacy.close();
+
+    const before = inspectAntigravityContinuationStorage(options);
+    assert.equal(before.exists, true);
+    assert.equal(before.valid, true);
+    assert.equal(before.autoVacuum, 0);
+    assert.equal(before.needsVacuumMigration, true);
+
+    const activeWriter = new DatabaseSync(file);
+    try {
+      activeWriter.exec("BEGIN IMMEDIATE");
+      assert.equal(migrateAntigravityContinuationStorage(options).status, "busy");
+      assert.equal(activeWriter.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+    } finally {
+      activeWriter.close();
+    }
+
+    const migrated = migrateAntigravityContinuationStorage(options);
+    assert.equal(migrated.status, "fixed_verified");
+    assert.equal(migrated.changed, true);
+    assert.equal(migrated.autoVacuum, 2);
+    assert.ok(migrated.afterBytes < migrated.beforeBytes, `expected shrink: ${migrated.beforeBytes} -> ${migrated.afterBytes}`);
+
+    const after = inspectAntigravityContinuationStorage(options);
+    assert.equal(after.autoVacuum, 2);
+    assert.equal(after.needsVacuumMigration, false);
+    const reopened = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(reopened.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+      assert.equal(reopened.prepare("SELECT COUNT(*) AS count FROM records").get().count, 5);
+      assert.equal(reopened.prepare("SELECT body FROM records WHERE id = 4").get().body, "x".repeat(4000));
+    } finally {
+      reopened.close();
+    }
+
+    // Second migration is idempotent.
+    const repeat = migrateAntigravityContinuationStorage(options);
+    assert.equal(repeat.status, "unchanged");
+    assert.equal(repeat.changed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

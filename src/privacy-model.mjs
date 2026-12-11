@@ -6,9 +6,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createNpmReleaseFetch, releaseBytes, releaseChecksum, RELEASE_BASE, stableVersion } from "./release-install.mjs";
+import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.6.8";
+export const PRIVACY_COMPONENT_RELEASE = "1.6.16";
 export const PRIVACY_COMPONENT_ABI = 1;
 export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx", bytes: 330781, sha256: "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a" },
@@ -254,7 +255,9 @@ export function createPrivacyModel(options = {}) {
             const value = JSON.parse(part);
             if (value.ready === true) {
               clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();
-              const deviceError = typeof value.device_error === "string" && value.device_error.trim() ? value.device_error.trim().slice(0, 240) : null;
+              const deviceError = typeof value.device_error === "string"
+                ? boundedDiagnosticText(value.device_error.split(paths.root).join("[privacy cache]"), { maxChars: 240, fallback: "" }) || null
+                : null;
               set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, device_error: deviceError, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
               resolve();
               if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }

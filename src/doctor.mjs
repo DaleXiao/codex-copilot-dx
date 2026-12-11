@@ -26,6 +26,7 @@ import { inspectNightlyRuntimes, nightlyRuntimeRoot } from "./nightly-update.mjs
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
+import { inspectAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
 export { selectCompatibilityModels, inspectAdapterCompatibility } from "./doctor-compat.mjs";
 
 export { inspectCodexConfig };
@@ -308,13 +309,13 @@ export async function collectDoctorChecks({
 
   if (checkAdapter) {
     if (running?.ok) {
-      checks.push({ kind: "ok", message: `Adapter ${running.data.version} is listening on ${running.baseUrl}` });
+      checks.push({ id: "adapter-listening", kind: "ok", message: `Adapter ${running.data.version} is listening on ${running.baseUrl}` });
     } else if (running?.incompatible) {
-      checks.push({ kind: "warn", message: `Adapter ${running.data?.version || "legacy"} is running at ${running.baseUrl}, but it is incompatible with this CLI` });
+      checks.push({ id: "adapter-listening", kind: "warn", message: `Adapter ${running.data?.version || "legacy"} is running at ${running.baseUrl}, but it is incompatible with this CLI` });
     } else {
       const listening = await checkAdapterListeningFn({ host, port });
       checks.push(listening
-        ? { kind: "warn", message: `A service is listening on ${localGatewayBaseUrl(host, port)}, but it is not a compatible codex-copilot-dx adapter` }
+        ? { id: "adapter-listening", kind: "warn", message: `A service is listening on ${localGatewayBaseUrl(host, port)}, but it is not a compatible codex-copilot-dx adapter` }
         : {
           kind: "warn",
           message: `Adapter is not listening on ${localGatewayBaseUrl(host, port)}`,
@@ -364,6 +365,18 @@ export async function collectDoctorChecks({
       message: `Antigravity model catalog slots: ${antigravitySlots.count}/${antigravitySlots.capacity} reserved` });
   }
 
+  try {
+    const continuationStorage = inspectAntigravityContinuationStorage({ home, env });
+    if (continuationStorage?.exists && continuationStorage.valid && continuationStorage.needsVacuumMigration) {
+      checks.push({
+        id: "antigravity-continuation-storage",
+        kind: "warn",
+        message: "Antigravity continuation database uses legacy auto_vacuum=NONE and cannot shrink freed pages; stop CCDX and run ccdx doctor --fix",
+        fix: "ccdx doctor --fix",
+      });
+    }
+  } catch { /* Read-only SQLite storage inspection is best-effort. */ }
+
   if (compat) {
     if (!running?.ok) {
       checks.push({ kind: "err", message: "Compatibility checks require a running, version-compatible codex-copilot-dx adapter" });
@@ -401,7 +414,8 @@ export async function runDoctor(options = {}) {
   const before = options.fix ? checks : undefined;
   if (options.fix && !options.configOnly) {
     const repair = options.repairDoctorFn || (await import("./doctor-repair.mjs")).repairDoctor;
-    const repairs = await repair(options);
+    const adapterRunning = options.adapterRunning ?? checks.some(check => check.id === "adapter-listening");
+    const repairs = await repair({ ...options, adapterRunning });
     const verified = new Set(repairs.filter(check => ["fixed_verified", "unchanged"].includes(check.result)
       && check.kind !== "warn" && check.kind !== "err").map(check => check.id));
     checks = checks.filter(check => !verified.has(check.id)).concat(repairs);

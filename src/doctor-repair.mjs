@@ -12,6 +12,7 @@ import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifier
 import { inspectGeminiApp } from "./gemini-app.mjs";
 import { inspectImageHostLauncher, prepareImageHostLaunch } from "./codex-image-host-launch.mjs";
 import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
+import { inspectAntigravityContinuationStorage, migrateAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
 
 const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -25,6 +26,7 @@ function activeRuntimeExclude(root) {
 
 // Explicit invocation only. One repair and one affected recheck per operation.
 export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
+  adapterRunning = false,
   command = inspectWindowsCommand, config = repairCodexConfig, inspectConfig = inspectCodexConfig,
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
@@ -128,6 +130,42 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         : `Runtime snapshots: unchanged${kept ? ` (${kept} preserved)` : ""}`,
     };
   });
+  let continuationStorage = null;
+  try { continuationStorage = inspectAntigravityContinuationStorage({ home, env }); } catch { continuationStorage = null; }
+  if (continuationStorage?.exists && continuationStorage.needsVacuumMigration) {
+    await run("antigravity-continuation-storage", async () => {
+      if (adapterRunning) {
+        return {
+          kind: "warn",
+          result: "needs_service_stop",
+          message: "Adapter is running; stop CCDX before running ccdx doctor --fix to migrate the Antigravity continuation database to incremental auto_vacuum",
+        };
+      }
+      const result = migrateAntigravityContinuationStorage({ home, env });
+      if (result.status === "fixed_verified") {
+        return {
+          kind: "ok",
+          result: "fixed_verified",
+          message: `Antigravity continuation database migrated to incremental auto_vacuum (${result.beforeBytes} -> ${result.afterBytes} bytes)`,
+        };
+      }
+      if (result.status === "unchanged") {
+        return { kind: "ok", result: "unchanged", message: "Antigravity continuation database already uses incremental auto_vacuum" };
+      }
+      if (result.status === "busy") {
+        return {
+          kind: "warn",
+          result: "busy",
+          message: "Antigravity continuation database is busy; stop CCDX and retry ccdx doctor --fix",
+        };
+      }
+      return {
+        kind: "warn",
+        result: result.status || "needs_review",
+        message: "Antigravity continuation database could not be verified after migration",
+      };
+    });
+  }
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };
     const result = await fixPrediction({ host, port, fetchImpl });

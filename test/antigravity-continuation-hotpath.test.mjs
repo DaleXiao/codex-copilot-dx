@@ -8,6 +8,13 @@ import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
 import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
+import {
+  antigravityHistoryDigests,
+  clearHistoryDigestPrefixCache,
+  createHistoryDigestTape,
+  historyDigestTape,
+  prepareAntigravityCopilotHistory,
+} from "../src/antigravity-continuation-digest.mjs";
 
 const referenceParse = text => JSON.parse(text, (_key, value, context) =>
   typeof value === "number" && String(value) !== context.source ? JSON.rawJSON(context.source) : value);
@@ -118,4 +125,52 @@ test("recovery rows stop after collecting the latest 20 visible attempts", () =>
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("history digest tape reuses cached stride checkpoints across append-only turns and invalidates on edits", () => {
+  clearHistoryDigestPrefixCache();
+  const makeItems = count => Array.from({ length: count }, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "model",
+    parts: i % 2 === 0
+      ? [{ text: `turn ${i}` }]
+      : [{ text: `reply ${i}` }, { functionCall: { id: `call_${i}`, name: "read", args: { z: i, a: "ok" } } }],
+  }));
+
+  // Turn 1: 40 items -> populates 2 strides (16, 32)
+  const turn1 = makeItems(40);
+  const prepared1 = prepareAntigravityCopilotHistory(turn1, undefined, { cacheKey: "scope-prefix-test" });
+  assert.equal(historyDigestTape(prepared1).reusedStrides, 0);
+  assert.equal(prepared1.digest, antigravityHistoryDigests(prepared1.contents, [prepared1.contents.length]).get(prepared1.contents.length));
+
+  // Turn 2: fresh deep-cloned JSON with 4 appended items -> reuses 2 strides and matches exact uncached digest
+  const turn2 = JSON.parse(JSON.stringify([...turn1, ...makeItems(4).map((item, k) => ({ ...item, parts: [{ text: `appended ${k}` }] }))]));
+  const prepared2 = prepareAntigravityCopilotHistory(turn2, undefined, { cacheKey: "scope-prefix-test" });
+  const tape2 = historyDigestTape(prepared2);
+  assert.equal(tape2.reusedStrides, 2);
+  const uncached2 = createHistoryDigestTape(prepared2.contents);
+  assert.equal(prepared2.digest, uncached2.digestAt(prepared2.contents.length));
+  assert.deepEqual(tape2.digests([0, 15, 16, 17, 32, 35, prepared2.contents.length]), uncached2.digests([0, 15, 16, 17, 32, 35, prepared2.contents.length]));
+  assert.equal(tape2.sliceDigest(14, 20), uncached2.sliceDigest(14, 20));
+
+  // Turn 3: edit item 20 in stride 1 -> reuses stride 0 only and matches exact uncached digest
+  const turn3 = JSON.parse(JSON.stringify(turn2));
+  turn3[20].parts[0].text = "edited mid-history";
+  const prepared3 = prepareAntigravityCopilotHistory(turn3, undefined, { cacheKey: "scope-prefix-test" });
+  const tape3 = historyDigestTape(prepared3);
+  assert.equal(tape3.reusedStrides, 1);
+  assert.equal(prepared3.digest, antigravityHistoryDigests(prepared3.contents, [prepared3.contents.length]).get(prepared3.contents.length));
+
+  // Turn 4: separate scope starts cold and does not cross-contaminate
+  const preparedOther = prepareAntigravityCopilotHistory(JSON.parse(JSON.stringify(turn2)), undefined, { cacheKey: "scope-other" });
+  assert.equal(historyDigestTape(preparedOther).reusedStrides, 0);
+  assert.equal(preparedOther.digest, prepared2.digest);
+
+  // Eviction stays bounded past 16 scopes
+  for (let i = 0; i < 24; i++) {
+    prepareAntigravityCopilotHistory(makeItems(20), undefined, { cacheKey: `scope-evict-${i}` });
+  }
+  const afterEvict = prepareAntigravityCopilotHistory(JSON.parse(JSON.stringify(turn3)), undefined, { cacheKey: "scope-prefix-test" });
+  assert.equal(historyDigestTape(afterEvict).reusedStrides, 0);
+  assert.equal(afterEvict.digest, prepared3.digest);
+  clearHistoryDigestPrefixCache();
 });

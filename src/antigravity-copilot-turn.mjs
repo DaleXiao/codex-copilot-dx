@@ -46,6 +46,7 @@ import {
   markResponseModel,
   markResponseErrorOrigin,
   markToolActivity,
+  measureRequestStage,
 } from "./stream-performance.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
@@ -325,11 +326,18 @@ export async function executeCopilotGeneration(runtime, turn, {
     : null));
   const allowInterruption = agent;
   const reconnectable = handoff && allowInterruption && batchScope;
+  const historyCacheKey = batchScope || identity?.scope || null;
   if (Array.isArray(turn.request.contents)) {
-    turn.preparedHistory = copilotGatewayHistory(turn.request.contents);
-    if (continuation && (batchScope || readOnly && identity)) {
-      turn.preparedHistory = prepareAntigravityCopilotHistory(turn.request.contents, turn.preparedHistory);
-    }
+    measureRequestStage("history", () => {
+      turn.preparedHistory = copilotGatewayHistory(turn.request.contents);
+      if (continuation && (batchScope || readOnly && identity)) {
+        turn.preparedHistory = prepareAntigravityCopilotHistory(
+          turn.request.contents,
+          turn.preparedHistory,
+          historyCacheKey ? { cacheKey: historyCacheKey } : undefined,
+        );
+      }
+    });
   }
   const keyForOwner = identityOwner => (stream ? "" : "generateContent:") + antigravityReconnectKey(
     identityOwner,
@@ -355,45 +363,49 @@ export async function executeCopilotGeneration(runtime, turn, {
   }
   const resolvedPreviousModel = previousModel ?? (identity && turn.preparedHistory ? await previousCopilotModel() : null);
   const legacyRecovery = Boolean(identity && turn.preparedHistory && resolvedPreviousModel);
-  state.continued = batchScope && continuation?.prepare(batchScope, owner, turn.request, identity?.aliases, allowInterruption, reconnectKey, {
-    trackResponseHeaders: stream,
-    history: turn.preparedHistory,
-    previousDispatchKey,
-    legacyRecovery,
-    codeAssist: true,
-    allowUnframedRecoveryTools: Boolean(gateway && !chatGateway),
-    model: target.id,
-    upstreamModel: target.model,
-    previousModel: resolvedPreviousModel,
+  const { continued, inspection, toolHistory, batch: resumedBatch } = measureRequestStage("history", () => {
+    const nextContinued = batchScope && continuation?.prepare(batchScope, owner, turn.request, identity?.aliases, allowInterruption, reconnectKey, {
+      trackResponseHeaders: stream,
+      history: turn.preparedHistory,
+      previousDispatchKey,
+      legacyRecovery,
+      codeAssist: true,
+      allowUnframedRecoveryTools: Boolean(gateway && !chatGateway),
+      model: target.id,
+      upstreamModel: target.model,
+      previousModel: resolvedPreviousModel,
+    });
+    state.continued = nextContinued;
+    const nextInspection = readOnly && identity && continuation.prepare(identity.scope, owner, turn.request, undefined, false, undefined, {
+      history: turn.preparedHistory,
+      inspectOnly: true,
+      legacyRecovery,
+      codeAssist: true,
+      model: target.id,
+      upstreamModel: target.model,
+      previousModel: resolvedPreviousModel,
+    });
+    const nextToolHistory = nextContinued || nextInspection;
+    if (nextToolHistory) {
+      turn.request = nextToolHistory.request;
+      nextToolHistory.request = null;
+    } else if (turn.preparedHistory) {
+      turn.request = { ...turn.request, contents: turn.preparedHistory.contents };
+    }
+    turn.preparedHistory = null;
+    if (readOnly || compacting) turn.request = { ...turn.request, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } };
+    const batchModel = { model: target.id, upstreamModel: target.model, previousModel: resolvedPreviousModel };
+    let nextBatch = chatGateway
+      ? { request: turn.request }
+      : toolBatches.resume(gateway?.launch, batchScope, turn.request, nextContinued && owner, nextContinued?.recovering, nextContinued?.legacyHistory, allowInterruption, batchModel);
+    if (nextBatch.interruption) {
+      turn.request = nextContinued.interruptSerialBatch(nextBatch.interruption);
+      nextBatch = toolBatches.resume(gateway.launch, batchScope, turn.request, owner, nextContinued.recovering, undefined, false, batchModel);
+    }
+    nextContinued?.releaseHistory?.();
+    return { continued: nextContinued, inspection: nextInspection, toolHistory: nextToolHistory, batch: nextBatch };
   });
-  const continued = state.continued;
-  const inspection = readOnly && identity && continuation.prepare(identity.scope, owner, turn.request, undefined, false, undefined, {
-    history: turn.preparedHistory,
-    inspectOnly: true,
-    legacyRecovery,
-    codeAssist: true,
-    model: target.id,
-    upstreamModel: target.model,
-    previousModel: resolvedPreviousModel,
-  });
-  const toolHistory = continued || inspection;
-  if (toolHistory) {
-    turn.request = toolHistory.request;
-    toolHistory.request = null;
-  } else if (turn.preparedHistory) {
-    turn.request = { ...turn.request, contents: turn.preparedHistory.contents };
-  }
-  turn.preparedHistory = null;
-  if (readOnly || compacting) turn.request = { ...turn.request, tools: [], toolConfig: { functionCallingConfig: { mode: "NONE" } } };
-  const batchModel = { model: target.id, upstreamModel: target.model, previousModel: resolvedPreviousModel };
-  let batch = chatGateway
-    ? { request: turn.request }
-    : toolBatches.resume(gateway?.launch, batchScope, turn.request, continued && owner, continued?.recovering, continued?.legacyHistory, allowInterruption, batchModel);
-  if (batch.interruption) {
-    turn.request = continued.interruptSerialBatch(batch.interruption);
-    batch = toolBatches.resume(gateway.launch, batchScope, turn.request, owner, continued.recovering, undefined, false, batchModel);
-  }
-  continued?.releaseHistory?.();
+  let batch = resumedBatch;
   const batchAnchor = batchScope && turn.request.tools?.length ? (continued?.anchor || gatewayToolBatchAnchor(turn.request)) : null;
   const startToolBatch = (calls, opaque, records, id) => {
     const first = toolBatches.stage(handoff?.launch ?? gateway.launch, batchScope, batchAnchor, calls, opaque, records && { records, id });
@@ -449,9 +461,9 @@ export async function executeCopilotGeneration(runtime, turn, {
     if (matched) opaqueTurns.set(opaqueKey(calls.map(call => call.id || matched.get(call))), true);
     return matched;
   };
-  const checkpoint = buildCopilotChatPayload(turn, {
+  const checkpoint = measureRequestStage("serialization", () => buildCopilotChatPayload(turn, {
     target, copilotModels, bound, stream, verifyTools, continued, inspection, toolHistory,
-  });
+  }));
   assertCopilotAccount(!((batchScope || inspection) && gatewayProfile !== verifiedProfile) && (!toolHistory || ownsCopilotTurn()));
   if (turn.body.requestType === "agent" && (!gateway || hasConversation)) {
     state.commitBinding = prepareConversationBinding(turn.body.model === target.id ? turn.body : { ...turn.body, model: target.id }, "github", profile, startedAt);

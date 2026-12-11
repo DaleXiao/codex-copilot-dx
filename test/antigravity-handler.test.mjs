@@ -3451,3 +3451,29 @@ test("pre-header upstream ECONNRESET returns 502 then 409 noRetry transport conf
   assert.match(recovered.text, /recovered cleanly/);
   assert.equal(calls, 2);
 });
+
+test("Antigravity Copilot and Google passthrough turns record history and serialization preparation_ms samples", async () => {
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const f = fixture();
+  const copilotTracker = metrics.begin("antigravity", { requestId: "ag-prep-copilot", method: "POST" });
+  const copilotResult = await runWithRequestContext(
+    { requestId: "ag-prep-copilot", streamPerformance: copilotTracker },
+    () => invoke(f.handler, body()).done,
+  );
+  copilotTracker.finish({ statusCode: copilotResult.status });
+  assert.equal(copilotResult.status, 200);
+
+  const googleTracker = metrics.begin("antigravity", { requestId: "ag-prep-google", method: "POST" });
+  const googleResult = await runWithRequestContext(
+    { requestId: "ag-prep-google", streamPerformance: googleTracker },
+    () => invoke(f.handler, body("gemini-3.8-flash-tiered")).done,
+  );
+  googleTracker.finish({ statusCode: googleResult.status });
+  assert.equal(googleResult.status, 200);
+
+  const prep = metrics.snapshot().by_route.antigravity.preparation_ms;
+  assert.equal(prep.admission.samples, 2);
+  assert.equal(prep.body.samples, 2);
+  assert.ok(prep.history.samples >= 2, `expected history samples >= 2, got ${prep.history.samples}`);
+  assert.ok(prep.serialization.samples >= 2, `expected serialization samples >= 2, got ${prep.serialization.samples}`);
+});

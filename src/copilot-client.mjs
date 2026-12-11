@@ -1,5 +1,5 @@
 import { createCopilotTokenSession } from "./copilot-token-session.mjs";
-import { normalizeModelList, uniqueModelEntries } from "./model-catalog.mjs";
+import { codexCatalogAvailability, codexCatalogDegradation, normalizeModelList, uniqueModelEntries } from "./model-catalog.mjs";
 import { MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedResponseText } from "./http-transport.mjs";
 import { prepareResponsesPayload, summarizeReqBody } from "./image-optimization.mjs";
 import { debugLog } from "./log.mjs";
@@ -33,6 +33,7 @@ export function createCopilotClientRuntime({
     fetchCopilotUpstream,
   });
   let modelEndpointCache = new Map();
+  let endpointAvailability = null;
   const modelListFlights = new Map();
 
   function cacheModelEndpoints(models) {
@@ -44,7 +45,10 @@ export function createCopilotClientRuntime({
       if (id && Array.isArray(model?.supported_endpoints)) next.set(id, [...model.supported_endpoints]);
     }
     if (!next.size) return false;
+    const availability = profile === "codex" ? codexCatalogAvailability(data) : null;
+    if (endpointAvailability && codexCatalogDegradation(endpointAvailability, availability)) return false;
     modelEndpointCache = next;
+    endpointAvailability = availability;
     return true;
   }
 
@@ -52,8 +56,9 @@ export function createCopilotClientRuntime({
     return modelEndpointCache.get(String(modelId || "").trim()) || null;
   }
 
-  function resetModelEndpointCacheForTests() {
+  function clearModelEndpointCache() {
     modelEndpointCache.clear();
+    endpointAvailability = null;
   }
 
   async function chatCompletions(chatReq, {
@@ -139,7 +144,7 @@ export function createCopilotClientRuntime({
   function invalidateCredentials() {
     tokenSession.invalidateCredentials();
     cancelModelListFlights();
-    modelEndpointCache.clear();
+    clearModelEndpointCache();
   }
 
   async function responses(reqBody, {
@@ -221,7 +226,7 @@ export function createCopilotClientRuntime({
 
   function resetForTests() {
     tokenSession.resetForTests();
-    resetModelEndpointCacheForTests();
+    clearModelEndpointCache();
     cancelModelListFlights();
   }
 
@@ -230,7 +235,7 @@ export function createCopilotClientRuntime({
     profile,
     cacheModelEndpoints,
     getCachedModelEndpoints,
-    resetModelEndpointCacheForTests,
+    resetModelEndpointCacheForTests: clearModelEndpointCache,
     getApiBase: tokenSession.getApiBase,
     runtimeStatus,
     getCopilotToken: tokenSession.getToken,

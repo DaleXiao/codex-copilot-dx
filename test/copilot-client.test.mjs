@@ -33,6 +33,7 @@ test("createCopilotClient: isolated clients keep credentials, API bases, refresh
   const primaryPath = writeToken(home, "primary", "github_enterprise");
   const secondaryPath = writeToken(home, "secondary", "github_secondary");
   const calls = [];
+  let degraded = false;
   const fetchImpl = async (url, options = {}) => {
     const target = String(url);
     const authorization = authHeader(options);
@@ -47,6 +48,9 @@ test("createCopilotClient: isolated clients keep credentials, API bases, refresh
     }
     if (target.endsWith("/models")) {
       const enterprise = target.startsWith("https://enterprise.example");
+      if (enterprise && degraded) return Response.json({
+        data: [{ id: "embedding-only", supported_endpoints: ["/embeddings"] }],
+      });
       return Response.json({
         data: [{ id: "shared-model" }, {
           id: "shared-model",
@@ -89,6 +93,9 @@ test("createCopilotClient: isolated clients keep credentials, API bases, refresh
   assert.deepEqual(secondary.getCachedModelEndpoints("shared-model"), ["/chat/completions"]);
   assert.equal(primary.runtimeStatus().profile, "codex");
   assert.equal(secondary.runtimeStatus().profile, "secondary");
+  degraded = true;
+  await primary.listModels({ fetchImpl });
+  assert.deepEqual(primary.getCachedModelEndpoints("shared-model"), ["/responses"]);
 
   await Promise.all([
     primary.chatCompletions({ model: "shared-model", messages: [] }, { fetchImpl }),

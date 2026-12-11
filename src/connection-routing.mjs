@@ -37,7 +37,10 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
   const reviewSessions = new Map(), reviewSalt = randomBytes(32);
   function recoveryAction(sourceId) {
     if (sourceId === "github" && typeof legacy.refreshGithubCatalog === "function") return () => legacy.refreshGithubCatalog();
-    if (sourceId === "m365" && typeof legacy.refresh === "function") return () => legacy.refresh();
+    if (sourceId === "m365") {
+      const source = getSource(sourceId);
+      if (typeof source?.refresh === "function") return () => source.refresh();
+    }
     return null;
   }
   function noteRecoveryCooldown(key, until) {
@@ -48,11 +51,13 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
   async function recoverEmptyCodexCatalog(c, { signal } = {}) {
     if (isClosed()) return null;
     if (signal?.aborted) throw abortError(signal);
-    const sources = [...new Set(
-      c.deployments
-        .map(item => item?.source)
-        .filter(id => id && permitted("codex", id) && recoveryAction(id)),
-    )];
+    const actions = new Map();
+    for (const { source } of c.deployments) {
+      if (actions.has(source) || !permitted("codex", source)) continue;
+      const action = recoveryAction(source);
+      if (action) actions.set(source, action);
+    }
+    const sources = [...actions.keys()];
     if (!sources.length) return null;
     const initialProfiles = new Map(sources.map(id => [id, getSource(id)?.profileId?.() || ""]));
     const flights = [];
@@ -63,12 +68,12 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       let flight = recoveryFlights.get(key);
       if (!flight) {
         if (currentTime < (recoveryCooldownUntil.get(key) || 0)) continue;
-        const run = recoveryAction(sourceId);
+        markUpstreamStarted(false);
         flight = Promise.resolve()
-          .then(run)
+          .then(actions.get(sourceId))
           .catch(() => {})
           .then(() => {
-            if (isClosed()) return;
+            if (isClosed() || binding("codex") !== c) return;
             if ((getSource(sourceId)?.profileId?.() || "") !== profileId) return;
             if (plan("codex").models.length > 0) {
               recoveryCooldownUntil.delete(key);
@@ -87,7 +92,6 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       flights.push(flight);
     }
     if (!flights.length) return null;
-    markUpstreamStarted(false);
     await waitForRecovery(Promise.all(flights), signal);
     if (isClosed() || binding("codex") !== c) return null;
     if (!sources.every(id => (getSource(id)?.profileId?.() || "") === initialProfiles.get(id))) return null;

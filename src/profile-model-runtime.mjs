@@ -5,14 +5,11 @@ import {
 } from "./model-cache.mjs";
 import {
   codexAutoReviewModelStatus,
-  copilotModelData,
   gptModelIdsFromCopilotModels,
-  modelEndpoints,
 } from "./models.mjs";
-import { isImageModel } from "./image-models.mjs";
 import { initializeModelRegistry } from "./startup.mjs";
 import { status } from "./status.mjs";
-import { normalizeModelList } from "./model-catalog.mjs";
+import { codexCatalogAvailability, codexCatalogDegradation, normalizeModelList } from "./model-catalog.mjs";
 
 const DEFAULT_TIMEOUT_MS = 5000;
 
@@ -23,23 +20,6 @@ function defaultLog(kind, message) {
 function canonicalModelCatalog(models) {
   const normalized = normalizeModelList(models);
   return Array.isArray(normalized) ? { data: normalized } : normalized;
-}
-
-function isSelectableCodexModel(model) {
-  const id = String(model?.id || "").trim();
-  if (!id || isImageModel(model) || model?.model_picker_enabled === false) return false;
-  if (model?.policy?.state && model.policy.state !== "enabled") return false;
-  const endpoints = modelEndpoints(model);
-  return endpoints.includes("/responses") || endpoints.includes("/v1/responses")
-    || endpoints.includes("/chat/completions") || endpoints.includes("/v1/chat/completions");
-}
-
-function selectableCodexModels(models) {
-  return copilotModelData(models).filter(isSelectableCodexModel);
-}
-
-function selectableGptModels(models) {
-  return selectableCodexModels(models).filter(model => String(model?.id || "").trim().startsWith("gpt-"));
 }
 
 function parsedCatalog(result) {
@@ -116,16 +96,6 @@ export function createProfileModelRuntime({
     return canonical;
   }
 
-  function ensureNotDegraded(models) {
-    if (!isValidModelList(codexRegistry.models)) return;
-    if (selectableCodexModels(codexRegistry.models).length > 0 && selectableCodexModels(models).length === 0) {
-      throw new Error("Copilot models response contained no selectable Codex models; keeping previous catalog");
-    }
-    if (selectableGptModels(codexRegistry.models).length > 0 && selectableGptModels(models).length === 0) {
-      throw new Error("Copilot models response contained no selectable GPT models; keeping previous catalog");
-    }
-  }
-
   function loadCached() {
     const cached = loadModelCacheEntry({
       home,
@@ -191,10 +161,12 @@ export function createProfileModelRuntime({
       const models = await requestCatalog();
       if (refreshGeneration !== generation) return codexRegistry.models;
       if (fingerprint !== credentialFingerprint()) throw new Error("GitHub account changed during model refresh; the previous catalog was preserved");
-      ensureNotDegraded(models);
+      const availability = codexCatalogAvailability(models);
+      const degraded = codexCatalogDegradation(codexCatalogAvailability(codexRegistry.models), availability);
+      if (degraded) throw new Error(`Copilot models response contained no selectable ${degraded} models; keeping previous catalog`);
       checkCatalog(models);
       const applied = applyCatalog(models, "live");
-      if (selectableCodexModels(applied).length > 0) persist(applied, generation);
+      if (availability.codex) persist(applied, generation);
       codexRegistry.lastError = null;
       codexRegistry.lastErrorAtMs = null;
       return applied;

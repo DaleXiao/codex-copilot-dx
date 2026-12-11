@@ -1,6 +1,6 @@
 import { buildCodexModelResponse } from "./codex-model-catalog.mjs";
 import { isValidModelList } from "./model-cache.mjs";
-import { normalizeModelList } from "./model-catalog.mjs";
+import { codexCatalogAvailability, codexCatalogDegradation, normalizeModelList } from "./model-catalog.mjs";
 import { createRequestAbort, logRequestFailure, sendJsonError } from "./http-transport.mjs";
 import { httpError } from "./http-errors.mjs";
 import { parsePositiveInteger } from "./runtime-config.mjs";
@@ -122,6 +122,9 @@ export function serveAdapterModels(req, res, { target, currentTarget, codexModel
           const parsed = JSON.parse(body);models = normalizeModelList(parsed);
           if (models !== parsed) body = JSON.stringify(models);
         } catch {}
+        if ((!target || target.id === "github") && isValidModelList(models) && isValidModelList(selectedRegistry?.models)
+          && codexCatalogDegradation(codexCatalogAvailability(selectedRegistry.models), codexCatalogAvailability(models))
+          && await sendLastKnownGoodModels(res, selectedRegistry, modelOptions())) return;
         if (isValidModelList(models)) {
           await sendModelList(res, models, {
             ...modelOptions(),

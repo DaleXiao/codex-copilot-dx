@@ -85,6 +85,21 @@ test("HTTP models route updates and falls back to last-known-good model metadata
   assert.deepEqual(JSON.parse(transientFallback.text), live);
 });
 
+test("Codex polling does not replace a usable catalog with an embedding-only response", async () => {
+  const cached = { data: [{ id: "gpt-cached", supported_endpoints: ["/responses"] }] };
+  const registry = { models: cached };
+  const response = await invokeAdapter({
+    modelRegistry: registry,
+    listModelsFn: async () => ({ status: 200, body: JSON.stringify({
+      data: [{ id: "embedding-only", supported_endpoints: ["/embeddings"] }],
+    }) }),
+  }, { method: "GET", url: "/v1/models" });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers["X-CCDX-Model-Source"], "last-known-good");
+  assert.deepEqual(JSON.parse(response.text), cached);
+  assert.equal(registry.models, cached);
+});
+
 test("cached model discovery has a short deadline without changing uncached or auth-error behavior", async () => {
   let aborted = false;
   const started = Date.now();

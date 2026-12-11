@@ -1,9 +1,7 @@
-# CCDX 1.6.14
+# CCDX 1.6.15
 
-- Keep the last usable Copilot model catalog when discovery returns a degraded list. Retry recovery on demand when a managed Codex catalog is empty and show the model-discovery failure in request diagnostics.
+- Use locally bundled Geist as the default WebUI font and offer a neutral theme alongside existing themes.
+- Put request totals above the live flow, filter recent results, and align each row vertically.
+- Give model names more room in the model selection table.
 
-- Choose whether Bark notifies on every completed task or only on tasks that meet your saved minimum duration.
-- Refresh the sidebar line icons and give WebUI status indicators consistent shapes, colors and sizes across themes.
-- Use a consistent WebUI type scale, button hierarchy and disclosure indicator. Shorten labels and keep technical explanations in details.
-
-Unverified: native Codex App model discovery on Windows hardware and Bark delivery to a physical phone.
+Unverified: native Windows hardware.

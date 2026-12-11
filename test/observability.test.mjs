@@ -181,10 +181,12 @@ test("dashboard assets serve on loopback without initializing image tools or aff
   assert.match(page.body, /CCDX Dashboard/);
   assert.match(page.body, /id="theme-toggle"/);
   assert.match(page.body, /data-i18n-title="activity_updates_live"/);
-  const font = await invoke(handler, { url: "/inter-latin.woff2", ...request });
-  assert.equal(font.statusCode, 200);
-  assert.equal(font.headers["Content-Type"], "font/woff2");
-  assert.equal(font.body.slice(0, 4), "wOF2");
+  for (const url of ["/inter-latin.woff2", "/geist.woff2"]) {
+    const font = await invoke(handler, { url, ...request });
+    assert.equal(font.statusCode, 200);
+    assert.equal(font.headers["Content-Type"], "font/woff2");
+    assert.equal(font.body.slice(0, 4), "wOF2");
+  }
   for (const [url, type] of [["/ui.css", "text/css"], ["/theme.js", "text/javascript"], ["/language.js", "text/javascript"], ["/refresh.js", "text/javascript"], ["/status.js", "text/javascript"], ["/usage.js", "text/javascript"], ["/ui.js", "text/javascript"]]) {
     const asset = await invoke(handler, { url, ...request });
     assert.equal(asset.statusCode, 200);

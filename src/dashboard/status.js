@@ -8,6 +8,16 @@
     let failureSignature;
     let issueGroups = { issues: [], capability: [], connection: [] }, issueRequests = [];
     let localPrivacy = null;
+    const outcomeFilter = element("request-outcome-filter");
+    const failedCount = element("request-run-failed");
+    outcomeFilter?.addEventListener?.("change", () => renderContext());
+    failedCount?.addEventListener?.("click", () => {
+      if (!outcomeFilter) return;
+      outcomeFilter.value = "failed";
+      element("request-context").open = true;
+      renderContext();
+      outcomeFilter.focus();
+    });
     element("failure-kind")?.addEventListener?.("change", () => renderFailures(issueGroups[element("failure-kind").value] || [], element("failure-kind").value === "issues" ? issueRequests : []));
     let contextSignature;
     const sourceNames = new Map([["github", "GitHub Copilot"], ["m365", "Microsoft 365"], ["google", "Google"]]);
@@ -396,6 +406,14 @@
     function renderRequestTables(data, { live = false } = {}) {
       if (Object.hasOwn(data, "local_privacy")) localPrivacy = data.local_privacy;
       const claudeMetrics = (data.providers?.claude || data.providers?.m365?.claude)?.requests?.performance;
+      const coreMetrics = data.stream_performance;
+      if (coreMetrics && visible(failedCount)) {
+        const routes = [...Object.values(coreMetrics.by_route || {}), ...Object.values(claudeMetrics?.by_route || {})];
+        const total = key => routes.reduce((sum, route) => sum + (route?.terminal_outcomes?.totals?.[key] || 0), 0);
+        text("request-run-completed", number(total("completed")));
+        text("request-run-active", number((coreMetrics.active_total || 0) + (claudeMetrics?.active_total || 0)));
+        text("request-run-failed", number(total("failed")));
+      }
       const hasLatency = !live
         || Object.hasOwn(data.stream_performance || {}, "recent_latency")
         || Object.hasOwn(claudeMetrics || {}, "recent_latency");
@@ -493,7 +511,8 @@
         completed: number(contextCompactions.completed), incomplete: number(contextCompactions.incomplete), failed: number(contextCompactions.failed),
       });
       if (element("request-context")?.open === false || element("request-context")?.closest?.("[hidden]")) return;
-      const signature = JSON.stringify([contextRequests, localPrivacy ? [localPrivacy.backend, localPrivacy.device] : null]);
+      const filter = outcomeFilter?.value || "";
+      const signature = JSON.stringify([contextRequests, filter, localPrivacy ? [localPrivacy.backend, localPrivacy.device] : null]);
       if (signature === contextSignature) return;
       contextSignature = signature;
       const openDetails = [...(body.querySelectorAll?.(".request-disclosure[aria-expanded=true]") || [])];
@@ -510,7 +529,11 @@
       const readingKey = reading?.getAttribute("data-request-key"), readingTop = topInView(reading);
       let restoredSummary;
       body.replaceChildren();
-      for (const [rowIndex, request] of contextRequests.entries()) {
+      const matches = contextRequests.filter(request => {
+        const failed = request.outcome === "failed" || request.http_status >= 400;
+        return filter === "failed" ? failed : filter === "completed" ? request.outcome === "completed" && !failed : true;
+      });
+      for (const [rowIndex, request] of matches.entries()) {
         const context = request.context || {};
         const outcome = ["completed", "incomplete", "failed", "cancelled"].includes(request.outcome)
           ? request.outcome[0].toUpperCase() + request.outcome.slice(1) : "unknown";
@@ -519,16 +542,19 @@
         const at = Date.parse(request.at);
         const totalMs = request.timings_ms?.finished;
         const app = ["codex", "codex_app", "codex_cli", "claude", "claude_app", "claude_code", "gemini_app", "api"].includes(request.application) ? request.application : "api";
-        const row = tableRow([Number.isFinite(at) ? time(at) : "—", Number.isFinite(totalMs) ? requestTime(totalMs) : "—", "",
-          String(request.model || "unknown").slice(0, 80), outcome, ""], { labels: [4] });
-        localize(row.children[2], `flow_app_${app}`);
-        ["time", "duration", "app", "model", "result"].forEach((name, index) => { row.children[index].className = "recent-request-" + name; });
+        const row = tableRow([Number.isFinite(at) ? time(at) : "—", String(request.model || "unknown").slice(0, 80),
+          Number.isFinite(totalMs) ? requestTime(totalMs) : "—", outcome, ""], { labels: [3] });
+        const appName = document.createElement("span");
+        appName.className = "recent-request-app";
+        localize(appName, `flow_app_${app}`);
+        row.children[1].append(appName);
+        ["time", "model", "duration", "result"].forEach((name, index) => { row.children[index].className = "recent-request-" + name; });
         const wireFailure = Number.isInteger(request.http_status) && request.http_status >= 400;
         if (request.rejection_reason) {
-          if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], "request_access_blocked", "unavailable");else localize(row.children[4], "request_access_blocked");
-        } else if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], wireFailure ? "request_http_failure" : outcome.toLowerCase(),
+          if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[3], "request_access_blocked", "unavailable");else localize(row.children[3], "request_access_blocked");
+        } else if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[3], wireFailure ? "request_http_failure" : outcome.toLowerCase(),
           wireFailure ? "failed" : globalThis.ccdxIcons.kind(outcome.toLowerCase()));
-        else if (wireFailure) localize(row.children[4], "request_http_failure");
+        else if (wireFailure) localize(row.children[3], "request_http_failure");
         const disclosure = document.createElement("button"), detailRow = document.createElement("tr"),
           cell = document.createElement("td"), fields = document.createElement("dl");
         const key = String(request.request_id || `${request.at || ""}/${request.provider || ""}/${request.model || ""}`).slice(0, 256);
@@ -539,7 +565,7 @@
         disclosure.setAttribute("aria-controls", id);
         detailRow.className = "request-detail-row";
         detailRow.id = id;
-        cell.colSpan = 6;
+        cell.colSpan = 5;
         cell.className = "request-detail-cell";
         fields.className = "request-detail-fields";
         localize(disclosure, "tools_details");
@@ -602,7 +628,7 @@
         note.className = "hint";
         localize(note, "http_2xx_model_completed");
         cell.append(fields, note);detailRow.append(cell);
-        row.children[5].append(disclosure);body.append(row, detailRow);
+        row.children[4].append(disclosure);body.append(row, detailRow);
       }
       if (restoredSummary) {
         if (keepFocus) restoredSummary.focus({ preventScroll: true });
@@ -611,7 +637,7 @@
           if (Math.abs(shift) > 1) viewport.scrollBy(0, shift);
         }
       }
-      if (!contextRequests.length) emptyTable("context-body", 6, "no_observed_request_metadata");
+      if (!matches.length) emptyTable("context-body", 5, filter ? "request_history_empty" : "no_observed_request_metadata");
     }
     return { render, renderActivity, renderProviders, renderFailures, renderContext };
   }

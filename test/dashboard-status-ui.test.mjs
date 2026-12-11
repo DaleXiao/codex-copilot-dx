@@ -66,26 +66,26 @@ test("request-context rows are lazy, bounded, text-only and distinguish missing 
   const children = nodes.get("context-body").children;
   const rows = children.filter((_, index) => index % 2 === 0);
   const detailRows = children.filter((_, index) => index % 2 !== 0);
-  const trigger = rows[1].children[5].children[0];
+  const trigger = rows[1].children[4].children[0];
   assert.equal(detailRows[1].hidden, true);
-  assert.equal(detailRows[1].children[0].colSpan, 6);
+  assert.equal(detailRows[1].children[0].colSpan, 5);
   assert.equal(trigger.attributes["aria-controls"], detailRows[1].id);
   trigger.click();
   assert.equal(detailRows[1].hidden, false);
   assert.equal(trigger.attributes["aria-expanded"], "true");
-  assert.equal(rows[0].children[3].textContent, "<script>not-html</script>");
+  assert.equal(rows[0].children[1].textContent, "<script>not-html</script>");
   const fields = row => row.children[0].children[0].children.flatMap(pair => pair.children);
   const detail = (row, key) => { const nodes = fields(row);for (let index = 0; index < nodes.length; index += 2) if (nodes[index].textContent === dashboardLanguage.format(key)) return nodes[index + 1].textContent; };
   assert.equal(detail(detailRows[0], "images"), "—", "Unknown image count remains unknown in technical details");
   assert.equal(detail(detailRows[0], "input_window"), "—", "Unknown input occupancy remains unknown");
   assert.equal(detail(detailRows[1], "images"), "0");
-  assert.equal(rows[1].children[2].textContent, "Codex App");
-  assert.equal(rows[1].children[1].textContent, "120.03 s");
+  assert.equal(rows[1].children[1].children[0].textContent, "Codex App");
+  assert.equal(rows[1].children[2].textContent, "120.03 s");
   assert.equal(detail(detailRows[1], "source"), "GitHub Copilot");
   assert.equal(detail(detailRows[1], "input_tokens"), "150");
   assert.equal(detail(detailRows[1], "input_window"), "15.0%");
-  assert.equal(rows[0].children[4].textContent, "Failed");
-  assert.equal(rows[1].children[4].textContent, "Completed");
+  assert.equal(rows[0].children[3].textContent, "Failed");
+  assert.equal(rows[1].children[3].textContent, "Completed");
   assert.equal(rows[0].children[0].textContent, "—", "Missing timestamp is not guessed");
   assert.equal(detail(detailRows[1], "wire_mib"), "1.00 MiB", "Payload bytes remain available");
   assert.equal(detail(detailRows[0], "body_queue_wait"), undefined);
@@ -95,7 +95,7 @@ test("request-context rows are lazy, bounded, text-only and distinguish missing 
   assert.match(nodes.get("context-note").textContent, /2 completed, 0 incomplete, 1 failed/);
   renderContext({ recent_requests: [{ outcome: "failed", http_status: 409 }] });
   const [httpFailure, httpFailureDetails] = nodes.get("context-body").children;
-  assert.equal(httpFailure.children[4].textContent, "Request failed");
+  assert.equal(httpFailure.children[3].textContent, "Request failed");
   assert.equal(httpFailureDetails.hidden, true);
   assert.equal(detail(httpFailureDetails, "http_status"), "409");
   for (const [result, label] of [["admitted", "Admitted"], ["timed_out", "Queue timed out"], ["aborted", "Wait cancelled"]]) {
@@ -112,7 +112,7 @@ test("request-context rows are lazy, bounded, text-only and distinguish missing 
   document.getElementById("request-context").closest = () => null;
   renderContext();
   assert.equal(nodes.get("context-body").children.length, 2);
-  assert.equal(nodes.get("context-body").children[0].children[3].textContent, "updated-while-hidden");
+  assert.equal(nodes.get("context-body").children[0].children[1].textContent, "updated-while-hidden");
 });
 
 test("Overview groups apps by their selected source without hiding sources or guessing an ambiguous choice", () => {

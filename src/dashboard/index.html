@@ -24,13 +24,13 @@
         </div>
         <nav id="sidebar-navigation" aria-label="Navigation" data-i18n-label="main_navigation">
           <a href="#overview" data-route="overview" aria-current="page"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span data-i18n="overview">Overview</span></a>
+          <a href="#requests" data-route="requests"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01m-.01 6h.01m-.01 6h.01"/></svg><span data-i18n="request_records">Requests</span></a>
+          <a href="#usage" data-route="usage"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 20v-5m6.5 5V10m6.5 10V4"/></svg><span data-i18n="usage_and_diagnostics">Usage</span></a>
           <span class="nav-group" data-i18n="clients">Apps</span>
           <a class="nav-child" href="#codex" data-route="codex"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7.5 9 3 3-3 3m5.75 0h3.5"/></svg><span>Codex</span></a>
           <a class="nav-child" href="#claude" data-route="claude"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9m-9 4h6"/></svg><span>Claude</span></a>
           <a class="nav-child" href="#gemini" data-route="gemini"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.75a11 11 0 0 0 9.25 9.25A11 11 0 0 0 12 21.25a11 11 0 0 0-9.25-9.25A11 11 0 0 0 12 2.75Z"/></svg><span>Antigravity</span></a>
           <a href="#models" data-route="models"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg><span data-i18n="model_services">Model sources</span></a>
-          <a href="#usage" data-route="usage"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5.5 20v-5m6.5 5V10m6.5 10V4"/></svg><span data-i18n="usage_and_diagnostics">Usage</span></a>
-          <a href="#requests" data-route="requests"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01m-.01 6h.01m-.01 6h.01"/></svg><span data-i18n="request_records">Requests</span></a>
           <a href="#checks" data-route="checks"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="2.75" width="8" height="4.5" rx="1.25"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2m-7 9 2 2 4-4"/></svg><span data-i18n="tools_checks_title">Checks &amp; repairs</span></a>
           <a href="#system" data-route="system"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h3m4 0h9"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg><span data-i18n="system_and_settings">Settings</span></a>
         </nav>
@@ -419,6 +419,11 @@
         </div>
         </div>
         <div data-view="requests" hidden>
+        <dl class="request-run-summary" aria-label="This run" data-i18n-label="this_run_usage">
+          <div><dt data-i18n="completed">Completed</dt><dd id="request-run-completed">—</dd></div>
+          <div><dt data-i18n="flow_active_requests">Active requests</dt><dd id="request-run-active">—</dd></div>
+          <div><dt data-i18n="failed">Failed</dt><dd><button id="request-run-failed" class="action-text" type="button" data-i18n-label="request_history_failed" aria-label="View failed requests" aria-controls="request-context">—</button></dd></div>
+        </dl>
         <section class="panel dashboard-section" id="request-flow" data-state="unknown">
           <div class="panel-heading"><h2 data-i18n="request_flow">REQUEST FLOW</h2><span id="flow-state" role="status" aria-live="polite" data-i18n="flow_status_unknown">Status unavailable</span></div>
           <div class="flow-viewport"><div id="flow-network" class="flow-network" role="group" data-i18n-label="request_flow" aria-label="Request flow">
@@ -457,7 +462,8 @@
         </details>
         <details class="panel dashboard-section" id="request-context" open>
           <summary data-i18n="recent_request_context">Recent requests</summary>
-          <div class="table-wrap"><table class="recent-requests-table dense-table column-table"><thead><tr><th scope="col" class="recent-request-time" data-i18n="time">Time</th><th scope="col" class="recent-request-duration" data-i18n="request_total_time">Total time</th><th scope="col" class="recent-request-app" data-i18n="client">App</th><th scope="col" class="recent-request-model" data-i18n="model">MODEL</th><th scope="col" class="recent-request-result" data-i18n="outcome">RESULT</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="context-body"><tr><td colspan="6" data-i18n="no_observed_request_metadata">No request records yet.</td></tr></tbody></table></div>
+          <div class="request-filter"><select id="request-outcome-filter" data-i18n-label="outcome" aria-label="Outcome"><option value="" data-i18n="request_history_all">All outcomes</option><option value="failed" data-i18n="failed">Failed</option><option value="completed" data-i18n="completed">Completed</option></select></div>
+          <div class="table-wrap"><table class="recent-requests-table dense-table column-table"><thead><tr><th scope="col" class="recent-request-time" data-i18n="time">Time</th><th scope="col" class="recent-request-model" data-i18n="request_model_app">Model / App</th><th scope="col" class="recent-request-duration" data-i18n="request_total_time">Total time</th><th scope="col" class="recent-request-result" data-i18n="outcome">Result</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="context-body"><tr><td colspan="5" data-i18n="no_observed_request_metadata">No request records yet.</td></tr></tbody></table></div>
           <details class="tool-details"><summary data-i18n="record_scope">Record scope</summary><p id="context-note" class="table-note">—</p><p class="hint" data-i18n="recent_upstream_request_metadata_not_exact_live_session_occupanc">No prompts or images are stored. — means unavailable data.</p></details>
         </details>
         <details class="lower" id="recent-failures" open>
@@ -473,11 +479,11 @@
     <h2 id="web-appearance-title" data-i18n="appearance_web_appearance">Web appearance</h2>
     <div class="appearance-row">
       <div class="appearance-label"><label for="web-color-theme" data-i18n="appearance_color_theme">Color theme</label></div>
-      <select id="web-color-theme" class="appearance-select"><option value="green" data-i18n="appearance_classic_green">Classic green (default)</option><option value="klein" data-i18n="appearance_klein_blue">Klein blue</option><option value="pink" data-i18n="appearance_soft_pink">Soft pink</option><option value="mono" data-i18n="appearance_pure_white">Pure white</option><option value="paper" data-i18n="appearance_grid_paper">Grid paper</option></select>
+      <select id="web-color-theme" class="appearance-select"><option value="geist" data-i18n="appearance_geist_palette">Geist neutral</option><option value="green" data-i18n="appearance_classic_green">Classic green (default)</option><option value="klein" data-i18n="appearance_klein_blue">Klein blue</option><option value="pink" data-i18n="appearance_soft_pink">Soft pink</option><option value="mono" data-i18n="appearance_pure_white">Pure white</option><option value="paper" data-i18n="appearance_grid_paper">Grid paper</option></select>
     </div>
     <div class="appearance-row">
       <div class="appearance-label"><label for="web-font" data-i18n="appearance_web_font">WebUI font</label></div>
-      <select id="web-font" class="appearance-select"><option value="inter" data-i18n="appearance_inter">Inter (default)</option><option value="system" data-i18n="appearance_system_sans">System Sans</option><option value="mono" data-i18n="appearance_classic_mono">Mono (classic)</option></select>
+      <select id="web-font" class="appearance-select"><option value="geist" data-i18n="appearance_geist">Geist (default)</option><option value="inter" data-i18n="appearance_inter">Inter</option><option value="system" data-i18n="appearance_system_sans">System Sans</option><option value="mono" data-i18n="appearance_classic_mono">Mono (classic)</option></select>
     </div>
     <p id="web-appearance-note" class="appearance-note" role="status" data-i18n="theme_saved_browser">Saved in this browser.</p>
   </section>

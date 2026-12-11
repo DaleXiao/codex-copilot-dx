@@ -285,9 +285,9 @@ try {
         await page.goto(`http://127.0.0.1:${server.address().port}/`);
         await page.locator("#page-title").waitFor();
         const fonts = await page.locator("#page-title").evaluate(node => getComputedStyle(node).fontFamily);
-        assert.match(fonts, /^Inter,/);
-        const interLoaded = await page.evaluate(async () => (await document.fonts.load('400 13px Inter', 'CCDX')).some(font => font.status === "loaded"));
-        assert.equal(interLoaded, true);
+        assert.match(fonts, /^Geist,/);
+        const geistLoaded = await page.evaluate(async () => (await document.fonts.load('400 13px Geist', 'CCDX')).some(font => font.status === "loaded"));
+        assert.equal(geistLoaded, true);
         assert.match(fonts, /Microsoft YaHei UI/);assert.match(fonts, /PingFang SC/);
         if (engine === "chromium" && process.platform === "win32" && language === "zh") {
           const cdp = await page.context().newCDPSession(page);
@@ -686,7 +686,7 @@ try {
         await page.waitForFunction(() => document.getElementById("live-models-body").textContent.includes("gpt-6.1-sol"));
         const icon = decodeURIComponent(await page.locator("#favicon").getAttribute("href"));
         assert.equal((icon.match(/<ellipse /g) || []).length, 3);
-        const iconColors = { green: ["#a6f5a8", "#176b3a"], klein: ["#789aff", "#002fa7"], pink: ["#f3a8c8", "#a83e68"], mono: ["#ffffff", "#000000"], paper: ["#e4ceb0", "#4c493e"] };
+        const iconColors = { green: ["#a6f5a8", "#176b3a"], klein: ["#789aff", "#002fa7"], pink: ["#f3a8c8", "#a83e68"], mono: ["#ffffff", "#000000"], paper: ["#e4ceb0", "#4c493e"], geist: ["#ededed", "#171717"] };
         assert.ok(icon.includes(iconColors[palette][theme === "dark" ? 0 : 1]));
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "No whole-page horizontal overflow");
         await nav("checks");
@@ -837,6 +837,11 @@ try {
         assert.equal(await page.locator("#context-body > tr:not(.request-detail-row)").count(), 2);
         assert.equal(await page.locator("#context-body script").count(), 0);
         assert.match(await page.locator("#context-body").innerText(), /<script>not-html<\/script>/);
+        await page.locator("#request-run-failed").click();
+        assert.equal(await page.locator("#request-outcome-filter").inputValue(), "failed");
+        assert.equal(await page.locator("#context-body .request-disclosure").count(), 1);
+        await page.locator("#request-outcome-filter").selectOption("");
+        assert.equal(await page.locator("#context-body .request-disclosure").count(), 2);
         const failedRow = page.locator("#context-body > tr").filter({ has: page.locator('[data-request-key="synthetic-unknown"]') });
         const failureLabel = failedRow.locator(".state-failed [data-i18n=request_http_failure]");
         assert.equal(await failureLabel.innerText(), language === "zh" ? "请求失败" : "Request failed");
@@ -880,7 +885,7 @@ try {
         assert.deepEqual(await page.locator("#context-body").evaluate(body => [...body.closest("table").tHead.rows[0].cells].map(cell => ({ x: cell.getBoundingClientRect().x, width: cell.getBoundingClientRect().width }))), requestColumnsBefore, "Opening request metadata must not redistribute table columns");
         assert.equal(await metadata.isVisible(), true);
         await assertRequestRowCentered();
-        assert.equal(await metadata.locator("td").evaluate(cell => cell.colSpan), 6);
+        assert.equal(await metadata.locator("td").evaluate(cell => cell.colSpan), 5);
         assert.match(await metadata.innerText(), /1\.00 MiB.*0.*1,000.*15\.0%/s);
         const queueDetail = await metadata.innerText();
         assert.match(queueDetail, language === "zh" ? /本机排队记录.*108,247 ms.*已放行.*请求长度未知.*占用.*来源排队.*20 ms/s : /Local queue history.*108,247 ms.*Admitted.*Unknown body length.*in use.*Source queue.*20 ms/s);
@@ -1068,8 +1073,8 @@ try {
         assert.deepEqual(await page.locator("#web-color-theme").evaluate(node => ({ radius: getComputedStyle(node).borderRadius, shadow: getComputedStyle(node).boxShadow, appearance: getComputedStyle(node).appearance })),
           { radius: "0px", shadow: "none", appearance: "none" });
         const fontSelect = page.locator("#web-font");
-        assert.equal(await fontSelect.inputValue(), "inter");
-        for (const [value, family] of [["mono", /^ui-monospace/], ["system", /^system-ui/], ["inter", /^Inter,/]]) {
+        assert.equal(await fontSelect.inputValue(), "geist");
+        for (const [value, family] of [["mono", /^ui-monospace/], ["system", /^system-ui/], ["inter", /^Inter,/], ["geist", /^Geist,/]]) {
           await fontSelect.selectOption(value);
           const appearance = await page.evaluate(() => ({
             font: getComputedStyle(document.documentElement).fontFamily,
@@ -1096,7 +1101,7 @@ try {
         await page.locator(".update-install > summary").click();
         await page.waitForFunction(() => !document.getElementById("terminal-color-theme").disabled);
         assert.equal(await page.locator("#web-color-theme").inputValue(), palette);
-        const terminalPalette = ({ green: "orange", mono: "mono", pink: "pink", klein: "klein", paper: "mono" })[palette];
+        const terminalPalette = ({ green: "orange", mono: "mono", pink: "pink", klein: "klein", paper: "mono", geist: "mono" })[palette];
         await page.locator("#terminal-color-theme").selectOption(terminalPalette);await settlePreferences();
         await page.waitForFunction(() => !document.getElementById("terminal-color-theme").disabled);
         assert.equal(await page.locator("html").getAttribute("data-palette"), palette);
@@ -1477,6 +1482,19 @@ try {
           await page.waitForFunction(()=>document.querySelectorAll('#gemini-models input').length===3&&!document.getElementById('gemini-enabled').disabled);
           assert.equal(geminiRefreshes,beforeExpanded+1);assert.equal(await modelBoxes.first().isChecked(),false,"A shared upstream refresh keeps the unsaved model draft");
           const hydrogen=page.locator('#gemini-models tr').filter({hasText:'Gemini 4 Hydrogen'});assert.equal(await hydrogen.locator('td').nth(3).textContent(),'low / medium / high / xhigh');
+          if (width === 1280) {
+            const modelNameLines = await hydrogen.locator("td label").evaluate(label => {
+              const name = [...label.childNodes].find(node => node.nodeType === Node.TEXT_NODE);
+              const original = name.data;
+              try {
+                name.data = "DeepSeek-V4.1-Flash-1017";
+                const range = document.createRange();
+                range.selectNodeContents(name);
+                return range.getClientRects().length;
+              } finally { name.data = original; }
+            });
+            assert.equal(modelNameLines, 1, "The model column has enough room for a typical long identifier");
+          }
           await selectGithubCatalog();
           geminiRefreshFailure=true;
           const failedCatalog=page.waitForResponse(githubRead);

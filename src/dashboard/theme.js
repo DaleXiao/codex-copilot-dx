@@ -1,11 +1,12 @@
 (() => {
   const key = "ccdx.dashboard.theme", paletteKey = "ccdx.dashboard.palette", fontKey = "ccdx.dashboard.font";
   const colors = { green: ["#a6f5a8", "#176b3a"], klein: ["#789aff", "#002fa7"], pink: ["#f3a8c8", "#a83e68"],
-    mono: ["#ffffff", "#000000"], paper: ["#e4ceb0", "#4c493e"] };
+    mono: ["#ffffff", "#000000"], paper: ["#e4ceb0", "#4c493e"], geist: ["#ededed", "#171717"] };
   const valid = value => Object.hasOwn(colors, value);
-  const validFont = value => ["inter", "system", "mono"].includes(value);
+  const defaultFont = "geist";
+  const validFont = value => [defaultFont, "inter", "system", "mono"].includes(value);
   let theme = "dark", palette = "green", saved = true;
-  let font = "inter", fontSaved = true;
+  let font = defaultFont, fontSaved = true;
   try {
     if (localStorage.getItem(key) === "light") theme = "light";
     const value = localStorage.getItem(paletteKey);if (valid(value)) palette = value;
@@ -71,7 +72,7 @@
     };
     globalThis.addEventListener?.("storage", event => {
       if (event.key === fontKey) {
-        font = validFont(event.newValue) ? event.newValue : "inter";
+        font = validFont(event.newValue) ? event.newValue : defaultFont;
         document.documentElement.dataset.webFont = font;sync();return;
       }
       if (event.key !== paletteKey && event.key !== key) return;

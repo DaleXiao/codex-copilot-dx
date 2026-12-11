@@ -117,7 +117,7 @@ test("appearance controls are readable in English before the language script run
   const appearance = html.slice(html.indexOf('<h2 id="web-appearance-title"'), html.indexOf('<div class="setting-row terminal-animation-toggle">'));
   const language = load().language;
   const labels = [...appearance.matchAll(/<(?:h2|label|option)\b[^>]*data-i18n="([^"]+)"[^>]*>([^<]+)</g)];
-  assert.equal(labels.length, 18);
+  assert.equal(labels.length, 20);
   for (const [, key, fallback] of labels) {
     assert.equal(fallback.replaceAll("&amp;", "&").toLowerCase(), language.format(key).toLowerCase(), key);
   }
@@ -127,7 +127,8 @@ test("WebUI font is independent of theme and palette and survives a reload", () 
   const saved = new Map([["ccdx.dashboard.theme", "light"], ["ccdx.dashboard.palette", "paper"]]);
   const page = load({ saved, theme:true });
   const font = page.nodes.get("web-font");
-  assert.equal(font.value, "inter");
+  assert.equal(font.value, "geist");
+  assert.equal(load({ saved: new Map([["ccdx.dashboard.font", "inter"]]), theme:true }).root.dataset.webFont, "inter");
   font.value="system";font.change({target:font});
   assert.equal(page.root.dataset.webFont, "system");
   assert.equal(load({ saved, theme:true }).root.dataset.webFont, "system");

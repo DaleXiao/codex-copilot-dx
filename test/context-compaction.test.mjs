@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { planContextCompaction, compactionItems } from "../src/context-compaction-plan.mjs";
-import { sealContextCompaction, openContextCompaction } from "../src/context-compaction-seal.mjs";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { deflateRawSync } from "node:zlib";
+import {
+  CCDX_COMPACTION_PREFIX,
+  CCDX_COMPACTION_V2_PREFIX,
+  sealContextCompaction,
+  openContextCompaction,
+  sealNativeCompaction,
+  openNativeCompaction,
+} from "../src/context-compaction-seal.mjs";
 import { summaryRequest, readCompactionSummary } from "../src/context-compaction-wire.mjs";
 import { createContextCompactionService, expandGatewayCompaction, COMPACTION_USAGE_RECORDED, isCompactionRequest } from "../src/context-compaction.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
@@ -259,4 +268,50 @@ test("compaction active slot is released if AbortSignal.any throws synchronously
     { code: "ccdx_compaction_failed" },
   );
   assert.equal(service.snapshot().active_recoveries, 0);
+});
+
+test("v2 compaction seal compresses larger payloads, keeps v1 compatibility, and rejects zip bombs", () => {
+  const key = "a".repeat(64);
+  const scope = "client:source:revision:model";
+  const large = JSON.stringify({ facts: Array.from({ length: 40 }, (_, i) => `Verified file-${i}.mjs cleanly with zero errors.`) });
+  const v2 = sealContextCompaction(large, { key, scope });
+  const v1 = sealContextCompaction(large, { key, scope, compress: false });
+  assert.ok(v2.startsWith(CCDX_COMPACTION_V2_PREFIX));
+  assert.ok(v1.startsWith(CCDX_COMPACTION_PREFIX));
+  assert.ok(v2.length < v1.length * 0.4, `expected v2 (${v2.length}) << v1 (${v1.length})`);
+  assert.equal(openContextCompaction(v2, { key, scope }), large);
+  assert.equal(openContextCompaction(v1, { key, scope }), large);
+
+  // Prefix swapping between v1 and v2 fails version-bound AAD authentication.
+  assert.throws(
+    () => openContextCompaction(CCDX_COMPACTION_PREFIX + v2.slice(CCDX_COMPACTION_V2_PREFIX.length), { key, scope }),
+    { code: "ccdx_compaction_state_invalid" },
+  );
+  assert.throws(
+    () => openContextCompaction(CCDX_COMPACTION_V2_PREFIX + v1.slice(CCDX_COMPACTION_PREFIX.length), { key, scope }),
+    { code: "ccdx_compaction_state_invalid" },
+  );
+
+  // expandGatewayCompaction recognizes and restores v2 sealed tokens.
+  const expanded = expandGatewayCompaction({ input: [{ type: "compaction", encrypted_content: v2 }] }, { key, scope });
+  assert.ok(JSON.stringify(expanded).includes("Verified file-39.mjs"));
+
+  // Zip-bomb guard: a valid v2 ciphertext expanding beyond maxBytes is rejected.
+  const derived = createHash("sha256").update("ccdx-context-compaction-v1\0").update(key).digest();
+  const bombDeflated = deflateRawSync(Buffer.from("A".repeat(8192), "utf8"));
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", derived, nonce);
+  cipher.setAAD(Buffer.from("v2\0" + scope));
+  const crafted = CCDX_COMPACTION_V2_PREFIX + Buffer.concat([nonce, cipher.update(bombDeflated), cipher.final(), cipher.getAuthTag()]).toString("base64url");
+  assert.throws(() => openContextCompaction(crafted, { key, scope, maxBytes: 1024 }), { code: "ccdx_compaction_state_invalid" });
+
+  // Native compaction wrapper remains v1-compatible even when mappings exceed 256 bytes.
+  const mappings = Array.from({ length: 12 }, (_, i) => [
+    `{{CCDX_${i.toString(16).padStart(24, "0")}}}`,
+    `secret-value-entry-${i}-padded-for-size`,
+  ]);
+  const nativeSealed = sealNativeCompaction("vendor-opaque-blob", mappings, { key, scope });
+  const nativeOpened = openNativeCompaction(nativeSealed, { key, scope });
+  assert.equal(nativeOpened.encrypted_content, "vendor-opaque-blob");
+  assert.deepEqual(nativeOpened.mappings, mappings);
 });

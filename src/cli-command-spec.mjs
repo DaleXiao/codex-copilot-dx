@@ -46,12 +46,13 @@ export const MANAGED_COMMANDS = [
   command(
     "doctor",
     "Check local setup",
-    { "--online": "flag", "--compat": "flag", "--fix": "flag", "--json": "flag" },
+    { "--online": "flag", "--compat": "flag", "--fix": "flag", "--prune-legacy-runtimes": "flag", "--json": "flag" },
     flags => ({
       command: "doctor",
       online: !!flags.online,
       compat: !!flags.compat,
       fix: !!flags.fix,
+      pruneLegacyRuntimes: !!flags.prune_legacy_runtimes,
       json: !!flags.json,
     })
   ),

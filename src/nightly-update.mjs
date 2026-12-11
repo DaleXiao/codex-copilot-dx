@@ -199,7 +199,7 @@ export async function inspectNightlyRuntimes(root, { now = Date.now, minAgeMs = 
   return { total, staleLeased, partial, legacyUnowned };
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
+export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, legacyMinAgeMs = LEGACY_UNOWNED_MIN_AGE_MS, removeLegacyUnowned = false, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
@@ -215,8 +215,12 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
       catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const dirStat = await fs.promises.lstat(directory);
-        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= minAgeMs && !await hasRuntimePayload(directory)) {
-          await removeRuntimeDirectory(directory);removed++;
+        if (!dirStat.isSymbolicLink()) {
+          const age = now() - dirStat.mtimeMs;
+          const payload = await hasRuntimePayload(directory);
+          if ((!payload && age >= minAgeMs) || (payload && removeLegacyUnowned && age >= Math.max(minAgeMs, legacyMinAgeMs))) {
+            await removeRuntimeDirectory(directory);removed++;
+          } else kept++;
         } else kept++;
         continue;
       }

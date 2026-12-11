@@ -26,6 +26,7 @@ import { inspectNightlyRuntimes, nightlyRuntimeRoot } from "./nightly-update.mjs
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
+import { inspectAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
 export { selectCompatibilityModels, inspectAdapterCompatibility } from "./doctor-compat.mjs";
 
 export { inspectCodexConfig };
@@ -204,6 +205,7 @@ export async function collectDoctorChecks({
   inspectImageHostLauncherFn = inspectImageHostLauncher,
   inspectNightlyRuntimesFn = inspectNightlyRuntimes,
   inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
+  inspectAntigravityContinuationStorageFn = inspectAntigravityContinuationStorage,
   providerControlFn,
 } = {}) {
   if (configOnly) return inspectCodexConfig({ home, env, host, port });
@@ -308,9 +310,9 @@ export async function collectDoctorChecks({
 
   if (checkAdapter) {
     if (running?.ok) {
-      checks.push({ kind: "ok", message: `Adapter ${running.data.version} is listening on ${running.baseUrl}` });
+      checks.push({ id: "adapter-listening", kind: "ok", message: `Adapter ${running.data.version} is listening on ${running.baseUrl}` });
     } else if (running?.incompatible) {
-      checks.push({ kind: "warn", message: `Adapter ${running.data?.version || "legacy"} is running at ${running.baseUrl}, but it is incompatible with this CLI` });
+      checks.push({ id: "adapter-listening", kind: "warn", message: `Adapter ${running.data?.version || "legacy"} is running at ${running.baseUrl}, but it is incompatible with this CLI` });
     } else {
       const listening = await checkAdapterListeningFn({ host, port });
       checks.push(listening
@@ -341,7 +343,7 @@ export async function collectDoctorChecks({
           kind: reclaimable ? "warn" : "ok",
           message: [
             reclaimable && `Stale runtime snapshots eligible for cleanup: ${reclaimable}.`,
-            legacy && `Complete older runtime snapshots kept because they lack a lease: ${legacy}.`,
+            legacy && `Complete older runtime snapshots kept because they lack a lease: ${legacy} (stop older CCDX processes and run ccdx doctor --fix --prune-legacy-runtimes to reclaim).`,
           ].filter(Boolean).join(" "),
           ...(reclaimable ? { fix: "ccdx doctor --fix" } : {}),
         });
@@ -363,6 +365,18 @@ export async function collectDoctorChecks({
     checks.push({ id: "antigravity-catalog-slots", kind: "info",
       message: `Antigravity model catalog slots: ${antigravitySlots.count}/${antigravitySlots.capacity} reserved` });
   }
+
+  try {
+    const continuationStorage = inspectAntigravityContinuationStorageFn({ home, env });
+    if (continuationStorage?.exists && continuationStorage.valid && continuationStorage.needsVacuumMigration) {
+      checks.push({
+        id: "antigravity-continuation-storage",
+        kind: "warn",
+        message: "Antigravity continuation database uses legacy auto_vacuum=NONE and cannot shrink freed pages; stop CCDX and run ccdx doctor --fix",
+        fix: "ccdx doctor --fix",
+      });
+    }
+  } catch { /* Read-only SQLite storage inspection is best-effort. */ }
 
   if (compat) {
     if (!running?.ok) {
@@ -387,6 +401,7 @@ export async function runDoctor(options = {}) {
     options.online ? "--online" : "",
     options.compat ? "--compat" : "",
     options.fix ? "--fix" : "",
+    options.pruneLegacyRuntimes ? "--prune-legacy-runtimes" : "",
   ].filter(Boolean);
   if (!options.json) log(`${options.commandName || "ccdx"} doctor${options.configOnly ? " config" : flags.length ? ` ${flags.join(" ")}` : ""}`);
   let checks = await collectDoctorChecks(options);
@@ -401,7 +416,8 @@ export async function runDoctor(options = {}) {
   const before = options.fix ? checks : undefined;
   if (options.fix && !options.configOnly) {
     const repair = options.repairDoctorFn || (await import("./doctor-repair.mjs")).repairDoctor;
-    const repairs = await repair(options);
+    const adapterRunning = options.adapterRunning ?? checks.some(check => check.id === "adapter-listening");
+    const repairs = await repair({ ...options, adapterRunning });
     const verified = new Set(repairs.filter(check => ["fixed_verified", "unchanged"].includes(check.result)
       && check.kind !== "warn" && check.kind !== "err").map(check => check.id));
     checks = checks.filter(check => !verified.has(check.id)).concat(repairs);

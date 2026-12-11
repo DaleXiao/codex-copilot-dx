@@ -28,6 +28,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       online: CLI.online,
       compat: CLI.compat,
       fix: CLI.fix,
+      pruneLegacyRuntimes: CLI.pruneLegacyRuntimes,
       json: CLI.json,
     });
     await LOGGING.cleanup();

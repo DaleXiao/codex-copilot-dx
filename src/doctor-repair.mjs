@@ -12,6 +12,7 @@ import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifier
 import { inspectGeminiApp } from "./gemini-app.mjs";
 import { inspectImageHostLauncher, prepareImageHostLaunch } from "./codex-image-host-launch.mjs";
 import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
+import { inspectAntigravityContinuationStorage, migrateAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
 
 const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -25,9 +26,11 @@ function activeRuntimeExclude(root) {
 
 // Explicit invocation only. One repair and one affected recheck per operation.
 export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
+  adapterRunning = false, pruneLegacyRuntimes = false,
   command = inspectWindowsCommand, config = repairCodexConfig, inspectConfig = inspectCodexConfig,
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
+  inspectContinuationStorage = inspectAntigravityContinuationStorage, migrateContinuationStorage = migrateAntigravityContinuationStorage,
   inspectAntigravityApp = inspectGeminiApp,
   inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
   pruneRuntimes = pruneNightlyRuntimes,
@@ -114,9 +117,17 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   await run("nightly-runtimes", async () => {
     const root = nightlyRuntimeRoot({ home });
     if (!fs.existsSync(root)) return { kind: "info", result: "unchanged", message: "Runtime snapshots: none present" };
+    if (pruneLegacyRuntimes && adapterRunning) {
+      return {
+        kind: "warn",
+        result: "needs_service_stop",
+        message: "Adapter is running; stop CCDX before running ccdx doctor --fix --prune-legacy-runtimes to reclaim older lease-less runtime snapshots",
+      };
+    }
     const launcherExcluded = currentLauncher?.runtime_snapshot ? [currentLauncher.runtime_snapshot] : [];
     const result = await pruneRuntimes(root, {
       exclude: [...activeRuntimeExclude(root), ...launcherExcluded],
+      ...(pruneLegacyRuntimes ? { removeLegacyUnowned: true } : {}),
     });
     const removed = Number(result?.removed) || 0;
     const kept = Number(result?.kept) || 0;
@@ -128,6 +139,42 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         : `Runtime snapshots: unchanged${kept ? ` (${kept} preserved)` : ""}`,
     };
   });
+  let continuationStorage = null;
+  try { continuationStorage = inspectContinuationStorage({ home, env }); } catch { continuationStorage = null; }
+  if (continuationStorage?.exists && continuationStorage.needsVacuumMigration) {
+    await run("antigravity-continuation-storage", async () => {
+      if (adapterRunning) {
+        return {
+          kind: "warn",
+          result: "needs_service_stop",
+          message: "Adapter is running; stop CCDX before running ccdx doctor --fix to migrate the Antigravity continuation database to incremental auto_vacuum",
+        };
+      }
+      const result = migrateContinuationStorage({ home, env });
+      if (result.status === "fixed_verified") {
+        return {
+          kind: "ok",
+          result: "fixed_verified",
+          message: `Antigravity continuation database migrated to incremental auto_vacuum (${result.beforeBytes} -> ${result.afterBytes} bytes)`,
+        };
+      }
+      if (result.status === "unchanged") {
+        return { kind: "ok", result: "unchanged", message: "Antigravity continuation database already uses incremental auto_vacuum" };
+      }
+      if (result.status === "busy") {
+        return {
+          kind: "warn",
+          result: "busy",
+          message: "Antigravity continuation database is busy; stop CCDX and retry ccdx doctor --fix",
+        };
+      }
+      return {
+        kind: "warn",
+        result: result.status || "needs_review",
+        message: "Antigravity continuation database could not be migrated; existing database preserved",
+      };
+    });
+  }
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };
     const result = await fixPrediction({ host, port, fetchImpl });

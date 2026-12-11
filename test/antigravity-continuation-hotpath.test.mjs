@@ -6,7 +6,12 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
-import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
+import {
+  createAntigravityContinuationStore,
+  inspectAntigravityContinuationStorage,
+  migrateAntigravityContinuationStorage,
+} from "../src/antigravity-continuation-store.mjs";
+import { CCDX_COMPACTION_PREFIX, CCDX_COMPACTION_V2_PREFIX, sealContextCompaction } from "../src/context-compaction-seal.mjs";
 import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
 
 const referenceParse = text => JSON.parse(text, (_key, value, context) =>
@@ -116,6 +121,81 @@ test("recovery rows stop after collecting the latest 20 visible attempts", () =>
   } finally {
     database?.close();
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("continuation store compresses large records with v2 seals while reading legacy v1 rows", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-v2-"));
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const store = createAntigravityContinuationStore(options);
+  let rawDb;
+  try {
+    const payload = { text: "repeated continuation proof data ".repeat(400) };
+    store.change("scope-v2", "owner-1", db => db.put("tools", "rec-v2", "verified", payload));
+    const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+    const key = fs.readFileSync(path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.key"), "utf8");
+    rawDb = new DatabaseSync(file);
+    const row = rawDb.prepare("SELECT scope, body FROM records WHERE id = ?").get("rec-v2");
+    assert.ok(row.body.startsWith(CCDX_COMPACTION_V2_PREFIX));
+    assert.ok(row.body.length < JSON.stringify(payload).length * 0.25);
+
+    // Inject a legacy uncompressed v1 row directly and verify store reads it seamlessly.
+    const binding = JSON.stringify(["antigravity-continuation", row.scope, "tools", "rec-v1", "verified"]);
+    const legacyBody = sealContextCompaction(JSON.stringify(payload), { key, scope: binding, compress: false });
+    assert.ok(legacyBody.startsWith(CCDX_COMPACTION_PREFIX));
+    rawDb.prepare("INSERT INTO records VALUES (?, 'tools', 'rec-v1', 'verified', ?)").run(row.scope, legacyBody);
+
+    const readBack = store.view("scope-v2", "owner-1", db => ({
+      v2: db.get("tools", "rec-v2")?.value,
+      v1: db.get("tools", "rec-v1")?.value,
+    }));
+    assert.deepEqual(readBack.v2, payload);
+    assert.deepEqual(readBack.v1, payload);
+  } finally {
+    rawDb?.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inspectAntigravityContinuationStorage and migrateAntigravityContinuationStorage convert legacy auto_vacuum=0 DBs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-vacuum-"));
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+  try {
+    assert.equal(inspectAntigravityContinuationStorage(options).exists, false);
+
+    // Build a legacy SQLite DB with auto_vacuum = 0 (NONE) and freed pages.
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const legacy = new DatabaseSync(file);
+    legacy.exec("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE records (id INTEGER PRIMARY KEY, body TEXT);");
+    const insert = legacy.prepare("INSERT INTO records VALUES (?, ?)");
+    for (let i = 0; i < 120; i++) insert.run(i, "x".repeat(4000));
+    legacy.exec("DELETE FROM records WHERE id >= 5;");
+    legacy.close();
+
+    const before = inspectAntigravityContinuationStorage(options);
+    assert.equal(before.exists, true);
+    assert.equal(before.valid, true);
+    assert.equal(before.autoVacuum, 0);
+    assert.equal(before.needsVacuumMigration, true);
+
+    const migrated = migrateAntigravityContinuationStorage(options);
+    assert.equal(migrated.status, "fixed_verified");
+    assert.equal(migrated.changed, true);
+    assert.equal(migrated.autoVacuum, 2);
+    assert.ok(migrated.afterBytes < migrated.beforeBytes, `expected shrink: ${migrated.beforeBytes} -> ${migrated.afterBytes}`);
+
+    const after = inspectAntigravityContinuationStorage(options);
+    assert.equal(after.autoVacuum, 2);
+    assert.equal(after.needsVacuumMigration, false);
+
+    // Second migration is idempotent.
+    const repeat = migrateAntigravityContinuationStorage(options);
+    assert.equal(repeat.status, "unchanged");
+    assert.equal(repeat.changed, false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

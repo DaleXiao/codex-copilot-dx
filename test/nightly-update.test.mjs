@@ -561,4 +561,11 @@ test('inspectNightlyRuntimes reports older unowned snapshots without reclaiming 
   assert.equal(fs.existsSync(partial), false);
 
   assert.equal(fs.existsSync(fresh), true);
+
+  // Explicit opt-in reclaims aged complete unowned runtimes while honoring exclude and age thresholds.
+  const optIn = await pruneNightlyRuntimes(root, { removeLegacyUnowned: true, exclude: [inUse] });
+  assert.equal(optIn.removed, 1);
+  assert.equal(fs.existsSync(unused), false);
+  assert.equal(fs.existsSync(inUse), true);
+  assert.equal(fs.existsSync(fresh), true);
 });

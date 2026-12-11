@@ -197,3 +197,27 @@ test("HTTP failure details retain allowlisted reconnect request IDs and omit uns
     assert.equal(details.reconnect_request_id, undefined);
   }
 });
+
+test("model catalog availability failures use explicit local messages distinct from per-model selection reasons", () => {
+  const unavailable = buildHttpFailureDetails({
+    statusCode: 503, route: "models", target: "/v1/models",
+    code: "ccdx_model_catalog_unavailable", origin: "local_transport", upstream_attempts: 1,
+  });
+  assert.equal(unavailable.code, "ccdx_model_catalog_unavailable");
+  assert.equal(unavailable.target, "/v1/models");
+  assert.equal(unavailable.message, "The model catalog is temporarily unavailable.");
+
+  const empty = buildHttpFailureDetails({
+    statusCode: 502, route: "models", target: "/v1/models",
+    code: "ccdx_model_catalog_empty", origin: "local_transport", upstream_attempts: 1,
+  });
+  assert.equal(empty.code, "ccdx_model_catalog_empty");
+  assert.equal(empty.message, "The model source returned no valid models.");
+
+  const singleModel = buildHttpFailureDetails({
+    statusCode: 400, route: "responses", target: "/v1/responses",
+    code: "ccdx_api_model_unavailable", reason: "ccdx_model_catalog_unavailable",
+    origin: "client_validation", upstream_attempts: 0,
+  });
+  assert.equal(singleModel.message, "The selected model is not currently available in its source catalog.");
+});

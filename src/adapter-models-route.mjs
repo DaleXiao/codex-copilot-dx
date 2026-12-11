@@ -104,8 +104,8 @@ export function serveAdapterModels(req, res, { target, currentTarget, codexModel
     }));
     return false;
   }
-  const modelOptions = { codexModelCatalog, clientVersion, providerCatalog: target?.codexCatalog,
-    restrictToUpstream: Boolean(target && target.id !== "github"), beforeSend: guard };
+  const modelOptions = () => ({ codexModelCatalog, clientVersion, providerCatalog: target?.codexCatalog,
+    restrictToUpstream: Boolean(target && target.id !== "github"), beforeSend: guard });
   // Keep live discovery and explicit auth failures authoritative, but do
   // not make a usable cached picker wait the full inference timeout.
   const modelTimeoutMs = isValidModelList(selectedRegistry?.models)
@@ -124,7 +124,7 @@ export function serveAdapterModels(req, res, { target, currentTarget, codexModel
         } catch {}
         if (isValidModelList(models)) {
           await sendModelList(res, models, {
-            ...modelOptions,
+            ...modelOptions(),
             rawBody: body,
             statusCode: status,
             beforeSend() {
@@ -136,19 +136,31 @@ export function serveAdapterModels(req, res, { target, currentTarget, codexModel
           });
           return;
         }
-        if (await sendLastKnownGoodModels(res, selectedRegistry, modelOptions)) return;
-        sendJsonError(res, httpError("Copilot models response contained no valid models", 502), 502);
+        if (await sendLastKnownGoodModels(res, selectedRegistry, modelOptions())) return;
+        if (target?.id === "connections") {
+          const message = "The model catalog is temporarily unavailable.";
+          const code = "ccdx_model_catalog_unavailable";
+          sendJsonError(res, Object.assign(httpError(message, 503), {
+            code,
+            retryAfterMs: 5000,
+            jsonBody: { error: { message, type: "server_error", code } },
+          }), 503);
+          return;
+        }
+        sendJsonError(res, Object.assign(httpError("Copilot models response contained no valid models", 502), {
+          code: "ccdx_model_catalog_empty",
+        }), 502);
         return;
       }
       if (modelListCanUseLastKnownGood(status)
-        && await sendLastKnownGoodModels(res, selectedRegistry, modelOptions)) return;
+        && await sendLastKnownGoodModels(res, selectedRegistry, modelOptions())) return;
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(body);
     })
     .catch(async (e) => {
       logRequestFailure("Models", e, abort);
       if (!guard()) return;
-      if (await sendLastKnownGoodModels(res, selectedRegistry, modelOptions)) return;
+      if (await sendLastKnownGoodModels(res, selectedRegistry, modelOptions())) return;
       if (!res.destroyed && !res.writableEnded) {
         if (!res.headersSent) res.writeHead(e?.statusCode || 502);
         res.end(JSON.stringify({ error: e.message }));

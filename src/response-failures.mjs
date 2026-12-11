@@ -205,6 +205,8 @@ export function buildHttpFailureDetails({ statusCode, route, requestId, model, c
       : "A tool turn is still active on the previous source. Finish it before switching.";
   }
   const message = (Object.hasOwn(reasons, reason) ? reasons[reason] : null) || (route === "messages_count_tokens" && statusCode === 404 ? "The source's token-count endpoint returned HTTP 404. Message generation is separate."
+    : code === "ccdx_model_catalog_unavailable" ? "The model catalog is temporarily unavailable."
+      : code === "ccdx_model_catalog_empty" ? "The model source returned no valid models."
     : code === "ccdx_api_network_unavailable" ? "Connection to the model source failed."
       : code === "upstream_timeout" && attempt_timings?.length && attempt_timings.at(-1)?.headers_ms == null ? "Timed out waiting for the model source to respond."
       : origin === "privacy" ? "Local privacy processing failed. Review its error code and request timeline."

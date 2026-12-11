@@ -19,7 +19,8 @@ export function clientModelExclusion({ client, binding, sourceId, sourceEnabled,
 }
 export function sourceModels(source, client) {
   if (!source) return [];
-  const models = source.models?.(client === "codex" ? "gpt" : "claude") || source.registry?.models?.data || [];
+  const rawRegistry = source.registry?.models;
+  const models = source.models?.(client === "codex" ? "gpt" : "claude") || (Array.isArray(rawRegistry) ? rawRegistry : rawRegistry?.data) || [];
   return models.filter(model => Array.isArray(model?.supported_endpoints) && !isImageModel(model)
     && model.model_picker_enabled !== false && (!model.policy?.state || model.policy.state === "enabled")
     && model.supported_endpoints.some(endpoint => endpoints[client].includes(endpoint)

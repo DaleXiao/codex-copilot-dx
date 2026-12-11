@@ -237,3 +237,54 @@ test("long refresh error diagnostics clip cleanly with ellipsis so wrapped notic
   assert.ok(warn?.message.endsWith("…)"), warn?.message);
   assert.ok(warn.message.length <= 260);
 });
+
+test("degraded refreshes without selectable Codex or GPT models preserve the previous catalog and cache", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-runtime-degraded-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const healthy = catalog("gpt-5.5");
+  let nextPayload = healthy;
+  const runtime = createProfileModelRuntime({
+    home,
+    codexCredentialFingerprint: CREDENTIAL_FINGERPRINT,
+    log: () => {},
+    codexClient: clientWithList(async () => modelResult(nextPayload)),
+  });
+  await runtime.initialize();
+  const previous = runtime.codexRegistry.models;
+
+  for (const [label, degraded, expectedPattern] of [
+    ["embeddings only", { data: [{ id: "text-embedding-3-small", supported_endpoints: ["/embeddings"] }] }, /no selectable Codex models/],
+    ["policy-disabled GPT", { data: [{ id: "gpt-5.5", model_picker_enabled: true, policy: { state: "unconfigured" }, supported_endpoints: ["/responses"] }] }, /no selectable Codex models/],
+    ["picker-disabled GPT", { data: [{ id: "gpt-5.5", model_picker_enabled: false, supported_endpoints: ["/responses"] }] }, /no selectable Codex models/],
+    ["non-GPT only", { data: [{ id: "claude-sonnet-4", model_picker_enabled: true, supported_endpoints: ["/chat/completions"] }] }, /no selectable GPT models/],
+  ]) {
+    nextPayload = degraded;
+    await assert.rejects(runtime.refreshCodex({ strict: true }), expectedPattern, label);
+    assert.equal(runtime.codexRegistry.models, previous, label);
+    assert.match(runtime.codexRegistry.lastError, expectedPattern, label);
+    assert.equal(await runtime.refreshCodex(), previous, label);
+    assert.deepEqual(loadModelCache({ home, credentialFingerprint: CREDENTIAL_FINGERPRINT }), healthy, label);
+  }
+});
+
+test("bare-array upstream catalogs canonicalize to { data } and degraded cold starts do not poison disk cache", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-runtime-shape-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  let payload = [{ id: "text-embedding-3-small", supported_endpoints: ["/embeddings"] }];
+  const runtime = createProfileModelRuntime({
+    home,
+    codexCredentialFingerprint: CREDENTIAL_FINGERPRINT,
+    log: () => {},
+    codexClient: clientWithList(async () => modelResult(payload)),
+  });
+
+  await runtime.initialize();
+  assert.equal(Array.isArray(runtime.codexRegistry.models), false);
+  assert.deepEqual(runtime.codexRegistry.models.data.map(m => m.id), ["text-embedding-3-small"]);
+  assert.equal(loadModelCache({ home, credentialFingerprint: CREDENTIAL_FINGERPRINT }), null);
+
+  payload = [{ id: "gpt-5.5", vendor: "openai", model_picker_enabled: true, supported_endpoints: ["/responses"] }];
+  await runtime.refreshCodex({ strict: true });
+  assert.deepEqual(runtime.codexRegistry.models, { data: payload });
+  assert.deepEqual(loadModelCache({ home, credentialFingerprint: CREDENTIAL_FINGERPRINT }), { data: payload });
+});

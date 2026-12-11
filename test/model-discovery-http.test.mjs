@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
-import { invokeAdapter } from "../test-support/adapter.mjs";
+import { createAdapterHandler } from "../src/adapter.mjs";
+import { invokeAdapter, invokeAdapterRequest } from "../test-support/adapter.mjs";
 
 test("a superseded account cannot publish to the model registry or answer an older Codex discovery", async () => {
   for (const phase of ["upstream", "native catalog"]) {
@@ -251,11 +252,26 @@ test("HTTP models route does not hide authentication failures with last-known-go
 });
 
 test("HTTP models route rejects malformed live data when no last-known-good list exists", async () => {
-  const result = await invokeAdapter({
+  const handler = createAdapterHandler({
     modelRegistry: {},
     listModelsFn: async () => ({ status: 200, body: JSON.stringify({ data: [] }) }),
-  }, { method: "GET", url: "/v1/models" });
+  });
+  try {
+    const result = await invokeAdapterRequest({}, Object.assign(Readable.from([]), {
+      method: "GET",
+      url: "/v1/models",
+      headers: { host: "127.0.0.1:2026" },
+      socket: { remoteAddress: "127.0.0.1" },
+    }), handler);
 
-  assert.equal(result.status, 502);
-  assert.match(JSON.parse(result.text).error, /no valid models/);
+    assert.equal(result.status, 502);
+    assert.match(JSON.parse(result.text).error, /no valid models/);
+    const recent = handler.snapshot().http_errors.recent;
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0].target, "/v1/models");
+    assert.equal(recent[0].code, "ccdx_model_catalog_empty");
+    assert.equal(recent[0].message, "The model source returned no valid models.");
+  } finally {
+    handler.cleanup?.();
+  }
 });

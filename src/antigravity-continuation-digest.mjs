@@ -13,7 +13,42 @@ const checkpointMarker = /<!--ccdx-pending:([a-f0-9]{32})-->/g;
 const maxLegacyMessages = 16_384;
 const TAPE_STRIDE = 16;
 const TAPE_SERIALIZED_MAX_BYTES = 4 * 1024 * 1024;
+const PREFIX_CACHE_MAX_ENTRIES = 16;
+const PREFIX_CACHE_MAX_STRIDES = 256;
 const DIGEST_TAPE = Symbol("antigravityDigestTape");
+const prefixTapeCache = new Map();
+
+export function clearHistoryDigestPrefixCache() {
+  prefixTapeCache.clear();
+}
+
+function strideRawDigest(contents, from, to) {
+  try {
+    const raw = JSON.stringify(contents.slice(from, to));
+    if (typeof raw !== "string") return null;
+    return createHash("sha256").update(raw).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function getCachedPrefixStrides(cacheKey) {
+  if (typeof cacheKey !== "string" || !cacheKey) return null;
+  const hit = prefixTapeCache.get(cacheKey);
+  if (!hit) return null;
+  prefixTapeCache.delete(cacheKey);
+  prefixTapeCache.set(cacheKey, hit);
+  return hit;
+}
+
+function setCachedPrefixStrides(cacheKey, strides) {
+  if (typeof cacheKey !== "string" || !cacheKey || !strides.length) return;
+  prefixTapeCache.delete(cacheKey);
+  prefixTapeCache.set(cacheKey, strides);
+  while (prefixTapeCache.size > PREFIX_CACHE_MAX_ENTRIES) {
+    prefixTapeCache.delete(prefixTapeCache.keys().next().value);
+  }
+}
 
 const imageInput = part => {
   const image = part?.inlineData ?? part?.inline_data;
@@ -71,13 +106,17 @@ export function appendHistoryDigest(digest, item) {
   digest.update(serializedHistoryItem(item)).update("\0");
 }
 
-// Single-request immutable prefix digest tape. Memoizes per-item canonical JSON
-// and periodic SHA-256 Hash checkpoints so repeated prefix queries within one
-// continuation turn (canonicalPrefixes, historicalToolProof, recovery digests,
-// cuts, and tails) run in O(stride) without re-serializing historical turns.
-export function createHistoryDigestTape(contents) {
+// Single-request immutable prefix digest tape with optional bounded cross-turn
+// stride checkpoint reuse. Memoizes per-item canonical JSON and periodic
+// SHA-256 Hash checkpoints so repeated prefix queries within and across
+// append-only continuation turns run without re-canonicalizing unchanged prefixes.
+export function createHistoryDigestTape(contents, { cacheKey } = {}) {
   const serialized = new Array(contents.length);
   const checkpoints = [createHash("sha256")]; // checkpoints[k] is SHA-256 after k * TAPE_STRIDE items
+  const cachedStrides = getCachedPrefixStrides(cacheKey);
+  const nextStrides = [];
+  let prefixMatched = Boolean(cachedStrides?.length);
+  let reusedStrides = 0;
   let hashed = 0, serializedBytes = 0;
   let running = createHash("sha256");
 
@@ -96,10 +135,43 @@ export function createHistoryDigestTape(contents) {
   }
 
   function advanceTo(target) {
+    while (prefixMatched && hashed % TAPE_STRIDE === 0 && hashed + TAPE_STRIDE <= target) {
+      const slot = hashed / TAPE_STRIDE;
+      if (slot >= cachedStrides.length) {
+        prefixMatched = false;
+        break;
+      }
+      const rawDigest = strideRawDigest(contents, hashed, hashed + TAPE_STRIDE);
+      if (rawDigest && rawDigest === cachedStrides[slot].rawDigest) {
+        const checkpoint = cachedStrides[slot].checkpoint.copy();
+        checkpoints.push(checkpoint);
+        running = checkpoint.copy();
+        hashed += TAPE_STRIDE;
+        reusedStrides++;
+        if (nextStrides.length === slot && nextStrides.length < PREFIX_CACHE_MAX_STRIDES) {
+          nextStrides.push(cachedStrides[slot]);
+        }
+      } else {
+        prefixMatched = false;
+        break;
+      }
+    }
     while (hashed < target) {
       running.update(itemCanonical(hashed)).update("\0");
       hashed++;
-      if (hashed % TAPE_STRIDE === 0) checkpoints.push(running.copy());
+      if (hashed % TAPE_STRIDE === 0) {
+        const checkpoint = running.copy();
+        checkpoints.push(checkpoint);
+        prefixMatched = false;
+        const slot = (hashed / TAPE_STRIDE) - 1;
+        if (cacheKey && nextStrides.length === slot && nextStrides.length < PREFIX_CACHE_MAX_STRIDES) {
+          const rawDigest = strideRawDigest(contents, hashed - TAPE_STRIDE, hashed);
+          if (rawDigest) nextStrides.push({ rawDigest, checkpoint: checkpoint.copy() });
+        }
+      }
+    }
+    if (cacheKey && nextStrides.length && (!prefixMatched || nextStrides.length > (cachedStrides?.length || 0))) {
+      setCachedPrefixStrides(cacheKey, nextStrides);
     }
   }
 
@@ -210,6 +282,7 @@ export function createHistoryDigestTape(contents) {
   return {
     contents,
     length: contents.length,
+    get reusedStrides() { return reusedStrides; },
     itemCanonical,
     digests,
     digestAt,
@@ -247,8 +320,8 @@ export const historyDigest = (contents, length = contents.length) =>
 export const nativeHistoryDigest = (contents, length = contents.length) =>
   createHash("sha256").update(canonical(contents.slice(0, length))).digest("hex");
 
-export function prepareAntigravityCopilotHistory(raw, projected = copilotGatewayHistory(raw)) {
-  const tape = createHistoryDigestTape(projected.contents);
+export function prepareAntigravityCopilotHistory(raw, projected = copilotGatewayHistory(raw), options) {
+  const tape = createHistoryDigestTape(projected.contents, options);
   const result = { ...projected, digest: tape.digestAt(projected.contents.length) };
   Object.defineProperty(result, DIGEST_TAPE, { value: tape, enumerable: false });
   return result;

@@ -24,6 +24,7 @@ import {
   markResponseModel,
   markResponseErrorOrigin,
   markToolActivity,
+  measureRequestStage,
 } from "./stream-performance.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
@@ -132,7 +133,9 @@ export async function executeGooglePassthrough(runtime, turn) {
   const open = async (value, options = {}) => {
     const internal = options.internal === true;
     const path = internal ? "/v1internal:streamGenerateContent?alt=sse" : route + local.search;
-    const serialized = value ? JSON.stringify(value) : undefined;
+    const serialized = value
+      ? (generation ? measureRequestStage("serialization", () => JSON.stringify(value)) : JSON.stringify(value))
+      : undefined;
     const signal = options.signal || abort.signal;
     const perform = () => {
       if (generation) {
@@ -533,7 +536,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
     return;
   }
   const nativeTurn = nativeKey
-    ? continuation.prepareNative(nativeIdentity.scope, owner, turn.body.request, nativeIdentity.aliases, nativeFlight.requestId, nativeKey)
+    ? measureRequestStage("history", () => continuation.prepareNative(nativeIdentity.scope, owner, turn.body.request, nativeIdentity.aliases, nativeFlight.requestId, nativeKey))
     : undefined;
   if (nativeTurn) state.continued = nativeTurn;
   let original = {

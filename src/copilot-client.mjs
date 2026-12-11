@@ -6,7 +6,7 @@ import { debugLog } from "./log.mjs";
 import { enforceResponsesPayloadByteBudget } from "./responses-byte-budget.mjs";
 import { status } from "./status.mjs";
 import { withChatStreamUsage } from "./stream-contract.mjs";
-import { markRequestObservation, markUpstreamHeaders } from "./stream-performance.mjs";
+import { markRequestObservation, markUpstreamHeaders, measureRequestStage } from "./stream-performance.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { requestOptionsEvidence } from "./response-failures.mjs";
 import { sourceTransport } from "./source-transport.mjs";
@@ -76,7 +76,7 @@ export function createCopilotClientRuntime({
     const messages = upstreamReq.messages || [];
     const serializedBody = typeof bodyText === "string" && upstreamReq === chatReq
       ? bodyText
-      : JSON.stringify(upstreamReq);
+      : measureRequestStage("serialization", () => JSON.stringify(upstreamReq));
     const headers = buildHeaders({
       token,
       version: getVSCodeVersion(),

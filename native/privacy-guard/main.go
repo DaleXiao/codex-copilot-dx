@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"ccdx.local/privacy/guard"
@@ -33,14 +35,50 @@ func main() {
 	if err != nil {
 		os.Exit(3)
 	}
-	m.Find("Local privacy detection is ready for English and 中文 text.")
+	m.SelfTest("Local privacy detection is ready for English and 中文 text.")
 	out := json.NewEncoder(os.Stdout)
-	via, device, _ := m.Backend()
+	via, device, backendErr := m.Backend()
 	initialEntries, initialBytes := m.WindowCacheUsage()
-	out.Encode(map[string]any{"ready": true, "backend": via, "device": device, "window_cache": true, "window_plan": true, "cancel_between_windows": true, "cpu_short_batch": true, "window_cache_entries": initialEntries, "window_cache_bytes": initialBytes})
+	ready := map[string]any{
+		"ready":                  true,
+		"backend":                via,
+		"device":                 device,
+		"window_cache":           true,
+		"window_plan":            true,
+		"cancel_between_windows": true,
+		"cpu_short_batch":        true,
+		"window_cache_entries":   initialEntries,
+		"window_cache_bytes":     initialBytes,
+	}
+	if backendErr != nil {
+		ready["device_error"] = backendErr.Error()
+	}
+	out.Encode(ready)
 	var outputMu, activeMu sync.Mutex
 	active := map[int]context.CancelFunc{}
 	var jobs sync.WaitGroup
+	drainModel := func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.CloseContext(closeCtx)
+		closeCancel()
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			activeMu.Lock()
+			for _, cancel := range active {
+				cancel()
+			}
+			activeMu.Unlock()
+			drainModel()
+			os.Exit(0)
+		case <-done:
+		}
+	}()
 	sem := make(chan struct{}, guard.Cores())
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 65536), 16*1024*1024)
@@ -133,7 +171,9 @@ func main() {
 			}
 		}(r)
 	}
+	close(done)
 	jobs.Wait()
+	drainModel()
 	if in.Err() != nil {
 		os.Exit(5)
 	}

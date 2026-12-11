@@ -384,3 +384,29 @@ test("idle snapshot caches filesystem probes within TTL and invalidates on manag
   await model.remove();
   assert.equal(model.snapshot().state, "not_downloaded");
 });
+
+test("model snapshot surfaces bounded device_error from native ready payload and clears it on stop", async t => {
+  let payload = { ready: true, backend: "CoreML", device: "", device_error: "  the compute plan places no operation  " };
+  const f = await fixture(t, {
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stdin = new Writable({ write(_bytes, _enc, done) { done(); } });
+      child.kill = () => {};
+      setImmediate(() => child.stdout.write(JSON.stringify(payload) + "\n"));
+      return child;
+    },
+  });
+  await f.model.load();
+  assert.equal(f.model.snapshot().backend, "CoreML");
+  assert.equal(f.model.snapshot().device, null);
+  assert.equal(f.model.snapshot().device_error, "the compute plan places no operation");
+
+  f.model.stop();
+  assert.equal(f.model.snapshot().device_error, null);
+
+  payload = { ready: true, backend: "CoreML", device: "Neural Engine" };
+  await f.model.load();
+  assert.equal(f.model.snapshot().device, "Neural Engine");
+  assert.equal(f.model.snapshot().device_error, null);
+});

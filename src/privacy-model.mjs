@@ -82,7 +82,7 @@ export function createPrivacyModel(options = {}) {
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
   let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, line = "", stopped = false;
   let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity;
-  let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, error: null };
+  let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, device_error: null, error: null };
   const jobs = new Map();
   const set = next => { installProbeAt = -Infinity;state = { ...state, ...next };changed(); };
   const resetBackoff = () => { consecutiveFailures = 0;retryAt = 0; };
@@ -203,7 +203,7 @@ export function createPrivacyModel(options = {}) {
     }
     jobs.clear();
     if (failedUnexpectedly) recordFailure();
-    set({ state: stopped ? "installed" : "error", error: stopped ? null : "ccdx_privacy_engine_unavailable" });
+    set({ state: stopped ? "installed" : "error", device_error: null, error: stopped ? null : "ccdx_privacy_engine_unavailable" });
   }
   function load({ bypassBackoff = true } = {}) {
     if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
@@ -252,7 +252,13 @@ export function createPrivacyModel(options = {}) {
           const part = line.slice(0, end);line = line.slice(end + 1);
           try {
             const value = JSON.parse(part);
-            if (value.ready === true) { clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });resolve();if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); } }
+            if (value.ready === true) {
+              clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();
+              const deviceError = typeof value.device_error === "string" && value.device_error.trim() ? value.device_error.trim().slice(0, 240) : null;
+              set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, device_error: deviceError, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
+              resolve();
+              if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }
+            }
             else if (jobs.has(value.id)) {
               const job = jobs.get(value.id);
               if (value.phase === "plan") {
@@ -355,7 +361,7 @@ export function createPrivacyModel(options = {}) {
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
       child = null;ready = null;line = "";current?.kill();
-      set({ state: "installed", error: null });
+      set({ state: "installed", device_error: null, error: null });
     }
   }
   function snapshot() {

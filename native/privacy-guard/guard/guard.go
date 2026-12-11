@@ -35,9 +35,13 @@ type Model struct {
 	dir            string
 	tok            *tokenizer
 	net            *net
-	ml             *coreml.Model // nil where CoreML isn't, or couldn't be made
-	mlBuckets      [len(coremlCompactSpecs)]atomic.Pointer[coreml.Model]
-	bucketWarmOnce sync.Once
+	ml          *coreml.Model // nil where CoreML isn't, or couldn't be made
+	mlBuckets   [len(coremlCompactSpecs)]atomic.Pointer[coreml.Model]
+	warmMu      sync.Mutex
+	warmStarted bool
+	warmClosed  bool
+	warmCancel  context.CancelFunc
+	warmWg      sync.WaitGroup
 	// MLErr is why CoreML isn't used, on a Mac.
 	MLErr error
 	// mlFail is why CoreML's last read failed and bert.go read the window
@@ -49,10 +53,11 @@ type Model struct {
 // Backend is the primary backend, as Settings › Privacy names it;
 // short windows can use the native CPU reader instead:
 // via "CoreML" on the device its compute plan puts most of the program
-// on ("Neural Engine", "GPU" or "CPU"; "" where the plan can't be read),
-// or bert.go on the CPU (via ""), and then on a Mac why not CoreML: it
-// couldn't be made, or its last read failed. Settings said "on the CPU"
-// while CoreML read every window (yyhhyyyyyy on Discord, 10-27).
+// on ("Neural Engine", "GPU" or "CPU"; "" where the plan can't be read,
+// with DeviceErr explaining why), or bert.go on the CPU (via ""), and then
+// on a Mac why not CoreML: it couldn't be made, or its last read failed.
+// Settings said "on the CPU" while CoreML read every window (yyhhyyyyyy on
+// Discord, 10-27).
 func (m *Model) Backend() (via, device string, err error) {
 	if m.ml == nil {
 		if !coreml.Available {
@@ -63,7 +68,7 @@ func (m *Model) Backend() (via, device string, err error) {
 	if e := m.mlFail.Load(); e != nil {
 		return "", "CPU", errors.New(*e)
 	}
-	return "CoreML", m.ml.Device, nil
+	return "CoreML", m.ml.Device, m.ml.DeviceErr
 }
 
 // Span is what the model found: text[Start:End], a Label of its (email,
@@ -138,7 +143,13 @@ func Load(dir string) (*Model, error) {
 	return m, nil
 }
 
+var compactBucketCompileDelay = 2 * time.Second
+
 func (m *Model) openReadyCompactBuckets() []int {
+	return m.openReadyCompactBucketsContext(context.Background())
+}
+
+func (m *Model) openReadyCompactBucketsContext(ctx context.Context) []int {
 	var missing []int
 	var ready []int
 	for i, spec := range coremlCompactSpecs {
@@ -152,69 +163,123 @@ func (m *Model) openReadyCompactBuckets() []int {
 			missing = append(missing, i)
 		}
 	}
-	if len(ready) > 0 {
-		var wg sync.WaitGroup
-		for _, i := range ready {
-			wg.Go(func() {
-				spec := coremlCompactSpecs[i]
-				path := coremlCachePathFor(m.dir, spec)
-				if bm, err := coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, false); err == nil {
-					m.mlBuckets[i].Store(bm)
-				}
-			})
+	// Open ready compact buckets sequentially and check cancellation between
+	// buckets so e5rt is never hammered with 4 parallel opens or interrupted
+	// mid-compile by a short-lived worker exit.
+	for _, i := range ready {
+		if ctx.Err() != nil {
+			return nil
 		}
-		wg.Wait()
+		spec := coremlCompactSpecs[i]
+		path := coremlCachePathFor(m.dir, spec)
+		if bm, err := coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, false); err == nil {
+			m.mlBuckets[i].Store(bm)
+		}
 	}
 	return missing
 }
 
 func (m *Model) compileCompactBuckets(indices []int) {
+	m.compileCompactBucketsContext(context.Background(), indices)
+}
+
+func (m *Model) compileCompactBucketsContext(ctx context.Context, indices []int) {
 	if len(indices) == 0 {
 		return
 	}
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 2)
+	// Serialize bucket compilation and ANE plan checks so at most one e5rt
+	// compilation writes temporary bundles at a time, and stop promptly on exit.
 	for _, i := range indices {
+		if ctx.Err() != nil {
+			return
+		}
 		if m.mlBuckets[i].Load() != nil {
 			continue
 		}
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			spec := coremlCompactSpecs[i]
-			path := coremlCachePathFor(m.dir, spec)
-			if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil && bm.Device == "Neural Engine" {
-				markCompactCoreMLReady(path)
-				m.mlBuckets[i].Store(bm)
-			}
-		})
+		spec := coremlCompactSpecs[i]
+		path := coremlCachePathFor(m.dir, spec)
+		if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil && bm.Device == "Neural Engine" {
+			markCompactCoreMLReady(path)
+			m.mlBuckets[i].Store(bm)
+		}
 	}
-	wg.Wait()
 }
 
-func (m *Model) warmCompactBucketsAsync() {
+func (m *Model) triggerCompactBucketWarmup() {
 	if !coreml.Available || m.dir == "" || m.ml == nil || !coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
 		return
 	}
-	missing := m.openReadyCompactBuckets()
-	if len(missing) == 0 {
+	m.warmMu.Lock()
+	if m.warmStarted || m.warmClosed {
+		m.warmMu.Unlock()
 		return
 	}
-	// Defer one-time ANE compilation of missing buckets slightly so short-lived
-	// processes do not spawn anecompilerd during an active request.
-	time.AfterFunc(2*time.Second, func() {
-		m.compileCompactBuckets(missing)
-	})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.warmStarted = true
+	m.warmCancel = cancel
+	m.warmWg.Add(1)
+	m.warmMu.Unlock()
+	go func() {
+		defer m.warmWg.Done()
+		defer cancel()
+		missing := m.openReadyCompactBucketsContext(ctx)
+		if len(missing) == 0 || ctx.Err() != nil {
+			return
+		}
+		// Defer one-time ANE compilation of missing buckets slightly so short-lived
+		// processes do not spawn anecompilerd during an active request.
+		timer := time.NewTimer(compactBucketCompileDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		m.compileCompactBucketsContext(ctx, missing)
+	}()
+}
+
+// Close cancels pending background CoreML bucket warmup and waits for any
+// in-flight open or compile step to finish so e5rt does not strand temporary
+// bundles on process exit.
+func (m *Model) Close() {
+	_ = m.CloseContext(context.Background())
+}
+
+// CloseContext behaves like Close but stops waiting once ctx expires.
+func (m *Model) CloseContext(ctx context.Context) error {
+	m.warmMu.Lock()
+	m.warmClosed = true
+	cancel := m.warmCancel
+	m.warmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		m.warmWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Model) coremlModelFor(tokens int) *coreml.Model {
+	return m.coremlModelForMode(tokens, true)
+}
+
+func (m *Model) coremlModelForMode(tokens int, allowWarm bool) *coreml.Model {
 	if m.ml == nil {
 		return nil
 	}
 	if m.dir != "" && coremlUseCompactBuckets(runtime.GOARCH, m.ml.Device) {
-		m.bucketWarmOnce.Do(func() {
-			go m.warmCompactBucketsAsync()
-		})
+		if allowWarm {
+			m.triggerCompactBucketWarmup()
+		}
 		for i, spec := range coremlCompactSpecs {
 			if tokens <= spec.seqLen {
 				if bm := m.mlBuckets[i].Load(); bm != nil {
@@ -230,8 +295,12 @@ func (m *Model) coremlModelFor(tokens int) *coreml.Model {
 // and the window is long enough to gain by it, else over procs goroutines
 // (0: as many of cores as are free, holding them while it reads).
 func (m *Model) logits(ids []int, procs int) []float32 {
+	return m.logitsMode(ids, procs, true)
+}
+
+func (m *Model) logitsMode(ids []int, procs int, allowWarm bool) []float32 {
 	if m.ml != nil && coremlWindow(runtime.GOARCH, m.ml.Device, len(ids)) {
-		cm := m.coremlModelFor(len(ids))
+		cm := m.coremlModelForMode(len(ids), allowWarm)
 		lg, err := coremlRead(cm, m.net, ids)
 		if err != nil && cm != m.ml {
 			lg, err = coremlRead(m.ml, m.net, ids)
@@ -298,6 +367,14 @@ func (m *Model) Find(text string) []Span {
 	return spans
 }
 
+// SelfTest exercises the primary model during startup verification without
+// launching background compact-bucket CoreML warmup, so short-lived probes
+// cannot leave interrupted e5rt temporary bundles behind on exit.
+func (m *Model) SelfTest(text string) []Span {
+	spans, _, _ := m.findTokensPlannedMode(context.Background(), m.tok.encode(text), true, nil, 0, false)
+	return spans
+}
+
 // FindContext preserves tokenization, natural window boundaries and decoding.
 // Cancellation leaves computed windows cached and stops scheduling new ones.
 func (m *Model) FindContext(ctx context.Context, text string, reuse bool) ([]Span, WindowWork, bool) {
@@ -314,6 +391,10 @@ func (m *Model) FindPlanned(ctx context.Context, text string, reuse bool, onPlan
 }
 
 func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool, onPlan func(int, int), cpuCores int) ([]Span, WindowWork, bool) {
+	return m.findTokensPlannedMode(ctx, toks, reuse, onPlan, cpuCores, true)
+}
+
+func (m *Model) findTokensPlannedMode(ctx context.Context, toks []token, reuse bool, onPlan func(int, int), cpuCores int, allowWarm bool) ([]Span, WindowWork, bool) {
 	if ctx.Err() != nil {
 		return nil, WindowWork{}, false
 	}
@@ -381,7 +462,7 @@ func (m *Model) findTokensPlanned(ctx context.Context, toks []token, reuse bool,
 				held := take(cpuCores)
 				func() { defer give(held); lg = m.net.logits(ids, held) }()
 			} else if m.ml != nil {
-				lg = m.logits(ids, 0)
+				lg = m.logitsMode(ids, 0, allowWarm)
 			} else {
 				held := take(procs)
 				func() { defer give(held); lg = m.net.logits(ids, held) }()

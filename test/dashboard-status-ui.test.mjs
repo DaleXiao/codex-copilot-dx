@@ -19,9 +19,9 @@ test("Antigravity overview uses common icons and reports local service separatel
   const renderProviders=runInNewContext(`${renderScript}\nrenderProviders;`,{document,ccdxLanguage:dashboardLanguage,ccdxIcons:icons});
   renderProviders({providers:[],gemini:{configured:true,enabled:true,route_observed:true,activity:{active:0}}});
   const cells=nodes.get("provider-clients").children[0].children;
-  assert.deepEqual(calls,[["configured","configured"],["running","running"]]);assert.equal(cells[3].textContent,"Running");assert.equal(cells[1].textContent,"Google + GitHub Copilot");
+  assert.deepEqual(calls,[["configured","configured"],["running","ok"]]);assert.equal(cells[3].textContent,"Running");assert.equal(cells[1].textContent,"Google + GitHub Copilot");
   calls.length=0;renderProviders({providers:[],gemini:{configured:true,enabled:false,route_observed:false}});
-  assert.deepEqual(calls,[["access_paused","paused"],["running","running"]]);
+  assert.deepEqual(calls,[["access_paused","paused"],["running","ok"]]);
 });
 
 test("provider status explains a local proxy failure with technical codes in its details", () => {

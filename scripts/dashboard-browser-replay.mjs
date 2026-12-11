@@ -62,7 +62,10 @@ const accountTools = {
 };
 const localTools = {
   snapshot: () => ({ source: "local_tools" }),
-  async check() { return { source: "local_tools", checked_at: new Date().toISOString(), checks: [{ id: "codex-config", kind: "warn", message: "openai_base_url differs from CCDX" }] }; },
+  async check() { return { source: "local_tools", checked_at: new Date().toISOString(), checks: [
+    { id: "codex-config", kind: "warn", message: "openai_base_url differs from CCDX" },
+    { id: "provider", kind: "err", message: "Provider check rejected the request" },
+  ] }; },
   preview: () => ({ revision: "synthetic-revision", managed_keys: ["openai_base_url"], backup: "config.toml.ccdx-doctor.bak", checks: [{ message: "Update CCDX-managed address" }] }),
   repair: () => ({ status: "verified", changed: true, local: { checked_at: new Date().toISOString(), checks: [{ id: "codex-config", kind: "ok", message: "Codex configuration checked" }] } }),
   network: () => ({ summary: "Proxy rules retained. TLS verification required." }),
@@ -308,6 +311,10 @@ try {
         assert.equal(await page.locator(".sidebar-brand #status-icon").count(), 1);
         assert.equal(await page.locator("h1 #status-icon").count(), 0);
         assert.equal(await page.locator(".sidebar nav a .nav-icon").count(), 9);
+        assert.equal(await page.locator(".sidebar nav a .nav-icon").evaluateAll(icons => icons.every(icon => {
+          const bounds = icon.getBoundingClientRect();
+          return bounds.width === 18 && bounds.height === 18;
+        })), true);
         assert.equal(await page.locator('[data-route="gemini"] .nav-icon').count(), 1);
         assert.equal(await page.locator('[data-view="gemini"]').count(), 1);
         assert.equal(await page.locator("#open-animation").count(), 0);
@@ -554,8 +561,8 @@ try {
         await page.locator("#github-check").click();
         await page.waitForFunction(() => document.getElementById("github-check-code").textContent === "github_token_invalid");
         assert.equal(await page.locator("#github-account-state .state-warning .state-icon").count(), 1);
-        assert.equal(await page.locator("#connection .state-connected .state-icon").count(), 1);
-        assert.equal(await page.locator("#connection .state-icon circle").count(), 0, "Connection uses a link without an outer circle");
+        assert.equal(await page.locator("#connection .state-ok .state-icon").count(), 1);
+        assert.equal(await page.locator("#connection .state-icon circle").count(), 1);
         await page.locator("#github-signin").click();
         await page.waitForFunction(() => !document.getElementById("github-login-flow").hidden);
         assert.equal(await page.locator("#github-user-code").innerText(), "ABCD-EFGH");
@@ -702,6 +709,12 @@ try {
         assert.match(await page.locator("#client-version-claude").innerText(), language === "zh" ? /已更新，接入待确认/ : /updated; access unverified/);
         await page.waitForFunction(() => document.getElementById("checks-body").children.length > 0);
         assert.equal(await page.locator("#checks-body .state-warning .state-icon").count(), 1);
+        assert.equal(await page.locator("#checks-body .state-failed .state-icon").count(), 1);
+        assert.equal(await page.locator("#checks-body .state-failed > span").innerText(), language === "zh" ? "检查失败" : "Check failed");
+        assert.equal(await page.locator("#checks-body .state-icon").evaluateAll(icons => icons.every(icon => {
+          const bounds = icon.getBoundingClientRect();
+          return bounds.width === 16 && bounds.height === 16 && icon.querySelectorAll("circle").length === 1;
+        })), true);
         await page.locator("#preview-config-repair").click();
         await page.waitForFunction(() => !document.getElementById("config-repair-preview").hidden);
         assert.match(await page.locator("#config-repair-fields").innerText(), /openai_base_url.*config.toml.ccdx-doctor.bak/s);
@@ -825,7 +838,7 @@ try {
         assert.equal(await page.locator("#context-body script").count(), 0);
         assert.match(await page.locator("#context-body").innerText(), /<script>not-html<\/script>/);
         const failedRow = page.locator("#context-body > tr").filter({ has: page.locator('[data-request-key="synthetic-unknown"]') });
-        const failureLabel = failedRow.locator(".state-warning [data-i18n=request_http_failure]");
+        const failureLabel = failedRow.locator(".state-failed [data-i18n=request_http_failure]");
         assert.equal(await failureLabel.innerText(), language === "zh" ? "请求失败" : "Request failed");
         assert.equal(await failureLabel.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
         const failedDetailsButton = failedRow.locator(".request-disclosure");
@@ -1519,7 +1532,7 @@ try {
         await page.locator('[data-route="overview"]').click();
         const antigRow=page.locator("#provider-clients tr").filter({hasText:"Antigravity"});
         await antigRow.waitFor();assert.equal(await antigRow.locator(".state-icon").count(),2,"Antigravity uses the common setup/service status icons");
-        assert.equal(await antigRow.locator("td").nth(3).locator(".state-running").count(),1,"Local service does not mean request observation");
+        assert.equal(await antigRow.locator("td").nth(3).locator(".state-ok").count(),1,"A running local service is ready independently of request activity");
         if (output && language === "zh") await page.screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-${width}-overview.png`), fullPage: true });
         phase = "sidebar";
         const expandedWidth = (await page.locator("main").boundingBox()).width;

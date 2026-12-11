@@ -1,17 +1,22 @@
 (() => {
-  const shapes = { ok: ["path", { d: "m8 12 2.5 2.5L16 9" }], running: ["path", { d: "m10 8 6 4-6 4Z" }],
-    connected: ["path", { d: "M9 17H7a5 5 0 0 1 0-10h2m6 0h2a5 5 0 0 1 0 10h-2M8 12h8" }],
-    progress: ["path", { d: "M8 12h.01M12 12h.01M16 12h.01" }],
-    warning: ["path", { d: "M12 7.5v5m0 3.5h.01" }], unavailable: ["path", { d: "M8 12h8" }] };
+  const shapes = {
+    ok: "m8 12 2.5 2.5L16 9",
+    progress: "M8 12h.01M12 12h.01M16 12h.01",
+    waiting: "M12 7.5v5l3 1.75",
+    failed: "m9 9 6 6m0-6-6 6",
+    warning: "M12 7.5v5m0 3.5h.01",
+    unavailable: "M8 12h8",
+    cancelled: "m5.65 18.35 12.7-12.7",
+    unknown: "M9.5 9a2.5 2.5 0 0 1 5-.3c0 1.8-2.5 2.1-2.5 4m0 3h.01",
+  };
   function icon(kind = "unknown") {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     for (const [key, value] of Object.entries({ viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", class: "state-icon" })) svg.setAttribute(key, value);
-    if (kind !== "connected") {
-      const circle = document.createElementNS(svg.namespaceURI, "circle");
-      circle.setAttribute("cx", "12");circle.setAttribute("cy", "12");circle.setAttribute("r", "9");svg.append(circle);
-    }
-    if (shapes[kind]) { const [tag, attributes] = shapes[kind], shape = document.createElementNS(svg.namespaceURI, tag);
-      for (const [key, value] of Object.entries(attributes)) shape.setAttribute(key, value);svg.append(shape); }
+    const circle = document.createElementNS(svg.namespaceURI, "circle");
+    circle.setAttribute("cx", "12");circle.setAttribute("cy", "12");circle.setAttribute("r", "9");
+    const shape = document.createElementNS(svg.namespaceURI, "path");
+    shape.setAttribute("d", shapes[kind] || shapes.unknown);
+    svg.append(circle, shape);
     return svg;
   }
   function set(target, key, kind = "unknown", values = {}) {
@@ -20,9 +25,16 @@
     globalThis.ccdxLanguage.set(label, key, values);wrapper.append(icon(kind), label);
     target.removeAttribute("data-i18n");target.replaceChildren(wrapper);
   }
-  const kind = value => ["running", "active"].includes(value) ? "running"
-    : ["ready", "authorized", "configured", "saved", "passed", "ok", "completed"].includes(value) ? "ok"
-      : ["unavailable", "disabled", "paused", "unsupported", "not_installed", "unconfigured"].includes(value) ? "unavailable"
-        : ["warn", "err", "invalid", "failed", "configuration_unavailable"].includes(value) ? "warning" : "unknown";
+  const kinds = new Map(Object.entries({
+    ready: "ok", authorized: "ok", configured: "ok", saved: "ok", passed: "ok", ok: "ok", completed: "ok", connected: "ok",
+    running: "progress", active: "progress", checking: "progress", saving: "progress", progress: "progress",
+    queued: "waiting", waiting: "waiting",
+    err: "failed", failed: "failed",
+    warn: "warning", warning: "warning", invalid: "warning", configuration_unavailable: "warning", incomplete: "warning",
+    unavailable: "unavailable", disabled: "unavailable", paused: "unavailable", unsupported: "unavailable",
+    not_installed: "unavailable", unconfigured: "unavailable", not_configured: "unavailable",
+    cancelled: "cancelled",
+  }));
+  const kind = value => kinds.get(value) || "unknown";
   globalThis.ccdxIcons = { icon, set, kind };
 })();

@@ -86,7 +86,7 @@
     el("github-logout").disabled = pending || activeFlow() || !data.saved;
     el("github-force-reauth").disabled = pending || activeFlow();
     el("github-login-flow").hidden = !activeFlow();
-    text("github-flow-state", op?.state === "verifying" ? "tools_verifying" : "tools_waiting");
+    status("github-flow-state", op?.state === "verifying" ? "tools_verifying" : "tools_waiting", op?.state === "verifying" ? "progress" : "waiting");
     el("github-user-code").textContent = op?.user_code || "—";
     el("github-authorize").hidden = op?.state !== "authorizing";
     el("github-authorize").href = op?.verification_uri === "https://github.com/login/device" ? op.verification_uri : "https://github.com/login/device";
@@ -144,9 +144,9 @@
     el("checks-results").hidden = !groups.size;
     for (const [id, checks] of groups) {
       const row = document.createElement("tr"), name = document.createElement("td"), result = document.createElement("td"), details = document.createElement("td");
-      const kind = checks.some(check => check.kind === "err" || check.kind === "warn") ? "warning" : checks.some(check => check.kind === "ok") ? "ok" : "unknown";
+      const kind = checks.some(check => check.kind === "err") ? "failed" : checks.some(check => check.kind === "warn") ? "warning" : checks.some(check => check.kind === "ok") ? "ok" : "unknown";
       label(name, ({ "github-auth": "tools_github_signin", "codex-config": "tools_codex_settings", "windows-command": "tools_windows_command", provider: "source" })[id] || "tools_environment");
-      globalThis.ccdxIcons.set(result, kind === "warning" ? "tools_needs_attention" : kind === "ok" ? "tools_verified" : "tools_observed", kind);
+      globalThis.ccdxIcons.set(result, kind === "failed" ? "tools_check_failed" : kind === "warning" ? "tools_needs_attention" : kind === "ok" ? "tools_verified" : "tools_observed", kind);
       const disclosure = document.createElement("details"), summary = document.createElement("summary");label(summary, "tools_details");disclosure.append(summary);
       for (const check of checks) { const p = document.createElement("p");p.className = "hint";p.textContent = check.message;disclosure.append(p); }
       details.append(disclosure);row.append(name, result, details);body.append(row);

@@ -841,6 +841,7 @@
     "tools_windows_command": ["Windows command", "Windows 命令"],
     "tools_environment": ["Local environment", "本机环境"],
     "tools_needs_attention": ["Needs attention", "需要处理"],
+    "tools_check_failed": ["Check failed", "检查失败"],
     "tools_observed": ["Recorded", "已记录"],
     "tools_codex_connection": ["Codex connection", "Codex 连接"],
     "tools_review_repair": ["Review repair", "查看修复"],

@@ -203,10 +203,10 @@
     el("m365-account-name").textContent = account?.login || "—";
     const sourceState = state?.m365;
     globalThis.ccdxIcons.set(el("m365-signin-state"), sourceState?.token_cached ? "authorized" : !sourceState?.enabled ? "disabled" : "tools_not_checked",
-      sourceState?.token_cached ? "ok" : "unknown");
+      sourceState?.token_cached ? "ok" : !sourceState?.enabled ? "unavailable" : "unknown");
     const catalogFailed = Boolean(sourceState?.catalog_diagnostic) || sourceState?.state === "unavailable";
     globalThis.ccdxIcons.set(el("m365-catalog-state"), catalogFailed ? "live_lookup_failed" : sourceState?.models?.refreshed_at ? sourceState.models.source === "cache" ? "catalog_snapshot" : "live_snapshot" : "tools_not_checked",
-      catalogFailed ? "warning" : sourceState?.models?.refreshed_at ? "ok" : "unknown");
+      catalogFailed ? sourceState?.models?.refreshed_at ? "warning" : "failed" : sourceState?.models?.refreshed_at ? "ok" : "unknown");
     const last = Object.values(sourceState?.claude?.observed_clients || {}).filter(value => typeof value === "string").sort().at(-1);
     el("m365-last-request").textContent = last ? time(last) : "—";
     if (account) label(el("m365-account-current"), "company_account_current", { login: account.login, tenant: account.tenant || "—", source: { key: `account_source_${account.selection_source || "legacy"}` } });

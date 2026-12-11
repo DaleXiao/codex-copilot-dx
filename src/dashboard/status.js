@@ -60,7 +60,7 @@
         if (client.reason) localize(row.children[2], "state_reason", { state: phrase(states[client.state] || "unknown"), reason: client.reason });
         if (globalThis.ccdxIcons) {
           globalThis.ccdxIcons.set(row.children[2], client.reason ? "state_reason" : states[client.state] || "unknown", globalThis.ccdxIcons.kind(client.state), client.reason ? { state: phrase(states[client.state] || "unknown"), reason: client.reason } : {});
-          if (["running", "unavailable"].includes(client.gateway)) globalThis.ccdxIcons.set(row.children[3], client.gateway, globalThis.ccdxIcons.kind(client.gateway));
+          if (["running", "unavailable"].includes(client.gateway)) globalThis.ccdxIcons.set(row.children[3], client.gateway, client.gateway === "running" ? "ok" : "unavailable");
         }
         clients.append(row);
         if (String(client.id || "").startsWith("claude_")) {
@@ -68,7 +68,7 @@
           if (client.reason) localize(detail.children[1], "state_reason", { state: phrase(states[client.state] || "unknown"), reason: client.reason });
           if (globalThis.ccdxIcons) {
             globalThis.ccdxIcons.set(detail.children[1], client.reason ? "state_reason" : states[client.state] || "unknown", globalThis.ccdxIcons.kind(client.state), client.reason ? { state: phrase(states[client.state] || "unknown"), reason: client.reason } : {});
-            if (["running", "unavailable"].includes(client.gateway)) globalThis.ccdxIcons.set(detail.children[2], client.gateway, globalThis.ccdxIcons.kind(client.gateway));
+            if (["running", "unavailable"].includes(client.gateway)) globalThis.ccdxIcons.set(detail.children[2], client.gateway, client.gateway === "running" ? "ok" : "unavailable");
           }
           claudeClients?.append(detail);
         }
@@ -80,7 +80,7 @@
         const row=tableRow(["Antigravity",gemini.model_source||(gemini.enabled&&gemini.source_enabled!==false?"Google + GitHub Copilot":"Google"),setup,service,"—"],{labels:[2,3]});
         if(globalThis.ccdxIcons){
           globalThis.ccdxIcons.set(row.children[2],setup,globalThis.ccdxIcons.kind(setup==="access_paused"?"paused":setup));
-          globalThis.ccdxIcons.set(row.children[3],service,globalThis.ccdxIcons.kind(service));
+          globalThis.ccdxIcons.set(row.children[3],service,service==="running"?"ok":globalThis.ccdxIcons.kind(service));
         }
         clients.append(row);
       }
@@ -527,7 +527,7 @@
         if (request.rejection_reason) {
           if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], "request_access_blocked", "unavailable");else localize(row.children[4], "request_access_blocked");
         } else if (globalThis.ccdxIcons) globalThis.ccdxIcons.set(row.children[4], wireFailure ? "request_http_failure" : outcome.toLowerCase(),
-          wireFailure ? "warning" : globalThis.ccdxIcons.kind(outcome.toLowerCase()));
+          wireFailure ? "failed" : globalThis.ccdxIcons.kind(outcome.toLowerCase()));
         else if (wireFailure) localize(row.children[4], "request_http_failure");
         const disclosure = document.createElement("button"), detailRow = document.createElement("tr"),
           cell = document.createElement("td"), fields = document.createElement("dl");

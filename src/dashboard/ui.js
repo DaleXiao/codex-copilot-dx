@@ -399,7 +399,7 @@ function statusState(state) {
   text("connection", state.pending && !state.value ? "reading" : state.error ? "unavailable_eb0be" : "service_reachable");
   element("connection").className = `badge ${state.pending ? "neutral" : state.error ? "bad" : "good"}`;
   globalThis.ccdxIcons?.set(element("connection"), state.pending && !state.value ? "reading" : state.error ? "unavailable_eb0be" : "service_reachable",
-    state.pending && !state.value ? "unknown" : state.error ? "unavailable" : "connected");
+    state.pending && !state.value ? "progress" : state.error ? "failed" : "ok");
   if (state.error) refreshTime(element("updated"), state);
   for (const node of timestamps.get("status")) refreshTime(node, state);
 }
@@ -585,12 +585,12 @@ const liveActivity = globalThis.ccdxLive.create({
     }
     if (value === "live") {
       element("connection").className = "badge good";
-      globalThis.ccdxIcons?.set(element("connection"), "service_reachable", "connected");
+      globalThis.ccdxIcons?.set(element("connection"), "service_reachable", "ok");
     } else {
       globalThis.ccdxDashboardActivity?.unavailable();globalThis.ccdxDashboardFlow?.unavailable();globalThis.ccdxToolActivity?.unavailable();
       if (value !== "paused") {
         element("connection").className = "badge neutral";
-        globalThis.ccdxIcons?.set(element("connection"), "reading", "unknown");
+        globalThis.ccdxIcons?.set(element("connection"), "reading", "progress");
       }
     }
   },

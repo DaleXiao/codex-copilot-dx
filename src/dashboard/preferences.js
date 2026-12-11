@@ -36,7 +36,7 @@
       el("preferences-save").disabled = !count || busy || conflict;el("preferences-discard").disabled = (!count && !conflict) || busy;
       label("preferences-manual-note", conflict ? "preferences_conflict" : count ? "preferences_unsaved" : "preferences_manual", { count });
       globalThis.ccdxIcons.set(el("preferences-status"), busy ? "saving" : error ? "preferences_failed" : count ? "preferences_unsaved" : "preferences_saved",
-        error ? "warning" : busy || count ? "unknown" : "ok", { count });
+        error ? "failed" : busy ? "progress" : count ? "warning" : "ok", { count });
       el("preferences-retry").hidden = !error || conflict || busy;
       el("preferences-error").parentElement.hidden = !error;
       if (!error) el("preferences-error").textContent = "";

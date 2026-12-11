@@ -104,7 +104,13 @@
       tr.title = row.session_id ? format("flow_session_previous", { session: row.session_id, reason: row.previous_request?.stop_reason || row.previous_request?.outcome || "—", seconds: row.previous_request ? (row.previous_request.elapsed_ms / 1000).toFixed(1) : "—" }) : format("flow_session_unknown");
       values.forEach((value, i) => {
         const node = i === 3 ? tr.children[i].firstElementChild : tr.children[i];
-        if (node.textContent !== value) node.textContent = value;
+        if (i === 3 && globalThis.ccdxIcons) {
+          const stage = fresh ? status(row) : "flow_last_observed";
+          const kind = !fresh ? "unknown" : ["flow_queued", "flow_waiting"].includes(stage) ? "waiting" : "progress";
+          if (node.textContent !== value || !node.firstElementChild?.classList.contains("state-" + kind)) {
+            globalThis.ccdxIcons.set(node, stage, kind);
+          }
+        } else if (node.textContent !== value) node.textContent = value;
         const name = format(fieldNames[i]);if (tr.children[i].dataset.field !== name) tr.children[i].dataset.field = name;
       });
       const previous = tr.children[3].lastElementChild;
@@ -133,7 +139,7 @@
     root.dataset.state = !fresh ? "unknown" : total ? "active" : "idle";
     const state = el("flow-state");
     if (fresh && total === 0) label(state, "flow_idle");
-    else globalThis.ccdxIcons?.set(state, !fresh ? "flow_status_unknown" : "flow_total", !fresh ? "unavailable" : "progress", { count: total });
+    else globalThis.ccdxIcons?.set(state, !fresh ? "flow_status_unknown" : "flow_total", !fresh ? "unknown" : "progress", { count: total });
     label(el("flow-caption"), !fresh ? "flow_status_unknown" : omitted ? "flow_omitted" : selected ? "flow_related_count" : total ? "flow_group_scope" : "flow_no_active",
       { count: rows.filter(related).length, omitted, apps: apps.length, models: allModels.length });
     el("flow-clear").hidden = !selected;

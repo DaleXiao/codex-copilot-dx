@@ -301,6 +301,7 @@ export function createConnectionRuntime({
     capabilitySupport, capabilitySupportForSync, plan, snapshot, options, permitted, sourceImpact, isManaged: () => managed, isClosed: () => closed,
     clientRevision, editable, syncClients, clientAccessChanged, setup, secrets, lifecycle, retire, memoryModel, enqueue, catalogVisibility, sourceAdmission });
   const { requireSource, methods: routing } = createConnectionRouting({ legacy, legacyClaudeAccess, isManaged: () => managed,
+    isClosed: () => closed, now, syncClients,
     getSettings: () => settings, binding, plan, permitted, getSource, resolveDeployment, codexAccessMode, codexRequiresKey, requireCodexKey,
     identities, track, guardConversation, messagesTransfer, acquireClaudeRequest, privacy, env, log, lastClients, capabilitySupport, applicationEvidence });
 

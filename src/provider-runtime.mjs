@@ -288,6 +288,7 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
       }
     },
     github, current, snapshot, start: startM365, refresh: () => startM365(true),
+    refreshGithubCatalog: refreshGithubCatalog || null,
     handleClaude(req, res) {
       if (changingAccount) { res.writeHead(409, { "Content-Type": "application/json", "Cache-Control": "no-store" });res.end(JSON.stringify({ error: { code: "m365_account_busy", message: m365AccountMessage("m365_account_busy") } }));return; }
       if (!enabled || !gateway?.handle) {

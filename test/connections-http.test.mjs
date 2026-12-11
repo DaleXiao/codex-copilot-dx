@@ -441,3 +441,156 @@ test("authenticated Claude App health probes share a real result without caching
   assert.notEqual(failure.context.health_probe_group, stored.context.health_probe_group);
   assert.equal(latest.filter(row => row.purpose === "conversation").every(row => row.context.health_probe_state === undefined), true);
 });
+
+test("empty managed Codex catalogs recover on-demand via singleflight, throttle failed retries, and record clean diagnostics", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-empty-catalog-recovery-")), env = { CCDX_M365: "0" };
+  let clock = Date.parse("2026-12-10T20:00:00.000Z"), reads = 0, mode = "ok", gate = null, handler;
+  const healthyCatalog = {
+    data: [{ id: "gpt-5.5", vendor: "OpenAI", model_picker_enabled: true, supported_endpoints: ["/responses"] }],
+  };
+  const client = {
+    cacheModelEndpoints() {},
+    getCachedModelEndpoints: () => ["/responses"],
+    listModels: async () => {
+      reads++;
+      if (gate) await gate.promise;
+      if (mode === "fail") throw new Error("HTTP 503 upstream unavailable");
+      return { status: 200, body: JSON.stringify(healthyCatalog) };
+    },
+  };
+  const models = createProfileModelRuntime({ home, codexClient: client, log() {} });
+  await models.initialize();
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const runtime = createProviderRuntime({
+    home, env, corePort: server.address().port, now: () => clock,
+    githubClient: client, githubRegistry: models.codexRegistry,
+    refreshGithubCatalog: () => models.refreshCodex({ strict: true }),
+    secretStore: { close() {} }, inspectDesktop: async () => false,
+  });
+  handler = createAdapterHandler({
+    providerRuntime: runtime, modelRegistry: models.codexRegistry, dashboardOptions: { home, env },
+    codexModelCatalog: { load: async () => ({ models: [{ slug: "gpt-5.5", supported_reasoning_levels: [{ effort: "medium", description: "Medium" }] }] }) },
+  });
+  t.after(async () => {
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await runtime.manageConnections({
+    operation: "client", id: "codex", enabled: true, allowed: ["github"],
+    deployments: [{ source: "github", model: "gpt-5.5" }], default_model: "gpt-5.5",
+  });
+  // Simulate empty runtime catalog (e.g. cold restart when startup refresh failed).
+  models.invalidateCatalog();
+  reads = 0;
+  mode = "fail";
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. Failed on-demand recovery returns 503 ccdx_model_catalog_unavailable with Retry-After and clean telemetry.
+  const firstFail = await fetch(base + "/v1/models?client_version=0.176.0");
+  assert.equal(firstFail.status, 503);
+  assert.equal(firstFail.headers.get("retry-after"), "5");
+  assert.equal((await firstFail.json()).error.code, "ccdx_model_catalog_unavailable");
+  assert.equal(reads, 1);
+
+  // 2. Rapid retries within the 30s cooldown do not hammer upstream and record upstream_attempts: 0.
+  clock += 1_000;
+  const cooledFail = await fetch(base + "/v1/models?client_version=0.176.0");
+  assert.equal(cooledFail.status, 503);
+  assert.equal(cooledFail.headers.get("retry-after"), "5");
+  assert.equal((await cooledFail.json()).error.code, "ccdx_model_catalog_unavailable");
+  assert.equal(reads, 1);
+
+  const statusPayload = await (await fetch(base + "/_ccdx/status")).json();
+  const modelErrors = statusPayload.http_errors.recent.filter(row => row.route === "models");
+  assert.equal(modelErrors.length, 2);
+  for (const row of modelErrors) {
+    assert.equal(row.http_status, 503);
+    assert.equal(row.code, "ccdx_model_catalog_unavailable");
+    assert.equal(row.target, "/v1/models");
+    assert.equal(row.message, "The model catalog is temporarily unavailable.");
+  }
+  assert.deepEqual(modelErrors.map(row => row.upstream_attempts).sort((a, b) => a - b), [0, 1]);
+
+  // 3. After cooldown expires, concurrent GET /v1/models requests coalesce into one upstream refresh and recover both raw and versioned responses.
+  clock += 30_000;
+  mode = "ok";
+  gate = Promise.withResolvers();
+  const pendingA = fetch(base + "/v1/models?client_version=0.176.0");
+  const pendingB = fetch(base + "/v1/models");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(reads, 2);
+  gate.resolve();
+  const [versioned, raw] = await Promise.all([pendingA, pendingB]);
+  assert.equal(versioned.status, 200);
+  assert.deepEqual((await versioned.json()).models.map(m => m.slug), ["gpt-5.5"]);
+  assert.equal(raw.status, 200);
+  assert.deepEqual((await raw.json()).data.map(m => m.id), ["gpt-5.5"]);
+  assert.equal(reads, 2);
+
+  // 4. Subsequent reads hit memory without extra upstream refreshes.
+  const cached = await fetch(base + "/v1/models?client_version=0.176.0");
+  assert.equal(cached.status, 200);
+  assert.equal(reads, 2);
+});
+
+test("binding changes during an in-flight empty-catalog recovery return 409 superseded", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-empty-catalog-superseded-")), env = { CCDX_M365: "0" };
+  let handler, pauseNext = false;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const catalogPayload = {
+    data: [
+      { id: "gpt-5.5", vendor: "OpenAI", model_picker_enabled: true, supported_endpoints: ["/responses"] },
+      { id: "gpt-5.4", vendor: "OpenAI", model_picker_enabled: true, supported_endpoints: ["/responses"] },
+    ],
+  };
+  const client = {
+    cacheModelEndpoints() {},
+    getCachedModelEndpoints: () => ["/responses"],
+    listModels: async () => {
+      if (pauseNext) {
+        entered.resolve();
+        await release.promise;
+      }
+      return { status: 200, body: JSON.stringify(catalogPayload) };
+    },
+  };
+  const models = createProfileModelRuntime({ home, codexClient: client, log() {} });
+  await models.initialize();
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const runtime = createProviderRuntime({
+    home, env, corePort: server.address().port,
+    githubClient: client, githubRegistry: models.codexRegistry,
+    refreshGithubCatalog: () => models.refreshCodex({ strict: true }),
+    secretStore: { close() {} }, inspectDesktop: async () => false,
+  });
+  handler = createAdapterHandler({ providerRuntime: runtime, modelRegistry: models.codexRegistry, dashboardOptions: { home, env } });
+  t.after(async () => {
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await runtime.manageConnections({
+    operation: "client", id: "codex", enabled: true, allowed: ["github"],
+    deployments: [{ source: "github", model: "gpt-5.5" }],
+  });
+  models.invalidateCatalog();
+  pauseNext = true;
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const inFlight = fetch(base + "/v1/models");
+  await entered.promise;
+  await runtime.manageConnections({
+    operation: "client", id: "codex", enabled: true, allowed: ["github"],
+    deployments: [],
+  });
+  release.resolve();
+  const response = await inFlight;
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, "ccdx_model_catalog_superseded");
+});

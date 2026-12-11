@@ -1,15 +1,98 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { accessError } from "./access-settings.mjs";
+import { abortError } from "./async-signal.mjs";
 import { gatewayClient } from "./client-gateway-keys.mjs";
 import { createClaudeGatewayHandler } from "./claude-gateway.mjs";
 import { codexClientCatalog, codexSourceCatalog } from "./clients/codex-models.mjs";
 import { currentRequestContext } from "./request-context.mjs";
+import { markUpstreamStarted } from "./stream-performance.mjs";
 
-export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged, getSettings, binding, plan, permitted, getSource,
-  resolveDeployment, codexAccessMode, codexRequiresKey, requireCodexKey, identities, track, guardConversation, messagesTransfer,
-  acquireClaudeRequest, privacy, env, log, lastClients, capabilitySupport, applicationEvidence }) {
+const EMPTY_CATALOG_REFRESH_COOLDOWN_MS = 30_000;
+
+function waitForRecovery(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged, isClosed = () => false, now = Date.now, syncClients,
+  getSettings, binding, plan, permitted, getSource, resolveDeployment, codexAccessMode, codexRequiresKey, requireCodexKey, identities,
+  track, guardConversation, messagesTransfer, acquireClaudeRequest, privacy, env, log, lastClients, capabilitySupport, applicationEvidence }) {
   const handlers = new Map();
+  const recoveryFlights = new Map();
+  const recoveryCooldownUntil = new Map();
   const reviewSessions = new Map(), reviewSalt = randomBytes(32);
+  function recoveryAction(sourceId) {
+    if (sourceId === "github" && typeof legacy.refreshGithubCatalog === "function") return () => legacy.refreshGithubCatalog();
+    if (sourceId === "m365" && typeof legacy.refresh === "function") return () => legacy.refresh();
+    return null;
+  }
+  function noteRecoveryCooldown(key, until) {
+    recoveryCooldownUntil.delete(key);
+    recoveryCooldownUntil.set(key, until);
+    while (recoveryCooldownUntil.size > 64) recoveryCooldownUntil.delete(recoveryCooldownUntil.keys().next().value);
+  }
+  async function recoverEmptyCodexCatalog(c, { signal } = {}) {
+    if (isClosed()) return null;
+    if (signal?.aborted) throw abortError(signal);
+    const sources = [...new Set(
+      c.deployments
+        .map(item => item?.source)
+        .filter(id => id && permitted("codex", id) && recoveryAction(id)),
+    )];
+    if (!sources.length) return null;
+    const initialProfiles = new Map(sources.map(id => [id, getSource(id)?.profileId?.() || ""]));
+    const flights = [];
+    const currentTime = now();
+    for (const sourceId of sources) {
+      const profileId = initialProfiles.get(sourceId);
+      const key = `${sourceId}:${profileId}`;
+      let flight = recoveryFlights.get(key);
+      if (!flight) {
+        if (currentTime < (recoveryCooldownUntil.get(key) || 0)) continue;
+        const run = recoveryAction(sourceId);
+        flight = Promise.resolve()
+          .then(run)
+          .catch(() => {})
+          .then(() => {
+            if (isClosed()) return;
+            if ((getSource(sourceId)?.profileId?.() || "") !== profileId) return;
+            if (plan("codex").models.length > 0) {
+              recoveryCooldownUntil.delete(key);
+              queueMicrotask(() => {
+                if (!isClosed()) void syncClients?.(["codex"]).catch(() => {});
+              });
+            } else {
+              noteRecoveryCooldown(key, now() + EMPTY_CATALOG_REFRESH_COOLDOWN_MS);
+            }
+          })
+          .finally(() => {
+            if (recoveryFlights.get(key) === flight) recoveryFlights.delete(key);
+          });
+        recoveryFlights.set(key, flight);
+      }
+      flights.push(flight);
+    }
+    if (!flights.length) return null;
+    markUpstreamStarted(false);
+    await waitForRecovery(Promise.all(flights), signal);
+    if (isClosed() || binding("codex") !== c) return null;
+    if (!sources.every(id => (getSource(id)?.profileId?.() || "") === initialProfiles.get(id))) return null;
+    return plan("codex");
+  }
   const reviewSession = (headers, app) => {
     const id = headers.session_id || headers["session-id"] || headers["x-conversation-id"];
     return typeof id === "string" && id.length > 0 && id.length <= 512 && !/[\x00-\x1f\x7f]/.test(id)
@@ -62,20 +145,31 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
         compiled = plan("codex");
       if (Array.isArray(c.deployments) && req?.method === "GET") {
         if (codexRequiresKey()) requireCodexKey(req);
-        return {
+        let activeCompiled = compiled;
+        const catalogPayload = () => ({
+          data: activeCompiled.models.map(model => ({ ...model, id: model.public_id })),
+        });
+        const target = {
           id: "connections",
-          catalogScope: compiled,
-          registry: { models: { data: compiled.models.map(model => ({ ...model, id: model.public_id })) } },
+          get catalogScope() { return activeCompiled; },
+          registry: { models: catalogPayload() },
           client: {
-            listModels: async () => ({
-              status: 200,
-              body: JSON.stringify({
-                data: compiled.models.map(model => ({ ...model, id: model.public_id })),
-              }),
-            }),
+            listModels: async ({ signal } = {}) => {
+              if (!activeCompiled.models.length) {
+                const refreshed = await recoverEmptyCodexCatalog(c, { signal });
+                if (refreshed) {
+                  activeCompiled = refreshed;
+                  if (activeCompiled.models.length) {
+                    target.codexCatalog = codexClientCatalog(activeCompiled, () => getSource("github")?.registry?.models);
+                  }
+                }
+              }
+              return { status: 200, body: JSON.stringify(catalogPayload()) };
+            },
           },
-          codexCatalog: codexClientCatalog(compiled, () => getSource("github")?.registry?.models),
+          codexCatalog: codexClientCatalog(activeCompiled, () => getSource("github")?.registry?.models),
         };
+        return target;
       }
       if (Array.isArray(c.deployments) && compiled.defaultUnavailable) {
         if (req && codexRequiresKey()) requireCodexKey(req);

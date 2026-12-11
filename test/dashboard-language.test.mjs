@@ -178,6 +178,8 @@ test("Chinese functional names remain translated and preserve their meaning", ()
   assert.match(reuseHint, /输入和缓存读取均有效/);
   assert.match(reuseHint, /~.*覆盖不完整/);
   assert.match(reuseHint, /—.*未知/);
+  assert.equal(page.language.format("The model catalog is temporarily unavailable."), "模型目录暂时不可用。");
+  assert.equal(page.language.format("The model source returned no valid models."), "模型来源未返回有效模型列表。");
 });
 
 test("data-i18n-field localizes data-field attribute and updates across language toggles", () => {

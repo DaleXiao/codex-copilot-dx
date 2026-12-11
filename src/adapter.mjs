@@ -78,6 +78,7 @@ const KNOWN_HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "OPT
 const KNOWN_FAILURE_TARGETS = new Set([
   "/v1/images/generations",
   "/v1/images/edits",
+  "/v1/models",
   "/v1/responses",
   "/v1/responses/compact",
   "/v1/alpha/search",

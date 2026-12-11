@@ -980,6 +980,7 @@ table:has(> #provider-requests) { min-width: 425px; }
 /* Fit long identifiers without widening the dashboard. */
 .dense-table { table-layout: fixed; }
 .dense-table :is(th,td) { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.recent-requests-table > tbody > tr:not(.request-detail-row) > td { vertical-align: middle; }
 .usage-table th:first-child { width: 26%; }
 .usage-table tbody td:not(:first-child):not([colspan]) { white-space: nowrap; overflow-wrap: normal; }
 .table-wrap:has(> .usage-table) { position:relative; }

@@ -856,6 +856,20 @@ try {
         assert.equal(await failedDetails.isVisible(), false);
         const trigger = page.locator('#context-body .request-disclosure[data-request-key="synthetic-recent"]');
         const metadata = page.locator("#context-body .request-detail-row").filter({ hasText: "synthetic-recent" });
+        const assertRequestRowCentered = () => trigger.evaluate(button => {
+          const row = button.closest("tr");
+          const middle = bounds => bounds.top + bounds.height / 2;
+          const center = middle(row.getBoundingClientRect());
+          return Array.from(row.cells).filter(cell => cell.getClientRects().length > 0).map(cell => {
+            const range = document.createRange();
+            range.selectNodeContents(cell);
+            const bounds = cell.querySelector(".state-label, .request-disclosure")?.getBoundingClientRect() ?? range.getBoundingClientRect();
+            return Number((middle(bounds) - center).toFixed(2));
+          });
+        }).then(offsets => {
+          assert.ok(offsets.every(offset => Math.abs(offset) <= 2), `Recent request row content should be vertically centered: ${offsets.join(", ")} CSS px`);
+        });
+        await assertRequestRowCentered();
         await trigger.scrollIntoViewIfNeeded();
         const metadataBefore = await trigger.boundingBox();
         const requestColumnsBefore = await page.locator("#context-body").evaluate(body => [...body.closest("table").tHead.rows[0].cells].map(cell => ({ x: cell.getBoundingClientRect().x, width: cell.getBoundingClientRect().width })));
@@ -865,6 +879,7 @@ try {
         assert(Math.abs(metadataBefore.x - metadataAfter.x) <= 1, "Request metadata expands without moving the trigger horizontally");
         assert.deepEqual(await page.locator("#context-body").evaluate(body => [...body.closest("table").tHead.rows[0].cells].map(cell => ({ x: cell.getBoundingClientRect().x, width: cell.getBoundingClientRect().width }))), requestColumnsBefore, "Opening request metadata must not redistribute table columns");
         assert.equal(await metadata.isVisible(), true);
+        await assertRequestRowCentered();
         assert.equal(await metadata.locator("td").evaluate(cell => cell.colSpan), 6);
         assert.match(await metadata.innerText(), /1\.00 MiB.*0.*1,000.*15\.0%/s);
         const queueDetail = await metadata.innerText();

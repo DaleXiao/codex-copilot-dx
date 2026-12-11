@@ -159,6 +159,21 @@ test("rule result cache bounds memory, isolates personal policy and returns inde
   for (let i = 0; i < 10; i++) cache.find(text + i, false);
   assert.ok(cache.stats().entries <= 2);assert.ok(cache.stats().bytes <= 512);cache.clear();assert.equal(cache.stats().bytes, 0);
 });
+test("rule result cache covers repeated short texts at or above 32 chars while skipping tiny strings", () => {
+  const cache = createPrivacyRuleCache();
+  const shortText = "Run unit tests for module src/adapter.mjs";
+  const tinyText = "short text < 32";
+  assert.ok(shortText.length >= 32 && shortText.length < 256);
+  assert.ok(tinyText.length < 32);
+  assert.deepEqual(cache.find(shortText, false, "digest-short"), []);
+  assert.deepEqual(cache.find(shortText, false, "digest-short"), []);
+  assert.equal(cache.stats().hits, 1);
+  assert.equal(cache.stats().scans, 1);
+  assert.deepEqual(cache.find(tinyText, false), []);
+  assert.deepEqual(cache.find(tinyText, false), []);
+  assert.equal(cache.stats().hits, 1);
+  assert.equal(cache.stats().scans, 3);
+});
 test("model false-positive filters retain actual labelled numeric secrets and ordinary secret detection", async () => {
   for (const [prefix, label, value, count] of [["secret: ", "common_secret", "123456", 1], ["budget ", "common_secret", "128000", 0], ["token budget: ", "common_secret", "128000", 0], ["PIN: ", "common_secret", "123456", 1], ["密码是 ", "common_secret", "123456", 1], ["const ", "private_person", "Alice", 0], ["Contact ", "private_person", "Alice", 1], ["value ", "common_secret", "aBcd-sensitive", 1]]) {
     const text = prefix + value, start = Buffer.byteLength(prefix);

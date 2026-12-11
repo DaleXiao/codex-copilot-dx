@@ -481,3 +481,20 @@ test("balanced mode blocks invalid detector results before calling the provider"
   await assert.rejects(invoke({ input: "synthetic input" }), { code: "ccdx_privacy_engine_invalid" });
   assert.equal(calls, 0);
 });
+
+test("repeated short conversation texts between 32 and 255 chars reuse rule_cache via detection digests", async t => {
+  const f = fixture(t);
+  await enable(f);
+  const shortPrompt = "Check git status and run unit tests for src/adapter.mjs";
+  assert.ok(shortPrompt.length >= 32 && shortPrompt.length < 256);
+  const first = await f.privacy.prepareSession({ input: shortPrompt }, { protocol: "responses", client: "codex" });
+  first.release();
+  const afterFirst = f.privacy.snapshot().rule_cache;
+  assert.equal(afterFirst.scans, 1);
+  assert.equal(afterFirst.hits, 0);
+  const second = await f.privacy.prepareSession({ input: shortPrompt }, { protocol: "responses", client: "codex" });
+  second.release();
+  const afterSecond = f.privacy.snapshot().rule_cache;
+  assert.equal(afterSecond.scans, 1);
+  assert.equal(afterSecond.hits, 1);
+});

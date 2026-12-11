@@ -6,7 +6,7 @@ import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
 import { createPrivacyModel, privacyFailure } from "./privacy-model.mjs";
-import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
+import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, PRIVACY_RULE_CACHE_MIN_LENGTH, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
@@ -106,7 +106,7 @@ export function createLocalPrivacy(options = {}) {
           return () => { signal?.removeEventListener("abort", cancel);unsubscribe?.(); };
         },
         onWait({ queueMs, engineMs }) { markRequestObservation({ privacy_queue_ms: queueMs, privacy_engine_ms: engineMs }); },
-        onKey(text, key) { if (text.length >= 256) (textKeys ||= new Map()).set(text, key); } }),
+        onKey(text, key) { if (text.length >= PRIVACY_RULE_CACHE_MIN_LENGTH) (textKeys ||= new Map()).set(text, key); } }),
       rules: (text, personal) => rules.find(text, personal, textKeys?.get(text)), onPlan, onTiming: value => { timing=value; },
       signal }); }
     catch (error) {

@@ -280,11 +280,12 @@ function hasSourceCallExpression(text, field, [start, end]) {
   const linePrefix = prefix.slice(prefix.lastIndexOf("\n") + 1);
   return /^\s*(?:export\s+)?(?:const|let|var)\s+$/.test(linePrefix);
 }
-export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 2048 } = {}) {
+export const PRIVACY_RULE_CACHE_MIN_LENGTH = 32;
+export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 2048, minLength = PRIVACY_RULE_CACHE_MIN_LENGTH } = {}) {
   const entries = new Map();let bytes = 0, hits = 0, scans = 0;
   return {
     find(text, personal, digest) {
-      if (text.length < 256) { scans++;return ruleSpans(text, personal); }
+      if (text.length < minLength) { scans++;return ruleSpans(text, personal); }
       const key = `${personal ? 1 : 0}:` + (digest ?? hash("sha256", text, "hex"));
       const entry = entries.get(key);
       if (entry !== undefined) {

@@ -1116,23 +1116,34 @@ try {
         const supportedBark = await page.locator("#bark-sources").innerText();
         for (const app of [/Codex/, /Claude/, /Antigravity/]) assert.match(supportedBark, app);
         const barkGeometry = await page.locator("#bark-settings").evaluate(form => {
-          const password = form.elements.url.getBoundingClientRect(), minutes = form.elements.minutes.getBoundingClientRect();
+          const password = form.elements.url.getBoundingClientRect(), title = form.elements.title.getBoundingClientRect();
           const toggle = form.elements.enabled.getBoundingClientRect();
           const text = form.querySelector(".bark-toggle span").getBoundingClientRect();
-          return { fieldsAligned: Math.abs(password.left - minutes.left) <= 1, switchGap: text.left - toggle.right, fits: password.right <= innerWidth };
+          return { fieldsAligned: Math.abs(password.left - title.left) <= 1, switchGap: text.left - toggle.right, fits: password.right <= innerWidth };
         });
         assert.equal(barkGeometry.fieldsAligned && barkGeometry.fits && barkGeometry.switchGap <= 20, true);
-        for (const value of [45, 30]) {
-          await barkSessionName.setChecked(value === 45);
-          await page.locator("#bark-minutes").fill(String(value));
+        const barkMinutes = page.locator("#bark-minutes");
+        const barkLongTasks = page.locator('#bark-settings input[value="threshold"]');
+        const barkEveryCompletion = page.locator('#bark-settings input[value="all"]');
+        assert.equal(await barkLongTasks.isChecked(), true);
+        for (const [minutes, minimum] of [[45, 45], [0, 45], [30, 30]]) {
+          await barkSessionName.setChecked(minutes !== 30);
+          if (minutes === 0) await barkLongTasks.press("ArrowLeft");
+          else if (await barkEveryCompletion.isChecked()) {
+            await barkEveryCompletion.press("ArrowRight");
+            assert.equal(await barkMinutes.inputValue(), "45");
+          }
+          assert.equal(await barkMinutes.isVisible(), minutes > 0);
+          if (minutes > 0) await barkMinutes.fill(String(minutes));
           const savedBark = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/settings") && response.request().method() === "POST");
           await page.locator("#bark-settings button[type=submit]").click();
           const saved = await savedBark;
           assert.equal(saved.ok(), true);
           await page.waitForFunction(() => /Saved|已保存/i.test(document.getElementById("bark-status").textContent));
-          assert.equal(serviceControl.snapshot().bark.minutes, value);
+          assert.equal(serviceControl.snapshot().bark.minutes, minutes);
+          assert.equal(serviceControl.snapshot().bark.minimum_minutes, minimum);
           assert.equal(serviceControl.snapshot().bark.enabled, false);
-          assert.equal(serviceControl.snapshot().bark.include_session_name, value === 45);
+          assert.equal(serviceControl.snapshot().bark.include_session_name, minutes !== 30);
         }
         await barkTitle.press("Enter");
         await page.locator("#preferences-auto").uncheck();await settlePreferences();

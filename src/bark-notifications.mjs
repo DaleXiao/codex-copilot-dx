@@ -13,7 +13,9 @@ import { readBoundedResponseText } from "./http-transport.mjs";
 import { userSettingsPath } from "./user-settings.mjs";
 import { ANTIGRAVITY_STOP_SIGNAL } from "./antigravity-stop-hook.mjs";
 
-const DEFAULTS = { enabled: false, minutes: 30, title: "", body: "", include_session_name: false, language: "en" };
+const DEFAULT_MINUTES = 30;
+const MAX_MINUTES = 10080;
+const DEFAULTS = { enabled: false, minutes: DEFAULT_MINUTES, minimum_minutes: DEFAULT_MINUTES, title: "", body: "", include_session_name: false, language: "en" };
 const ID = /^[a-zA-Z0-9-]{1,120}$/;
 const ROLLOUT = /^rollout-[^/\\]+\.jsonl$/;
 const CLAUDE_SESSION = /^local_[0-9a-f-]{36}\.json$/i;
@@ -191,14 +193,16 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     try {
       const value = JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 8192 }));
       if (!value || typeof value.enabled !== "boolean" || !Number.isSafeInteger(value.minutes)
-        || value.minutes < 0 || value.minutes > 10080 || typeof value.title !== "string" || typeof value.body !== "string") return { ...DEFAULTS };
+        || value.minutes < 0 || value.minutes > MAX_MINUTES || typeof value.title !== "string" || typeof value.body !== "string") return { ...DEFAULTS };
       const ref = /^[a-f0-9]{32}$/.test(value.ref || "") ? value.ref : undefined;
       // 1.4.17 persisted placeholders as text. Only migrate its exact default copy.
       const legacy = value.language === undefined;
       const zh = value.language === "zh" || legacy && ["Codex 任务完成", "一个 Codex 长任务已完成。"].some(word => word === value.title || word === value.body);
       const title = legacy && ["Codex task completed", "Codex 任务完成"].includes(value.title) ? "" : value.title;
       const body = legacy && ["A long Codex task has finished.", "一个 Codex 长任务已完成。"].includes(value.body) ? "" : value.body;
-      return { enabled: value.enabled && Boolean(ref), minutes: value.minutes, title, body, language: zh ? "zh" : "en", ref,
+      const minimum_minutes = value.minutes || (Number.isSafeInteger(value.minimum_minutes) && value.minimum_minutes > 0
+        && value.minimum_minutes <= MAX_MINUTES ? value.minimum_minutes : DEFAULT_MINUTES);
+      return { enabled: value.enabled && Boolean(ref), minutes: value.minutes, minimum_minutes, title, body, language: zh ? "zh" : "en", ref,
         include_session_name: value.include_session_name === true, transport: value.transport === "https" ? "https" : undefined };
     } catch { return { ...DEFAULTS }; }
   }
@@ -377,8 +381,8 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   }
 
   function snapshot() {
-    const { enabled, minutes, title, body, include_session_name, ref } = settings;
-    return { enabled, minutes, title, body, include_session_name, sources: Object.keys(APPS), configured: Boolean(ref), watching, delivery: lastResult,
+    const { enabled, minutes, minimum_minutes, title, body, include_session_name, ref } = settings;
+    return { enabled, minutes, minimum_minutes, title, body, include_session_name, sources: Object.keys(APPS), configured: Boolean(ref), watching, delivery: lastResult,
       insecure: Boolean(ref && insecureRef?.ref === ref && insecureRef.http) };
   }
 
@@ -386,8 +390,9 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   schedule(0);
   return {
     snapshot,
-    async save({ enabled, minutes, title, body, include_session_name = settings.include_session_name, url = "", language = settings.language }) {
-      if (typeof enabled !== "boolean" || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 10080
+    async save({ enabled, minutes, minimum_minutes = settings.minimum_minutes, title, body, include_session_name = settings.include_session_name, url = "", language = settings.language }) {
+      if (typeof enabled !== "boolean" || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > MAX_MINUTES
+        || !Number.isSafeInteger(minimum_minutes) || minimum_minutes < 1 || minimum_minutes > MAX_MINUTES
         || typeof title !== "string" || title.length > 160 || typeof body !== "string" || body.length > 500
         || typeof include_session_name !== "boolean" || typeof url !== "string" || !["en", "zh"].includes(language)) throw invalid();
       const prior = settings.ref;
@@ -396,7 +401,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       if (enabled && !replacement && !prior) throw invalid();
       const ref = replacement ? randomBytes(16).toString("hex") : prior;
       if (replacement) await secretStore.set(ref, url.trim());
-      const next = { enabled, minutes, title: title.trim(), body: body.trim(), include_session_name, language, ref,
+      const next = { enabled, minutes, minimum_minutes: minutes || minimum_minutes, title: title.trim(), body: body.trim(), include_session_name, language, ref,
         transport: replacement ? "https" : settings.transport };
       try {
         fs.mkdirSync(folder, { recursive: true, mode: 0o700 });

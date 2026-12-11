@@ -595,7 +595,20 @@
               <p id="bark-sources" class="hint" data-i18n="bark_sources">Supported local clients appear here when settings load.</p>
               <div class="bark-fields">
                 <label for="bark-url" data-i18n="bark_url">Bark URL with key</label><input id="bark-url" name="url" type="password" maxlength="2048" autocomplete="off" spellcheck="false">
-                <label for="bark-minutes" data-i18n="bark_minutes">Minimum duration (minutes)</label><input id="bark-minutes" name="minutes" type="number" min="0" max="10080" step="1" value="30" required>
+              </div>
+              <fieldset class="bark-timing">
+                <legend data-i18n="bark_timing">Notification timing</legend>
+                <div class="bark-timing-group">
+                  <label><input name="timing" type="radio" value="all"><span data-i18n="bark_timing_all">Every completion</span></label>
+                  <label><input name="timing" type="radio" value="threshold" checked><span data-i18n="bark_timing_threshold">Long tasks only</span></label>
+                </div>
+                <div id="bark-minimum" class="bark-minimum">
+                  <label for="bark-minutes" data-i18n="bark_minutes">Minimum task duration</label>
+                  <input id="bark-minutes" name="minutes" type="number" min="1" max="10080" step="1" value="30" required aria-describedby="bark-minutes-unit">
+                  <span id="bark-minutes-unit" data-i18n="bark_minutes_unit">minutes</span>
+                </div>
+              </fieldset>
+              <div class="bark-fields">
                 <label for="bark-title" data-i18n="bark_title">Notification title</label><input id="bark-title" name="title" maxlength="160" data-i18n-placeholder="bark_title_default" placeholder="Automatic">
                 <label for="bark-body" data-i18n="bark_body">Notification description</label><input id="bark-body" name="body" maxlength="500" data-i18n-placeholder="bark_body_default" placeholder="Automatic">
               </div>

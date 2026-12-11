@@ -319,6 +319,65 @@ test("Codex session names are opt-in, matched by ID, and used only in the defaul
   assert.doesNotMatch(JSON.stringify(pushes), /Wrong conversation|Private reply|our-session|missing-session/);
 });
 
+test("Bark preserves older thresholds and remembers the minimum while sending on every completion", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-timing-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  const file = path.join(folder, "bark.json");
+  const legacy = { enabled: true, minutes: 45, title, body, ref: "a".repeat(32), transport: "https" };
+  const pushes = [];
+  let clock = Date.now();
+  const options = { env, home, now: () => clock, scanIntervalMs: 15,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
+  };
+  let bark;
+  t.after(async () => { await bark?.close();await fs.rm(home, { recursive: true, force: true }); });
+  const waitUntil = async predicate => {
+    for (let attempt = 0; !predicate() && attempt < 60; attempt++) await delay(20);
+    assert.equal(predicate(), true);
+  };
+  function timing() {
+    const { minutes, minimum_minutes } = bark.snapshot();
+    return [minutes, minimum_minutes];
+  }
+  async function finish(id, duration_ms) {
+    clock += 100;
+    await fs.writeFile(path.join(sessions, "rollout-" + id + ".jsonl"),
+      line({ type: "session_meta", payload: { id: "session" } })
+      + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
+        payload: { type: "task_complete", turn_id: id, duration_ms, last_agent_message: "Fixture answer" } }));
+  }
+  await fs.writeFile(file, JSON.stringify({ ...legacy, minutes: 0 }));
+  bark = createBarkNotifications(options);
+  assert.deepEqual(timing(), [0, 30]);
+  await bark.close();
+
+  await fs.writeFile(file, JSON.stringify(legacy));
+  bark = createBarkNotifications(options);
+  assert.deepEqual(timing(), [45, 45]);
+  await finish("short", 1);
+  await finish("at-threshold", 45 * 60000);
+  await waitUntil(() => pushes.length >= 1);
+  assert.equal(pushes.length, 1);
+
+  for (const minimum_minutes of [0, 10081, 2.5, "45"]) {
+    await assert.rejects(bark.save({ ...legacy, minutes: 0, minimum_minutes }), /ccdx_bark_invalid/);
+  }
+  await bark.save({ ...legacy, minutes: 0 });
+  await bark.close();
+  bark = createBarkNotifications(options);
+  assert.deepEqual(timing(), [0, 45]);
+  await finish("every-completion", 1);
+  await waitUntil(() => pushes.length >= 2);
+  assert.equal(pushes.length, 2);
+  await bark.save({ ...legacy, minutes: bark.snapshot().minimum_minutes });
+  assert.deepEqual(timing(), [45, 45]);
+});
+
 test("existing HTTP destinations still work and the newest Claude session survives the scan limit", async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-old-address-"));
   const env = { XDG_CONFIG_HOME: path.join(home, "settings") };

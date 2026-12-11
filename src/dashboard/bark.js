@@ -3,11 +3,21 @@
     const form = el("bark-settings");
     if (!form) return null;
     const fieldset = form.querySelector("fieldset"), status = el("bark-status"), fields = form.elements;
-    let dirty = false, saving = false, notice;
+    const minimum = el("bark-minimum");
+    let dirty = false, saving = false, notice, lastMinimum;
     const words = (node, key, prop) => globalThis.ccdxLanguage.set(node, key, {}, prop);
+    function renderTiming() {
+      minimum.hidden = fields.timing.value === "all";
+      fields.minutes.disabled = minimum.hidden;
+      const minutes = fields.minutes.valueAsNumber;
+      if (Number.isInteger(minutes) && minutes >= Number(fields.minutes.min) && minutes <= Number(fields.minutes.max)) lastMinimum = minutes;
+    }
     function sync(data, justSaved = false) {
       if (!data || dirty || saving) return;
-      for (const key of ["minutes", "title", "body"]) fields[key].value = data[key];
+      for (const key of ["title", "body"]) fields[key].value = data[key];
+      fields.minutes.value = data.minimum_minutes ?? (data.minutes || fields.minutes.defaultValue);
+      fields.timing.value = data.minutes === 0 ? "all" : "threshold";
+      renderTiming();
       fields.enabled.checked = data.enabled;
       fields.include_session_name.checked = data.include_session_name === true;
       fields.url.value = "";
@@ -24,14 +34,15 @@
       else { status.removeAttribute("data-i18n");status.textContent = ""; }
       fieldset.disabled = false;
     }
-    form.addEventListener("input", () => { dirty = true;notice = null; });
+    form.addEventListener("input", () => { dirty = true;notice = null;renderTiming(); });
     form.addEventListener("submit", async event => {
       event.preventDefault();
       if (saving) return;
       saving = true;fieldset.disabled = true;
       let data;
       try {
-        data = await api({ action: "bark", enabled: fields.enabled.checked, minutes: fields.minutes.valueAsNumber,
+        data = await api({ action: "bark", enabled: fields.enabled.checked, minutes: fields.timing.value === "all" ? 0 : fields.minutes.valueAsNumber,
+          minimum_minutes: lastMinimum,
           title: fields.title.value, body: fields.body.value, url: fields.url.value,
           include_session_name: fields.include_session_name.checked,
           language: document.documentElement.lang.startsWith("zh") ? "zh" : "en" });

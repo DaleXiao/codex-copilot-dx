@@ -757,9 +757,19 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .bark-session-name { margin-top: 12px; }
 #bark-session-name-hint { margin: 4px 0 0; }
 .bark-fields { display: grid; grid-template-columns: minmax(11rem, max-content) minmax(0, 1fr); align-items: center; gap: 10px 18px; }
-.bark-fields input { box-sizing: border-box; width: 100%; min-width: 0; height: var(--control-height); padding: 7px 9px; font: inherit; color: var(--text); background: var(--page); border: 1px solid var(--border); }
-.bark-fields input[type="number"] { max-width: 8rem; }
-.bark-fields input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bark-fields input, .bark-minimum input { box-sizing: border-box; width: 100%; min-width: 0; height: var(--control-height); padding: 7px 9px; font: inherit; color: var(--text); background: var(--page); border: 1px solid var(--border); }
+.bark-fields input:focus-visible, .bark-minimum input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#bark-settings .bark-timing { margin: 14px 0; }
+.bark-timing legend { padding: 0; margin-bottom: 6px; }
+.bark-timing-group { display: inline-flex; max-width: 100%; border: 1px solid var(--button-border); border-radius: 2px; }
+.bark-timing-group label { position: relative; cursor: pointer; }
+.bark-timing-group label + label { border-inline-start: 1px solid var(--button-border); }
+.bark-timing-group input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+.bark-timing-group span { display: grid; place-items: center; min-height: var(--control-height); padding-inline: 10px; color: var(--accent); }
+.bark-timing-group input:checked + span { background: var(--selected-bg); font-weight: 650; }
+.bark-timing-group input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bark-minimum { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 9px; }
+.bark-minimum input { width: 6rem; }
 #bark-settings .section-actions { margin-top: 16px; }
 @media (max-width: 640px) {
   .bark-fields { display: block; }
@@ -767,7 +777,7 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
   .bark-fields input { display: block; margin-bottom: 12px; }
 }
 @media (pointer: coarse) {
-  .bark-toggle, .bark-fields input { min-height: 44px; }
+  .bark-toggle, .bark-fields input, .bark-minimum input, .bark-timing-group span { min-height: 44px; }
 }
 .preferences-row { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:12px 0; font-size:13px; }
 .preferences-row:last-of-type { padding-bottom:0; }

@@ -2,4 +2,6 @@
 
 - Keep the last usable Copilot model catalog when discovery returns a degraded list. Retry recovery on demand when a managed Codex catalog is empty and show the model-discovery failure in request diagnostics.
 
-Unverified: native Codex App model discovery on Windows hardware.
+- Choose whether Bark notifies on every completed task or only on tasks that meet your saved minimum duration.
+
+Unverified: native Codex App model discovery on Windows hardware and Bark delivery to a physical phone.

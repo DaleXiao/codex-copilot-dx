@@ -344,3 +344,64 @@ test("collectDoctorChecks reports stale image host launcher, stale runtimes, and
   assert.equal(runtimeCheck?.fix, undefined);
   assert.match(runtimeCheck?.message, /older runtime snapshots kept because they lack a lease: 2/);
 });
+
+test("collectDoctorChecks and repairDoctor detect and reclaim CoreML e5rt cache debris", async () => {
+  const { repairDoctor } = await import("../src/doctor-repair.mjs");
+  const home = configuredHome();
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+
+  const checks = await collectDoctorChecks({
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: true,
+    checkRunningAdapterFn: async () => ({
+      ok: true,
+      baseUrl: "http://127.0.0.1:2026",
+      data: { version: "1.6.15", local_privacy: { backend: "CoreML", device: null } },
+    }),
+    inspectCodexClientFn: async () => [],
+    inspectPrivacyE5rtCacheFn: async () => ({
+      applicable: true,
+      exists: true,
+      totalBytes: 2 * 1024 ** 3,
+      deadTmpCount: 12,
+      deadTmpBytes: 1.5 * 1024 ** 3,
+      staleOsBuilds: 1,
+      staleOsBuildBytes: 200 * 1024 ** 2,
+      emptyModelDirs: 2,
+      overBudgetDirs: 0,
+      overBudgetBytes: 0,
+      missingAnalyticsDirs: 1,
+      reclaimableBytes: 1.7 * 1024 ** 3,
+    }),
+  });
+  const cacheWarn = checks.find(check => check.id === "privacy-e5rt-cache");
+  assert.equal(cacheWarn?.kind, "warn");
+  assert.equal(cacheWarn?.fix, "ccdx doctor --fix");
+  assert.match(cacheWarn?.message, /12 orphaned temp bundle/);
+  if (process.arch === "arm64") {
+    const devWarn = checks.find(check => check.id === "privacy-coreml-device");
+    assert.equal(devWarn?.kind, "warn");
+    assert.match(devWarn?.message, /Neural Engine/);
+  }
+
+  let prunedArgs = null;
+  const repairs = await repairDoctor({
+    home,
+    env,
+    host: "127.0.0.1",
+    port: 2026,
+    platform: "darwin",
+    inspectE5rtCache: async () => ({ exists: true, totalBytes: 1024 * 1024 }),
+    pruneE5rtCache: async opts => {
+      prunedArgs = opts;
+      return { removedEntries: 3, removedBytes: 900 * 1024, remainingBytes: 124 * 1024, removedLegacyCacheFiles: 1 };
+    },
+  });
+  const e5Repair = repairs.find(check => check.id === "privacy-e5rt-cache");
+  assert.equal(e5Repair?.kind, "ok");
+  assert.equal(e5Repair?.result, "fixed_verified");
+  assert.equal(prunedArgs?.purgeMissingAnalytics, true);
+  assert.match(e5Repair?.message, /reclaimed/);
+});

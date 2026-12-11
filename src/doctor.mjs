@@ -26,6 +26,7 @@ import { inspectNightlyRuntimes, nightlyRuntimeRoot } from "./nightly-update.mjs
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
+import { formatCacheBytes, inspectPrivacyE5rtCache } from "./privacy-e5rt-cache.mjs";
 export { selectCompatibilityModels, inspectAdapterCompatibility } from "./doctor-compat.mjs";
 
 export { inspectCodexConfig };
@@ -204,6 +205,7 @@ export async function collectDoctorChecks({
   inspectImageHostLauncherFn = inspectImageHostLauncher,
   inspectNightlyRuntimesFn = inspectNightlyRuntimes,
   inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
+  inspectPrivacyE5rtCacheFn = inspectPrivacyE5rtCache,
   providerControlFn,
 } = {}) {
   if (configOnly) return inspectCodexConfig({ home, env, host, port });
@@ -347,6 +349,36 @@ export async function collectDoctorChecks({
         });
       }
     } catch { /* Read-only runtime inspection is best-effort. */ }
+  }
+
+  if (platform === "darwin") {
+    try {
+      const e5 = await inspectPrivacyE5rtCacheFn({ home, env, platform, arch: process.arch });
+      const missingDevice = running?.ok && running.data?.local_privacy?.backend === "CoreML" && !running.data?.local_privacy?.device && process.arch === "arm64";
+      if (e5?.exists && (e5.reclaimableBytes > 0 || e5.deadTmpCount > 0 || e5.staleOsBuilds > 0 || e5.emptyModelDirs > 0 || e5.overBudgetDirs > 0 || (missingDevice && e5.missingAnalyticsDirs > 0))) {
+        const parts = [
+          e5.deadTmpCount > 0 && `${e5.deadTmpCount} orphaned temp bundle(s) (${formatCacheBytes(e5.deadTmpBytes)})`,
+          e5.staleOsBuilds > 0 && `${e5.staleOsBuilds} obsolete macOS build cache(s) (${formatCacheBytes(e5.staleOsBuildBytes)})`,
+          e5.overBudgetDirs > 0 && `${e5.overBudgetDirs} over-budget model dir(s) (${formatCacheBytes(e5.overBudgetBytes)})`,
+          e5.emptyModelDirs > 0 && `${e5.emptyModelDirs} empty cache dir(s)`,
+          missingDevice && e5.missingAnalyticsDirs > 0 && `${e5.missingAnalyticsDirs} incomplete CoreML plan bundle(s)`,
+        ].filter(Boolean).join(", ");
+        checks.push({
+          id: "privacy-e5rt-cache",
+          kind: "warn",
+          message: `Local privacy CoreML cache (${formatCacheBytes(e5.totalBytes)}) has reclaimable debris: ${parts}.`,
+          fix: "ccdx doctor --fix",
+        });
+      }
+      if (missingDevice) {
+        checks.push({
+          id: "privacy-coreml-device",
+          kind: "warn",
+          message: "Local privacy CoreML worker reported no active compute device (Neural Engine acceleration disabled); run ccdx doctor --fix and restart CCDX to rebuild CoreML cache.",
+          fix: "ccdx doctor --fix",
+        });
+      }
+    } catch { /* Read-only e5rt cache inspection is best-effort. */ }
   }
 
   const antigravitySlots = inspectAntigravityCatalogIdentifiersFn({ home, env });

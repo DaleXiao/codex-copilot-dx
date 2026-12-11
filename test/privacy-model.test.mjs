@@ -384,3 +384,101 @@ test("idle snapshot caches filesystem probes within TTL and invalidates on manag
   await model.remove();
   assert.equal(model.snapshot().state, "not_downloaded");
 });
+
+test("macOS arm64 model isolates CFFIXED_USER_HOME, performs one-shot ANE self-heal on missing device, and gracefully closes stdin on stop", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-e5-heal-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const spawnEnvs = [];
+  const pruneCalls = [];
+  let spawns = 0, endedStdin = 0, killed = 0;
+  const model = createPrivacyModel({
+    home,
+    env: {},
+    platform: "darwin",
+    arch: "arm64",
+    shutdownGraceMs: 200,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    pruneE5rtCache: async opts => {
+      pruneCalls.push(opts);
+      if (opts.purgeMissingAnalytics) return { removedMissingAnalytics: 1, removedEntries: 1, removedBytes: 2800 };
+      return { removedMissingAnalytics: 0, removedEntries: 0, removedBytes: 0 };
+    },
+    spawnImpl: (_file, _args, spawnOpts) => {
+      spawns++;
+      spawnEnvs.push(spawnOpts.env);
+      const proc = new EventEmitter();
+      proc.pid = 50000 + spawns;
+      proc.stdout = new PassThrough();
+      proc.stdin = new Writable({
+        write(_bytes, _enc, done) { done(); },
+        final(done) { endedStdin++;setImmediate(() => proc.emit("exit", 0));done(); },
+      });
+      proc.kill = () => { killed++;setImmediate(() => proc.emit("exit", 0)); };
+      // First spawn reports CoreML with empty device -> triggers one-shot self-heal; second recovers Neural Engine.
+      const device = spawns === 1 ? "" : "Neural Engine";
+      setImmediate(() => proc.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device, window_cache: true }) + "\n"));
+      return proc;
+    },
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });
+  await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+
+  await model.load();
+  assert.equal(spawns, 2);
+  assert.equal(spawnEnvs[0].CFFIXED_USER_HOME, home);
+  assert.equal(model.snapshot().backend, "CoreML");
+  assert.equal(model.snapshot().device, "Neural Engine");
+  assert.ok(pruneCalls.some(call => call.purgeMissingAnalytics === true));
+  assert.equal(endedStdin, 1);
+  assert.equal(killed, 0);
+
+  // Graceful stop closes stdin cleanly without immediate kill.
+  model.stop();
+  await new Promise(setImmediate);
+  assert.equal(endedStdin, 2);
+  assert.equal(killed, 0);
+
+  // remove() purges e5rt cache root.
+  await model.remove();
+  assert.ok(pruneCalls.some(call => call.purgeAll === true));
+});
+
+test("macOS arm64 ANE self-heal does not restart when no incomplete CoreML bundles exist", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-e5-noheal-"));
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  let spawns = 0;
+  const model = createPrivacyModel({
+    home,
+    env: {},
+    platform: "darwin",
+    arch: "arm64",
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    pruneE5rtCache: async () => ({ removedMissingAnalytics: 0, removedEntries: 0, removedBytes: 0 }),
+    spawnImpl: () => {
+      spawns++;
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.kill = () => {};
+      setImmediate(() => proc.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device: "" }) + "\n"));
+      return proc;
+    },
+  });
+  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  await fs.mkdir(model.paths.model, { recursive: true });
+  await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, runner);
+  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+
+  await model.load();
+  assert.equal(spawns, 1);
+  assert.equal(model.snapshot().backend, "CoreML");
+  assert.equal(model.snapshot().device, null);
+});

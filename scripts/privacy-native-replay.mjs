@@ -20,7 +20,9 @@ try {
     assert.equal(response.status, 200);const bytes = Buffer.from(await response.arrayBuffer());assert.equal(bytes.length, file.bytes);
     assert.equal(createHash("sha256").update(bytes).digest("hex"), file.sha256);await fs.writeFile(path.join(model, file.name), bytes);
   }
-  const start = performance.now();child = spawn(path.join(directory, name), [model], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const start = performance.now();
+  const childEnv = { ...process.env, HOME: temporary, ...(process.platform === "darwin" ? { CFFIXED_USER_HOME: temporary } : {}) };
+  child = spawn(path.join(directory, name), [model], { env: childEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const read = async () => { const result = await Promise.race([lines.next(), new Promise((_, reject) => { const timer = setTimeout(() => reject(Error("Native component timed out")), 60000);timer.unref(); })]);assert.equal(result.done, false);return JSON.parse(result.value); };
   const ready = await read();assert.equal(ready.ready, true);assert.equal(ready.window_plan, true);results.push({ stage: "load", ms: Math.round(performance.now() - start), backend: ready.backend || "CPU", device: ready.device });
@@ -31,6 +33,9 @@ try {
     if (i === 0) assert.ok(value.found[0]?.some(span => span.label === "common_secret"));
     results.push({ stage: "check", bytes: Buffer.byteLength(texts[i]), ms: Math.round(performance.now() - time), spans: value.found[0]?.length || 0 });
   }
-  child.stdin.end();console.log(JSON.stringify({ platform: process.platform, arch: process.arch, results }));
+  const exited = new Promise(resolve => child.once("exit", resolve));
+  child.stdin.end();
+  await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 3000).unref())]);
+  console.log(JSON.stringify({ platform: process.platform, arch: process.arch, results }));
   await fs.writeFile(path.join(directory, `privacy-native-${process.platform}-${process.arch}.json`), JSON.stringify({ results }, null, 2) + "\n");
-} finally { child?.kill();await fs.rm(temporary, { recursive: true, force: true }); }
+} finally { if (child && child.exitCode === null && child.signalCode === null) child.kill();await fs.rm(temporary, { recursive: true, force: true }); }

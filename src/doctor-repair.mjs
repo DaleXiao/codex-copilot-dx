@@ -12,6 +12,8 @@ import { inspectAntigravityCatalogIdentifiers, pruneAntigravityCatalogIdentifier
 import { inspectGeminiApp } from "./gemini-app.mjs";
 import { inspectImageHostLauncher, prepareImageHostLaunch } from "./codex-image-host-launch.mjs";
 import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
+import { formatCacheBytes, inspectPrivacyE5rtCache, prunePrivacyE5rtCache } from "./privacy-e5rt-cache.mjs";
+import { privacyPaths } from "./privacy-model.mjs";
 
 const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -31,6 +33,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   inspectAntigravityApp = inspectGeminiApp,
   inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
   pruneRuntimes = pruneNightlyRuntimes,
+  inspectE5rtCache = inspectPrivacyE5rtCache, pruneE5rtCache = prunePrivacyE5rtCache,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -128,6 +131,29 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         : `Runtime snapshots: unchanged${kept ? ` (${kept} preserved)` : ""}`,
     };
   });
+  if (platform === "darwin") {
+    await run("privacy-e5rt-cache", async () => {
+      const paths = privacyPaths({ home, env, platform });
+      const before = await inspectE5rtCache({ home, env, platform });
+      if (!before?.exists) {
+        const cleaned = await pruneE5rtCache({ home, env, platform, privacyRoot: paths.root });
+        if (cleaned.removedLegacyCacheFiles > 0) {
+          return { kind: "ok", result: "fixed_verified", message: `Local privacy cache: removed ${cleaned.removedLegacyCacheFiles} obsolete disk cache file(s)` };
+        }
+        return { kind: "info", result: "unchanged", message: "Local privacy CoreML cache: none present" };
+      }
+      const result = await pruneE5rtCache({ home, env, platform, privacyRoot: paths.root, purgeMissingAnalytics: true });
+      const totalRemoved = result.removedEntries + result.removedLegacyCacheFiles;
+      if (totalRemoved === 0) {
+        return { kind: "ok", result: "unchanged", message: `Local privacy CoreML cache unchanged (${formatCacheBytes(before.totalBytes)})` };
+      }
+      return {
+        kind: "ok",
+        result: "fixed_verified",
+        message: `Local privacy CoreML cache: reclaimed ${formatCacheBytes(result.removedBytes)} across ${totalRemoved} item(s) (${formatCacheBytes(result.remainingBytes)} remaining)`,
+      };
+    });
+  }
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };
     const result = await fixPrediction({ host, port, fetchImpl });

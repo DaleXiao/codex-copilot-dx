@@ -23,6 +23,8 @@ function invalid(message, statusCode = 400, code = "ccdx_antigravity_protocol") 
 const upstreamFinishError = () => Object.assign(invalid("Copilot reported an upstream failure while generating the reply.", 502,
   "ccdx_antigravity_upstream_finish_error"), { origin: "upstream_event" });
 
+const videoMimeType = /^video\/[a-z0-9.+-]+$/i;
+
 export function videoAttachmentUnsupportedError(location = "") {
   return Object.assign(
     invalid(
@@ -37,12 +39,14 @@ export function videoAttachmentUnsupportedError(location = "") {
 function unsupportedPart(part, messageIndex, partIndex) {
   const location = "Message " + (messageIndex + 1) + ", part " + (partIndex + 1) + ". ";
   if (object(part)) {
+    const file = part.fileData ?? part.file_data;
+    if (Object.hasOwn(part, "videoMetadata") || Object.hasOwn(part, "video_metadata")
+      || typeof (file?.mimeType ?? file?.mime_type) === "string" && videoMimeType.test(file.mimeType ?? file.mime_type))
+      return videoAttachmentUnsupportedError(location);
     if (Object.hasOwn(part, "fileData") || Object.hasOwn(part, "file_data"))
       return invalid(location + "The Copilot Chat route cannot use a Gemini file reference.", 400, "ccdx_antigravity_file_reference");
     if (Object.hasOwn(part, "partMetadata") || Object.hasOwn(part, "part_metadata"))
       return invalid(location + "The Copilot Chat route cannot represent Gemini part metadata.", 400, "ccdx_antigravity_part_metadata");
-    if (Object.hasOwn(part, "videoMetadata") || Object.hasOwn(part, "video_metadata"))
-      return videoAttachmentUnsupportedError(location);
   }
   return invalid(location + "Unsupported Gemini message part.", 400, "ccdx_antigravity_message_part");
 }
@@ -181,7 +185,7 @@ function inlineImage(part, location = "") {
   if (!object(inline) || typeof (inline.mimeType || inline.mime_type) !== "string" || typeof inline.data !== "string")
     throw invalid("Invalid inline image");
   const mime = inline.mimeType || inline.mime_type;
-  if (/^video\/[a-z0-9.+-]+$/i.test(mime)) throw videoAttachmentUnsupportedError(location);
+  if (videoMimeType.test(mime)) throw videoAttachmentUnsupportedError(location);
   if (!/^image\/[a-z0-9.+-]+$/i.test(mime)) throw invalid("This attachment is not supported by the Copilot Chat route");
   return { mime, data: inline.data };
 }

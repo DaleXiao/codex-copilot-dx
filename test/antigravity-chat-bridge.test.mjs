@@ -596,6 +596,10 @@ test("video attachments fail fast with actionable guidance on Antigravity Copilo
     contents: [{ role: "user", parts: [{ video_metadata: { start_offset: "0s" } }] }],
   }, { model: "gemini-4-carbon", effort: "high" }), true);
 
+  assertVideoUnsupported(() => antigravityToChat({
+    contents: [{ role: "user", parts: [{ file_data: { mime_type: "video/mp4", file_uri: "gs://fixture/video.mp4" } }] }],
+  }, { model: "gemini-4-carbon", effort: "high" }), true);
+
   // OpenAI Chat Gateway video shapes
   for (const part of [
     { type: "video_url", video_url: { url: `data:video/mp4;base64,${secretData}` } },

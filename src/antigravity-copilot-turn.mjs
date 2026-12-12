@@ -50,6 +50,7 @@ import {
 } from "./stream-performance.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
+import { withChatStreamUsage } from "./stream-contract.mjs";
 import { cancelSourceResponse } from "./source-response.mjs";
 import {
   COPILOT_CONTINUATION_CHANNEL,
@@ -517,8 +518,10 @@ export async function executeCopilotGeneration(runtime, turn, {
     routing_reason: bound ? "conversation_model" : target.model === "gemini-4-carbon" && target.effort === "low" ? "background_default" : "background_available",
   });
   const assertPrepareActive = () => abort.signal.throwIfAborted();
-  const reasoningOverheadBytes = computeAntigravityReasoningOverhead(turn.converted.chat, withReasoning);
-  let preparedPayload = await prepareAntigravityChatPayload(turn.converted.chat, {
+  const withStreamUsage = input => input.stream === true ? withChatStreamUsage(input) : input;
+  const payloadInput = withStreamUsage(turn.converted.chat);
+  const reasoningOverheadBytes = computeAntigravityReasoningOverhead(payloadInput, withReasoning);
+  let preparedPayload = await prepareAntigravityChatPayload(payloadInput, {
     ...runtime.antigravityPayloadOptions,
     assertActive: assertPrepareActive,
     signal: abort.signal,
@@ -534,7 +537,7 @@ export async function executeCopilotGeneration(runtime, turn, {
     releaseInput();
   };
   const prepareWirePayload = input => {
-    const wire = withReasoning(input);
+    const wire = withStreamUsage(withReasoning(input));
     let bodyText;
     let bodyBytes;
     if (wire === preparedPayload?.chat && typeof preparedPayload.bodyText === "string") {

@@ -6,4 +6,7 @@
 
 - Show local privacy cache usage and clear this version’s cached results and compiled files while preserving shared caches used by earlier versions.
 
-Unverified: live Copilot Gemini tool calls and native Windows hardware.
+- Optimize large Antigravity Copilot image requests, preserve the active tool turn, and explain which route can accept video attachments.
+- Honor the decoded limit for uncompressed requests when no raw limit is set.
+
+Unverified: live Copilot Gemini tool calls, native Antigravity video playback, and native Windows hardware.

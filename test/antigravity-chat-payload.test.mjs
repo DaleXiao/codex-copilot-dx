@@ -13,6 +13,7 @@ import {
   prepareAntigravityChatPayload,
 } from "../src/antigravity-chat-payload.mjs";
 import { createAntigravityHandler } from "../src/antigravity-handler.mjs";
+import { withChatStreamUsage } from "../src/stream-contract.mjs";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
 import { antigravityCopilotModels } from "../src/antigravity-models.mjs";
 
@@ -150,6 +151,7 @@ test("prepareAntigravityChatPayload enforces the 50-image cap by dropping duplic
       { role: "user", content: [{ type: "image_url", image_url: { url: unique(1) } }] },
       { role: "user", content: [{ type: "image_url", image_url: { url: unique(2) } }] },
       { role: "user", content: [{ type: "image_url", image_url: { url: unique(3) } }] },
+      { role: "assistant", content: "Finished reviewing earlier frames." },
       {
         role: "user",
         content: [
@@ -554,4 +556,58 @@ test("Antigravity Copilot compaction still receives oversized text history while
   assert.equal(res.status, 200, res.text);
   assert.ok(compactionReceived, "compaction service must receive the oversized text history");
   assert.match(compactionReceived.messages[0].content[1].image_url.url, /^data:image\/webp;base64,/);
+});
+
+test("image count overflow rejects before dropping distinct current-turn attachments", async () => {
+  const content = [1, 2].map(i => ({ type: "image_url", image_url: { url: fakeImageDataUrl(`current-${i}`) } }));
+  const chat = { messages: [{ role: "user", content }] };
+  await assert.rejects(
+    prepareAntigravityChatPayload(chat, { maxImages: 1, skipInitialOptimization: true }),
+    { statusCode: 413, code: "ccdx_antigravity_image_count_limit", noRetry: true },
+  );
+  assert.equal(chat.messages[0].content.length, 2);
+});
+
+test("byte limits preserve the whole current turn across serial tool calls", async () => {
+  const currentImage = fakeImageDataUrl("current-attachment", 1600);
+  const chat = { messages: [
+    { role: "user", content: [{ type: "image_url", image_url: { url: currentImage } }] },
+    { role: "assistant", tool_calls: [{ id: "first" }] },
+    { role: "tool", tool_call_id: "first", content: "first current result ".repeat(120) },
+    { role: "assistant", tool_calls: [{ id: "second" }] },
+    { role: "tool", tool_call_id: "second", content: "second current result" },
+  ] };
+  await assert.rejects(
+    prepareAntigravityChatPayload(chat, { maxBytes: 1200, skipInitialOptimization: true }),
+    { statusCode: 413, noRetry: true },
+  );
+  assert.equal(findAntigravityCurrentTurnStart(chat.messages), 0);
+});
+
+test("the byte budget includes the streaming usage option added by transport", async () => {
+  let maxBytes = 2000;
+  const sent = [];
+  const request = {
+    model: alias,
+    stream: true,
+    messages: [{ role: "user", content: "synthetic streaming budget" }],
+  };
+  const gateway = { launch: {}, method: "chat-completions" };
+  const handler = createAntigravityHandler({
+    enabled: () => true,
+    models: () => catalog,
+    antigravityPayloadOptions: { get maxBytes() { return maxBytes; } },
+    client: {
+      async chatCompletions(wire, options) {
+        await options.onUpstreamStart();
+        sent.push({ wire, bytes: Buffer.byteLength(JSON.stringify(withChatStreamUsage(wire))) });
+        return sse();
+      },
+    },
+  });
+  assert.equal((await invoke(handler, request, { gateway }).done).status, 200);
+  maxBytes = sent[0].bytes - 1;
+  const overflow = await invoke(handler, request, { gateway }).done;
+  assert.equal(overflow.status, 413, overflow.text);
+  assert.equal(sent.length, 1);
 });

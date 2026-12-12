@@ -933,15 +933,15 @@ The old external image provider, Qwen-specific generation/editing, `/mcp/image`,
 | `ADAPTER_HOST` | `127.0.0.1` | Adapter host; only loopback hosts are allowed by default |
 | `ADAPTER_PORT` | `2026` | Adapter port |
 | `CCDX_ALLOW_LAN` | unset | Set to `1` to permit a non-loopback host such as `0.0.0.0`; this exposes the Copilot-backed adapter beyond this machine |
-| `CCDX_MAX_BODY_BYTES` | `67108864` | Maximum compressed or raw request-body size |
-| `CCDX_MAX_DECODED_BODY_BYTES` | `134217728` | Maximum decoded request-body size after decompression |
+| `CCDX_MAX_BODY_BYTES` | `67108864` | Maximum compressed request-body size by default. An explicit value also caps uncompressed requests |
+| `CCDX_MAX_DECODED_BODY_BYTES` | `134217728` | Maximum uncompressed or decoded request-body size |
 | `CCDX_MAX_INFLIGHT_BODY_BYTES` | `33554432` | Per-pool byte budget for raw bodies, decoded bodies, and materialized response history; overrides the saved shared request-body setting. A larger item runs exclusively in its pool |
 | `CCDX_MAX_UPSTREAM_CHAT_RESPONSE_BYTES` | `67108864` | Maximum buffered successful Chat Completions response used by the internal Responses compatibility path |
 | `CCDX_MAX_UPSTREAM_RESPONSES_RESPONSE_BYTES` | `268435456` | Maximum buffered successful native Responses or compact response; streaming Responses use bounded backpressure |
 | `CCDX_MAX_QUEUED_REQUESTS` | `16` | Maximum body requests waiting for shared byte admission |
 | `CCDX_REQUEST_QUEUE_TIMEOUT_MS` | `120000` | Maximum wait for request-body admission before returning `503` |
 | `CCDX_REQUEST_BODY_TIMEOUT_MS` | `120000` | Maximum time to receive and decode a request body before returning `408` |
-| `CCDX_MAX_UPSTREAM_BODY_BYTES` | `31457280` | Strict maximum forwarded Responses body size; larger payloads are adapted locally or rejected with `413` |
+| `CCDX_MAX_UPSTREAM_BODY_BYTES` | `31457280` | Strict upper limit for forwarded Responses and Antigravity Copilot Chat generation payloads. Larger payloads are adapted locally or rejected with `413` |
 | `CCDX_MAX_SSE_BUFFER_BYTES` | `8388608` | Maximum buffered bytes for one unterminated upstream SSE line or event |
 | `CCDX_UPSTREAM_TIMEOUT_MS` | `120000` | Per-phase timeout for Responses/Messages preparation and non-streaming upstream requests |
 | `CCDX_ANTIGRAVITY_COPILOT_TIMEOUT_MS` | `unset` | Startup override for Antigravity Copilot generation through response headers. If unset, use the saved value, an explicit `CCDX_UPSTREAM_TIMEOUT_MS`, or 180 seconds. |

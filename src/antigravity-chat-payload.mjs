@@ -98,17 +98,12 @@ function cloneChatForEdit(chat) {
 }
 
 export function findAntigravityCurrentTurnStart(messages) {
-  if (!Array.isArray(messages) || messages.length === 0) return 0;
-  let index = messages.length - 1;
-  const tailRole = messages[index]?.role;
-  if (tailRole === "tool" || tailRole === "user") {
-    while (index > 0 && messages[index - 1]?.role === tailRole) index -= 1;
-    return index;
-  }
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === "user" || messages[i]?.role === "tool") return i;
-  }
-  return messages.length;
+  if (!Array.isArray(messages)) return 0;
+  let index = messages.findLastIndex(message => message?.role === "user");
+  if (index < 0) return 0;
+  // The user prompt and all subsequent tool calls/results form one active turn.
+  while (index > 0 && messages[index - 1]?.role === "user") index -= 1;
+  return index;
 }
 
 function collectChatImages(messages, currentTurnStart, assertActive) {
@@ -178,7 +173,10 @@ function enforceChatImageLimit(messages, currentTurnStart, maxImages, assertActi
     return { total: refs.length, kept: refs.length, omitted: 0, duplicates: 0 };
   }
   const dropped = new Set();
-  const duplicateCandidates = collectDuplicateImageRefIndexes(refs, { assertActive });
+  const duplicateCandidates = collectDuplicateImageRefIndexes(refs, {
+    assertActive,
+    includeRef: ref => ref.historical,
+  });
   let kept = refs.length;
   let duplicates = 0;
   for (const index of duplicateCandidates) {
@@ -190,9 +188,19 @@ function enforceChatImageLimit(messages, currentTurnStart, maxImages, assertActi
   }
   for (let index = 0; index < refs.length && kept > limit; index += 1) {
     if ((index & 63) === 0) assertActive?.();
-    if (dropped.has(index)) continue;
+    if (!refs[index].historical || dropped.has(index)) continue;
     dropped.add(index);
     kept -= 1;
+  }
+  if (kept > limit) {
+    const message = `The current Antigravity turn exceeds the upstream limit of ${limit} images. Remove attachments and try again.`;
+    const code = "ccdx_antigravity_image_count_limit";
+    throw Object.assign(new Error(message), {
+      statusCode: 413,
+      code,
+      noRetry: true,
+      jsonBody: { error: { message, type: "invalid_request_error", code, actual_images: kept, limit_images: limit } },
+    });
   }
   applyChatImageDrops(
     records,

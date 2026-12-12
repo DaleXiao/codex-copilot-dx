@@ -132,11 +132,24 @@ test("distributes assertions when outer properties is empty and intersects compa
   assert.deepEqual(multi.anyOf[0].required, ["name"]);
 });
 
+test("type distribution preserves the intersection of integer and number", () => {
+  for (const [outer, branch, expected] of [
+    [["number", "string"], ["integer", "string"], ["integer", "string"]],
+    [["integer", "string"], ["number", "string"], ["integer", "string"]],
+    ["number", "integer", "integer"],
+  ]) {
+    const input = { type: outer, anyOf: [{ type: branch }] };
+    const actual = normalizeCarbonToolSchema(input);
+    assert.deepEqual(actual, { anyOf: [{ type: expected }] });
+    const before = compile(input), after = compile(actual);
+    for (const value of [7, -1, 2.5, "seven", null, false]) assert.equal(after(value), before(value));
+  }
+});
+
 test("reference siblings and incompatible branch types are left intact", () => {
   for (const input of [
     {type: "object", anyOf: [{$ref: "#/$defs/A"}]},
     {$ref: "#/$defs/A", type: "object", anyOf: [{properties: {x: {type: "string"}}}]},
-    {type: "number", anyOf: [{type: "integer"}]},
     {type: ["object", "null"], properties: {}, required: ["name"], anyOf: [{type: "string"}]},
     {type: ["object", "null"], properties: {}, required: ["name"], anyOf: [{type: "object", properties: {name: {type: "string"}}}, {type: "string"}]},
     {type: "object", anyOf: [true]},

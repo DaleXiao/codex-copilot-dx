@@ -44,7 +44,11 @@ function intersectTypes(outerType, branchType) {
   if (!validType(branchType)) return null;
   const outerList = Array.isArray(outerType) ? outerType : [outerType];
   const branchSet = new Set(Array.isArray(branchType) ? branchType : [branchType]);
-  const intersection = [...new Set(outerList.filter(item => branchSet.has(item)))];
+  // JSON Schema integers also satisfy number.
+  const intersection = [...new Set(outerList.flatMap(item => {
+    if (branchSet.has(item) || (item === "integer" && branchSet.has("number"))) return [item];
+    return item === "number" && branchSet.has("integer") ? ["integer"] : [];
+  }))];
   if (!intersection.length) return null;
   return intersection.length === 1 ? intersection[0] : intersection;
 }
@@ -75,7 +79,7 @@ function distributeAssertions(schema, depth) {
 }
 
 // Operate only on outbound tool parameters, after the Carbon namespace/deferred
-// tool bridge. Canonical request/history objects and non-Carbon routes stay intact.
+// tool bridge when present. Canonical request and history objects stay intact.
 export function normalizeCarbonToolSchemas(body) {
   if (!Array.isArray(body?.tools)) return body;
   const tools = body.tools.map(tool => {

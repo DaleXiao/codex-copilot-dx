@@ -1,8 +1,5 @@
-# CCDX 1.6.16
+# CCDX 1.6.17
 
-- Reduce local redaction startup work on Apple silicon by deferring Core ML warmup until it is needed.
-- Reuse recent rule-based redaction results for short text.
-- Reuse verified Antigravity history digests across turns and record preparation timings for troubleshooting.
-- Allow `ccdx doctor --fix` to reclaim unused pages in older Antigravity continuation databases after CCDX is stopped.
+- Fix tool schema compatibility for GitHub Copilot Gemini models when union branches share required fields or accept overlapping types.
 
-Unverified: native Windows hardware.
+Unverified: live Copilot Gemini tool calls and native Windows hardware.

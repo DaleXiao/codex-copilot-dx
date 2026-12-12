@@ -107,6 +107,11 @@ export function createPrivacyModel(options = {}) {
   const liveChildren = new Set();
   const activeLeases = new Map();
   const lockTimeoutMs = Number.isSafeInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0 ? options.lockTimeoutMs : undefined;
+  const acquireModelLease = signal => acquireSharedPrivacyLease(paths, {
+    signal,
+    ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
+    createBusyError: () => privacyFailure("shared_cache_busy"),
+  });
   function registerLease(lease) {
     if (lease?.id) activeLeases.set(lease.id, lease);
   }
@@ -299,8 +304,12 @@ export function createPrivacyModel(options = {}) {
       if (!background) return set(next);
       if (next.state !== undefined) set({ component_update: next.state, component_update_error: next.error || null });
     };
+    let lease;
     install = (async () => {
       report({ state: "downloading", error: null, downloaded_bytes: 0 });
+      lease = await acquireModelLease(signal);
+      registerLease(lease);
+      if (signal.aborted || stopped) throw privacyFailure("cancelled");
       await adoptLegacyInstallIfNeeded();
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
       if (await verifiedComponent(true)) {
@@ -341,8 +350,18 @@ export function createPrivacyModel(options = {}) {
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
       await pruneSupersededComponents();
       report({ state: background ? "staged" : "installed", error: null });
-    })().catch(error => { if (signal.aborted || stopped) { report({ state: background ? null : "not_downloaded", error: null });throw privacyFailure("cancelled"); }report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });throw privacyFailure("download_unavailable"); })
-      .finally(() => { install = null;downloadAbort = null; });
+    })().catch(error => {
+      if (signal.aborted || stopped) {
+        report({ state: background ? null : "not_downloaded", error: null });
+        throw privacyFailure("cancelled");
+      }
+      report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });
+      if (error.code === "ccdx_privacy_shared_cache_busy") throw error;
+      throw privacyFailure("download_unavailable");
+    }).finally(() => {
+      if (lease) releaseLease(lease);
+      install = null;downloadAbort = null;
+    });
     return install;
   }
   function fail({ record = true } = {}) {
@@ -379,11 +398,7 @@ export function createPrivacyModel(options = {}) {
       rejectLoad = abortLease;
       let lease = null;
       try {
-        lease = await acquireSharedPrivacyLease(paths, {
-          signal: leaseAbort.signal,
-          ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
-          createBusyError: () => privacyFailure("shared_cache_busy"),
-        });
+        lease = await acquireModelLease(leaseAbort.signal);
       } finally {
         if (rejectLoad === abortLease) rejectLoad = undefined;
       }
@@ -562,11 +577,12 @@ export function createPrivacyModel(options = {}) {
     }
   }
   async function stopAndWait({ timeoutMs = 6000 } = {}) {
-    const pendingLoad = ready;
+    const pendingLoad = ready, pendingInstall = install;
     stop();
     if (jobs.size) throw privacyFailure("busy");
     const waiters = [...liveChildren].map(item => item.exited);
     if (pendingLoad) waiters.push(pendingLoad.catch(() => {}));
+    if (pendingInstall) waiters.push(pendingInstall.catch(() => {}));
     if (!waiters.length) return { drained: liveChildren.size === 0 && activeLeases.size === 0 };
     let timer;
     let timedOut = false;
@@ -607,7 +623,6 @@ export function createPrivacyModel(options = {}) {
         throw privacyFailure("shared_cache_busy");
       }
       const stopResult = await stopAndWait();
-      await install?.catch(() => {});
       if (jobs.size || !stopResult.drained) throw privacyFailure("busy");
       await withExclusivePrivacyDirectories(
         paths,

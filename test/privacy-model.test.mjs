@@ -417,3 +417,36 @@ test("model snapshot surfaces bounded device_error from native ready payload and
   assert.equal(f.model.snapshot().device, "Neural Engine");
   assert.equal(f.model.snapshot().device_error, null);
 });
+
+test("removing the shared install waits for another instance's active download", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-download-lease-"));
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
+  const options = { home, env: {}, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }] };
+  const installer = createPrivacyModel({ ...options, fetchImpl: async url => {
+    if (url.endsWith("SHA256SUMS")) {
+      entered.resolve();
+      await resume.promise;
+      return new Response(sha(runner) + "  " + installer.paths.name + "\n");
+    }
+    return new Response(url.endsWith("/model") ? weights : runner);
+  } });
+  const other = createPrivacyModel(options);
+  t.after(async () => {
+    installer.close();other.close();
+    await fs.rm(home, { recursive: true, force: true });
+  });
+
+  const download = installer.download();
+  download.catch(() => {});
+  await entered.promise;
+  try {
+    await assert.rejects(other.remove(), { code: "ccdx_privacy_shared_cache_busy" });
+  } finally {
+    resume.resolve();
+    await download.catch(() => {});
+  }
+  assert.equal(await installer.installed(), true);
+  await other.remove();
+  assert.equal(await installer.installed(), false);
+});

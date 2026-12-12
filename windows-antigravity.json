@@ -3,6 +3,19 @@
   "releases": [
     {
       "arm64": [
+        "638a5321c462194facd230b66222d5ac688e641f821b1aa3faf76f5464ca598c",
+        "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+        "e085df637f406fe0c30182abda092be5bd073d4b3ccaf766f8882d449cdd1935"
+      ],
+      "version": "2.40.0",
+      "x64": [
+        "9e84b585134a02748a98de45fc8218fb995abc6bd15a48bb3ed667565d05306f",
+        "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+        "9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489"
+      ]
+    },
+    {
+      "arm64": [
         "bad2e7c994179acaa26ed14be04f2344f800b70bb21b7955032ff52591a933ac",
         "5648860bfb7c4ed5fca02c94a1f5bc3b373efd906c9b91f11eeab5b605610677",
         "c1f5199b0c2c0260ad9ea231be51f20d6f050344c60c07a6331ba892abb251b3"

@@ -12,7 +12,7 @@ import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { privacyLockDomains, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
+import { measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
@@ -1041,4 +1041,75 @@ test("two instances using custom mock models enforce shared lease exclusivity du
   const cleared = await privacyB.action({ action: "clear_cache", revision: privacyB.snapshot().revision });
   assert.equal(cleared.cache.coreml_bytes, 0);
   assert.equal(fs.existsSync(paths.coremlCache), false);
+});
+
+test("privacy disk cache measurement deduplicates hardlinked CoreML weight files without undercounting separate files or domains", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-hardlink-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = { XDG_CACHE_HOME: path.join(home, "cache"), XDG_CONFIG_HOME: path.join(home, "config") };
+  const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
+
+  // Simulate CoreML compiling 5 length-bucket .mlmodelc bundles that hardlink one shared weight.bin.
+  const firstWeight = path.join(paths.coremlCache, "bucket-0.mlmodelc", "weights", "weight.bin");
+  writeFileSized(firstWeight, Buffer.alloc(10_000, 0x41));
+  writeFileSized(path.join(paths.coremlCache, "bucket-0.mlmodelc", "model.mil"), Buffer.alloc(200, 0x42));
+  for (let i = 1; i < 5; i += 1) {
+    const targetWeight = path.join(paths.coremlCache, `bucket-${i}.mlmodelc`, "weights", "weight.bin");
+    fs.mkdirSync(path.dirname(targetWeight), { recursive: true });
+    fs.linkSync(firstWeight, targetWeight);
+    writeFileSized(path.join(paths.coremlCache, `bucket-${i}.mlmodelc`, "model.mil"), Buffer.alloc(200, 0x42));
+  }
+
+  // Simulate E5RT storing separate non-hardlinked bundles plus one cross-directory hardlink to coreml.
+  writeFileSized(path.join(paths.e5rtCache, "bundle-a", "weights.bin"), Buffer.alloc(4_000, 0x43));
+  writeFileSized(path.join(paths.e5rtCache, "bundle-b", "weights.bin"), Buffer.alloc(4_000, 0x44));
+  const sharedInE5rt = path.join(paths.e5rtCache, "bundle-shared", "weights.bin");
+  fs.mkdirSync(path.dirname(sharedInE5rt), { recursive: true });
+  fs.linkSync(firstWeight, sharedInE5rt);
+
+  // Legacy CoreML cache also hardlinks multiple buckets, and even if hardlinked to managed,
+  // legacy accounting stays independent because clearing managed cache does not free legacy links.
+  const legacyFirst = path.join(paths.legacyCoremlCache, "legacy-0.mlmodelc", "weights", "weight.bin");
+  fs.mkdirSync(path.dirname(legacyFirst), { recursive: true });
+  fs.linkSync(firstWeight, legacyFirst);
+  const legacySecond = path.join(paths.legacyCoremlCache, "legacy-1.mlmodelc", "weights", "weight.bin");
+  fs.mkdirSync(path.dirname(legacySecond), { recursive: true });
+  fs.linkSync(legacyFirst, legacySecond);
+
+  // Single directory helper counts the 5 hardlinked 10_000-byte weights once + 5 * 200 = 11_000.
+  assert.equal(measureCacheDirectoryBytes(paths.coremlCache, paths.model), 11_000);
+
+  // Probe deduplicates within managed (coreml + e5rt) and independently within legacy.
+  const probed = probePrivacyDiskCacheBytes({ paths });
+  assert.equal(probed.coreml_bytes, 11_000);
+  assert.equal(probed.e5rt_bytes, 8_000);
+  assert.equal(probed.disk_bytes, 19_000);
+  assert.equal(probed.legacy_coreml_bytes, 10_000);
+  assert.equal(probed.legacy_shared_bytes, 10_000);
+
+  // Verify end-to-end snapshot reports deduplicated numbers.
+  const privacy = createLocalPrivacy({
+    home,
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    model: {
+      snapshot: () => ({ state: "installed", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => texts.map(() => []),
+      stop: () => {},
+      stopAndWait: async () => ({ drained: true }),
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    },
+  });
+  t.after(() => privacy.close());
+  const snap = privacy.snapshot().cache;
+  assert.equal(snap.coreml_bytes, 11_000);
+  assert.equal(snap.e5rt_bytes, 8_000);
+  assert.equal(snap.disk_bytes, 19_000);
+  assert.equal(snap.legacy_shared_bytes, 10_000);
 });

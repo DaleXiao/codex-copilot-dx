@@ -35,25 +35,42 @@ export function normalizeCarbonToolSchema(schema, depth = 0) {
   return distributeAssertions(result, depth);
 }
 
+const validType = value => value === undefined || typeof value === "string"
+  || Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string");
+
+function intersectTypes(outerType, branchType) {
+  if (outerType === undefined) return branchType;
+  if (branchType === undefined) return outerType;
+  if (!validType(branchType)) return null;
+  const outerList = Array.isArray(outerType) ? outerType : [outerType];
+  const branchSet = new Set(Array.isArray(branchType) ? branchType : [branchType]);
+  const intersection = [...new Set(outerList.filter(item => branchSet.has(item)))];
+  if (!intersection.length) return null;
+  return intersection.length === 1 ? intersection[0] : intersection;
+}
+
 function distributeAssertions(schema, depth) {
   if (depth > 128) return schema;
   let result = schema;
   const { anyOf, type, required } = result;
-  const validType = type === undefined || typeof type === "string"
-    || Array.isArray(type) && type.length > 0 && type.every(item => typeof item === "string");
-  if (!Array.isArray(anyOf) || !anyOf.length || result.properties !== undefined
-    || type === undefined && required === undefined || !validType || !requiredList(required)
+  const hasEmptyProperties = object(result.properties) && Object.keys(result.properties).length === 0;
+  if (!Array.isArray(anyOf) || !anyOf.length || (result.properties !== undefined && !hasEmptyProperties)
+    || type === undefined && required === undefined || !validType(type) || !requiredList(required)
     || references.some(key => Object.hasOwn(result, key))
     || !anyOf.every(branch => object(branch) && !references.some(key => Object.hasOwn(branch, key))
-      && (type === undefined || branch.type === undefined || JSON.stringify(type) === JSON.stringify(branch.type))
+      && (type === undefined || intersectTypes(type, branch.type) !== null)
       && requiredList(branch.required))) return result;
 
-  result = { ...result, anyOf: anyOf.map(branch => distributeAssertions({ ...branch,
-    ...(type === undefined ? {} : { type }),
-    ...(required === undefined ? {} : { required: [...new Set([...(branch.required || []), ...required])] }),
-  }, depth + 1))};
+  result = { ...result, anyOf: anyOf.map(branch => {
+    const mergedType = intersectTypes(type, branch.type);
+    return distributeAssertions({ ...branch,
+      ...(mergedType === undefined ? {} : { type: mergedType }),
+      ...(required === undefined ? {} : { required: [...new Set([...(branch.required || []), ...required])] }),
+    }, depth + 1);
+  }) };
   delete result.type;
   delete result.required;
+  if (hasEmptyProperties) delete result.properties;
   return result;
 }
 

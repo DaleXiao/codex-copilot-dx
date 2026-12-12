@@ -364,8 +364,16 @@ export function isSafeCacheDirectory(dirPath, parentDir) {
   }
 }
 
-export function measureCacheDirectoryBytes(dirPath, parentDir, { maxDepth = DEFAULT_MAX_DEPTH, maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
+function hardlinkKey(stat) {
+  if (!stat || typeof stat.nlink !== "bigint" || stat.nlink <= 1n) return null;
+  if (typeof stat.ino !== "bigint" || stat.ino <= 0n) return null;
+  const dev = typeof stat.dev === "bigint" ? stat.dev : 0n;
+  return `${dev}:${stat.ino}`;
+}
+
+export function measureCacheDirectoryBytes(dirPath, parentDir, { maxDepth = DEFAULT_MAX_DEPTH, maxEntries = DEFAULT_MAX_ENTRIES, seenInodes } = {}) {
   if (!isSafeCacheDirectory(dirPath, parentDir)) return 0;
+  const seen = seenInodes instanceof Set ? seenInodes : new Set();
   const stack = [{ dir: dirPath, depth: 0 }];
   let total = 0;
   let visited = 0;
@@ -383,8 +391,15 @@ export function measureCacheDirectoryBytes(dirPath, parentDir, { maxDepth = DEFA
       const childPath = path.join(dir, entry.name);
       if (entry.isFile()) {
         try {
-          const stat = fs.lstatSync(childPath);
-          if (!stat.isSymbolicLink() && stat.isFile()) total += stat.size;
+          const stat = fs.lstatSync(childPath, { bigint: true });
+          if (!stat.isSymbolicLink() && stat.isFile()) {
+            const key = hardlinkKey(stat);
+            if (key) {
+              if (seen.has(key)) continue;
+              seen.add(key);
+            }
+            total += Number(stat.size);
+          }
         } catch {}
       } else if (entry.isDirectory() && depth < maxDepth) {
         try {
@@ -471,17 +486,19 @@ export function hasLegacyPrivacyInstall(paths) {
 
 export function probePrivacyDiskCacheBytes({ encryptedCachePath, paths } = {}) {
   const encrypted_disk_bytes = measureRegularFileBytes(encryptedCachePath);
+  const managedSeen = new Set();
   const coreml_bytes = paths?.coremlCache && paths?.model && !isProtectedLegacyTarget(paths.coremlCache, paths)
-    ? measureCacheDirectoryBytes(paths.coremlCache, paths.model)
+    ? measureCacheDirectoryBytes(paths.coremlCache, paths.model, { seenInodes: managedSeen })
     : 0;
   const e5rt_bytes = paths?.e5rtCache && !isProtectedLegacyTarget(paths.e5rtCache, paths)
-    ? measureCacheDirectoryBytes(paths.e5rtCache, path.dirname(paths.e5rtCache))
+    ? measureCacheDirectoryBytes(paths.e5rtCache, path.dirname(paths.e5rtCache), { seenInodes: managedSeen })
     : 0;
+  const legacySeen = new Set();
   const legacy_coreml_bytes = paths?.legacyCoremlCache && paths?.legacyModel
-    ? measureCacheDirectoryBytes(paths.legacyCoremlCache, paths.legacyModel)
+    ? measureCacheDirectoryBytes(paths.legacyCoremlCache, paths.legacyModel, { seenInodes: legacySeen })
     : 0;
   const legacy_e5rt_bytes = paths?.legacyE5rtCache
-    ? measureCacheDirectoryBytes(paths.legacyE5rtCache, path.dirname(paths.legacyE5rtCache))
+    ? measureCacheDirectoryBytes(paths.legacyE5rtCache, path.dirname(paths.legacyE5rtCache), { seenInodes: legacySeen })
     : 0;
   const legacy_shared_bytes = legacy_coreml_bytes + legacy_e5rt_bytes;
   const legacy_install_present = hasLegacyPrivacyInstall(paths);

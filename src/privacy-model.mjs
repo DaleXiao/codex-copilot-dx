@@ -7,6 +7,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createNpmReleaseFetch, releaseBytes, releaseChecksum, RELEASE_BASE, stableVersion } from "./release-install.mjs";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
+import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasForeignActivePrivacyLease, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
 export const PRIVACY_COMPONENT_RELEASE = "1.6.16";
@@ -22,12 +23,13 @@ export function privacyFailure(code, phase = "check", extra = {}) {
     : phase === "waiting" ? "Local privacy detection is still running. Nothing was sent; retry shortly to reuse its results."
     : phase === "held_back" ? "Local privacy detector is cooling down after recent failures. Nothing was sent; retry shortly or check Settings."
     : code === "busy" ? "Local privacy detection is busy. Nothing was sent; retry shortly."
+    : code === "shared_cache_busy" ? "Another CCDX instance is using the local privacy cache. Close other instances and try again."
     : code === "engine_invalid" ? "The local privacy detector returned an invalid result. Nothing was sent; retry or check Settings."
     : code === "check_timeout" ? "The local privacy detector reached its processing deadline. Nothing was sent; check Settings."
     : "Local privacy check could not finish. Nothing was sent; review Settings.";
   const retryAfter = Number.isInteger(extra.retryAfter) && extra.retryAfter > 0
     ? extra.retryAfter
-    : (phase === "waiting" || code === "busy" ? 5 : undefined);
+    : (phase === "waiting" || code === "busy" || code === "shared_cache_busy" ? 5 : undefined);
   return Object.assign(new Error(message), { code: `ccdx_privacy_${code}`, statusCode: 503, origin: "privacy",
     ...(retryAfter !== undefined ? { retryAfter } : {}),
     jsonBody: { error: { type: "api_error", code: `ccdx_privacy_${code}`, message } } });
@@ -48,12 +50,29 @@ async function digestFile(filePath) {
     await handle.close().catch(() => {});
   }
 }
-export function privacyPaths({ home = os.homedir(), env = process.env, platform = process.platform, arch = process.arch } = {}) {
-  const root = path.join(env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache")), "codex-copilot-dx", "privacy");
+export function privacyPaths(options = {}) {
+  const { home = os.homedir(), env = process.env, platform = process.platform, arch = process.arch } = options;
+  const cacheBase = env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache"));
+  const legacyRoot = path.join(cacheBase, "codex-copilot-dx", "privacy");
+  const root = path.join(cacheBase, "codex-copilot-dx", "privacy-v2");
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
   const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
-  return { root, components, release, model: path.join(root, PRIVACY_MODEL_REVISION), name, runner: path.join(component, name), receipt: path.join(component, name + ".json"), legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json") };
+  const model = path.join(root, PRIVACY_MODEL_REVISION);
+  const legacyComponents = path.join(legacyRoot, "components");
+  const legacyModel = path.join(legacyRoot, PRIVACY_MODEL_REVISION);
+  const darwinHome = (options.env ? env.CFFIXED_USER_HOME : (options.home ? undefined : env.CFFIXED_USER_HOME)) || home;
+  const coremlCache = platform === "darwin" ? path.join(model, "coreml") : null;
+  const e5rtHome = platform === "darwin" ? path.join(root, "e5rt-home") : null;
+  const e5rtCache = platform === "darwin" ? path.join(e5rtHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
+  const legacyCoremlCache = platform === "darwin" ? path.join(legacyModel, "coreml") : null;
+  const legacyE5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
+  return {
+    root, components, release, model, coremlCache, e5rtHome, e5rtCache,
+    legacyRoot, legacyComponents, legacyModel, legacyCoremlCache, legacyE5rtCache,
+    name, runner: path.join(component, name), receipt: path.join(component, name + ".json"),
+    legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json"),
+  };
 }
 async function downloader(env) {
   const names = [env.npm_execpath];
@@ -85,6 +104,42 @@ export function createPrivacyModel(options = {}) {
   let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity;
   let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, device_error: null, error: null };
   const jobs = new Map();
+  const liveChildren = new Set();
+  const activeLeases = new Map();
+  const lockTimeoutMs = Number.isSafeInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0 ? options.lockTimeoutMs : undefined;
+  function registerLease(lease) {
+    if (lease?.id) activeLeases.set(lease.id, lease);
+  }
+  function releaseLease(lease) {
+    if (!lease) return;
+    if (lease.id) activeLeases.delete(lease.id);
+    lease.release();
+  }
+  function trackChildExit(proc, lease = null) {
+    if (!proc || typeof proc.once !== "function") {
+      releaseLease(lease);
+      return;
+    }
+    if ((proc.exitCode !== null && proc.exitCode !== undefined) || (proc.signalCode !== null && proc.signalCode !== undefined)) {
+      releaseLease(lease);
+      return;
+    }
+    const entry = { proc, lease, exited: null };
+    entry.exited = new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        liveChildren.delete(entry);
+        releaseLease(lease);
+        resolve();
+      };
+      proc.once("exit", finish);
+      proc.once("close", finish);
+      proc.once("error", finish);
+    });
+    liveChildren.add(entry);
+  }
   const set = next => { installProbeAt = -Infinity;state = { ...state, ...next };changed(); };
   const resetBackoff = () => { consecutiveFailures = 0;retryAt = 0; };
   const recordFailure = () => {
@@ -126,15 +181,107 @@ export function createPrivacyModel(options = {}) {
       await fs.rm(path.join(paths.components, version), { recursive: true, force: true }).catch(() => {});
     }
   }
+  async function copyOrLinkRegularFile(src, dest, { mode, allowLink = true, requireExec = false } = {}) {
+    const stat = await fs.lstat(src);
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+    const tmp = `${dest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    const canLink = allowLink && (!requireExec || process.platform === "win32" || (stat.mode & 0o100) !== 0);
+    try {
+      let linked = false;
+      if (canLink) {
+        try {
+          await fs.link(src, tmp);
+          linked = true;
+        } catch {}
+      }
+      if (!linked) {
+        await fs.copyFile(src, tmp, fsSync.constants.COPYFILE_EXCL);
+        if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
+      }
+      await fs.rename(tmp, dest);
+      return true;
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+  async function verifyRunnerFiles(runner, receiptFile, release) {
+    const runnerStat = await fs.lstat(runner);
+    if (runnerStat.isSymbolicLink() || !runnerStat.isFile() || runnerStat.size <= 0 || runnerStat.size > 16 * 1024 * 1024) return false;
+    const receiptStat = await fs.lstat(receiptFile);
+    if (receiptStat.isSymbolicLink() || !receiptStat.isFile() || receiptStat.size <= 0 || receiptStat.size > 65536) return false;
+    const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
+    if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || await digestFile(runner) !== receipt.sha256) return false;
+    const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
+    if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) return false;
+    return true;
+  }
+  function legacyInstallCandidates() {
+    if (!paths.legacyRoot || path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return [];
+    const result = [
+      [path.join(paths.legacyComponents, paths.release, paths.name), path.join(paths.legacyComponents, paths.release, paths.name + ".json"), paths.release, paths.runner, paths.receipt],
+    ];
+    try {
+      const versions = fsSync.readdirSync(paths.legacyComponents, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && !entry.isSymbolicLink()
+          && stableVersion(entry.name) === entry.name && compareVersions(entry.name, paths.release) < 0)
+        .map(entry => entry.name)
+        .sort((a, b) => compareVersions(b, a))
+        .slice(0, 16);
+      for (const version of versions) {
+        const srcRunner = path.join(paths.legacyComponents, version, paths.name);
+        const destRunner = path.join(paths.components, version, paths.name);
+        result.push([srcRunner, srcRunner + ".json", version, destRunner, destRunner + ".json"]);
+      }
+    } catch {}
+    const legacySrc = path.join(paths.legacyRoot, paths.name);
+    result.push([legacySrc, legacySrc + ".json", "1.3.6", paths.legacyRunner, paths.legacyReceipt]);
+    return result;
+  }
+  async function adoptLegacyInstallIfNeeded() {
+    if (!paths.legacyRoot || path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return false;
+    try {
+      const legacyStat = await fs.lstat(paths.legacyRoot);
+      if (legacyStat.isSymbolicLink() || !legacyStat.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    let adopted = false;
+    for (const file of modelFiles) {
+      const dest = path.join(paths.model, file.name);
+      try {
+        if (await digestFile(dest) === file.sha256) continue;
+      } catch {}
+      const src = path.join(paths.legacyModel, file.name);
+      try {
+        const stat = await fs.lstat(src);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== file.bytes) continue;
+        if (await digestFile(src) !== file.sha256) continue;
+        if (await copyOrLinkRegularFile(src, dest, { mode: 0o600, allowLink: true })) adopted = true;
+      } catch {}
+    }
+    for (const [srcRunner, srcReceipt, release, destRunner, destReceipt] of legacyInstallCandidates()) {
+      try {
+        if (await verifyRunnerFiles(destRunner, destReceipt, release)) break;
+      } catch {}
+      try {
+        if (!await verifyRunnerFiles(srcRunner, srcReceipt, release)) continue;
+        await copyOrLinkRegularFile(srcRunner, destRunner, { mode: 0o700, allowLink: true, requireExec: true });
+        await copyOrLinkRegularFile(srcReceipt, destReceipt, { mode: 0o600, allowLink: false });
+        adopted = true;
+        break;
+      } catch {}
+    }
+    if (adopted) installProbeAt = -Infinity;
+    return adopted;
+  }
   async function verifiedComponent(current = false) {
     try {
       for (const file of modelFiles) if (await digestFile(path.join(paths.model, file.name)) !== file.sha256) return false;
       for (const [runner, receiptFile, release] of candidates(current)) {
         try {
-          const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
-          if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || await digestFile(runner) !== receipt.sha256) continue;
-          const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
-          if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) continue;
+          if (!await verifyRunnerFiles(runner, receiptFile, release)) continue;
           return { runner, release };
         } catch { /* Missing targets never hide a verified ABI-compatible legacy component. */ }
       }
@@ -154,6 +301,13 @@ export function createPrivacyModel(options = {}) {
     };
     install = (async () => {
       report({ state: "downloading", error: null, downloaded_bytes: 0 });
+      await adoptLegacyInstallIfNeeded();
+      if (signal.aborted || stopped) throw privacyFailure("cancelled");
+      if (await verifiedComponent(true)) {
+        await pruneSupersededComponents();
+        report({ state: background ? "staged" : "installed", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES });
+        return;
+      }
       const fetchImpl = options.fetchImpl || await downloader(env);
       await fs.mkdir(paths.model, { recursive: true, mode: 0o700 });
       await fs.mkdir(path.dirname(paths.runner), { recursive: true, mode: 0o700 });
@@ -204,7 +358,7 @@ export function createPrivacyModel(options = {}) {
     }
     jobs.clear();
     if (failedUnexpectedly) recordFailure();
-    set({ state: stopped ? "installed" : "error", device_error: null, error: stopped ? null : "ccdx_privacy_engine_unavailable" });
+    set({ state: stopped ? "installed" : "error", device_error: null, error: stopped ? null : "ccdx_privacy_engine_unavailable", window_cache_entries: null, window_cache_bytes: null });
   }
   function load({ bypassBackoff = true } = {}) {
     if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
@@ -217,77 +371,117 @@ export function createPrivacyModel(options = {}) {
     }
     const generation = ++loadGeneration;
     const pending = (async () => {
-      const component = await verifiedComponent();
-      if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
-      if (!component) {
-        set({ state: "not_downloaded" });
-        throw privacyFailure("not_downloaded");
-      }
-      activeRunner = component.runner;componentRelease = component.release;
-      set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
-        ...(componentRelease === paths.release ? { component_update: null, component_update_error: null } : {}) });
-      return new Promise((resolve, rejectPromise) => {
-      let timer;
-      const reject = error => {
-        clearTimeout(timer);
-        if (rejectLoad === reject) rejectLoad = undefined;
-        rejectPromise(error);
+      const leaseAbort = new AbortController();
+      const abortLease = error => {
+        if (rejectLoad === abortLease) rejectLoad = undefined;
+        leaseAbort.abort(error);
       };
-      if (stopped || generation !== loadGeneration) { reject(privacyFailure("cancelled"));return; }
-      const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
-      let current;
-      try { current = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
-      catch { if (generation === loadGeneration) fail();reject(privacyFailure("engine_unavailable"));return; }
-      if (stopped || generation !== loadGeneration) { current.kill();reject(privacyFailure("cancelled"));return; }
-      child = current;
-      rejectLoad = reject;
-      timer = setTimeout(() => {
-        reject(privacyFailure("load_timeout"));
-        if (current === child) fail();
-      }, 60000);
-      current.stdout.on("data", bytes => {
-        if (current !== child || generation !== loadGeneration) return;
-        line += bytes.toString("utf8");if (Buffer.byteLength(line) > 8 * 1024 * 1024) { fail();return; }
-        let end;
-        while ((end = line.indexOf("\n")) >= 0) {
-          const part = line.slice(0, end);line = line.slice(end + 1);
-          try {
-            const value = JSON.parse(part);
-            if (value.ready === true) {
-              clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();
-              const deviceError = typeof value.device_error === "string"
-                ? boundedDiagnosticText(value.device_error.split(paths.root).join("[privacy cache]"), { maxChars: 240, fallback: "" }) || null
-                : null;
-              set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, device_error: deviceError, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
-              resolve();
-              if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }
-            }
-            else if (jobs.has(value.id)) {
-              const job = jobs.get(value.id);
-              if (value.phase === "plan") {
-                if (!state.window_plan || !Number.isSafeInteger(value.text_index) || value.text_index < 0 || value.text_index >= job.texts
-                  || !Number.isSafeInteger(value.pending_windows) || value.pending_windows < 0 || !Number.isSafeInteger(value.total_windows)
-                  || value.total_windows < value.pending_windows) throw privacyFailure("engine_invalid");
-                try { job.onPlan?.({ text_index: value.text_index, pending_windows: value.pending_windows, total_windows: value.total_windows }); } catch { /* Planning observations do not own native completion. */ }
-                continue;
-              }
-              jobs.delete(value.id);clearTimeout(job.timer);clearTimeout(job.graceTimer);
-              if (value.window_work && typeof value.window_work === "object") {
-                const work = Object.fromEntries(["evaluated", "hits", "shared", "total", "cpu_batch_groups", "cpu_batch_windows"].filter(key => Number.isSafeInteger(value.window_work[key]) && value.window_work[key] >= 0).map(key => [key, value.window_work[key]]));
-                set({ last_window_work: work, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null,
-                  window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
-                job.onWindowWork?.(work);
-              }
-              if (value.error || value.complete === false) job.reject(privacyFailure(value.error === "cancelled" ? "cancelled" : "engine_invalid"));
-              else job.resolve(value.found);
-              changed();if (stopped && !jobs.size) stop();
-            }
-          } catch { clearTimeout(timer);reject(privacyFailure("engine_invalid"));if (current === child) fail();return; }
+      rejectLoad = abortLease;
+      let lease = null;
+      try {
+        lease = await acquireSharedPrivacyLease(paths, {
+          signal: leaseAbort.signal,
+          ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
+          createBusyError: () => privacyFailure("shared_cache_busy"),
+        });
+      } finally {
+        if (rejectLoad === abortLease) rejectLoad = undefined;
+      }
+      registerLease(lease);
+      let leaseOwnedByChild = false;
+      try {
+        if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        let component = await verifiedComponent();
+        if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        if (!component) {
+          await adoptLegacyInstallIfNeeded();
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+          component = await verifiedComponent();
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
         }
-      });
-      const ended = () => { clearTimeout(timer);reject(privacyFailure(stopped || generation !== loadGeneration ? "cancelled" : "engine_unavailable"));if (current === child) fail(); };
-      current.on("error", ended);current.on("exit", ended);current.stdin.on("error", ended);
-      });
+        if (!component) {
+          set({ state: "not_downloaded" });
+          throw privacyFailure("not_downloaded");
+        }
+        if (paths.e5rtHome) {
+          await fs.mkdir(path.join(paths.e5rtHome, "Library", "Caches"), { recursive: true, mode: 0o700 });
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        }
+        activeRunner = component.runner;componentRelease = component.release;
+        set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
+          ...(componentRelease === paths.release ? { component_update: null, component_update_error: null } : {}) });
+        return await new Promise((resolve, rejectPromise) => {
+        let timer;
+        const reject = error => {
+          clearTimeout(timer);
+          if (rejectLoad === reject) rejectLoad = undefined;
+          rejectPromise(error);
+        };
+        if (stopped || generation !== loadGeneration) { reject(privacyFailure("cancelled"));return; }
+        const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
+        if (paths.e5rtHome) {
+          workerEnv.HOME = paths.e5rtHome;
+          workerEnv.CFFIXED_USER_HOME = paths.e5rtHome;
+        }
+        let current;
+        try { current = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
+        catch { if (generation === loadGeneration) fail();reject(privacyFailure("engine_unavailable"));return; }
+        if (Number.isSafeInteger(current.pid) && current.pid > 0) lease.updateWorkerPid(current.pid);
+        leaseOwnedByChild = true;
+        trackChildExit(current, lease);
+        if (stopped || generation !== loadGeneration) { current.kill();reject(privacyFailure("cancelled"));return; }
+        child = current;
+        rejectLoad = reject;
+        timer = setTimeout(() => {
+          reject(privacyFailure("load_timeout"));
+          if (current === child) fail();
+        }, 60000);
+        current.stdout.on("data", bytes => {
+          if (current !== child || generation !== loadGeneration) return;
+          line += bytes.toString("utf8");if (Buffer.byteLength(line) > 8 * 1024 * 1024) { fail();return; }
+          let end;
+          while ((end = line.indexOf("\n")) >= 0) {
+            const part = line.slice(0, end);line = line.slice(end + 1);
+            try {
+              const value = JSON.parse(part);
+              if (value.ready === true) {
+                clearTimeout(timer);if (rejectLoad === reject) rejectLoad = undefined;resetBackoff();
+                const deviceError = typeof value.device_error === "string"
+                  ? boundedDiagnosticText(value.device_error.split(paths.root).join("[privacy cache]"), { maxChars: 240, fallback: "" }) || null
+                  : null;
+                set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, device_error: deviceError, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
+                resolve();
+                if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }
+              }
+              else if (jobs.has(value.id)) {
+                const job = jobs.get(value.id);
+                if (value.phase === "plan") {
+                  if (!state.window_plan || !Number.isSafeInteger(value.text_index) || value.text_index < 0 || value.text_index >= job.texts
+                    || !Number.isSafeInteger(value.pending_windows) || value.pending_windows < 0 || !Number.isSafeInteger(value.total_windows)
+                    || value.total_windows < value.pending_windows) throw privacyFailure("engine_invalid");
+                  try { job.onPlan?.({ text_index: value.text_index, pending_windows: value.pending_windows, total_windows: value.total_windows }); } catch { /* Planning observations do not own native completion. */ }
+                  continue;
+                }
+                jobs.delete(value.id);clearTimeout(job.timer);clearTimeout(job.graceTimer);
+                if (value.window_work && typeof value.window_work === "object") {
+                  const work = Object.fromEntries(["evaluated", "hits", "shared", "total", "cpu_batch_groups", "cpu_batch_windows"].filter(key => Number.isSafeInteger(value.window_work[key]) && value.window_work[key] >= 0).map(key => [key, value.window_work[key]]));
+                  set({ last_window_work: work, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null,
+                    window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
+                  job.onWindowWork?.(work);
+                }
+                if (value.error || value.complete === false) job.reject(privacyFailure(value.error === "cancelled" ? "cancelled" : "engine_invalid"));
+                else job.resolve(value.found);
+                changed();if (stopped && !jobs.size) stop();
+              }
+            } catch { clearTimeout(timer);reject(privacyFailure("engine_invalid"));if (current === child) fail();return; }
+          }
+        });
+        const ended = () => { clearTimeout(timer);reject(privacyFailure(stopped || generation !== loadGeneration ? "cancelled" : "engine_unavailable"));if (current === child) fail(); };
+        current.on("error", ended);current.on("exit", ended);current.stdin.on("error", ended);
+        });
+      } finally {
+        if (!leaseOwnedByChild) releaseLease(lease);
+      }
     })().catch(error => { if (ready === pending) ready = null;throw error; });
     ready = pending;
     return pending;
@@ -364,8 +558,30 @@ export function createPrivacyModel(options = {}) {
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
       child = null;ready = null;componentRelease = null;line = "";current?.kill();
-      set({ state: "installed", device_error: null, error: null });
+      set({ state: "installed", device_error: null, error: null, window_cache_entries: null, window_cache_bytes: null });
     }
+  }
+  async function stopAndWait({ timeoutMs = 6000 } = {}) {
+    const pendingLoad = ready;
+    stop();
+    if (jobs.size) throw privacyFailure("busy");
+    const waiters = [...liveChildren].map(item => item.exited);
+    if (pendingLoad) waiters.push(pendingLoad.catch(() => {}));
+    if (!waiters.length) return { drained: liveChildren.size === 0 && activeLeases.size === 0 };
+    let timer;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        Promise.all(waiters),
+        new Promise(resolve => {
+          timer = setTimeout(() => { timedOut = true;resolve(); }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    return { drained: !timedOut && liveChildren.size === 0 && activeLeases.size === 0 };
   }
   function snapshot() {
     if (!child && !install && ["installed", "not_downloaded"].includes(state.state)) {
@@ -384,7 +600,36 @@ export function createPrivacyModel(options = {}) {
       pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
       consecutive_failures: consecutiveFailures, retry_after_ms: retryAt > now() ? retryAt - now() : 0 };
   }
-  return { paths, snapshot, installed, download, load, find, stop,
-    async remove() { stop();await install?.catch(() => {});if (jobs.size) throw privacyFailure("busy");await fs.rm(paths.root, { recursive: true, force: true });set({ state: "not_downloaded", downloaded_bytes: 0 }); },
-    close() { stopped = true;downloadAbort?.abort();resetBackoff();fail({ record: false }); }, busy: () => Boolean(install || jobs.size || state.state === "loading") };
+  return { paths, snapshot, installed, download, load, find, stop, stopAndWait,
+    activeLeaseIds: () => new Set(activeLeases.keys()),
+    async remove() {
+      if (hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: activeLeases.keys() })) {
+        throw privacyFailure("shared_cache_busy");
+      }
+      const stopResult = await stopAndWait();
+      await install?.catch(() => {});
+      if (jobs.size || !stopResult.drained) throw privacyFailure("busy");
+      await withExclusivePrivacyDirectories(
+        paths,
+        async () => {
+          await fs.rm(paths.root, { recursive: true, force: true });
+          await clearCompiledPrivacyCaches(paths);
+        },
+        {
+          ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
+          createBusyError: () => privacyFailure("shared_cache_busy"),
+        },
+      );
+      set({ state: "not_downloaded", downloaded_bytes: 0, window_cache_entries: null, window_cache_bytes: null });
+    },
+    close() {
+      stopped = true;downloadAbort?.abort();resetBackoff();fail({ record: false });
+      for (const entry of [...liveChildren]) {
+        if (!(Number.isSafeInteger(entry.proc?.pid) && entry.proc.pid > 0)) {
+          liveChildren.delete(entry);
+          releaseLease(entry.lease);
+        }
+      }
+    },
+    busy: () => Boolean(install || jobs.size || state.state === "loading") };
 }

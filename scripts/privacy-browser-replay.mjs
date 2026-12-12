@@ -32,6 +32,8 @@ for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]].filter
       await page.waitForFunction(() => !document.getElementById("privacy-enabled").disabled);
       assert.equal(await page.locator("#privacy-enabled").isChecked(), false);assert.equal(downloads, 0);assert.equal(calls, 0);
       assert.equal(await page.locator("#privacy-status").isVisible(), false, "normal off is already expressed by the switch");
+      assert.equal(await page.locator("#privacy-cache-size").isVisible(), false, "cache size stays hidden when not downloaded and empty");
+      assert.equal(await page.locator("#privacy-clear-cache").isVisible(), false, "clear cache button stays hidden when not downloaded and empty");
       await page.locator("#privacy-enabled").click();assert.equal(await page.locator("#privacy-dialog").isVisible(), true);assert.equal(downloads, 0);
       const dialogStrict = page.locator("#privacy-dialog-mode-strict"), dialogBalanced = page.locator("#privacy-dialog-mode-balanced");
       assert.equal(await dialogStrict.isChecked(), true);
@@ -72,6 +74,20 @@ for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]].filter
       await page.locator(".privacy-preview summary").click();await page.locator("#privacy-text").fill("api_key=local-only-demo");await page.locator("#privacy-preview").click();
       await page.waitForFunction(() => !document.getElementById("privacy-result").hidden);
       assert.match(await page.locator("#privacy-result").textContent(), /\{\{CCDX_/);assert.doesNotMatch(await page.locator("#privacy-result").textContent(), /local-only-demo/);
+      await page.waitForFunction(() => {
+        const size = document.getElementById("privacy-cache-size");
+        const button = document.getElementById("privacy-clear-cache");
+        return size && !size.hidden && !/\b0 B\b/.test(size.textContent) && button && !button.hidden && !button.disabled;
+      });
+      assert.match(await page.locator("#privacy-cache-size").textContent(), /Cache:|缓存：/);
+      await page.locator("#privacy-clear-cache").click();
+      await page.waitForFunction(() => {
+        const size = document.getElementById("privacy-cache-size");
+        const button = document.getElementById("privacy-clear-cache");
+        return size && /\b0 B\b/.test(size.textContent) && button && button.disabled;
+      });
+      assert.equal(await page.locator("#privacy-enabled").isChecked(), true, "clear cache must keep local masking enabled");
+      assert.equal(await page.locator("#privacy-remove").isVisible(), true, "clear cache must not remove the model");
       invalid = true;await assert.rejects(privacy.prepare({ input: "synthetic check recovery" }, { protocol: "responses" }), { code: "ccdx_privacy_engine_invalid" });
       await page.waitForFunction(() => /invalid|无效/.test(document.getElementById("privacy-error").textContent));
       invalid = false;await privacy.prepare({ input: "synthetic check recovery" }, { protocol: "responses" });
@@ -91,7 +107,7 @@ for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]].filter
       await page.waitForTimeout(700);assert.equal(await page.locator("#preferences-error").textContent(), "");
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);assert.deepEqual(errors, []);
       await page.locator("#privacy-enabled").click();await page.waitForFunction(() => !document.getElementById("privacy-enabled").checked && !document.getElementById("privacy-enabled").disabled);
-      await page.locator("#privacy-remove").click();await page.waitForFunction(() => document.getElementById("privacy-remove").hidden);
+      await page.locator("#privacy-remove").click();await page.waitForFunction(() => document.getElementById("privacy-remove").hidden && document.getElementById("privacy-cache-size").hidden && document.getElementById("privacy-clear-cache").hidden);
       report.push({ engine: name, palette, language, mode, width, downloads, local_checks: calls, status: "passed" });console.log(JSON.stringify(report.at(-1)));
     } finally { clearTimeout(timer);await browser.close();handler.cleanup();privacy.close();await new Promise(resolve => server.close(resolve));fs.rmSync(home, { recursive: true, force: true }); }
   }

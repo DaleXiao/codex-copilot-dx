@@ -1053,7 +1053,8 @@ table:has(> #provider-requests) { min-width: 425px; }
 .skip-link { position: fixed; inset: 12px auto auto 12px; z-index: 50; padding: 10px 14px; color: var(--strong); background: var(--surface); transform: translateY(-200%); }
 .skip-link:focus { transform: none; }
 #gemini-model-form .section-actions > span,
-#bark-settings .section-actions > span { line-height: 1.45;align-self: center; }
+#bark-settings .section-actions > span,
+#privacy-settings .section-actions > span { line-height: 1.45;align-self: center; }
 #gemini-model-form .section-actions + .section-actions { margin-top: 16px; }
 #bark-settings .bark-fields { row-gap: 12px; }
 #request-limits .hint { margin-block: 8px 12px; }

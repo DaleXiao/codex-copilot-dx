@@ -13,12 +13,13 @@ function positiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, Number.MAX_SAFE_INTEGER) : fallback;
 }
 
-function configuredBodyLimit(payloadOptions) {
+function configuredBodyLimit(payloadOptions, useSavedLimit) {
   const explicit = positiveInt(payloadOptions?.maxBytes, 0);
   if (explicit > 0) return explicit;
   return resolveMaxUpstreamBodyBytes({
-    ...(payloadOptions?.env === undefined ? {} : { env: payloadOptions.env }),
-    ...(payloadOptions?.home === undefined ? {} : { home: payloadOptions.home }),
+    env: payloadOptions.env,
+    home: payloadOptions.home,
+    useSavedLimit,
   });
 }
 
@@ -79,6 +80,7 @@ function checkedChatPayload(chatReq, payload, limit, stage, adapted, assertActiv
 export async function prepareResponsesChatPayload(reqContext, {
   assertActive,
   payloadOptions = {},
+  useSavedLimit = false,
   reasoningEfforts,
   cacheSupport,
   flattenSystemText,
@@ -86,7 +88,7 @@ export async function prepareResponsesChatPayload(reqContext, {
   stream = false,
 } = {}) {
   assertActive?.();
-  const limit = configuredBodyLimit(payloadOptions);
+  const limit = configuredBodyLimit(payloadOptions, useSavedLimit);
   let finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
   assertActive?.();
   let finalChat = jsonPayload(finalChatReq, assertActive);

@@ -190,8 +190,8 @@ test("dashboard shows active per-request caps separately from history occupancy"
   };
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: 64.0 MiB\nDecoded inbound: 256.0 MiB\nCopilot outbound: 30.0 MiB");
-  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound 256.0 MiB · Copilot outbound 30.0 MiB");
+  assert.equal(nodes.get("body-limits").textContent, "Raw limit: 64.0 MiB\nDecoded inbound: 256.0 MiB\nCopilot outbound: 30.0 MiB");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Decoded inbound 256.0 MiB · Copilot outbound 30.0 MiB");
   assert.equal(nodes.get("history").textContent, "32.0 MiB / 128.0 MiB");
   assert.equal(nodes.get("history-meter").value, 25);
   assert.equal(nodes.get("requests-4xx").textContent, "1");
@@ -203,12 +203,12 @@ test("dashboard shows active per-request caps separately from history occupancy"
   data.limits.max_decoded_body_bytes = 128 * 1048576;
   data.limits.max_upstream_body_bytes = 48 * 1048576;
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: 64.0 MiB\nDecoded inbound: 128.0 MiB\nCopilot outbound: 48.0 MiB");
-  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound 128.0 MiB · Copilot outbound 48.0 MiB");
+  assert.equal(nodes.get("body-limits").textContent, "Raw limit: 64.0 MiB\nDecoded inbound: 128.0 MiB\nCopilot outbound: 48.0 MiB");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Decoded inbound 128.0 MiB · Copilot outbound 48.0 MiB");
   delete data.limits;
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: —\nDecoded inbound: —\nCopilot outbound: —");
-  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound — · Copilot outbound —");
+  assert.equal(nodes.get("body-limits").textContent, "Raw limit: —\nDecoded inbound: —\nCopilot outbound: —");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Decoded inbound — · Copilot outbound —");
 });
 
 test("dashboard timing shows its own sample counts and estimation boundary", () => {

@@ -1,6 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { prepareResponsesPayload } from "../src/image-optimization.mjs";
+import { MIB, writeUpstreamBodyLimitMib } from "../src/user-settings.mjs";
+
+test("only Copilot payloads use the saved outbound request limit, with environment priority", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-copilot-outbound-scope-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = { XDG_CONFIG_HOME: path.join(home, "config") };
+  const body = { model: "test-model", input: "synthetic request" };
+  writeUpstreamBodyLimitMib(8, { env, home });
+
+  assert.equal((await prepareResponsesPayload(body, { env, home })).targetBytes, 30 * MIB);
+  assert.equal((await prepareResponsesPayload(body, { env, home, useSavedLimit: true })).targetBytes, 8 * MIB);
+
+  env.CCDX_MAX_UPSTREAM_BODY_BYTES = String(42 * MIB);
+  for (const useSavedLimit of [false, true]) {
+    assert.equal((await prepareResponsesPayload(body, { env, home, useSavedLimit })).targetBytes, 42 * MIB);
+  }
+});
 
 for (const stringified of [false, true]) {
   for (const changes of [false, true]) {

@@ -40,11 +40,8 @@ function nonNegativeInt(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-export function resolveMaxUpstreamBodyBytes({ env = process.env, home } = {}) {
-  return upstreamBodyLimitPreference({
-    env,
-    ...(home === undefined ? {} : { home }),
-  }).bytes;
+export function resolveMaxUpstreamBodyBytes({ env, home, useSavedLimit = false } = {}) {
+  return upstreamBodyLimitPreference({ env, home, useSavedLimit }).bytes;
 }
 
 export function imageOptimizationConfig({ env, home } = {}) {
@@ -53,10 +50,7 @@ export function imageOptimizationConfig({ env, home } = {}) {
     maxDim: IMG_MAX_DIM,
     quality: IMG_QUALITY,
     concurrency: IMG_CONCURRENCY,
-    maxUpstreamBodyBytes: resolveMaxUpstreamBodyBytes({
-      ...(env === undefined ? {} : { env }),
-      ...(home === undefined ? {} : { home }),
-    }),
+    maxUpstreamBodyBytes: resolveMaxUpstreamBodyBytes({ env, home, useSavedLimit: true }),
     oversizeProfiles: OVERSIZE_IMAGE_PROFILES,
   };
 }
@@ -482,6 +476,7 @@ export async function prepareResponsesPayload(reqBody, {
   env,
   home,
   maxBytes,
+  useSavedLimit = false,
   optimizeImage = optimizeImageDataUrl,
   profiles = OVERSIZE_IMAGE_PROFILES,
   skipInitialOptimization = false,
@@ -505,10 +500,7 @@ export async function prepareResponsesPayload(reqBody, {
   const explicitMaxBytes = positiveInt(maxBytes, 0);
   const targetBytes = explicitMaxBytes > 0
     ? explicitMaxBytes
-    : resolveMaxUpstreamBodyBytes({
-      ...(env === undefined ? {} : { env }),
-      ...(home === undefined ? {} : { home }),
-    });
+    : resolveMaxUpstreamBodyBytes({ env, home, useSavedLimit });
   let adapted = false;
   let stage = skipInitialOptimization ? "preoptimized" : `q${IMG_QUALITY}`;
 

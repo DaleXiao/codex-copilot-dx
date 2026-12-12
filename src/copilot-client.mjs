@@ -162,6 +162,7 @@ export function createCopilotClientRuntime({
     const preparedPayload = await prepareResponsesPayload(reqBody, {
       assertActive,
       ...payloadOptions,
+      useSavedLimit: true,
       currentInputStart,
       profiles: payloadPrepared ? [] : payloadOptions.profiles,
       skipInitialOptimization: payloadPrepared || payloadOptions.skipInitialOptimization,

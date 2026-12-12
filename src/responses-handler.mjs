@@ -335,7 +335,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
     chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
   }
   let { chatReq, bodyText } = await prepareResponsesChatPayload(chatContext, {
-    assertActive: assertPrepareActive, payloadOptions: responsesPayloadOptions,
+    assertActive: assertPrepareActive, payloadOptions: responsesPayloadOptions, useSavedLimit: provider.id === "github",
     reasoningEfforts: chatSupport?.reasoning_effort, cacheSupport: chatSupport,
     flattenSystemText: provider.id === "github", signal: abort.signal, stream: streaming,
   });

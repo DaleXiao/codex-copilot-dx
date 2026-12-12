@@ -295,7 +295,7 @@ function readCachedUpstreamBodyLimitMib({ env, home }) {
   return mib;
 }
 
-export function upstreamBodyLimitPreference({ env = process.env, home = os.homedir() } = {}) {
+export function upstreamBodyLimitPreference({ env = process.env, home = os.homedir(), useSavedLimit = true } = {}) {
   if (String(env.CCDX_MAX_UPSTREAM_BODY_BYTES || "").trim()) {
     return {
       bytes: parsePositiveInteger(
@@ -306,7 +306,7 @@ export function upstreamBodyLimitPreference({ env = process.env, home = os.homed
       source: "environment",
     };
   }
-  const mib = readCachedUpstreamBodyLimitMib({ env, home });
+  const mib = useSavedLimit ? readCachedUpstreamBodyLimitMib({ env, home }) : undefined;
   if (mib !== undefined) return { bytes: mib * MIB, mib, source: "settings" };
   return {
     bytes: UPSTREAM_BODY_LIMIT_DEFAULT_MIB * MIB,

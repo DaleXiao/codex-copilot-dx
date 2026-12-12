@@ -134,9 +134,13 @@ export function createPrivacyDetectionCacheStore(options = {}) {
   const saveDebounceMs = Number.isSafeInteger(options.diskCacheSaveDebounceMs) && options.diskCacheSaveDebounceMs >= 0
     ? options.diskCacheSaveDebounceMs
     : DEFAULT_SAVE_DEBOUNCE_MS;
+  const isPersistenceAllowed = typeof options.isPersistenceAllowed === "function"
+    ? options.isPersistenceAllowed
+    : null;
 
   const entries = new Map(); // hmacHex -> Array<[start, end, label, score]>
   let active = false;
+  let epoch = 0;
   let encKey = null;
   let macKey = null;
   let activeBinding = null; // `${modelRevision}\0${componentRelease}`
@@ -155,6 +159,15 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     save_errors: 0,
     last_load_status: "unloaded",
   };
+
+  function persistenceAllowed() {
+    if (!isPersistenceAllowed) return true;
+    try {
+      return isPersistenceAllowed() === true;
+    } catch {
+      return false;
+    }
+  }
 
   function zeroKeys() {
     if (encKey) { encKey.fill(0); encKey = null; }
@@ -277,9 +290,14 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     };
   }
 
-  function flush() {
+  function flush({ expectedEpoch } = {}) {
     cancelSaveTimer();
     if (!active || !dirty || !encKey || !macKey) return false;
+    if (expectedEpoch !== undefined && expectedEpoch !== epoch) return false;
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return false;
+    }
     dirty = false;
     try {
       const list = [...entries.entries()];
@@ -312,18 +330,27 @@ export function createPrivacyDetectionCacheStore(options = {}) {
 
   function scheduleSave() {
     if (!active || saveTimer) return;
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return;
+    }
+    const scheduledEpoch = epoch;
     if (saveDebounceMs === 0) {
-      flush();
+      flush({ expectedEpoch: scheduledEpoch });
       return;
     }
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      flush();
+      flush({ expectedEpoch: scheduledEpoch });
     }, saveDebounceMs);
     saveTimer.unref?.();
   }
 
   function activate({ keyBytes, modelRevision, componentRelease }) {
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return;
+    }
     const rev = String(modelRevision || "");
     const rel = String(componentRelease || "");
     const binding = `${rev}\0${rel}`;
@@ -331,6 +358,7 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     if (active && activeBinding === binding && activeKeyFingerprint === fingerprint) {
       return;
     }
+    epoch++;
     cancelSaveTimer();
     zeroKeys();
     const derived = deriveSubkeys(keyBytes);
@@ -346,7 +374,9 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     hydrateFromDisk();
   }
 
-  function deactivateAndWipe({ unlinkDisk = true } = {}) {
+  function deactivateAndWipe({ unlinkDisk = true, forceUnlink = true } = {}) {
+    const wasActive = active;
+    epoch++;
     cancelSaveTimer();
     active = false;
     dirty = false;
@@ -357,15 +387,28 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     zeroKeys();
     stats.enabled = false;
     stats.hydrated = false;
-    if (unlinkDisk) {
+    if (unlinkDisk && (forceUnlink || wasActive || !knownAbsentOnDisk)) {
       const removed = unlinkSafe(filePath);
       knownAbsentOnDisk = true;
       if (removed) stats.last_load_status = "wiped";
     }
   }
 
+  function captureEpoch() {
+    if (!active || !encKey || !macKey) return -1;
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return -1;
+    }
+    return epoch;
+  }
+
   function lookup(inMemKey, text, validateFindings) {
     if (!active || !macKey || typeof inMemKey !== "string" || typeof text !== "string") return undefined;
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return undefined;
+    }
     const hmacHex = hmacLookupKey(inMemKey);
     const tuples = entries.get(hmacHex);
     if (!tuples) return undefined;
@@ -386,12 +429,17 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     }
   }
 
-  function record(inMemKey, found) {
-    if (!active || !macKey || typeof inMemKey !== "string" || !Array.isArray(found)) return;
+  function record(inMemKey, found, { epoch: expectedEpoch } = {}) {
+    if (!active || !macKey || typeof inMemKey !== "string" || !Array.isArray(found)) return false;
+    if (!persistenceAllowed()) {
+      deactivateAndWipe();
+      return false;
+    }
+    if (expectedEpoch !== undefined && expectedEpoch !== epoch) return false;
     const tuples = [];
     for (const span of found) {
-      if (!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end) || span.start < 0 || span.end <= span.start) return;
-      if (typeof span.label !== "string" || !span.label || !Number.isFinite(span.score)) return;
+      if (!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end) || span.start < 0 || span.end <= span.start) return false;
+      if (typeof span.label !== "string" || !span.label || !Number.isFinite(span.score) || span.score < 0 || span.score > 1) return false;
       tuples.push([span.start, span.end, span.label, span.score]);
     }
     const hmacHex = hmacLookupKey(inMemKey);
@@ -402,9 +450,11 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     }
     dirty = true;
     scheduleSave();
+    return true;
   }
 
   function clear() {
+    epoch++;
     cancelSaveTimer();
     entries.clear();
     dirty = false;
@@ -415,7 +465,8 @@ export function createPrivacyDetectionCacheStore(options = {}) {
   }
 
   function close() {
-    if (active && dirty) flush();
+    if (active && dirty) flush({ expectedEpoch: epoch });
+    epoch++;
     cancelSaveTimer();
     active = false;
     dirty = false;
@@ -432,6 +483,7 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     filePath,
     activate,
     deactivateAndWipe,
+    captureEpoch,
     lookup,
     record,
     flush,

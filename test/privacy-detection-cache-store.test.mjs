@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
-import { validatePrivacyFindings } from "../src/privacy-detection.mjs";
+import { createPrivacyDetection, validatePrivacyFindings } from "../src/privacy-detection.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
 
 function makeTempHome(t) {
@@ -256,4 +256,245 @@ test("disk cache store rejects symlinks without modifying targets and enforces m
   assert.equal(newest?.length, 1);
   assert.equal(newest[0].label, "label_59");
   reopened.close();
+});
+
+async function waitForCount(list, expected) {
+  for (let i = 0; i < 200 && list.length < expected; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.ok(list.length >= expected, `expected at least ${expected} jobs, got ${list.length}`);
+}
+
+test("stale policy passed via wrap() or prepare() cannot reactivate or write disk cache after opt-out or disable", async t => {
+  for (const mode of ["persist_off", "disable"]) {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    const m = makeModel(texts => texts.map(text => {
+      const match = /stale-secret-\d+/.exec(text);
+      return match ? [spanFor(text, match[0])] : [];
+    }));
+    const privacy = createLocalPrivacy({ home, env, model: m.model, diskCacheSaveDebounceMs: 0 });
+    t.after(() => privacy.close());
+
+    // Seed encrypted disk cache while persistence is active.
+    const seed = await privacy.prepareSession({ input: "seed stale-secret-1" }, { protocol: "responses", client: "codex" });
+    seed.release();
+    assert.equal(fs.existsSync(cacheFile), true);
+
+    // Capture a wrapped handler whose closure pins the old { enabled: true, persist_cache: true } policy
+    // (including the per-response policy cache in wrap()).
+    const fakeRes = {
+      on() {}, once() {}, off() {}, writeHead() {}, setHeader() {}, removeHeader() {}, write() { return true; }, end() {}, destroy() {},
+    };
+    let forwarded = null;
+    const wrapped = privacy.wrap(async body => {
+      forwarded = body;
+      return { ok: true };
+    }, { protocol: "responses", client: "codex", res: fakeRes });
+
+    // Disable persistence or local masking BEFORE the wrapped call invokes prepare().
+    if (mode === "persist_off") {
+      await privacy.action({ action: "persist_cache", persist_cache: false, revision: privacy.snapshot().revision });
+    } else {
+      await privacy.action({ action: "disable", revision: privacy.snapshot().revision });
+    }
+    assert.equal(fs.existsSync(cacheFile), false, `${mode} must immediately wipe disk cache`);
+    assert.equal(privacy.snapshot().detection.disk_cache.enabled, false);
+
+    // Now the stale-policy wrapped request runs prepare().
+    await wrapped({ input: "follow-up stale-secret-2" });
+    assert.ok(forwarded && !forwarded.input.includes("stale-secret-2"));
+    assert.equal(privacy.snapshot().detection.disk_cache.enabled, false, `${mode} must keep disk cache inactive`);
+    assert.equal(fs.existsSync(cacheFile), false, `${mode} stale wrap() must not recreate disk cache`);
+
+    // A second wrap() on the same res reuses the pinned policy from WeakMap and must also never resurrect disk cache.
+    const wrappedReuse = privacy.wrap(async body => body, { protocol: "responses", client: "codex", res: fakeRes });
+    await wrappedReuse({ input: "reuse-res stale-secret-2b" });
+    assert.equal(privacy.snapshot().detection.disk_cache.enabled, false);
+    assert.equal(fs.existsSync(cacheFile), false, `${mode} reused res policy must not recreate disk cache`);
+
+    // Direct prepare() with an explicit stale policy must also refuse to reactivate disk cache.
+    const direct = await privacy.prepare(
+      { input: "direct stale-secret-3" },
+      { protocol: "responses", client: "codex", policy: { enabled: true, personal: false, mode: "strict", persist_cache: true } },
+    );
+    assert.ok(!direct.input.includes("stale-secret-3"));
+    assert.equal(privacy.snapshot().detection.disk_cache.enabled, false);
+    assert.equal(fs.existsSync(cacheFile), false, `${mode} explicit stale policy must not recreate disk cache`);
+  }
+});
+
+test("in-flight detection completing after opt-out, disable, or off-then-on toggle cannot resurrect disk cache", async t => {
+  for (const mode of ["persist_off", "disable", "persist_off_then_on", "disable_then_enable"]) {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    const deferred = [];
+    const m = makeModel(texts => new Promise(resolve => {
+      deferred.push({
+        texts,
+        resolve: () => resolve(texts.map(text => {
+          const match = /inflight-secret-\d+/.exec(text);
+          return match ? [spanFor(text, match[0])] : [];
+        })),
+      });
+    }));
+    const privacy = createLocalPrivacy({ home, env, model: m.model, diskCacheSaveDebounceMs: 0 });
+    t.after(() => privacy.close());
+
+    // Start request R1 while persistence is active (epoch E1) and hold it inside model.find().
+    const r1Promise = privacy.prepareSession({ input: "old turn inflight-secret-1" }, { protocol: "responses", client: "codex" });
+    await waitForCount(deferred, 1);
+
+    // Mutate policy while R1 is in-flight.
+    if (mode === "persist_off") {
+      await privacy.action({ action: "persist_cache", persist_cache: false, revision: privacy.snapshot().revision });
+    } else if (mode === "disable") {
+      await privacy.action({ action: "disable", revision: privacy.snapshot().revision });
+    } else if (mode === "persist_off_then_on") {
+      await privacy.action({ action: "persist_cache", persist_cache: false, revision: privacy.snapshot().revision });
+      await privacy.action({ action: "persist_cache", persist_cache: true, revision: privacy.snapshot().revision });
+    } else {
+      await privacy.action({ action: "disable", revision: privacy.snapshot().revision });
+      await privacy.action({ action: "enable", revision: privacy.snapshot().revision });
+      for (let i = 0; i < 100 && privacy.snapshot().action_pending; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(privacy.snapshot().enabled, true);
+      assert.equal(privacy.snapshot().detection.disk_cache.enabled, true);
+    }
+
+    // Complete the pre-transition in-flight detection R1.
+    deferred[0].resolve();
+    const r1 = await r1Promise;
+    assert.equal(r1.count, 1);
+    r1.release();
+
+    // R1 started before the wipe/epoch bump, so it must NEVER be written to disk.
+    assert.equal(fs.existsSync(cacheFile), false, `${mode}: stale in-flight completion must not write cache file`);
+    assert.equal(privacy.snapshot().detection.disk_cache.entries, 0, `${mode}: stale in-flight completion must not populate disk cache`);
+
+    // For re-enabled modes, a fresh request R2 started in the new epoch MUST persist cleanly.
+    if (mode === "persist_off_then_on" || mode === "disable_then_enable") {
+      const r2Promise = privacy.prepareSession({ input: "new turn inflight-secret-2" }, { protocol: "responses", client: "codex" });
+      await waitForCount(deferred, 2);
+      deferred[1].resolve();
+      const r2 = await r2Promise;
+      assert.equal(r2.count, 1);
+      r2.release();
+      assert.equal(fs.existsSync(cacheFile), true, `${mode}: fresh epoch request must persist to disk`);
+      assert.equal(privacy.snapshot().detection.disk_cache.entries, 1);
+    }
+  }
+});
+
+test("in-flight detection and split-large-text assembly cannot repopulate caches after clearCache() or epoch change", async t => {
+  const { home, env } = makeTempHome(t);
+  const cacheFile = privacyDetectionCachePath({ home, env });
+  const keyBytes = randomBytes(32);
+  const store = createPrivacyDetectionCacheStore({ home, env, diskCacheSaveDebounceMs: 0 });
+  t.after(() => store.close());
+  store.activate({ keyBytes, modelRevision: "r1", componentRelease: "1.6.16" });
+
+  const deferred = [];
+  const model = {
+    find: texts => new Promise(resolve => deferred.push({ texts, resolve })),
+  };
+  const detection = createPrivacyDetection(model, { persistentCache: store });
+  t.after(() => detection.close());
+
+  // 1) Normal in-flight text vs clearCache().
+  const pending1 = detection.find(["secret text alpha"]);
+  await waitForCount(deferred, 1);
+  detection.clearCache();
+  deferred[0].resolve([[{ start: 0, end: 6, label: "common_secret", score: 0.95 }]]);
+  const found1 = await pending1;
+  assert.equal(found1[0].length, 1);
+  assert.equal(detection.snapshot().cache_entries, 0, "in-flight completion must not repopulate cleared memory cache");
+  assert.equal(store.snapshot().entries, 0, "in-flight completion must not repopulate cleared disk cache");
+  assert.equal(fs.existsSync(cacheFile), false);
+
+  // 2) Split large-text (>64 KiB) assembly vs deactivate + reactivate mid-flight.
+  const largeText = ("line with secret-piece token\n").repeat(2800);
+  let largeDone = false;
+  const pendingLarge = detection.find([largeText], { splitLargeTexts: true }).finally(() => { largeDone = true; });
+  await waitForCount(deferred, 2);
+  store.deactivateAndWipe();
+  store.activate({ keyBytes, modelRevision: "r1", componentRelease: "1.6.16" });
+  for (let ticks = 0; ticks < 200 && !largeDone; ticks++) {
+    while (deferred.length > 1) {
+      const job = deferred.splice(1, 1)[0];
+      job.resolve(job.texts.map(() => []));
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(largeDone, true, "split-large-text request must finish");
+  await pendingLarge;
+  assert.equal(store.snapshot().entries, 0, "stale split-large-text pieces and joined assembly must not persist in new epoch");
+  assert.equal(fs.existsSync(cacheFile), false);
+});
+
+test("external settings edits disabling persistence block pending debounced flush and close()", async t => {
+  for (const scenario of ["persist_false", "privacy_disabled", "corrupt_json"]) {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    const m = makeModel(texts => texts.map(text => [spanFor(text, "debounced-secret-1")]));
+    const privacy = createLocalPrivacy({ home, env, model: m.model, diskCacheSaveDebounceMs: 60_000 });
+
+    const s1 = await privacy.prepareSession({ input: "Keep debounced-secret-1 safe" }, { protocol: "responses", client: "codex" });
+    s1.release();
+    // Save is debounced, so not on disk yet.
+    assert.equal(fs.existsSync(cacheFile), false);
+    assert.equal(privacy.snapshot().detection.disk_cache.entries, 1);
+
+    // Externally edit settings.json to forbid persistence before close() tries to flush.
+    if (scenario === "persist_false") {
+      fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: false }) + "\n");
+    } else if (scenario === "privacy_disabled") {
+      fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: false, privacy_persist_cache: true }) + "\n");
+    } else {
+      fs.writeFileSync(settingsFile, "{ invalid json");
+    }
+
+    privacy.close();
+    assert.equal(fs.existsSync(cacheFile), false, `${scenario}: close() must not flush dirty cache after external opt-out`);
+  }
+
+  // Also verify debounced timer firing after external edit wipes existing cache file instead of rewriting it.
+  const { home, env } = makeTempHome(t);
+  const settingsFile = userSettingsPath({ home, env });
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+  fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+  const cacheFile = privacyDetectionCachePath({ home, env });
+
+  const m = makeModel(texts => texts.map(text => {
+    const match = /timer-secret-\d+/.exec(text);
+    return match ? [spanFor(text, match[0])] : [];
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const privacy = createLocalPrivacy({ home, env, model: m.model, diskCacheSaveDebounceMs: 200 });
+  t.after(() => privacy.close());
+
+  const s1 = await privacy.prepareSession({ input: "first timer-secret-1" }, { protocol: "responses", client: "codex" });
+  s1.release();
+  t.mock.timers.tick(250);
+  assert.equal(fs.existsSync(cacheFile), true, "initial debounced save should succeed while allowed");
+
+  const s2 = await privacy.prepareSession({ input: "second timer-secret-2" }, { protocol: "responses", client: "codex" });
+  s2.release();
+  fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: false }) + "\n");
+  t.mock.timers.tick(250);
+  assert.equal(fs.existsSync(cacheFile), false, "debounced flush after external opt-out must wipe instead of writing");
+  assert.equal(privacy.snapshot().detection.disk_cache.enabled, false);
 });

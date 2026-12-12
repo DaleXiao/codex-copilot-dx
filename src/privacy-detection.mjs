@@ -111,7 +111,8 @@ export function createPrivacyDetection(model, {
   if (!Number.isSafeInteger(maxWarmBytes) || maxWarmBytes < 0) throw new Error("Invalid privacy warm byte budget");
   if (!Number.isSafeInteger(maxWarmRequests) || maxWarmRequests < 0) throw new Error("Invalid privacy warm request budget");
   const cache = new Map(), flights = new Map(), turns = [], warmingRequests = new Set();
-  let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false;
+  let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false, cacheEpoch = 0;
+  const captureDiskEpoch = () => persistentCache?.captureEpoch ? persistentCache.captureEpoch() : undefined;
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, evicted_warm_requests: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
   const needed = entry => entry.waiters > 0 || Boolean(entry.warming?.size);
   const currentWarmBytes = () => {
@@ -146,8 +147,9 @@ export function createPrivacyDetection(model, {
     }
     return undefined;
   }
-  function put(key, found, { fromDisk = false } = {}) {
+  function put(key, found, { fromDisk = false, expectedCacheEpoch, diskEpoch } = {}) {
     if (closed) return;
+    if (expectedCacheEpoch !== undefined && expectedCacheEpoch !== cacheEpoch) return;
     const offsets = found[PRIVACY_UTF16_SPANS];
     const bytes = found.length ? Buffer.byteLength(JSON.stringify(found)) + 128
       + (offsets ? offsets.length * 8 + offsets.filter((offset, index) => offset !== found[index]).length * 32 : 0) : 130;
@@ -158,7 +160,7 @@ export function createPrivacyDetection(model, {
     while (cache.size > maxCacheEntries || cacheBytes > maxCacheBytes) {
       const oldest = cache.keys().next().value;cacheBytes -= cache.get(oldest).bytes;cache.delete(oldest);
     }
-    if (!fromDisk && persistentCache) persistentCache.record(key, stored);
+    if (!fromDisk && persistentCache) persistentCache.record(key, stored, diskEpoch !== undefined ? { epoch: diskEpoch } : undefined);
   }
   function finish(entry, found, error) {
     if (entry.done) return;
@@ -233,7 +235,11 @@ export function createPrivacyDetection(model, {
           },
         });
         onSubmitted();const found = validatePrivacyFindings(input, result);
-        for (let index = 0; index < batch.length; index++) { put(batch[index].key, found[index]);finish(batch[index], found[index]); }
+        for (let index = 0; index < batch.length; index++) {
+          const entry = batch[index];
+          put(entry.key, found[index], { expectedCacheEpoch: entry.cacheEpoch, diskEpoch: entry.diskEpoch });
+          finish(entry, found[index]);
+        }
       }
     } catch (error) {
       for (const entry of batch.length ? batch : turn.entries) {
@@ -254,6 +260,8 @@ export function createPrivacyDetection(model, {
   async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout, subscribeWarmCancel, splitLargeTexts = false, newestFirst = false, allowPartial = false, onPartial } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     const callerSignal = signal;
+    const findCacheEpoch = cacheEpoch;
+    const findDiskEpoch = captureDiskEpoch();
     let staged, waiters, assemblies;
     const results = [], slots = allowPartial ? [] : null;let newBytes = 0, waitingBytes = 0;
     const lookup = (text, key, known) => {
@@ -262,7 +270,7 @@ export function createPrivacyDetection(model, {
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
         entry = Promise.withResolvers();entry.promise.catch(() => {});
-        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null });
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: findDiskEpoch });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -283,7 +291,7 @@ export function createPrivacyDetection(model, {
           allDone = false;return EMPTY_SPANS;
         });
         const joined = freezeFindingSpans(slot.text, joinFindings(slot.pieces, pieceFound));
-        if (allDone) { checkedTexts++;put(slot.key, joined); }
+        if (allDone) { checkedTexts++;put(slot.key, joined, { expectedCacheEpoch: slot.cacheEpoch, diskEpoch: slot.diskEpoch }); }
         else fallbackTexts++;
         return joined;
       });
@@ -309,8 +317,13 @@ export function createPrivacyDetection(model, {
             const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
             return lookup(piece.text, pieceKey, get(pieceKey, piece.text));
           });
-          (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value) });
-          slots?.push({ kind: "assembly", key: assembledKey, text, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
+          const pieceEntries = pieceLookups.filter(item => item.entry).map(item => item.entry);
+          const assemblyCacheEpoch = pieceEntries.every(entry => entry.cacheEpoch === findCacheEpoch) ? findCacheEpoch : -1;
+          const assemblyDiskEpoch = findDiskEpoch === undefined
+            ? undefined
+            : (findDiskEpoch >= 0 && pieceEntries.every(entry => entry.diskEpoch === findDiskEpoch) ? findDiskEpoch : -1);
+          (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value), cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch });
+          slots?.push({ kind: "assembly", key: assembledKey, text, pieces, cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
           results.push(null);
           continue;
         }
@@ -325,8 +338,8 @@ export function createPrivacyDetection(model, {
     }
     if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
-    if (assemblies) for (const { key, index, text, pieces, units } of assemblies) {
-      const join = found => { const spans = freezeFindingSpans(text, joinFindings(pieces, found));put(key, spans);return spans; };
+    if (assemblies) for (const { key, index, text, pieces, units, cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch } of assemblies) {
+      const join = found => { const spans = freezeFindingSpans(text, joinFindings(pieces, found));put(key, spans, { expectedCacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch });return spans; };
       if (waiters) { const assembled = Promise.all(units).then(join);assembled.catch(() => {});results[index] = assembled; }
       else results[index] = join(units);
     }
@@ -421,7 +434,7 @@ export function createPrivacyDetection(model, {
   }
   return {
     find, cancelQueued,
-    clearCache() { cache.clear();cacheBytes = 0;persistentCache?.clear(); },
+    clearCache() { cacheEpoch++;cache.clear();cacheBytes = 0;persistentCache?.clear(); },
     snapshot: () => ({ ...stats, cache_entries: cache.size, cache_bytes: cacheBytes, pending_texts: flights.size, pending_bytes: pendingBytes,
       warm_requests: warmingRequests.size, warm_bytes: currentWarmBytes(), max_warm_bytes: maxWarmBytes,
       max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent,
@@ -429,6 +442,7 @@ export function createPrivacyDetection(model, {
     busy: () => running > 0 || flights.size > 0,
     close() {
       closed = true;
+      cacheEpoch++;
       cancelQueued();
       for (const entry of flights.values()) finish(entry, null, privacyFailure("engine_unavailable"));
       cache.clear();cacheBytes = 0;

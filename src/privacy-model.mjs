@@ -52,15 +52,27 @@ async function digestFile(filePath) {
 }
 export function privacyPaths(options = {}) {
   const { home = os.homedir(), env = process.env, platform = process.platform, arch = process.arch } = options;
-  const root = path.join(env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache")), "codex-copilot-dx", "privacy");
+  const cacheBase = env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache"));
+  const legacyRoot = path.join(cacheBase, "codex-copilot-dx", "privacy");
+  const root = path.join(cacheBase, "codex-copilot-dx", "privacy-v2");
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
   const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
   const model = path.join(root, PRIVACY_MODEL_REVISION);
+  const legacyComponents = path.join(legacyRoot, "components");
+  const legacyModel = path.join(legacyRoot, PRIVACY_MODEL_REVISION);
   const darwinHome = (options.env ? env.CFFIXED_USER_HOME : (options.home ? undefined : env.CFFIXED_USER_HOME)) || home;
   const coremlCache = platform === "darwin" ? path.join(model, "coreml") : null;
-  const e5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
-  return { root, components, release, model, coremlCache, e5rtCache, name, runner: path.join(component, name), receipt: path.join(component, name + ".json"), legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json") };
+  const e5rtHome = platform === "darwin" ? path.join(root, "e5rt-home") : null;
+  const e5rtCache = platform === "darwin" ? path.join(e5rtHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
+  const legacyCoremlCache = platform === "darwin" ? path.join(legacyModel, "coreml") : null;
+  const legacyE5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
+  return {
+    root, components, release, model, coremlCache, e5rtHome, e5rtCache,
+    legacyRoot, legacyComponents, legacyModel, legacyCoremlCache, legacyE5rtCache,
+    name, runner: path.join(component, name), receipt: path.join(component, name + ".json"),
+    legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json"),
+  };
 }
 async function downloader(env) {
   const names = [env.npm_execpath];
@@ -169,15 +181,107 @@ export function createPrivacyModel(options = {}) {
       await fs.rm(path.join(paths.components, version), { recursive: true, force: true }).catch(() => {});
     }
   }
+  async function copyOrLinkRegularFile(src, dest, { mode, allowLink = true, requireExec = false } = {}) {
+    const stat = await fs.lstat(src);
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+    const tmp = `${dest}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    const canLink = allowLink && (!requireExec || process.platform === "win32" || (stat.mode & 0o100) !== 0);
+    try {
+      let linked = false;
+      if (canLink) {
+        try {
+          await fs.link(src, tmp);
+          linked = true;
+        } catch {}
+      }
+      if (!linked) {
+        await fs.copyFile(src, tmp, fsSync.constants.COPYFILE_EXCL);
+        if (mode !== undefined) await fs.chmod(tmp, mode).catch(() => {});
+      }
+      await fs.rename(tmp, dest);
+      return true;
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+  async function verifyRunnerFiles(runner, receiptFile, release) {
+    const runnerStat = await fs.lstat(runner);
+    if (runnerStat.isSymbolicLink() || !runnerStat.isFile() || runnerStat.size <= 0 || runnerStat.size > 16 * 1024 * 1024) return false;
+    const receiptStat = await fs.lstat(receiptFile);
+    if (receiptStat.isSymbolicLink() || !receiptStat.isFile() || receiptStat.size <= 0 || receiptStat.size > 65536) return false;
+    const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
+    if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || await digestFile(runner) !== receipt.sha256) return false;
+    const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
+    if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) return false;
+    return true;
+  }
+  function legacyInstallCandidates() {
+    if (!paths.legacyRoot || path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return [];
+    const result = [
+      [path.join(paths.legacyComponents, paths.release, paths.name), path.join(paths.legacyComponents, paths.release, paths.name + ".json"), paths.release, paths.runner, paths.receipt],
+    ];
+    try {
+      const versions = fsSync.readdirSync(paths.legacyComponents, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && !entry.isSymbolicLink()
+          && stableVersion(entry.name) === entry.name && compareVersions(entry.name, paths.release) < 0)
+        .map(entry => entry.name)
+        .sort((a, b) => compareVersions(b, a))
+        .slice(0, 16);
+      for (const version of versions) {
+        const srcRunner = path.join(paths.legacyComponents, version, paths.name);
+        const destRunner = path.join(paths.components, version, paths.name);
+        result.push([srcRunner, srcRunner + ".json", version, destRunner, destRunner + ".json"]);
+      }
+    } catch {}
+    const legacySrc = path.join(paths.legacyRoot, paths.name);
+    result.push([legacySrc, legacySrc + ".json", "1.3.6", paths.legacyRunner, paths.legacyReceipt]);
+    return result;
+  }
+  async function adoptLegacyInstallIfNeeded() {
+    if (!paths.legacyRoot || path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return false;
+    try {
+      const legacyStat = await fs.lstat(paths.legacyRoot);
+      if (legacyStat.isSymbolicLink() || !legacyStat.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    let adopted = false;
+    for (const file of modelFiles) {
+      const dest = path.join(paths.model, file.name);
+      try {
+        if (await digestFile(dest) === file.sha256) continue;
+      } catch {}
+      const src = path.join(paths.legacyModel, file.name);
+      try {
+        const stat = await fs.lstat(src);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== file.bytes) continue;
+        if (await digestFile(src) !== file.sha256) continue;
+        if (await copyOrLinkRegularFile(src, dest, { mode: 0o600, allowLink: true })) adopted = true;
+      } catch {}
+    }
+    for (const [srcRunner, srcReceipt, release, destRunner, destReceipt] of legacyInstallCandidates()) {
+      try {
+        if (await verifyRunnerFiles(destRunner, destReceipt, release)) break;
+      } catch {}
+      try {
+        if (!await verifyRunnerFiles(srcRunner, srcReceipt, release)) continue;
+        await copyOrLinkRegularFile(srcRunner, destRunner, { mode: 0o700, allowLink: true, requireExec: true });
+        await copyOrLinkRegularFile(srcReceipt, destReceipt, { mode: 0o600, allowLink: false });
+        adopted = true;
+        break;
+      } catch {}
+    }
+    if (adopted) installProbeAt = -Infinity;
+    return adopted;
+  }
   async function verifiedComponent(current = false) {
     try {
       for (const file of modelFiles) if (await digestFile(path.join(paths.model, file.name)) !== file.sha256) return false;
       for (const [runner, receiptFile, release] of candidates(current)) {
         try {
-          const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
-          if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || receipt.release !== release || await digestFile(runner) !== receipt.sha256) continue;
-          const legacy = PRIVACY_COMPONENT_ABI === 1 && ["1.3.6", "1.3.9"].includes(release) && receipt.abi === undefined && receipt.model_revision === undefined;
-          if (!legacy && (receipt.abi !== PRIVACY_COMPONENT_ABI || receipt.model_revision !== PRIVACY_MODEL_REVISION)) continue;
+          if (!await verifyRunnerFiles(runner, receiptFile, release)) continue;
           return { runner, release };
         } catch { /* Missing targets never hide a verified ABI-compatible legacy component. */ }
       }
@@ -197,6 +301,13 @@ export function createPrivacyModel(options = {}) {
     };
     install = (async () => {
       report({ state: "downloading", error: null, downloaded_bytes: 0 });
+      await adoptLegacyInstallIfNeeded();
+      if (signal.aborted || stopped) throw privacyFailure("cancelled");
+      if (await verifiedComponent(true)) {
+        await pruneSupersededComponents();
+        report({ state: background ? "staged" : "installed", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES });
+        return;
+      }
       const fetchImpl = options.fetchImpl || await downloader(env);
       await fs.mkdir(paths.model, { recursive: true, mode: 0o700 });
       await fs.mkdir(path.dirname(paths.runner), { recursive: true, mode: 0o700 });
@@ -280,11 +391,21 @@ export function createPrivacyModel(options = {}) {
       let leaseOwnedByChild = false;
       try {
         if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
-        const component = await verifiedComponent();
+        let component = await verifiedComponent();
         if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        if (!component) {
+          await adoptLegacyInstallIfNeeded();
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+          component = await verifiedComponent();
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        }
         if (!component) {
           set({ state: "not_downloaded" });
           throw privacyFailure("not_downloaded");
+        }
+        if (paths.e5rtHome) {
+          await fs.mkdir(path.join(paths.e5rtHome, "Library", "Caches"), { recursive: true, mode: 0o700 });
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
         }
         activeRunner = component.runner;componentRelease = component.release;
         set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
@@ -298,6 +419,10 @@ export function createPrivacyModel(options = {}) {
         };
         if (stopped || generation !== loadGeneration) { reject(privacyFailure("cancelled"));return; }
         const workerEnv = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "GOMAXPROCS"].filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
+        if (paths.e5rtHome) {
+          workerEnv.HOME = paths.e5rtHome;
+          workerEnv.CFFIXED_USER_HOME = paths.e5rtHome;
+        }
         let current;
         try { current = (options.spawnImpl || spawn)(activeRunner, [paths.model], { env: workerEnv, stdio: ["pipe", "pipe", "ignore"], windowsHide: true }); }
         catch { if (generation === loadGeneration) fail();reject(privacyFailure("engine_unavailable"));return; }

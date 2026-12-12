@@ -73,14 +73,24 @@ function atomicWriteLeaseFile(filePath, payload, { exclusive = false } = {}) {
   }
 }
 
+function isSubpath(parentDir, childPath) {
+  if (typeof parentDir !== "string" || !parentDir || typeof childPath !== "string" || !childPath) return false;
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 export function privacyLockDomains(paths) {
   if (!paths || typeof paths !== "object") return [];
   const raw = [];
-  if (typeof paths.root === "string" && paths.root) {
-    raw.push(`${path.resolve(paths.root)}.locks`);
+  const resolvedRoot = typeof paths.root === "string" && paths.root ? path.resolve(paths.root) : null;
+  if (resolvedRoot) {
+    raw.push(`${resolvedRoot}.locks`);
   }
   if (typeof paths.e5rtCache === "string" && paths.e5rtCache) {
-    raw.push(`${path.resolve(path.dirname(paths.e5rtCache))}.locks`);
+    const e5rtParent = path.resolve(path.dirname(paths.e5rtCache));
+    if (!resolvedRoot || !isSubpath(resolvedRoot, e5rtParent)) {
+      raw.push(`${e5rtParent}.locks`);
+    }
   }
   return [...new Set(raw)].sort();
 }
@@ -387,11 +397,35 @@ export function measureCacheDirectoryBytes(dirPath, parentDir, { maxDepth = DEFA
   return total;
 }
 
+function isProtectedLegacyTarget(target, paths) {
+  if (typeof target !== "string" || !target || !paths || typeof paths !== "object") return false;
+  const resolved = path.resolve(target);
+  if (typeof paths.legacyCoremlCache === "string" && paths.legacyCoremlCache && resolved === path.resolve(paths.legacyCoremlCache)) {
+    return true;
+  }
+  if (typeof paths.legacyE5rtCache === "string" && paths.legacyE5rtCache && resolved === path.resolve(paths.legacyE5rtCache)) {
+    return true;
+  }
+  if (
+    typeof paths.legacyRoot === "string"
+    && paths.legacyRoot
+    && (!paths.root || path.resolve(paths.legacyRoot) !== path.resolve(paths.root))
+    && isSubpath(paths.legacyRoot, resolved)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function compiledCacheTargets(paths) {
   if (!paths || typeof paths !== "object") return [];
   const targets = [];
-  if (paths.coremlCache && paths.model) targets.push([paths.coremlCache, paths.model]);
-  if (paths.e5rtCache) targets.push([paths.e5rtCache, path.dirname(paths.e5rtCache)]);
+  if (paths.coremlCache && paths.model && !isProtectedLegacyTarget(paths.coremlCache, paths)) {
+    targets.push([paths.coremlCache, paths.model]);
+  }
+  if (paths.e5rtCache && !isProtectedLegacyTarget(paths.e5rtCache, paths)) {
+    targets.push([paths.e5rtCache, path.dirname(paths.e5rtCache)]);
+  }
   return targets;
 }
 
@@ -409,18 +443,56 @@ export async function clearCompiledPrivacyCaches(paths) {
   return cleared;
 }
 
+export function hasLegacyPrivacyInstall(paths) {
+  if (!paths || typeof paths !== "object" || typeof paths.legacyRoot !== "string" || !paths.legacyRoot) return false;
+  if (paths.root && path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return false;
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(paths.legacyRoot, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  const legacyDirCandidates = [paths.legacyModel, paths.legacyComponents].filter(
+    dir => typeof dir === "string" && dir && isSubpath(paths.legacyRoot, dir),
+  );
+  for (const dir of legacyDirCandidates) {
+    try {
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (stat && !stat.isSymbolicLink() && stat.isDirectory()) return true;
+    } catch {}
+  }
+  if (typeof paths.name === "string" && paths.name) {
+    const legacyRunner = path.join(paths.legacyRoot, paths.name);
+    if (measureRegularFileBytes(legacyRunner) > 0) return true;
+  }
+  return false;
+}
+
 export function probePrivacyDiskCacheBytes({ encryptedCachePath, paths } = {}) {
   const encrypted_disk_bytes = measureRegularFileBytes(encryptedCachePath);
-  const coreml_bytes = paths?.coremlCache && paths?.model
+  const coreml_bytes = paths?.coremlCache && paths?.model && !isProtectedLegacyTarget(paths.coremlCache, paths)
     ? measureCacheDirectoryBytes(paths.coremlCache, paths.model)
     : 0;
-  const e5rt_bytes = paths?.e5rtCache
+  const e5rt_bytes = paths?.e5rtCache && !isProtectedLegacyTarget(paths.e5rtCache, paths)
     ? measureCacheDirectoryBytes(paths.e5rtCache, path.dirname(paths.e5rtCache))
     : 0;
+  const legacy_coreml_bytes = paths?.legacyCoremlCache && paths?.legacyModel
+    ? measureCacheDirectoryBytes(paths.legacyCoremlCache, paths.legacyModel)
+    : 0;
+  const legacy_e5rt_bytes = paths?.legacyE5rtCache
+    ? measureCacheDirectoryBytes(paths.legacyE5rtCache, path.dirname(paths.legacyE5rtCache))
+    : 0;
+  const legacy_shared_bytes = legacy_coreml_bytes + legacy_e5rt_bytes;
+  const legacy_install_present = hasLegacyPrivacyInstall(paths);
   return {
     encrypted_disk_bytes,
     coreml_bytes,
     e5rt_bytes,
     disk_bytes: encrypted_disk_bytes + coreml_bytes + e5rt_bytes,
+    legacy_coreml_bytes,
+    legacy_e5rt_bytes,
+    legacy_shared_bytes,
+    legacy_install_present,
   };
 }

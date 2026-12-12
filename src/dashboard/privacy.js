@@ -46,12 +46,14 @@
     el("privacy-cancel").hidden = !busy;el("privacy-cancel").disabled = pending;
     el("privacy-retry").hidden = state.state !== "error" && !state.error && !cooldownSec;el("privacy-retry").disabled = pending;
     el("privacy-remove").hidden = busy || state.state === "not_downloaded";el("privacy-remove").disabled = pending;
-    const clearCacheButton = el("privacy-clear-cache"), cacheSize = el("privacy-cache-size");
-    if (clearCacheButton || cacheSize) {
+    const clearCacheButton = el("privacy-clear-cache"), cacheSize = el("privacy-cache-size"), legacyCacheNote = el("privacy-legacy-cache-note");
+    if (clearCacheButton || cacheSize || legacyCacheNote) {
       const cache = state.cache;
       const totalBytes = Number.isFinite(cache?.total_bytes) && cache.total_bytes > 0 ? cache.total_bytes : 0;
       const diskBytes = Number.isFinite(cache?.disk_bytes) && cache.disk_bytes > 0 ? cache.disk_bytes : 0;
       const memoryBytes = Number.isFinite(cache?.memory_bytes) && cache.memory_bytes > 0 ? cache.memory_bytes : 0;
+      const legacySharedBytes = Number.isFinite(cache?.legacy_shared_bytes) && cache.legacy_shared_bytes > 0 ? cache.legacy_shared_bytes : 0;
+      const legacyInstallPresent = cache?.legacy_install_present === true;
       const showCache = state.state !== "downloading" && (state.state !== "not_downloaded" || totalBytes > 0);
       if (cacheSize) {
         cacheSize.hidden = !showCache;
@@ -63,6 +65,19 @@
       if (clearCacheButton) {
         clearCacheButton.hidden = !showCache;
         clearCacheButton.disabled = busy || totalBytes === 0;
+      }
+      if (legacyCacheNote) {
+        if (legacySharedBytes > 0) {
+          legacyCacheNote.hidden = false;
+          words("privacy-legacy-cache-note", "privacy_legacy_cache_preserved", { size: formatBytes(legacySharedBytes) });
+        } else if (legacyInstallPresent && state.state === "not_downloaded") {
+          legacyCacheNote.hidden = false;
+          words("privacy-legacy-cache-note", "privacy_legacy_install_preserved");
+        } else {
+          legacyCacheNote.hidden = true;
+          legacyCacheNote.textContent = "";
+          legacyCacheNote.removeAttribute("data-i18n");
+        }
       }
     }
     if (state.state === "error" && cooldownSec > 0) {

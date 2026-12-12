@@ -507,7 +507,7 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
     "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options", "privacy-preview-box",
     "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
     "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
-    "privacy-clear-cache", "privacy-cache-size", "privacy-remove", "privacy-status", "privacy-device",
+    "privacy-clear-cache", "privacy-cache-size", "privacy-legacy-cache-note", "privacy-remove", "privacy-status", "privacy-device",
     "privacy-error", "privacy-dialog", "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict",
     "privacy-dialog-mode-hint", "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
     "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
@@ -602,6 +602,30 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
   assert.equal(nodes.get("privacy-clear-cache").disabled, true);
   assert.equal(nodes.get("privacy-status").textContent, "Loading locally");
   assert.equal(nodes.get("privacy-error").textContent, "");
+  assert.equal(nodes.get("privacy-legacy-cache-note").hidden, true);
+
+  // Legacy shared cache preservation reason is rendered clearly in EN & ZH when legacy files exist.
+  context.ccdxPrivacy.sync({
+    ...serverState,
+    state: "ready",
+    action_pending: false,
+    cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0, legacy_shared_bytes: 7168, legacy_install_present: true, legacy_shared_preserved_reason: "legacy_unmanaged" },
+  });
+  assert.equal(nodes.get("privacy-legacy-cache-note").hidden, false);
+  assert.match(nodes.get("privacy-legacy-cache-note").textContent, /7\.0 KiB.*1\.6\.16/i);
+  assert.match(zhCtx.ccdxLanguage.format("privacy_legacy_cache_preserved", { size: "7.0 KiB" }), /旧版共享缓存.*7\.0 KiB.*1\.6\.16/);
+
+  // After remove, if legacy install remains untouched without legacy caches, still explain why legacy files remain.
+  context.ccdxPrivacy.sync({
+    ...serverState,
+    enabled: false,
+    state: "not_downloaded",
+    action_pending: false,
+    cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0, legacy_shared_bytes: 0, legacy_install_present: true, legacy_shared_preserved_reason: "legacy_unmanaged" },
+  });
+  assert.equal(nodes.get("privacy-legacy-cache-note").hidden, false);
+  assert.match(nodes.get("privacy-legacy-cache-note").textContent, /Legacy local privacy files.*1\.6\.16/i);
+  assert.match(zhCtx.ccdxLanguage.format("privacy_legacy_install_preserved"), /旧版脱敏遗留文件.*1\.6\.16/);
 });
 
 test("live activity updates preserve full-status panels and reset runtime metrics on instance change", () => {

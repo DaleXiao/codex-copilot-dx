@@ -53,7 +53,7 @@ export function createLocalPrivacy(options = {}) {
     return Boolean(live && live.enabled && live.persist_cache);
   };
   let initialized = false;
-  let generation = 0, pending = null, disposed = false, clearingDiskCaches = false, lastResponse = null;
+  let generation = 0, pending = null, disposed = false, clearingDiskCaches = false, lastResponse = null, lastCacheAction = null;
   let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
   let policyEpoch = 0, lastPersistenceAllowed = isPersistenceAllowed(), confirmedComponentRelease = null;
   let cacheProbeAt = -Infinity, cacheProbeKey = "", cacheProbeValue = null;
@@ -91,6 +91,10 @@ export function createLocalPrivacy(options = {}) {
       ? detector.window_cache_bytes
       : 0;
     const memoryBytes = memoryDetectionBytes + memoryRuleBytes + memoryWindowBytes;
+    const legacySharedBytes = Number.isSafeInteger(cacheProbeValue.legacy_shared_bytes) && cacheProbeValue.legacy_shared_bytes > 0 ? cacheProbeValue.legacy_shared_bytes : 0;
+    const legacyCoremlBytes = Number.isSafeInteger(cacheProbeValue.legacy_coreml_bytes) && cacheProbeValue.legacy_coreml_bytes > 0 ? cacheProbeValue.legacy_coreml_bytes : 0;
+    const legacyE5rtBytes = Number.isSafeInteger(cacheProbeValue.legacy_e5rt_bytes) && cacheProbeValue.legacy_e5rt_bytes > 0 ? cacheProbeValue.legacy_e5rt_bytes : 0;
+    const legacyInstallPresent = cacheProbeValue.legacy_install_present === true;
     return {
       total_bytes: cacheProbeValue.disk_bytes + memoryBytes,
       disk_bytes: cacheProbeValue.disk_bytes,
@@ -101,6 +105,11 @@ export function createLocalPrivacy(options = {}) {
       memory_detection_bytes: memoryDetectionBytes,
       memory_rule_bytes: memoryRuleBytes,
       memory_window_bytes: memoryWindowBytes,
+      legacy_shared_bytes: legacySharedBytes,
+      legacy_coreml_bytes: legacyCoremlBytes,
+      legacy_e5rt_bytes: legacyE5rtBytes,
+      legacy_install_present: legacyInstallPresent,
+      legacy_shared_preserved_reason: (legacySharedBytes > 0 || legacyInstallPresent) ? "legacy_unmanaged" : null,
     };
   }
   function syncPolicyEpoch() {
@@ -198,6 +207,7 @@ export function createLocalPrivacy(options = {}) {
     last_check: lastCheck && { ...lastCheck,
       ...(lastCheck.continuing ? { continuing: detection.busy() || detector.pending_checks > 0 } : {}) }, last_response: lastResponse && { ...lastResponse }, detection: detectionSnap, rule_cache: ruleStats,
     cache: cacheSnapshot(detector, detectionSnap, ruleStats),
+    ...(lastCacheAction ? { last_cache_action: { ...lastCacheAction } } : {}),
     ...(actionError ? { error: actionError } : {}), revision: revision(saved), action_pending: Boolean(pending), scope: "conversation_text" }; };
   function loadKey() {
     if (keyLoaded) return;
@@ -342,6 +352,8 @@ export function createLocalPrivacy(options = {}) {
     } else if (input.action === "clear_cache") {
       if (pending || clearingDiskCaches || detection.busy() || model.busy()) throw privacyFailure("busy");
       const detector = model.snapshot?.() || {};
+      invalidateCacheProbe();
+      const beforeCache = cacheSnapshot(detector, detection.snapshot(), rules.stats());
       const hasCompiledCache = hasCompiledPrivacyCache(paths);
       const hasEncryptedDiskCache = measureRegularFileBytes(diskCache.filePath) > 0;
       const hadNativeWindowCache = detector.state === "ready" && Number.isSafeInteger(detector.window_cache_bytes) && detector.window_cache_bytes > 0;
@@ -440,12 +452,23 @@ export function createLocalPrivacy(options = {}) {
         rules.clear();
         invalidateCacheProbe();
       }
+      const afterCache = cacheSnapshot(model.snapshot?.() || {}, detection.snapshot(), rules.stats());
+      lastCacheAction = {
+        action: "clear_cache",
+        at: new Date().toISOString(),
+        cleared_bytes: Math.max(0, beforeCache.total_bytes - afterCache.total_bytes),
+        preserved_legacy_bytes: afterCache.legacy_shared_bytes,
+        preserved_legacy_install: afterCache.legacy_install_present,
+        reason: afterCache.legacy_shared_bytes > 0 ? "legacy_unmanaged" : null,
+      };
     } else if (input.action === "disable") {
       generation++;policyEpoch++;lastPersistenceAllowed = false;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink: true });detection.cancelQueued();model.stop();
       invalidateCacheProbe();
     } else if (input.action === "remove") {
       if (pending || clearingDiskCaches || detection.busy() || model.busy()) throw privacyFailure("busy");
       if (hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: ownLeaseIds() })) throw privacyFailure("shared_cache_busy");
+      invalidateCacheProbe();
+      const beforeCache = cacheSnapshot(model.snapshot?.() || {}, detection.snapshot(), rules.stats());
       const current = ++generation;
       actionError = null;
       behindUntil = 0;
@@ -513,6 +536,15 @@ export function createLocalPrivacy(options = {}) {
       detection.clearCache();
       rules.clear();
       invalidateCacheProbe();
+      const afterCache = cacheSnapshot(model.snapshot?.() || {}, detection.snapshot(), rules.stats());
+      lastCacheAction = {
+        action: "remove",
+        at: new Date().toISOString(),
+        cleared_bytes: Math.max(0, beforeCache.total_bytes - afterCache.total_bytes),
+        preserved_legacy_bytes: afterCache.legacy_shared_bytes,
+        preserved_legacy_install: afterCache.legacy_install_present,
+        reason: afterCache.legacy_shared_preserved_reason,
+      };
     } else if (input.action === "enable") {
       if (input.mode !== undefined && !PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");
       if (pending) return snapshot();

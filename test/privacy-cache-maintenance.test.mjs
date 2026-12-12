@@ -12,7 +12,7 @@ import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
+import { privacyLockDomains, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
@@ -30,11 +30,19 @@ async function waitPendingDone(privacy, maxTicks = 100) {
   }
 }
 
-test("privacyPaths exposes darwin CoreML/E5RT cache directories with CFFIXED_USER_HOME isolation and null elsewhere", () => {
+test("privacyPaths exposes exclusive privacy-v2 CoreML/E5RT cache directories alongside read-only legacy paths", () => {
   const darwinDefault = privacyPaths({ home: "/tmp/u-home", env: {}, platform: "darwin", arch: "arm64" });
+  assert.equal(path.basename(darwinDefault.root), "privacy-v2");
+  assert.equal(path.basename(darwinDefault.legacyRoot), "privacy");
   assert.equal(darwinDefault.coremlCache, path.join(darwinDefault.model, "coreml"));
+  assert.equal(darwinDefault.e5rtHome, path.join(darwinDefault.root, "e5rt-home"));
   assert.equal(
     darwinDefault.e5rtCache,
+    path.join(darwinDefault.e5rtHome, "Library", "Caches", darwinDefault.name, "com.apple.e5rt.e5bundlecache"),
+  );
+  assert.equal(darwinDefault.legacyCoremlCache, path.join(darwinDefault.legacyModel, "coreml"));
+  assert.equal(
+    darwinDefault.legacyE5rtCache,
     path.join("/tmp/u-home", "Library", "Caches", darwinDefault.name, "com.apple.e5rt.e5bundlecache"),
   );
 
@@ -46,16 +54,26 @@ test("privacyPaths exposes darwin CoreML/E5RT cache directories with CFFIXED_USE
   });
   assert.equal(
     darwinCffixed.e5rtCache,
+    path.join(darwinCffixed.e5rtHome, "Library", "Caches", darwinCffixed.name, "com.apple.e5rt.e5bundlecache"),
+  );
+  assert.equal(
+    darwinCffixed.legacyE5rtCache,
     path.join("/tmp/cf-home", "Library", "Caches", darwinCffixed.name, "com.apple.e5rt.e5bundlecache"),
   );
 
   const win = privacyPaths({ home: "/tmp/u-home", env: {}, platform: "win32", arch: "x64" });
   assert.equal(win.coremlCache, null);
+  assert.equal(win.e5rtHome, null);
   assert.equal(win.e5rtCache, null);
+  assert.equal(win.legacyCoremlCache, null);
+  assert.equal(win.legacyE5rtCache, null);
 
   const linux = privacyPaths({ home: "/tmp/u-home", env: {}, platform: "linux", arch: "x64" });
   assert.equal(linux.coremlCache, null);
+  assert.equal(linux.e5rtHome, null);
   assert.equal(linux.e5rtCache, null);
+  assert.equal(linux.legacyCoremlCache, null);
+  assert.equal(linux.legacyE5rtCache, null);
 });
 
 test("snapshot().cache measures all Option A cache layers, excludes model/components/key, and clear_cache wipes only caches", async t => {
@@ -678,15 +696,27 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
   await new Promise(resolve => procC.once("exit", resolve));
 });
 
-test("cross-process lease reclaims crashed-process leases and protects shared E5RT cache across different XDG_CACHE_HOME", async t => {
+test("cross-process lease reclaims crashed-process leases and keeps lock domains outside privacy-v2 root", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-xproc-crash-"));
-  const envA = { XDG_CONFIG_HOME: path.join(home, "cfg-a"), XDG_CACHE_HOME: path.join(home, "cache-a"), CFFIXED_USER_HOME: home };
-  const envB = { XDG_CONFIG_HOME: path.join(home, "cfg-b"), XDG_CACHE_HOME: path.join(home, "cache-b"), CFFIXED_USER_HOME: home };
+  const sharedCache = path.join(home, "cache-shared");
+  const envA = { XDG_CONFIG_HOME: path.join(home, "cfg-a"), XDG_CACHE_HOME: sharedCache, CFFIXED_USER_HOME: home };
+  const envB = { XDG_CONFIG_HOME: path.join(home, "cfg-b"), XDG_CACHE_HOME: sharedCache, CFFIXED_USER_HOME: home };
+  const envOther = { XDG_CONFIG_HOME: path.join(home, "cfg-c"), XDG_CACHE_HOME: path.join(home, "cache-other"), CFFIXED_USER_HOME: home };
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
   const setupA = setupVerifiedRealModelFixtures(home, envA);
   const pathsB = privacyPaths({ home, env: envB, platform: "darwin", arch: "arm64" });
-  assert.equal(setupA.paths.e5rtCache, pathsB.e5rtCache, "different XDG_CACHE_HOME still shares darwin E5RT cache");
+  const pathsOther = privacyPaths({ home, env: envOther, platform: "darwin", arch: "arm64" });
+  assert.equal(setupA.paths.e5rtCache, pathsB.e5rtCache, "same XDG_CACHE_HOME shares exclusive privacy-v2 E5RT cache");
+  assert.notEqual(setupA.paths.e5rtCache, pathsOther.e5rtCache, "different XDG_CACHE_HOME isolates privacy-v2 E5RT cache");
+  const domains = privacyLockDomains(pathsB);
+  assert.deepEqual(domains, [`${path.resolve(pathsB.root)}.locks`], "privacy-v2 lock domain stays strictly outside paths.root");
+  const externalDomains = privacyLockDomains({
+    root: pathsB.root,
+    e5rtCache: path.join(home, "external-e5rt", "com.apple.e5rt.e5bundlecache"),
+  });
+  assert.equal(externalDomains.length, 2, "external custom e5rtCache adds a second canonical lock domain");
+
   const e5rtFile = path.join(pathsB.e5rtCache, "bundle", "shared.e5");
   writeFileSized(e5rtFile, Buffer.alloc(2048, 8));
 
@@ -734,7 +764,7 @@ test("cross-process lease reclaims crashed-process leases and protects shared E5
   const privacyB = createLocalPrivacy({ home, env: envB, platform: "darwin", arch: "arm64", model: mockModelB });
   t.after(() => privacyB.close());
 
-  // While Process A is alive (even under a different XDG_CACHE_HOME), Process B must refuse to delete shared E5RT cache.
+  // While Process A is alive, Process B must refuse to delete shared privacy-v2 E5RT cache.
   await assert.rejects(
     privacyB.action({ action: "clear_cache", revision: privacyB.snapshot().revision }),
     { code: "ccdx_privacy_shared_cache_busy" },
@@ -746,10 +776,205 @@ test("cross-process lease reclaims crashed-process leases and protects shared E5
   procA.kill("SIGKILL");
   await exited;
 
-  // Process B reclaims the dead-PID lease automatically and clears shared E5RT cache cleanly.
+  // Process B reclaims the dead-PID lease automatically and clears shared privacy-v2 E5RT cache cleanly.
   const cleared = await privacyB.action({ action: "clear_cache", revision: privacyB.snapshot().revision });
   assert.equal(cleared.cache.e5rt_bytes, 0);
   assert.equal(fs.existsSync(pathsB.e5rtCache), false);
+});
+
+test("mixed-version v1.6.16 active detection: new version isolates caches, preserves legacy shared files with reason on clear_cache and remove, and frees exclusive disk caches", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-mixed-v1616-"));
+  const env = {
+    XDG_CONFIG_HOME: path.join(home, "cfg"),
+    XDG_CACHE_HOME: path.join(home, "cache"),
+    CFFIXED_USER_HOME: home,
+  };
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
+  const weights = Buffer.from("synthetic-legacy-v1616-weights");
+  const modelFiles = [{ name: "model_int8.onnx", bytes: weights.length, sha256: sha(weights) }];
+
+  // Seed ONLY the legacy v1.6.16 install layout (<cache>/codex-copilot-dx/privacy + ~/Library/Caches/.../e5bundlecache).
+  const legacyWeightsPath = path.join(paths.legacyModel, "model_int8.onnx");
+  const legacyRunnerPath = path.join(paths.legacyComponents, paths.release, paths.name);
+  const legacyReceiptPath = legacyRunnerPath + ".json";
+  const legacyCoremlFile = path.join(paths.legacyCoremlCache, "compiled.mlmodelc", "weights.bin");
+  const legacyE5rtFile = path.join(paths.legacyE5rtCache, "bundle", "graph.e5");
+  const workerScript = `#!/usr/bin/env node
+const readline = require("node:readline");
+const gateFile = process.env.CCDX_TEST_GATE_FILE || "";
+const fs = require("node:fs");
+process.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device: "Neural Engine", window_cache: true, window_plan: true, cancel_between_windows: true, cpu_short_batch: true, window_cache_entries: 0, window_cache_bytes: 0 }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.cancel_id) return;
+  const finish = () => {
+    process.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []), complete: true }) + "\\n");
+  };
+  if (!gateFile || fs.existsSync(gateFile)) { finish(); return; }
+  const timer = setInterval(() => {
+    if (fs.existsSync(gateFile)) { clearInterval(timer); finish(); }
+  }, 15);
+  timer.unref?.();
+});
+`;
+  writeFileSized(legacyWeightsPath, weights);
+  writeFileSized(legacyRunnerPath, workerScript);
+  fs.chmodSync(legacyRunnerPath, 0o700);
+  writeFileSized(legacyReceiptPath, JSON.stringify({
+    release: paths.release,
+    abi: PRIVACY_COMPONENT_ABI,
+    model_revision: PRIVACY_MODEL_REVISION,
+    sha256: sha(Buffer.from(workerScript)),
+  }) + "\n");
+  writeFileSized(legacyCoremlFile, Buffer.alloc(4096, 1));
+  writeFileSized(legacyE5rtFile, Buffer.alloc(3072, 2));
+
+  const settingsFile = userSettingsPath({ home, env });
+  writeFileSized(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }) + "\n");
+  const privacyKeyPath = path.join(path.dirname(settingsFile), "privacy-key");
+  const privacyKeyBytes = Buffer.alloc(32, 0x33);
+  writeFileSized(privacyKeyPath, privacyKeyBytes);
+  fs.chmodSync(privacyKeyPath, 0o600);
+
+  // Process A simulates v1.6.16: runs directly against paths.legacyRoot with NO lease protocol and holds an active detection job.
+  const gateFile = path.join(home, "release-legacy-a.gate");
+  const legacyProcessAScript = `
+    import { spawn } from "node:child_process";
+    import { createInterface } from "node:readline";
+    import fs from "node:fs";
+    const child = spawn(process.execPath, [${JSON.stringify(legacyRunnerPath)}, ${JSON.stringify(paths.legacyModel)}], {
+      env: { ...process.env, HOME: ${JSON.stringify(home)}, CFFIXED_USER_HOME: ${JSON.stringify(home)}, CCDX_TEST_GATE_FILE: ${JSON.stringify(gateFile)} },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const ready = JSON.parse((await lines.next()).value);
+    if (!ready.ready) process.exit(2);
+    child.stdin.write(JSON.stringify({ id: 1, texts: ["legacy v1.6.16 in-flight check"] }) + "\\n");
+    process.stdout.write(JSON.stringify({ event: "legacy_in_flight", worker_pid: child.pid }) + "\\n");
+    const reply = JSON.parse((await lines.next()).value);
+    const coremlIntact = fs.existsSync(${JSON.stringify(legacyCoremlFile)});
+    const e5rtIntact = fs.existsSync(${JSON.stringify(legacyE5rtFile)});
+    const weightsIntact = fs.existsSync(${JSON.stringify(legacyWeightsPath)});
+    const runnerIntact = fs.existsSync(${JSON.stringify(legacyRunnerPath)});
+    process.stdout.write(JSON.stringify({ event: "legacy_done", complete: reply.complete === true, coremlIntact, e5rtIntact, weightsIntact, runnerIntact }) + "\\n");
+    child.kill();
+    await new Promise(resolve => child.once("exit", resolve));
+  `;
+  const procA = spawn(process.execPath, ["--input-type=module", "-e", legacyProcessAScript], { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { try { procA.kill("SIGKILL"); } catch {} });
+  await waitForLine(procA.stdout, msg => msg.event === "legacy_in_flight", "Legacy v1.6.16 Process A in-flight");
+
+  // Process B runs this PR: starts with ONLY legacy files present, adopts immutable weights/runner read-only into privacy-v2,
+  // and isolates worker argv[1] + HOME/CFFIXED_USER_HOME to privacy-v2.
+  const spawnedCalls = [];
+  const modelB = createPrivacyModel({
+    home,
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    modelFiles,
+    spawnImpl(runnerFile, args, spawnOpts) {
+      spawnedCalls.push({ runnerFile, args, env: spawnOpts?.env });
+      return spawn(process.execPath, [runnerFile, ...args], { env: { ...process.env, ...spawnOpts?.env }, stdio: ["pipe", "pipe", "ignore"] });
+    },
+  });
+  let clock = 10_000;
+  const privacyB = createLocalPrivacy({
+    home,
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    model: modelB,
+    now: () => clock,
+    cacheSaveDebounceMs: 10,
+  });
+  t.after(() => { privacyB.close();modelB.close(); });
+
+  await modelB.load();
+  await waitPendingDone(privacyB);
+  assert.equal(modelB.snapshot().state, "ready");
+  assert.equal(spawnedCalls.length >= 1, true);
+  assert.equal(spawnedCalls[0].args[0], paths.model, "new version must pass exclusive privacy-v2 model dir to worker");
+  assert.equal(spawnedCalls[0].env.HOME, paths.e5rtHome, "new version must isolate darwin worker HOME to privacy-v2/e5rt-home");
+  assert.equal(spawnedCalls[0].env.CFFIXED_USER_HOME, paths.e5rtHome, "new version must isolate darwin worker CFFIXED_USER_HOME to privacy-v2/e5rt-home");
+
+  // Sub-case 1: Only legacy shared caches exist on disk while v1.6.16 is detecting -> clear_cache preserves legacy files & reports reason.
+  const onlyLegacyCleared = await privacyB.action({ action: "clear_cache", revision: privacyB.snapshot().revision });
+  assert.equal(fs.existsSync(legacyCoremlFile), true, "legacy CoreML cache must be preserved while v1.6.16 runs");
+  assert.equal(fs.existsSync(legacyE5rtFile), true, "legacy E5RT cache must be preserved while v1.6.16 runs");
+  assert.equal(onlyLegacyCleared.cache.legacy_shared_bytes, 4096 + 3072);
+  assert.equal(onlyLegacyCleared.cache.legacy_coreml_bytes, 4096);
+  assert.equal(onlyLegacyCleared.cache.legacy_e5rt_bytes, 3072);
+  assert.equal(onlyLegacyCleared.cache.legacy_shared_preserved_reason, "legacy_unmanaged");
+  assert.equal(onlyLegacyCleared.last_cache_action.action, "clear_cache");
+  assert.equal(onlyLegacyCleared.last_cache_action.preserved_legacy_bytes, 4096 + 3072);
+  assert.equal(onlyLegacyCleared.last_cache_action.reason, "legacy_unmanaged");
+
+  // Sub-case 2: New-version-exclusive caches exist inside privacy-v2 while v1.6.16 is STILL detecting ->
+  // clear_cache genuinely frees exclusive disk space, keeps privacy-v2 weights/component/key/settings AND legacy files intact.
+  const exclusiveCoremlFile = path.join(paths.coremlCache, "compiled.mlmodelc", "weights.bin");
+  const exclusiveE5rtFile = path.join(paths.e5rtCache, "bundle", "graph.e5");
+  writeFileSized(exclusiveCoremlFile, Buffer.alloc(5120, 4));
+  writeFileSized(exclusiveE5rtFile, Buffer.alloc(2560, 5));
+  const encryptedCachePath = privacyDetectionCachePath({ home, env, platform: "darwin", arch: "arm64" });
+  const seedStore = createPrivacyDetectionCacheStore({ home, env, platform: "darwin", arch: "arm64", saveDebounceMs: 10 });
+  seedStore.activate({ keyBytes: privacyKeyBytes, modelRevision: PRIVACY_MODEL_REVISION, componentRelease: paths.release });
+  seedStore.record("exclusive-cache-entry", [{ start: 0, end: 5, label: "common_secret", score: 0.99 }]);
+  seedStore.close();
+  assert.equal(fs.existsSync(encryptedCachePath), true);
+
+  clock += 3_000;
+  const beforeExclusiveClear = privacyB.snapshot();
+  assert.ok(beforeExclusiveClear.cache.disk_bytes >= 5120 + 2560);
+  const afterExclusiveClear = await privacyB.action({ action: "clear_cache", revision: beforeExclusiveClear.revision });
+  assert.equal(afterExclusiveClear.cache.disk_bytes, 0);
+  assert.equal(afterExclusiveClear.cache.coreml_bytes, 0);
+  assert.equal(afterExclusiveClear.cache.e5rt_bytes, 0);
+  assert.equal(afterExclusiveClear.cache.encrypted_disk_bytes, 0);
+  assert.equal(fs.existsSync(paths.coremlCache), false, "exclusive privacy-v2 CoreML cache must be deleted");
+  assert.equal(fs.existsSync(paths.e5rtCache), false, "exclusive privacy-v2 E5RT cache must be deleted");
+  assert.equal(fs.existsSync(encryptedCachePath), false, "exclusive encrypted detection cache must be deleted");
+  assert.ok(afterExclusiveClear.last_cache_action.cleared_bytes >= 5120 + 2560);
+  assert.equal(afterExclusiveClear.cache.legacy_shared_bytes, 4096 + 3072);
+  assert.equal(afterExclusiveClear.cache.legacy_shared_preserved_reason, "legacy_unmanaged");
+  assert.equal(fs.existsSync(path.join(paths.model, "model_int8.onnx")), true, "privacy-v2 ONNX weights must stay intact");
+  assert.equal(fs.existsSync(paths.runner), true, "privacy-v2 native component must stay intact");
+  assert.equal(fs.existsSync(privacyKeyPath), true, "privacy-key must stay intact");
+  assert.equal(readUserSettings({ home, env }).privacy_enabled, true);
+  assert.equal(fs.existsSync(legacyCoremlFile), true, "legacy CoreML cache must remain untouched");
+  assert.equal(fs.existsSync(legacyE5rtFile), true, "legacy E5RT cache must remain untouched");
+  await waitPendingDone(privacyB);
+
+  // Sub-case 3: While v1.6.16 is STILL detecting, Process B calls remove -> deletes ONLY privacy-v2,
+  // never touches legacyRoot/legacyE5rtCache, stays not_downloaded, and reports legacy preservation reason.
+  const removed = await privacyB.action({ action: "remove", revision: privacyB.snapshot().revision });
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.state, "not_downloaded");
+  assert.equal(fs.existsSync(paths.root), false, "remove must delete exclusive privacy-v2 root");
+  assert.equal(fs.existsSync(legacyWeightsPath), true, "remove must NEVER delete legacy v1.6.16 weights");
+  assert.equal(fs.existsSync(legacyRunnerPath), true, "remove must NEVER delete legacy v1.6.16 component");
+  assert.equal(fs.existsSync(legacyCoremlFile), true, "remove must NEVER delete legacy v1.6.16 CoreML cache");
+  assert.equal(fs.existsSync(legacyE5rtFile), true, "remove must NEVER delete legacy v1.6.16 E5RT cache");
+  assert.equal(removed.cache.legacy_shared_bytes, 4096 + 3072);
+  assert.equal(removed.cache.legacy_install_present, true);
+  assert.equal(removed.cache.legacy_shared_preserved_reason, "legacy_unmanaged");
+  assert.equal(removed.last_cache_action.action, "remove");
+  assert.equal(removed.last_cache_action.reason, "legacy_unmanaged");
+  assert.equal(await modelB.installed(), false, "remove must not silently revive legacy install on installed()");
+
+  // Release legacy v1.6.16 Process A's in-flight check and confirm it completes cleanly with all shared files intact.
+  const legacyDonePromise = waitForLine(procA.stdout, msg => msg.event === "legacy_done", "Legacy v1.6.16 Process A done");
+  writeFileSized(gateFile, "release\n");
+  const legacyDone = await legacyDonePromise;
+  assert.equal(legacyDone.complete, true);
+  assert.equal(legacyDone.coremlIntact, true);
+  assert.equal(legacyDone.e5rtIntact, true);
+  assert.equal(legacyDone.weightsIntact, true);
+  assert.equal(legacyDone.runnerIntact, true);
+  await new Promise(resolve => procA.once("exit", resolve));
 });
 
 test("two instances using custom mock models enforce shared lease exclusivity during active detection", async t => {

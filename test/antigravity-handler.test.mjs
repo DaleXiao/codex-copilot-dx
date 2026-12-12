@@ -3477,3 +3477,74 @@ test("Antigravity Copilot and Google passthrough turns record history and serial
   assert.ok(prep.history.samples >= 2, `expected history samples >= 2, got ${prep.history.samples}`);
   assert.ok(prep.serialization.samples >= 2, `expected serialization samples >= 2, got ${prep.serialization.samples}`);
 });
+
+test("video attachments fail fast on Copilot routes while native Google and Custom Native Gemini preserve them", async () => {
+  const videoBytes = Buffer.from("synthetic-mp4-video-stream").toString("base64");
+  const nativeSeen = [];
+  const f = fixture({
+    privacy: {
+      async prepareSession(input) {
+        return { body: input, count: 0, restoreText: v => v, restoreValue: v => v, restoreToolValue: v => v, release() {} };
+      },
+    },
+    resolveNativeModel: model => model === "ccdx-gemini-api_fixture-native" ? {
+      id: model,
+      model: "gemini-native-video",
+      source: "api_fixture",
+      maxTokens: 1_000_000,
+      transport: {
+        profileId: () => "api-fixture-profile",
+        client: {
+          async gemini(payload, options) {
+            options.onUpstreamStart();
+            nativeSeen.push(payload);
+            return new Response(
+              'data: {"candidates":[{"content":{"role":"model","parts":[{"file_data":{"mime_type":"video/mp4","file_uri":"gs://bucket/rendered.mp4"}}]},"finishReason":"STOP"}]}\n\n',
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          },
+        },
+      },
+    } : null,
+  });
+
+  const videoParts = [
+    { text: "describe this clip" },
+    { inlineData: { mimeType: "video/mp4", data: videoBytes }, videoMetadata: { fps: 1 } },
+  ];
+
+  // 1) Copilot route rejects video/mp4 locally with 400 + x-should-retry: false without calling Copilot.
+  const copilotRes = await invoke(f.handler, {
+    model: alias,
+    requestType: "agent",
+    request: { contents: [{ role: "user", parts: videoParts }] },
+  }).done;
+  assert.equal(copilotRes.status, 400, copilotRes.text);
+  assert.equal(copilotRes.res.headers["x-should-retry"], "false");
+  assert.match(copilotRes.text, /Video attachments are not supported by the Copilot Chat route/);
+  assert.equal(f.copilot.length, 0);
+
+  // 2) Native Google passthrough preserves video/mp4 inlineData and videoMetadata verbatim.
+  const googleRes = await invoke(f.handler, {
+    model: "gemini-3.8-flash-tiered",
+    requestType: "agent",
+    request: { contents: [{ role: "user", parts: videoParts }] },
+  }).done;
+  assert.equal(googleRes.status, 200, googleRes.text);
+  assert.equal(f.google.length, 1);
+  assert.deepEqual(JSON.parse(f.google[0].request.body).request.contents[0].parts, videoParts);
+
+  // 3) Custom Native Gemini preserves video/mp4 inlineData, videoMetadata, and snake_case file_data/file_uri
+  //    both inbound and as a visible outbound file_data.file_uri response part.
+  const customParts = [
+    ...videoParts,
+    { file_data: { mime_type: "video/mp4", file_uri: "gs://bucket/demo.mp4" } },
+  ];
+  const customRes = await invoke(f.handler, {
+    contents: [{ role: "user", parts: customParts }],
+  }, { gateway: { model: "ccdx-gemini-api_fixture-native", launch: {}, method: "streamGenerateContent" } }).done;
+  assert.equal(customRes.status, 200, customRes.text);
+  assert.equal(nativeSeen.length, 1);
+  assert.deepEqual(nativeSeen[0].request.contents[0].parts, customParts);
+  assert.match(customRes.text, /"file_uri":"gs:\/\/bucket\/rendered\.mp4"/);
+});

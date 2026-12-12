@@ -562,3 +562,50 @@ test("retainAntigravityChatMessages handles normalized empty assistant content, 
   assert.equal(kept.messages[4].tool_call_id, "c3");
   assert.equal(kept.messages[5].content, "switch task");
 });
+
+test("video attachments fail fast with actionable guidance on Antigravity Copilot routes without echoing user data", () => {
+  const sentinel = "SECRET_VIDEO_PAYLOAD_SENTINEL";
+  const secretData = Buffer.from(sentinel).toString("base64");
+  const assertVideoUnsupported = (fn, expectLocation = false) => {
+    assert.throws(fn, error => {
+      assert.equal(error.statusCode, 400);
+      assert.equal(error.code, "ccdx_antigravity_video_unsupported");
+      assert.equal(error.noRetry, true);
+      assert.match(error.message, /Video attachments are not supported by the Copilot Chat route/);
+      assert.match(error.message, /native Gemini model/);
+      if (expectLocation) assert.match(error.message, /^Message \d+, part \d+\. /);
+      assert.doesNotMatch(error.message, new RegExp(sentinel));
+      assert.doesNotMatch(error.message, new RegExp(secretData));
+      return true;
+    });
+  };
+
+  // Gemini inlineData (camelCase) and inline_data (snake_case)
+  assertVideoUnsupported(() => antigravityToChat({
+    contents: [{ role: "user", parts: [{ inlineData: { mimeType: "video/mp4", data: secretData } }] }],
+  }, { model: "gemini-4-carbon", effort: "high" }), true);
+  assertVideoUnsupported(() => antigravityToChat({
+    contents: [{ role: "user", parts: [{ inline_data: { mime_type: "video/webm", data: secretData } }] }],
+  }, { model: "gemini-4-carbon", effort: "high" }), true);
+
+  // Gemini videoMetadata / video_metadata (with image or standalone)
+  assertVideoUnsupported(() => antigravityToChat({
+    contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "aGVsbG8=" }, videoMetadata: { fps: 1 } }] }],
+  }, { model: "gemini-4-carbon", effort: "high" }), true);
+  assertVideoUnsupported(() => antigravityToChat({
+    contents: [{ role: "user", parts: [{ video_metadata: { start_offset: "0s" } }] }],
+  }, { model: "gemini-4-carbon", effort: "high" }), true);
+
+  // OpenAI Chat Gateway video shapes
+  for (const part of [
+    { type: "video_url", video_url: { url: `data:video/mp4;base64,${secretData}` } },
+    { type: "input_video", input_video: { data: secretData, format: "mp4" } },
+    { type: "image_url", image_url: { url: `data:video/mp4;base64,${secretData}` } },
+    { type: "file", file: { file_data: `data:video/webm;base64,${secretData}` } },
+  ]) {
+    assertVideoUnsupported(() => antigravityChatRequest({
+      model: "ccdx-copilot-gemini-4-carbon-high",
+      messages: [{ role: "user", content: [part] }],
+    }), false);
+  }
+});

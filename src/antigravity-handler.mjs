@@ -452,6 +452,7 @@ export function createAntigravityHandler({
   bindGatewaySource,
   groupCapable = () => false,
   withCatalogIdentifiers = merge => merge(new Map()),
+  antigravityPayloadOptions = {},
   generationSettings = () => ({ selection: selectedModels(), copilotTimeoutMs, copilotStreamIdleTimeoutMs, preferred: defaultModel() }),
 } = {}) {
   if (![GOOGLE_ORIGIN, "https://cloudcode-pa.googleapis.com"].includes(googleOrigin)) {
@@ -482,6 +483,7 @@ export function createAntigravityHandler({
     streamIdleTimeoutMs,
     streamIdleTimeoutConfigured,
     keepaliveIntervalMs,
+    antigravityPayloadOptions,
     continuationStore,
     continuation,
     continuationIdentity,

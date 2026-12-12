@@ -41,6 +41,17 @@ function nonNegativeInt(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
+export function imageOptimizationConfig() {
+  return {
+    disabled: IMG_OPT_DISABLED,
+    maxDim: IMG_MAX_DIM,
+    quality: IMG_QUALITY,
+    concurrency: IMG_CONCURRENCY,
+    maxUpstreamBodyBytes: positiveInt(process.env.CCDX_MAX_UPSTREAM_BODY_BYTES, MAX_UPSTREAM_BODY_BYTES),
+    oversizeProfiles: OVERSIZE_IMAGE_PROFILES,
+  };
+}
+
 export function imageConstraintsForModel(modelId, { maxDim = IMG_MAX_DIM } = {}) {
   const model = String(modelId || "").trim().toLowerCase();
   const maxLongEdge = Math.min(positiveInt(maxDim, IMG_MAX_DIM), IMG_MAX_DIM, 2048);

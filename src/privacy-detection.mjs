@@ -265,7 +265,8 @@ export function createPrivacyDetection(model, {
           }
         }
         onBatchExecuted?.({ executedRelease, beforeSnapshot: beforeSnap, afterSnapshot: afterSnap });
-        const afterPolicyState = capturePolicyState();
+        const canPersistColdResult = batch.some(entry => entry.diskEpoch === -1 && entry.allowedAtStart);
+        const afterPolicyState = canPersistColdResult ? capturePolicyState() : null;
         for (let index = 0; index < batch.length; index++) {
           const entry = batch[index];
           const coldStartPersist = Boolean(
@@ -302,17 +303,17 @@ export function createPrivacyDetection(model, {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     const callerSignal = signal;
     const findCacheEpoch = cacheEpoch;
-    const findDiskEpoch = captureDiskEpoch();
-    const findPolicyState = capturePolicyState();
-    let staged, waiters, assemblies;
+    let diskState, staged, waiters, assemblies;
+    const diskStateForWork = () => diskState ??= { epoch: captureDiskEpoch(), policy: capturePolicyState() };
     const results = [], slots = allowPartial ? [] : null;let newBytes = 0, waitingBytes = 0;
     const lookup = (text, key, known) => {
       if (known !== undefined) return { value: known, entry: null };
       staged ??= new Map();waiters ??= new Set();
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
+        const { epoch, policy } = diskStateForWork();
         entry = Promise.withResolvers();entry.promise.catch(() => {});
-        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: findDiskEpoch, policyEpoch: findPolicyState?.policyEpoch, allowedAtStart: findPolicyState ? findPolicyState.allowed === true : false });
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: epoch, policyEpoch: policy?.policyEpoch, allowedAtStart: policy?.allowed === true });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -361,9 +362,10 @@ export function createPrivacyDetection(model, {
           });
           const pieceEntries = pieceLookups.filter(item => item.entry).map(item => item.entry);
           const assemblyCacheEpoch = pieceEntries.every(entry => entry.cacheEpoch === findCacheEpoch) ? findCacheEpoch : -1;
-          const assemblyDiskEpoch = findDiskEpoch === undefined
+          const { epoch } = diskStateForWork();
+          const assemblyDiskEpoch = epoch === undefined
             ? undefined
-            : (findDiskEpoch >= 0 && pieceEntries.every(entry => entry.diskEpoch === findDiskEpoch) ? findDiskEpoch : -1);
+            : (epoch >= 0 && pieceEntries.every(entry => entry.diskEpoch === epoch) ? epoch : -1);
           (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value), cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch });
           slots?.push({ kind: "assembly", key: assembledKey, text, pieces, cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
           results.push(null);

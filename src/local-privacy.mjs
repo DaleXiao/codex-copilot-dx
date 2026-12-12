@@ -48,10 +48,8 @@ export function createLocalPrivacy(options = {}) {
     try { return settings(); }
     catch { return null; }
   };
-  const isPersistenceAllowed = () => {
-    const live = livePolicySafe();
-    return Boolean(live && live.enabled && live.persist_cache);
-  };
+  const allowsPersistence = live => live?.enabled === true && live.persist_cache === true;
+  const isPersistenceAllowed = () => allowsPersistence(livePolicySafe());
   let initialized = false;
   let generation = 0, pending = null, disposed = false, clearingDiskCaches = false, lastResponse = null, lastCacheAction = null;
   let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
@@ -112,19 +110,19 @@ export function createLocalPrivacy(options = {}) {
       legacy_shared_preserved_reason: (legacySharedBytes > 0 || legacyInstallPresent) ? "legacy_unmanaged" : null,
     };
   }
-  function syncPolicyEpoch() {
-    const allowed = isPersistenceAllowed();
+  const readCacheState = () => model.cacheState?.() ?? model.snapshot?.();
+  function syncPolicyEpoch(allowed = isPersistenceAllowed()) {
     if (lastPersistenceAllowed && !allowed) policyEpoch++;
     lastPersistenceAllowed = allowed;
     return allowed;
   }
-  function resolveActualComponentRelease(detector = model.snapshot?.()) {
+  function resolveActualComponentRelease(detector) {
     if (detector?.state !== "ready") return null;
     return typeof detector.component_release === "string" && detector.component_release
       ? detector.component_release
       : null;
   }
-  function reconcileComponentState(detector = model.snapshot?.()) {
+  function reconcileComponentState(detector) {
     const actualRelease = resolveActualComponentRelease(detector);
     if (actualRelease) {
       if (confirmedComponentRelease !== null && confirmedComponentRelease !== actualRelease) {
@@ -137,7 +135,7 @@ export function createLocalPrivacy(options = {}) {
     }
     return actualRelease;
   }
-  function isStagedUpgradeReadyForIdleSwitch(detector = model.snapshot?.()) {
+  function isStagedUpgradeReadyForIdleSwitch(detector) {
     return Boolean(
       detector?.state === "ready"
       && detector.component_update === "staged"
@@ -151,10 +149,10 @@ export function createLocalPrivacy(options = {}) {
       && !model.busy()
     );
   }
-  function syncDiskCache({ allowLoadKey = false, forceUnlink = true, detector = model.snapshot?.() } = {}) {
+  function syncDiskCache({ allowLoadKey = false, forceUnlink = true, detector = readCacheState(), persistenceAllowed } = {}) {
     if (disposed) return;
     const actualRelease = reconcileComponentState(detector);
-    const allowed = syncPolicyEpoch();
+    const allowed = syncPolicyEpoch(persistenceAllowed);
     if (!allowed) {
       diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink });
       return;
@@ -227,16 +225,22 @@ export function createLocalPrivacy(options = {}) {
   }
   const find = (texts, options) => detection.find(texts, options);
   async function prepare(body, { protocol, client, signal, res, policy, onSession, onPrivacyWarmCancel } = {}) {
-    const saved = policy || settings();if (!saved.enabled) { if (diskCache.isActive()) syncDiskCache({ allowLoadKey: false, forceUnlink: true });return body; }
+    const live = policy ? livePolicySafe() : settings();
+    const saved = policy || live;
+    const persistenceAllowed = allowsPersistence(live);
+    if (!saved.enabled) {
+      if (diskCache.isActive()) syncDiskCache({ persistenceAllowed });
+      return body;
+    }
     if (disposed) throw privacyFailure("engine_unavailable");
     if (clearingDiskCaches) throw privacyFailure("busy");
     loadKey();
-    const detectorBefore = model.snapshot?.() || {};
+    const detectorBefore = readCacheState();
     if (isStagedUpgradeReadyForIdleSwitch(detectorBefore)) {
       detection.clearMemoryCache();
       diskCache.deactivateAndWipe({ unlinkDisk: false });
     } else {
-      syncDiskCache({ allowLoadKey: true, forceUnlink: false, detector: detectorBefore });
+      syncDiskCache({ allowLoadKey: true, forceUnlink: false, detector: detectorBefore, persistenceAllowed });
     }
     markRequestPhase("privacy");
     const start = performance.now();

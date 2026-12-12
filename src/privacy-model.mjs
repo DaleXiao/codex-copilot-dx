@@ -616,7 +616,9 @@ export function createPrivacyModel(options = {}) {
       pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
       consecutive_failures: consecutiveFailures, retry_after_ms: retryAt > now() ? retryAt - now() : 0 };
   }
-  return { paths, snapshot, installed, download, load, find, stop, stopAndWait,
+  const cacheState = () => ({ state: state.state, component_release: componentRelease, component_update: state.component_update,
+    target_component_release: paths.release, pending_checks: jobs.size });
+  return { paths, snapshot, cacheState, installed, download, load, find, stop, stopAndWait,
     activeLeaseIds: () => new Set(activeLeases.keys()),
     async remove() {
       if (hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: activeLeases.keys() })) {

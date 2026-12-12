@@ -380,6 +380,7 @@ export function createPrivacyDetectionCacheStore(options = {}) {
 
   function deactivateAndWipe({ unlinkDisk = true, forceUnlink = true } = {}) {
     const wasActive = active;
+    if (!wasActive && (!unlinkDisk || (!forceUnlink && knownAbsentOnDisk))) return;
     epoch++;
     cancelSaveTimer();
     active = false;

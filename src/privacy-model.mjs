@@ -196,7 +196,7 @@ export function createPrivacyModel(options = {}) {
     const current = child;
     loadGeneration++;
     rejectLoad?.(privacyFailure(stopped ? "cancelled" : "engine_unavailable"));
-    child = null;ready = null;line = "";current?.kill();
+    child = null;ready = null;componentRelease = null;line = "";current?.kill();
     for (const job of jobs.values()) {
       clearTimeout(job.timer);
       clearTimeout(job.graceTimer);
@@ -305,7 +305,7 @@ export function createPrivacyModel(options = {}) {
     for (const job of jobs.values()) pendingBytes += job.bytes;
     if (pendingBytes > 16 * 1024 * 1024) throw privacyFailure("busy");
     return new Promise((resolve, reject) => {
-      const target = child;
+      const target = child, jobComponentRelease = componentRelease;
       if (stopped || !target || !target.stdin || target.stdin.destroyed) { reject(privacyFailure("engine_unavailable"));return; }
       let settled = false;
       const settle = fn => value => {
@@ -342,7 +342,7 @@ export function createPrivacyModel(options = {}) {
       }, jobTimeoutMs);
       timer.unref?.();
       jobs.set(id, { resolve: finishResolve, reject: finishReject, timer, graceTimer: null, bytes, texts: texts.length, onWindowWork, onPlan });signal?.addEventListener("abort", cancelled, { once: true });changed();
-      try { onSubmitted?.(); } catch { /* Submission diagnostics do not own the native job. */ }
+      try { onSubmitted?.({ componentRelease: jobComponentRelease }); } catch { /* Submission diagnostics do not own the native job. */ }
       try { target.stdin.write(input, error => { if (error && target === child) fail(); }); }
       catch {
         clearTimeout(timer);
@@ -363,7 +363,7 @@ export function createPrivacyModel(options = {}) {
       loadGeneration++;
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
-      child = null;ready = null;line = "";current?.kill();
+      child = null;ready = null;componentRelease = null;line = "";current?.kill();
       set({ state: "installed", device_error: null, error: null });
     }
   }

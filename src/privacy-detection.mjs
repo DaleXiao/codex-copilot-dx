@@ -104,13 +104,16 @@ export function createPrivacyDetection(model, {
   batchBytes = PRIVACY_BATCH_BYTES, maxCacheBytes = 4 * 1024 * 1024, maxCacheEntries = 5000,
   maxPendingBytes = 16 * 1024 * 1024, maxPendingEntries = 8192, maxConcurrent = 2,
   maxWarmBytes = Math.min(DEFAULT_MAX_WARM_BYTES, maxPendingBytes), maxWarmRequests = DEFAULT_MAX_WARM_REQUESTS,
+  persistentCache = null, requireComponentAttribution = false, getPersistencePolicyState = null, onBatchExecuted = null,
 } = {}) {
   if (!Number.isSafeInteger(batchBytes) || batchBytes < 1) throw new Error("Invalid privacy batch budget");
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) throw new Error("Invalid privacy concurrency budget");
   if (!Number.isSafeInteger(maxWarmBytes) || maxWarmBytes < 0) throw new Error("Invalid privacy warm byte budget");
   if (!Number.isSafeInteger(maxWarmRequests) || maxWarmRequests < 0) throw new Error("Invalid privacy warm request budget");
   const cache = new Map(), flights = new Map(), turns = [], warmingRequests = new Set();
-  let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false;
+  let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false, cacheEpoch = 0;
+  const captureDiskEpoch = () => persistentCache?.captureEpoch ? persistentCache.captureEpoch() : undefined;
+  const capturePolicyState = () => (typeof getPersistencePolicyState === "function" ? getPersistencePolicyState() : null);
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, evicted_warm_requests: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
   const needed = entry => entry.waiters > 0 || Boolean(entry.warming?.size);
   const currentWarmBytes = () => {
@@ -130,12 +133,24 @@ export function createPrivacyDetection(model, {
     }
     request.entries.clear();
   }
-  function get(key) {
-    const entry = cache.get(key);if (!entry) return undefined;
-    cache.delete(key);cache.set(key, entry);stats.cache_hits++;return entry.found;
+  function get(key, text) {
+    const entry = cache.get(key);
+    if (entry) {
+      cache.delete(key);cache.set(key, entry);stats.cache_hits++;return entry.found;
+    }
+    if (persistentCache && typeof text === "string") {
+      const persisted = persistentCache.lookup(key, text, validatePrivacyFindings);
+      if (persisted !== undefined) {
+        put(key, persisted, { fromDisk: true });
+        stats.cache_hits++;
+        return persisted;
+      }
+    }
+    return undefined;
   }
-  function put(key, found) {
+  function put(key, found, { fromDisk = false, expectedCacheEpoch, diskEpoch, executedRelease, coldStartPersist = false } = {}) {
     if (closed) return;
+    if (expectedCacheEpoch !== undefined && expectedCacheEpoch !== cacheEpoch) return;
     const offsets = found[PRIVACY_UTF16_SPANS];
     const bytes = found.length ? Buffer.byteLength(JSON.stringify(found)) + 128
       + (offsets ? offsets.length * 8 + offsets.filter((offset, index) => offset !== found[index]).length * 32 : 0) : 130;
@@ -145,6 +160,23 @@ export function createPrivacyDetection(model, {
     cache.delete(key);cache.set(key, { found: stored, bytes });cacheBytes += bytes;
     while (cache.size > maxCacheEntries || cacheBytes > maxCacheBytes) {
       const oldest = cache.keys().next().value;cacheBytes -= cache.get(oldest).bytes;cache.delete(oldest);
+    }
+    if (!fromDisk && persistentCache) {
+      if (requireComponentAttribution) {
+        const hasRelease = typeof executedRelease === "string" && executedRelease.length > 0;
+        if (diskEpoch !== undefined && diskEpoch >= 0) {
+          if (executedRelease === undefined || hasRelease) {
+            persistentCache.record(key, stored, {
+              epoch: diskEpoch,
+              ...(hasRelease ? { componentRelease: executedRelease } : {}),
+            });
+          }
+        } else if (coldStartPersist && hasRelease) {
+          persistentCache.record(key, stored, { componentRelease: executedRelease });
+        }
+      } else {
+        persistentCache.record(key, stored, diskEpoch !== undefined ? { epoch: diskEpoch } : undefined);
+      }
     }
   }
   function finish(entry, found, error) {
@@ -208,8 +240,12 @@ export function createPrivacyDetection(model, {
         entry.startedAt = performance.now();
       }
       if (batch.length) {
-        let submitted = false;
-        const onSubmitted = () => { if (!submitted) { submitted = true;stats.submitted_batches++;stats.submitted_bytes += bytes; } };
+        let submitted = false, submittedRelease = null;
+        const beforeSnap = typeof model.snapshot === "function" ? model.snapshot() : null;
+        const onSubmitted = info => {
+          if (typeof info?.componentRelease === "string" && info.componentRelease) submittedRelease = info.componentRelease;
+          if (!submitted) { submitted = true;stats.submitted_batches++;stats.submitted_bytes += bytes; }
+        };
         const input = batch.map(entry => entry.text), result = await model.find(input, {
           isNeeded: () => batch.some(needed), workSignal: lease.controller.signal, onSubmitted,
           onWindowWork(work) { stats.window_evaluations += work.evaluated || 0;stats.window_hits += work.hits || 0;stats.window_shared += work.shared || 0;stats.cpu_batch_groups += work.cpu_batch_groups || 0;stats.cpu_batch_windows += work.cpu_batch_windows || 0; },
@@ -220,7 +256,31 @@ export function createPrivacyDetection(model, {
           },
         });
         onSubmitted();const found = validatePrivacyFindings(input, result);
-        for (let index = 0; index < batch.length; index++) { put(batch[index].key, found[index]);finish(batch[index], found[index]); }
+        const afterSnap = typeof model.snapshot === "function" ? model.snapshot() : null;
+        let executedRelease = submittedRelease;
+        if (!executedRelease && afterSnap?.state === "ready" && typeof afterSnap.component_release === "string" && afterSnap.component_release) {
+          const beforeRelease = typeof beforeSnap?.component_release === "string" && beforeSnap.component_release ? beforeSnap.component_release : null;
+          if (beforeRelease === null || beforeRelease === afterSnap.component_release) {
+            executedRelease = afterSnap.component_release;
+          }
+        }
+        onBatchExecuted?.({ executedRelease, beforeSnapshot: beforeSnap, afterSnapshot: afterSnap });
+        const afterPolicyState = capturePolicyState();
+        for (let index = 0; index < batch.length; index++) {
+          const entry = batch[index];
+          const coldStartPersist = Boolean(
+            entry.diskEpoch === -1
+            && entry.allowedAtStart
+            && afterPolicyState?.allowed === true
+            && afterPolicyState.policyEpoch === entry.policyEpoch
+          );
+          put(entry.key, found[index], {
+            expectedCacheEpoch: entry.cacheEpoch,
+            diskEpoch: entry.diskEpoch,
+            ...(requireComponentAttribution ? { executedRelease, coldStartPersist } : {}),
+          });
+          finish(entry, found[index]);
+        }
       }
     } catch (error) {
       for (const entry of batch.length ? batch : turn.entries) {
@@ -241,6 +301,9 @@ export function createPrivacyDetection(model, {
   async function find(texts, { signal, createSignal, onPlan, onKey, onWait, keepActiveAfterTimeout, subscribeWarmCancel, splitLargeTexts = false, newestFirst = false, allowPartial = false, onPartial } = {}) {
     if (closed) throw privacyFailure("engine_unavailable");if (signal?.aborted) throw signal.reason;
     const callerSignal = signal;
+    const findCacheEpoch = cacheEpoch;
+    const findDiskEpoch = captureDiskEpoch();
+    const findPolicyState = capturePolicyState();
     let staged, waiters, assemblies;
     const results = [], slots = allowPartial ? [] : null;let newBytes = 0, waitingBytes = 0;
     const lookup = (text, key, known) => {
@@ -249,7 +312,7 @@ export function createPrivacyDetection(model, {
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
         entry = Promise.withResolvers();entry.promise.catch(() => {});
-        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null });
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: findDiskEpoch, policyEpoch: findPolicyState?.policyEpoch, allowedAtStart: findPolicyState ? findPolicyState.allowed === true : false });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -270,7 +333,7 @@ export function createPrivacyDetection(model, {
           allDone = false;return EMPTY_SPANS;
         });
         const joined = freezeFindingSpans(slot.text, joinFindings(slot.pieces, pieceFound));
-        if (allDone) { checkedTexts++;put(slot.key, joined); }
+        if (allDone) { checkedTexts++;put(slot.key, joined, { expectedCacheEpoch: slot.cacheEpoch, diskEpoch: slot.diskEpoch }); }
         else fallbackTexts++;
         return joined;
       });
@@ -279,7 +342,7 @@ export function createPrivacyDetection(model, {
       return partial;
     };
     for (const text of texts) {
-      const key = hash("sha256", text, "hex"), known = get(key);
+      const key = hash("sha256", text, "hex"), known = get(key, text);
       onKey?.(text, key);
       if (known !== undefined) {
         results.push(known);
@@ -288,16 +351,21 @@ export function createPrivacyDetection(model, {
       }
       // A UTF-16 code unit encodes to at most three UTF-8 bytes.
       if (splitLargeTexts && text.length > LARGE_TEXT_BYTES / 3) {
-        const assembledKey = "joined:" + key, complete = get(assembledKey);
+        const assembledKey = "joined:" + key, complete = get(assembledKey, text);
         if (complete !== undefined) { results.push(complete);slots?.push({ kind: "cached", value: complete });continue; }
         const pieces = splitLargeText(text);
         if (pieces) {
           const pieceLookups = pieces.map(piece => {
             const pieceKey = "piece:" + hash("sha256", piece.text, "hex");
-            return lookup(piece.text, pieceKey, get(pieceKey));
+            return lookup(piece.text, pieceKey, get(pieceKey, piece.text));
           });
-          (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value) });
-          slots?.push({ kind: "assembly", key: assembledKey, text, pieces, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
+          const pieceEntries = pieceLookups.filter(item => item.entry).map(item => item.entry);
+          const assemblyCacheEpoch = pieceEntries.every(entry => entry.cacheEpoch === findCacheEpoch) ? findCacheEpoch : -1;
+          const assemblyDiskEpoch = findDiskEpoch === undefined
+            ? undefined
+            : (findDiskEpoch >= 0 && pieceEntries.every(entry => entry.diskEpoch === findDiskEpoch) ? findDiskEpoch : -1);
+          (assemblies ??= []).push({ key: assembledKey, index: results.length, text, pieces, units: pieceLookups.map(item => item.value), cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch });
+          slots?.push({ kind: "assembly", key: assembledKey, text, pieces, cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch, items: pieceLookups.map(item => item.entry ? { kind: "entry", entry: item.entry } : { kind: "cached", value: item.value }) });
           results.push(null);
           continue;
         }
@@ -312,8 +380,8 @@ export function createPrivacyDetection(model, {
     }
     if (waiters && createSignal) signal = createSignal();
     onPlan?.({ pending_bytes: waitingBytes, new_bytes: newBytes, texts: waiters?.size ?? 0 });
-    if (assemblies) for (const { key, index, text, pieces, units } of assemblies) {
-      const join = found => { const spans = freezeFindingSpans(text, joinFindings(pieces, found));put(key, spans);return spans; };
+    if (assemblies) for (const { key, index, text, pieces, units, cacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch } of assemblies) {
+      const join = found => { const spans = freezeFindingSpans(text, joinFindings(pieces, found));put(key, spans, { expectedCacheEpoch: assemblyCacheEpoch, diskEpoch: assemblyDiskEpoch });return spans; };
       if (waiters) { const assembled = Promise.all(units).then(join);assembled.catch(() => {});results[index] = assembled; }
       else results[index] = join(units);
     }
@@ -406,18 +474,24 @@ export function createPrivacyDetection(model, {
     }
     turns.length = 0;
   }
+  function clearMemoryCache() {
+    cacheEpoch++;cache.clear();cacheBytes = 0;
+  }
   return {
-    find, cancelQueued,
-    clearCache() { cache.clear();cacheBytes = 0; },
+    find, cancelQueued, clearMemoryCache,
+    clearCache() { clearMemoryCache();persistentCache?.clear(); },
     snapshot: () => ({ ...stats, cache_entries: cache.size, cache_bytes: cacheBytes, pending_texts: flights.size, pending_bytes: pendingBytes,
       warm_requests: warmingRequests.size, warm_bytes: currentWarmBytes(), max_warm_bytes: maxWarmBytes,
-      max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent }),
+      max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent,
+      ...(persistentCache ? { disk_cache: persistentCache.snapshot() } : {}) }),
     busy: () => running > 0 || flights.size > 0,
     close() {
       closed = true;
+      cacheEpoch++;
       cancelQueued();
       for (const entry of flights.values()) finish(entry, null, privacyFailure("engine_unavailable"));
       cache.clear();cacheBytes = 0;
+      persistentCache?.close();
     },
   };
 }

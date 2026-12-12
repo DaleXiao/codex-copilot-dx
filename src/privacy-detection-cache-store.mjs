@@ -351,8 +351,12 @@ export function createPrivacyDetectionCacheStore(options = {}) {
       deactivateAndWipe();
       return;
     }
+    if (typeof componentRelease !== "string" || !componentRelease) {
+      deactivateAndWipe({ unlinkDisk: false });
+      return;
+    }
     const rev = String(modelRevision || "");
-    const rel = String(componentRelease || "");
+    const rel = componentRelease;
     const binding = `${rev}\0${rel}`;
     const fingerprint = createHmac("sha256", keyBytes).update("ccdx-cache-fp").digest("hex");
     if (active && activeBinding === binding && activeKeyFingerprint === fingerprint) {
@@ -429,13 +433,14 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     }
   }
 
-  function record(inMemKey, found, { epoch: expectedEpoch } = {}) {
+  function record(inMemKey, found, { epoch: expectedEpoch, componentRelease: expectedComponentRelease } = {}) {
     if (!active || !macKey || typeof inMemKey !== "string" || !Array.isArray(found)) return false;
     if (!persistenceAllowed()) {
       deactivateAndWipe();
       return false;
     }
     if (expectedEpoch !== undefined && expectedEpoch !== epoch) return false;
+    if (expectedComponentRelease !== undefined && expectedComponentRelease !== activeComponentRelease) return false;
     const tuples = [];
     for (const span of found) {
       if (!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end) || span.start < 0 || span.end <= span.start) return false;
@@ -490,9 +495,11 @@ export function createPrivacyDetectionCacheStore(options = {}) {
     clear,
     close,
     isActive: () => active,
+    activeComponentRelease: () => activeComponentRelease,
     snapshot: () => ({
       enabled: stats.enabled,
       hydrated: stats.hydrated,
+      component_release: activeComponentRelease,
       entries: entries.size,
       disk_hits: stats.disk_hits,
       saves: stats.saves,

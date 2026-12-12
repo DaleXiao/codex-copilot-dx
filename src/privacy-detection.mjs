@@ -104,7 +104,7 @@ export function createPrivacyDetection(model, {
   batchBytes = PRIVACY_BATCH_BYTES, maxCacheBytes = 4 * 1024 * 1024, maxCacheEntries = 5000,
   maxPendingBytes = 16 * 1024 * 1024, maxPendingEntries = 8192, maxConcurrent = 2,
   maxWarmBytes = Math.min(DEFAULT_MAX_WARM_BYTES, maxPendingBytes), maxWarmRequests = DEFAULT_MAX_WARM_REQUESTS,
-  persistentCache = null,
+  persistentCache = null, requireComponentAttribution = false, getPersistencePolicyState = null, onBatchExecuted = null,
 } = {}) {
   if (!Number.isSafeInteger(batchBytes) || batchBytes < 1) throw new Error("Invalid privacy batch budget");
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) throw new Error("Invalid privacy concurrency budget");
@@ -113,6 +113,7 @@ export function createPrivacyDetection(model, {
   const cache = new Map(), flights = new Map(), turns = [], warmingRequests = new Set();
   let cacheBytes = 0, pendingBytes = 0, running = 0, closed = false, cacheEpoch = 0;
   const captureDiskEpoch = () => persistentCache?.captureEpoch ? persistentCache.captureEpoch() : undefined;
+  const capturePolicyState = () => (typeof getPersistencePolicyState === "function" ? getPersistencePolicyState() : null);
   const stats = { submitted_batches: 0, submitted_bytes: 0, cache_hits: 0, shared_hits: 0, skipped_texts: 0, evicted_warm_requests: 0, window_evaluations: 0, window_hits: 0, window_shared: 0, cpu_batch_groups: 0, cpu_batch_windows: 0 };
   const needed = entry => entry.waiters > 0 || Boolean(entry.warming?.size);
   const currentWarmBytes = () => {
@@ -147,7 +148,7 @@ export function createPrivacyDetection(model, {
     }
     return undefined;
   }
-  function put(key, found, { fromDisk = false, expectedCacheEpoch, diskEpoch } = {}) {
+  function put(key, found, { fromDisk = false, expectedCacheEpoch, diskEpoch, executedRelease, coldStartPersist = false } = {}) {
     if (closed) return;
     if (expectedCacheEpoch !== undefined && expectedCacheEpoch !== cacheEpoch) return;
     const offsets = found[PRIVACY_UTF16_SPANS];
@@ -160,7 +161,23 @@ export function createPrivacyDetection(model, {
     while (cache.size > maxCacheEntries || cacheBytes > maxCacheBytes) {
       const oldest = cache.keys().next().value;cacheBytes -= cache.get(oldest).bytes;cache.delete(oldest);
     }
-    if (!fromDisk && persistentCache) persistentCache.record(key, stored, diskEpoch !== undefined ? { epoch: diskEpoch } : undefined);
+    if (!fromDisk && persistentCache) {
+      if (requireComponentAttribution) {
+        const hasRelease = typeof executedRelease === "string" && executedRelease.length > 0;
+        if (diskEpoch !== undefined && diskEpoch >= 0) {
+          if (executedRelease === undefined || hasRelease) {
+            persistentCache.record(key, stored, {
+              epoch: diskEpoch,
+              ...(hasRelease ? { componentRelease: executedRelease } : {}),
+            });
+          }
+        } else if (coldStartPersist && hasRelease) {
+          persistentCache.record(key, stored, { componentRelease: executedRelease });
+        }
+      } else {
+        persistentCache.record(key, stored, diskEpoch !== undefined ? { epoch: diskEpoch } : undefined);
+      }
+    }
   }
   function finish(entry, found, error) {
     if (entry.done) return;
@@ -223,8 +240,12 @@ export function createPrivacyDetection(model, {
         entry.startedAt = performance.now();
       }
       if (batch.length) {
-        let submitted = false;
-        const onSubmitted = () => { if (!submitted) { submitted = true;stats.submitted_batches++;stats.submitted_bytes += bytes; } };
+        let submitted = false, submittedRelease = null;
+        const beforeSnap = typeof model.snapshot === "function" ? model.snapshot() : null;
+        const onSubmitted = info => {
+          if (typeof info?.componentRelease === "string" && info.componentRelease) submittedRelease = info.componentRelease;
+          if (!submitted) { submitted = true;stats.submitted_batches++;stats.submitted_bytes += bytes; }
+        };
         const input = batch.map(entry => entry.text), result = await model.find(input, {
           isNeeded: () => batch.some(needed), workSignal: lease.controller.signal, onSubmitted,
           onWindowWork(work) { stats.window_evaluations += work.evaluated || 0;stats.window_hits += work.hits || 0;stats.window_shared += work.shared || 0;stats.cpu_batch_groups += work.cpu_batch_groups || 0;stats.cpu_batch_windows += work.cpu_batch_windows || 0; },
@@ -235,9 +256,29 @@ export function createPrivacyDetection(model, {
           },
         });
         onSubmitted();const found = validatePrivacyFindings(input, result);
+        const afterSnap = typeof model.snapshot === "function" ? model.snapshot() : null;
+        let executedRelease = submittedRelease;
+        if (!executedRelease && afterSnap?.state === "ready" && typeof afterSnap.component_release === "string" && afterSnap.component_release) {
+          const beforeRelease = typeof beforeSnap?.component_release === "string" && beforeSnap.component_release ? beforeSnap.component_release : null;
+          if (beforeRelease === null || beforeRelease === afterSnap.component_release) {
+            executedRelease = afterSnap.component_release;
+          }
+        }
+        onBatchExecuted?.({ executedRelease, beforeSnapshot: beforeSnap, afterSnapshot: afterSnap });
+        const afterPolicyState = capturePolicyState();
         for (let index = 0; index < batch.length; index++) {
           const entry = batch[index];
-          put(entry.key, found[index], { expectedCacheEpoch: entry.cacheEpoch, diskEpoch: entry.diskEpoch });
+          const coldStartPersist = Boolean(
+            entry.diskEpoch === -1
+            && entry.allowedAtStart
+            && afterPolicyState?.allowed === true
+            && afterPolicyState.policyEpoch === entry.policyEpoch
+          );
+          put(entry.key, found[index], {
+            expectedCacheEpoch: entry.cacheEpoch,
+            diskEpoch: entry.diskEpoch,
+            ...(requireComponentAttribution ? { executedRelease, coldStartPersist } : {}),
+          });
           finish(entry, found[index]);
         }
       }
@@ -262,6 +303,7 @@ export function createPrivacyDetection(model, {
     const callerSignal = signal;
     const findCacheEpoch = cacheEpoch;
     const findDiskEpoch = captureDiskEpoch();
+    const findPolicyState = capturePolicyState();
     let staged, waiters, assemblies;
     const results = [], slots = allowPartial ? [] : null;let newBytes = 0, waitingBytes = 0;
     const lookup = (text, key, known) => {
@@ -270,7 +312,7 @@ export function createPrivacyDetection(model, {
       let entry = flights.get(key) || staged.get(key);
       if (!entry) {
         entry = Promise.withResolvers();entry.promise.catch(() => {});
-        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: findDiskEpoch });
+        Object.assign(entry, { key, text, bytes: Buffer.byteLength(text), waiters: 0, done: false, result: null, error: null, submitted: false, batch: null, plans: new Set(), nativePlan: null, startedAt: null, finishedAt: null, cacheEpoch: findCacheEpoch, diskEpoch: findDiskEpoch, policyEpoch: findPolicyState?.policyEpoch, allowedAtStart: findPolicyState ? findPolicyState.allowed === true : false });
         staged.set(key, entry);newBytes += entry.bytes;
       } else stats.shared_hits++;
       if (!waiters.has(entry)) waitingBytes += entry.bytes;
@@ -432,9 +474,12 @@ export function createPrivacyDetection(model, {
     }
     turns.length = 0;
   }
+  function clearMemoryCache() {
+    cacheEpoch++;cache.clear();cacheBytes = 0;
+  }
   return {
-    find, cancelQueued,
-    clearCache() { cacheEpoch++;cache.clear();cacheBytes = 0;persistentCache?.clear(); },
+    find, cancelQueued, clearMemoryCache,
+    clearCache() { clearMemoryCache();persistentCache?.clear(); },
     snapshot: () => ({ ...stats, cache_entries: cache.size, cache_bytes: cacheBytes, pending_texts: flights.size, pending_bytes: pendingBytes,
       warm_requests: warmingRequests.size, warm_bytes: currentWarmBytes(), max_warm_bytes: maxWarmBytes,
       max_cache_bytes: maxCacheBytes, max_pending_bytes: maxPendingBytes, batch_bytes: batchBytes, max_concurrent: maxConcurrent,

@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { PassThrough, Writable } from "node:stream";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { createPrivacyDetection, validatePrivacyFindings } from "../src/privacy-detection.mjs";
+import { privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
 
 function makeTempHome(t) {
@@ -497,4 +500,389 @@ test("external settings edits disabling persistence block pending debounced flus
   t.mock.timers.tick(250);
   assert.equal(fs.existsSync(cacheFile), false, "debounced flush after external opt-out must wipe instead of writing");
   assert.equal(privacy.snapshot().detection.disk_cache.enabled, false);
+});
+
+const sha256Hex = value => createHash("sha256").update(value).digest("hex");
+
+function installFakeVerifiedModel({ home, env, releases, platform = "darwin", arch = "arm64" }) {
+  const paths = privacyPaths({ home, env, platform, arch });
+  const weights = Buffer.from("synthetic model weights");
+  const modelFiles = [{ name: "model", bytes: weights.length, sha256: sha256Hex(weights) }];
+  fs.mkdirSync(paths.model, { recursive: true });
+  fs.writeFileSync(path.join(paths.model, "model"), weights);
+  const runners = new Map();
+  for (const release of releases) {
+    const runnerBytes = Buffer.from(`synthetic runner ${release}`);
+    const runnerFile = path.join(paths.components, release, paths.name);
+    fs.mkdirSync(path.dirname(runnerFile), { recursive: true });
+    fs.writeFileSync(runnerFile, runnerBytes);
+    fs.writeFileSync(runnerFile + ".json", JSON.stringify({
+      release,
+      sha256: sha256Hex(runnerBytes),
+      abi: PRIVACY_COMPONENT_ABI,
+      model_revision: PRIVACY_MODEL_REVISION,
+    }));
+    runners.set(release, { file: runnerFile, bytes: runnerBytes });
+  }
+  return { paths, modelFiles, runners };
+}
+
+function makeFakeSpawnImpl({ onFind }) {
+  const calls = [];
+  const spawnImpl = runnerFile => {
+    const release = path.basename(path.dirname(runnerFile));
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new Writable({
+      write(chunk, _enc, done) {
+        const lines = chunk.toString("utf8").split("\n").filter(Boolean);
+        for (const raw of lines) {
+          const msg = JSON.parse(raw);
+          if (msg.texts) {
+            calls.push({ release, texts: msg.texts });
+            const found = onFind(release, msg.texts);
+            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found }) + "\n"));
+          }
+        }
+        done();
+      },
+    });
+    child.kill = () => {};
+    setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n"));
+    return child;
+  };
+  return { spawnImpl, calls };
+}
+
+async function waitForCondition(predicate, label, maxMs = 2000) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(predicate(), `timed out waiting for ${label}`);
+}
+
+test("startup fallback and unready model never stamp cache under target_component_release; restart into target re-detects", async t => {
+  const prompt = "Customer credential fallback-secret-99 must be masked";
+
+  // 1) Real createPrivacyModel startup fallback: target is PRIVACY_COMPONENT_RELEASE (1.6.16),
+  //    but only fallback 1.6.8 is installed and misses the secret (returns []).
+  {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+
+    const setup1 = installFakeVerifiedModel({ home, env, releases: ["1.6.8"] });
+    const spawn1 = makeFakeSpawnImpl({
+      onFind: (release, texts) => texts.map(text => release === PRIVACY_COMPONENT_RELEASE ? [spanFor(text, "fallback-secret-99")] : []),
+    });
+    const p1 = createLocalPrivacy({
+      home,
+      env,
+      platform: "darwin",
+      arch: "arm64",
+      modelFiles: setup1.modelFiles,
+      fetchImpl: async () => { throw new Error("offline"); },
+      spawnImpl: spawn1.spawnImpl,
+      diskCacheSaveDebounceMs: 0,
+    });
+    // Call prepareSession immediately during cold start (before warm() becomes ready).
+    const s1 = await p1.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(s1.count, 0);
+    s1.release();
+    assert.equal(p1.snapshot().component_release, "1.6.8");
+    assert.equal(p1.snapshot().target_component_release, PRIVACY_COMPONENT_RELEASE);
+    assert.equal(p1.snapshot().detection.disk_cache.component_release, "1.6.8");
+    assert.equal(spawn1.calls.length, 1);
+    assert.equal(spawn1.calls[0].release, "1.6.8");
+    p1.close();
+
+    // Restart with actual target release (1.6.16) installed: must NOT hit poisoned cache from 1.6.8.
+    installFakeVerifiedModel({ home, env, releases: ["1.6.8", PRIVACY_COMPONENT_RELEASE] });
+    const spawn2 = makeFakeSpawnImpl({
+      onFind: (release, texts) => texts.map(text => release === PRIVACY_COMPONENT_RELEASE ? [spanFor(text, "fallback-secret-99")] : []),
+    });
+    const p2 = createLocalPrivacy({
+      home,
+      env,
+      platform: "darwin",
+      arch: "arm64",
+      modelFiles: setup1.modelFiles,
+      fetchImpl: async () => { throw new Error("offline"); },
+      spawnImpl: spawn2.spawnImpl,
+      diskCacheSaveDebounceMs: 0,
+    });
+    t.after(() => p2.close());
+    await waitForCondition(() => p2.snapshot().state === "ready", "p2 target ready");
+    assert.equal(p2.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
+    const s2 = await p2.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(spawn2.calls.length, 1, "target release must re-detect instead of reusing fallback 1.6.8 cache");
+    assert.equal(spawn2.calls[0].release, PRIVACY_COMPONENT_RELEASE);
+    assert.equal(s2.count, 1);
+    assert.ok(!s2.body.input.includes("fallback-secret-99"));
+    assert.equal(s2.restoreText(s2.body.input), prompt);
+    s2.release();
+    p2.close();
+
+    // Restart again with the SAME target release (1.6.16): must reuse disk cache with 0 model calls.
+    const spawn3 = makeFakeSpawnImpl({
+      onFind: () => { throw new Error("same-version restart should hit encrypted disk cache"); },
+    });
+    const p3 = createLocalPrivacy({
+      home,
+      env,
+      platform: "darwin",
+      arch: "arm64",
+      modelFiles: setup1.modelFiles,
+      fetchImpl: async () => { throw new Error("offline"); },
+      spawnImpl: spawn3.spawnImpl,
+      diskCacheSaveDebounceMs: 0,
+    });
+    t.after(() => p3.close());
+    await waitForCondition(() => p3.snapshot().state === "ready", "p3 same-version ready");
+    const s3 = await p3.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(spawn3.calls.length, 0);
+    assert.equal(s3.count, 1);
+    assert.equal(s3.restoreText(s3.body.input), prompt);
+    assert.equal(p3.snapshot().detection.disk_cache.hydrated, true);
+    assert.equal(p3.snapshot().detection.disk_cache.disk_hits, 1);
+    s3.release();
+  }
+
+  // 2) Unready mock model (component_release: null, target_component_release: 1.6.16) skips disk write completely.
+  {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    let fallbackCalls = 0;
+    const unreadyFallbackModel = {
+      snapshot: () => ({ state: "installed", component_release: null, target_component_release: PRIVACY_COMPONENT_RELEASE, pending_checks: 0 }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => { fallbackCalls++; return texts.map(() => []); },
+      stop: () => {},
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    };
+    const p1 = createLocalPrivacy({ home, env, model: unreadyFallbackModel, diskCacheSaveDebounceMs: 0 });
+    const s1 = await p1.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(fallbackCalls, 1);
+    assert.equal(s1.count, 0);
+    s1.release();
+    assert.equal(p1.snapshot().detection.disk_cache.enabled, false);
+    p1.close();
+    assert.equal(fs.existsSync(cacheFile), false, "unready/unattributed execution must not write disk cache");
+
+    const m2 = makeModel(texts => texts.map(text => [spanFor(text, "fallback-secret-99")]), { componentRelease: PRIVACY_COMPONENT_RELEASE });
+    const p2 = createLocalPrivacy({ home, env, model: m2.model, diskCacheSaveDebounceMs: 0 });
+    t.after(() => p2.close());
+    const s2 = await p2.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(m2.calls(), 1);
+    assert.equal(s2.count, 1);
+    s2.release();
+  }
+});
+
+test("in-process component switch (1.6.8 -> target) invalidates caches and prevents in-flight cross-version pollution", async t => {
+  const prompt = "Switch secret-upgrade-77 payload";
+
+  // 1) Real createPrivacyModel staged in-process upgrade: 1.6.8 caches [], background download stages 1.6.16,
+  //    next request adopts 1.6.16 at idle boundary and re-detects the previously empty-cached text.
+  {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+
+    const setup = installFakeVerifiedModel({ home, env, releases: ["1.6.8"] });
+    const upgradedRunner = Buffer.from(`synthetic runner ${PRIVACY_COMPONENT_RELEASE}`);
+    let releaseDownload;
+    const downloadGate = new Promise(resolve => { releaseDownload = resolve; });
+    const spawn = makeFakeSpawnImpl({
+      onFind: (release, texts) => texts.map(text => release === PRIVACY_COMPONENT_RELEASE ? [spanFor(text, "secret-upgrade-77")] : []),
+    });
+    const privacy = createLocalPrivacy({
+      home,
+      env,
+      platform: "darwin",
+      arch: "arm64",
+      modelFiles: setup.modelFiles,
+      fetchImpl: async url => {
+        await downloadGate;
+        if (url.endsWith("SHA256SUMS")) return new Response(`${sha256Hex(upgradedRunner)}  ${setup.paths.name}\n`);
+        return new Response(upgradedRunner);
+      },
+      spawnImpl: spawn.spawnImpl,
+      diskCacheSaveDebounceMs: 0,
+    });
+    t.after(() => privacy.close());
+
+    await waitForCondition(() => privacy.snapshot().state === "ready" && privacy.snapshot().component_release === "1.6.8", "1.6.8 ready");
+    const s1 = await privacy.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(s1.count, 0);
+    s1.release();
+    assert.equal(spawn.calls.length, 1);
+    assert.equal(spawn.calls[0].release, "1.6.8");
+
+    // Release background download so 1.6.16 becomes staged in-process.
+    releaseDownload();
+    await waitForCondition(() => privacy.snapshot().component_update === "staged", "1.6.16 staged");
+
+    // Same prompt must NOT be served from 1.6.8's in-memory or disk cache; idle boundary adopts 1.6.16 and re-detects.
+    const s2 = await privacy.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    assert.equal(privacy.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
+    assert.equal(spawn.calls.length, 2);
+    assert.equal(spawn.calls[1].release, PRIVACY_COMPONENT_RELEASE);
+    assert.equal(s2.count, 1);
+    assert.ok(!s2.body.input.includes("secret-upgrade-77"));
+    assert.equal(s2.restoreText(s2.body.input), prompt);
+    s2.release();
+  }
+
+  // 2) In-flight detection spanning a component switch (1.6.8 -> 1.6.16) cannot pollute post-switch memory or disk cache.
+  {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    let currentRelease = "1.6.8";
+    const deferred = [];
+    const model = {
+      snapshot: () => ({ state: "ready", component_release: currentRelease, target_component_release: PRIVACY_COMPONENT_RELEASE, pending_checks: deferred.length }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: texts => new Promise(resolve => deferred.push({ texts, resolve })),
+      stop: () => {},
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    };
+    const privacy = createLocalPrivacy({ home, env, model, diskCacheSaveDebounceMs: 0 });
+    t.after(() => privacy.close());
+
+    // Start R1 while model reports 1.6.8.
+    const r1Promise = privacy.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    await waitForCount(deferred, 1);
+
+    // Model switches to 1.6.16 mid-flight before R1 resolves with empty [].
+    currentRelease = PRIVACY_COMPONENT_RELEASE;
+    deferred[0].resolve([[]]);
+    const r1 = await r1Promise;
+    assert.equal(r1.count, 0);
+    r1.release();
+
+    // Unconfirmed/cross-switch R1 must NOT pollute 1.6.16's memory or disk cache.
+    assert.equal(privacy.snapshot().detection.cache_entries, 0);
+    assert.equal(privacy.snapshot().detection.disk_cache.entries, 0);
+    assert.equal(fs.existsSync(cacheFile), false);
+
+    // Next request on 1.6.16 must re-detect and mask the secret.
+    const r2Promise = privacy.prepareSession({ input: prompt }, { protocol: "responses", client: "codex" });
+    await waitForCount(deferred, 2);
+    deferred[1].resolve([[spanFor(prompt, "secret-upgrade-77")]]);
+    const r2 = await r2Promise;
+    assert.equal(r2.count, 1);
+    assert.ok(!r2.body.input.includes("secret-upgrade-77"));
+    r2.release();
+    assert.equal(privacy.snapshot().detection.disk_cache.entries, 1);
+    assert.equal(fs.existsSync(cacheFile), true);
+  }
+});
+
+test("disabling persistence during a cold-start (unready -> ready) in-flight detection never writes to disk", async t => {
+  for (const mode of ["persist_off", "persist_off_then_on", "disable"]) {
+    const { home, env } = makeTempHome(t);
+    const settingsFile = userSettingsPath({ home, env });
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ privacy_enabled: true, privacy_persist_cache: true }));
+    const cacheFile = privacyDetectionCachePath({ home, env });
+
+    let state = "installed";
+    let componentRelease = null;
+    const deferred = [];
+    const model = {
+      snapshot: () => ({ state, component_release: componentRelease, target_component_release: PRIVACY_COMPONENT_RELEASE, pending_checks: deferred.length }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: (texts, opts) => new Promise(resolve => deferred.push({ texts, opts, resolve })),
+      stop: () => { state = "installed"; componentRelease = null; },
+      remove: async () => { state = "not_downloaded"; componentRelease = null; },
+      close() {},
+      busy: () => false,
+    };
+    const privacy = createLocalPrivacy({ home, env, model, diskCacheSaveDebounceMs: 0 });
+    t.after(() => privacy.close());
+
+    // Start R1 while model is NOT ready (diskCache suspended, entry.diskEpoch === -1).
+    const r1Promise = privacy.prepareSession({ input: "Cold start secret-cold-88" }, { protocol: "responses", client: "codex" });
+    await waitForCount(deferred, 1);
+
+    // Disable persistence (or toggle off->on) while R1 is in-flight.
+    if (mode === "persist_off") {
+      await privacy.action({ action: "persist_cache", persist_cache: false, revision: privacy.snapshot().revision });
+    } else if (mode === "persist_off_then_on") {
+      await privacy.action({ action: "persist_cache", persist_cache: false, revision: privacy.snapshot().revision });
+      await privacy.action({ action: "persist_cache", persist_cache: true, revision: privacy.snapshot().revision });
+    } else {
+      await privacy.action({ action: "disable", revision: privacy.snapshot().revision });
+    }
+
+    // Now the cold-start worker finishes booting to ready/1.6.16 and resolves R1.
+    state = "ready";
+    componentRelease = PRIVACY_COMPONENT_RELEASE;
+    deferred[0].opts?.onSubmitted?.({ componentRelease });
+    deferred[0].resolve([[spanFor("Cold start secret-cold-88", "secret-cold-88")]]);
+    const r1 = await r1Promise;
+    assert.equal(r1.count, 1);
+    r1.release();
+
+    assert.equal(fs.existsSync(cacheFile), false, `${mode}: cold-start pre-transition detection must never persist to disk`);
+    assert.equal(privacy.snapshot().detection.disk_cache.entries, 0, `${mode}: disk cache entries must remain 0`);
+  }
+});
+
+test("maxCacheEntries limit evicts oldest entries cleanly across restart", t => {
+  const { home, env } = makeTempHome(t);
+  const keyBytes = randomBytes(32);
+  const store = createPrivacyDetectionCacheStore({
+    home,
+    env,
+    maxCacheEntries: 3,
+    diskCacheSaveDebounceMs: 0,
+  });
+  store.activate({ keyBytes, modelRevision: "r1", componentRelease: PRIVACY_COMPONENT_RELEASE });
+  for (let i = 0; i < 5; i++) {
+    store.record(`entry-${i}`, [{ start: 0, end: 5, label: `label_${i}`, score: 0.9 }], { componentRelease: PRIVACY_COMPONENT_RELEASE });
+  }
+  assert.equal(store.snapshot().entries, 3);
+  store.close();
+
+  const reopened = createPrivacyDetectionCacheStore({
+    home,
+    env,
+    maxCacheEntries: 3,
+    diskCacheSaveDebounceMs: 0,
+  });
+  t.after(() => reopened.close());
+  reopened.activate({ keyBytes, modelRevision: "r1", componentRelease: PRIVACY_COMPONENT_RELEASE });
+  assert.equal(reopened.snapshot().last_load_status, "loaded");
+  assert.equal(reopened.snapshot().entries, 3);
+  assert.equal(reopened.lookup("entry-0", "hello world", validatePrivacyFindings), undefined, "oldest entry-0 must be evicted");
+  assert.equal(reopened.lookup("entry-1", "hello world", validatePrivacyFindings), undefined, "oldest entry-1 must be evicted");
+  for (const idx of [2, 3, 4]) {
+    const hit = reopened.lookup(`entry-${idx}`, "hello world", validatePrivacyFindings);
+    assert.equal(hit?.length, 1);
+    assert.equal(hit[0].label, `label_${idx}`);
+  }
 });

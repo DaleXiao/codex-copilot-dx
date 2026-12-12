@@ -5,7 +5,7 @@ import { DEFAULT_PRIVACY_MODE, PRIVACY_MODES, readUserSettings, userSettingsPath
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
-import { createPrivacyModel, privacyFailure, privacyPaths, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
+import { createPrivacyModel, privacyFailure, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, PRIVACY_RULE_CACHE_MIN_LENGTH, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { createPrivacyDetectionCacheStore } from "./privacy-detection-cache-store.mjs";
@@ -50,32 +50,88 @@ export function createLocalPrivacy(options = {}) {
     const live = livePolicySafe();
     return Boolean(live && live.enabled && live.persist_cache);
   };
-  const model = options.model || createPrivacyModel({ ...options, changed: changes.changed });
-  const rules = createPrivacyRuleCache();
-  const diskCache = createPrivacyDetectionCacheStore({ ...options, isPersistenceAllowed });
-  const detection = createPrivacyDetection(model, { ...options, persistentCache: diskCache });
-  const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
+  let initialized = false;
   let generation = 0, pending = null, disposed = false, lastResponse = null;
   let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
-  function syncDiskCache({ allowLoadKey = false, forceUnlink = true } = {}) {
-    if (disposed) return;
-    const live = livePolicySafe();
-    if (live && live.enabled && live.persist_cache) {
-      if (!keyLoaded) {
-        if (!allowLoadKey) return;
-        loadKey();
-      }
-      const detector = model.snapshot?.() || {};
-      const modelRevision = options.modelRevision ?? PRIVACY_MODEL_REVISION;
-      const componentRelease = options.componentRelease
-        || detector.component_release
-        || detector.target_component_release
-        || privacyPaths(options).release;
-      diskCache.activate({ keyBytes: secret, modelRevision, componentRelease });
-    } else {
-      diskCache.deactivateAndWipe({ forceUnlink });
-    }
+  let policyEpoch = 0, lastPersistenceAllowed = isPersistenceAllowed(), confirmedComponentRelease = null;
+  const model = options.model || createPrivacyModel({
+    ...options,
+    changed: () => {
+      if (initialized) syncDiskCache({ allowLoadKey: false, forceUnlink: false });
+      changes.changed();
+    },
+  });
+  const rules = createPrivacyRuleCache();
+  const diskCache = createPrivacyDetectionCacheStore({ ...options, isPersistenceAllowed });
+  function syncPolicyEpoch() {
+    const allowed = isPersistenceAllowed();
+    if (lastPersistenceAllowed && !allowed) policyEpoch++;
+    lastPersistenceAllowed = allowed;
+    return allowed;
   }
+  function resolveActualComponentRelease(detector = model.snapshot?.()) {
+    if (detector?.state !== "ready") return null;
+    return typeof detector.component_release === "string" && detector.component_release
+      ? detector.component_release
+      : null;
+  }
+  function reconcileComponentState(detector = model.snapshot?.()) {
+    const actualRelease = resolveActualComponentRelease(detector);
+    if (actualRelease) {
+      if (confirmedComponentRelease !== null && confirmedComponentRelease !== actualRelease) {
+        detection.clearMemoryCache();
+      }
+      confirmedComponentRelease = actualRelease;
+    } else if (confirmedComponentRelease !== null) {
+      detection.clearMemoryCache();
+      confirmedComponentRelease = null;
+    }
+    return actualRelease;
+  }
+  function isStagedUpgradeReadyForIdleSwitch(detector = model.snapshot?.()) {
+    return Boolean(
+      detector?.state === "ready"
+      && detector.component_update === "staged"
+      && typeof detector.component_release === "string"
+      && detector.component_release
+      && typeof detector.target_component_release === "string"
+      && detector.target_component_release
+      && detector.component_release !== detector.target_component_release
+      && detector.pending_checks === 0
+      && !detection.busy()
+      && !model.busy()
+    );
+  }
+  function syncDiskCache({ allowLoadKey = false, forceUnlink = true, detector = model.snapshot?.() } = {}) {
+    if (disposed) return;
+    const actualRelease = reconcileComponentState(detector);
+    const allowed = syncPolicyEpoch();
+    if (!allowed) {
+      diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink });
+      return;
+    }
+    if (!actualRelease) {
+      diskCache.deactivateAndWipe({ unlinkDisk: false });
+      return;
+    }
+    if (!keyLoaded) {
+      if (!allowLoadKey) return;
+      loadKey();
+    }
+    const modelRevision = options.modelRevision ?? PRIVACY_MODEL_REVISION;
+    diskCache.activate({ keyBytes: secret, modelRevision, componentRelease: actualRelease });
+  }
+  const detection = createPrivacyDetection(model, {
+    ...options,
+    persistentCache: diskCache,
+    requireComponentAttribution: true,
+    getPersistencePolicyState: () => ({ allowed: syncPolicyEpoch(), policyEpoch }),
+    onBatchExecuted: () => {
+      syncDiskCache({ allowLoadKey: false, forceUnlink: false });
+    },
+  });
+  initialized = true;
+  const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
   const snapshot = () => { const saved = settings(), detector = model.snapshot(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
     effective_enabled: saved.enabled && detector.state === "ready",
@@ -105,7 +161,13 @@ export function createLocalPrivacy(options = {}) {
     const saved = policy || settings();if (!saved.enabled) { if (diskCache.isActive()) syncDiskCache({ allowLoadKey: false, forceUnlink: true });return body; }
     if (disposed) throw privacyFailure("engine_unavailable");
     loadKey();
-    syncDiskCache({ allowLoadKey: true, forceUnlink: false });
+    const detectorBefore = model.snapshot?.() || {};
+    if (isStagedUpgradeReadyForIdleSwitch(detectorBefore)) {
+      detection.clearMemoryCache();
+      diskCache.deactivateAndWipe({ unlinkDisk: false });
+    } else {
+      syncDiskCache({ allowLoadKey: true, forceUnlink: false, detector: detectorBefore });
+    }
     markRequestPhase("privacy");
     const start = performance.now();
     const balanced = saved.mode === "balanced";
@@ -194,8 +256,14 @@ export function createLocalPrivacy(options = {}) {
   async function action(input) {
     if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
-      if (typeof input.text !== "string" || Buffer.byteLength(input.text) > 8192 || model.snapshot().state !== "ready") throw privacyFailure("preview_unavailable");
-      syncDiskCache({ allowLoadKey: false, forceUnlink: false });
+      const detectorBefore = model.snapshot?.() || {};
+      if (typeof input.text !== "string" || Buffer.byteLength(input.text) > 8192 || detectorBefore.state !== "ready") throw privacyFailure("preview_unavailable");
+      if (isStagedUpgradeReadyForIdleSwitch(detectorBefore)) {
+        detection.clearMemoryCache();
+        diskCache.deactivateAndWipe({ unlinkDisk: false });
+      } else {
+        syncDiskCache({ allowLoadKey: false, forceUnlink: false, detector: detectorBefore });
+      }
       const start = performance.now(), session = await maskPrivacyRequest({ input: input.text }, { protocol: "responses", client: "preview", personal: settings().personal, secret, find });
       const output = { text: session.body.input, count: session.count, elapsed_ms: Math.round(performance.now() - start) };session.release();return output;
     }
@@ -204,12 +272,13 @@ export function createLocalPrivacy(options = {}) {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
     } else if (input.action === "persist_cache") {
       if (typeof input.persist_cache !== "boolean") throw privacyFailure("action_invalid");
+      if (!input.persist_cache) { policyEpoch++;lastPersistenceAllowed = false; }
       save({ privacy_persist_cache: input.persist_cache }, input.revision);
-      syncDiskCache({ allowLoadKey: false, forceUnlink: true });
+      syncDiskCache({ allowLoadKey: input.persist_cache, forceUnlink: true });
     } else if (input.action === "mode") {
       if (!PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");behindUntil = 0;save({ privacy_mode: input.mode }, input.revision);
     } else if (input.action === "disable" || input.action === "remove") {
-      generation++;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);diskCache.deactivateAndWipe({ forceUnlink: true });detection.cancelQueued();model.stop();
+      generation++;policyEpoch++;lastPersistenceAllowed = false;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink: true });detection.cancelQueued();model.stop();
       if (input.action === "remove") { await model.remove();detection.clearCache(); }
     } else if (input.action === "enable") {
       if (input.mode !== undefined && !PRIVACY_MODES.includes(input.mode)) throw privacyFailure("action_invalid");
@@ -221,7 +290,7 @@ export function createLocalPrivacy(options = {}) {
         if (current !== generation) return;
         await model.load();if (current !== generation) return;
         save({ privacy_enabled: true, ...(requestedMode ? { privacy_mode: requestedMode } : {}) }, input.revision);
-        syncDiskCache({ allowLoadKey: false, forceUnlink: true });
+        syncDiskCache({ allowLoadKey: true, forceUnlink: true });
       })();pending = work;
       void work.catch(error => { if (current === generation) actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable"; }).finally(() => { if (pending === work) pending = null;changes.changed(); });
     } else throw privacyFailure("action_invalid");
@@ -229,11 +298,15 @@ export function createLocalPrivacy(options = {}) {
   }
   function warm() {
     const current = generation;
-    const live = livePolicySafe();
-    if (!live || !live.enabled || !live.persist_cache) diskCache.deactivateAndWipe({ forceUnlink: true });
+    const allowed = syncPolicyEpoch();
+    if (!allowed) diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink: true });
     const saved = settings();
     if (saved.enabled) {
-      void model.load().catch(error => { if (current !== generation || !settings().enabled) return;actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable";changes.changed(); });
+      void model.load().then(() => {
+        if (disposed || current !== generation) return;
+        syncDiskCache({ allowLoadKey: true, forceUnlink: false });
+        changes.changed();
+      }).catch(error => { if (current !== generation || !settings().enabled) return;actionError = /^ccdx_privacy_[a-z_]+$/.test(error.code || "") ? error.code : "ccdx_privacy_unavailable";changes.changed(); });
     }
   }
   try { warm(); } catch { /* Invalid preferences remain visible and are never rewritten. */ }

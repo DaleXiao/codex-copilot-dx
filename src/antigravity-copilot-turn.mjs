@@ -65,6 +65,11 @@ import {
   deliverCopilotJsonReply,
   deliverCopilotStreamReply,
 } from "./antigravity-copilot-stream.mjs";
+import {
+  computeAntigravityReasoningOverhead,
+  enforceAntigravityChatByteBudget,
+  prepareAntigravityChatPayload,
+} from "./antigravity-chat-payload.mjs";
 
 async function executeCopilotAuxiliaryRequest(runtime, turn) {
   const { counts, searchFn, imageFn, privacy } = runtime;
@@ -468,13 +473,10 @@ export async function executeCopilotGeneration(runtime, turn, {
   if (turn.body.requestType === "agent" && (!gateway || hasConversation)) {
     state.commitBinding = prepareConversationBinding(turn.body.model === target.id ? turn.body : { ...turn.body, model: target.id }, "github", profile, startedAt);
   }
-  const chatCompletions = (input, options) => {
+  const withReasoning = input => {
     const restored = attachReasoning?.(input) ?? input;
     const approved = ids => opaqueTurns.get(opaqueKey(ids)) === true;
-    return client.chatCompletions(
-      toolHistory ? toolHistory.attachReasoning(restored) : scope ? opaqueReasoning.attach(scope, restored, approved) : restored,
-      options,
-    );
+    return toolHistory ? toolHistory.attachReasoning(restored) : scope ? opaqueReasoning.attach(scope, restored, approved) : restored;
   };
   const finishContinuation = (calls, opaque, serial) => {
     if (gateway && continuation && !batchScope && calls.length) {
@@ -514,10 +516,64 @@ export async function executeCopilotGeneration(runtime, turn, {
     max_output_tokens_sent: turn.converted.chat.max_completion_tokens ?? turn.converted.chat.max_tokens,
     routing_reason: bound ? "conversation_model" : target.model === "gemini-4-carbon" && target.effort === "low" ? "background_default" : "background_available",
   });
+  const assertPrepareActive = () => abort.signal.throwIfAborted();
+  const reasoningOverheadBytes = computeAntigravityReasoningOverhead(turn.converted.chat, withReasoning);
+  let preparedPayload = await prepareAntigravityChatPayload(turn.converted.chat, {
+    ...runtime.antigravityPayloadOptions,
+    assertActive: assertPrepareActive,
+    signal: abort.signal,
+    extraOverheadBytes: reasoningOverheadBytes,
+    enforceByteBudget: !(compacting && compaction),
+  });
+  const payloadTargetBytes = preparedPayload.targetBytes;
+  const payloadStage = preparedPayload.stage;
+  let outboundPayload = null;
+  const releaseTurnInput = () => {
+    preparedPayload = null;
+    outboundPayload = null;
+    releaseInput();
+  };
+  const prepareWirePayload = input => {
+    const wire = withReasoning(input);
+    let bodyText;
+    let bodyBytes;
+    if (wire === preparedPayload?.chat && typeof preparedPayload.bodyText === "string") {
+      bodyText = preparedPayload.bodyText;
+      bodyBytes = preparedPayload.bodyBytes;
+    } else {
+      const serialized = measureRequestStage("serialization", () => {
+        assertPrepareActive();
+        const text = JSON.stringify(wire);
+        assertPrepareActive();
+        return { text, bytes: Buffer.byteLength(text) };
+      });
+      bodyText = serialized.text;
+      bodyBytes = serialized.bytes;
+    }
+    if (bodyBytes > payloadTargetBytes) {
+      const enforced = enforceAntigravityChatByteBudget(wire, {
+        assertActive: assertPrepareActive,
+        targetBytes: payloadTargetBytes,
+        initialBodyText: bodyText,
+        initialBodyBytes: bodyBytes,
+        stage: payloadStage,
+      });
+      return { wire: enforced.chat, bodyText: enforced.bodyText, bodyBytes: enforced.bodyBytes };
+    }
+    return { wire, bodyText, bodyBytes };
+  };
+  const chatCompletions = (input, options) => {
+    const prepared = prepareWirePayload(input);
+    markRequestObservation({ payload_bytes: prepared.bodyBytes });
+    return client.chatCompletions(prepared.wire, { ...options, bodyText: prepared.bodyText });
+  };
   state.phase = "privacy";
   state.session = privacy?.prepareSession
-    ? await privacy.prepareSession(turn.converted.chat, { protocol: "chat", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
-    : passthroughPrivacySession(turn.converted.chat);
+    ? await privacy.prepareSession(preparedPayload.chat, { protocol: "chat", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
+    : passthroughPrivacySession(preparedPayload.chat);
+  if (!(compacting && compaction)) {
+    outboundPayload = prepareWirePayload(state.session.body);
+  }
   let dispatchStarted = false;
   const callOptions = {
     signal: abort.signal,
@@ -530,7 +586,7 @@ export async function executeCopilotGeneration(runtime, turn, {
         ? { windowsRequestTimeoutMs: Math.max(copilotStreamIdleMs, requestCopilotTimeoutMs ?? upstreamTimeoutMs) }
         : {}),
     },
-    ...(compacting ? {} : { onBodySent: releaseInput }),
+    ...(compacting ? {} : { onBodySent: releaseTurnInput }),
     onUpstreamStart: () => bindAndDispatch("github", profile, () => {
       abort.signal.throwIfAborted();
       assertCopilotAccount(!(verifiedProfile && sourceProfile && sourceProfile("github") !== verifiedProfile) && (!inspection || ownsCopilotTurn()));
@@ -557,8 +613,9 @@ export async function executeCopilotGeneration(runtime, turn, {
     );
   }
   if (!continued?.begin && claim?.()) counts.gateway_tool_idless_batches++;
-  const upstream = compacting && compaction
-    ? await compaction.run({
+  let upstream;
+  if (compacting && compaction) {
+    upstream = await compaction.run({
       body: state.session.body,
       protocol: "chat",
       scope: JSON.stringify(["gemini", "github", compactionProfile()]),
@@ -570,10 +627,13 @@ export async function executeCopilotGeneration(runtime, turn, {
       options: callOptions,
       summarize: compactionSummarizer(state.session.body, "chat", client.chatCompletions, { requireChatDone: true }),
       onActivity: () => abort.setTimeout(streamIdleTimeoutMs, "compaction_idle_timeout"),
-    })
-    : await chatCompletions(state.session.body, callOptions);
+    });
+  } else {
+    markRequestObservation({ payload_bytes: outboundPayload.bodyBytes });
+    upstream = await client.chatCompletions(outboundPayload.wire, { ...callOptions, bodyText: outboundPayload.bodyText });
+  }
   turn.copilotResponseHeaders = upstream.headers;
-  releaseInput();
+  releaseTurnInput();
   markUpstreamHeaders(upstream.status);
   if (reconnectKey) abort.clearTimeout();
   if (!upstream.ok) await cancelSourceResponse(upstream).catch(() => {});

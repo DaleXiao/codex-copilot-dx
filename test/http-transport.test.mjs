@@ -323,6 +323,10 @@ test("readJsonBody: rejects decoded request bodies above the configured limit", 
     readJsonBody(jsonRequest(compressed, "gzip"), { maxDecodedBodyBytes: 8 }),
     (err) => err.statusCode === 413 && /Decoded request body/.test(err.message),
   );
+  await assert.rejects(
+    readJsonBody(jsonRequest(Buffer.from(JSON.stringify({ input: "hello" }))), { maxDecodedBodyBytes: 8 }),
+    (err) => err.statusCode === 413 && /Decoded request body/.test(err.message),
+  );
 });
 
 test("readJsonBody: parses zstd-compressed JSON request bodies", async () => {

@@ -1,6 +1,6 @@
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
-import { loadRuntimeConfig } from "./runtime-config.mjs";
+import { loadRuntimeConfig, parsePositiveInteger } from "./runtime-config.mjs";
 import { decodedBodyLimitPreference } from "./user-settings.mjs";
 import { status } from "./status.mjs";
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
@@ -22,6 +22,7 @@ const zstdDecompressAsync = zlib.zstdDecompress ? promisify(zlib.zstdDecompress)
 
 const HTTP_RUNTIME_CONFIG = loadRuntimeConfig();
 const MAX_BODY_BYTES = HTTP_RUNTIME_CONFIG.maxBodyBytes;
+const MAX_BODY_BYTES_EXPLICIT = parsePositiveInteger(process.env.CCDX_MAX_BODY_BYTES, 0) > 0;
 export const MAX_DECODED_BODY_BYTES = decodedBodyLimitPreference().bytes;
 
 export {
@@ -204,17 +205,26 @@ function parseRequestJson(text) {
 
 export async function readJsonBody(req, {
   admission,
-  maxBodyBytes = MAX_BODY_BYTES,
+  maxBodyBytes,
   maxDecodedBodyBytes = MAX_DECODED_BODY_BYTES,
   signal,
   parse = parseRequestJson,
 } = {}) {
+  const hasExplicitMaxBody = maxBodyBytes !== undefined;
+  const rawLimit = hasExplicitMaxBody ? maxBodyBytes : MAX_BODY_BYTES;
   if (signal?.aborted) throw admissionAbortError(signal);
   const encoding = req.headers?.["content-encoding"];
   if (!encoding || encoding === "identity" || contentEncodings(encoding).every(value => value === "identity")) {
-    return parse(await readIdentityText(req, maxBodyBytes, maxDecodedBodyBytes, signal, admission));
+    // Uncompressed (identity) bodies have raw size equal to decoded size, so large
+    // media payloads honor the decoded-body limit (128-512 MiB) unless a raw cap
+    // was explicitly configured via CCDX_MAX_BODY_BYTES or the caller.
+    const identityRawLimit = hasExplicitMaxBody || MAX_BODY_BYTES_EXPLICIT
+      || !(Number.isFinite(maxDecodedBodyBytes) && maxDecodedBodyBytes > 0)
+      ? rawLimit
+      : Number.POSITIVE_INFINITY;
+    return parse(await readIdentityText(req, identityRawLimit, maxDecodedBodyBytes, signal, admission));
   }
-  const buffer = await readRequestBuffer(req, maxBodyBytes, signal, admission?.growUpload);
+  const buffer = await readRequestBuffer(req, rawLimit, signal, admission?.growUpload);
   admission?.resize?.(buffer.length);
   let releaseDecompression = () => {};
   let decodedReservation;

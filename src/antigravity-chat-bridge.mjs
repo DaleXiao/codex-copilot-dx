@@ -23,6 +23,17 @@ function invalid(message, statusCode = 400, code = "ccdx_antigravity_protocol") 
 const upstreamFinishError = () => Object.assign(invalid("Copilot reported an upstream failure while generating the reply.", 502,
   "ccdx_antigravity_upstream_finish_error"), { origin: "upstream_event" });
 
+export function videoAttachmentUnsupportedError(location = "") {
+  return Object.assign(
+    invalid(
+      location + "Video attachments are not supported by the Copilot Chat route. Switch to a native Gemini model or send extracted image frames instead.",
+      400,
+      "ccdx_antigravity_video_unsupported",
+    ),
+    { noRetry: true },
+  );
+}
+
 function unsupportedPart(part, messageIndex, partIndex) {
   const location = "Message " + (messageIndex + 1) + ", part " + (partIndex + 1) + ". ";
   if (object(part)) {
@@ -30,6 +41,8 @@ function unsupportedPart(part, messageIndex, partIndex) {
       return invalid(location + "The Copilot Chat route cannot use a Gemini file reference.", 400, "ccdx_antigravity_file_reference");
     if (Object.hasOwn(part, "partMetadata") || Object.hasOwn(part, "part_metadata"))
       return invalid(location + "The Copilot Chat route cannot represent Gemini part metadata.", 400, "ccdx_antigravity_part_metadata");
+    if (Object.hasOwn(part, "videoMetadata") || Object.hasOwn(part, "video_metadata"))
+      return videoAttachmentUnsupportedError(location);
   }
   return invalid(location + "Unsupported Gemini message part.", 400, "ccdx_antigravity_message_part");
 }
@@ -163,17 +176,18 @@ function modelToolName(name) {
   return names.test(name) ? name : "ccdx_" + createHash("sha256").update(name).digest("hex").slice(0, 40);
 }
 
-function inlineImage(part) {
+function inlineImage(part, location = "") {
   const inline = part.inlineData || part.inline_data;
   if (!object(inline) || typeof (inline.mimeType || inline.mime_type) !== "string" || typeof inline.data !== "string")
     throw invalid("Invalid inline image");
   const mime = inline.mimeType || inline.mime_type;
+  if (/^video\/[a-z0-9.+-]+$/i.test(mime)) throw videoAttachmentUnsupportedError(location);
   if (!/^image\/[a-z0-9.+-]+$/i.test(mime)) throw invalid("This attachment is not supported by the Copilot Chat route");
   return { mime, data: inline.data };
 }
 
-function imagePart(part) {
-  const { mime, data } = inlineImage(part);
+function imagePart(part, location = "") {
+  const { mime, data } = inlineImage(part, location);
   return { type: "image_url", image_url: { url: `data:${mime};base64,${data}` } };
 }
 
@@ -235,8 +249,9 @@ function walkAntigravityChatHistory(contents, { verifyTools, allowsUnansweredToo
           content.push({ type: "text", text: part.text });
         }
       } else if (inline) {
-        if (messages) content.push(imagePart(part));
-        else inlineImage(part);
+        const location = "Message " + (i + 1) + ", part " + (j + 1) + ". ";
+        if (messages) content.push(imagePart(part, location));
+        else inlineImage(part, location);
       } else if (part.functionCall) {
         if (role !== "assistant" || !object(part.functionCall) || !object(part.functionCall.args))
           throw invalid("Invalid Gemini function call");

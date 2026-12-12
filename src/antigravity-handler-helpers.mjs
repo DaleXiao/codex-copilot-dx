@@ -145,8 +145,9 @@ export const emptyNativeReply = () => Object.assign(
 );
 
 export function visibleGeminiPart(part) {
+  const file = part?.fileData ?? part?.file_data;
   return part?.functionCall?.name || part && !part.thought && (typeof part.text === "string" && part.text
-    || (part.inlineData ?? part.inline_data)?.data || (part.fileData ?? part.file_data)?.fileUri
+    || (part.inlineData ?? part.inline_data)?.data || file?.fileUri || file?.file_uri
     || part.executableCode?.code || part.codeExecutionResult?.output);
 }
 

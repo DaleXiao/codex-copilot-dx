@@ -1,4 +1,4 @@
-import { antigravityProtocolNumber, chatFunctionPart, parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
+import { antigravityProtocolNumber, chatFunctionPart, parseAntigravityJSON, videoAttachmentUnsupportedError } from "./antigravity-chat-bridge.mjs";
 import { httpError } from "./http-errors.mjs";
 import { canonicalAntigravityJSON, copilotGatewayHistory } from "./antigravity-history.mjs";
 
@@ -6,6 +6,15 @@ const object = value => value && typeof value === "object" && !Array.isArray(val
 const invalid = () => httpError("Unsupported Antigravity Chat Completions history", 400);
 const functionName = /^[A-Za-z0-9_-]{1,64}$/;
 const pendingCheckpointPattern = /<!--ccdx-pending:[a-f0-9]{32}-->/g;
+const videoDataUrl = /^data:video\/[a-z0-9.+-]+;/i;
+
+function isVideoChatPart(part) {
+  if (!object(part)) return false;
+  if (part.type === "video_url" || part.type === "input_video") return true;
+  if (part.type === "image_url" && typeof part.image_url?.url === "string" && videoDataUrl.test(part.image_url.url)) return true;
+  if (part.type === "file" && typeof part.file?.file_data === "string" && videoDataUrl.test(part.file.file_data)) return true;
+  return false;
+}
 
 function contentParts(content) {
   if (content == null) return [];
@@ -16,6 +25,7 @@ function contentParts(content) {
     const image = part?.type === "image_url" && typeof part.image_url?.url === "string"
       && /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is.exec(part.image_url.url);
     if (image) return { inlineData: { mimeType: image[1], data: image[2] } };
+    if (isVideoChatPart(part)) throw videoAttachmentUnsupportedError();
     throw invalid();
   });
 }

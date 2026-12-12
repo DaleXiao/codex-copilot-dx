@@ -1,6 +1,6 @@
 import { imageModelCatalog } from "./image-models.mjs";
 import http from "node:http";
-import { inflightBodyLimitPreference, readUserSettings } from "./user-settings.mjs";
+import { inflightBodyLimitPreference, readUserSettings, upstreamBodyLimitPreference } from "./user-settings.mjs";
 import { createNativeImagesHandler } from "./native-images.mjs";
 import { defaultCopilotClient } from "./copilot.mjs";
 import {
@@ -166,6 +166,7 @@ function buildStatusSnapshot({
     imagePressure, responseFailures, imageGeneration: nativeImages.stats(),
     modelRegistry: codexModelRegistry, codexClient, codexModelCatalog,
     clientIntegrations: options.clientIntegrationSnapshot?.(),
+    env: options.env, home: options.dashboardOptions?.home,
   });
   const providers = options.providerRuntime?.snapshot();
   if (providers?.codex_provider === "m365") {
@@ -362,6 +363,7 @@ export function createAdapterHandler(options = {}) {
     maxBytes: inflightBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home }).bytes,
     maxSupplementalBytes: runtimeConfig.maxInflightBodyBytes,
   });
+  upstreamBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home });
   const requestMetrics = options.requestMetrics || createRequestMetrics();
   const streamPerformanceMetrics = options.streamPerformanceMetrics || createStreamPerformanceMetrics({ routeNames: ["responses", "responses_compact", "antigravity"] });
   const imagePressure = options.imagePressure || createResponsesImagePressureController();
@@ -480,6 +482,13 @@ export function createAdapterHandler(options = {}) {
     requestBodyTimeoutMs,
     statusSnapshot,
   });
+  const responsesPayloadOptions = (options.env !== undefined || options.dashboardOptions?.home !== undefined || options.responsesPayloadOptions)
+    ? {
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.dashboardOptions?.home === undefined ? {} : { home: options.dashboardOptions.home }),
+      ...options.responsesPayloadOptions,
+    }
+    : undefined;
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
@@ -490,7 +499,7 @@ export function createAdapterHandler(options = {}) {
     imagePressure,
     keepaliveIntervalMs: options.keepaliveIntervalMs,
     now: options.now,
-    responsesPayloadOptions: options.responsesPayloadOptions,
+    responsesPayloadOptions,
     responseFailures,
     requestBodyTimeoutMs,
     streamHandshakeTimeoutMs,

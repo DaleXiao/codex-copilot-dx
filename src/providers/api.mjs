@@ -365,6 +365,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       async openResponse(context, upstream, options) {
         let headersObserved = false;
         const resp = await upstream(context.body, { sourceBodyManaged: true, assertActive: options.assertPrepareActive, signal: options.signal, currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart,
+          ...(options.payloadOptions ? { payloadOptions: options.payloadOptions } : {}),
           onUpstreamErrorHeaders(status) { headersObserved = true;markUpstreamHeaders(status);options.releaseRequest?.(context); } });
         if (!headersObserved) markUpstreamHeaders(resp.status);
         if (resp[CALL_LESS_TOOL_RETRIED]) context = adaptCallLessContext(context) || context;

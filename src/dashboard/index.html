@@ -209,7 +209,8 @@
             <p class="hint" data-i18n="gemini_scope">Native Google models remain available. Copilot models and background requests use Copilot.</p>
             <div class="table-wrap"><table class="dense-table column-table"><thead><tr><th data-width="balanced" data-i18n="client">App</th><th data-i18n="installed_version">Installed version</th></tr></thead><tbody><tr><td>Antigravity</td><td id="gemini-version">—</td></tr></tbody></table></div><p id="gemini-app-state" class="table-note">—</p>
             <p id="gemini-reopen" class="hint" data-i18n="gemini_reopen" hidden>Quit Antigravity, then open it here to load your selected models.</p>
-            <div class="section-actions"><button id="gemini-open" type="button" data-i18n="gemini_open">Open Antigravity</button><a class="section-link" href="#models" data-source-link="github" data-i18n="gemini_open_sources">Model sources</a></div>
+            <p class="request-limits-line"><span data-i18n="gemini_request_limits_label">Request limits</span><span id="gemini-request-limits">—</span></p>
+            <div class="section-actions"><button id="gemini-open" type="button" data-i18n="gemini_open">Open Antigravity</button><a class="section-link" href="#models" data-source-link="github" data-i18n="gemini_open_sources">Model sources</a><a class="section-link" href="#system" id="gemini-open-limits" data-open-limits="1" data-i18n="gemini_open_limits">Adjust request limits</a></div>
           </details>
           <details class="panel dashboard-section"><summary data-i18n="gemini_activity">Connection activity</summary>
             <p class="hint" data-i18n="gemini_activity_scope">Includes model requests and client discovery.</p>
@@ -647,6 +648,15 @@
               <button id="inflight-body-limit-default" type="button" data-i18n="limit_default" disabled>Use default</button>
             </div>
             <p id="inflight-body-limit-note" class="hint" role="status"></p>
+          </div>
+          <div class="request-limit">
+            <label for="upstream-body-limit" data-i18n="upstream_body_limit">Copilot outbound request limit (MiB)</label>
+            <div class="section-actions">
+              <input id="upstream-body-limit" type="number" min="8" max="64" step="1" required aria-describedby="upstream-body-limit-note" disabled>
+              <button id="upstream-body-limit-save" type="button" data-i18n="api_save" disabled>Save</button>
+              <button id="upstream-body-limit-default" type="button" data-i18n="limit_default" disabled>Use default</button>
+            </div>
+            <p id="upstream-body-limit-note" class="hint" role="status"></p>
           </div>
         </details>
 

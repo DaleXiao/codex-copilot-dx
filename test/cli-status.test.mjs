@@ -61,6 +61,7 @@ function statusPayload(overrides = {}) {
     limits: {
       max_body_bytes: 64 * 1024 * 1024,
       max_decoded_body_bytes: 128 * 1024 * 1024,
+      max_upstream_body_bytes: 30 * 1024 * 1024,
       response_history_max_bytes: 64 * 1024 * 1024,
     },
     ...overrides,
@@ -105,7 +106,7 @@ test("formatAdapterStatus: summarizes runtime health with invocation-aware ident
   assert.match(output, /Image cache: 5 entries, 99\.2% hits/);
   assert.match(output, /Visual history: 1 recovery trees, 7 adapted requests, 42 older images omitted, 2 timeouts/);
   assert.match(output, /Models: 42 total; Copilot token cached/);
-  assert.match(output, /request body 64\.0MiB, decoded body 128\.0MiB/);
+  assert.match(output, /request body 64\.0MiB, decoded body 128\.0MiB, Copilot outbound 30\.0MiB/);
   assert.doesNotMatch(output, /Profiles:|Routing:/);
 });
 

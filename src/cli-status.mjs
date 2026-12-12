@@ -241,7 +241,8 @@ export function formatAdapterStatus({ baseUrl, data }, { commandName = "ccdx", c
     lines.push(status("info", `Microsoft 365: ${terminalCell(m365.state)}; ${count(m365.models?.claude)} Claude, ${count(m365.models?.gpt)} GPT; gateway ${terminalCell(m365.claude?.gateway || "unavailable")}`));
     if (m365.reason) lines.push(status("info", `Microsoft 365 detail: ${terminalCell(m365.reason)}`));
   }
-  lines.push(status("info", `Limits: request body ${mebibytes(limits.max_body_bytes)}, decoded body ${mebibytes(limits.max_decoded_body_bytes)}`));
+  const upstreamLimit = Number(limits.max_upstream_body_bytes);
+  lines.push(status("info", `Limits: request body ${mebibytes(limits.max_body_bytes)}, decoded body ${mebibytes(limits.max_decoded_body_bytes)}${Number.isFinite(upstreamLimit) && upstreamLimit > 0 ? `, Copilot outbound ${mebibytes(upstreamLimit)}` : ""}`));
   const recentContext = data.stream_performance?.recent_requests?.at(-1)?.context;
   const contextValue = (value, format) => value === null || value === undefined ? "n/a" : format(value);
   if (recentContext) lines.push(status("info", `Latest request context: wire ${contextValue(recentContext.payload_bytes, mebibytes)}, ${contextValue(recentContext.images, count)} images, input ${contextValue(recentContext.input_tokens, count)} tokens / window ${contextValue(recentContext.context_window_tokens, count)} (reported metadata, not live session occupancy)`));

@@ -1,7 +1,7 @@
 import os from "node:os";
 import { readAdapterStatus } from "./cli-status.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
-import { MIB, decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference } from "./user-settings.mjs";
+import { MIB, decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference, upstreamBodyLimitPreference } from "./user-settings.mjs";
 
 function mib(bytes) {
   const value = Number(bytes);
@@ -37,9 +37,11 @@ export async function runLimitsCommand({
     runtime = null;
   }
   const inflight = inflightBodyLimitPreference({ env, home });
+  const upstream = upstreamBodyLimitPreference({ env, home });
   const activeInflight = runtime?.data?.admission?.maxBytes;
   const activeDecoded = Number(runtime?.data?.limits?.max_decoded_body_bytes);
   const activeRaw = Number(runtime?.data?.limits?.max_body_bytes);
+  const activeUpstream = Number(runtime?.data?.limits?.max_upstream_body_bytes);
   const lines = [
     "ccdx config limits",
     `Configured decoded request body: ${mib(preference.bytes)} (${preference.source})`,
@@ -48,6 +50,10 @@ export async function runLimitsCommand({
       : "Running decoded request body: unavailable",
     `Configured shared request-body budget: ${mib(inflight.bytes)} (${inflight.source})`,
     Number.isFinite(activeInflight) && activeInflight > 0 ? `Running shared request-body budget: ${mib(activeInflight)}` : "Running shared request-body budget: unavailable",
+    `Configured Copilot outbound request body: ${mib(upstream.bytes)} (${upstream.source}, applies immediately)`,
+    ...(runtime && Number.isFinite(activeUpstream) && activeUpstream > 0
+      ? [`Running Copilot outbound request body: ${mib(activeUpstream)}`]
+      : []),
     `Raw request body: ${mib(runtime && Number.isFinite(activeRaw) && activeRaw > 0 ? activeRaw : loadRuntimeConfig(env).maxBodyBytes)}${runtime ? " (running)" : " (configured)"}`,
   ];
   if (!runtime) lines.push("Running adapter status unavailable; restart ccdx to apply and verify this limit.");

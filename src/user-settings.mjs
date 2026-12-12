@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { isColorTheme } from "./terminal-colors.mjs";
 import { AUTO_REVIEW_REASONING_EFFORTS, DEFAULT_CODEX_AUTO_REVIEW_MODEL } from "./models.mjs";
-import { loadRuntimeConfig, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
+import { loadRuntimeConfig, parsePositiveInteger, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import {
   DEFAULT_TERMINAL_ANIMATION_THEME,
   isTerminalAnimationTheme,
@@ -23,8 +24,12 @@ const TERMINAL_ANIMATION_KEY = "terminal_animation";
 const RESPONSE_HISTORY_MAX_MIB_KEY = "response_history_max_mib";
 const DECODED_BODY_LIMIT_MIB_KEY = "decoded_body_limit_mib";
 const INFLIGHT_BODY_LIMIT_MIB_KEY = "inflight_body_limit_mib";
+const UPSTREAM_BODY_LIMIT_MIB_KEY = "upstream_body_limit_mib";
 export const INFLIGHT_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxInflightBodyBytes / MIB;
 export const INFLIGHT_BODY_LIMIT_MAX_MIB = 128;
+export const UPSTREAM_BODY_LIMIT_MIN_MIB = 8;
+export const UPSTREAM_BODY_LIMIT_DEFAULT_MIB = 30;
+export const UPSTREAM_BODY_LIMIT_MAX_MIB = 64;
 const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch"];
 const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 const DECODED_BODY_LIMIT_MAX_MIB = 512;
@@ -117,6 +122,10 @@ export function readUserSettings({ env = process.env, home = os.homedir(), stric
     if (Object.hasOwn(parsed, INFLIGHT_BODY_LIMIT_MIB_KEY) && !validInflightBodyLimit(parsed[INFLIGHT_BODY_LIMIT_MIB_KEY])) {
       if (strict) throw invalidSettings(filePath, `${INFLIGHT_BODY_LIMIT_MIB_KEY} must be an integer from ${INFLIGHT_BODY_LIMIT_MIN_MIB} to ${INFLIGHT_BODY_LIMIT_MAX_MIB}`);
       delete parsed[INFLIGHT_BODY_LIMIT_MIB_KEY];
+    }
+    if (Object.hasOwn(parsed, UPSTREAM_BODY_LIMIT_MIB_KEY) && !validUpstreamBodyLimit(parsed[UPSTREAM_BODY_LIMIT_MIB_KEY])) {
+      if (strict) throw invalidSettings(filePath, `${UPSTREAM_BODY_LIMIT_MIB_KEY} must be an integer from ${UPSTREAM_BODY_LIMIT_MIN_MIB} to ${UPSTREAM_BODY_LIMIT_MAX_MIB}`);
+      delete parsed[UPSTREAM_BODY_LIMIT_MIB_KEY];
     }
     return parsed;
   } catch (error) {
@@ -250,6 +259,76 @@ export function writeInflightBodyLimitMib(mib, options = {}) {
       delete next[INFLIGHT_BODY_LIMIT_MIB_KEY];
     } else next[INFLIGHT_BODY_LIMIT_MIB_KEY] = mib;
     return atomicWriteFileIfChangedSync(filePath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  });
+}
+
+const validUpstreamBodyLimit = mib => Number.isSafeInteger(mib)
+  && mib >= UPSTREAM_BODY_LIMIT_MIN_MIB && mib <= UPSTREAM_BODY_LIMIT_MAX_MIB;
+
+const UPSTREAM_LIMIT_CACHE_MAX = 32;
+const upstreamLimitCache = new Map();
+
+function settingsFileVersion(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    if (!stat.isFile()) return null;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (error) {
+    return error?.code === "ENOENT" ? "ENOENT" : null;
+  }
+}
+
+function readCachedUpstreamBodyLimitMib({ env, home }) {
+  const filePath = userSettingsPath({ env, home });
+  const version = settingsFileVersion(filePath);
+  if (version !== null) {
+    const cached = upstreamLimitCache.get(filePath);
+    if (cached && cached.version === version) return cached.mib;
+  }
+  const mib = version === "ENOENT" ? undefined : readUserSettings({ env, home })[UPSTREAM_BODY_LIMIT_MIB_KEY];
+  if (version !== null) {
+    if (upstreamLimitCache.size >= UPSTREAM_LIMIT_CACHE_MAX && !upstreamLimitCache.has(filePath)) {
+      upstreamLimitCache.delete(upstreamLimitCache.keys().next().value);
+    }
+    upstreamLimitCache.set(filePath, { version, mib });
+  }
+  return mib;
+}
+
+export function upstreamBodyLimitPreference({ env = process.env, home = os.homedir() } = {}) {
+  if (String(env.CCDX_MAX_UPSTREAM_BODY_BYTES || "").trim()) {
+    return {
+      bytes: parsePositiveInteger(
+        env.CCDX_MAX_UPSTREAM_BODY_BYTES,
+        UPSTREAM_BODY_LIMIT_DEFAULT_MIB * MIB,
+        Number.MAX_SAFE_INTEGER,
+      ),
+      source: "environment",
+    };
+  }
+  const mib = readCachedUpstreamBodyLimitMib({ env, home });
+  if (mib !== undefined) return { bytes: mib * MIB, mib, source: "settings" };
+  return {
+    bytes: UPSTREAM_BODY_LIMIT_DEFAULT_MIB * MIB,
+    mib: UPSTREAM_BODY_LIMIT_DEFAULT_MIB,
+    source: "default",
+  };
+}
+
+export function writeUpstreamBodyLimitMib(mib, options = {}) {
+  if (mib !== null && !validUpstreamBodyLimit(mib)) {
+    throw new Error(`Copilot outbound request limit must be an integer from ${UPSTREAM_BODY_LIMIT_MIN_MIB} to ${UPSTREAM_BODY_LIMIT_MAX_MIB} MiB`);
+  }
+  const filePath = userSettingsPath(options);
+  return withFileLockSync(`${filePath}.lock`, () => {
+    const next = readUserSettings({ ...options, strict: true });
+    if (mib === null) {
+      if (!Object.hasOwn(next, UPSTREAM_BODY_LIMIT_MIB_KEY)) return false;
+      delete next[UPSTREAM_BODY_LIMIT_MIB_KEY];
+    } else next[UPSTREAM_BODY_LIMIT_MIB_KEY] = mib;
+    const changed = atomicWriteFileIfChangedSync(filePath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    upstreamLimitCache.delete(filePath);
+    return changed;
   });
 }
 

@@ -8,18 +8,17 @@ import { createBoundedResultCache } from "./bounded-result-cache.mjs";
 import { status } from "./status.mjs";
 import { measureRequestStage, measureRequestStageAsync } from "./stream-performance.mjs";
 import { abortError } from "./async-signal.mjs";
+import { upstreamBodyLimitPreference } from "./user-settings.mjs";
 
 const DEFAULT_IMG_CONCURRENCY = 2;
 const IMG_MAX_CONCURRENCY = 12;
 const DEFAULT_IMG_MAX_INPUT_PIXELS = 40 * 1000 * 1000;
 const DEFAULT_IMG_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const DEFAULT_MAX_UPSTREAM_BODY_BYTES = 30 * 1024 * 1024;
 const IMG_MAX_DIM = positiveInt(process.env.CCDX_IMG_MAX_DIM, 2048);
 const IMG_QUALITY = positiveInt(process.env.CCDX_IMG_QUALITY, 82, 100);
 const IMG_MIN_BYTES = nonNegativeInt(process.env.CCDX_IMG_MIN_BYTES, 100000);
 const IMG_MAX_INPUT_PIXELS = positiveInt(process.env.CCDX_IMG_MAX_INPUT_PIXELS, DEFAULT_IMG_MAX_INPUT_PIXELS);
 const IMG_CACHE_MAX_BYTES = nonNegativeInt(process.env.CCDX_IMG_CACHE_MAX_BYTES, DEFAULT_IMG_CACHE_MAX_BYTES);
-const MAX_UPSTREAM_BODY_BYTES = positiveInt(process.env.CCDX_MAX_UPSTREAM_BODY_BYTES, DEFAULT_MAX_UPSTREAM_BODY_BYTES);
 const IMG_OPT_DISABLED = process.env.CCDX_DISABLE_IMG_OPT === "1";
 const IMG_CONCURRENCY = parseImageConcurrency(process.env.CCDX_IMG_CONCURRENCY);
 const OVERSIZE_IMAGE_PROFILES = [
@@ -41,13 +40,23 @@ function nonNegativeInt(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-export function imageOptimizationConfig() {
+export function resolveMaxUpstreamBodyBytes({ env = process.env, home } = {}) {
+  return upstreamBodyLimitPreference({
+    env,
+    ...(home === undefined ? {} : { home }),
+  }).bytes;
+}
+
+export function imageOptimizationConfig({ env, home } = {}) {
   return {
     disabled: IMG_OPT_DISABLED,
     maxDim: IMG_MAX_DIM,
     quality: IMG_QUALITY,
     concurrency: IMG_CONCURRENCY,
-    maxUpstreamBodyBytes: positiveInt(process.env.CCDX_MAX_UPSTREAM_BODY_BYTES, MAX_UPSTREAM_BODY_BYTES),
+    maxUpstreamBodyBytes: resolveMaxUpstreamBodyBytes({
+      ...(env === undefined ? {} : { env }),
+      ...(home === undefined ? {} : { home }),
+    }),
     oversizeProfiles: OVERSIZE_IMAGE_PROFILES,
   };
 }
@@ -470,7 +479,9 @@ function serializePayload(reqBody, assertActive) {
 export async function prepareResponsesPayload(reqBody, {
   assertActive,
   currentInputStart = 0,
-  maxBytes = MAX_UPSTREAM_BODY_BYTES,
+  env,
+  home,
+  maxBytes,
   optimizeImage = optimizeImageDataUrl,
   profiles = OVERSIZE_IMAGE_PROFILES,
   skipInitialOptimization = false,
@@ -491,7 +502,13 @@ export async function prepareResponsesPayload(reqBody, {
   }
   let { bodyText, bodyBytes } = serializePayload(reqBody, assertActive);
   const summary = summarizeReqBody(reqBody);
-  const targetBytes = positiveInt(maxBytes, MAX_UPSTREAM_BODY_BYTES);
+  const explicitMaxBytes = positiveInt(maxBytes, 0);
+  const targetBytes = explicitMaxBytes > 0
+    ? explicitMaxBytes
+    : resolveMaxUpstreamBodyBytes({
+      ...(env === undefined ? {} : { env }),
+      ...(home === undefined ? {} : { home }),
+    });
   let adapted = false;
   let stage = skipInitialOptimization ? "preoptimized" : `q${IMG_QUALITY}`;
 

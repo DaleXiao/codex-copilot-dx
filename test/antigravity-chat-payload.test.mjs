@@ -611,3 +611,37 @@ test("the byte budget includes the streaming usage option added by transport", a
   assert.equal(overflow.status, 413, overflow.text);
   assert.equal(sent.length, 1);
 });
+
+test("saved upstream_body_limit_mib hot-reloads on Antigravity and Responses payload preparation while env keeps precedence", async t => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { prepareResponsesPayload } = await import("../src/image-optimization.mjs");
+  const { writeUpstreamBodyLimitMib } = await import("../src/user-settings.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-upstream-hotreload-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const MIB = 1024 * 1024;
+  const chat = { model: "gemini-4-carbon", messages: [{ role: "user", content: "hello" }] };
+  const reqBody = { model: "gpt-5.4", input: [{ type: "message", role: "user", content: "hello" }] };
+
+  const initialChat = await prepareAntigravityChatPayload(chat, { env, home, skipInitialOptimization: true });
+  const initialResponses = await prepareResponsesPayload(reqBody, { env, home, skipInitialOptimization: true });
+  assert.equal(initialChat.targetBytes, 30 * MIB);
+  assert.equal(initialResponses.targetBytes, 30 * MIB);
+
+  writeUpstreamBodyLimitMib(48, { env, home });
+  const raisedChat = await prepareAntigravityChatPayload(chat, { env, home, skipInitialOptimization: true });
+  const raisedEnforced = enforceAntigravityChatByteBudget(chat, { env, home });
+  const raisedResponses = await prepareResponsesPayload(reqBody, { env, home, skipInitialOptimization: true });
+  assert.equal(raisedChat.targetBytes, 48 * MIB);
+  assert.equal(raisedEnforced.targetBytes, 48 * MIB);
+  assert.equal(raisedResponses.targetBytes, 48 * MIB);
+
+  const envOverride = { CCDX_MAX_UPSTREAM_BODY_BYTES: String(20 * MIB) };
+  assert.equal((await prepareAntigravityChatPayload(chat, { env: envOverride, home, skipInitialOptimization: true })).targetBytes, 20 * MIB);
+  assert.equal((await prepareResponsesPayload(reqBody, { env: envOverride, home, skipInitialOptimization: true })).targetBytes, 20 * MIB);
+
+  writeUpstreamBodyLimitMib(null, { env, home });
+  assert.equal((await prepareAntigravityChatPayload(chat, { env, home, skipInitialOptimization: true })).targetBytes, 30 * MIB);
+});

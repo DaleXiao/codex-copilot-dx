@@ -185,12 +185,13 @@ test("dashboard shows active per-request caps separately from history occupancy"
     version: "test",
     requests: { total: 4, status_4xx: 1, status_5xx: 0, active: 1 },
     http_errors: { by_category: { inference: 1, protocol: 0 } },
-    limits: { max_body_bytes: 64 * 1048576, max_decoded_body_bytes: 256 * 1048576 },
+    limits: { max_body_bytes: 64 * 1048576, max_decoded_body_bytes: 256 * 1048576, max_upstream_body_bytes: 30 * 1048576 },
     response_history: { bytes: 32 * 1048576, maxBytes: 128 * 1048576, entries: 2 },
   };
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Received limit: 64.0 MiB\nAfter unpacking: 256.0 MiB");
+  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: 64.0 MiB\nDecoded inbound: 256.0 MiB\nCopilot outbound: 30.0 MiB");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound 256.0 MiB · Copilot outbound 30.0 MiB");
   assert.equal(nodes.get("history").textContent, "32.0 MiB / 128.0 MiB");
   assert.equal(nodes.get("history-meter").value, 25);
   assert.equal(nodes.get("requests-4xx").textContent, "1");
@@ -200,11 +201,14 @@ test("dashboard shows active per-request caps separately from history occupancy"
   assert.equal(nodes.get("http-protocol").textContent, "0");
 
   data.limits.max_decoded_body_bytes = 128 * 1048576;
+  data.limits.max_upstream_body_bytes = 48 * 1048576;
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Received limit: 64.0 MiB\nAfter unpacking: 128.0 MiB");
+  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: 64.0 MiB\nDecoded inbound: 128.0 MiB\nCopilot outbound: 48.0 MiB");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound 128.0 MiB · Copilot outbound 48.0 MiB");
   delete data.limits;
   render(data);
-  assert.equal(nodes.get("body-limits").textContent, "Received limit: —\nAfter unpacking: —");
+  assert.equal(nodes.get("body-limits").textContent, "Compressed raw: —\nDecoded inbound: —\nCopilot outbound: —");
+  assert.equal(nodes.get("gemini-request-limits").textContent, "Inbound — · Copilot outbound —");
 });
 
 test("dashboard timing shows its own sample counts and estimation boundary", () => {
@@ -711,4 +715,105 @@ test("connections format interpolates args in model aria-labels and console swit
   for (const excluded of ["#preferences-auto", "#privacy-enabled", "#privacy-personal", "#gemini-enabled", "#bark-enabled", "#connection-auto-sync"]) {
     assert.equal(selector.includes(excluded), false, `selector must exclude ${excluded}`);
   }
+  assert.ok(selector.includes("#upstream-body-limit"));
+  assert.ok(selector.includes("#upstream-body-limit-save"));
+  assert.ok(selector.includes("#upstream-body-limit-default"));
+});
+
+test("dashboard exposes Antigravity request-limit link and wires Copilot outbound limit controls", async () => {
+  assert.match(html, /id="gemini-request-limits"/);
+  assert.match(html, /href="#system" id="gemini-open-limits" data-open-limits="1"/);
+  assert.match(html, /id="upstream-body-limit" type="number" min="8" max="64" step="1"/);
+  const featuresScript = readFileSync(new URL("../src/dashboard/features.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const makeNode = id => ({
+    id, value: "", valueAsNumber: NaN, disabled: false, hidden: false, checked: false,
+    dataset: {}, listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    checkValidity() { return Number.isSafeInteger(this.valueAsNumber) && this.valueAsNumber >= 8 && this.valueAsNumber <= 64; },
+    contains() { return false; },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    replaceChildren() {},
+    append() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+  });
+  const el = id => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
+  const calls = [];
+  const context = {
+    document: { activeElement: null, createElement: () => makeNode("dyn") },
+    window: { confirm: () => true },
+    ccdxLanguage: dashboardLanguage,
+    setTimeout,
+  };
+  runInNewContext(featuresScript, context);
+  const localized = new Map();
+  const features = context.ccdxDashboardFeatures.create({
+    element: el,
+    localize(node, key) { localized.set(node.id, key); },
+    async change(body) {
+      calls.push(body);
+      const mib = body.mib === null ? 30 : body.mib;
+      return {
+        decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+        inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+        upstream_body: { bytes: mib * 1048576, mib, source: body.mib === null ? "default" : "settings" },
+      };
+    },
+  });
+
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+  });
+  assert.equal(el("upstream-body-limit").value, 30);
+  assert.equal(el("upstream-body-limit").disabled, false);
+  assert.equal(localized.get("decoded-limit-note"), "decoded_limit_next_start");
+  assert.equal(localized.get("upstream-body-limit-note"), "upstream_body_limit_immediate");
+
+  // Invalid bounds show client-side validation without issuing a write.
+  el("upstream-body-limit").value = "65";
+  el("upstream-body-limit").valueAsNumber = 65;
+  el("upstream-body-limit").listeners.input[0]();
+  el("upstream-body-limit-save").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
+  assert.equal(localized.get("upstream-body-limit-note"), "ccdx_upstream_limit_invalid");
+
+  // Valid save and Use default send expected actions and update immediately.
+  el("upstream-body-limit").value = "48";
+  el("upstream-body-limit").valueAsNumber = 48;
+  el("upstream-body-limit-save").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual({ ...calls[0] }, { action: "upstream_body_limit", mib: 48 });
+  assert.equal(el("upstream-body-limit").value, 48);
+
+  el("upstream-body-limit-default").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual({ ...calls[1] }, { action: "upstream_body_limit", mib: null });
+  assert.equal(el("upstream-body-limit").value, 30);
+
+  // Environment override locks controls.
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 40 * 1048576, source: "environment" },
+  });
+  assert.equal(el("upstream-body-limit").value, 40);
+  assert.equal(el("upstream-body-limit").disabled, true);
+  assert.equal(el("upstream-body-limit-save").disabled, true);
+  assert.equal(el("upstream-body-limit-default").disabled, true);
+  assert.equal(localized.get("upstream-body-limit-note"), "controlled_by_environment");
+
+  // Failed write preserves error note when render(..., { notes: false }) runs in console.js finally().
+  localized.set("upstream-body-limit-note", "ccdx_upstream_limit_invalid");
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+  }, { notes: false });
+  assert.equal(localized.get("upstream-body-limit-note"), "ccdx_upstream_limit_invalid");
 });

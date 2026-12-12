@@ -296,7 +296,8 @@ export function createM365Provider({ home, env = process.env, account: accountOv
       hasRetry: () => false, selectRetry: async () => null,
       async openResponse(context, upstream, options) {
         const resp = await upstream(context.body, { sourceBodyManaged: true, assertActive: options.assertPrepareActive, signal: options.signal,
-          currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart });
+          currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart,
+          ...(options.payloadOptions ? { payloadOptions: options.payloadOptions } : {}) });
         markUpstreamHeaders(resp.status);
         const errorText = resp.ok ? undefined : await readBoundedResponseText(resp, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 response error", signal: options.signal });
         return { resp, reqContext: context, errorText, usedRetryPolicies: new Set() };

@@ -1,4 +1,4 @@
-import { prepareResponsesPayload } from "./image-optimization.mjs";
+import { prepareResponsesPayload, resolveMaxUpstreamBodyBytes } from "./image-optimization.mjs";
 import {
   enforceResponsesPayloadByteBudget,
   trimResponsesHistoryToByteBudget,
@@ -8,19 +8,18 @@ import { readResponsesImagePart, readResponsesToolOutputParts } from "./response
 import { withChatStreamUsage } from "./stream-contract.mjs";
 import { markRequestObservation, measureRequestStage } from "./stream-performance.mjs";
 
-const DEFAULT_MAX_UPSTREAM_BODY_BYTES = 30 * 1024 * 1024;
-
 function positiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, Number.MAX_SAFE_INTEGER) : fallback;
 }
 
 function configuredBodyLimit(payloadOptions) {
-  const environmentLimit = positiveInt(
-    process.env.CCDX_MAX_UPSTREAM_BODY_BYTES,
-    DEFAULT_MAX_UPSTREAM_BODY_BYTES,
-  );
-  return positiveInt(payloadOptions?.maxBytes, environmentLimit);
+  const explicit = positiveInt(payloadOptions?.maxBytes, 0);
+  if (explicit > 0) return explicit;
+  return resolveMaxUpstreamBodyBytes({
+    ...(payloadOptions?.env === undefined ? {} : { env: payloadOptions.env }),
+    ...(payloadOptions?.home === undefined ? {} : { home: payloadOptions.home }),
+  });
 }
 
 function jsonPayload(value, assertActive) {

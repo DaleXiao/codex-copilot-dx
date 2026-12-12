@@ -344,3 +344,39 @@ test("terminal color is independent, preserves other keys and refuses damaged se
     assert.equal(fs.readFileSync(file, "utf8"), damaged);
   }
 });
+
+test("user settings: Copilot outbound body limit validates bounds, preserves unrelated keys and honors env override", async t => {
+  const { upstreamBodyLimitPreference, writeUpstreamBodyLimitMib, writeAutoReviewModel } = await import("../src/user-settings.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-settings-upstream-limit-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const MIB = 1024 * 1024;
+  writeAutoReviewModel("gpt-5.6-sol", { env, home });
+  assert.deepEqual(upstreamBodyLimitPreference({ env, home }), {
+    bytes: 30 * MIB, mib: 30, source: "default",
+  });
+  assert.equal(writeUpstreamBodyLimitMib(48, { env, home }), true);
+  if (process.platform !== "win32") assert.equal(fs.statSync(userSettingsPath({ env, home })).mode & 0o777, 0o600);
+  assert.deepEqual(upstreamBodyLimitPreference({ env, home }), {
+    bytes: 48 * MIB, mib: 48, source: "settings",
+  });
+  assert.equal(writeUpstreamBodyLimitMib(8, { env, home }), true);
+  assert.equal(upstreamBodyLimitPreference({ env, home }).mib, 8);
+  assert.equal(writeUpstreamBodyLimitMib(64, { env, home }), true);
+  assert.equal(upstreamBodyLimitPreference({ env, home }).mib, 64);
+  assert.deepEqual(upstreamBodyLimitPreference({ env: { CCDX_MAX_UPSTREAM_BODY_BYTES: String(50 * MIB) }, home }), {
+    bytes: 50 * MIB, source: "environment",
+  });
+  for (const invalid of [7, 65, 12.5, "30", 0, -1]) {
+    assert.throws(() => writeUpstreamBodyLimitMib(invalid, { env, home }), /8 to 64 MiB/);
+  }
+  assert.equal(writeUpstreamBodyLimitMib(null, { env, home }), true);
+  assert.equal(writeUpstreamBodyLimitMib(null, { env, home }), false);
+  assert.deepEqual(readUserSettings({ env, home }), { auto_review_model: "gpt-5.6-sol" });
+
+  fs.writeFileSync(userSettingsPath({ env, home }), JSON.stringify({ upstream_body_limit_mib: 999, auto_review_model: "gpt-5.6-sol" }));
+  assert.deepEqual(readUserSettings({ env, home }), { auto_review_model: "gpt-5.6-sol" });
+  assert.equal(upstreamBodyLimitPreference({ env, home }).source, "default");
+  assert.throws(() => readUserSettings({ env, home, strict: true }), /upstream_body_limit_mib/);
+  assert.throws(() => writeUpstreamBodyLimitMib(40, { env, home }), /upstream_body_limit_mib/);
+});

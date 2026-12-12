@@ -529,6 +529,7 @@ export function createResponsesHandler(options) {
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
           importCompactionMappings: compactionContext?.importMappings, reserveHistory: releaseRequest.reserveResponseHistory,
           streamIdleTimeoutMs, keepaliveIntervalMs,
+          ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
         });
         if (result?.successful) imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));
         else markAdaptiveHttpTimeout(result?.upstreamStatus);
@@ -598,6 +599,7 @@ export function createResponsesCompactHandler(options) {
       const result = await proxyCopilotResponses(prepared, req, res, responsesCompactFn, {
         compatibility: provider.compatibility, assertPrepareActive, signal: abort.signal, abort,
         onUpstreamStart: startUpstreamTimeout, releaseRequest: releaseUpstreamPayload,
+        ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
       });
       if (result?.compacted) imagePressure?.clear?.(responseHistoryPressureRootId(prepared));
       else if (result?.upstreamStatus === 408) markCompactTimeout();

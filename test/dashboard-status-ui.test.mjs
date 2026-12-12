@@ -486,6 +486,124 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
   assert.deepEqual(requests.at(-1), { action: "enable", revision: enableRevision, mode: "strict" });
 });
 
+test("privacy settings UI renders cache size, clears cache, handles busy error, and keeps loading state on reload", async () => {
+  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const makeNode = () => ({
+    textContent: "", value: "", checked: false, disabled: false, hidden: false, attributes: {},
+    listeners: {},
+    closest() { return null; },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    click() { for (const fn of this.listeners.click || []) fn(); },
+    trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
+    focus() {},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  for (const id of [
+    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options", "privacy-preview-box",
+    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
+    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
+    "privacy-clear-cache", "privacy-cache-size", "privacy-remove", "privacy-status", "privacy-device",
+    "privacy-error", "privacy-dialog", "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict",
+    "privacy-dialog-mode-hint", "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
+    "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
+  ]) nodes.set(id, makeNode());
+
+  const requests = [];
+  let failCode = null;
+  let serverState = {
+    enabled: false, personal: false, mode: "strict", state: "not_downloaded", revision: "rev-0",
+    backend: null, device: null, behind_remaining_ms: 0, retry_after_ms: 0,
+    downloaded_bytes: 0, download_bytes: 100, pending_checks: 0, action_pending: false,
+    cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0 },
+  };
+  const fetchImpl = async (_url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    requests.push(body);
+    if (body?.action === "clear_cache" || body?.action === "remove") {
+      if (failCode) return { ok: false, json: async () => ({ code: failCode }) };
+      if (body.action === "clear_cache") {
+        serverState = {
+          ...serverState,
+          state: "installed",
+          action_pending: true,
+          cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0 },
+        };
+      }
+    }
+    return { ok: true, json: async () => serverState };
+  };
+  const context = {
+    document: {
+      visibilityState: "visible",
+      getElementById: id => nodes.get(id) || null,
+      addEventListener() {},
+      dispatchEvent() {},
+    },
+    window: { addEventListener() {} },
+    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
+    AbortSignal,
+    fetch: fetchImpl,
+    ccdxLanguage: dashboardLanguage,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  context.globalThis = context;
+  runInNewContext(privacyScript, context);
+  await new Promise(setImmediate);
+
+  // Hidden when not downloaded and cache is empty.
+  assert.equal(nodes.get("privacy-cache-size").hidden, true);
+  assert.equal(nodes.get("privacy-clear-cache").hidden, true);
+
+  // Visible with formatted size and disk/memory tooltip when ready with cached bytes.
+  serverState = {
+    ...serverState,
+    enabled: true,
+    state: "ready",
+    revision: "rev-1",
+    cache: { total_bytes: 2 * 1048576 + 512 * 1024, disk_bytes: 2 * 1048576, memory_bytes: 512 * 1024 },
+  };
+  context.ccdxPrivacy.sync(serverState);
+  assert.equal(nodes.get("privacy-cache-size").hidden, false);
+  assert.equal(nodes.get("privacy-cache-size").textContent, "Cache: 2.5 MiB");
+  assert.equal(nodes.get("privacy-cache-size").getAttribute("title"), "Disk: 2.0 MiB · Memory: 512.0 KiB");
+  assert.equal(nodes.get("privacy-clear-cache").hidden, false);
+  assert.equal(nodes.get("privacy-clear-cache").disabled, false);
+
+  // Busy failure surfaces dedicated busy error and survives the subsequent reload, then clears on sync.
+  failCode = "ccdx_privacy_busy";
+  nodes.get("privacy-clear-cache").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(nodes.get("privacy-error").textContent, /try clearing the cache shortly/i);
+
+  // Cross-process shared cache busy surfaces dedicated guidance for both clear_cache and remove in EN & ZH.
+  failCode = "ccdx_privacy_shared_cache_busy";
+  nodes.get("privacy-clear-cache").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(nodes.get("privacy-error").textContent, /Another CCDX instance is using the local privacy cache/i);
+  nodes.get("privacy-remove").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(nodes.get("privacy-error").textContent, /Another CCDX instance is using the local privacy cache/i);
+  const zhCtx = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
+  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhCtx);
+  assert.match(zhCtx.ccdxLanguage.format("privacy_shared_cache_busy"), /其他 CCDX 实例正在使用共享脱敏缓存/);
+  failCode = null;
+
+  // Successful clear_cache sends action and shows Loading locally (not "Not ready") while background reload runs.
+  nodes.get("privacy-clear-cache").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(requests.find(item => item?.action === "clear_cache"), { action: "clear_cache", revision: "rev-1" });
+  assert.equal(nodes.get("privacy-cache-size").textContent, "Cache: 0 B");
+  assert.equal(nodes.get("privacy-clear-cache").disabled, true);
+  assert.equal(nodes.get("privacy-status").textContent, "Loading locally");
+  assert.equal(nodes.get("privacy-error").textContent, "");
+});
+
 test("live activity updates preserve full-status panels and reset runtime metrics on instance change", () => {
   const nodes = new Map();
   const createNode = () => ({ textContent: "", children: [], hidden: false, open: true, value: "", attributes: {}, dataset: {},

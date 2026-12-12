@@ -2,9 +2,16 @@
   const el = id => document.getElementById(id), root = el("privacy-settings");if (!root) return;
   const words = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
   const modes = ["balanced", "strict"];
-  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict";
+  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict", transientError = null;
   const visible = () => !root.closest("[hidden]") && document.visibilityState === "visible";
   const savedMode = () => state?.mode === "balanced" ? "balanced" : "strict";
+  function formatBytes(value) {
+    const bytes = Number.isFinite(value) && value > 0 ? value : 0;
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`;
+    if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MiB`;
+    return `${(bytes / 1073741824).toFixed(2)} GiB`;
+  }
   function apply(value) {
     const previous = state?.revision;state = value;
     if (savedMode() !== "strict") confirmBalanced = false;
@@ -39,6 +46,25 @@
     el("privacy-cancel").hidden = !busy;el("privacy-cancel").disabled = pending;
     el("privacy-retry").hidden = state.state !== "error" && !state.error && !cooldownSec;el("privacy-retry").disabled = pending;
     el("privacy-remove").hidden = busy || state.state === "not_downloaded";el("privacy-remove").disabled = pending;
+    const clearCacheButton = el("privacy-clear-cache"), cacheSize = el("privacy-cache-size");
+    if (clearCacheButton || cacheSize) {
+      const cache = state.cache;
+      const totalBytes = Number.isFinite(cache?.total_bytes) && cache.total_bytes > 0 ? cache.total_bytes : 0;
+      const diskBytes = Number.isFinite(cache?.disk_bytes) && cache.disk_bytes > 0 ? cache.disk_bytes : 0;
+      const memoryBytes = Number.isFinite(cache?.memory_bytes) && cache.memory_bytes > 0 ? cache.memory_bytes : 0;
+      const showCache = state.state !== "downloading" && (state.state !== "not_downloaded" || totalBytes > 0);
+      if (cacheSize) {
+        cacheSize.hidden = !showCache;
+        if (showCache) {
+          words("privacy-cache-size", "privacy_cache_size", { size: formatBytes(totalBytes) });
+          globalThis.ccdxLanguage.set(cacheSize, "privacy_cache_breakdown", { disk: formatBytes(diskBytes), memory: formatBytes(memoryBytes) }, "title");
+        }
+      }
+      if (clearCacheButton) {
+        clearCacheButton.hidden = !showCache;
+        clearCacheButton.disabled = busy || totalBytes === 0;
+      }
+    }
     if (state.state === "error" && cooldownSec > 0) {
       words("privacy-status", "privacy_state_cooldown", { seconds: cooldownSec });
       el("privacy-status").hidden = false;
@@ -46,31 +72,45 @@
       words("privacy-status", "privacy_state_behind", { seconds: behindSec });
       el("privacy-status").hidden = false;
     } else {
-      const status = ["downloading", "loading", "error"].includes(state.state) ? state.state : state.enabled ? state.state === "ready" ? state.pending_checks ? "checking" : "ready" : "error" : state.state === "installed" || state.state === "ready" ? "installed" : "off";
+      const status = ["downloading", "loading", "error"].includes(state.state) ? state.state : state.action_pending && state.enabled ? "loading" : state.enabled ? state.state === "ready" ? state.pending_checks ? "checking" : "ready" : "error" : state.state === "installed" || state.state === "ready" ? "installed" : "off";
       words("privacy-status", `privacy_state_${status}`, { percent: Math.min(100, Math.round((state.downloaded_bytes || 0) * 100 / Math.max(1, state.download_bytes))) });
       el("privacy-status").hidden = status === "off";
     }
     el("privacy-device").textContent = state.backend ? state.device && state.device !== state.backend ? `${state.backend} (${state.device})` : state.backend : "";
     const check = state.enabled && state.last_check?.state === "failed" ? state.last_check : null;
     if (state.enabled && cooldownSec > 0) words("privacy-error", mode === "strict" ? "privacy_cooldown_strict" : "privacy_cooldown_balanced", { seconds: cooldownSec });
-    else if (state.error) words("privacy-error", state.error.includes("download") ? "privacy_download_error" : "privacy_error");
+    else if (state.error) words("privacy-error", state.error === "ccdx_privacy_shared_cache_busy" ? "privacy_shared_cache_busy" : state.error.includes("download") ? "privacy_download_error" : "privacy_error");
     else if (state.enabled && state.last_response?.state === "failed") words("privacy-error", "privacy_response_error", { code: state.last_response.privacy_error || "ccdx_privacy_response_invalid" });
     else if (behindSec > 0) words("privacy-error", "privacy_behind_hint");
     else if (check) words("privacy-error", check.code === "ccdx_privacy_busy" ? "privacy_busy" : check.code === "ccdx_privacy_check_timeout" && check.continuing ? "privacy_wait_timeout" : check.code === "ccdx_privacy_engine_invalid" ? "privacy_invalid_result" : "privacy_error");
+    else if (transientError) words("privacy-error", transientError);
     else { el("privacy-error").textContent = "";el("privacy-error").removeAttribute("data-i18n"); }
     clearTimeout(timer);
     if ((busy || cooldownSec > 0 || behindSec > 0) && visible()) timer = setTimeout(() => { if (Date.now() - pushed > 2500) void load();else render(); }, 3000);
   }
-  async function load() {
+  async function load({ preserveError = false } = {}) {
     if (!visible() || pending) return;
+    if (!preserveError) transientError = null;
     try { apply(await request()); } catch { words("privacy-error", "privacy_error"); }
   }
   async function act(action, extra = {}) {
     if (!state || pending) return;
+    transientError = null;
     pending = true;render();let reload = false;
     try { apply(await request({ action, revision: state.revision, ...extra })); }
-    catch (error) { reload = true;words("privacy-error", error.code === "ccdx_privacy_settings_changed" ? "privacy_changed" : "privacy_error"); }
-    finally { pending = false;render();if (reload) await load(); }
+    catch (error) {
+      reload = true;
+      transientError = error.code === "ccdx_privacy_settings_changed"
+        ? "privacy_changed"
+        : error.code === "ccdx_privacy_shared_cache_busy"
+          ? "privacy_shared_cache_busy"
+          : error.code === "ccdx_privacy_busy" && action === "clear_cache"
+            ? "privacy_clear_cache_busy"
+            : error.code === "ccdx_privacy_busy"
+              ? "privacy_busy"
+              : "privacy_error";
+    }
+    finally { pending = false;render();if (reload) await load({ preserveError: true }); }
   }
   function enable() {
     dialogMode = savedMode();
@@ -111,6 +151,7 @@
   el("privacy-dialog-confirm").addEventListener("click", () => { el("privacy-dialog").close();void act("enable", { mode: dialogMode }); });
   el("privacy-cancel").addEventListener("click", () => void act("disable"));
   el("privacy-retry").addEventListener("click", () => void act("enable"));
+  el("privacy-clear-cache")?.addEventListener("click", () => void act("clear_cache"));
   el("privacy-remove").addEventListener("click", () => void act("remove"));
   el("privacy-preview").addEventListener("click", async () => {
     const trigger = el("privacy-preview");trigger.disabled = true;el("privacy-result").hidden = true;
@@ -124,6 +165,6 @@
   document.addEventListener("visibilitychange", () => { clearTimeout(timer);if (visible()) void load(); });
   window.addEventListener("hashchange", () => { clearTimeout(timer);if (visible()) void load(); });
   el("refresh").addEventListener("click", () => void load());
-  globalThis.ccdxPrivacy = { sync(value) { if (!value || !visible()) return;pushed = Date.now();apply(value); } };
+  globalThis.ccdxPrivacy = { sync(value) { if (!value || !visible()) return;pushed = Date.now();transientError = null;apply(value); } };
   void load();
 })();

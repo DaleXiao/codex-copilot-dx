@@ -97,11 +97,48 @@ test("literal values and schema property names are not confused with schema keyw
   assert.equal(actual.properties.nested.type, undefined);
 });
 
+test("distributes assertions when outer properties is empty and intersects compatible branch types", () => {
+  const input = {
+    type: ["object", "null"],
+    properties: {},
+    required: ["name"],
+    anyOf: [
+      { type: "object", properties: { name: { type: "string", enum: ["People"] }, limit: { type: "integer" } } },
+      { type: "object", required: ["query"], properties: { name: { type: "string", enum: ["Meetings"] }, query: { type: "string" } } },
+    ],
+  };
+  const actual = normalizeCarbonToolSchema(input);
+  assert.equal(actual.type, undefined);
+  assert.equal(actual.required, undefined);
+  assert.equal(actual.properties, undefined);
+  assert.deepEqual(actual.anyOf, [
+    { type: "object", required: ["name"], properties: input.anyOf[0].properties },
+    { type: "object", required: ["query", "name"], properties: input.anyOf[1].properties },
+  ]);
+  assert.equal(normalizeCarbonToolSchema(actual), actual);
+  const before = compile(input), after = compile(actual);
+  for (const value of [null, {}, { name: "People" }, { name: "Meetings" }, { name: "Meetings", query: "sync" }, { name: "Other" }]) {
+    assert.equal(after(value), before(value), JSON.stringify(value));
+  }
+
+  const multi = normalizeCarbonToolSchema({
+    type: ["object", "null", "string"],
+    properties: {},
+    required: ["name"],
+    anyOf: [{ type: ["string", "object"], properties: { name: { type: "string" } } }],
+  });
+  assert.equal(multi.properties, undefined);
+  assert.deepEqual(multi.anyOf[0].type, ["object", "string"]);
+  assert.deepEqual(multi.anyOf[0].required, ["name"]);
+});
+
 test("reference siblings and incompatible branch types are left intact", () => {
   for (const input of [
     {type: "object", anyOf: [{$ref: "#/$defs/A"}]},
     {$ref: "#/$defs/A", type: "object", anyOf: [{properties: {x: {type: "string"}}}]},
     {type: "number", anyOf: [{type: "integer"}]},
+    {type: ["object", "null"], properties: {}, required: ["name"], anyOf: [{type: "string"}]},
+    {type: ["object", "null"], properties: {}, required: ["name"], anyOf: [{type: "object", properties: {name: {type: "string"}}}, {type: "string"}]},
     {type: "object", anyOf: [true]},
     {type: "object", required: ["x", "x"], anyOf: [{properties: {x: {type: "string"}}}]},
   ]) assert.equal(normalizeCarbonToolSchema(input), input);
@@ -146,15 +183,17 @@ async function roundtrip(body, { provider = defaultGithubProvider, reply } = {})
 }
 const fullTools = definitions.map(tool => ({type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema}));
 
-test("patched handler serializes normalized flat tools before sending upstream", async () => {
-  const {text, captured} = await roundtrip({model: "gemini-4-carbon", input: "hi", tools: fullTools, stream: false, store: false});
-  assert.deepEqual(captured.wire, captured.request);
-  assert.deepEqual(captured.wire.tools.find(tool => tool.function.name === "retrieve").function.parameters, normalized);
-  assert.equal(JSON.parse(text).output[0].content[0].text, "OK");
+test("patched handler serializes normalized flat tools for GitHub Gemini models before sending upstream", async () => {
+  for (const model of ["gemini-4-carbon", "gemini-4-argon"]) {
+    const {text, captured} = await roundtrip({model, input: "hi", tools: fullTools, stream: false, store: false});
+    assert.deepEqual(captured.wire, captured.request);
+    assert.deepEqual(captured.wire.tools.find(tool => tool.function.name === "retrieve").function.parameters, normalized);
+    assert.equal(JSON.parse(text).output[0].content[0].text, "OK");
+  }
 });
 
-test("non-Carbon and non-GitHub routes retain the original schema", async () => {
-  for (const [model, provider] of [["gemini-4-argon", defaultGithubProvider], ["gemini-4-carbon", {...defaultGithubProvider, id: "api-test"}]]) {
+test("non-Gemini and non-GitHub routes retain the original schema", async () => {
+  for (const [model, provider] of [["gpt-5.2", defaultGithubProvider], ["gemini-4-carbon", {...defaultGithubProvider, id: "api-test"}]]) {
     const {captured} = await roundtrip({model, input: "hi", tools: fullTools, stream: false, store: false}, {provider});
     assert.deepEqual(captured.wire.tools[0].function.parameters, schema);
   }

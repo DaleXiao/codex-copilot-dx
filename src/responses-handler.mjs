@@ -319,7 +319,6 @@ async function handleResponsesChatRoute(res, options, ctx) {
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
   const chatSupport = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
     ?.find(model => model?.id === upstreamModel)?.capabilities?.supports;
-  const carbonRoute = provider.id === "github" && upstreamModel === "gemini-4-carbon";
   const geminiTools = provider.id === "github" && isGeminiModelId(upstreamModel);
   const chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
   let carbonBridge = null, carbonStream = null;
@@ -331,7 +330,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
   let chatContext = carbonBridge
     ? { ...prepared, body: carbonBridge.body, currentInputStart: carbonBridge.currentInputStart }
     : chatBody === prepared.body ? prepared : { ...prepared, body: chatBody };
-  if (carbonRoute || carbonBridge) {
+  if (geminiTools || carbonBridge) {
     const { normalizeCarbonToolSchemas } = await import("./carbon-tool-schema.mjs");
     chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
   }

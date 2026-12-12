@@ -3,7 +3,7 @@ import { copilotRuntimeStatus } from "./copilot.mjs";
 import { imageOptimizationStats } from "./image-optimization.mjs";
 import { responseHistoryStats } from "./response-history.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
-import { decodedBodyLimitPreference } from "./user-settings.mjs";
+import { decodedBodyLimitPreference, upstreamBodyLimitPreference } from "./user-settings.mjs";
 import { profileRouting } from "./auth-profile.mjs";
 import { usageLoggingStats, runtimeUsageSnapshot } from "./usage-store.mjs";
 import { debugLoggingStats } from "./log.mjs";
@@ -191,6 +191,8 @@ export function runtimeStatusPayload({
   codexModelRegistry,
   codexModelCatalog,
   clientIntegrations,
+  env,
+  home,
 } = {}) {
   const memory = process.memoryUsage();
   const codexRuntime = safeClientRuntimeStatus(codexClient);
@@ -246,6 +248,10 @@ export function runtimeStatusPayload({
     limits: {
       max_body_bytes: OBSERVABILITY_RUNTIME_CONFIG.maxBodyBytes,
       max_decoded_body_bytes: OBSERVABILITY_DECODED_BODY_BYTES,
+      max_upstream_body_bytes: upstreamBodyLimitPreference({
+        ...(env === undefined ? {} : { env }),
+        ...(home === undefined ? {} : { home }),
+      }).bytes,
       max_sse_buffer_bytes: OBSERVABILITY_RUNTIME_CONFIG.maxSseBufferBytes,
       response_history_max_bytes: history.maxBytes,
       response_history_max_entries: history.maxEntries,

@@ -1,6 +1,6 @@
 (() => {
   function create({ element: el, change, localize }) {
-    let saved = null, limitDirty = false, inflightDirty = false, imageSignature = "", imageApp = { status: "unknown" }, appInspectionStarted = false;
+    let saved = null, limitDirty = false, inflightDirty = false, upstreamDirty = false, imageSignature = "", imageApp = { status: "unknown" }, appInspectionStarted = false;
     function renderImageApp() {
       const connected = imageApp.status === "running" && imageApp.host === "connected";
       const restart = imageApp.status === "running" && (imageApp.needs_restart === true || saved?.features?.prediction?.display_pending === true);
@@ -83,6 +83,26 @@
     inflightField.addEventListener("keydown", event => {
       if (event.key === "Enter") { event.preventDefault();void saveInflight(false); }
     });
+    const upstreamField = el("upstream-body-limit");
+    upstreamField.addEventListener("input", () => { upstreamDirty = true; });
+    const saveUpstream = async useDefault => {
+      if (upstreamField.disabled) return;
+      if (!useDefault && !upstreamField.checkValidity()) {
+        localize(el("upstream-body-limit-note"), "ccdx_upstream_limit_invalid");
+        return;
+      }
+      const data = await change({ action: "upstream_body_limit", mib: useDefault ? null : upstreamField.valueAsNumber }, el(useDefault ? "upstream-body-limit-default" : "upstream-body-limit-save"));
+      if (data?.upstream_body) {
+        upstreamDirty = false;
+        upstreamField.value = Number((data.upstream_body.bytes / 1048576).toFixed(data.upstream_body.bytes % 1048576 === 0 ? 0 : 1));
+        render(data);
+      }
+    };
+    el("upstream-body-limit-save").addEventListener("click", () => void saveUpstream(false));
+    el("upstream-body-limit-default").addEventListener("click", () => void saveUpstream(true));
+    upstreamField.addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault();void saveUpstream(false); }
+    });
     el("install-update").addEventListener("click", async () => {
       if (await globalThis.ccdxConfirmAction("update_install_now", "update_install_confirm")) void change({ action: "update", confirmed: true }, el("install-update"));
     });
@@ -126,11 +146,17 @@
       const limit = data.decoded_body;
       if (!limitDirty && document.activeElement !== el("decoded-limit")) el("decoded-limit").value = limit?.bytes / 1048576 || 128;
       el("decoded-limit").disabled = el("decoded-limit-save").disabled = el("decoded-limit-default").disabled = !limit || limit.source === "environment";
-      localize(el("decoded-limit-note"), limit?.source === "environment" ? "controlled_by_environment" : "next_ccdx_start");
+      if (notes) localize(el("decoded-limit-note"), limit?.source === "environment" ? "controlled_by_environment" : "decoded_limit_next_start");
       const inflight = data.inflight_body;
       if (inflight && (!inflightDirty && document.activeElement !== inflightField || inflight.source === "environment")) inflightField.value = inflight.bytes / 1048576;
       inflightField.disabled = el("inflight-body-limit-save").disabled = el("inflight-body-limit-default").disabled = !inflight || inflight.source === "environment";
-      localize(el("inflight-body-limit-note"), !inflight ? "feature_unavailable" : inflight.source === "environment" ? "controlled_by_environment" : "inflight_body_limit_next_start");
+      if (notes) localize(el("inflight-body-limit-note"), !inflight ? "feature_unavailable" : inflight.source === "environment" ? "controlled_by_environment" : "inflight_body_limit_next_start");
+      const upstream = data.upstream_body;
+      if (upstream && (!upstreamDirty && document.activeElement !== upstreamField || upstream.source === "environment")) {
+        upstreamField.value = Number((upstream.bytes / 1048576).toFixed(upstream.bytes % 1048576 === 0 ? 0 : 1));
+      }
+      upstreamField.disabled = el("upstream-body-limit-save").disabled = el("upstream-body-limit-default").disabled = !upstream || upstream.source === "environment";
+      if (notes) localize(el("upstream-body-limit-note"), !upstream ? "feature_unavailable" : upstream.source === "environment" ? "controlled_by_environment" : "upstream_body_limit_immediate");
       el("install-update").disabled = !data.manual_update?.available;
       const update = data.nightly_update;
       if (notes) localize(el("manual-update-note"), !data.manual_update?.available ? "update_external_launch" : update?.manual ? `manual_update_${update.phase}` : "update_idle_switch");

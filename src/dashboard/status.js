@@ -335,7 +335,8 @@
       text("model-source", "source_source_live_ccdx_models", { source: phrase(String(models.source || "unknown").slice(0, 80)) });
     
       renderRequestCounts(data);
-      text("body-limits", "raw_raw_decoded_decoded", { raw: mib(data.limits?.max_body_bytes), decoded: mib(data.limits?.max_decoded_body_bytes) });
+      text("body-limits", "raw_raw_decoded_decoded", { raw: mib(data.limits?.max_body_bytes), decoded: mib(data.limits?.max_decoded_body_bytes), upstream: mib(data.limits?.max_upstream_body_bytes) });
+      text("gemini-request-limits", "gemini_request_limits_value", { decoded: mib(data.limits?.max_decoded_body_bytes), upstream: mib(data.limits?.max_upstream_body_bytes) });
     
       const outcomes = data.stream_performance?.by_route?.responses?.terminal_outcomes?.totals || {};
       for (const key of ["completed", "incomplete", "failed", "cancelled"]) text(key, number(outcomes[key]));

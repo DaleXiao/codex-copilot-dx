@@ -52,6 +52,31 @@ test("shared request-body setting is bounded, applies on next startup and honors
   assert.equal((await f.control.action({ action:"inflight_body_limit",mib:null })).inflight_body.bytes,32*MIB);
 });
 
+test("Copilot outbound request limit is bounded, applies immediately without restart and honors the environment", async t => {
+  const f = fixture(t), MIB = 1048576;
+  const active = createAdapterHandler({ env: f.env, dashboardOptions: { home: f.home, serviceControl: f.control } });t.after(() => active.cleanup());
+  const before = f.control.snapshot();
+  assert.deepEqual(before.upstream_body, { bytes: 30 * MIB, mib: 30, source: "default" });
+  assert.equal(active.snapshot().limits.max_upstream_body_bytes, 30 * MIB);
+  for (const mib of [undefined, "30", 7, 65, 30.5]) {
+    await assert.rejects(f.control.action({ action: "upstream_body_limit", mib }), { code: "ccdx_upstream_limit_invalid", statusCode: 400 });
+  }
+  assert.deepEqual(readUserSettings(f), {});
+  writeServicePreference("open_webui", false, f);
+  const result = await f.control.action({ action: "upstream_body_limit", mib: 48 });
+  assert.deepEqual(result.upstream_body, { bytes: 48 * MIB, mib: 48, source: "settings" });
+  assert.deepEqual(result.decoded_body, before.decoded_body);
+  assert.deepEqual(result.inflight_body, before.inflight_body);
+  assert.equal(active.snapshot().limits.max_upstream_body_bytes, 48 * MIB, "Copilot outbound limit hot-reloads on the running adapter");
+  assert.equal(readUserSettings(f).open_webui, false);
+  const override = createServiceControl({ home: f.home, env: { CCDX_MAX_UPSTREAM_BODY_BYTES: String(40 * MIB) } });
+  assert.deepEqual(override.snapshot().upstream_body, { bytes: 40 * MIB, source: "environment" });
+  await assert.rejects(override.action({ action: "upstream_body_limit", mib: 48 }), { code: "ccdx_upstream_limit_environment", statusCode: 409 });
+  const reset = await f.control.action({ action: "upstream_body_limit", mib: null });
+  assert.deepEqual(reset.upstream_body, { bytes: 30 * MIB, mib: 30, source: "default" });
+  assert.equal(active.snapshot().limits.max_upstream_body_bytes, 30 * MIB);
+});
+
 test("invalid controls and environment overrides do not silently mutate runtime", async t => {
   const f = fixture(t, { CCDX_TERMINAL_ANIMATION: "0", CCDX_M365: "0", CCDX_RESPONSE_HISTORY_MAX_BYTES: "67108864" });
   assert.equal(f.control.snapshot().effective.terminal_animation_enabled.locked, true);

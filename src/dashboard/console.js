@@ -7,6 +7,7 @@
   let sourceDirty = false, reviewDirty = false, sourceModels = [], modelsPreference = null, sourceGeneration = 0, modelsSource = null;
   let settingsReadAt = null;
   let accountsPending = false;
+  let pendingLimitsOpen = false;
   const accountReasons = new Set(["m365_account_ambiguous", "m365_account_unavailable", "m365_account_conflict", "m365_interaction_required", "m365_llm_permission_unavailable", "m365_account_busy", "m365_account_selection_stale"]);
   function renderClientVersions(value) {
     for (const client of ["codex", "claude", "antigravity"]) {
@@ -68,6 +69,15 @@
     el("page-settings-note").textContent = "";
     window.scrollTo(0, 0);
     el("main-content").focus({ preventScroll: true });
+    if (next === "system" && pendingLimitsOpen) {
+      pendingLimitsOpen = false;
+      const panel = el("request-limits");
+      if (panel) {
+        panel.open = true;
+        panel.scrollIntoView?.({ block: "nearest" });
+        panel.querySelector("summary")?.focus?.({ preventScroll: true });
+      }
+    }
     if (settingsViews.includes(next)) void loadSettings();
     if (next === "models") { void refreshCatalog();void dashboardRefresh.refresh("auth"); }
     if (next === "usage") void usageView.loadView().then(ready => {
@@ -260,9 +270,9 @@
     settingsPending = true;
     applications?.render();
     syncAccountControls();
-    const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #m365-enabled, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #install-update')];
+    const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #m365-enabled, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #upstream-body-limit, #upstream-body-limit-save, #upstream-body-limit-default, #install-update')];
     controls.forEach(input => { input.disabled = true; });
-    const note = el(body.action === "application" ? "application-state" : body.key === "codex_auto_launch" ? "codex-auto-launch-note" : body.action === "codex_app" ? body.intent === "prediction" ? "prediction-open-note" : "image-action-note" : body.action === "prediction" ? body.operation === "open" ? "prediction-open-note" : "prediction-action-note" : body.action === "image" ? "effect-image_enabled" : body.action === "update" ? "manual-update-note" : body.action === "decoded_limit" ? "decoded-limit-note" : body.action === "inflight_body_limit" ? "inflight-body-limit-note" : body.action === "nightly_update" ? "nightly-state" : body.key ? `effect-${body.key}` : body.action === "color_theme" ? "terminal-color-note"
+    const note = el(body.action === "application" ? "application-state" : body.key === "codex_auto_launch" ? "codex-auto-launch-note" : body.action === "codex_app" ? body.intent === "prediction" ? "prediction-open-note" : "image-action-note" : body.action === "prediction" ? body.operation === "open" ? "prediction-open-note" : "prediction-action-note" : body.action === "image" ? "effect-image_enabled" : body.action === "update" ? "manual-update-note" : body.action === "decoded_limit" ? "decoded-limit-note" : body.action === "inflight_body_limit" ? "inflight-body-limit-note" : body.action === "upstream_body_limit" ? "upstream-body-limit-note" : body.action === "nightly_update" ? "nightly-state" : body.key ? `effect-${body.key}` : body.action === "color_theme" ? "terminal-color-note"
       : body.action.startsWith("history_") ? "effect-history" : body.action === "prediction_fix" ? "prediction-note"
         : body.operation === "switch" ? "source-control-note" : body.operation === "auto-review" ? "review-control-note"
           : body.operation === "account" ? "m365-account-note" : "m365-control-note");
@@ -293,7 +303,8 @@
       if (note.id === "prediction-open-note") note.hidden = false;
       if (body.operation === "account") { label(el("m365-account-note"), "company_account_not_saved", { reason: { key: accountReasons.has(error.code) ? error.code : error.message } });return; }
       if (body.action === "color_theme") { label(el("terminal-color-note"), "not_saved_error", { error: error.message });return; }
-      if (error.code === "ccdx_prediction_app_open") label(note, error.code);
+      if (error.code === "ccdx_prediction_app_open" || error.code === "ccdx_upstream_limit_invalid" || error.code === "ccdx_inflight_limit_invalid") label(note, error.code);
+      else if (error.code === "ccdx_upstream_limit_environment" || error.code === "ccdx_inflight_limit_environment") label(note, "controlled_by_environment");
       else note.textContent = error.message;
     } finally {
       settingsPending = false;controls.forEach(input => { input.disabled = false; });
@@ -396,6 +407,7 @@
     if (!event.detail?.live && !stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();
     schedule();
   });
+  for (const link of document.querySelectorAll("[data-open-limits]")) link.addEventListener("click", () => { pendingLimitsOpen = true; });
   window.addEventListener("hashchange", navigate);
   document.addEventListener("visibilitychange", () => {
     if (!stopped && document.visibilityState === "visible" && dashboardRefresh.automatic) void refreshStatus();

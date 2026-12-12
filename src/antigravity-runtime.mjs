@@ -311,7 +311,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       if(model)return{source:selected,model:model.id};
       throw httpError("The conversation belongs to another model source",409);
     },fetchGoogle:googleFetch,acquireRequest,upstreamTimeoutMs,...(streamIdleTimeoutMs!==undefined?{streamIdleTimeoutMs}:envStreamIdleTimeoutMs!==undefined?{streamIdleTimeoutMs:envStreamIdleTimeoutMs}:{}),
-    streamIdleTimeoutConfigured:effectiveStreamIdleConfigured,...timeouts,generationSettings(saved){
+    streamIdleTimeoutConfigured:effectiveStreamIdleConfigured,...timeouts,
+    antigravityPayloadOptions:{env,home,...timeouts.antigravityPayloadOptions},generationSettings(saved){
       return { selection:saved.selected_models, copilotTimeoutMs:effectiveCopilotTimeoutMs(saved),
         copilotStreamIdleTimeoutMs:effectiveCopilotStreamIdleTimeoutMs(saved),
         preferred:saved.default_model };

@@ -1298,8 +1298,8 @@ try {
           await page.locator("#request-limits").evaluate(node => { node.open = true; });
           const limitColumns = await page.locator("#request-limits").evaluate(node => [...node.querySelectorAll(".section-actions")].map(row =>
             [...row.querySelectorAll("input,button")].map(control => control.getBoundingClientRect().left)));
-          assert.equal(limitColumns.length, 2);
-          assert.ok(limitColumns[0].every((left, index) => Math.abs(left - limitColumns[1][index]) <= 1), "Request limit controls share aligned columns");
+          assert.equal(limitColumns.length, 3);
+          assert.ok(limitColumns.slice(1).every(row => limitColumns[0].every((left, index) => Math.abs(left - row[index]) <= 1)), "Request limit controls share aligned columns");
           await page.locator("#decoded-limit").fill("257");await page.locator("#decoded-limit").blur();
           await page.locator("#refresh").click();await page.waitForFunction(() => !document.getElementById("refresh").disabled);
           assert.equal(await page.locator("#decoded-limit").inputValue(), "257", "A blurred draft survives status refresh");
@@ -1317,6 +1317,17 @@ try {
           await page.locator("#inflight-body-limit-default").click();
           await page.waitForFunction(() => !document.getElementById("inflight-body-limit-default").hasAttribute("aria-busy"));
           assert.equal(serviceControl.snapshot().inflight_body.bytes, 32 * 1048576);
+          await page.locator("#upstream-body-limit").fill("65");await page.locator("#upstream-body-limit-save").click();
+          assert.equal(serviceControl.snapshot().upstream_body.bytes, 30 * 1048576);
+          await page.locator("#upstream-body-limit").fill("48");await page.locator("#upstream-body-limit").blur();
+          await page.locator("#refresh").click();await page.waitForFunction(() => !document.getElementById("refresh").disabled);
+          assert.equal(await page.locator("#upstream-body-limit").inputValue(), "48", "Copilot outbound limit draft survives refresh");
+          await page.locator("#upstream-body-limit").press("Enter");
+          await page.waitForFunction(() => !document.getElementById("upstream-body-limit-save").hasAttribute("aria-busy"));
+          assert.equal(serviceControl.snapshot().upstream_body.bytes, 48 * 1048576);
+          await page.locator("#upstream-body-limit-default").click();
+          await page.waitForFunction(() => !document.getElementById("upstream-body-limit-default").hasAttribute("aria-busy"));
+          assert.equal(serviceControl.snapshot().upstream_body.bytes, 30 * 1048576);
           const beforeUpdate = manualUpdates;
           await page.locator("#install-update").click();
           const updateResponse = page.waitForResponse(response => response.url().endsWith("/_ccdx/ui/settings")

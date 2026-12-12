@@ -412,6 +412,8 @@ export function computeAntigravityReasoningOverhead(chat, attachFn) {
 
 export function enforceAntigravityChatByteBudget(chat, {
   assertActive,
+  env,
+  home,
   targetBytes,
   initialBodyText,
   initialBodyBytes,
@@ -419,8 +421,13 @@ export function enforceAntigravityChatByteBudget(chat, {
   extraOverheadBytes = 0,
 } = {}) {
   assertActive?.();
-  const config = imageOptimizationConfig();
-  const limit = positiveInt(targetBytes, config.maxUpstreamBodyBytes);
+  const explicitTarget = positiveInt(targetBytes, 0);
+  const limit = explicitTarget > 0
+    ? explicitTarget
+    : imageOptimizationConfig({
+      ...(env === undefined ? {} : { env }),
+      ...(home === undefined ? {} : { home }),
+    }).maxUpstreamBodyBytes;
   const overhead = Number.isFinite(extraOverheadBytes) && extraOverheadBytes > 0 ? Math.floor(extraOverheadBytes) : 0;
   const effectiveLimit = Math.max(0, limit - overhead);
   let bodyText = initialBodyText;
@@ -469,6 +476,8 @@ export function enforceAntigravityChatByteBudget(chat, {
 
 export async function prepareAntigravityChatPayload(chat, {
   assertActive,
+  env,
+  home,
   signal,
   maxBytes,
   maxImages = MAX_UPSTREAM_IMAGES,
@@ -480,7 +489,10 @@ export async function prepareAntigravityChatPayload(chat, {
   concurrency,
 } = {}) {
   assertActive?.();
-  const config = imageOptimizationConfig();
+  const config = imageOptimizationConfig({
+    ...(env === undefined ? {} : { env }),
+    ...(home === undefined ? {} : { home }),
+  });
   const targetBytes = positiveInt(maxBytes, config.maxUpstreamBodyBytes);
   const overhead = Number.isFinite(extraOverheadBytes) && extraOverheadBytes > 0 ? Math.floor(extraOverheadBytes) : 0;
   const effectiveLimit = Math.max(0, targetBytes - overhead);

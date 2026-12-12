@@ -150,6 +150,7 @@ export async function openCopilotResponse(reqContext, upstream = copilotResponse
           currentInputStart: reqContext.currentInputStart,
           onUpstreamStart: options.onUpstreamStart,
           payloadPrepared,
+          ...(options.payloadOptions ? { payloadOptions: options.payloadOptions } : {}),
         });
       } finally { releaseRecovery?.();releaseRecovery = null; }
       markUpstreamHeaders(resp.status);

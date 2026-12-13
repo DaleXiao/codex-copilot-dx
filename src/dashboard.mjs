@@ -4,8 +4,42 @@ import { createHash } from "node:crypto";
 import { ADAPTER_VERSION } from "./running-adapter.mjs";
 import { DASHBOARD_ASSETS, DASHBOARD_BUNDLE_ASSETS } from "./dashboard-assets.mjs";
 
+const DEFAULT_ASSET_CACHE_IDLE_MS = 5 * 60 * 1000;
 const loaded = new Map(), mediaChecksums = new Map();
+let assetCacheIdleMs = DEFAULT_ASSET_CACHE_IDLE_MS;
+let idleEvictTimer = null;
 let versionCheck;
+
+function clearIdleEviction() {
+  if (!idleEvictTimer) return;
+  clearTimeout(idleEvictTimer);
+  idleEvictTimer = null;
+}
+
+function touchAssetCache() {
+  clearIdleEviction();
+  if (!(assetCacheIdleMs > 0) || loaded.size === 0) return;
+  idleEvictTimer = setTimeout(() => {
+    idleEvictTimer = null;
+    loaded.clear();
+  }, assetCacheIdleMs);
+  idleEvictTimer.unref?.();
+}
+
+export function dashboardAssetCacheStats() {
+  return { entries: loaded.size, idleMs: assetCacheIdleMs };
+}
+
+export function clearDashboardAssetCache() {
+  clearIdleEviction();
+  loaded.clear();
+}
+
+export function configureDashboardAssetCache({ idleMs } = {}) {
+  if (Number.isFinite(idleMs) && idleMs >= 0) assetCacheIdleMs = idleMs;
+  touchAssetCache();
+}
+
 function checkVersion() {
   versionCheck ||= readFile(new URL("../package.json", import.meta.url), "utf8").then(text => {
     if (JSON.parse(text).version !== ADAPTER_VERSION) throw new Error("Dashboard files changed; restart CCDX before loading the new dashboard");
@@ -45,8 +79,15 @@ function asset(name) {
     }
     // A cold asset may be requested after the on-disk package was replaced.
     await checkVersion();
-    return { body, type, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
-  })().catch(error => { loaded.delete(name); throw error; }));
+    const entry = { body, type, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
+    if (loaded.has(name)) touchAssetCache();
+    return entry;
+  })().catch(error => {
+    loaded.delete(name);
+    if (loaded.size === 0) clearIdleEviction();
+    throw error;
+  }));
+  touchAssetCache();
   return loaded.get(name);
 }
 

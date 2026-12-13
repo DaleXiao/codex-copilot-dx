@@ -1602,10 +1602,15 @@
     const saved = messages.get(target) || {};
     saved[attribute] = { key, values };
     messages.set(target, saved);
-    target.setAttribute(attributes[attribute], Object.hasOwn(translations, key) ? key : Object.hasOwn(legacyMessages, key) ? legacyMessages[key] : key);
+    const marker = attributes[attribute];
+    const markerValue = Object.hasOwn(translations, key) ? key : Object.hasOwn(legacyMessages, key) ? legacyMessages[key] : key;
+    if (target.getAttribute?.(marker) !== markerValue) target.setAttribute(marker, markerValue);
     const value = format(key, values);
-    if (attribute === "textContent") target.textContent = value;
-    else target.setAttribute(attribute, value);
+    if (attribute === "textContent") {
+      if (target.textContent !== value) target.textContent = value;
+    } else if (target.getAttribute?.(attribute) !== value) {
+      target.setAttribute(attribute, value);
+    }
   }
 
   function apply() {

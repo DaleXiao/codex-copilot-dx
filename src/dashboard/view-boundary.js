@@ -1,6 +1,23 @@
 (() => {
   const entry = globalThis.document?.currentScript?.src;
   const scripts = new Map();
+  const prefetched = new Set();
+  function prefetch(names) {
+    if (!entry || typeof fetch !== 'function') return;
+    for (const name of Array.isArray(names) ? names : [names]) {
+      if (!name || scripts.has(name) || prefetched.has(name)) continue;
+      prefetched.add(name);
+      const asset = new URL(entry);
+      asset.pathname = `/${name}.js`;
+      // Warm browser HTTP cache + server asset cache without executing the script early.
+      void fetch(asset.href, { credentials: 'same-origin', priority: 'low' })
+        .then(response => {
+          if (!response?.ok) { prefetched.delete(name);return; }
+          return response.arrayBuffer?.();
+        })
+        .catch(() => { prefetched.delete(name); });
+    }
+  }
   function load(name) {
     if (scripts.has(name)) return scripts.get(name);
     const asset = new URL(entry);
@@ -68,5 +85,5 @@
       return wrappers.get(name);
     } });
   }
-  globalThis.ccdxViewBoundary = { create, load };
+  globalThis.ccdxViewBoundary = { create, load, prefetch };
 })();

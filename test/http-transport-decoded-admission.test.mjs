@@ -276,8 +276,9 @@ test("inspectCompressedDecodedSizeHint reads RFC 1952 gzip ISIZE and RFC 8878 zs
     assert.equal(inspectCompressedDecodedSizeHint(zlib.zstdCompressSync(Buffer.alloc(0)), "zstd"), null);
   }
   if (zstdCompressAsync) {
-    // Node's async zstdCompress omits Frame_Content_Size (streaming frame); hint must return null.
-    assert.equal(inspectCompressedDecodedSizeHint(await zstdCompressAsync(Buffer.alloc(700, 0x78)), "zstd"), null);
+    // Node versions differ in whether the async encoder declares the content size by default.
+    const body = await zstdCompressAsync(Buffer.alloc(700, 0x78), { params: { [zlib.constants.ZSTD_c_contentSizeFlag]: 0 } });
+    assert.equal(inspectCompressedDecodedSizeHint(body, "zstd"), null);
   }
 
   // RFC 8878 synthetic frame headers: 8-byte FCS (fcsFlag=3) with Window_Descriptor + 4-byte DID.
@@ -380,7 +381,7 @@ test("multi-member gzip, unhinted streaming zstd, and tampered ISIZE keep retry 
     const raw = Buffer.from(JSON.stringify({ input: "y".repeat(2000) }));
     const chunks = [];
     await new Promise((resolve, reject) => {
-      const compressor = zlib.createZstdCompress();
+      const compressor = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_contentSizeFlag]: 0 } });
       compressor.on("data", (chunk) => chunks.push(chunk));
       compressor.on("end", resolve);
       compressor.on("error", reject);

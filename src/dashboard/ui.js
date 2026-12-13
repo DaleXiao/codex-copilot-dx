@@ -29,8 +29,11 @@ const localize = (target, key, values = {}, attribute = "textContent") => {
   }
   if (globalThis.ccdxLanguage) return globalThis.ccdxLanguage.set(target, key, values, attribute);
   const value = english(key, values);
-  if (attribute === "textContent") target.textContent = value;
-  else target.setAttribute(attribute, value);
+  if (attribute === "textContent") {
+    if (target.textContent !== value) target.textContent = value;
+  } else if (target.getAttribute?.(attribute) !== value) {
+    target.setAttribute(attribute, value);
+  }
 };
 const text = (id, key, values) => { localize(element(id), key, values); };
 const finite = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
@@ -88,17 +91,32 @@ function updateSidebarTooltip() {
   sidebarTooltip.style.left = `${Math.max(6, Math.min(x, viewport - tip.width - 6))}px`;
   sidebarTooltip.style.top = `${Math.max(6, Math.min(y, window.innerHeight - tip.height - 6))}px`;
 }
+const sidebarRouteAssets = {
+  codex: ["features", "connections"],
+  claude: ["connections"],
+  gemini: ["gemini"],
+  models: ["connections", "gemini", "tools"],
+  usage: ["usage", "context"],
+  requests: ["flow", "tool-activity"],
+  checks: ["tools"],
+  system: ["animation", "updates", "privacy", "bark", "features"],
+};
+function prefetchSidebarRoute(link) {
+  const assets = sidebarRouteAssets[link?.dataset?.route];
+  if (assets) globalThis.ccdxViewBoundary?.prefetch?.(assets);
+}
 for (const link of sidebarLinks) {
   link.addEventListener("pointerenter", event => {
     if (event.pointerType === "touch") return;
     lastSidebarLink = hoveredSidebarLink = link;
     updateSidebarTooltip();
+    prefetchSidebarRoute(link);
   });
   link.addEventListener("pointerleave", () => {
     if (hoveredSidebarLink === link) hoveredSidebarLink = null;
     updateSidebarTooltip();
   });
-  link.addEventListener("focus", () => { lastSidebarLink = focusedSidebarLink = link;updateSidebarTooltip(); });
+  link.addEventListener("focus", () => { lastSidebarLink = focusedSidebarLink = link;updateSidebarTooltip();prefetchSidebarRoute(link); });
   link.addEventListener("blur", () => {
     if (focusedSidebarLink === link) focusedSidebarLink = null;
     updateSidebarTooltip();

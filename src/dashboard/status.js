@@ -1,11 +1,12 @@
 (() => {
   function create({ time, element, phrase, localize, text, finite, number, mib, tableRow, emptyTable, document, navigator }) {
     const visible = node => !node?.closest?.('[data-view]')?.hidden;
+    const setPlainText = (node, value) => { if (node && node.textContent !== value) node.textContent = value; };
     const writeText = text;
     text = (id, ...args) => { if (visible(element(id))) writeText(id, ...args); };
     let contextRequests = [];
     let contextCompactions = {};
-    let failureSignature;
+    let failureSignature, latencySignature, sourceRequestsSignature, failureHistorySignature;
     let issueGroups = { issues: [], capability: [], connection: [] }, issueRequests = [];
     let localPrivacy = null;
     const outcomeFilter = element("request-outcome-filter");
@@ -356,7 +357,11 @@
       const used = Number(history.bytes || 0);
       text("history", `${mib(used)} / ${mib(limit)}`);
       text("history-detail", "entries_entries_trees_trees_misses_misses_evicted_evicted", { entries: number(history.entries), trees: number(history.tree_count), misses: number(history.lookup_misses), evicted: number(history.evicted_lookup_misses) });
-      if (visible(element("history-meter"))) element("history-meter").value = limit > 0 ? Math.min(100, Math.max(0, used / limit * 100)) : 0;
+      if (visible(element("history-meter"))) {
+        const meter = element("history-meter");
+        const nextMeter = limit > 0 ? Math.min(100, Math.max(0, used / limit * 100)) : 0;
+        if (meter.value !== nextMeter) meter.value = nextMeter;
+      }
     
       const image = data.image_generation;
       text("image", image ? "count_succeeded" : "not_initialized", { count: number(image?.succeeded) });
@@ -368,7 +373,7 @@
       percentiles("claude-ttft-percentiles", claudeMetrics?.by_route?.messages?.ttft_ms);
       renderRequestTables(data);
       if (element("claude-route") && visible(element("claude-route"))) {
-        element("claude-route").textContent = claude?.base_url || "—";
+        setPlainText(element("claude-route"), claude?.base_url || "—");
         const clientState = value => ({ configured: "configured", restored: "settings_restored", preserved: "existing_settings_kept", partially_preserved: "existing_settings_kept",
           not_installed: "not_installed", configuration_unavailable: "setup_unavailable" })[value] || "unknown";
         text("claude-client-state", "claude_code_code_claude_app_app", { code: phrase(clientState(claude?.clients?.code)), app: phrase(clientState(claude?.clients?.app)) });
@@ -385,8 +390,7 @@
         text("prediction-bridge", ({ running: "running_f4cca", recovering: "recovering", stopped: "stopped", unavailable: "unavailable_ca184" })[prediction?.bridge] || "unknown");
         text("prediction-route", prediction?.client_route === "observed" ? "observed" : "unknown");
         text("prediction-candidate", "unknown");
-        const note = element("prediction-note");
-        if (note) note.textContent = prediction?.reason || "";
+        setPlainText(element("prediction-note"), prediction?.reason || "");
       }
       text("updated", "snapshot_time", { time: time(Date.now()) });
     }
@@ -397,6 +401,7 @@
       lastInstanceId = data.instance_id;
       lastAntigravityIncidents = [];
       if (restarted) {
+        latencySignature = undefined;
         const panel = element("request-latency-window");
         if (panel) panel.hidden = true;
         element("request-latency-body")?.replaceChildren();
@@ -421,21 +426,30 @@
       const latencyPanel = element("request-latency-window");
       if (latencyPanel && hasLatency) {
         const recentLatency = [...(data.stream_performance?.recent_latency || []), ...(claudeMetrics?.recent_latency || [])];
-        latencyPanel.hidden = !recentLatency.length;
-        const timing = sample => sample.samples
-          ? phrase("percentile_values", { p50: Number(sample.p50).toFixed(0), p95: Number(sample.p95).toFixed(0), samples: number(sample.samples) }) : "—";
-        const body = element("request-latency-body");
-        body.replaceChildren(...recentLatency.map(row => tableRow([phrase(`flow_app_${row.application}`), sourceLabel(row.provider), timing(row.headers), timing(row.content)])));
+        const nextLatencySignature = JSON.stringify(recentLatency.map(row => [row.application, sourceLabel(row.provider), row.headers, row.content]));
+        if (nextLatencySignature !== latencySignature) {
+          latencySignature = nextLatencySignature;
+          latencyPanel.hidden = !recentLatency.length;
+          const timing = sample => sample.samples
+            ? phrase("percentile_values", { p50: Number(sample.p50).toFixed(0), p95: Number(sample.p95).toFixed(0), samples: number(sample.samples) }) : "—";
+          const body = element("request-latency-body");
+          body.replaceChildren(...recentLatency.map(row => tableRow([phrase(`flow_app_${row.application}`), sourceLabel(row.provider), timing(row.headers), timing(row.content)])));
+        }
       }
       const sourceBody = element("source-requests-body");
       if (sourceBody && visible(sourceBody)) {
-        sourceBody.replaceChildren();
         const routes = { ...data.stream_performance?.by_route, ...claudeMetrics?.by_route };
+        const sourceRows = [];
         for (const [protocol, route] of Object.entries(routes)) for (const [source, stats] of Object.entries(route.by_provider || {})) {
           const totals = stats.terminal_outcomes.totals;
-          sourceBody.append(tableRow([sourceLabel(source), protocol, number(stats.active), ...["completed", "incomplete", "failed", "cancelled", "unknown"].map(outcome => number(totals[outcome]))]));
+          sourceRows.push([sourceLabel(source), protocol, number(stats.active), ...["completed", "incomplete", "failed", "cancelled", "unknown"].map(outcome => number(totals[outcome]))]);
         }
-        if (!sourceBody.children.length) emptyTable("source-requests-body", 8, "no_requests_observed");
+        const nextSourceSignature = JSON.stringify(sourceRows);
+        if (nextSourceSignature !== sourceRequestsSignature) {
+          sourceRequestsSignature = nextSourceSignature;
+          sourceBody.replaceChildren(...sourceRows.map(values => tableRow(values)));
+          if (!sourceRows.length) emptyTable("source-requests-body", 8, "no_requests_observed");
+        }
       }
       if (!live || Object.hasOwn(data.stream_performance || {}, "antigravity_incidents")) {
         lastAntigravityIncidents = data.stream_performance?.antigravity_incidents || [];
@@ -457,15 +471,19 @@
       const historyPanel = element("failure-history");
       if (historyPanel && (!live || Object.hasOwn(data.http_errors || {}, "history"))) {
         const history = data.http_errors?.history;
-        historyPanel.hidden = !history?.total;
-        if (history?.total) {
-          text("failure-history-title", "failure_history_count", { count: number(history.total) });
-          element("failure-history-body").replaceChildren(...history.groups.map(group => {
-            const row = tableRow([phrase(`flow_app_${group.application}`), group.model, phrase(group.phase === "unknown" ? "unknown" : `failure_phase_${group.phase}`),
-              number(group.count), time(group.last.at, { date: true }), group.last.request_id || "—"]);
-            if (group.last.client_request_id) row.lastElementChild.title = group.last.client_request_id;
-            return row;
-          }));
+        const nextHistorySignature = JSON.stringify(history || null);
+        if (nextHistorySignature !== failureHistorySignature) {
+          failureHistorySignature = nextHistorySignature;
+          historyPanel.hidden = !history?.total;
+          if (history?.total) {
+            text("failure-history-title", "failure_history_count", { count: number(history.total) });
+            element("failure-history-body").replaceChildren(...history.groups.map(group => {
+              const row = tableRow([phrase(`flow_app_${group.application}`), group.model, phrase(group.phase === "unknown" ? "unknown" : `failure_phase_${group.phase}`),
+                number(group.count), time(group.last.at, { date: true }), group.last.request_id || "—"]);
+              if (group.last.client_request_id) row.lastElementChild.title = group.last.client_request_id;
+              return row;
+            }));
+          }
         }
       }
       renderContext({ ...data.stream_performance, recent_requests: requestDetails });
@@ -490,7 +508,7 @@
         text("runtime-cache-hit", Number.isFinite(rate) && rate >= 0 && rate <= 1 ? `${usage.cache_hit_rate_partial ? "~" : ""}${(rate * 100).toFixed(1)}%` : "—");
       }
       if (element("process-state") && visible(element("process-state"))) {
-        element("process-state").textContent = `PID ${data.pid || "—"} / ${globalThis.location?.origin || ""}`;
+        setPlainText(element("process-state"), `PID ${data.pid || "—"} / ${globalThis.location?.origin || ""}`);
         if (!live && data.scope !== "summary" || data.process) {
           text("process-memory", "rss_rss_heap_heap", { rss: mib(data.process?.rss_bytes), heap: mib(data.process?.heap_used_bytes) });
         }

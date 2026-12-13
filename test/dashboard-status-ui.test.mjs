@@ -817,3 +817,134 @@ test("dashboard exposes Antigravity request-limit link and wires Copilot outboun
   }, { notes: false });
   assert.equal(localized.get("upstream-body-limit-note"), "ccdx_upstream_limit_invalid");
 });
+
+test("language.set skips redundant DOM text and attribute writes while preserving live language switches", () => {
+  const attrs = new Map();
+  let textWrites = 0, attrWrites = 0, textValue = "";
+  const node = {
+    get textContent() { return textValue; },
+    set textContent(next) { textWrites += 1; textValue = next; },
+    hasAttribute(name) { return attrs.has(name); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    setAttribute(name, value) { attrWrites += 1; attrs.set(name, String(value)); },
+  };
+  const button = { textContent: "", title: "", setAttribute() {}, addEventListener() {} };
+  const ctx = {
+    document: {
+      documentElement: { lang: "en" },
+      readyState: "complete",
+      querySelectorAll: () => [node],
+      getElementById: () => button,
+      addEventListener() {},
+    },
+    localStorage: { getItem: () => "en", setItem() {} },
+  };
+  ctx.globalThis = ctx;
+  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), ctx);
+
+  ctx.ccdxLanguage.set(node, "ready");
+  assert.equal(node.textContent, "Ready");
+  const afterFirst = { textWrites, attrWrites };
+
+  ctx.ccdxLanguage.set(node, "ready");
+  ctx.ccdxLanguage.set(node, "ready");
+  assert.equal(textWrites, afterFirst.textWrites, "identical localized text must not rewrite textContent");
+  assert.equal(attrWrites, afterFirst.attrWrites, "identical data-i18n marker must not rewrite attribute");
+
+  ctx.ccdxLanguage.toggle();
+  assert.notEqual(node.textContent, "Ready");
+  assert.equal(textWrites, afterFirst.textWrites + 1, "language toggle still updates DOM text immediately");
+});
+
+test("status table renderers skip identical DOM rebuilds across repeated SSE ticks and update on real changes", () => {
+  const nodes = new Map();
+  const replaceCounts = new Map();
+  const textWriteCounts = new Map();
+  const createNode = (id = "") => {
+    let textValue = "";
+    let meterValue = 0;
+    return {
+      children: [],
+      hidden: false,
+      open: true,
+      attributes: {},
+      dataset: {},
+      get textContent() { return textValue; },
+      set textContent(next) {
+        textWriteCounts.set(id, (textWriteCounts.get(id) || 0) + 1);
+        textValue = next;
+      },
+      get value() { return meterValue; },
+      set value(next) {
+        textWriteCounts.set(`${id}:value`, (textWriteCounts.get(`${id}:value`) || 0) + 1);
+        meterValue = next;
+      },
+      closest() { return null; },
+      querySelectorAll() { return []; },
+      get lastElementChild() { return this.children.at(-1) || null; },
+      getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      addEventListener(type, fn) { this[type] = fn; },
+      replaceChildren(...items) {
+        replaceCounts.set(id, (replaceCounts.get(id) || 0) + 1);
+        this.children = items;
+      },
+      append(...items) { this.children.push(...items); },
+    };
+  };
+  const document = {
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, createNode(id));
+      return nodes.get(id);
+    },
+    createElement: () => createNode(),
+  };
+  const api = runInNewContext(`${renderScript}\n({ render, renderActivity });`, {
+    document,
+    ccdxLanguage: dashboardLanguage,
+    location: { origin: "http://127.0.0.1:2026" },
+  });
+  const snapshot = () => ({
+    instance_id: "inst-a",
+    version: "1.6.17",
+    pid: 9001,
+    uptime_ms: 12000,
+    response_history: { bytes: 10 * 1048576, maxBytes: 100 * 1048576, entries: 1 },
+    stream_performance: {
+      recent_latency: [{ application: "codex_app", provider: "github", headers: { samples: 3, p50: 100, p95: 180 }, content: { samples: 3, p50: 250, p95: 400 } }],
+      by_route: { responses: { by_provider: { github: { active: 0, terminal_outcomes: { totals: { completed: 5, incomplete: 0, failed: 0, cancelled: 0, unknown: 0 } } } }, terminal_outcomes: { totals: { completed: 5, incomplete: 0, failed: 0, cancelled: 0 } } } },
+      recent_requests: [],
+    },
+    http_errors: {
+      recent: [],
+      history: { total: 2, groups: [{ application: "codex_app", model: "gpt-5", phase: "upstream", count: 2, last: { at: "2026-12-13T01:00:00Z", request_id: "req-1" } }] },
+    },
+    response_failures: { recent: [] },
+  });
+
+  api.render(snapshot());
+  assert.equal(replaceCounts.get("request-latency-body"), 1);
+  assert.equal(replaceCounts.get("source-requests-body"), 1);
+  assert.equal(replaceCounts.get("failure-history-body"), 1);
+  const processWritesAfterFirst = textWriteCounts.get("process-state");
+  const meterWritesAfterFirst = textWriteCounts.get("history-meter:value");
+
+  // Unchanged full status poll + unchanged SSE tick skip redundant table rebuilds & scalar DOM writes.
+  api.render(snapshot());
+  api.renderActivity(snapshot());
+  assert.equal(replaceCounts.get("request-latency-body"), 1);
+  assert.equal(replaceCounts.get("source-requests-body"), 1);
+  assert.equal(replaceCounts.get("failure-history-body"), 1);
+  assert.equal(textWriteCounts.get("process-state"), processWritesAfterFirst);
+  assert.equal(textWriteCounts.get("history-meter:value"), meterWritesAfterFirst);
+
+  // Real data change immediately re-renders the affected tables.
+  const updated = snapshot();
+  updated.stream_performance.by_route.responses.by_provider.github.terminal_outcomes.totals.completed = 6;
+  updated.stream_performance.recent_latency[0].headers.samples = 4;
+  updated.http_errors.history.total = 3;
+  api.render(updated);
+  assert.equal(replaceCounts.get("request-latency-body"), 2);
+  assert.equal(replaceCounts.get("source-requests-body"), 2);
+  assert.equal(replaceCounts.get("failure-history-body"), 2);
+});

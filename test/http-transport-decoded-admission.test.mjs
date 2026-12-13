@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 import { createRequestAdmission } from "../src/request-admission.mjs";
-import { readJsonBody } from "../src/http-transport.mjs";
+import { inspectCompressedDecodedSizeHint, readJsonBody } from "../src/http-transport.mjs";
 
 const gzipAsync = promisify(zlib.gzip);
 const zstdCompressAsync = zlib.zstdCompress ? promisify(zlib.zstdCompress) : null;
@@ -255,4 +255,161 @@ test("compressed decode and JSON errors release tentative decoded reservations",
   assert.equal(acquire.diagnostics().decodedBodyBytes, 0);
   assert.equal(acquire.diagnostics().decompressionsActive, 0);
   oversizedAdmission();
+});
+
+test("inspectCompressedDecodedSizeHint reads RFC 1952 gzip ISIZE and RFC 8878 zstd Frame_Content_Size safely", async () => {
+  const payload = Buffer.from(JSON.stringify({ input: "a".repeat(70000) }));
+  const gzipped = await gzipAsync(payload);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped, "gzip"), payload.length);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped, "x-gzip"), payload.length);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped, "identity, gzip"), payload.length);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped, "gzip, zstd"), null);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped, "deflate"), null);
+  assert.equal(inspectCompressedDecodedSizeHint(gzipped.subarray(0, 17), "gzip"), null);
+  assert.equal(inspectCompressedDecodedSizeHint(await gzipAsync(Buffer.alloc(0)), "gzip"), null);
+
+  if (zlib.zstdCompressSync) {
+    for (const size of [10, 255, 256, 700, 65791, 65792, 70000]) {
+      const zstdBody = zlib.zstdCompressSync(Buffer.alloc(size, 0x78));
+      assert.equal(inspectCompressedDecodedSizeHint(zstdBody, "zstd"), size);
+    }
+    assert.equal(inspectCompressedDecodedSizeHint(zlib.zstdCompressSync(Buffer.alloc(0)), "zstd"), null);
+  }
+  if (zstdCompressAsync) {
+    // Node's async zstdCompress omits Frame_Content_Size (streaming frame); hint must return null.
+    assert.equal(inspectCompressedDecodedSizeHint(await zstdCompressAsync(Buffer.alloc(700, 0x78)), "zstd"), null);
+  }
+
+  // RFC 8878 synthetic frame headers: 8-byte FCS (fcsFlag=3) with Window_Descriptor + 4-byte DID.
+  const zstd8 = Buffer.alloc(18);
+  zstd8.set([0x28, 0xb5, 0x2f, 0xfd], 0);
+  zstd8[4] = (3 << 6) | 3; // fcsFlag=3, singleSegment=0, didFlag=3 (4 bytes)
+  zstd8.writeBigUInt64LE(123456789012n, 10);
+  assert.equal(inspectCompressedDecodedSizeHint(zstd8, "zstd"), 123456789012);
+
+  // Huge uint64 FCS clamps cleanly to Number.MAX_SAFE_INTEGER.
+  const zstdHuge = Buffer.from(zstd8);
+  zstdHuge.writeBigUInt64LE(0xffffffffffffffffn, 10);
+  assert.equal(inspectCompressedDecodedSizeHint(zstdHuge, "zstd"), Number.MAX_SAFE_INTEGER);
+
+  // Streaming zstd (fcsFlag=0, singleSegment=0) has no declared content size.
+  const zstdStreaming = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x20, 0x01]);
+  assert.equal(inspectCompressedDecodedSizeHint(zstdStreaming, "zstd"), null);
+
+  // Reserved/unused FHD bits set -> ignore untrusted header.
+  const zstdReserved = Buffer.from(zstd8);
+  zstdReserved[4] |= 0x08;
+  assert.equal(inspectCompressedDecodedSizeHint(zstdReserved, "zstd"), null);
+  assert.equal(inspectCompressedDecodedSizeHint(zstd8.subarray(0, 12), "zstd"), null);
+});
+
+test("high-ratio gzip and zstd bodies reserve once, avoid exclusive retry, and free decompression before parse", async () => {
+  const value = { input: "x".repeat(4000) };
+  const raw = Buffer.from(JSON.stringify(value));
+  const cases = [["gzip", await gzipAsync(raw)]];
+  if (zlib.zstdCompressSync) cases.push(["zstd", zlib.zstdCompressSync(raw)]);
+
+  for (const [encoding, compressed] of cases) {
+    assert.ok(raw.length > compressed.length * 10, `${encoding} fixture should compress >10x`);
+    const acquire = createRequestAdmission({ maxBytes: 16 * 1024, maxQueued: 2, waitTimeoutMs: 1000 });
+    const firstAdmission = await acquire(jsonRequest(compressed, encoding));
+    const reserveCalls = [];
+    let decompressionCalls = 0;
+    const origReserve = firstAdmission.reserveDecodedBody;
+    const origDecompress = firstAdmission.acquireDecompression;
+    firstAdmission.reserveDecodedBody = (bytes, options) => {
+      reserveCalls.push(bytes);
+      return origReserve(bytes, options);
+    };
+    firstAdmission.reserveDecodedBody.supportsResize = true;
+    firstAdmission.acquireDecompression = (options) => {
+      decompressionCalls += 1;
+      return origDecompress(options);
+    };
+
+    let decompressionsDuringParse = -1;
+    const parsed = await readJsonBody(jsonRequest(compressed, encoding), {
+      admission: firstAdmission,
+      maxDecodedBodyBytes: 64 * 1024,
+      parse(text) {
+        decompressionsDuringParse = acquire.diagnostics().decompressionsActive;
+        return JSON.parse(text);
+      },
+    });
+    assert.deepEqual(parsed, value);
+    assert.deepEqual(reserveCalls, [raw.length], `${encoding} should reserve exact hinted size once`);
+    assert.equal(decompressionCalls, 1, `${encoding} should decompress in a single pass`);
+    assert.equal(decompressionsDuringParse, 0, `${encoding} should release decompression slot before JSON.parse`);
+
+    // A second concurrent high-ratio body fits in the same pool without waiting for an exclusive lock.
+    const secondAdmission = await acquire(jsonRequest(compressed, encoding));
+    const second = await readJsonBody(jsonRequest(compressed, encoding), {
+      admission: secondAdmission,
+      maxDecodedBodyBytes: 64 * 1024,
+    });
+    assert.deepEqual(second, value);
+    assert.equal(acquire.diagnostics().decodedBodiesActive, 2);
+    assert.equal(acquire.diagnostics().decodedBodyBytes, raw.length * 2);
+
+    secondAdmission();
+    firstAdmission();
+    assert.equal(acquire.diagnostics().decodedBodyBytes, 0);
+  }
+});
+
+test("multi-member gzip, unhinted streaming zstd, and tampered ISIZE keep retry and error guarantees", async () => {
+  // Multi-member gzip where the trailing member's ISIZE is tiny compared to total output.
+  const firstHalf = Buffer.from(`{"input":"${"x".repeat(2000)}`);
+  const secondHalf = Buffer.from('"}');
+  const multiMember = Buffer.concat([await gzipAsync(firstHalf), await gzipAsync(secondHalf)]);
+  const totalRawLength = firstHalf.length + secondHalf.length;
+  assert.ok(totalRawLength > multiMember.length * 4);
+
+  const acquire = createRequestAdmission({ maxBytes: 1024, maxQueued: 2, waitTimeoutMs: 1000 });
+  const multiAdmission = await acquire(jsonRequest(multiMember, "gzip"));
+  const multiParsed = await readJsonBody(jsonRequest(multiMember, "gzip"), {
+    admission: multiAdmission,
+    maxDecodedBodyBytes: 4096,
+  });
+  assert.equal(multiParsed.input.length, 2000);
+  assert.equal(acquire.diagnostics().decodedBodyBytes, totalRawLength);
+  multiAdmission();
+
+  // Streaming zstd without Frame_Content_Size falls back cleanly to the retry path.
+  if (zlib.createZstdCompress) {
+    const raw = Buffer.from(JSON.stringify({ input: "y".repeat(2000) }));
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+      const compressor = zlib.createZstdCompress();
+      compressor.on("data", (chunk) => chunks.push(chunk));
+      compressor.on("end", resolve);
+      compressor.on("error", reject);
+      compressor.end(raw);
+    });
+    const streamZstd = Buffer.concat(chunks);
+    assert.equal(inspectCompressedDecodedSizeHint(streamZstd, "zstd"), null);
+    const streamAdmission = await acquire(jsonRequest(streamZstd, "zstd"));
+    const streamParsed = await readJsonBody(jsonRequest(streamZstd, "zstd"), {
+      admission: streamAdmission,
+      maxDecodedBodyBytes: 4096,
+    });
+    assert.equal(streamParsed.input.length, 2000);
+    assert.equal(acquire.diagnostics().decodedBodyBytes, raw.length);
+    streamAdmission();
+  }
+
+  // Tampered gzip ISIZE (4 GiB) must still report 400 (corrupt gzip) rather than false 413 and release budget.
+  const tampered = Buffer.from(await gzipAsync(Buffer.from('{"ok":true}')));
+  tampered.writeUInt32LE(0xffffffff, tampered.length - 4);
+  const tamperedAdmission = await acquire(jsonRequest(tampered, "gzip"));
+  await assert.rejects(
+    readJsonBody(jsonRequest(tampered, "gzip"), {
+      admission: tamperedAdmission,
+      maxDecodedBodyBytes: 512,
+    }),
+    (error) => error.statusCode === 400 && /Invalid compressed request body/.test(error.message),
+  );
+  assert.equal(acquire.diagnostics().decodedBodyBytes, 0);
+  assert.equal(acquire.diagnostics().decompressionsActive, 0);
+  tamperedAdmission();
 });

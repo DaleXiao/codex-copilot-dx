@@ -471,7 +471,7 @@
       const historyPanel = element("failure-history");
       if (historyPanel && (!live || Object.hasOwn(data.http_errors || {}, "history"))) {
         const history = data.http_errors?.history;
-        const nextHistorySignature = JSON.stringify(history || null);
+        const nextHistorySignature = JSON.stringify([document.documentElement?.lang, history || null]);
         if (nextHistorySignature !== failureHistorySignature) {
           failureHistorySignature = nextHistorySignature;
           historyPanel.hidden = !history?.total;

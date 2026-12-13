@@ -7,4 +7,7 @@
 - Organize model sources around a source list and dedicated connection, app access and catalog views.
 - Remove locally saved Microsoft 365 configuration for disabled sources.
 
+- Decode common gzip and Zstandard request bodies in a single pass when their frame headers provide a usable size.
+- Reduce repeated work on live dashboard updates and prefetch sidebar pages on hover or focus.
+
 Unverified: native Windows hardware.

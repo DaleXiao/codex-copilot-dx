@@ -893,6 +893,7 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
     };
   };
   const document = {
+    documentElement: { lang: "en" },
     getElementById(id) {
       if (!nodes.has(id)) nodes.set(id, createNode(id));
       return nodes.get(id);
@@ -938,6 +939,10 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
   assert.equal(textWriteCounts.get("process-state"), processWritesAfterFirst);
   assert.equal(textWriteCounts.get("history-meter:value"), meterWritesAfterFirst);
 
+  document.documentElement.lang = "zh-CN";
+  api.render(snapshot());
+  assert.equal(replaceCounts.get("failure-history-body"), 2, "failure history refreshes its formatted dates on a language change");
+
   // Real data change immediately re-renders the affected tables.
   const updated = snapshot();
   updated.stream_performance.by_route.responses.by_provider.github.terminal_outcomes.totals.completed = 6;
@@ -946,5 +951,5 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
   api.render(updated);
   assert.equal(replaceCounts.get("request-latency-body"), 2);
   assert.equal(replaceCounts.get("source-requests-body"), 2);
-  assert.equal(replaceCounts.get("failure-history-body"), 2);
+  assert.equal(replaceCounts.get("failure-history-body"), 3);
 });

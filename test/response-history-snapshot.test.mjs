@@ -7,10 +7,12 @@ import {
   clearResponseHistoryForTests,
   configureResponseHistoryForTests,
   exportResponseHistory,
+  flushResponseHistoryCompressionForTests,
   importResponseHistory,
   materializeResponseHistory,
   rememberResponseHistoryNode,
   responseHistoryStats,
+  runResponseHistoryCompressionBatchForTests,
 } from "../src/response-history.mjs";
 import { prepareResponsesRequest } from "../src/responses-request.mjs";
 
@@ -262,7 +264,16 @@ test("prepareResponsesRequest consumes only the matching history snapshot", () =
   snapshot.release();
 });
 
-test("cold response history trees compress on tree switch and rehydrate losslessly", () => {
+test("alternating active sessions stay hot and compress only after idle cooldown with lossless rehydration", async () => {
+  let fakeNow = 10_000;
+  configureResponseHistoryForTests({
+    hotMaxTrees: 4,
+    hotMaxBytes: 16 * 1024 * 1024,
+    coldIdleMs: 30_000,
+    overflowIdleMs: 1_000,
+    now: () => fakeNow,
+  });
+
   const coldText = `function analyze(x) { return x.map(v => v.id); }\n`.repeat(120) + "\ud800\udfff😀";
   const hotText = `const summary = "active conversation turn";\n`.repeat(120);
   const coldInput = [{ type: "message", role: "user", content: [{ type: "input_text", text: coldText }] }];
@@ -270,68 +281,256 @@ test("cold response history trees compress on tree switch and rehydrate lossless
   const hotInput = [{ type: "message", role: "user", content: [{ type: "input_text", text: hotText }] }];
 
   assert.equal(rememberResponseHistoryNode({
-    id: "resp_cold_root",
+    id: "resp_session_a",
     parentId: null,
     inputItems: coldInput,
     outputItems: coldOutput,
     hasOpaque: true,
     routeAffinity: { model: "gpt-6-astra" },
   }), true);
-  const singleHot = responseHistoryStats();
-  assert.equal(singleHot.compressed_entries, 0);
-  assert.equal(singleHot.stored_bytes, singleHot.bytes);
-
   assert.equal(rememberResponseHistoryNode({
-    id: "resp_hot_root",
+    id: "resp_session_b",
     parentId: null,
     inputItems: hotInput,
     outputItems: [],
   }), true);
-  const afterSwitch = responseHistoryStats();
-  assert.equal(afterSwitch.entries, 2);
-  assert.equal(afterSwitch.compressed_entries, 1);
-  assert.ok(afterSwitch.stored_bytes < afterSwitch.bytes * 0.65);
 
+  // Rapidly alternating two sessions within the hot set must never compress synchronously or thrash.
+  for (let turn = 0; turn < 10; turn += 1) {
+    fakeNow += 500;
+    assert.deepEqual(materializeResponseHistory("resp_session_a"), [...coldInput, ...coldOutput]);
+    assert.deepEqual(materializeResponseHistory("resp_session_b"), hotInput);
+    const step = await runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+    assert.equal(step.processed, 0);
+  }
+  const activeStats = responseHistoryStats();
+  assert.equal(activeStats.entries, 2);
+  assert.equal(activeStats.compressed_entries, 0);
+  assert.equal(activeStats.hot_trees, 2);
+  assert.equal(activeStats.stored_bytes, activeStats.bytes);
+
+  // Let session A go genuinely idle while keeping session B active.
+  fakeNow += 20_000;
+  assert.deepEqual(materializeResponseHistory("resp_session_b"), hotInput);
+  fakeNow += 11_000;
+  const cooledA = await flushResponseHistoryCompressionForTests();
+  assert.equal(cooledA.compressed, 1);
+  const afterColdA = responseHistoryStats();
+  assert.equal(afterColdA.compressed_entries, 1);
+  assert.equal(afterColdA.hot_trees, 1);
+  assert.ok(afterColdA.stored_bytes < afterColdA.bytes * 0.65);
+
+  // Rehydrating cold session A restores lone surrogates, route metadata, and mutation isolation.
   const routeMetadata = [];
-  const restored = materializeResponseHistory("resp_cold_root", { routeMetadata });
+  const restored = materializeResponseHistory("resp_session_a", { routeMetadata });
   assert.deepEqual(restored, [...coldInput, ...coldOutput]);
   assert.deepEqual(routeMetadata, [{ affinity: { model: "gpt-6-astra" }, hasOpaque: true }]);
   restored[0].content[0].text = "mutated";
-  assert.equal(materializeResponseHistory("resp_cold_root")[0].content[0].text, coldText);
+  assert.equal(materializeResponseHistory("resp_session_a")[0].content[0].text, coldText);
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  assert.equal(responseHistoryStats().hot_trees, 2);
 
-  const afterRehydrate = responseHistoryStats();
-  assert.equal(afterRehydrate.compressed_entries, 1);
-  assert.ok(afterRehydrate.stored_bytes < afterRehydrate.bytes * 0.65);
-
-  const handoff = structuredClone(exportResponseHistory());
-  assert.equal(handoff.version, 1);
-  clearResponseHistoryForTests();
-  importResponseHistory(handoff);
-  const afterImport = responseHistoryStats();
-  assert.equal(afterImport.entries, 2);
-  assert.equal(afterImport.compressed_entries, 1);
-  assert.ok(afterImport.stored_bytes < afterImport.bytes * 0.65);
-  assert.deepEqual(materializeResponseHistory("resp_hot_root"), hotInput);
+  // Once both sessions sit idle past coldIdleMs, both cool down.
+  fakeNow += 31_000;
+  const cooledBoth = await flushResponseHistoryCompressionForTests();
+  assert.equal(cooledBoth.compressed, 2);
+  const afterBoth = responseHistoryStats();
+  assert.equal(afterBoth.compressed_entries, 2);
+  assert.equal(afterBoth.hot_trees, 0);
+  assert.equal(afterBoth.hot_bytes, 0);
+  assert.ok(afterBoth.stored_bytes < afterBoth.bytes * 0.25);
 });
 
-test("pinned history trees stay hot until release and incompressible nodes skip compression", () => {
+test("hot-set capacity bounds overflow oldest trees in bounded async batches without stalling active reads", async () => {
+  let fakeNow = 1_000;
+  const chunkText = `const record = { kind: "tool_output", status: "ok" };\n`.repeat(160);
+  const payload = [{ type: "message", role: "user", content: [{ type: "input_text", text: chunkText }] }];
+
+  configureResponseHistoryForTests({
+    hotMaxTrees: 2,
+    hotMaxBytes: 16 * 1024 * 1024,
+    coldIdleMs: 30_000,
+    overflowIdleMs: 1_000,
+    batchMaxEntries: 2,
+    batchMaxBytes: 1024 * 1024,
+    now: () => fakeNow,
+  });
+
+  // Build 3 trees (tree 1 has 5 nodes); tree 1 overflows hotMaxTrees = 2.
+  let prev = null;
+  for (let i = 0; i < 5; i += 1) {
+    const id = `t1_${i}`;
+    assert.equal(rememberResponseHistoryNode({ id, parentId: prev, inputItems: payload, outputItems: [] }), true);
+    prev = id;
+  }
+  fakeNow += 100;
+  assert.equal(rememberResponseHistoryNode({ id: "t2_0", inputItems: payload, outputItems: [] }), true);
+  fakeNow += 100;
+  assert.equal(rememberResponseHistoryNode({ id: "t3_0", inputItems: payload, outputItems: [] }), true);
+
+  // Synchronous writes never compress inline; overflow also respects overflowIdleMs grace.
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  const beforeGrace = await runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  assert.equal(beforeGrace.processed, 0);
+
+  // Past overflowIdleMs, bounded batching compresses at most batchMaxEntries (2) per batch.
+  fakeNow += 1_000;
+  const batch1 = await runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  assert.equal(batch1.processed, 2);
+  assert.equal(batch1.compressed, 2);
+  assert.equal(batch1.hasMore, true);
+  assert.equal(responseHistoryStats().compressed_entries, 2);
+
+  // Re-touching t1 mid-cooling promotes it back to MRU and stops further compression on t1.
+  fakeNow += 100;
+  assert.equal(materializeResponseHistory("t1_4").length, 5);
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  // Now t2 is oldest (beyond hotMaxTrees = 2) and past overflowIdleMs; t1 and t3 remain hot.
+  fakeNow += 1_100;
+  const flushAfterPromote = await flushResponseHistoryCompressionForTests();
+  assert.equal(flushAfterPromote.compressed, 1);
+  assert.equal(responseHistoryStats().hot_trees, 2);
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+
+  // Hot-bytes overflow finishes compressing an entire multi-node overflowing tree without stopping halfway.
+  clearResponseHistoryForTests();
+  fakeNow = 5_000;
+  const nodeBytes = Buffer.byteLength(JSON.stringify([payload, []]));
+  configureResponseHistoryForTests({
+    hotMaxTrees: 4,
+    hotMaxBytes: Math.floor(nodeBytes * 5.5),
+    coldIdleMs: 30_000,
+    overflowIdleMs: 500,
+    batchMaxEntries: 2,
+    batchMaxBytes: 1024 * 1024,
+    now: () => fakeNow,
+  });
+  let p1 = null;
+  let p2 = null;
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(rememberResponseHistoryNode({ id: `hb1_${i}`, parentId: p1, inputItems: payload, outputItems: [] }), true);
+    p1 = `hb1_${i}`;
+  }
+  fakeNow += 100;
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(rememberResponseHistoryNode({ id: `hb2_${i}`, parentId: p2, inputItems: payload, outputItems: [] }), true);
+    p2 = `hb2_${i}`;
+  }
+  fakeNow += 600;
+  const flushed = await flushResponseHistoryCompressionForTests();
+  assert.equal(flushed.batches, 2);
+  assert.equal(flushed.compressed, 4);
+  assert.equal(responseHistoryStats().compressed_entries, 4);
+  assert.equal(responseHistoryStats().hot_trees, 1);
+
+  // Even a single active tree larger than hotMaxBytes stays hot until coldIdleMs so it never thrashes.
+  clearResponseHistoryForTests();
+  fakeNow = 10_000;
+  configureResponseHistoryForTests({
+    hotMaxTrees: 4,
+    hotMaxBytes: Math.floor(nodeBytes * 0.5),
+    coldIdleMs: 30_000,
+    overflowIdleMs: 500,
+    now: () => fakeNow,
+  });
+  assert.equal(rememberResponseHistoryNode({ id: "single_large", inputItems: payload, outputItems: [] }), true);
+  fakeNow += 5_000;
+  assert.equal((await runResponseHistoryCompressionBatchForTests({ scheduleNext: false })).processed, 0);
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  fakeNow += 26_000;
+  assert.equal((await flushResponseHistoryCompressionForTests()).compressed, 1);
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+});
+
+test("snapshot leases, abort release, incompressible nodes, and process handoff remain fully compatible", async () => {
+  let fakeNow = 20_000;
+  configureResponseHistoryForTests({
+    hotMaxTrees: 2,
+    coldIdleMs: 5_000,
+    overflowIdleMs: 500,
+    now: () => fakeNow,
+  });
+
   const compressible = [{ type: "message", role: "user", content: "repeat-segment-".repeat(200) }];
   const incompressible = [{ type: "input_image", image_url: randomBytes(4096).toString("base64") }];
 
-  assert.equal(rememberResponseHistoryNode({ id: "resp_pinned", inputItems: compressible, outputItems: [] }), true);
-  const snapshot = acquireResponseHistorySnapshot("resp_pinned");
-  assert.equal(rememberResponseHistoryNode({ id: "resp_other", inputItems: compressible, outputItems: [] }), true);
+  assert.equal(rememberResponseHistoryNode({ id: "resp_pinned", inputItems: compressible, outputItems: [], hasOpaque: true, routeAffinity: { model: "m-pin" } }), true);
+  assert.equal(rememberResponseHistoryNode({ id: "resp_idle", inputItems: compressible, outputItems: [] }), true);
+  assert.equal(rememberResponseHistoryNode({ id: "resp_incomp", inputItems: incompressible, outputItems: [] }), true);
+
+  const abort = new AbortController();
+  const leaseA = acquireResponseHistorySnapshot("resp_pinned");
+  const leaseB = acquireResponseHistorySnapshot("resp_pinned", { signal: abort.signal });
+  assert.throws(() => exportResponseHistory(), /busy/);
+
+  // Past coldIdleMs, pinned tree stays uncompressed while unpinned idle trees compress (or skip incompressible).
+  fakeNow += 10_000;
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+  assert.equal(responseHistoryStats().hot_trees, 1);
+
+  // Releasing only one of two leases still keeps the tree pinned and uncompressed.
+  leaseA.release();
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+
+  // Aborting the second lease unpins without synchronous compression, then background flush compresses it.
+  abort.abort();
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 2);
+  assert.equal(responseHistoryStats().hot_trees, 0);
+
+  // Acquiring a snapshot on a compressed tree reports exact logical bytes and rehydrates cleanly.
+  const coldSnap = acquireResponseHistorySnapshot("resp_pinned");
+  assert.equal(coldSnap.bytes, Buffer.byteLength(JSON.stringify([compressible, [], { routeAffinity: { model: "m-pin" }, hasOpaque: true }])));
+  const routeMetadata = [];
+  assert.deepEqual(coldSnap.materialize({ routeMetadata }), compressible);
+  assert.deepEqual(routeMetadata, [{ affinity: { model: "m-pin" }, hasOpaque: true }]);
+  assert.deepEqual(coldSnap.materialize(), compressible);
+  coldSnap.release();
+
+  // Process handoff exports compressed + hot + incompressible trees in unchanged version 1 wire format.
+  const beforeExport = responseHistoryStats();
+  assert.equal(beforeExport.compressed_entries, 1);
+  const handoff = structuredClone(exportResponseHistory());
+  assert.equal(handoff.version, 1);
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+
+  clearResponseHistoryForTests();
+  fakeNow = 50_000;
+  configureResponseHistoryForTests({ coldIdleMs: 5_000, overflowIdleMs: 500, now: () => fakeNow });
+  importResponseHistory(handoff);
+  // Import never blocks synchronously on compression; imported trees stay immediately hot for resumed sessions.
+  assert.equal(responseHistoryStats().entries, 3);
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  assert.deepEqual(materializeResponseHistory("resp_idle"), compressible);
+  assert.deepEqual(materializeResponseHistory("resp_incomp"), incompressible);
+  fakeNow += 6_000;
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 2);
+  assert.deepEqual(materializeResponseHistory("resp_pinned"), compressible);
+});
+
+test("background idle sweep timer compresses cold trees asynchronously without blocking callers", async () => {
+  const payload = [{ type: "message", role: "user", content: "idle-background-sweep-".repeat(200) }];
+  configureResponseHistoryForTests({
+    coldIdleMs: 25,
+    overflowIdleMs: 10,
+    batchMaxEntries: 2,
+    batchIntervalMs: 10,
+  });
+  assert.equal(rememberResponseHistoryNode({ id: "bg_a", inputItems: payload, outputItems: [] }), true);
+  assert.equal(rememberResponseHistoryNode({ id: "bg_b", inputItems: payload, outputItems: [] }), true);
   assert.equal(responseHistoryStats().compressed_entries, 0);
 
-  snapshot.release();
-  const afterRelease = responseHistoryStats();
-  assert.equal(afterRelease.compressed_entries, 1);
-  assert.ok(afterRelease.stored_bytes < afterRelease.bytes);
-
-  assert.equal(rememberResponseHistoryNode({ id: "resp_incomp", inputItems: incompressible, outputItems: [] }), true);
-  assert.equal(rememberResponseHistoryNode({ id: "resp_latest", inputItems: compressible, outputItems: [] }), true);
+  const deadline = Date.now() + 2_000;
+  while (responseHistoryStats().compressed_entries < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
   const stats = responseHistoryStats();
-  assert.equal(stats.entries, 4);
   assert.equal(stats.compressed_entries, 2);
-  assert.deepEqual(materializeResponseHistory("resp_incomp"), incompressible);
+  assert.equal(stats.hot_trees, 0);
+  assert.ok(stats.stored_bytes < stats.bytes * 0.25);
+  assert.deepEqual(materializeResponseHistory("bg_a"), payload);
 });

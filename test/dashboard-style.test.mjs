@@ -30,7 +30,7 @@ test("all native disclosures use one chevron rule without duplicate markers", ()
   assert.doesNotMatch(css, /summary h2::before/);
   assert.match(css, /\.settings-panel > summary \{ display: grid; grid-template-columns: auto minmax\(0, 1fr\) auto; \}/);
   assert.match(css, /summary:focus-visible, select:focus-visible \{ outline: 2px solid var\(--accent\);/);
-  for (const id of ["client-features", "request-context", "upstream-models", "model-usage", "recent-failures", "usage-analytics", "animation-settings"]) {
+  for (const id of ["client-features", "request-context", "model-usage", "recent-failures", "usage-analytics", "animation-settings"]) {
     assert.match(html, new RegExp(`<details[^>]*id="${id}"[^>]*>\\s*<summary`));
   }
 });

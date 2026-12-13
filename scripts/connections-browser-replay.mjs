@@ -9,6 +9,7 @@ import { createApiProvider } from "../src/providers/api.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createServiceControl } from "../src/service-control.mjs";
 import { accessSettingsPath } from "../src/access-settings.mjs";
+import { m365Paths } from "../src/m365-settings.mjs";
 import { createApplicationControl } from "../src/application-control.mjs";
 
 const options = new Map();for (let i = 2; i < process.argv.length; i += 2) options.set(process.argv[i], process.argv[i + 1]);
@@ -64,6 +65,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
           liveModelsFn: async () => ({ models: publicCopilotModelCatalog(githubRegistry.models), advertised: githubRegistry.models.data.length, upstreamHost: "synthetic" }),
           updateStatusFn: async () => ({ source: "release_status", status: "unavailable", current: { version: "synthetic" } }) } });
         await page.goto(base + "/#models");await page.locator("#connection-source-list .connection-row").waitFor();assert.equal(await page.locator("html").getAttribute("data-palette"), palette);
+        assert.equal(await page.locator("#model-provider-github svg.source-icon").count(), 1);
         const beforeImport = JSON.stringify(runtime.connections());
         await page.locator("#connection-import-file").setInputFiles({ name: "provider.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ name: "Imported relay", settingsConfig: { env: { ANTHROPIC_BASE_URL: "https://relay.example.test", ANTHROPIC_AUTH_TOKEN: "fixture-private-key" } } })) });
         await page.locator("#connection-import-preview").waitFor({ state: "visible" });
@@ -93,6 +95,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await page.locator("#connection-cancel").click();await page.locator("#connection-editor").waitFor({ state: "hidden" });
         const id = runtime.connections().providers.find(p => !p.builtin).id;
         await page.locator(`#model-provider-${id}`).click();
+        await page.locator("#source-access-tab").click();
         await page.locator("#source-app-access").waitFor({state:"visible"});
         for (const app of ["codex", "claude_app", "claude_code"]) await page.locator(`#source-allowed-apps input[value="${app}"]`).check();
         assert(runtime.connections().clients.every(c=>!c.allowed.includes(id)),"API authorization stays a draft until saved");
@@ -121,7 +124,8 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await page.locator('[data-route="claude"]').click();await page.locator("#connection-bindings").waitFor();
         assert.match(await page.locator("#connection-bindings").innerText(), /暂无|No models/);
         await page.locator('[data-route="models"]').click();
-        await page.locator(`#connection-source-list .connection-row[data-source="${id}"]`).locator("button").click();
+        await page.locator("#source-connection-tab").click();
+        await page.locator('#source-api-connection [data-i18n="api_manage"]').click();
         await page.locator("#connection-discover").click();
         await page.waitForFunction(() => document.querySelectorAll("#connection-models > tr:not(.connection-detail-row)").length === 8);
         assert.equal(await page.locator("#connection-manual-model").getAttribute("open"), null, "Manual IDs remain an optional collapsed entry");
@@ -278,7 +282,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await runtime.manageConnections({ operation: "client", id: "codex", enabled: true, allowed: codexClient.allowed, deployments: [{ source: id, model: "response-replay" }] });
         githubRegistry.models = { data: [] };
         await page.waitForLoadState("networkidle");await page.goto(base + "/?binding-replay=restored#models");await page.locator(`#connection-source-list .connection-row[data-source="${id}"]`).waitFor();
-        await page.locator(`#connection-source-list .connection-row[data-source="${id}"]`).locator('input[role="switch"]').click();
+        await page.locator(`#connection-source-list .connection-row[data-source="${id}"]`).locator('[data-i18n="api_disable_source"]').click();
         await page.locator("#connection-memory-confirm").waitFor({ state: "visible" });
         assert.equal(runtime.connections().providers.find(p => p.id === id).enabled, true, "Source stays on before confirmation");
         await page.locator("#connection-memory-close").click();
@@ -287,9 +291,10 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         assert.equal(runtime.selection().codex, null);assert.equal(runtime.dashboardProviders().some(p => p.id === id), false);
         assert.equal(await page.locator("#connection-sources #connection-disabled-sources").count(), 1);
         assert.equal(await page.locator("#connection-clients #connection-disabled-source-list").count(), 0);
-        await page.locator("#connection-disabled-sources > summary").click();
-        await page.locator("#connection-disabled-source-list .connection-row").filter({ hasText: sampleName }).locator('[data-i18n="api_restore"]').click();await page.locator(`#connection-source-list .connection-row[data-source="${id}"]`).waitFor();
-        assert.equal(await page.locator("#connection-disabled-source-list .connection-row").filter({ hasText: sampleName }).count(), 0);
+        await page.locator(`#connection-disabled-source-list #model-provider-${id}`).waitFor();
+        await page.locator('#connection-source-list [data-i18n="api_restore"]').click();
+        await page.locator(`#model-providers #model-provider-${id}`).waitFor();
+        assert.equal(await page.locator(`#connection-disabled-source-list #model-provider-${id}`).count(), 0);
         assert.equal(await page.locator("#connection-disabled-sources").isHidden(), !runtime.connections().providers.some(p => !p.enabled));
         assert.equal(runtime.selection().codex, null);assert.equal(values.size, 1);
         await page.locator('[data-route="claude"]').click();
@@ -329,8 +334,9 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await page.locator('[data-route="models"]').click();await page.locator("#model-provider-github").click();
         await page.waitForFunction(()=>globalThis.ccdxAntigravity?.state&&!globalThis.ccdxAntigravity.pending);
         githubRegistry.models.data=[{id:"gemini-4-carbon",model_picker_enabled:true,supported_endpoints:["/chat/completions"],capabilities:{supports:{reasoning_effort:["low","medium","high"]}}}];
-        await page.locator('#refresh-models').click();await page.waitForFunction(()=>document.getElementById('live-models-body').textContent.includes('Antigravity'));
+        await page.locator('#source-models-tab').click();await page.locator('#refresh-models').click();await page.waitForFunction(()=>document.getElementById('live-models-body').textContent.includes('Antigravity'));
         assert.match(await page.locator('#live-models-body').innerText(),/Codex App.*Antigravity/s);
+        await page.locator('#source-access-tab').click();
         const grant=page.locator('#source-allowed-apps input[value="antigravity"]');await grant.check();
         assert.equal(await page.evaluate(()=>globalThis.ccdxAntigravity.state.enabled),false,"GitHub authorization is a draft");
         await page.locator("#model-provider-m365").click();await page.locator("#model-provider-github").click();assert.equal(await grant.isChecked(),true,"Source drafts survive tab navigation");
@@ -338,7 +344,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         await grant.check();await page.locator("#source-access-save").click();
         await page.waitForFunction(()=>globalThis.ccdxAntigravity.state.enabled&&document.getElementById("source-access-save").disabled&&!document.getElementById("source-access-save").hasAttribute("aria-busy"));
         assert.match(await page.locator('#source-access-note').innerText(),/Antigravity/);assert.doesNotMatch(await page.locator('#source-access-note').innerText(),/Claude/);
-        await page.locator('#connection-source-list input[role="switch"]').click();
+        await page.locator('#connection-source-list [data-i18n="api_disable_source"]').click();
         await page.locator('#connection-disable-editor').waitFor({state:'visible'});assert.match(await page.locator('#connection-replacements').innerText(),/Antigravity/);
         await page.locator('#connection-disable-cancel').click();
         if(options.get("--output")){await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(options.get("--output"),`${engine}-${palette}-${mode}-sources.png`),fullPage:true});}
@@ -360,6 +366,24 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
             assert.equal(await page.locator(`[name="protocol"][value="${protocol}"]`).isChecked(), true);await page.locator("#connection-cancel").click();
             assert.equal(await page.locator("#connection-import").evaluate(node => node === document.activeElement), true);await fits();
           }
+          const m365 = m365Paths({ home: root });
+          fs.mkdirSync(m365.directory, { recursive: true });
+          fs.writeFileSync(m365.catalog, "{}");
+          await runtime.manageConnections({ operation: "provider", id: "m365", enabled: false });
+          await page.evaluate(() => globalThis.ccdxConnections.load());
+          await page.locator("#connection-disabled-source-list #model-provider-m365").click();
+          await page.locator("#source-connection-tab").click();
+          const removeProfile = page.locator('#connection-source-list [data-i18n="source_remove_m365"]');
+          await removeProfile.click();
+          await page.locator('#action-confirm-cancel').click();
+          assert.ok(fs.existsSync(m365.catalog));
+          await removeProfile.click();
+          await page.locator('#action-confirm-apply').click();
+          await removeProfile.waitFor({ state: "detached" });
+          assert.equal(fs.existsSync(m365.catalog), false);
+          assert.equal(await page.locator("#connection-disabled-source-list #model-provider-m365").count(), 1);
+          await page.locator("#model-provider-github").click();
+          await page.locator("#source-access-tab").click();
           let resumeSave,sawSave;const saving=new Promise(resolve=>{resumeSave=resolve}),saveSeen=new Promise(resolve=>{sawSave=resolve});pausedConnectionWrite={seen:sawSave,wait:saving,resume:resumeSave};
           await page.locator("#source-concurrency > summary").click();await page.locator("#source-limit-maximum").fill("2");await page.locator("#source-limit-maximum").press("Enter");await saveSeen;
           assert.equal(await page.locator("#source-limit-save").getAttribute("aria-busy"),"true");assert.equal(await page.locator("#source-limit-save").isDisabled(),true);pausedConnectionWrite=null;resumeSave();

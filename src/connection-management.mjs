@@ -52,6 +52,20 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
       input.impact_revision !== sourceImpact(input.id).revision
     )
       throw accessError("ccdx_connections_conflict", 409);
+    if (input.operation === "remove_m365") {
+      if (!validObject(input, ["operation", "id", "impact_revision"]) || input.id !== "m365"
+        || typeof input.impact_revision !== "string") throw accessError("ccdx_connections_action_invalid");
+      if (enabled("m365") || CLIENT_IDS.some(id => {
+        const client = binding(id);
+        return client.source === "m365" || client.deployments?.some(item => item.source === "m365");
+      })) throw accessError("ccdx_source_in_use", 409);
+      try { legacy.removeM365SavedProfile(); }
+      catch (error) {
+        if (error.code === "m365_profile_busy") throw accessError("ccdx_source_busy", 409);
+        throw error;
+      }
+      return snapshot();
+    }
     if (input.operation === "source_limits") {
       if (!validObject(input, ["operation", "id", "maximum", "impact_revision"]) || !["github", "m365", ...getSettings().apis.map(api => api.id)].includes(input.id)
         || input.maximum !== null && (!Number.isSafeInteger(input.maximum) || input.maximum < 1 || input.maximum > 128)) throw accessError("ccdx_source_limit_invalid");

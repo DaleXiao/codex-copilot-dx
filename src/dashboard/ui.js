@@ -187,6 +187,8 @@ function usageModelLabel(value) {
 }
 const modelSnapshots = new Map();
 const providerTabs = new Map();
+const sourceDirectory = () => globalThis.ccdxConnections?.providers?.() ?? providerEntries;
+const providerEnabled = id => sourceDirectory().some(provider => provider.id === id && provider.enabled !== false);
 try { selectedProvider = localStorage.getItem("ccdx.dashboard.modelProvider") || ""; } catch { /* Page-local choice still works. */ }
 
 function syncUsageProviders() {
@@ -207,14 +209,13 @@ function chooseProvider(id) {
   selectedProvider = id;
   syncProviderDetails();
   try { localStorage.setItem("ccdx.dashboard.modelProvider", id); } catch { /* Keep the current choice. */ }
-  for (const [key, button] of providerTabs) { button.setAttribute("aria-selected", String(key === id));button.tabIndex = key === id ? 0 : -1; }
+  renderProviderTabs();
   dashboardRefresh.invalidate("models", { clear: true });
-  const previous = modelSnapshots.get(id);
+  const previous = providerEnabled(id) ? modelSnapshots.get(id) : null;
   if (previous) applyModels(previous, { changed: true });
   else { emptyTable("live-models-body", 3, "reading_provider_catalog");text("models-note", "reading_provider_catalog"); }
-  element("source-account-panel").setAttribute("aria-labelledby", `model-provider-${id}`);
   window.dispatchEvent(new CustomEvent("ccdx:source-view"));
-  if (!element("upstream-models").closest("[hidden]")) void loadModels();
+  if (providerEnabled(id) && !element("upstream-models").closest("[hidden]")) void loadModels();
 }
 
 function syncProviderDetails() {
@@ -246,36 +247,61 @@ function applyProviders(data, { changed }) {
   if (changed || dashboardRefresh.state("auth").error) renderProviders({ ...data, gemini: globalThis.ccdxGeminiStatus || data.gemini || antigravitySummary });
   syncUsageProviders();
   if (sourceChoicesChanged) usageView.refreshModelLabels();
-  const available = providerEntries.some(provider => provider.id === selectedProvider);
-  if (!available) selectedProvider = providerEntries.find(provider => provider.clients?.some(client => client.id === "codex" && client.selected))?.id || providerEntries[0]?.id || "";
+  const directory = sourceDirectory();
+  if (!directory.some(provider => provider.id === selectedProvider)) {
+    selectedProvider = providerEntries.find(provider => provider.clients?.some(client => client.id === "codex" && client.selected))?.id
+      || directory.find(provider => provider.enabled !== false)?.id || directory[0]?.id || "";
+  }
   syncProviderDetails();
-  const container = element("model-providers");
-  for (const [id, button] of providerTabs) if (!providerEntries.some(provider => provider.id === id)) { button.remove();providerTabs.delete(id); }
-  for (const provider of providerEntries) {
+  renderProviderTabs();
+  if (sourceChoicesChanged) window.dispatchEvent(new CustomEvent("ccdx:providers"));
+  if (!providerEntries.length) { text("models-state", "api_no_enabled_sources");emptyTable("live-models-body", 3, "api_no_enabled_sources");return; }
+  if ((!wasInitialized || reloadModels || selectedProvider !== previousSelection) && providerEnabled(selectedProvider) && !element("upstream-models").closest("[hidden]")) { dashboardRefresh.invalidate("models", { clear: true });void loadModels(); }
+}
+
+function renderProviderTabs() {
+  const providers = sourceDirectory(), ids = new Set(providers.map(provider => provider.id));
+  for (const [id, button] of providerTabs) if (!ids.has(id)) { button.remove();providerTabs.delete(id); }
+  const enabled = element("model-providers"), disabled = element("connection-disabled-source-list");
+  for (const provider of providers) {
     let button = providerTabs.get(provider.id);
     if (!button) {
       button = document.createElement("button");button.type = "button";button.setAttribute("role", "tab");
       button.id = `model-provider-${provider.id}`;button.setAttribute("aria-controls", "source-account-panel");
+      const icon = globalThis.ccdxIcons?.provider?.(provider.id);
+      if (icon) button.append(icon, document.createElement("span"));
       button.addEventListener("click", () => chooseProvider(provider.id));
       button.addEventListener("keydown", event => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
-        const ids = [...providerTabs.keys()], index = ids.indexOf(provider.id);
-        const next = event.key === "Home" ? 0 : event.key === "End" ? ids.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
-        chooseProvider(ids[next]);providerTabs.get(ids[next]).focus();
+        const order = sourceDirectory().slice().sort((a, b) => Number(a.enabled === false) - Number(b.enabled === false));
+        const index = order.findIndex(provider => provider.id === selectedProvider);
+        const step = ["ArrowDown", "ArrowRight"].includes(event.key) ? 1 : -1;
+        const next = event.key === "Home" ? 0 : event.key === "End" ? order.length - 1 : (index + step + order.length) % order.length;
+        const nextId = order[next]?.id;
+        if (nextId) { chooseProvider(nextId);providerTabs.get(nextId)?.focus(); }
       });
-      providerTabs.set(provider.id, button);container.append(button);
+      providerTabs.set(provider.id, button);
     }
-    button.textContent = provider.name;button.setAttribute("aria-selected", String(provider.id === selectedProvider));button.tabIndex = provider.id === selectedProvider ? 0 : -1;
+    const label = button.lastElementChild || button;
+    if (label.textContent !== provider.name) label.textContent = provider.name;
+    button.setAttribute("aria-selected", String(provider.id === selectedProvider));
+    button.tabIndex = provider.id === selectedProvider ? 0 : -1;
+    const container = provider.enabled === false ? disabled : enabled;
+    if (!Array.from(container.children).includes(button)) container.append(button);
   }
-  element("source-account-panel").setAttribute("aria-labelledby", `model-provider-${selectedProvider}`);
-  if (sourceChoicesChanged) window.dispatchEvent(new CustomEvent("ccdx:providers"));
-  if (!providerEntries.length) { text("models-state", "api_no_enabled_sources");emptyTable("live-models-body", 3, "api_no_enabled_sources");return; }
-  if ((!wasInitialized || reloadModels || selectedProvider !== previousSelection) && !element("upstream-models").closest("[hidden]")) { dashboardRefresh.invalidate("models", { clear: true });void loadModels(); }
+  element("source-enabled-empty").hidden = providers.some(provider => provider.enabled !== false);
+  element("connection-disabled-sources").hidden = !providers.some(provider => provider.enabled === false);
+  const hasSource = ids.has(selectedProvider);
+  const canReadCatalog = providerEnabled(selectedProvider);
+  element("upstream-models").hidden = !canReadCatalog;
+  element("source-disabled-catalog").hidden = !hasSource || canReadCatalog;
+  if (hasSource) element("source-account-panel").setAttribute("aria-labelledby", `model-provider-${selectedProvider}`);
+  else element("source-account-panel").removeAttribute("aria-labelledby");
 }
 
 function catalogProvider() {
-  return element("source-provider").closest('[data-view="codex"]')?.hidden === false ? element("source-provider").value : selectedProvider;
+  return element("source-provider").closest('[data-view="codex"]')?.hidden === false ? element("source-provider").value : providerEnabled(selectedProvider) ? selectedProvider : "";
 }
 function refreshCatalog({ force = false } = {}) {
   const entry = dashboardRefresh.state("models");
@@ -457,7 +483,7 @@ const dashboardRefresh = globalThis.ccdxRefresh.createController({
       },
     },
     models: {
-      visible: () => providerEntries.length > 0 && (element("source-provider").closest('[data-view="codex"]')?.hidden === false || element("upstream-models").open && !element("upstream-models").closest("[hidden]")),
+      visible: () => providerEntries.length > 0 && (element("source-provider").closest('[data-view="codex"]')?.hidden === false || providerEnabled(selectedProvider) && !element("upstream-models").closest("[hidden]")),
       variant: catalogProvider,
       load: async ({ signal, variant }) => {
         if (!variant) throw new Error("reading_provider_catalog");
@@ -613,7 +639,7 @@ document.addEventListener("visibilitychange", () => { dashboardRefresh.visibilit
 window.addEventListener("pagehide", () => { dashboardRefresh.suspend();liveActivity.suspend(); stopAnimationPreview();usageView.stopMotion(); });
 window.addEventListener("pageshow", () => { dashboardRefresh.resume();liveActivity.resume(); syncAnimationPreview(); });
 
-for (const [id, key] of [["account-authorization", "auth"], ["client-features", "status"], ["request-context", "status"], ["recent-failures", "status"], ["upstream-models", "models"], ["model-usage", "usage"]]) {
+for (const [id, key] of [["account-authorization", "auth"], ["client-features", "status"], ["request-context", "status"], ["recent-failures", "status"], ["model-usage", "usage"]]) {
   element(id).addEventListener("toggle", () => {
     if (element(id).open) {
       if (id === "request-context") renderContext();

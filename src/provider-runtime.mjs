@@ -270,6 +270,10 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
     }
     return snapshot();
   }
+  const savedM365Files = () => {
+    const { account, catalog, gateway, conversations } = m365Paths(options);
+    return [account, catalog, gateway, conversations];
+  };
   return {
     compaction,
     claudePerformance,
@@ -280,12 +284,17 @@ function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGit
       const previous = m365, oldGateway = gateway;m365 = null;gateway = null;sources.delete("m365");
       await pending;await serial;await oldGateway?.close();return previous;
     },
+    hasM365SavedProfile: () => savedM365Files().some(file => fs.existsSync(file)),
     removeM365SavedProfile() {
-      if (activeM365Requests > 0) throw Object.assign(new Error("M365 requests are active; finish them before removing the account"), { code: "m365_profile_busy", statusCode: 409 });
-      const paths = m365Paths(options);
-      for (const file of [paths.account, paths.catalog, paths.gateway, paths.conversations]) {
-        try { if (!fs.lstatSync(file).isFile()) throw Error();fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") throw new Error("M365 cleanup preserved an unexpected file"); }
+      if (activeM365Requests > 0 || gateway?.snapshot?.().active > 0 || changingAccount || pending) {
+        throw Object.assign(new Error("M365 requests are active; finish them before removing the account"), { code: "m365_profile_busy", statusCode: 409 });
       }
+      const files = savedM365Files().filter(file => {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat && !stat.isFile()) throw new Error("M365 cleanup preserved an unexpected file");
+        return Boolean(stat);
+      });
+      for (const file of files) fs.rmSync(file, { force: true });
     },
     github, current, snapshot, start: startM365, refresh: () => startM365(true),
     refreshGithubCatalog: refreshGithubCatalog || null,

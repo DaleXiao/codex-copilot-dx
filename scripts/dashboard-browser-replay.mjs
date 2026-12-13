@@ -587,33 +587,27 @@ try {
         assert.equal(await page.locator("#provider-auth tr").count(), 3);
         assert.equal(await page.locator("#provider-auth tr:visible").count(), 1);
         assert.doesNotMatch(await page.locator("#provider-auth").innerText(), /synthetic@example.test/);
-        assert.equal(await page.locator("#model-providers [role=tab]").count(), 3);
+        assert.equal(await page.locator("#model-providers [role=tab]").count(), 2);
+        assert.equal(await page.locator("#connection-disabled-source-list [role=tab]").count(), 1);
+        assert.equal(await page.locator("#model-provider-github svg.source-icon").count(), 1);
         assert.equal(accountChecks, 0, "Opening the page never enumerates accounts or acquires tokens");
         await page.locator("#model-provider-m365").click();
         await page.waitForFunction(() => !document.getElementById("m365-source-access").hidden);
+        await page.locator("#source-models-tab").click();
         await page.waitForFunction(() => document.getElementById("models-note").textContent.includes("GPT 2"));
         assert.match(await page.locator("#models-note").innerText(), /Claude 1/);
         assert.equal(await page.locator("#model-check-details").isVisible(), true);
         await page.locator("#model-check-details > summary").click();assert.match(await page.locator("#model-check-fields").innerText(), /synthetic-catalog-request/);
         assert.doesNotMatch(await page.locator("#model-check-fields").innerText(), /NEVER_EXPOSE/);
         await page.locator("#model-check-details > summary").click();
+        await page.locator("#source-connection-tab").click();
         assert.equal(await page.locator("#github-account").isVisible(), false);
         assert.equal(await page.locator("#provider-auth tr:visible").count(), 1);
-        assert.match(await page.locator("#provider-auth").innerText(), /synthetic@example.test/);
-        await page.waitForFunction(() => !document.getElementById("m365-enabled").disabled);
+        assert.ok((await page.locator("#provider-auth").innerText()).includes(providerState().find(provider => provider.id === "m365").auth.account));
+        assert.equal(await page.locator("#m365-enabled").count(), 0, "Source lifecycle has one entry point");
         await page.locator("#m365-account-name").evaluate(node => { node.dataset.original = node.textContent;node.textContent = "long.company.account.with.several.parts@a-long-company-domain.example.test"; });
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "Company account names wrap within narrow layouts");
         await page.locator("#m365-account-name").evaluate(node => { node.textContent = node.dataset.original; });
-        const sourceEnabled = await page.locator("#m365-enabled").isChecked();
-        assert.equal(sourceEnabled, true);
-        page.once("dialog", dialog => dialog.dismiss());await page.locator("#m365-enabled").click();
-        assert.equal(await page.locator("#m365-enabled").isChecked(), true, "Cancelling source disable keeps the confirmed setting");
-        await page.route("**/_ccdx/ui/settings", route => route.request().method() === "POST" && route.request().postDataJSON()?.action === "provider"
-          ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "synthetic source save refused" }) }) : route.continue());
-        page.once("dialog", dialog => dialog.accept());await page.locator("#m365-enabled").click();
-        await page.waitForFunction(() => document.getElementById("m365-control-note").textContent.includes("synthetic source save refused"));
-        assert.equal(await page.locator("#m365-enabled").isChecked(), true, "A rejected source disable restores its confirmed switch");
-        await page.unroute("**/_ccdx/ui/settings");
         await page.locator("#m365-accounts-refresh").click();
         await page.waitForFunction(() => !document.getElementById("m365-account-form").hidden && !document.getElementById("m365-accounts-refresh").disabled);
         assert.equal(accountChecks, 1);assert.equal(accountChanges, 0);
@@ -630,7 +624,12 @@ try {
         assert.equal(accountChanges, 2);assert.equal(accountChecks, 1);
         if (output && language === "zh" && width === 1280) await page.screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-accounts.png`), fullPage: true });
         await page.locator("#model-provider-m365").click();
-        await page.waitForFunction(() => document.getElementById("live-models-body").textContent.includes("claude-opus-5.5"));
+        await page.locator("#source-models-tab").click();
+        await page.waitForFunction(() => {
+          const state = dashboardRefresh.state("models");
+          return state.value?.provider === "m365" && !state.pending
+            && document.getElementById("live-models-body").textContent.includes("claude-opus-5.5");
+        });
         const modelSummary = page.locator("#live-models-body .model-detail-toggle").first();
         await modelSummary.scrollIntoViewIfNeeded();
         const modelSummaryBefore = await modelSummary.boundingBox();
@@ -653,7 +652,7 @@ try {
           return (Math.max(text, surface) + 0.05) / (Math.min(text, surface) + 0.05);
         });
         assert.ok(contrast >= 4.5, `Model names must remain readable (${contrast})`);
-        assert.equal(await page.locator("#model-providers [aria-selected=true] svg").count(), 0);
+        assert.equal(await page.locator("#model-providers [aria-selected=true] svg.source-icon").count(), 1);
         proxyFailure = true;await page.locator("#refresh-models").click();
         await page.waitForFunction(() => document.getElementById("model-check-fields").textContent.includes("proxy_bypass_invalid"));
         await page.locator("#model-check-details > summary").click();
@@ -665,7 +664,7 @@ try {
         assert.match(await page.locator("#provider-auth tr").nth(1).locator("td").nth(3).getAttribute("title"), /proxy_bypass_invalid.*m365_proxy_settings_unsupported/);
         await page.locator("#language-toggle").click();
         await page.waitForFunction(expected => document.documentElement.lang === expected, language === "zh" ? "en" : "zh-CN");
-        assert.match(await page.locator("#provider-auth").innerText(), language === "zh" ? /Invalid proxy exception rule/ : /代理例外规则无效/);
+        assert.match(await page.locator("#provider-auth").textContent(), language === "zh" ? /Invalid proxy exception rule/ : /代理例外规则无效/);
         assert.match(await page.locator("#model-check-fields").innerText(), language === "zh" ? /Interpret proxy rules/ : /解析代理规则/);
         assert.match(await page.locator("#models-note").innerText(), language === "zh" ? /Showing the list from/ : /当前显示/);
         assert.doesNotMatch(await page.locator("#models-note").innerText(), /m365_proxy_settings_unsupported/);
@@ -678,9 +677,9 @@ try {
         await page.evaluate(async () => { await Promise.all(["models", "auth"].map(async key => { await dashboardRefresh.state(key).pending;await dashboardRefresh.refresh(key, { force: true }); })); });
         await page.waitForFunction(() => document.getElementById("model-check-fields").textContent.includes("synthetic-catalog-request") && !document.getElementById("refresh").disabled);
         await page.waitForFunction(() => !/代理例外规则无效|Invalid proxy exception rule/.test(document.getElementById("provider-auth").textContent));
-        assert.doesNotMatch(await page.locator("#provider-auth").innerText(), /代理例外规则无效|Invalid proxy exception rule/);
+        assert.doesNotMatch(await page.locator("#provider-auth").textContent(), /代理例外规则无效|Invalid proxy exception rule/);
         await page.locator("#model-provider-third").click();
-        await page.waitForFunction(() => document.getElementById("model-check-fields").textContent.includes("m365_disabled"));
+        await page.locator("#source-disabled-catalog").waitFor({ state: "visible" });
         assert.doesNotMatch(await page.locator("#live-models-body").innerText(), /claude-opus/);
         await page.locator("#model-provider-github").click();
         await page.waitForFunction(() => document.getElementById("live-models-body").textContent.includes("gpt-6.1-sol"));
@@ -1477,6 +1476,7 @@ try {
           const selectGithubCatalog = async () => {
             await nav("models");
             await page.locator("#model-provider-github").click();
+            await page.locator("#source-models-tab").click();
             await page.evaluate(async () => { await dashboardRefresh.state("models").pending; });
             await page.waitForFunction(() => !document.getElementById("refresh-models").disabled);
           };

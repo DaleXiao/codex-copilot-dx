@@ -63,7 +63,7 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       await page.reload();await open("#image-models");await page.locator('#image-models input[value="render-one"]:checked').waitFor({state:"attached"});assert.equal(await page.locator("#setting-image_enabled").isChecked(),false);
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#setting-image_enabled").check();assert.equal((await reply).status(),200);
       const body={model:"gpt-image-2",prompt:"A circle"};let response=await loopbackFetch(base+"/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});assert.equal(response.status,429);assert.equal(selectedRequest,"render-one");
-      await page.locator('[data-route="models"]').click();await page.locator("#model-provider-github").click();await page.locator("#live-models-body tr").filter({hasText:"Render Two"}).waitFor();
+      await page.locator('[data-route="models"]').click();await page.locator("#model-provider-github").click();await page.locator("#source-models-tab").click();await page.locator("#live-models-body tr").filter({hasText:"Render Two"}).waitFor();
       assert.match(await page.locator("#live-models-body").innerText(),/Render One/);
       registry.models={data:[chat,image("render-two")]};
       await page.locator('[data-route="codex"]').click();await page.locator("#refresh").click();await page.locator("#image-model-note").waitFor({state:"visible"});

@@ -13,6 +13,28 @@
   const source = id => data.providers.find(item => item.id === id), client = id => data.clients.find(item => item.id === id);
   const accessDrafts = new Map(), accessResults = new Map();
   const sourceLimitDrafts = new Map();
+  const sourceViews = ["connection", "access", "models"];
+  const sourceTabs = sourceViews.map(view => el(`source-${view}-tab`));
+  function selectSourceView(index, focus = false) {
+    for (const [i, tab] of sourceTabs.entries()) {
+      const active = i === index;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      el(`source-${sourceViews[i]}-view`).hidden = !active;
+    }
+    if (focus) sourceTabs[index].focus();
+    if (sourceViews[index] === "models" && providerEnabled(selectedProvider)) void refreshCatalog();
+  }
+  sourceTabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => selectSourceView(index));
+    tab.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? sourceTabs.length - 1
+        : (index + (event.key === "ArrowRight" ? 1 : -1) + sourceTabs.length) % sourceTabs.length;
+      selectSourceView(next, true);
+    });
+  });
   const accessForm = el("source-access-form");
   el("source-limit-maximum").addEventListener("input", event => {
     sourceLimitDrafts.set(selectedProvider, event.target.value);
@@ -38,8 +60,8 @@
     const limit = el("source-limit-maximum"), maximum = provider.concurrency?.maximum ?? null;
     if (document.activeElement !== limit || limit.dataset.source !== id) limit.value = sourceLimitDrafts.has(id) ? sourceLimitDrafts.get(id) : maximum ?? "";
     limit.dataset.source = id;limit.placeholder = format("source_concurrency_auto");
-    limit.disabled = busy;el("source-limit-save").disabled = busy || (limit.value === "" ? null : Number(limit.value)) === maximum;
-    const waiting=id==="github"&&!globalThis.ccdxAntigravity?.state,pending=busy||id==="github"&&Boolean(globalThis.ccdxAntigravity?.pending);
+    limit.disabled = busy || !provider.enabled;el("source-limit-save").disabled = limit.disabled || (limit.value === "" ? null : Number(limit.value)) === maximum;
+    const waiting=provider.enabled&&id==="github"&&!globalThis.ccdxAntigravity?.state,pending=busy||!provider.enabled||id==="github"&&Boolean(globalThis.ccdxAntigravity?.pending);
     const saved=savedAccess(id),selected=accessDrafts.get(id)||saved,dirty=!sameAccess(saved,selected),area=el("source-allowed-apps");
     const focus=area.contains(document.activeElement)?document.activeElement.value:null;
     area.replaceChildren(...(waiting?[]:accessChoices(id).map(c=>{
@@ -48,10 +70,10 @@
     })));
     el("source-access-save").disabled=pending||waiting||!dirty;el("source-access-cancel").disabled=pending||!dirty;
     words(el("source-access-save"),busy?"api_saving":"api_save");if(busy)el("source-access-save").setAttribute("aria-busy","true");else el("source-access-save").removeAttribute("aria-busy");
-    words(el("source-access-state"),waiting?"reading":dirty?"cap_unsaved":"cap_saved");
+    words(el("source-access-state"),!provider.enabled?"source_enable_for_access":waiting?"reading":dirty?"cap_unsaved":"cap_saved");
     const affected=data.clients.filter(c=>!selected.includes(c.id)&&(c.source===id||c.deployments?.some(item=>item.source===id))).map(c=>c.name);
     if(id==="github"&&saved.includes("antigravity")&&!selected.includes("antigravity"))affected.push("Antigravity");
-    el("source-access-warning").hidden=!affected.length;words(el("source-access-warning"),"source_apps_revoke",{apps:affected.join(" / ")});
+    el("source-access-warning").hidden=!provider.enabled||!affected.length;words(el("source-access-warning"),"source_apps_revoke",{apps:affected.join(" / ")});
     const result=accessResults.get(id);el("source-access-note").title=result?.detail||"";if(result)words(el("source-access-note"),result.key,result.args);else{el("source-access-note").removeAttribute("data-i18n");el("source-access-note").textContent="";}
     if(focus)[...area.querySelectorAll("input")].find(input=>input.value===focus)?.focus();
   }
@@ -87,34 +109,85 @@
   function panels(which = "list") {
     if (which !== "api") stopDiscovery();
     root.hidden = which !== "list";
-    el("source-account-panel").hidden = el("model-providers").hidden = which !== "list";
     el("connection-editor").hidden = which !== "api";el("connection-disable-editor").hidden = which !== "disable";
-    (which === "api" ? el("connection-editor") : which === "disable" ? el("connection-disable-editor") : root).append(el("connection-note"));
+    const note = el("connection-note");
+    if (which === "list") el("connection-source-list").after(note);
+    else el(which === "api" ? "connection-editor" : "connection-disable-editor").append(note);
     apiForm.elements.key.value = "";
   }
   function choice(options, selected, pause = true) {
     const select = node("select");if (pause) { const item = node("option");item.value = "";words(item, "api_pause");select.append(item); }
     for (const value of options) { const item = node("option", value.name);item.value = value.id;select.append(item); }select.value = selected || "";return select;
   }
-  function list() {
-    const providerList = el("connection-source-list"), clientList = el("connection-client-list"), disabledSources = el("connection-disabled-source-list"), disabledClients = el("connection-disabled-client-list");
-    providerList.replaceChildren();clientList.replaceChildren();disabledSources.replaceChildren();disabledClients.replaceChildren();
-    for (const provider of data.providers) {
-      const row = node("div", undefined, "connection-row"), info = node("div"), actions = node("div", undefined, "connection-actions");info.append(node("h3", provider.enabled ? format("enable_service") : provider.name));
-      if (!provider.builtin) info.append(node("p", provider.base_url, "hint"));
-      if (provider.enabled) {
-        if (provider.discovery?.health) { const notice = node("p", undefined, "hint");words(notice, "source_cooling");info.append(notice); }
-        if (provider.discovery?.state === "stale") { const warning = node("p", undefined, "hint");words(warning, "cap_catalog_stale");warning.append(" ", provider.discovery.code);info.append(warning); }
-        if (!provider.builtin) actions.append(button("api_manage", () => editApi(provider)));
-        const toggle = node("input");toggle.type = "checkbox";toggle.checked = true;toggle.setAttribute("role", "switch");toggle.setAttribute("aria-label", format("api_disable_source") + " " + provider.name);
-        toggle.addEventListener("change", () => { toggle.checked = true;disableSource(provider); });const hit = node("label", undefined, "switch-hit");hit.append(toggle);actions.append(hit);
-      } else actions.append(button("api_restore", () => void change({ operation: "provider", id: provider.id, enabled: true })));
-      if (!provider.builtin && !provider.enabled) {
-        const remove = button("api_remove_source", async () => { if (await globalThis.ccdxConfirmAction("api_remove_source", "api_remove_source_confirm")) void change({ operation: "remove_api", id: provider.id, impact_revision: data.source_impacts?.[provider.id]?.revision }); });
-        remove.disabled = data.clients.some(c => c.source === provider.id || c.deployments?.some(item => item.source === provider.id));actions.append(remove);
+  function renderSelectedSource(provider) {
+    const header = el("connection-source-list");
+    const bound = data.clients.some(c => c.source === provider.id || c.deployments?.some(item => item.source === provider.id));
+    const signature = JSON.stringify([provider.id, provider.name, provider.enabled, provider.local_profile_saved, provider.local_profile_busy, bound]);
+    if (header.dataset.sourceState !== signature) {
+      header.dataset.sourceState = signature;
+      const row = node("div", undefined, "connection-row source-selected"), info = node("div", undefined, "source-selected-identity");
+      const title = node("h2", provider.name);
+      const state = node("span");
+      globalThis.ccdxIcons.set(state, provider.enabled ? "enabled" : "disabled", provider.enabled ? "ok" : "unavailable");
+      const name = node("div");name.append(title, state);
+      info.append(globalThis.ccdxIcons.provider(provider.id), name);
+      const actions = node("div", undefined, "connection-actions");
+      const activity = provider.enabled
+        ? button("api_disable_source", () => disableSource(provider))
+        : button(provider.id === "m365" && !provider.local_profile_saved ? "enable_service" : "api_restore",
+          () => void change({ operation: "provider", id: provider.id, enabled: true }));
+      activity.setAttribute("aria-label", format(provider.enabled ? "source_disable_named" : "source_enable_named", { source: provider.name }));
+      actions.append(activity);
+      if (!provider.enabled && (!provider.builtin || provider.id === "m365" && provider.local_profile_saved)) {
+        const m365 = provider.id === "m365";
+        const remove = button(m365 ? "source_remove_m365" : "api_remove_source", async () => {
+          const title = m365 ? "source_remove_m365" : "api_remove_source";
+          const detail = m365 ? "source_remove_m365_confirm" : "api_remove_source_confirm";
+          const revision = data.source_impacts?.[provider.id]?.revision;
+          if (await globalThis.ccdxConfirmAction(title, detail)) void change({
+            operation: m365 ? "remove_m365" : "remove_api", id: provider.id, impact_revision: revision,
+          });
+        });
+        remove.disabled = bound || Boolean(provider.local_profile_busy);
+        if (remove.disabled) remove.title = format(bound ? "ccdx_source_in_use" : "ccdx_source_busy");
+        actions.append(remove);
       }
-      row.dataset.source = provider.id;row.append(info, actions);if (!provider.enabled) disabledSources.append(row);else if (provider.id === selectedProvider) providerList.append(row);
+      row.dataset.source = provider.id;
+      row.append(info, actions);header.replaceChildren(row);
     }
+    el("github-account").hidden = provider.id !== "github" || !provider.enabled;
+    el("m365-source-access").hidden = provider.id !== "m365" || !provider.enabled;
+    el("account-authorization").hidden = !provider.enabled;
+    const disabledNote = el("source-disabled-note");
+    disabledNote.hidden = provider.enabled;
+    if (!provider.enabled) words(disabledNote, provider.id === "m365" && !provider.local_profile_saved ? "source_local_profile_empty" : "api_provider_disabled");
+      const details = el("source-api-connection");
+    details.hidden = provider.builtin;
+    if (provider.builtin) { details.dataset.sourceState = "";details.replaceChildren();return; }
+    const detailsSignature = JSON.stringify([provider.id, provider.base_url, provider.enabled, provider.discovery]);
+    if (details.dataset.sourceState === detailsSignature) return;
+    details.dataset.sourceState = detailsSignature;
+    const facts = node("dl", undefined, "account-summary"), endpoint = node("div");
+    const term = node("dt");words(term, "api_base");endpoint.append(term, node("dd", provider.base_url));facts.append(endpoint);
+    details.replaceChildren(facts);
+    if (provider.enabled) {
+      if (provider.discovery?.health) { const note = node("p", undefined, "hint");words(note, "source_cooling");details.append(note); }
+      if (provider.discovery?.state === "stale") {
+        const note = node("p", undefined, "hint");words(note, "cap_catalog_stale");note.append(" ", provider.discovery.code);details.append(note);
+      }
+      const actions = node("div", undefined, "section-actions");actions.append(button("api_manage", () => editApi(source(provider.id))));details.append(actions);
+    }
+  }
+  function list() {
+    if (!source(selectedProvider) && data.providers.length) {
+      chooseProvider((data.providers.find(provider => provider.enabled) || data.providers[0]).id);
+      return;
+    }
+    renderProviderTabs();
+    const provider = source(selectedProvider);
+    if (provider) renderSelectedSource(provider);
+    const clientList = el("connection-client-list"), disabledClients = el("connection-disabled-client-list");
+    clientList.replaceChildren();disabledClients.replaceChildren();
     const current = editingClient && client(editingClient);
     if (current) {
       const row = node("div", undefined, "connection-row"), title = node("strong", current.name), toggle = node("input");
@@ -128,11 +201,9 @@
         disabledClients.append(disabledRow);
       }
     }
-    el("connection-disabled-sources").hidden = !disabledSources.children.length;
     el("connection-disabled-clients").hidden = !disabledClients.children.length;
     // App pages remain reachable while disabled, so access can be restored there.
     for (const route of ["codex", "claude"]) { const link = document.querySelector(`[data-route="${route}"]`);if (link) link.hidden = false; }
-    const m365Toggle = el("m365-enabled")?.closest(".setting-row");if (m365Toggle) m365Toggle.hidden = true;
     for (const link of document.querySelectorAll("[data-source-link]")) { const id = link.dataset.sourceLink;if (["m365", "github"].includes(id)) link.hidden = !source(id)?.enabled; }
     globalThis.ccdxConnectionNames = Object.fromEntries(data.providers.map(p => [p.id, p.name]));
     renderAccess();
@@ -158,8 +229,12 @@
       if (input.operation === "save_api") {
         desiredSource = input.id || data.providers.find(p => !p.builtin && p.name === input.config.name)?.id;
         stopDiscovery();
-      } else if (input.operation === "provider" && input.enabled) desiredSource = input.id;
+      } else if (input.operation === "provider" && input.enabled) {
+        desiredSource = input.id;
+        if (selectedProvider === input.id && !el("source-models-view").hidden) void refreshCatalog({ force: true });
+      }
       panels();let key = input.operation === "image_model" ? "api_saved" : input.operation === "save_api" ? "api_config_saved" : input.operation === "provider" ? input.enabled ? "api_provider_enabled" : "api_provider_disabled"
+        : input.operation === "remove_m365" ? "source_m365_removed" : input.operation === "remove_api" ? "api_saved"
         : !input.enabled ? "api_client_disabled" : !input.source ? "api_client_enabled" : "api_saved";
       const setup = data.clients.find(c => c.id === input.id)?.setup;
       if (input.operation === "client" && ["preserved", "partially_preserved"].includes(setup)) key = "api_client_preserved";
@@ -617,15 +692,20 @@
     try { const result = await api({ operation: "preview_import", content: JSON.parse(await file.text()) });if (sequence === importSequence) importPreview(result); }
     catch (error) { if (sequence === importSequence) message(/^ccdx_import_/.test(error.message) ? error.message : "ccdx_import_format_invalid"); }
   });
-  for (const id of ["connection-cancel", "connection-disable-cancel"]) el(id).addEventListener("click", () => { panels();(editorOrigin?.isConnected ? editorOrigin : el("connection-source-list").querySelector("button") || el("connection-add")).focus(); });
+  for (const id of ["connection-cancel", "connection-disable-cancel"]) el(id).addEventListener("click", () => { panels();(editorOrigin?.isConnected ? editorOrigin : el(`model-provider-${selectedProvider}`) || el("connection-add")).focus(); });
   el("refresh").addEventListener("click", () => { if (["#models", "#codex", "#claude"].includes(location.hash)) void load(); });
   window.addEventListener("hashchange", () => { apiForm.elements.key.value = "";mountClient();if (["#models", "#claude", "#codex"].includes(location.hash)) void load(); });
-  window.addEventListener("ccdx:choose-source", event => { if (typeof event.detail?.id === "string" && providerEntries.some(p => p.id === event.detail.id)) chooseProvider(event.detail.id); });
+  window.addEventListener("ccdx:choose-source", event => { if (typeof event.detail?.id === "string" && sourceDirectory().some(p => p.id === event.detail.id)) chooseProvider(event.detail.id); });
   window.addEventListener("ccdx-gemini-state", () => { if (data) list(); });
-  window.addEventListener("ccdx:source-view", () => { if (data) list(); });
+  window.addEventListener("ccdx:source-view", () => {
+    const note = el("connection-note");
+    note.textContent = "";
+    note.removeAttribute("data-i18n");
+    if (data) list();
+  });
   window.addEventListener("ccdx:providers", () => { if (desiredSource && providerEntries.some(p => p.id === desiredSource)) { const id = desiredSource;desiredSource = null;chooseProvider(id); }if (data) list(); });
   new MutationObserver(() => { if (data) list(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
-  globalThis.ccdxConnections = { load, ready: load(),
+  globalThis.ccdxConnections = { load, ready: load(), providers: () => data?.providers,
     updateMemory(snapshot) { const c = snapshot?.clients?.find(c => c.id === "codex");if (data && c?.memory_model) { client("codex").memory_model = c.memory_model;memoryRender(); } }, editClient: id => { if (data && client(id)) { editClient(client(id)); } } };
   for (const button of document.querySelectorAll("[data-client-access]")) button.addEventListener("click", () => globalThis.ccdxConnections.editClient(button.dataset.clientAccess));
 })();

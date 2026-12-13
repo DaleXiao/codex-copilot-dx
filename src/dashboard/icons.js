@@ -19,6 +19,19 @@
     svg.append(circle, shape);
     return svg;
   }
+  const providerShapes = {
+    github: "M9 19c-4 1.5-4-2.5-5.5-3M15 22v-4a3.5 3.5 0 0 0-.9-2.7c3-.3 6-1.4 6-6A4.6 4.6 0 0 0 19 6a4 4 0 0 0-.1-3.2S17.8 2.5 15 4a13 13 0 0 0-6 0C6.2 2.5 5.1 2.8 5.1 2.8A4 4 0 0 0 5 6a4.6 4.6 0 0 0-1.1 3.3c0 4.6 3 5.7 6 6A3.5 3.5 0 0 0 9 18v4",
+    m365: "M3 3h18v18H3zM12 3v18M3 12h18",
+    api: "M8 3v4m8-4v4M6 7h12v3a6 6 0 0 1-12 0zM12 16v5",
+  };
+  function provider(id) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    for (const [key, value] of Object.entries({ viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", class: "source-icon" })) svg.setAttribute(key, value);
+    const glyph = document.createElementNS(svg.namespaceURI, "path");
+    glyph.setAttribute("d", id === "github" || id === "m365" ? providerShapes[id] : providerShapes.api);
+    svg.append(glyph);
+    return svg;
+  }
   function set(target, key, kind = "unknown", values = {}) {
     const label = document.createElement("span"), wrapper = document.createElement("span");
     wrapper.className = `state-label state-${kind}`;
@@ -36,5 +49,5 @@
     cancelled: "cancelled",
   }));
   const kind = value => kinds.get(value) || "unknown";
-  globalThis.ccdxIcons = { icon, set, kind };
+  globalThis.ccdxIcons = { icon, provider, set, kind };
 })();

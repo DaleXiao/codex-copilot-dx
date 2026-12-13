@@ -221,10 +221,102 @@
         <div data-view="models" hidden>
   <section class="panel dashboard-section" id="connection-sources">
     <div class="panel-heading"><h2 data-i18n="source_accounts">Accounts &amp; APIs</h2><div class="section-actions"><button id="connection-import" type="button" data-i18n="import_source">Import</button><input id="connection-import-file" type="file" accept=".json,application/json" hidden><button id="connection-add" type="button" data-i18n="api_add">Add API</button></div></div>
-    <div id="model-providers" class="provider-tabs" role="tablist" aria-label="Model providers" data-i18n-label="model_providers"></div>
     <section id="connection-import-preview" class="panel" hidden></section>
-    <div id="connection-source-list"></div>
-    <details id="connection-disabled-sources" class="connection-disabled" hidden><summary data-i18n="api_disabled_sources">Disabled sources</summary><div id="connection-disabled-source-list"></div></details>
+    <div class="source-workbench">
+      <div class="source-directory" role="tablist" aria-orientation="vertical" aria-label="Model providers" data-i18n-label="model_providers">
+        <div role="group" aria-labelledby="source-enabled-label">
+          <p id="source-enabled-label" class="source-group-label" data-i18n="api_enabled_sources">Enabled sources</p>
+          <div id="model-providers" class="provider-tabs"></div>
+          <p id="source-enabled-empty" class="hint" data-i18n="api_no_enabled_sources" hidden>No enabled sources.</p>
+        </div>
+        <div id="connection-disabled-sources" role="group" aria-labelledby="source-disabled-label" hidden>
+          <p id="source-disabled-label" class="source-group-label" data-i18n="api_disabled_sources">Disabled sources</p>
+          <div id="connection-disabled-source-list" class="provider-tabs"></div>
+        </div>
+      </div>
+      <div id="source-account-panel" role="tabpanel" class="source-detail-panel">
+        <div id="connection-source-list"></div>
+        <p id="connection-note" class="hint" role="status" aria-live="polite"></p>
+        <div class="source-detail-tabs" role="tablist" aria-label="Source details" data-i18n-label="source_detail_tabs">
+          <button id="source-connection-tab" type="button" role="tab" aria-selected="true" aria-controls="source-connection-view" data-source-view="connection" data-i18n="source_connection">Account &amp; connection</button>
+          <button id="source-access-tab" type="button" role="tab" aria-selected="false" aria-controls="source-access-view" tabindex="-1" data-source-view="access" data-i18n="source_access_tab">App access</button>
+          <button id="source-models-tab" type="button" role="tab" aria-selected="false" aria-controls="source-models-view" tabindex="-1" data-source-view="models" data-i18n="model_catalog">Model list</button>
+        </div>
+        <div id="source-connection-view" class="source-detail-view" role="tabpanel" aria-labelledby="source-connection-tab">
+          <p id="source-status-note" class="hint" role="status"></p>
+          <p id="source-disabled-note" class="hint" hidden></p>
+          <div id="source-api-connection" class="source-detail-section" hidden></div>
+        <section class="source-detail-section" id="github-account">
+          <div class="panel-heading"><h2 class="sr-only" data-i18n="source_connection">Account &amp; connection</h2><span id="github-account-state"></span></div>
+          <p id="github-account-name" class="account-name">—</p><p id="github-account-hint" class="hint"></p>
+          <dl id="github-account-fields" class="account-summary"></dl>
+          <div class="section-actions"><button id="github-check" type="button" data-i18n="tools_check_connection">Check connection</button><button id="github-signin" type="button" data-i18n="tools_login">Sign in to GitHub</button><button id="github-force-reauth" type="button" data-i18n="tools_reauth">Sign in again</button></div>
+          <p class="hint" data-i18n="tools_no_inference">Checks access and models. No chat request is sent.</p>
+          <section id="github-login-flow" class="tool-flow" hidden aria-label="GitHub sign-in">
+            <h3 id="github-flow-state" data-i18n="tools_waiting">Waiting for GitHub</h3>
+            <p class="hint" data-i18n="tools_device_instructions">Open GitHub, enter this code, and authorize CCDX.</p>
+            <div class="device-code-row"><code id="github-user-code" class="device-code">—</code><button id="github-copy-code" class="icon-button" type="button" aria-label="Copy code" data-i18n-label="tools_copy_code" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1"/><path d="M16 8V4H4v12h4"/></svg></button></div>
+            <p id="github-copy-state" class="hint" role="status" aria-live="polite"></p>
+            <a id="github-authorize" class="tool-link section-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" data-i18n="tools_open_github">Authorize on GitHub</a>
+            <button id="github-cancel" type="button" data-i18n="cancel">Cancel</button>
+            <p class="hint" data-i18n="tools_keep_old_signin">Old sign-in is kept until verification succeeds.</p>
+          </section>
+          <p id="github-account-note" class="hint" role="status" aria-live="polite"></p>
+          <details class="tool-details"><summary data-i18n="tools_details">Check details</summary><dl class="failure-detail"><dt data-i18n="tools_storage">Saved sign-in</dt><dd id="github-store">—</dd><dt data-i18n="tools_error_code">Error code</dt><dd id="github-check-code">—</dd><dt>HTTP</dt><dd id="github-check-http">—</dd><dt data-i18n="tools_github_identity">GitHub identity</dt><dd id="github-identity-detail">—</dd><dt data-i18n="last_verified">Last checked</dt><dd id="github-checked-at">—</dd></dl></details>
+          <details class="tool-details"><summary data-i18n="tools_more_actions">More actions</summary><div class="section-actions"><button id="github-logout" type="button" data-i18n="tools_logout">Sign out of CCDX</button></div></details>
+        </section>
+        <section class="source-detail-section" id="m365-source-access" hidden aria-labelledby="source-access-heading">
+          <h2 class="sr-only" id="source-access-heading" data-i18n="source_connection">Account &amp; connection</h2>
+
+          <div id="m365-control-note" class="hint" role="status"></div>
+          <h3 data-i18n="company_account">Company account</h3>
+          <p id="m365-account-name" class="account-name">—</p>
+          <dl class="account-summary"><div><dt data-i18n="sign_in_status">Sign-in</dt><dd id="m365-signin-state">—</dd></div><div><dt data-i18n="model_catalog">Model list</dt><dd id="m365-catalog-state">—</dd></div><div><dt data-i18n="last_request">Last request</dt><dd id="m365-last-request">—</dd></div></dl>
+          <details class="tool-details"><summary data-i18n="account_details">Account details</summary><p id="m365-account-current" class="hint" role="status"></p></details>
+          <div class="section-actions"><button id="m365-accounts-refresh" type="button" data-i18n="check_accounts">Check accounts</button></div>
+          <div id="m365-account-form" hidden>
+            <div class="section-actions"><label><span data-i18n="choose_company_account">Choose a company account</span><select id="m365-account-choice"></select></label><button id="m365-account-apply" type="button" disabled data-i18n="use_this_account">Use this account</button></div>
+            <p class="hint" data-i18n="company_account_scope">Applies to Microsoft 365 in Codex and Claude. Start a new conversation after changing accounts.</p>
+          </div>
+          <p id="m365-account-note" class="hint" role="status" aria-live="polite"></p>
+
+        </section>
+        <details class="tool-details" id="account-authorization">
+          <summary data-i18n="source_access_details">SOURCE ACCESS DETAILS</summary>
+
+          <div class="table-wrap"><table class="column-table"><thead><tr><th data-width="balanced" data-i18n="source">Source</th><th data-i18n="account">ACCOUNT</th><th data-width="balanced" data-i18n="authorization">AUTHORIZATION</th><th data-width="balanced" data-i18n="service">SERVICE</th><th data-width="compact" data-i18n="last_verified">LAST VERIFIED</th><th data-width="compact" data-i18n="time_left">Time left</th></tr></thead><tbody id="provider-auth"></tbody></table></div>
+        </details>
+        </div>
+        <div id="source-access-view" class="source-detail-view" role="tabpanel" aria-labelledby="source-access-tab" hidden>
+        <section class="source-detail-section" id="source-app-access" hidden>
+          <div class="panel-heading"><h2 class="sr-only" id="source-app-access-heading" data-i18n="source_allowed_apps">Allowed apps</h2><span id="source-access-state" class="hint" role="status" aria-live="polite"></span></div>
+          <form id="source-access-form">
+            <div class="connection-checks" id="source-allowed-apps" role="group" aria-labelledby="source-app-access-heading"></div>
+            <p class="hint" data-i18n="source_apps_hint">Choose models on the app page after granting access.</p>
+            <p id="source-access-warning" class="hint" role="status" hidden></p>
+            <div class="section-actions"><button id="source-access-save" class="action-primary" type="submit" data-i18n="api_save" disabled>Save</button><button id="source-access-cancel" class="action-text" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button></div>
+            <p id="source-access-note" class="hint" role="status" aria-live="polite"></p>
+          </form>
+          <details class="tool-details" id="source-concurrency"><summary data-i18n="source_concurrency">Concurrency (Auto)</summary>
+            <form id="source-limit-form"><div class="connection-fields"><label><span data-i18n="source_concurrency_maximum">Maximum concurrency</span><input id="source-limit-maximum" type="number" min="1" max="128" step="1" inputmode="numeric" placeholder="Auto" data-i18n-placeholder="source_concurrency_auto"></label></div>
+              <p class="hint" data-i18n="source_concurrency_hint">Leave blank for Auto. A value only sets its ceiling.</p>
+              <div class="section-actions"><button id="source-limit-save" type="submit" data-i18n="api_save" disabled>Save</button></div><p id="source-limit-note" class="hint" role="status" aria-live="polite"></p>
+            </form>
+          </details>
+        </section>
+        </div>
+        <div id="source-models-view" class="source-detail-view" role="tabpanel" aria-labelledby="source-models-tab" hidden>
+          <p id="source-disabled-catalog" class="hint" data-i18n="source_enable_for_catalog" hidden>Enable this source to read its model list.</p>
+        <section class="source-detail-section model-catalog" id="upstream-models">
+          <div class="panel-heading"><span id="models-state" role="status" aria-live="polite" data-i18n="checking_live">Checking</span><button id="refresh-models" type="button" data-i18n="refresh">Refresh</button></div>
+          <p id="models-note" class="table-note" data-i18n="reading_provider_catalog">Loading model list…</p>
+          <details id="model-check-details" class="model-check-details" hidden><summary data-i18n="source_check_details">Check details</summary><dl id="model-check-fields" class="failure-detail"></dl></details>
+          <div class="table-wrap"><table class="column-table"><thead><tr><th scope="col" data-i18n="model">MODEL</th><th data-width="balanced" scope="col" data-i18n="catalog_supported_apps">Supported apps</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="live-models-body"><tr><td colspan="3" data-i18n="loading">Loading…</td></tr></tbody></table></div>
+          <p class="hint" data-i18n="catalog_listing_does_not_guarantee_inference_access">Inference access unverified.</p>
+        </section>
+        </div>
+      </div>
+    </div>
   </section>
   <section class="panel dashboard-section" id="connection-editor" hidden aria-labelledby="connection-editor-title">
     <div class="panel-heading"><h2 id="connection-editor-title" data-i18n="api_add">Add API</h2><button type="button" id="connection-cancel" data-i18n="cancel">Cancel</button></div>
@@ -250,77 +342,6 @@
     </form>
   </section>
   <section class="panel dashboard-section" id="connection-disable-editor" hidden aria-labelledby="connection-disable-title"><h2 id="connection-disable-title" data-i18n="api_disable_source">Disable source</h2><p class="hint" data-i18n="api_choose_replacements">Choose another source or pause each affected client.</p><form id="connection-disable-form"><div id="connection-replacements" class="connection-fields"></div><div class="section-actions"><button type="submit" data-i18n="api_confirm_disable">Disable</button><button type="button" id="connection-disable-cancel" data-i18n="cancel">Cancel</button></div></form></section>
-  <p id="connection-note" class="hint" role="status" aria-live="polite"></p>
-
-
-        <div id="source-account-panel" role="tabpanel">
-        <p id="source-status-note" class="hint" role="status"></p>
-        <section class="panel dashboard-section" id="github-account">
-          <div class="panel-heading"><h2 data-i18n="source_connection">Account &amp; connection</h2><span id="github-account-state"></span></div>
-          <p id="github-account-name" class="account-name">—</p><p id="github-account-hint" class="hint"></p>
-          <dl id="github-account-fields" class="account-summary"></dl>
-          <div class="section-actions"><button id="github-check" type="button" data-i18n="tools_check_connection">Check connection</button><button id="github-signin" type="button" data-i18n="tools_login">Sign in to GitHub</button><button id="github-force-reauth" type="button" data-i18n="tools_reauth">Sign in again</button></div>
-          <p class="hint" data-i18n="tools_no_inference">Checks access and models. No chat request is sent.</p>
-          <section id="github-login-flow" class="tool-flow" hidden aria-label="GitHub sign-in">
-            <h3 id="github-flow-state" data-i18n="tools_waiting">Waiting for GitHub</h3>
-            <p class="hint" data-i18n="tools_device_instructions">Open GitHub, enter this code, and authorize CCDX.</p>
-            <div class="device-code-row"><code id="github-user-code" class="device-code">—</code><button id="github-copy-code" class="icon-button" type="button" aria-label="Copy code" data-i18n-label="tools_copy_code" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1"/><path d="M16 8V4H4v12h4"/></svg></button></div>
-            <p id="github-copy-state" class="hint" role="status" aria-live="polite"></p>
-            <a id="github-authorize" class="tool-link section-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" data-i18n="tools_open_github">Authorize on GitHub</a>
-            <button id="github-cancel" type="button" data-i18n="cancel">Cancel</button>
-            <p class="hint" data-i18n="tools_keep_old_signin">Old sign-in is kept until verification succeeds.</p>
-          </section>
-          <p id="github-account-note" class="hint" role="status" aria-live="polite"></p>
-          <details class="tool-details"><summary data-i18n="tools_details">Check details</summary><dl class="failure-detail"><dt data-i18n="tools_storage">Saved sign-in</dt><dd id="github-store">—</dd><dt data-i18n="tools_error_code">Error code</dt><dd id="github-check-code">—</dd><dt>HTTP</dt><dd id="github-check-http">—</dd><dt data-i18n="tools_github_identity">GitHub identity</dt><dd id="github-identity-detail">—</dd><dt data-i18n="last_verified">Last checked</dt><dd id="github-checked-at">—</dd></dl></details>
-          <details class="tool-details"><summary data-i18n="tools_more_actions">More actions</summary><div class="section-actions"><button id="github-logout" type="button" data-i18n="tools_logout">Sign out of CCDX</button></div></details>
-        </section>
-        <section class="panel dashboard-section" id="m365-source-access" hidden aria-labelledby="source-access-heading">
-          <h2 id="source-access-heading" data-i18n="source_connection">Account &amp; connection</h2>
-
-          <div class="setting-row"><label for="m365-enabled" data-i18n="enable_service">Enable source</label><input id="m365-enabled" type="checkbox" role="switch" disabled><span id="m365-source-effect" class="hint" role="status"></span></div>
-          <div id="m365-control-note" class="hint" role="status"></div>
-          <h3 data-i18n="company_account">Company account</h3>
-          <p id="m365-account-name" class="account-name">—</p>
-          <dl class="account-summary"><div><dt data-i18n="sign_in_status">Sign-in</dt><dd id="m365-signin-state">—</dd></div><div><dt data-i18n="model_catalog">Model list</dt><dd id="m365-catalog-state">—</dd></div><div><dt data-i18n="last_request">Last request</dt><dd id="m365-last-request">—</dd></div></dl>
-          <details class="tool-details"><summary data-i18n="account_details">Account details</summary><p id="m365-account-current" class="hint" role="status"></p></details>
-          <div class="section-actions"><button id="m365-accounts-refresh" type="button" data-i18n="check_accounts">Check accounts</button></div>
-          <div id="m365-account-form" hidden>
-            <div class="section-actions"><label><span data-i18n="choose_company_account">Choose a company account</span><select id="m365-account-choice"></select></label><button id="m365-account-apply" type="button" disabled data-i18n="use_this_account">Use this account</button></div>
-            <p class="hint" data-i18n="company_account_scope">Applies to Microsoft 365 in Codex and Claude. Start a new conversation after changing accounts.</p>
-          </div>
-          <p id="m365-account-note" class="hint" role="status" aria-live="polite"></p>
-
-        </section>
-        <section class="panel dashboard-section" id="source-app-access" hidden>
-          <div class="panel-heading"><h2 id="source-app-access-heading" data-i18n="source_allowed_apps">Allowed apps</h2><span id="source-access-state" class="hint" role="status" aria-live="polite"></span></div>
-          <form id="source-access-form">
-            <div class="connection-checks" id="source-allowed-apps" role="group" aria-labelledby="source-app-access-heading"></div>
-            <p class="hint" data-i18n="source_apps_hint">Choose models on the app page after granting access.</p>
-            <p id="source-access-warning" class="hint" role="status" hidden></p>
-            <div class="section-actions"><button id="source-access-save" class="action-primary" type="submit" data-i18n="api_save" disabled>Save</button><button id="source-access-cancel" class="action-text" type="button" data-i18n="cap_discard_changes" disabled>Discard changes</button></div>
-            <p id="source-access-note" class="hint" role="status" aria-live="polite"></p>
-          </form>
-          <details class="tool-details" id="source-concurrency"><summary data-i18n="source_concurrency">Concurrency (Auto)</summary>
-            <form id="source-limit-form"><div class="connection-fields"><label><span data-i18n="source_concurrency_maximum">Maximum concurrency</span><input id="source-limit-maximum" type="number" min="1" max="128" step="1" inputmode="numeric" placeholder="Auto" data-i18n-placeholder="source_concurrency_auto"></label></div>
-              <p class="hint" data-i18n="source_concurrency_hint">Leave blank for Auto. A value only sets its ceiling.</p>
-              <div class="section-actions"><button id="source-limit-save" type="submit" data-i18n="api_save" disabled>Save</button></div><p id="source-limit-note" class="hint" role="status" aria-live="polite"></p>
-            </form>
-          </details>
-        </section>
-        <details class="panel dashboard-section model-catalog" id="upstream-models" open>
-          <summary class="panel-heading"><h2 data-i18n="model_catalog">MODEL LIST</h2><span id="models-state" role="status" aria-live="polite" data-i18n="checking_live">CHECKING</span></summary>
-          <div class="section-actions"><button id="refresh-models" type="button" data-i18n="refresh">Refresh</button></div>
-          <p id="models-note" class="table-note" data-i18n="reading_provider_catalog">Loading model list…</p>
-          <details id="model-check-details" class="model-check-details" hidden><summary data-i18n="source_check_details">Check details</summary><dl id="model-check-fields" class="failure-detail"></dl></details>
-          <div class="table-wrap"><table class="column-table"><thead><tr><th scope="col" data-i18n="model">MODEL</th><th data-width="balanced" scope="col" data-i18n="catalog_supported_apps">Supported apps</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="live-models-body"><tr><td colspan="3" data-i18n="loading">Loading…</td></tr></tbody></table></div>
-          <p class="hint" data-i18n="catalog_listing_does_not_guarantee_inference_access">Inference access unverified.</p>
-        </details>
-        <details class="panel dashboard-section" id="account-authorization">
-          <summary data-i18n="source_access_details">SOURCE ACCESS DETAILS</summary>
-
-          <div class="table-wrap"><table class="column-table"><thead><tr><th data-width="balanced" data-i18n="source">Source</th><th data-i18n="account">ACCOUNT</th><th data-width="balanced" data-i18n="authorization">AUTHORIZATION</th><th data-width="balanced" data-i18n="service">SERVICE</th><th data-width="compact" data-i18n="last_verified">LAST VERIFIED</th><th data-width="compact" data-i18n="time_left">Time left</th></tr></thead><tbody id="provider-auth"></tbody></table></div>
-        </details>
-        </div>
         </div>
         <div data-view="checks" hidden>
           <section class="panel dashboard-section">

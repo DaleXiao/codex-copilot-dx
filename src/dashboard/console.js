@@ -206,9 +206,6 @@
     el("settings-note").textContent = "";
     el("page-settings-note").textContent = "";
     const state = data.providers;
-    el("m365-enabled").checked = state?.m365?.enabled === true;
-    el("m365-enabled").disabled = settingsPending;
-    label(el("m365-source-effect"), state?.m365?.enabled ? "enabled" : "disabled");
     const account = state?.m365?.account;
     el("m365-account-name").textContent = account?.login || "—";
     const sourceState = state?.m365;
@@ -262,7 +259,7 @@
         el(id).title = error.message;
       }
     }
-    finally { settingsReadPending = null;settingsPending = false;applications?.render();el("m365-enabled").disabled = !settings;el("terminal-color-theme").disabled = !settings;el("apply-source").disabled = !sourceReady();syncReviewButton();syncAccountControls(); }
+    finally { settingsReadPending = null;settingsPending = false;applications?.render();el("terminal-color-theme").disabled = !settings;el("apply-source").disabled = !sourceReady();syncReviewButton();syncAccountControls(); }
   }
   async function change(body, button, { quiet = false } = {}) {
     if (settingsReadPending) await settingsReadPending.catch(() => {});
@@ -270,7 +267,7 @@
     settingsPending = true;
     applications?.render();
     syncAccountControls();
-    const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #m365-enabled, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #upstream-body-limit, #upstream-body-limit-save, #upstream-body-limit-default, #install-update')];
+    const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #upstream-body-limit, #upstream-body-limit-save, #upstream-body-limit-default, #install-update')];
     controls.forEach(input => { input.disabled = true; });
     const note = el(body.action === "application" ? "application-state" : body.key === "codex_auto_launch" ? "codex-auto-launch-note" : body.action === "codex_app" ? body.intent === "prediction" ? "prediction-open-note" : "image-action-note" : body.action === "prediction" ? body.operation === "open" ? "prediction-open-note" : "prediction-action-note" : body.action === "image" ? "effect-image_enabled" : body.action === "update" ? "manual-update-note" : body.action === "decoded_limit" ? "decoded-limit-note" : body.action === "inflight_body_limit" ? "inflight-body-limit-note" : body.action === "upstream_body_limit" ? "upstream-body-limit-note" : body.action === "nightly_update" ? "nightly-state" : body.key ? `effect-${body.key}` : body.action === "color_theme" ? "terminal-color-note"
       : body.action.startsWith("history_") ? "effect-history" : body.action === "prediction_fix" ? "prediction-note"
@@ -329,13 +326,6 @@
     if (window.confirm(globalThis.ccdxLanguage.format("clear_inactive_codex_conversation_data_older_continuation_ids_ma"))) void change({ action: "history_clean" }, el("clean-history"));
   });
 
-  el("m365-enabled").addEventListener("change", () => {
-    const operation = el("m365-enabled").checked ? "on" : "off";
-    if (operation === "off" && !window.confirm(globalThis.ccdxLanguage.format("confirm_disable_m365"))) {
-      el("m365-enabled").checked = settings?.providers?.m365?.enabled === true;return;
-    }
-    void change({ action: "provider", operation }, el("m365-enabled"));
-  });
   async function loadSourceModels() {
     const generation = ++sourceGeneration;
     const source = selectedSource(), needsModels = source?.selection.models_required;

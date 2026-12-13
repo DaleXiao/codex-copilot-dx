@@ -123,6 +123,10 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
           enabled: config.providers.m365,
           builtin: true,
           protocols: ["messages", "responses"],
+          ...(!compact && !config.providers.m365 ? {
+            local_profile_saved: legacy.hasM365SavedProfile(),
+            local_profile_busy: state.m365.active_requests > 0 || state.m365.claude.requests?.active > 0 || state.m365.account_change_in_flight === true,
+          } : {}),
         },
         ...config.apis.map(api => {
           const { secret_ref, ...publicApi } = api,

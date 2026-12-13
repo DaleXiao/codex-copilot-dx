@@ -15,7 +15,7 @@ import { readClientGatewayKeys } from "../src/client-gateway-keys.mjs";
 import { configureCodexApi } from "../src/codex-api-config.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
 import { apiTargetAllowed } from "../src/api-target.mjs";
-import { updateM365Settings } from "../src/m365-settings.mjs";
+import { m365Paths, updateM365Settings } from "../src/m365-settings.mjs";
 import { transportErrorDetails } from "../src/operation-error.mjs";
 import { claudeModelEntries } from "../src/claude-models.mjs";
 import { deploymentModelId } from "../src/model-capabilities.mjs";
@@ -426,6 +426,35 @@ test("removing an API requires disabled unbound state, removes its grants and cl
   assert.equal(result.providers.some(source => source.id === api), false);assert.ok(result.clients.every(client => !client.allowed.includes(api)));
   assert.equal(s.stored.values.size, 0);assert.equal(result.providers.find(source => source.id === "github").enabled, true);
 });
+test("removing Microsoft 365 clears only its saved profile after disabling", async t => {
+  const s = runtime(t), paths = m365Paths({ home: s.home });
+  fs.mkdirSync(paths.directory, { recursive: true });
+  const saved = [paths.account, paths.catalog, paths.gateway, paths.conversations];
+  for (const file of [...saved, paths.settings, paths.ownership]) fs.writeFileSync(file, "{}");
+  const request = revision => ({ operation: "remove_m365", id: "m365", impact_revision: revision });
+  const active = s.runtime.connections();
+  await assert.rejects(s.runtime.manageConnections(request(active.source_impacts.m365.revision)), { code: "ccdx_source_in_use" });
+
+  await s.runtime.manageConnections({ operation: "provider", id: "m365", enabled: false });
+  const paused = s.runtime.connections();
+  assert.equal(paused.providers.find(provider => provider.id === "m365").local_profile_saved, true);
+  await assert.rejects(s.runtime.manageConnections(request("previous-revision")), { code: "ccdx_connections_conflict" });
+  fs.rmSync(paths.conversations);
+  fs.mkdirSync(paths.conversations);
+  await assert.rejects(s.runtime.manageConnections(request(paused.source_impacts.m365.revision)), /unexpected file/);
+  assert.ok(saved.every(file => fs.existsSync(file)));
+  fs.rmdirSync(paths.conversations);
+  fs.writeFileSync(paths.conversations, "{}");
+
+  const removed = await s.runtime.manageConnections(request(paused.source_impacts.m365.revision));
+  assert.ok(saved.every(file => !fs.existsSync(file)));
+  assert.ok(fs.existsSync(paths.settings));
+  assert.ok(fs.existsSync(paths.ownership));
+  assert.equal(removed.providers.find(provider => provider.id === "m365").local_profile_saved, false);
+  assert.equal(removed.providers.find(provider => provider.id === "m365").enabled, false);
+  assert.equal(removed.providers.find(provider => provider.id === "github").enabled, true);
+});
+
 function invoke(handler, { url = "/v1/messages", headers = {}, body = { model: "any-message-model", messages: [{ role: "user", content: "synthetic" }], max_tokens: 4 } } = {}) {
   return new Promise((resolve, reject) => {
     const req = Readable.from([Buffer.from(JSON.stringify(body))]);Object.assign(req, { url, method: "POST", headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });

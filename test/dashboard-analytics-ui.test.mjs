@@ -52,7 +52,10 @@ class Node {
       return [...(matches ? [node] : []), ...node.querySelectorAll(selector)];
     });
   }
-  closest() { return null; }
+  closest(selector) {
+    for (let node = this; node; node = node.parent) if (selector === "[hidden]" && node.hidden) return node;
+    return null;
+  }
   querySelector() { return new Node("summary"); }
   scrollIntoView() {}
   focus() {}
@@ -93,6 +96,7 @@ function harness({ fetchFn, clipboard = async () => {}, reduced = false, languag
   logo.animate = (frames, options) => { const motion = { frames, options, cancelled: false, cancel() { this.cancelled = true; } };motions.push(motion); };
   logo.getAnimations = () => motions.filter(motion => !motion.cancelled);
   document.getElementById("analytics-metric").value = "requests";
+  document.getElementById("upstream-models").parent = document.getElementById("source-models-view");
   for (const id of ["client-features", "upstream-models", "model-usage", "recent-failures"]) document.getElementById(id).open = true;
   const records = [{ ts: "2026-10-01T00:00:00Z", model: "test", usage: { input_tokens: 100, cached_input_tokens: 80, output_tokens: 10, total_tokens: 110 } }];
   const collector = createUsageAnalytics({ now: Date.parse("2026-10-01T12:00:00Z") });
@@ -595,7 +599,7 @@ test("background, auto-off and collapsed groups do not poll; a visible stale pag
   h.hidden(true); h.advance(1800000 * 3);
   assert.equal(h.scheduled.size, 0);
   assert.equal(h.requests.length, initial);
-  h.nodes.get("upstream-models").open = false;
+  h.nodes.get("source-models-view").hidden = true;
   h.nodes.get("model-usage").open = false;
   h.hidden(false); await flush();
   assert.equal(h.requests.length, initial + 2);

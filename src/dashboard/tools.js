@@ -55,10 +55,9 @@
     if (list.classList.contains("account-summary")) { const pair = document.createElement("div");pair.append(term, detail);list.append(pair); }else list.append(term, detail);
   }
   function syncSource() {
-    const github = selectedProvider === "github";
-    el("github-account").hidden = !github;
-    el("m365-source-access").hidden = selectedProvider !== "m365";
-    el("source-account-panel").setAttribute("aria-labelledby", `model-provider-${selectedProvider}`);
+    const available = providerEnabled(selectedProvider);
+    el("github-account").hidden = !available || selectedProvider !== "github";
+    el("m365-source-access").hidden = !available || selectedProvider !== "m365";
   }
   function renderAccount(data) {
     account = data;

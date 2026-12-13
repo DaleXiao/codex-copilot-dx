@@ -1,3 +1,4 @@
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { httpError } from "./http-errors.mjs";
 import { cloneJson } from "./copilot-responses-policy.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
@@ -6,6 +7,9 @@ import { currentRequestContext } from "./request-context.mjs";
 
 const DEFAULT_MAX_BYTES = RUNTIME_DEFAULTS.responseHistoryMaxBytes;
 const DEFAULT_MAX_ENTRIES = RUNTIME_DEFAULTS.responseHistoryMaxEntries;
+const COMPRESS_MIN_BYTES = 1024;
+const COMPRESS_MAX_RATIO = 0.70;
+const COMPRESS_LEVEL = 1;
 
 function historyKey(id, namespace = currentRequestContext()?.historyNamespace) {
   if (typeof id === "string" && id.includes("\0")) throw httpError("Invalid previous_response_id", 400);
@@ -90,9 +94,13 @@ function jsonByteLength(value, seen = new Set()) {
 const histories = new Map();
 const childrenById = new Map();
 const treeLru = new Map();
+const hotTrees = new Set();
 const pinnedTrees = new Map();
 const evictedIds = new Set();
+let activeHotRoot = null;
 let totalBytes = 0;
+let totalStoredBytes = 0;
+let compressedEntriesCount = 0;
 let evictedEntriesTotal = 0;
 let lookupMisses = 0;
 let evictedLookupMisses = 0;
@@ -105,10 +113,78 @@ function rememberEvictedId(id) {
   while (evictedIds.size > 256) evictedIds.delete(evictedIds.values().next().value);
 }
 
-function touchTree(rootId) {
+function compressEntry(entry) {
+  if (entry.compressedPayload || entry.incompressible) return;
+  if (entry.bytes < COMPRESS_MIN_BYTES) return;
+  if (!Array.isArray(entry.inputItems) || !Array.isArray(entry.outputItems)) return;
+  const raw = Buffer.from(JSON.stringify([entry.inputItems, entry.outputItems]), "utf8");
+  if (raw.length < COMPRESS_MIN_BYTES) {
+    entry.incompressible = true;
+    return;
+  }
+  const compressed = deflateRawSync(raw, { level: COMPRESS_LEVEL });
+  if (compressed.length > Math.floor(raw.length * COMPRESS_MAX_RATIO)) {
+    entry.incompressible = true;
+    return;
+  }
+  totalStoredBytes += compressed.length - entry.storedBytes;
+  entry.compressedPayload = compressed;
+  entry.storedBytes = compressed.length;
+  entry.inputItems = null;
+  entry.outputItems = null;
+  compressedEntriesCount += 1;
+}
+
+function decodeEntryPayloads(entry) {
+  if (!entry.compressedPayload) {
+    return { inputItems: entry.inputItems, outputItems: entry.outputItems };
+  }
+  const [inputItems, outputItems] = JSON.parse(inflateRawSync(entry.compressedPayload).toString("utf8"));
+  return { inputItems, outputItems };
+}
+
+function hydrateEntry(entry) {
+  if (!entry.compressedPayload) return;
+  const { inputItems, outputItems } = decodeEntryPayloads(entry);
+  totalStoredBytes += entry.bytes - entry.storedBytes;
+  entry.inputItems = inputItems;
+  entry.outputItems = outputItems;
+  entry.compressedPayload = null;
+  entry.storedBytes = entry.bytes;
+  compressedEntriesCount -= 1;
+  hotTrees.add(entry.rootId);
+}
+
+function compressSubtree(rootId) {
+  const pending = [rootId];
+  const seen = new Set();
+  while (pending.length) {
+    const id = pending.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const entry = histories.get(id);
+    if (entry) compressEntry(entry);
+    const children = childrenById.get(id);
+    if (children) pending.push(...children);
+  }
+}
+
+function demoteColdTrees() {
+  for (const rootId of [...hotTrees]) {
+    if (rootId === activeHotRoot || treeIsPinned(rootId)) continue;
+    hotTrees.delete(rootId);
+    if (!histories.has(rootId)) continue;
+    compressSubtree(rootId);
+  }
+}
+
+function touchTree(rootId, { demote = true } = {}) {
   if (!rootId) return;
   treeLru.delete(rootId);
   treeLru.set(rootId, true);
+  activeHotRoot = rootId;
+  hotTrees.add(rootId);
+  if (demote) demoteColdTrees();
 }
 
 function pinTree(rootId) {
@@ -118,8 +194,12 @@ function pinTree(rootId) {
 
 function unpinTree(rootId) {
   const count = pinnedTrees.get(rootId) || 0;
-  if (count <= 1) pinnedTrees.delete(rootId);
-  else pinnedTrees.set(rootId, count - 1);
+  if (count <= 1) {
+    pinnedTrees.delete(rootId);
+    if (rootId && rootId !== activeHotRoot && hotTrees.has(rootId)) demoteColdTrees();
+  } else {
+    pinnedTrees.set(rootId, count - 1);
+  }
 }
 
 function treeIsPinned(rootId) {
@@ -163,6 +243,8 @@ function removeSubtree(rootId) {
     unlinkChild(entry.parentId, id);
     childrenById.delete(id);
     totalBytes -= entry.bytes;
+    totalStoredBytes -= entry.storedBytes;
+    if (entry.compressedPayload) compressedEntriesCount -= 1;
     histories.delete(id);
     rememberEvictedId(id);
     removedEntries += 1;
@@ -170,9 +252,17 @@ function removeSubtree(rootId) {
   evictedEntriesTotal += removedEntries;
   for (const affectedRoot of affectedRoots) {
     const entry = histories.get(affectedRoot);
-    if (!entry || entry.rootId !== affectedRoot) treeLru.delete(affectedRoot);
+    if (!entry || entry.rootId !== affectedRoot) {
+      treeLru.delete(affectedRoot);
+      hotTrees.delete(affectedRoot);
+      if (activeHotRoot === affectedRoot) activeHotRoot = null;
+    }
   }
-  if (!histories.has(rootId)) treeLru.delete(rootId);
+  if (!histories.has(rootId)) {
+    treeLru.delete(rootId);
+    hotTrees.delete(rootId);
+    if (activeHotRoot === rootId) activeHotRoot = null;
+  }
 }
 
 function assignSubtreeRoot(id, rootId) {
@@ -238,9 +328,13 @@ export function clearResponseHistory() {
   histories.clear();
   childrenById.clear();
   treeLru.clear();
+  hotTrees.clear();
   pinnedTrees.clear();
   evictedIds.clear();
+  activeHotRoot = null;
   totalBytes = 0;
+  totalStoredBytes = 0;
+  compressedEntriesCount = 0;
   evictedEntriesTotal = 0;
   lookupMisses = 0;
   evictedLookupMisses = 0;
@@ -280,7 +374,8 @@ export function responseHistoryStats() {
   }
   let largestTreeBytes = 0;
   for (const bytes of trees.values()) largestTreeBytes = Math.max(largestTreeBytes, bytes);
-  return { entries: histories.size, bytes: totalBytes, evicted: evictedIds.size,
+  return { entries: histories.size, bytes: totalBytes, stored_bytes: totalStoredBytes,
+    compressed_entries: compressedEntriesCount, evicted: evictedIds.size,
     evicted_entries_total: evictedEntriesTotal,
     lookup_misses: lookupMisses,
     evicted_lookup_misses: evictedLookupMisses,
@@ -342,6 +437,7 @@ export function acquireResponseHistorySnapshot(responseId, { assertActive, signa
       for (let index = 0; index < entries.length; index += 1) {
         if ((index & 63) === 0) assertSnapshotActive?.();
         const entry = entries[index];
+        hydrateEntry(entry);
         routeMetadata?.push({
           affinity: entry.routeAffinity || null,
           hasOpaque: entry.hasOpaque === true,
@@ -365,6 +461,7 @@ export function materializeResponseHistory(responseId, { assertActive, routeMeta
   for (let index = 0; index < chain.length; index += 1) {
     if ((index & 63) === 0) assertActive?.();
     const entry = chain[chain.length - index - 1];
+    hydrateEntry(entry);
     routeMetadata?.push({
       affinity: entry.routeAffinity || null,
       hasOpaque: entry.hasOpaque === true,
@@ -428,6 +525,9 @@ export function rememberResponseHistoryNode({
     hasOpaque: hasOpaque === true,
     routeAffinity: routeAffinity ? cloneJson(routeAffinity) : null,
     bytes,
+    storedBytes: bytes,
+    compressedPayload: null,
+    incompressible: false,
   };
   const oldRootId = existing?.rootId;
   const protectedRoots = new Set([rootId]);
@@ -445,6 +545,8 @@ export function rememberResponseHistoryNode({
   }
   if (existing) {
     totalBytes -= existing.bytes;
+    totalStoredBytes -= existing.storedBytes;
+    if (existing.compressedPayload) compressedEntriesCount -= 1;
     unlinkChild(existing.parentId, id);
   }
   histories.set(id, entry);
@@ -452,23 +554,43 @@ export function rememberResponseHistoryNode({
   if (oldRootId && oldRootId !== rootId) {
     assignSubtreeRoot(id, rootId);
     const oldRoot = histories.get(oldRootId);
-    if (!oldRoot || oldRoot.rootId !== oldRootId) treeLru.delete(oldRootId);
+    if (!oldRoot || oldRoot.rootId !== oldRootId) {
+      treeLru.delete(oldRootId);
+      hotTrees.delete(oldRootId);
+      if (activeHotRoot === oldRootId) activeHotRoot = null;
+    }
   }
   totalBytes += entry.bytes;
+  totalStoredBytes += entry.storedBytes;
   evictedIds.delete(id);
   touchTree(rootId);
   return true;
+}
+
+function exportEntry(entry) {
+  const { inputItems, outputItems } = decodeEntryPayloads(entry);
+  return {
+    parentId: entry.parentId,
+    rootId: entry.rootId,
+    inputItems,
+    outputItems,
+    hasOpaque: entry.hasOpaque,
+    routeAffinity: entry.routeAffinity,
+    bytes: entry.bytes,
+  };
 }
 
 // Private process handoff only: no HTTP route or plaintext persistence.
 export function exportResponseHistory() {
   if (pinnedTrees.size) throw new Error('Response history is busy');
   let bytes = totalBytes;
+  const entries = [];
   for (const [id, entry] of histories) {
     bytes += Buffer.byteLength(id) + Buffer.byteLength(entry.parentId || '') + Buffer.byteLength(entry.rootId) + 512;
     if (bytes > 64 * 1024 * 1024) throw new Error('state_too_large');
+    entries.push([id, exportEntry(entry)]);
   }
-  return { version: 1, bytes, entries: [...histories], roots: [...treeLru.keys()], evicted: [...evictedIds],
+  return { version: 1, bytes, entries, roots: [...treeLru.keys()], evicted: [...evictedIds],
     counters: { evictedEntriesTotal, lookupMisses, evictedLookupMisses } };
 }
 export function importResponseHistory(state) {
@@ -482,8 +604,20 @@ export function importResponseHistory(state) {
     if (!entry || !Array.isArray(entry.inputItems) || !(entry.outputItems === undefined || Array.isArray(entry.outputItems))
       || !(entry.parentId === null || idOK(entry.parentId)) || !idOK(entry.rootId) || typeof entry.hasOpaque !== 'boolean'
       || !(entry.routeAffinity === null || typeof entry.routeAffinity === 'object')) throw new Error('Invalid response-history handoff');
-    const owned = structuredClone(entry);
+    const owned = {
+      parentId: entry.parentId,
+      rootId: entry.rootId,
+      inputItems: structuredClone(entry.inputItems),
+      outputItems: entry.outputItems === undefined ? undefined : structuredClone(entry.outputItems),
+      hasOpaque: entry.hasOpaque,
+      routeAffinity: entry.routeAffinity === null ? null : structuredClone(entry.routeAffinity),
+      bytes: 0,
+      storedBytes: 0,
+      compressedPayload: null,
+      incompressible: false,
+    };
     owned.bytes = jsonByteLength(owned.routeAffinity ? [owned.inputItems, owned.outputItems, { routeAffinity: owned.routeAffinity, hasOpaque: owned.hasOpaque }] : [owned.inputItems, owned.outputItems]);
+    owned.storedBytes = owned.bytes;
     bytes += owned.bytes;if (bytes > maxBytes) throw new Error('Response-history handoff exceeds this version\'s limit');
     restored.set(id, owned);
   }
@@ -502,10 +636,13 @@ export function importResponseHistory(state) {
   if (state.roots.some(id => !idOK(id) || roots.get(id) !== id) || new Set(state.roots).size !== state.roots.length
     || state.evicted.some(id => !idOK(id) || restored.has(id))) throw new Error('Invalid response-history handoff');
   for (const [id, entry] of restored) { histories.set(id, entry);linkChild(entry.parentId, id); }
-  for (const id of state.roots) touchTree(id);
-  for (const [id, root] of roots) if (id === root && !treeLru.has(id)) touchTree(id);
-  for (const id of state.evicted) evictedIds.add(id);
   totalBytes = bytes;
+  totalStoredBytes = bytes;
+  compressedEntriesCount = 0;
+  for (const id of state.roots) touchTree(id, { demote: false });
+  for (const [id, root] of roots) if (id === root && !treeLru.has(id)) touchTree(id, { demote: false });
+  demoteColdTrees();
+  for (const id of state.evicted) evictedIds.add(id);
   const count = name => Number.isSafeInteger(state.counters?.[name]) && state.counters[name] >= 0 ? state.counters[name] : 0;
   evictedEntriesTotal = count('evictedEntriesTotal');lookupMisses = count('lookupMisses');evictedLookupMisses = count('evictedLookupMisses');
 }

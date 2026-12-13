@@ -1,10 +1,13 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   acquireResponseHistorySnapshot,
   clearResponseHistoryForTests,
   configureResponseHistoryForTests,
+  exportResponseHistory,
+  importResponseHistory,
   materializeResponseHistory,
   rememberResponseHistoryNode,
   responseHistoryStats,
@@ -257,4 +260,78 @@ test("prepareResponsesRequest consumes only the matching history snapshot", () =
     /does not match previous_response_id/,
   );
   snapshot.release();
+});
+
+test("cold response history trees compress on tree switch and rehydrate losslessly", () => {
+  const coldText = `function analyze(x) { return x.map(v => v.id); }\n`.repeat(120) + "\ud800\udfff😀";
+  const hotText = `const summary = "active conversation turn";\n`.repeat(120);
+  const coldInput = [{ type: "message", role: "user", content: [{ type: "input_text", text: coldText }] }];
+  const coldOutput = [{ type: "reasoning", id: "rs_cold", encrypted_content: "opaque:\ud800", summary: [] }];
+  const hotInput = [{ type: "message", role: "user", content: [{ type: "input_text", text: hotText }] }];
+
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_cold_root",
+    parentId: null,
+    inputItems: coldInput,
+    outputItems: coldOutput,
+    hasOpaque: true,
+    routeAffinity: { model: "gpt-6-astra" },
+  }), true);
+  const singleHot = responseHistoryStats();
+  assert.equal(singleHot.compressed_entries, 0);
+  assert.equal(singleHot.stored_bytes, singleHot.bytes);
+
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_hot_root",
+    parentId: null,
+    inputItems: hotInput,
+    outputItems: [],
+  }), true);
+  const afterSwitch = responseHistoryStats();
+  assert.equal(afterSwitch.entries, 2);
+  assert.equal(afterSwitch.compressed_entries, 1);
+  assert.ok(afterSwitch.stored_bytes < afterSwitch.bytes * 0.65);
+
+  const routeMetadata = [];
+  const restored = materializeResponseHistory("resp_cold_root", { routeMetadata });
+  assert.deepEqual(restored, [...coldInput, ...coldOutput]);
+  assert.deepEqual(routeMetadata, [{ affinity: { model: "gpt-6-astra" }, hasOpaque: true }]);
+  restored[0].content[0].text = "mutated";
+  assert.equal(materializeResponseHistory("resp_cold_root")[0].content[0].text, coldText);
+
+  const afterRehydrate = responseHistoryStats();
+  assert.equal(afterRehydrate.compressed_entries, 1);
+  assert.ok(afterRehydrate.stored_bytes < afterRehydrate.bytes * 0.65);
+
+  const handoff = structuredClone(exportResponseHistory());
+  assert.equal(handoff.version, 1);
+  clearResponseHistoryForTests();
+  importResponseHistory(handoff);
+  const afterImport = responseHistoryStats();
+  assert.equal(afterImport.entries, 2);
+  assert.equal(afterImport.compressed_entries, 1);
+  assert.ok(afterImport.stored_bytes < afterImport.bytes * 0.65);
+  assert.deepEqual(materializeResponseHistory("resp_hot_root"), hotInput);
+});
+
+test("pinned history trees stay hot until release and incompressible nodes skip compression", () => {
+  const compressible = [{ type: "message", role: "user", content: "repeat-segment-".repeat(200) }];
+  const incompressible = [{ type: "input_image", image_url: randomBytes(4096).toString("base64") }];
+
+  assert.equal(rememberResponseHistoryNode({ id: "resp_pinned", inputItems: compressible, outputItems: [] }), true);
+  const snapshot = acquireResponseHistorySnapshot("resp_pinned");
+  assert.equal(rememberResponseHistoryNode({ id: "resp_other", inputItems: compressible, outputItems: [] }), true);
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+
+  snapshot.release();
+  const afterRelease = responseHistoryStats();
+  assert.equal(afterRelease.compressed_entries, 1);
+  assert.ok(afterRelease.stored_bytes < afterRelease.bytes);
+
+  assert.equal(rememberResponseHistoryNode({ id: "resp_incomp", inputItems: incompressible, outputItems: [] }), true);
+  assert.equal(rememberResponseHistoryNode({ id: "resp_latest", inputItems: compressible, outputItems: [] }), true);
+  const stats = responseHistoryStats();
+  assert.equal(stats.entries, 4);
+  assert.equal(stats.compressed_entries, 2);
+  assert.deepEqual(materializeResponseHistory("resp_incomp"), incompressible);
 });

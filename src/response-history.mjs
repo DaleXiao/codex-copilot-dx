@@ -1,11 +1,22 @@
+import { deflateRaw, inflateRawSync } from "node:zlib";
 import { httpError } from "./http-errors.mjs";
 import { cloneJson } from "./copilot-responses-policy.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
-import { loadRuntimeConfig, parsePositiveInteger, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
+import { loadRuntimeConfig, MAX_TIMER_DELAY_MS, parsePositiveInteger, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 
 const DEFAULT_MAX_BYTES = RUNTIME_DEFAULTS.responseHistoryMaxBytes;
 const DEFAULT_MAX_ENTRIES = RUNTIME_DEFAULTS.responseHistoryMaxEntries;
+const DEFAULT_HOT_MAX_TREES = 4;
+const DEFAULT_HOT_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_COLD_IDLE_MS = 30_000;
+const DEFAULT_OVERFLOW_IDLE_MS = 1_000;
+const DEFAULT_BATCH_MAX_ENTRIES = 4;
+const DEFAULT_BATCH_MAX_BYTES = 512 * 1024;
+const DEFAULT_BATCH_INTERVAL_MS = 50;
+const COMPRESS_MIN_BYTES = 1024;
+const COMPRESS_MAX_RATIO = 0.70;
+const COMPRESS_LEVEL = 1;
 
 function historyKey(id, namespace = currentRequestContext()?.historyNamespace) {
   if (typeof id === "string" && id.includes("\0")) throw httpError("Invalid previous_response_id", 400);
@@ -90,25 +101,379 @@ function jsonByteLength(value, seen = new Set()) {
 const histories = new Map();
 const childrenById = new Map();
 const treeLru = new Map();
+const hotTrees = new Map();
+const treeLogicalBytes = new Map();
+const treeHotBytes = new Map();
+const treeHotEntries = new Map();
 const pinnedTrees = new Map();
 const evictedIds = new Set();
 let totalBytes = 0;
+let totalStoredBytes = 0;
+let totalHotBytes = 0;
+let compressedEntriesCount = 0;
 let evictedEntriesTotal = 0;
 let lookupMisses = 0;
 let evictedLookupMisses = 0;
 const HISTORY_RUNTIME_CONFIG = loadRuntimeConfig();
 let maxBytes = HISTORY_RUNTIME_CONFIG.responseHistoryMaxBytes;
 let maxEntries = HISTORY_RUNTIME_CONFIG.responseHistoryMaxEntries;
+let hotMaxTrees = DEFAULT_HOT_MAX_TREES;
+let hotMaxBytes = DEFAULT_HOT_MAX_BYTES;
+let coldIdleMs = DEFAULT_COLD_IDLE_MS;
+let overflowIdleMs = DEFAULT_OVERFLOW_IDLE_MS;
+let batchMaxEntries = DEFAULT_BATCH_MAX_ENTRIES;
+let batchMaxBytes = DEFAULT_BATCH_MAX_BYTES;
+let batchIntervalMs = DEFAULT_BATCH_INTERVAL_MS;
+let nowFn = () => Date.now();
+let sweepTimer = null;
+let sweepDueAt = Number.POSITIVE_INFINITY;
+let compressionInFlight = false;
+let inFlightBatchPromise = null;
+let compressionGeneration = 0;
+
+function nowMs() {
+  return nowFn();
+}
+
+function effectiveHotMaxBytes() {
+  return Math.min(hotMaxBytes, maxBytes);
+}
+
+function parseNonNegativeMs(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.min(Math.floor(parsed), MAX_TIMER_DELAY_MS) : fallback;
+}
 
 function rememberEvictedId(id) {
   evictedIds.add(id);
   while (evictedIds.size > 256) evictedIds.delete(evictedIds.values().next().value);
 }
 
-function touchTree(rootId) {
+function adjustTreeLogicalBytes(rootId, delta) {
+  if (!rootId || !delta) return;
+  const next = (treeLogicalBytes.get(rootId) || 0) + delta;
+  if (next <= 0) treeLogicalBytes.delete(rootId);
+  else treeLogicalBytes.set(rootId, next);
+}
+
+function isHotCompressible(entry) {
+  return Boolean(
+    entry
+    && !entry.compressedPayload
+    && !entry.incompressible
+    && entry.bytes >= COMPRESS_MIN_BYTES
+    && Array.isArray(entry.inputItems)
+    && Array.isArray(entry.outputItems),
+  );
+}
+
+function addHotEntryAccounting(entry, touchedAt = nowMs()) {
+  if (!isHotCompressible(entry)) return;
+  const { rootId, bytes } = entry;
+  treeHotEntries.set(rootId, (treeHotEntries.get(rootId) || 0) + 1);
+  treeHotBytes.set(rootId, (treeHotBytes.get(rootId) || 0) + bytes);
+  totalHotBytes += bytes;
+  if (!hotTrees.has(rootId)) hotTrees.set(rootId, touchedAt);
+}
+
+function removeHotEntryAccounting(entry) {
+  if (!isHotCompressible(entry)) return;
+  const { rootId, bytes } = entry;
+  const nextCount = (treeHotEntries.get(rootId) || 0) - 1;
+  const nextBytes = Math.max(0, (treeHotBytes.get(rootId) || 0) - bytes);
+  totalHotBytes = Math.max(0, totalHotBytes - bytes);
+  if (nextCount <= 0) {
+    treeHotEntries.delete(rootId);
+    treeHotBytes.delete(rootId);
+    hotTrees.delete(rootId);
+  } else {
+    treeHotEntries.set(rootId, nextCount);
+    treeHotBytes.set(rootId, nextBytes);
+  }
+}
+
+function cancelCompressionSweep() {
+  if (sweepTimer) {
+    clearTimeout(sweepTimer);
+    sweepTimer = null;
+  }
+  sweepDueAt = Number.POSITIVE_INFINITY;
+}
+
+function compactCompressedBuffer(compressed) {
+  if (!compressed || compressed.buffer.byteLength <= compressed.byteLength + 1024) return compressed;
+  const compact = Buffer.allocUnsafeSlow(compressed.byteLength);
+  compressed.copy(compact);
+  return compact;
+}
+
+function decodeEntryPayloads(entry) {
+  if (!entry.compressedPayload) {
+    return { inputItems: entry.inputItems, outputItems: entry.outputItems };
+  }
+  const [inputItems, outputItems] = JSON.parse(inflateRawSync(entry.compressedPayload).toString("utf8"));
+  return { inputItems, outputItems };
+}
+
+function hydrateEntry(entry, touchedAt = nowMs()) {
+  if (!entry.compressedPayload) return false;
+  const { inputItems, outputItems } = decodeEntryPayloads(entry);
+  totalStoredBytes += entry.bytes - entry.storedBytes;
+  entry.inputItems = inputItems;
+  entry.outputItems = outputItems;
+  entry.compressedPayload = null;
+  entry.storedBytes = entry.bytes;
+  compressedEntriesCount -= 1;
+  addHotEntryAccounting(entry, touchedAt);
+  return true;
+}
+
+function classifyHotTrees(now = nowMs()) {
+  const byteBudget = effectiveHotMaxBytes();
+  const ordered = [...hotTrees.entries()];
+  const hotKeep = new Set();
+  let keptTrees = 0;
+  let keptBytes = 0;
+
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    const [rootId, lastTouchedAt] = ordered[index];
+    if (!histories.has(rootId) || (treeHotEntries.get(rootId) || 0) <= 0) continue;
+    if ((now - lastTouchedAt) >= coldIdleMs) continue;
+    const bytes = treeLogicalBytes.get(rootId) || treeHotBytes.get(rootId) || 0;
+    const isNewest = keptTrees === 0;
+    const fitsBudget = keptTrees < hotMaxTrees && (keptBytes + bytes) <= byteBudget;
+    if (!isNewest && !fitsBudget) break;
+    hotKeep.add(rootId);
+    keptTrees += 1;
+    keptBytes += bytes;
+  }
+
+  const eligibleRoots = [];
+  let nextDueAt = Number.POSITIVE_INFINITY;
+  for (const [rootId, lastTouchedAt] of ordered) {
+    if (!histories.has(rootId) || (treeHotEntries.get(rootId) || 0) <= 0) continue;
+    if (treeIsPinned(rootId)) continue;
+    const dueAt = hotKeep.has(rootId)
+      ? lastTouchedAt + coldIdleMs
+      : Math.min(lastTouchedAt + coldIdleMs, lastTouchedAt + overflowIdleMs);
+    if (now >= dueAt) {
+      eligibleRoots.push(rootId);
+    } else if (dueAt < nextDueAt) {
+      nextDueAt = dueAt;
+    }
+  }
+  return { eligibleRoots, nextDueAt };
+}
+
+function hotSetOverflowsBudget() {
+  if (hotTrees.size > hotMaxTrees) return true;
+  const byteBudget = effectiveHotMaxBytes();
+  if (totalHotBytes > byteBudget) return true;
+  if (compressedEntriesCount === 0) return false;
+  let logicalHotBytes = 0;
+  for (const rootId of hotTrees.keys()) {
+    logicalHotBytes += treeLogicalBytes.get(rootId) || 0;
+    if (logicalHotBytes > byteBudget) return true;
+  }
+  return false;
+}
+
+function fastDesiredSweepDueAt() {
+  if (hotTrees.size === 0 || compressionInFlight) return Number.POSITIVE_INFINITY;
+  let oldestUnpinned = Number.POSITIVE_INFINITY;
+  let unpinnedCount = 0;
+  if (pinnedTrees.size === 0) {
+    oldestUnpinned = hotTrees.values().next().value;
+    unpinnedCount = hotTrees.size;
+  } else {
+    for (const [rootId, lastTouchedAt] of hotTrees) {
+      if (!treeIsPinned(rootId)) {
+        if (oldestUnpinned === Number.POSITIVE_INFINITY) oldestUnpinned = lastTouchedAt;
+        unpinnedCount += 1;
+        if (unpinnedCount >= 2) break;
+      }
+    }
+    if (unpinnedCount === 0) return Number.POSITIVE_INFINITY;
+  }
+  let dueAt = oldestUnpinned + coldIdleMs;
+  if (unpinnedCount > 1 && hotSetOverflowsBudget()) {
+    const overflowDue = oldestUnpinned + overflowIdleMs;
+    if (overflowDue < dueAt) dueAt = overflowDue;
+  }
+  return dueAt;
+}
+
+function armSweepTimer(dueAt, now = nowMs()) {
+  if (!Number.isFinite(dueAt)) return;
+  if (sweepTimer && sweepDueAt <= dueAt) return;
+  cancelCompressionSweep();
+  const delay = Math.max(0, Math.min(MAX_TIMER_DELAY_MS, Math.ceil(dueAt - now)));
+  sweepDueAt = now + delay;
+  sweepTimer = setTimeout(() => {
+    sweepTimer = null;
+    sweepDueAt = Number.POSITIVE_INFINITY;
+    void runCompressionBatch({ scheduleNext: true });
+  }, delay);
+  sweepTimer.unref?.();
+}
+
+function scheduleCompressionSweep(now = nowMs()) {
+  const dueAt = fastDesiredSweepDueAt();
+  if (Number.isFinite(dueAt)) armSweepTimer(dueAt, now);
+}
+
+function collectBatchCandidates(eligibleRoots) {
+  const candidates = [];
+  let batchBytes = 0;
+  for (const rootId of eligibleRoots) {
+    const pending = [rootId];
+    const seen = new Set();
+    while (pending.length) {
+      const id = pending.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const entry = histories.get(id);
+      if (entry && isHotCompressible(entry)) {
+        if (candidates.length > 0 && (candidates.length >= batchMaxEntries || batchBytes + entry.bytes > batchMaxBytes)) {
+          return candidates;
+        }
+        candidates.push({ id, entry });
+        batchBytes += entry.bytes;
+      }
+      const children = childrenById.get(id);
+      if (children) pending.push(...children);
+    }
+  }
+  return candidates;
+}
+
+function runCompressionBatch({ scheduleNext = true } = {}) {
+  if (compressionInFlight) return inFlightBatchPromise;
+  cancelCompressionSweep();
+  const startNow = nowMs();
+  const { eligibleRoots, nextDueAt } = classifyHotTrees(startNow);
+  if (eligibleRoots.length === 0) {
+    if (scheduleNext && Number.isFinite(nextDueAt)) armSweepTimer(nextDueAt, startNow);
+    return Promise.resolve({ processed: 0, compressed: 0, incompressible: 0, hasMore: false });
+  }
+
+  const candidates = collectBatchCandidates(eligibleRoots);
+  if (candidates.length === 0) {
+    for (const rootId of eligibleRoots) {
+      hotTrees.delete(rootId);
+      treeHotEntries.delete(rootId);
+      treeHotBytes.delete(rootId);
+    }
+    if (scheduleNext) {
+      const next = classifyHotTrees(nowMs());
+      if (Number.isFinite(next.nextDueAt)) armSweepTimer(next.nextDueAt);
+    }
+    return Promise.resolve({ processed: 0, compressed: 0, incompressible: 0, hasMore: false });
+  }
+
+  const generation = compressionGeneration;
+  compressionInFlight = true;
+  const summary = { processed: 0, compressed: 0, incompressible: 0, hasMore: false };
+
+  const promise = new Promise((resolve) => {
+    const finish = () => {
+      if (generation !== compressionGeneration) {
+        resolve({ ...summary, hasMore: false });
+        return;
+      }
+      compressionInFlight = false;
+      inFlightBatchPromise = null;
+      const doneNow = nowMs();
+      const next = classifyHotTrees(doneNow);
+      summary.hasMore = next.eligibleRoots.length > 0;
+      if (scheduleNext) {
+        if (summary.hasMore) armSweepTimer(doneNow + batchIntervalMs, doneNow);
+        else if (Number.isFinite(next.nextDueAt)) armSweepTimer(next.nextDueAt, doneNow);
+      }
+      resolve(summary);
+    };
+
+    const step = (index) => {
+      if (generation !== compressionGeneration) {
+        resolve({ ...summary, hasMore: false });
+        return;
+      }
+      while (index < candidates.length) {
+        const { id, entry } = candidates[index];
+        index += 1;
+        if (histories.get(id) !== entry || !isHotCompressible(entry) || treeIsPinned(entry.rootId)) continue;
+        let raw;
+        try {
+          raw = Buffer.from(JSON.stringify([entry.inputItems, entry.outputItems]), "utf8");
+        } catch {
+          removeHotEntryAccounting(entry);
+          entry.incompressible = true;
+          summary.processed += 1;
+          summary.incompressible += 1;
+          continue;
+        }
+        const rawLength = raw.length;
+        if (rawLength < COMPRESS_MIN_BYTES) {
+          removeHotEntryAccounting(entry);
+          entry.incompressible = true;
+          summary.processed += 1;
+          summary.incompressible += 1;
+          continue;
+        }
+        deflateRaw(raw, { level: COMPRESS_LEVEL }, (error, compressed) => {
+          if (generation !== compressionGeneration) {
+            resolve({ ...summary, hasMore: false });
+            return;
+          }
+          if (histories.get(id) === entry && isHotCompressible(entry) && !treeIsPinned(entry.rootId)) {
+            if (error || !compressed || compressed.length > Math.floor(rawLength * COMPRESS_MAX_RATIO)) {
+              removeHotEntryAccounting(entry);
+              entry.incompressible = true;
+              summary.processed += 1;
+              summary.incompressible += 1;
+            } else {
+              const { eligibleRoots: currentEligible } = classifyHotTrees(nowMs());
+              if (currentEligible.includes(entry.rootId)) {
+                const stored = compactCompressedBuffer(compressed);
+                removeHotEntryAccounting(entry);
+                totalStoredBytes += stored.length - entry.storedBytes;
+                entry.compressedPayload = stored;
+                entry.storedBytes = stored.length;
+                entry.inputItems = null;
+                entry.outputItems = null;
+                compressedEntriesCount += 1;
+                summary.processed += 1;
+                summary.compressed += 1;
+              }
+            }
+          }
+          step(index);
+        });
+        raw = null;
+        return;
+      }
+      finish();
+    };
+
+    step(0);
+  });
+
+  inFlightBatchPromise = promise;
+  return promise;
+}
+
+function touchTree(rootId, { touchedAt = null, schedule = true } = {}) {
   if (!rootId) return;
   treeLru.delete(rootId);
   treeLru.set(rootId, true);
+  if (hotTrees.has(rootId)) {
+    const ts = touchedAt ?? nowMs();
+    hotTrees.delete(rootId);
+    hotTrees.set(rootId, ts);
+    if (schedule) scheduleCompressionSweep(ts);
+  } else if (schedule) {
+    scheduleCompressionSweep(touchedAt ?? nowMs());
+  }
 }
 
 function pinTree(rootId) {
@@ -118,8 +483,12 @@ function pinTree(rootId) {
 
 function unpinTree(rootId) {
   const count = pinnedTrees.get(rootId) || 0;
-  if (count <= 1) pinnedTrees.delete(rootId);
-  else pinnedTrees.set(rootId, count - 1);
+  if (count <= 1) {
+    pinnedTrees.delete(rootId);
+    if (rootId && hotTrees.has(rootId)) scheduleCompressionSweep();
+  } else {
+    pinnedTrees.set(rootId, count - 1);
+  }
 }
 
 function treeIsPinned(rootId) {
@@ -160,9 +529,13 @@ function removeSubtree(rootId) {
     const entry = histories.get(id);
     if (!entry) continue;
     affectedRoots.add(entry.rootId);
+    removeHotEntryAccounting(entry);
+    adjustTreeLogicalBytes(entry.rootId, -entry.bytes);
     unlinkChild(entry.parentId, id);
     childrenById.delete(id);
     totalBytes -= entry.bytes;
+    totalStoredBytes -= entry.storedBytes;
+    if (entry.compressedPayload) compressedEntriesCount -= 1;
     histories.delete(id);
     rememberEvictedId(id);
     removedEntries += 1;
@@ -170,12 +543,25 @@ function removeSubtree(rootId) {
   evictedEntriesTotal += removedEntries;
   for (const affectedRoot of affectedRoots) {
     const entry = histories.get(affectedRoot);
-    if (!entry || entry.rootId !== affectedRoot) treeLru.delete(affectedRoot);
+    if (!entry || entry.rootId !== affectedRoot) {
+      treeLru.delete(affectedRoot);
+      hotTrees.delete(affectedRoot);
+      treeLogicalBytes.delete(affectedRoot);
+      treeHotBytes.delete(affectedRoot);
+      treeHotEntries.delete(affectedRoot);
+    }
   }
-  if (!histories.has(rootId)) treeLru.delete(rootId);
+  if (!histories.has(rootId)) {
+    treeLru.delete(rootId);
+    hotTrees.delete(rootId);
+    treeLogicalBytes.delete(rootId);
+    treeHotBytes.delete(rootId);
+    treeHotEntries.delete(rootId);
+  }
+  if (hotTrees.size === 0) cancelCompressionSweep();
 }
 
-function assignSubtreeRoot(id, rootId) {
+function assignSubtreeRoot(id, rootId, touchedAt = nowMs()) {
   const pending = [id];
   const seen = new Set();
   while (pending.length) {
@@ -183,7 +569,13 @@ function assignSubtreeRoot(id, rootId) {
     if (seen.has(currentId)) continue;
     seen.add(currentId);
     const entry = histories.get(currentId);
-    if (entry) entry.rootId = rootId;
+    if (entry && entry.rootId !== rootId) {
+      removeHotEntryAccounting(entry);
+      adjustTreeLogicalBytes(entry.rootId, -entry.bytes);
+      entry.rootId = rootId;
+      adjustTreeLogicalBytes(rootId, entry.bytes);
+      addHotEntryAccounting(entry, touchedAt);
+    }
     const children = childrenById.get(currentId);
     if (children) pending.push(...children);
   }
@@ -235,12 +627,23 @@ export function clearResponseHistory() {
     throw error;
   }
   const removed = { entries: histories.size, bytes: totalBytes };
+  cancelCompressionSweep();
+  compressionGeneration += 1;
+  compressionInFlight = false;
+  inFlightBatchPromise = null;
   histories.clear();
   childrenById.clear();
   treeLru.clear();
+  hotTrees.clear();
+  treeLogicalBytes.clear();
+  treeHotBytes.clear();
+  treeHotEntries.clear();
   pinnedTrees.clear();
   evictedIds.clear();
   totalBytes = 0;
+  totalStoredBytes = 0;
+  totalHotBytes = 0;
+  compressedEntriesCount = 0;
   evictedEntriesTotal = 0;
   lookupMisses = 0;
   evictedLookupMisses = 0;
@@ -251,6 +654,14 @@ export function clearResponseHistoryForTests() {
   clearResponseHistory();
   maxBytes = DEFAULT_MAX_BYTES;
   maxEntries = DEFAULT_MAX_ENTRIES;
+  hotMaxTrees = DEFAULT_HOT_MAX_TREES;
+  hotMaxBytes = DEFAULT_HOT_MAX_BYTES;
+  coldIdleMs = DEFAULT_COLD_IDLE_MS;
+  overflowIdleMs = DEFAULT_OVERFLOW_IDLE_MS;
+  batchMaxEntries = DEFAULT_BATCH_MAX_ENTRIES;
+  batchMaxBytes = DEFAULT_BATCH_MAX_BYTES;
+  batchIntervalMs = DEFAULT_BATCH_INTERVAL_MS;
+  nowFn = () => Date.now();
 }
 
 export function setResponseHistoryMaxBytes(nextMaxBytes) {
@@ -265,26 +676,70 @@ export function setResponseHistoryMaxBytes(nextMaxBytes) {
   }
   const previousMaxBytes = maxBytes;
   maxBytes = parsed;
+  scheduleCompressionSweep();
   return { previousMaxBytes, maxBytes };
 }
 
-export function configureResponseHistoryForTests({ maxBytes: nextMaxBytes, maxEntries: nextMaxEntries } = {}) {
+export function configureResponseHistoryForTests({
+  maxBytes: nextMaxBytes,
+  maxEntries: nextMaxEntries,
+  hotMaxTrees: nextHotMaxTrees,
+  hotMaxBytes: nextHotMaxBytes,
+  coldIdleMs: nextColdIdleMs,
+  overflowIdleMs: nextOverflowIdleMs,
+  batchMaxEntries: nextBatchMaxEntries,
+  batchMaxBytes: nextBatchMaxBytes,
+  batchIntervalMs: nextBatchIntervalMs,
+  now: nextNow,
+} = {}) {
   if (nextMaxBytes !== undefined) maxBytes = parsePositiveInteger(nextMaxBytes, DEFAULT_MAX_BYTES);
   if (nextMaxEntries !== undefined) maxEntries = parsePositiveInteger(nextMaxEntries, DEFAULT_MAX_ENTRIES);
+  if (nextHotMaxTrees !== undefined) hotMaxTrees = parsePositiveInteger(nextHotMaxTrees, DEFAULT_HOT_MAX_TREES);
+  if (nextHotMaxBytes !== undefined) hotMaxBytes = parsePositiveInteger(nextHotMaxBytes, DEFAULT_HOT_MAX_BYTES);
+  if (nextColdIdleMs !== undefined) coldIdleMs = parseNonNegativeMs(nextColdIdleMs, DEFAULT_COLD_IDLE_MS);
+  if (nextOverflowIdleMs !== undefined) overflowIdleMs = parseNonNegativeMs(nextOverflowIdleMs, DEFAULT_OVERFLOW_IDLE_MS);
+  if (nextBatchMaxEntries !== undefined) batchMaxEntries = parsePositiveInteger(nextBatchMaxEntries, DEFAULT_BATCH_MAX_ENTRIES);
+  if (nextBatchMaxBytes !== undefined) batchMaxBytes = parsePositiveInteger(nextBatchMaxBytes, DEFAULT_BATCH_MAX_BYTES);
+  if (nextBatchIntervalMs !== undefined) batchIntervalMs = parseNonNegativeMs(nextBatchIntervalMs, DEFAULT_BATCH_INTERVAL_MS);
+  if (typeof nextNow === "function") nowFn = nextNow;
+  scheduleCompressionSweep();
+}
+
+export function runResponseHistoryCompressionBatchForTests({ scheduleNext = true } = {}) {
+  return runCompressionBatch({ scheduleNext });
+}
+
+export async function flushResponseHistoryCompressionForTests() {
+  let batches = 0;
+  let processed = 0;
+  let compressed = 0;
+  let incompressible = 0;
+  for (;;) {
+    if (compressionInFlight && inFlightBatchPromise) await inFlightBatchPromise;
+    const step = await runCompressionBatch({ scheduleNext: false });
+    if (step.processed === 0 && !step.hasMore) break;
+    batches += 1;
+    processed += step.processed;
+    compressed += step.compressed;
+    incompressible += step.incompressible;
+    if (!step.hasMore || step.processed === 0) break;
+  }
+  scheduleCompressionSweep();
+  return { batches, processed, compressed, incompressible };
 }
 
 export function responseHistoryStats() {
-  const trees = new Map();
-  for (const entry of histories.values()) {
-    trees.set(entry.rootId, (trees.get(entry.rootId) || 0) + entry.bytes);
-  }
   let largestTreeBytes = 0;
-  for (const bytes of trees.values()) largestTreeBytes = Math.max(largestTreeBytes, bytes);
-  return { entries: histories.size, bytes: totalBytes, evicted: evictedIds.size,
+  for (const bytes of treeLogicalBytes.values()) largestTreeBytes = Math.max(largestTreeBytes, bytes);
+  return { entries: histories.size, bytes: totalBytes, stored_bytes: totalStoredBytes,
+    compressed_entries: compressedEntriesCount,
+    hot_trees: hotTrees.size,
+    hot_bytes: totalHotBytes,
+    evicted: evictedIds.size,
     evicted_entries_total: evictedEntriesTotal,
     lookup_misses: lookupMisses,
     evicted_lookup_misses: evictedLookupMisses,
-    tree_count: trees.size,
+    tree_count: treeLogicalBytes.size,
     largest_tree_bytes: largestTreeBytes,
     pinnedTrees: pinnedTrees.size, maxBytes, maxEntries };
 }
@@ -339,20 +794,28 @@ export function acquireResponseHistorySnapshot(responseId, { assertActive, signa
       assertSnapshotActive?.();
       if (released) throw new Error("Response history snapshot has been released");
       const items = [];
-      for (let index = 0; index < entries.length; index += 1) {
-        if ((index & 63) === 0) assertSnapshotActive?.();
-        const entry = entries[index];
-        routeMetadata?.push({
-          affinity: entry.routeAffinity || null,
-          hasOpaque: entry.hasOpaque === true,
-        });
-        items.push(...entry.inputItems, ...entry.outputItems);
+      const touchedAt = nowMs();
+      let hydrated = false;
+      try {
+        for (let index = 0; index < entries.length; index += 1) {
+          if ((index & 63) === 0) assertSnapshotActive?.();
+          const entry = entries[index];
+          if (entry.compressedPayload && hydrateEntry(entry, touchedAt)) hydrated = true;
+          routeMetadata?.push({
+            affinity: entry.routeAffinity || null,
+            hasOpaque: entry.hasOpaque === true,
+          });
+          items.push(...entry.inputItems, ...entry.outputItems);
+        }
+        assertSnapshotActive?.();
+        const materialized = cloneJson(items);
+        assertSnapshotActive?.();
+        touchTree(rootId, { touchedAt });
+        return materialized;
+      } catch (error) {
+        if (hydrated) scheduleCompressionSweep(touchedAt);
+        throw error;
       }
-      assertSnapshotActive?.();
-      const materialized = cloneJson(items);
-      assertSnapshotActive?.();
-      touchTree(rootId);
-      return materialized;
     },
     release,
   });
@@ -362,20 +825,28 @@ export function materializeResponseHistory(responseId, { assertActive, routeMeta
   assertActive?.();
   const { chain, rootId } = responseHistoryChain(responseId);
   const items = [];
-  for (let index = 0; index < chain.length; index += 1) {
-    if ((index & 63) === 0) assertActive?.();
-    const entry = chain[chain.length - index - 1];
-    routeMetadata?.push({
-      affinity: entry.routeAffinity || null,
-      hasOpaque: entry.hasOpaque === true,
-    });
-    items.push(...entry.inputItems, ...entry.outputItems);
+  const touchedAt = nowMs();
+  let hydrated = false;
+  try {
+    for (let index = 0; index < chain.length; index += 1) {
+      if ((index & 63) === 0) assertActive?.();
+      const entry = chain[chain.length - index - 1];
+      if (entry.compressedPayload && hydrateEntry(entry, touchedAt)) hydrated = true;
+      routeMetadata?.push({
+        affinity: entry.routeAffinity || null,
+        hasOpaque: entry.hasOpaque === true,
+      });
+      items.push(...entry.inputItems, ...entry.outputItems);
+    }
+    assertActive?.();
+    const materialized = cloneJson(items);
+    assertActive?.();
+    touchTree(rootId, { touchedAt });
+    return materialized;
+  } catch (error) {
+    if (hydrated) scheduleCompressionSweep(touchedAt);
+    throw error;
   }
-  assertActive?.();
-  const materialized = cloneJson(items);
-  assertActive?.();
-  touchTree(rootId);
-  return materialized;
 }
 
 export function rememberResponseHistoryNode({
@@ -428,6 +899,9 @@ export function rememberResponseHistoryNode({
     hasOpaque: hasOpaque === true,
     routeAffinity: routeAffinity ? cloneJson(routeAffinity) : null,
     bytes,
+    storedBytes: bytes,
+    compressedPayload: null,
+    incompressible: false,
   };
   const oldRootId = existing?.rootId;
   const protectedRoots = new Set([rootId]);
@@ -443,32 +917,61 @@ export function rememberResponseHistoryNode({
     }
     return false;
   }
+  const touchedAt = nowMs();
   if (existing) {
+    removeHotEntryAccounting(existing);
+    adjustTreeLogicalBytes(existing.rootId, -existing.bytes);
     totalBytes -= existing.bytes;
+    totalStoredBytes -= existing.storedBytes;
+    if (existing.compressedPayload) compressedEntriesCount -= 1;
     unlinkChild(existing.parentId, id);
   }
   histories.set(id, entry);
   linkChild(entry.parentId, id);
+  adjustTreeLogicalBytes(entry.rootId, entry.bytes);
+  addHotEntryAccounting(entry, touchedAt);
   if (oldRootId && oldRootId !== rootId) {
-    assignSubtreeRoot(id, rootId);
+    assignSubtreeRoot(id, rootId, touchedAt);
     const oldRoot = histories.get(oldRootId);
-    if (!oldRoot || oldRoot.rootId !== oldRootId) treeLru.delete(oldRootId);
+    if (!oldRoot || oldRoot.rootId !== oldRootId) {
+      treeLru.delete(oldRootId);
+      hotTrees.delete(oldRootId);
+      treeLogicalBytes.delete(oldRootId);
+      treeHotBytes.delete(oldRootId);
+      treeHotEntries.delete(oldRootId);
+    }
   }
   totalBytes += entry.bytes;
+  totalStoredBytes += entry.storedBytes;
   evictedIds.delete(id);
-  touchTree(rootId);
+  touchTree(rootId, { touchedAt });
   return true;
+}
+
+function exportEntry(entry) {
+  const { inputItems, outputItems } = decodeEntryPayloads(entry);
+  return {
+    parentId: entry.parentId,
+    rootId: entry.rootId,
+    inputItems,
+    outputItems,
+    hasOpaque: entry.hasOpaque,
+    routeAffinity: entry.routeAffinity,
+    bytes: entry.bytes,
+  };
 }
 
 // Private process handoff only: no HTTP route or plaintext persistence.
 export function exportResponseHistory() {
   if (pinnedTrees.size) throw new Error('Response history is busy');
   let bytes = totalBytes;
+  const entries = [];
   for (const [id, entry] of histories) {
     bytes += Buffer.byteLength(id) + Buffer.byteLength(entry.parentId || '') + Buffer.byteLength(entry.rootId) + 512;
     if (bytes > 64 * 1024 * 1024) throw new Error('state_too_large');
+    entries.push([id, exportEntry(entry)]);
   }
-  return { version: 1, bytes, entries: [...histories], roots: [...treeLru.keys()], evicted: [...evictedIds],
+  return { version: 1, bytes, entries, roots: [...treeLru.keys()], evicted: [...evictedIds],
     counters: { evictedEntriesTotal, lookupMisses, evictedLookupMisses } };
 }
 export function importResponseHistory(state) {
@@ -482,8 +985,20 @@ export function importResponseHistory(state) {
     if (!entry || !Array.isArray(entry.inputItems) || !(entry.outputItems === undefined || Array.isArray(entry.outputItems))
       || !(entry.parentId === null || idOK(entry.parentId)) || !idOK(entry.rootId) || typeof entry.hasOpaque !== 'boolean'
       || !(entry.routeAffinity === null || typeof entry.routeAffinity === 'object')) throw new Error('Invalid response-history handoff');
-    const owned = structuredClone(entry);
+    const owned = {
+      parentId: entry.parentId,
+      rootId: entry.rootId,
+      inputItems: structuredClone(entry.inputItems),
+      outputItems: entry.outputItems === undefined ? undefined : structuredClone(entry.outputItems),
+      hasOpaque: entry.hasOpaque,
+      routeAffinity: entry.routeAffinity === null ? null : structuredClone(entry.routeAffinity),
+      bytes: 0,
+      storedBytes: 0,
+      compressedPayload: null,
+      incompressible: false,
+    };
     owned.bytes = jsonByteLength(owned.routeAffinity ? [owned.inputItems, owned.outputItems, { routeAffinity: owned.routeAffinity, hasOpaque: owned.hasOpaque }] : [owned.inputItems, owned.outputItems]);
+    owned.storedBytes = owned.bytes;
     bytes += owned.bytes;if (bytes > maxBytes) throw new Error('Response-history handoff exceeds this version\'s limit');
     restored.set(id, owned);
   }
@@ -501,11 +1016,20 @@ export function importResponseHistory(state) {
   }
   if (state.roots.some(id => !idOK(id) || roots.get(id) !== id) || new Set(state.roots).size !== state.roots.length
     || state.evicted.some(id => !idOK(id) || restored.has(id))) throw new Error('Invalid response-history handoff');
-  for (const [id, entry] of restored) { histories.set(id, entry);linkChild(entry.parentId, id); }
-  for (const id of state.roots) touchTree(id);
-  for (const [id, root] of roots) if (id === root && !treeLru.has(id)) touchTree(id);
-  for (const id of state.evicted) evictedIds.add(id);
+  const importedAt = nowMs();
+  for (const [id, entry] of restored) {
+    histories.set(id, entry);
+    linkChild(entry.parentId, id);
+    adjustTreeLogicalBytes(entry.rootId, entry.bytes);
+    addHotEntryAccounting(entry, importedAt);
+  }
   totalBytes = bytes;
+  totalStoredBytes = bytes;
+  compressedEntriesCount = 0;
+  for (const id of state.roots) touchTree(id, { touchedAt: importedAt, schedule: false });
+  for (const [id, root] of roots) if (id === root && !treeLru.has(id)) touchTree(id, { touchedAt: importedAt, schedule: false });
+  scheduleCompressionSweep(importedAt);
+  for (const id of state.evicted) evictedIds.add(id);
   const count = name => Number.isSafeInteger(state.counters?.[name]) && state.counters[name] >= 0 ? state.counters[name] : 0;
   evictedEntriesTotal = count('evictedEntriesTotal');lookupMisses = count('lookupMisses');evictedLookupMisses = count('evictedLookupMisses');
 }

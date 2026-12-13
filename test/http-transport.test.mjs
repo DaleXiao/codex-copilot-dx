@@ -481,3 +481,23 @@ test("createRequestAbort refreshes identical timers in place and still aborts af
     abort.cleanup();
   }
 });
+
+test("readJsonBody: large preallocated identity bodies survive async growUpload backpressure", async () => {
+  const source = { input: `${"x".repeat(1024 * 1024)}你好` };
+  const encoded = Buffer.from(JSON.stringify(source));
+  const splitAt = encoded.indexOf(Buffer.from("你")) + 1;
+  for (const declaredBytes of [encoded.length, encoded.length - 1]) {
+    const req = Readable.from([encoded.subarray(0, splitAt), encoded.subarray(splitAt)]);
+    req.headers = { "content-length": String(declaredBytes) };
+    let growCalls = 0;
+    const admission = {
+      growUpload() {
+        growCalls += 1;
+        return new Promise((resolve) => setImmediate(resolve));
+      },
+      resize() {},
+    };
+    assert.deepEqual(await readJsonBody(req, { admission }), source);
+    assert.equal(growCalls, 2);
+  }
+});

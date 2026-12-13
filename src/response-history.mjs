@@ -15,6 +15,8 @@ const DEFAULT_BATCH_MAX_ENTRIES = 4;
 const DEFAULT_BATCH_MAX_BYTES = 512 * 1024;
 const DEFAULT_BATCH_INTERVAL_MS = 50;
 const COMPRESS_MIN_BYTES = 1024;
+// The JSON input is prepared synchronously before the worker-pool operation.
+const COMPRESS_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const COMPRESS_MAX_RATIO = 0.70;
 const COMPRESS_LEVEL = 1;
 
@@ -162,6 +164,7 @@ function isHotCompressible(entry) {
     && !entry.compressedPayload
     && !entry.incompressible
     && entry.bytes >= COMPRESS_MIN_BYTES
+    && entry.bytes <= COMPRESS_MAX_ENTRY_BYTES
     && Array.isArray(entry.inputItems)
     && Array.isArray(entry.outputItems),
   );
@@ -377,12 +380,13 @@ function runCompressionBatch({ scheduleNext = true } = {}) {
 
   const promise = new Promise((resolve) => {
     const finish = () => {
+      compressionInFlight = false;
+      inFlightBatchPromise = null;
       if (generation !== compressionGeneration) {
+        scheduleCompressionSweep();
         resolve({ ...summary, hasMore: false });
         return;
       }
-      compressionInFlight = false;
-      inFlightBatchPromise = null;
       const doneNow = nowMs();
       const next = classifyHotTrees(doneNow);
       summary.hasMore = next.eligibleRoots.length > 0;
@@ -395,7 +399,7 @@ function runCompressionBatch({ scheduleNext = true } = {}) {
 
     const step = (index) => {
       if (generation !== compressionGeneration) {
-        resolve({ ...summary, hasMore: false });
+        finish();
         return;
       }
       while (index < candidates.length) {
@@ -422,7 +426,7 @@ function runCompressionBatch({ scheduleNext = true } = {}) {
         }
         deflateRaw(raw, { level: COMPRESS_LEVEL }, (error, compressed) => {
           if (generation !== compressionGeneration) {
-            resolve({ ...summary, hasMore: false });
+            finish();
             return;
           }
           if (histories.get(id) === entry && isHotCompressible(entry) && !treeIsPinned(entry.rootId)) {
@@ -629,8 +633,6 @@ export function clearResponseHistory() {
   const removed = { entries: histories.size, bytes: totalBytes };
   cancelCompressionSweep();
   compressionGeneration += 1;
-  compressionInFlight = false;
-  inFlightBatchPromise = null;
   histories.clear();
   childrenById.clear();
   treeLru.clear();

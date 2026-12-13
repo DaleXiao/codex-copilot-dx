@@ -10,4 +10,6 @@
 - Decode common gzip and Zstandard request bodies in a single pass when their frame headers provide a usable size.
 - Reduce repeated work on live dashboard updates and prefetch sidebar pages on hover or focus.
 
+- Compress idle response history in background batches while keeping recently used conversations ready.
+
 Unverified: native Windows hardware.

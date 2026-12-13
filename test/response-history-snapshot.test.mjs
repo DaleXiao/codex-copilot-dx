@@ -534,3 +534,39 @@ test("background idle sweep timer compresses cold trees asynchronously without b
   assert.ok(stats.stored_bytes < stats.bytes * 0.25);
   assert.deepEqual(materializeResponseHistory("bg_a"), payload);
 });
+
+test("a large single entry does not add an unbounded serialization to an idle batch", async () => {
+  let now = 1_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const large = [{ type: "function_call_output", call_id: "large", output: "x".repeat(3 * 1024 * 1024) }];
+  const normal = [{ type: "function_call_output", call_id: "normal", output: "y".repeat(600 * 1024) }];
+  rememberResponseHistoryNode({ id: "large", inputItems: [], outputItems: large });
+  rememberResponseHistoryNode({ id: "normal", inputItems: [], outputItems: normal });
+  now += 40_000;
+  const result = await flushResponseHistoryCompressionForTests();
+  assert.equal(result.compressed, 1);
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+  assert.deepEqual(materializeResponseHistory("large"), large);
+  assert.deepEqual(materializeResponseHistory("normal"), normal);
+});
+
+test("clearing history invalidates an in-flight compression without opening a second lane", async () => {
+  let now = 1_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const old = [{ type: "function_call_output", call_id: "old", output: "old ".repeat(10_000) }];
+  const fresh = [{ type: "function_call_output", call_id: "fresh", output: "fresh ".repeat(10_000) }];
+  rememberResponseHistoryNode({ id: "old", inputItems: [], outputItems: old });
+  now += 40_000;
+  const beforeClear = runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  clearResponseHistoryForTests();
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  rememberResponseHistoryNode({ id: "fresh", inputItems: [], outputItems: fresh });
+  now += 40_000;
+  const afterClear = runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  assert.equal(afterClear, beforeClear, "the discarded worker still owns the lane until its callback");
+  await afterClear;
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+  assert.deepEqual(materializeResponseHistory("fresh"), fresh);
+});

@@ -447,3 +447,79 @@ test("forwardToChat preserves error statusCode and origin from upstream transpor
   assert.equal(failed.detail?.origin, "privacy");
   assert.match(failed.message, /privacy/i);
 });
+
+test("Chat-to-Responses stamps commentary/final_answer phase and echoes previous_response_id", async () => {
+  // 1) Streaming progress text followed by a named tool call -> commentary, omitted on output_item.added.
+  const commentaryEvents = [];
+  const commentaryWire = [
+    { choices: [{ delta: { content: "Listing src files." } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: "call_ls", type: "function", function: { name: "list_dir", arguments: "{\"path\":\"src\"}" } }] }, finish_reason: "tool_calls" }] },
+  ].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
+  await forwardToChat(
+    { model: "gpt-4o", messages: [], tools: [{ type: "function", function: { name: "list_dir" } }] },
+    async (event, data) => { commentaryEvents.push({ event, data }); },
+    () => {},
+    (status, message) => assert.fail(`unexpected error ${status}: ${message}`),
+    {
+      previousResponseId: "resp_prev_commentary",
+      chatCompletionsFn: async () => new Response(commentaryWire, { headers: { "Content-Type": "text/event-stream" } }),
+    },
+  );
+  const created = commentaryEvents.find(({ event }) => event === "response.created")?.data.response;
+  assert.equal(created.previous_response_id, "resp_prev_commentary");
+  const addedMessage = commentaryEvents.find(({ event, data }) => event === "response.output_item.added" && data.item?.type === "message")?.data.item;
+  assert.equal(addedMessage.phase, undefined);
+  const doneMessage = commentaryEvents.find(({ event, data }) => event === "response.output_item.done" && data.item?.type === "message")?.data.item;
+  assert.equal(doneMessage.phase, "commentary");
+  const completed = commentaryEvents.find(({ event }) => event === "response.completed")?.data.response;
+  assert.equal(completed.previous_response_id, "resp_prev_commentary");
+  assert.equal(completed.output[0].phase, "commentary");
+  assert.equal(completed.output[1].phase, undefined);
+
+  // 2) Streaming stop-finished answer without later tools -> final_answer; length truncation -> omitted.
+  for (const [finishReason, expectedPhase] of [["stop", "final_answer"], ["length", undefined]]) {
+    const events = [];
+    const wire = [
+      { choices: [{ delta: { content: "Answer text." } }] },
+      { choices: [{ delta: {}, finish_reason: finishReason }] },
+    ].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
+    await forwardToChat(
+      { model: "gpt-4o", messages: [] },
+      async (event, data) => { events.push({ event, data }); },
+      () => {},
+      (status, message) => assert.fail(`unexpected error ${status}: ${message}`),
+      { chatCompletionsFn: async () => new Response(wire, { headers: { "Content-Type": "text/event-stream" } }) },
+    );
+    const terminal = events.find(({ event }) => event === "response.completed" || event === "response.incomplete")?.data.response;
+    assert.equal(terminal.previous_response_id, null);
+    assert.equal(terminal.output[0].phase, expectedPhase);
+  }
+
+  // 3) Non-streaming chatToResponses mirrors commentary / final_answer / omitted phase and previous_response_id.
+  const unaryCommentary = chatToResponses({
+    model: "gpt-4o",
+    choices: [{
+      finish_reason: "tool_calls",
+      message: {
+        content: "Checking now.",
+        tool_calls: [{ id: "call_1", type: "function", function: { name: "check", arguments: "{}" } }],
+      },
+    }],
+  }, "gpt-4o", { previousResponseId: "resp_prev_unary" });
+  assert.equal(unaryCommentary.previous_response_id, "resp_prev_unary");
+  assert.equal(unaryCommentary.output[0].phase, "commentary");
+  assert.equal(unaryCommentary.output[1].phase, undefined);
+
+  const unaryFinal = chatToResponses({
+    model: "gpt-4o",
+    choices: [{ finish_reason: "stop", message: { content: "All set." } }],
+  }, "gpt-4o");
+  assert.equal(unaryFinal.previous_response_id, null);
+  assert.equal(unaryFinal.output[0].phase, "final_answer");
+
+  const unaryTruncated = chatToResponses({
+    model: "gpt-4o",
+    choices: [{ finish_reason: "length", message: { content: "Cut off" } }],
+  }, "gpt-4o");
+  assert.equal(unaryTruncated.output[0].phase, undefined);
+});

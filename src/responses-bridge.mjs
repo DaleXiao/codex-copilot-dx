@@ -373,7 +373,7 @@ export function invalidChatResponsesResponse(message) {
   return error;
 }
 
-export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {}) {
+export function chatToResponses(chatResp, model, { toolChoice, toolAdapter, previousResponseId = null } = {}) {
   const id = `resp_${uid()}`, choice = chatResp.choices?.[0], msg = choice?.message, output = [];
   const terminal = chatTerminal(choice?.finish_reason);
   const allowed = allowedToolNames(toolChoice);
@@ -382,11 +382,16 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
     return terminal.status === "completed" ? !allowed.has(name) : name && ![...allowed].some(candidate => candidate.startsWith(name));
   }) || terminal.status === "completed" && toolChoice.allowed_tools.mode === "required" && !msg?.tool_calls?.length)) throw disallowedUpstreamTool();
   const parts = messageParts(msg);
+  const hasNamedTool = Array.isArray(msg?.tool_calls)
+    && msg.tool_calls.some(call => typeof call?.function?.name === "string" && call.function.name.trim().length > 0);
   checkGeminiTerminal(model, chatResp.model, choice?.finish_reason, parts.some(part => !part.thought && part.text.trim()),
     msg?.tool_calls?.some(call => typeof call?.function?.name === "string" && call.function.name.length));
+  const messagePhase = hasNamedTool ? "commentary"
+    : choice?.finish_reason === "stop" ? "final_answer"
+    : undefined;
   for (const { text, thought } of parts) {
     output.push(thought ? { type: "reasoning", id: chatReasoningId(), summary: [{ type: "summary_text", text }] }
-      : { type: "message", id: `msg_${uid()}`, role: "assistant", status: terminal.status, content: [{ type: "output_text", text }] });
+      : { type: "message", id: `msg_${uid()}`, role: "assistant", status: terminal.status, ...(messagePhase ? { phase: messagePhase } : {}), content: [{ type: "output_text", text }] });
   }
   if (msg?.tool_calls != null && !Array.isArray(msg.tool_calls))
     throw invalidChatResponsesResponse("Upstream Chat returned invalid tool calls");
@@ -400,7 +405,7 @@ export function chatToResponses(chatResp, model, { toolChoice, toolAdapter } = {
       ? toolAdapter.outputItem({ id: tc.id, callId: tc.id, name, arguments: args }, terminal.status)
       : { type: "function_call", id: tc.id, call_id: tc.id, name, arguments: args, status: terminal.status });
   }
-  return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, output, usage: chatUsageForResponses(chatResp.usage) };
+  return { id, object: "response", created_at: Math.floor(Date.now() / 1000), ...terminal, model: chatResp.model || model, previous_response_id: previousResponseId ?? null, output, usage: chatUsageForResponses(chatResp.usage) };
 }
 
 function errorOriginOf(error) {
@@ -414,6 +419,7 @@ function createChatToResponsesStream({
   allowed,
   allowedRequired,
   toolAdapter,
+  previousResponseId = null,
 }) {
   const respId = `resp_${uid()}`;
   const createdAt = Math.floor(Date.now() / 1000);
@@ -539,11 +545,18 @@ function createChatToResponsesStream({
       output[outputIndex] = item;
     }
     if (messageItem) {
+      const hasNamedToolAfterMessage = [...toolCalls.values()].some(
+        tool => tool.outputIndex > messageItem.outputIndex && tool.name.trim().length > 0,
+      );
+      const phase = hasNamedToolAfterMessage ? "commentary"
+        : finishReason === "stop" ? "final_answer"
+        : undefined;
       const item = {
         type: "message",
         id: messageItem.id,
         role: "assistant",
         status: terminal.status,
+        ...(phase ? { phase } : {}),
         content: [{ type: "output_text", text: fullText }],
       };
       await emitEvent("response.output_text.done", { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, text: fullText });
@@ -580,6 +593,7 @@ function createChatToResponsesStream({
         created_at: createdAt,
         ...terminal,
         model: actualModel,
+        previous_response_id: previousResponseId ?? null,
         output: output.filter(Boolean),
         usage,
       },
@@ -593,7 +607,7 @@ function createChatToResponsesStream({
   return {
     get actualModel() { return actualModel; },
     emitCreated() {
-      return emitEvent("response.created", { response: { id: respId, object: "response", created_at: createdAt, status: "in_progress", model: actualModel, output: [] } });
+      return emitEvent("response.created", { response: { id: respId, object: "response", created_at: createdAt, status: "in_progress", model: actualModel, previous_response_id: previousResponseId ?? null, output: [] } });
     },
     emitTerminal,
     async handleEvent(parsed, abort, streamIdleTimeoutMs) {
@@ -647,6 +661,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     chatCompletionsFn: configuredChatCompletionsFn,
     onUpstreamResponse,
     onUpstreamStart,
+    previousResponseId,
     releaseRequest,
     signal,
     streamIdleTimeoutMs,
@@ -714,6 +729,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     allowed,
     allowedRequired,
     toolAdapter,
+    previousResponseId: previousResponseId ?? null,
   });
 
   try {

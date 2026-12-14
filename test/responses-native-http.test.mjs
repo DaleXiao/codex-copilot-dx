@@ -846,3 +846,82 @@ test("HTTP response history remains replayable when unrelated roots arrive durin
     clearResponseHistoryForTests();
   }
 });
+
+test("HTTP Responses echoes client previous_response_id and scrubs leaked upstream IDs across native and Chat routes", async () => {
+  clearResponseHistoryForTests();
+  try {
+    const rootContext = prepareResponsesRequest({ model: "gpt-5.6-sol", input: "first turn" });
+    rememberResponseHistory(rootContext, {
+      id: "resp_echo_root",
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "first reply" }] }],
+    });
+
+    // 1) Native unary echoes client previous_response_id even when stateless upstream returns null.
+    const nativeUnary = await invokeAdapter({
+      responsesFn: async () => Response.json({
+        id: "resp_echo_native_unary",
+        object: "response",
+        status: "completed",
+        previous_response_id: null,
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "second" }] }],
+      }),
+    }, {
+      body: { model: "gpt-5.6-sol", stream: false, previous_response_id: "resp_echo_root", input: "follow up" },
+    });
+    assert.equal(nativeUnary.status, 200);
+    assert.equal(JSON.parse(nativeUnary.text).previous_response_id, "resp_echo_root");
+
+    // 2) Native streaming echoes client previous_response_id on created + completed.
+    const nativeSse = [
+      { type: "response.created", sequence_number: 0, response: { id: "resp_echo_native_sse", status: "in_progress", previous_response_id: null, output: [] } },
+      { type: "response.completed", sequence_number: 1, response: { id: "resp_echo_native_sse", status: "completed", previous_response_id: "upstream_leaked_id", output: [] } },
+    ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    const nativeStream = await invokeAdapter({
+      responsesFn: async () => new Response(nativeSse, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+    }, {
+      body: { model: "gpt-5.6-sol", stream: true, previous_response_id: "resp_echo_root", input: "follow up stream" },
+    });
+    assert.equal(nativeStream.status, 200);
+    const nativeEvents = nativeStream.text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    assert.equal(nativeEvents[0].response.previous_response_id, "resp_echo_root");
+    assert.equal(nativeEvents[1].response.previous_response_id, "resp_echo_root");
+
+    // 3) When client omits previous_response_id, leaked upstream IDs are scrubbed to null.
+    const scrubbed = await invokeAdapter({
+      responsesFn: async () => Response.json({
+        id: "resp_scrubbed",
+        object: "response",
+        status: "completed",
+        previous_response_id: "upstream_stateful_leak",
+        output: [],
+      }),
+    }, {
+      body: { model: "gpt-5.6-sol", stream: false, input: "stateless" },
+    });
+    assert.equal(scrubbed.status, 200);
+    assert.equal(JSON.parse(scrubbed.text).previous_response_id, null);
+
+    // 4) Chat-routed unary and streaming Responses echo client previous_response_id and stamp message.phase.
+    const chatRoot = prepareResponsesRequest({ model: "gpt-4o", input: "chat first" });
+    rememberResponseHistory(chatRoot, {
+      id: "resp_chat_echo_root",
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "chat reply" }] }],
+    });
+    const chatUnary = await invokeAdapter({
+      chatCompletionsFn: async () => Response.json({
+        model: "gpt-4o",
+        choices: [{ finish_reason: "stop", message: { content: "final chat answer" } }],
+      }),
+    }, {
+      body: { model: "gpt-4o", stream: false, previous_response_id: "resp_chat_echo_root", input: "chat second" },
+    });
+    assert.equal(chatUnary.status, 200);
+    const chatUnaryJson = JSON.parse(chatUnary.text);
+    assert.equal(chatUnaryJson.previous_response_id, "resp_chat_echo_root");
+    assert.equal(chatUnaryJson.output[0].phase, "final_answer");
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});

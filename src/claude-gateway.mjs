@@ -242,7 +242,7 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
   }
   abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
   res.writeHead(upstream.status, { ...headers, "Cache-Control": "no-cache" });
-  let commitState = null, conversationCommitted = false;
+  let commitState = null, conversationCommitted = false, firstOutputRecorded = false;
   const commitOutput = async () => {
     if (commitState && !conversationCommitted && turn.conversation?.commit) {
       conversationCommitted = await turn.conversation.commit(commitState) === true;
@@ -266,7 +266,7 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
       if (!conversationCommitted) commitState = { tool: commitState?.tool === true || event.content_block?.type === "tool_use" };
     }
     if (event.type === "message_start") { turn.responseId = event.message?.id; turn.model = event.message?.model || turn.model; turn.usage = event.message?.usage || {}; }
-    if (event.type === "content_block_delta" && isMessagesOutputDelta(event.delta)) tracker?.firstOutput();
+    if (event.type === "content_block_delta" && isMessagesOutputDelta(event.delta)) { firstOutputRecorded = true; tracker?.firstOutput(); }
     if (event.type === "message_delta") {
       turn.usage = { ...turn.usage, ...Object.fromEntries(Object.entries(event.usage || {}).filter(([, value]) => value != null)) };
       turn.stopReason = event.delta?.stop_reason || turn.stopReason;
@@ -275,7 +275,9 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
   };
   const observer = toolGuard
     ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, toolGuard, restoreToolInput)
-    : createMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel);
+    : createMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, {
+      canSkipDelta: () => firstOutputRecorded && (conversationCommitted || !turn.conversation?.commit),
+    });
   const reader = sourceResponseReader(upstream);
   let handedOff = false, downstreamClosed = false;
   try {

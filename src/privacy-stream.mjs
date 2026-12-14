@@ -8,6 +8,9 @@ const REASONING_EVENT_PATTERN = /\.reasoning(?:_|\.)/;
 const EVENT_TYPE_PATTERN = /^[a-z0-9_.]{1,80}$/;
 const CHANNEL_INDEX_PATTERN = /^r:i:(\d+):c:/;
 const TRAILING_FRAME_END_PATTERN = /(?:\r\n|\r(?!\n)|(?<!\r)\n){2}$/;
+const FAST_RESP_TEXT_PREFIX = '{"type":"response.output_text.delta"';
+const FAST_RESP_REASONING_PREFIX = '{"type":"response.reasoning_';
+const FAST_MSG_DELTA_PREFIX = '{"type":"content_block_delta"';
 
 // Container/root states for jsonState (object states: 2..6, array states: 7..9).
 const ST_VALUE = 0;
@@ -311,6 +314,267 @@ function findSseFrameEnd(text, cursor, scanFrom) {
   return -1;
 }
 
+function skipJsonWs(str, pos, end) {
+  while (pos < end) {
+    const c = str.charCodeAt(pos);
+    if (c !== 32 && c !== 9) break;
+    pos++;
+  }
+  return pos;
+}
+
+function scanJsonString(str, pos, end, forbidBrace) {
+  if (pos >= end || str.charCodeAt(pos) !== 34 /* " */) return -1;
+  pos++;
+  while (pos < end) {
+    const c = str.charCodeAt(pos);
+    if (c === 34 /* " */) return pos + 1;
+    if (c === 92 /* \ */) {
+      pos++;
+      if (pos >= end) return -1;
+      const esc = str.charCodeAt(pos);
+      if (esc === 117 /* u */) {
+        if (forbidBrace || pos + 4 >= end) return -1;
+        for (let k = 1; k <= 4; k++) {
+          const h = str.charCodeAt(pos + k);
+          if (!((h >= 48 && h <= 57) || (h >= 65 && h <= 70) || (h >= 97 && h <= 102))) return -1;
+        }
+        pos += 5;
+        continue;
+      }
+      if (esc !== 34 && esc !== 92 && esc !== 47 && esc !== 98 && esc !== 102 && esc !== 110 && esc !== 114 && esc !== 116) return -1;
+      pos++;
+      continue;
+    }
+    if (c < 32 || (forbidBrace && c === 123 /* { */)) return -1;
+    pos++;
+  }
+  return -1;
+}
+
+function scanJsonNumber(str, pos, end) {
+  if (pos >= end) return -1;
+  if (str.charCodeAt(pos) === 45 /* - */) pos++;
+  if (pos >= end) return -1;
+  const first = str.charCodeAt(pos);
+  if (first === 48 /* 0 */) {
+    pos++;
+  } else if (first >= 49 && first <= 57) {
+    pos++;
+    while (pos < end) {
+      const c = str.charCodeAt(pos);
+      if (c < 48 || c > 57) break;
+      pos++;
+    }
+  } else {
+    return -1;
+  }
+  if (pos < end && str.charCodeAt(pos) === 46 /* . */) {
+    pos++;
+    const fracStart = pos;
+    while (pos < end) {
+      const c = str.charCodeAt(pos);
+      if (c < 48 || c > 57) break;
+      pos++;
+    }
+    if (pos === fracStart) return -1;
+  }
+  if (pos < end) {
+    const e = str.charCodeAt(pos);
+    if (e === 101 || e === 69) {
+      pos++;
+      if (pos < end) {
+        const s = str.charCodeAt(pos);
+        if (s === 43 || s === 45) pos++;
+      }
+      const expStart = pos;
+      while (pos < end) {
+        const c = str.charCodeAt(pos);
+        if (c < 48 || c > 57) break;
+        pos++;
+      }
+      if (pos === expStart) return -1;
+    }
+  }
+  return pos;
+}
+
+function scanJsonSimpleValue(str, pos, end) {
+  if (pos >= end) return -1;
+  const c = str.charCodeAt(pos);
+  if (c === 34) return scanJsonString(str, pos, end, false);
+  if (c === 45 || (c >= 48 && c <= 57)) return scanJsonNumber(str, pos, end);
+  if (c === 116 && str.startsWith("true", pos)) return pos + 4;
+  if (c === 102 && str.startsWith("false", pos)) return pos + 5;
+  if (c === 110 && str.startsWith("null", pos)) return pos + 4;
+  if (c === 91 /* [ */) {
+    const next = skipJsonWs(str, pos + 1, end);
+    if (next < end && str.charCodeAt(next) === 93 /* ] */) return next + 1;
+  }
+  return -1;
+}
+
+// Fast zero-allocation validator for ordinary text/reasoning SSE deltas when no
+// privacy channel is active. Returns:
+//   -2 : bail out to full JSON.parse path
+//   -1 : valid passthrough frame with no sequence_number
+//  >=0 : valid passthrough frame with non-negative integer sequence_number
+function scanFastPrivacyDelta(wire) {
+  const dataIdx = wire.indexOf("data:");
+  if (dataIdx < 0) return -2;
+  if (dataIdx > 0) {
+    const prev = wire.charCodeAt(dataIdx - 1);
+    if (prev !== 10 && prev !== 13) return -2;
+  }
+  const len = wire.length;
+  let lineEnd = wire.indexOf("\n", dataIdx + 5);
+  const crEnd = wire.indexOf("\r", dataIdx + 5);
+  if (crEnd !== -1 && (lineEnd === -1 || crEnd < lineEnd)) lineEnd = crEnd;
+  if (lineEnd === -1) lineEnd = len;
+  if (wire.indexOf("data:", lineEnd) !== -1) return -2;
+  let pos = dataIdx + 5;
+  if (pos < lineEnd && wire.charCodeAt(pos) === 32) pos++;
+
+  let mode = 0; // 1 = response.output_text.delta, 2 = response.reasoning_*, 3 = content_block_delta
+  if (wire.startsWith(FAST_RESP_TEXT_PREFIX, pos)) {
+    mode = 1;
+    pos += FAST_RESP_TEXT_PREFIX.length;
+  } else if (wire.startsWith(FAST_RESP_REASONING_PREFIX, pos)) {
+    mode = 2;
+    pos += FAST_RESP_REASONING_PREFIX.length;
+    let closed = false;
+    while (pos < lineEnd) {
+      const c = wire.charCodeAt(pos);
+      if (c === 34) { pos++; closed = true; break; }
+      if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 46)) return -2;
+      pos++;
+    }
+    if (!closed) return -2;
+  } else if (wire.startsWith(FAST_MSG_DELTA_PREFIX, pos)) {
+    mode = 3;
+    pos += FAST_MSG_DELTA_PREFIX.length;
+  } else {
+    return -2;
+  }
+
+  let seq = -1;
+  let seenDelta = false;
+  let seenMsgDeltaObj = false;
+  let msgDeltaKind = 0; // 1 = text_delta, 2 = thinking_delta|signature_delta
+  let seenMsgText = false;
+
+  for (;;) {
+    pos = skipJsonWs(wire, pos, lineEnd);
+    if (pos >= lineEnd) return -2;
+    const sep = wire.charCodeAt(pos);
+    if (sep === 125 /* } */) { pos++; break; }
+    if (sep !== 44 /* , */) return -2;
+    pos = skipJsonWs(wire, pos + 1, lineEnd);
+    if (pos >= lineEnd || wire.charCodeAt(pos) !== 34) return -2;
+    const keyStart = pos + 1;
+    let keyEnd = keyStart;
+    while (keyEnd < lineEnd) {
+      const c = wire.charCodeAt(keyEnd);
+      if (c === 34) break;
+      if (c < 32 || c === 92) return -2;
+      keyEnd++;
+    }
+    if (keyEnd >= lineEnd) return -2;
+    const keyLen = keyEnd - keyStart;
+    pos = skipJsonWs(wire, keyEnd + 1, lineEnd);
+    if (pos >= lineEnd || wire.charCodeAt(pos) !== 58 /* : */) return -2;
+    pos = skipJsonWs(wire, pos + 1, lineEnd);
+    if (pos >= lineEnd) return -2;
+
+    if (keyLen === 4 && wire.startsWith("type", keyStart)) return -2;
+
+    if (keyLen === 15 && wire.startsWith("sequence_number", keyStart)) {
+      const first = wire.charCodeAt(pos);
+      if (first < 48 || first > 57) return -2;
+      let val = first - 48;
+      let numPos = pos + 1;
+      if (first === 48) {
+        if (numPos < lineEnd) {
+          const next = wire.charCodeAt(numPos);
+          if (next >= 48 && next <= 57) return -2;
+        }
+      } else {
+        while (numPos < lineEnd) {
+          const c = wire.charCodeAt(numPos);
+          if (c < 48 || c > 57) break;
+          val = val * 10 + (c - 48);
+          if (val > Number.MAX_SAFE_INTEGER) return -2;
+          numPos++;
+        }
+      }
+      if (numPos < lineEnd) {
+        const tail = wire.charCodeAt(numPos);
+        if (tail === 46 || tail === 101 || tail === 69) return -2;
+      }
+      seq = val;
+      pos = numPos;
+    } else if (mode === 1 && keyLen === 5 && wire.startsWith("delta", keyStart)) {
+      pos = scanJsonString(wire, pos, lineEnd, true);
+      if (pos < 0) return -2;
+      seenDelta = true;
+    } else if (mode === 3 && keyLen === 5 && wire.startsWith("delta", keyStart)) {
+      if (seenMsgDeltaObj || wire.charCodeAt(pos) !== 123 /* { */) return -2;
+      seenMsgDeltaObj = true;
+      pos = skipJsonWs(wire, pos + 1, lineEnd);
+      let firstField = true;
+      for (;;) {
+        if (pos >= lineEnd) return -2;
+        const dc = wire.charCodeAt(pos);
+        if (dc === 125 /* } */) { pos++; break; }
+        if (!firstField) {
+          if (dc !== 44) return -2;
+          pos = skipJsonWs(wire, pos + 1, lineEnd);
+        }
+        firstField = false;
+        if (pos >= lineEnd || wire.charCodeAt(pos) !== 34) return -2;
+        const dkStart = pos + 1;
+        let dkEnd = dkStart;
+        while (dkEnd < lineEnd) {
+          const c = wire.charCodeAt(dkEnd);
+          if (c === 34) break;
+          if (c < 32 || c === 92) return -2;
+          dkEnd++;
+        }
+        if (dkEnd >= lineEnd) return -2;
+        const dkLen = dkEnd - dkStart;
+        pos = skipJsonWs(wire, dkEnd + 1, lineEnd);
+        if (pos >= lineEnd || wire.charCodeAt(pos) !== 58) return -2;
+        pos = skipJsonWs(wire, pos + 1, lineEnd);
+        if (pos >= lineEnd) return -2;
+        if (dkLen === 4 && wire.startsWith("type", dkStart)) {
+          if (msgDeltaKind !== 0) return -2;
+          if (wire.startsWith('"text_delta"', pos)) { msgDeltaKind = 1; pos += 12; }
+          else if (wire.startsWith('"thinking_delta"', pos)) { msgDeltaKind = 2; pos += 16; }
+          else if (wire.startsWith('"signature_delta"', pos)) { msgDeltaKind = 2; pos += 17; }
+          else return -2;
+        } else if (dkLen === 4 && wire.startsWith("text", dkStart)) {
+          pos = scanJsonString(wire, pos, lineEnd, msgDeltaKind !== 2);
+          if (pos < 0) return -2;
+          seenMsgText = true;
+        } else {
+          pos = scanJsonSimpleValue(wire, pos, lineEnd);
+          if (pos < 0) return -2;
+        }
+        pos = skipJsonWs(wire, pos, lineEnd);
+      }
+    } else {
+      pos = scanJsonSimpleValue(wire, pos, lineEnd);
+      if (pos < 0) return -2;
+    }
+  }
+
+  pos = skipJsonWs(wire, pos, lineEnd);
+  if (pos !== lineEnd) return -2;
+  if (mode === 1 && !seenDelta) return -2;
+  if (mode === 3 && !(msgDeltaKind === 2 || (msgDeltaKind === 1 && seenMsgText))) return -2;
+  return seq;
+}
+
 function parseWireSse(wire) {
   let data = null;
   let dataParts = null;
@@ -418,6 +682,13 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
     forget(id); return output;
   }
   function transform(wire) {
+    if (channels.size === 0 && maxChannels > 0) {
+      const fastSeq = scanFastPrivacyDelta(wire);
+      if (fastSeq !== -2) {
+        if (fastSeq === -1) return wire;
+        if (fastSeq > lastSequence) { lastSequence = fastSeq; return wire; }
+      }
+    }
     const { data, eventName } = parseWireSse(wire);
     if (!data || data === "[DONE]") return wire;
     let event;
@@ -430,7 +701,6 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
       ended = true; clear();
       return data.includes(START) ? emit(wire, session.restoreValue(event), true) : emit(wire, event);
     }
-    const id = eventType.startsWith("content_block_") ? "m:" + event.index : key(event);
     let target, field, kind, changed = false, before = "";
     if (eventType === "content_block_delta" && deltaType === "input_json_delta") { target = event.delta; field = "partial_json"; kind = "json"; }
     else if (eventType === "response.function_call_arguments.delta" || eventType === "response.mcp_call_arguments.delta") { target = event; field = "delta"; kind = "json"; }
@@ -441,8 +711,12 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
     if (target) {
       channelType = kind;
       if (typeof target[field] !== "string") throw fail("stream_invalid");
-      let channel = channels.get(id);
       const original = target[field];
+      if (kind === "text" && channels.size === 0 && maxChannels > 0 && eventType !== "response.output_item.added" && original.indexOf("{") === -1) {
+        return emit(wire, event, false);
+      }
+      const id = eventType.startsWith("content_block_") ? "m:" + event.index : key(event);
+      let channel = channels.get(id);
       if (kind === "text" && !channel && channels.size < maxChannels && original.indexOf("{") === -1) {
         return emit(wire, event, false);
       }
@@ -482,6 +756,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         bufferedBytes += channel.bytes; if (bufferedBytes > maxBufferedBytes) throw fail("stream_limit");
       } else if (kind === "text") forget(id);
     } else {
+      const id = eventType.startsWith("content_block_") ? "m:" + event.index : key(event);
       if (eventType === "response.function_call_arguments.done" || eventType === "response.mcp_call_arguments.done") before += release(id, event.arguments);
       else if (eventType === "response.output_item.done") {
         const base = baseKey(event);
@@ -513,6 +788,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         pendingBytes += chunk.length;
         if (pendingBytes > 8 * 1024 * 1024) throw fail("stream_limit");
         if (!decoded) return "";
+        let firstEnd = -1;
         if (pendingParts.length > 0) {
           if (findSseFrameEnd(pendingTail + decoded, 0, 0) < 0) {
             pendingParts.push(decoded);
@@ -540,7 +816,8 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
             return "";
           }
         } else {
-          if (findSseFrameEnd(decoded, 0, 0) < 0) {
+          firstEnd = findSseFrameEnd(decoded, 0, 0);
+          if (firstEnd < 0) {
             pending = decoded;
             pendingTail = decoded.length > 3 ? decoded.slice(-3) : decoded;
             return "";
@@ -550,12 +827,14 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         let output = "";
         let cursor = 0;
         for (;;) {
-          const end = findSseFrameEnd(pending, cursor, cursor);
+          const end = firstEnd >= 0 ? firstEnd : findSseFrameEnd(pending, cursor, cursor);
+          firstEnd = -1;
           if (end < 0) break;
-          const wire = pending.slice(cursor, end);
+          const wire = cursor === 0 && end === pending.length ? pending : pending.slice(cursor, end);
           cursor = end;
           pendingCursor = cursor;
-          output += transform(wire);
+          const part = transform(wire);
+          output = output ? output + part : part;
         }
         if (cursor > 0) {
           if (cursor === pending.length) { pending = ""; pendingTail = ""; pendingBytes = 0; }

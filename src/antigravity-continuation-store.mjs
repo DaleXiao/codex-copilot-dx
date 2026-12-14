@@ -261,11 +261,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     return accountLinks.all(account).map(row => openContextCompaction(row.body,
       { key, scope: linkScope(account, row.credential), maxBytes: 512 }));
   }
+  function shrinkMemory() {
+    try {
+      db.exec("PRAGMA shrink_memory;");
+    } catch { /* Best-effort SQLite page-cache reclamation. */ }
+  }
   function maintainStorage() {
     try {
       if (incrementalVacuum) db.exec("PRAGMA incremental_vacuum(64);");
       db.exec("PRAGMA wal_checkpoint(PASSIVE);");
     } catch { /* Best-effort post-commit reclamation; data is already durable. */ }
+    shrinkMemory();
   }
   function enforceCapacity(scope, onReclaimed) {
     if (storageBytesStmt.get().bytes <= maxBytes) return;
@@ -499,6 +505,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         });
         if (pruneDue) prunedAt = time;
         if (reclaimed) maintainStorage();
+        else if (pruneDue) shrinkMemory();
         return value;
       });
     },

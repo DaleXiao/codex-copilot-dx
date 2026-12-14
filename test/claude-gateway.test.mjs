@@ -639,3 +639,39 @@ test("Claude gateway ignores trailing malformed bytes after message_stop without
   assert.equal(g.server.snapshot().completed, 1);
   assert.equal(g.server.snapshot().failed, 0);
 });
+
+test("Messages observer fast-skips settled content_block_delta while preserving bytes, errors, escaped keys, and fatal UTF-8", () => {
+  const seen = [];
+  let settled = false;
+  const observer = createMessagesObserver(event => {
+    seen.push(event.type);
+    if (event.type === "content_block_delta") settled = true;
+  }, 8192, null, { canSkipDelta: () => settled });
+  const wire = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude-opus-5.5"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second 中文 😀"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"third"},"\\u0074ype":"error","error":{"type":"api_error"}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join("");
+  const out = [...observer.write(Buffer.from(wire)), ...observer.finish()];
+  assert.equal(Buffer.concat(out).toString("utf8"), wire);
+  // First delta + escaped-key override (parsed as "error") observed; second plain delta skipped.
+  assert.deepEqual(seen, ["message_start", "content_block_delta", "error", "message_delta", "message_stop"]);
+
+  // Malformed JSON matching content_block_delta prefix still throws even when settled.
+  const bad = createMessagesObserver(() => {}, 8192, null, { canSkipDelta: () => true });
+  assert.throws(
+    () => bad.write(Buffer.from('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"bad",}}\n\n')),
+    /Invalid Claude stream event/,
+  );
+
+  // Invalid UTF-8 split across chunks and truncated UTF-8 at EOF still fail fatally.
+  const utf8Split = createMessagesObserver(() => {});
+  utf8Split.write(Buffer.from([0xc3]));
+  assert.throws(() => utf8Split.write(Buffer.from([0x20])), TypeError);
+  const utf8Eof = createMessagesObserver(() => {});
+  utf8Eof.write(Buffer.from([0xe4, 0xb8]));
+  assert.throws(() => utf8Eof.finish(), TypeError);
+});

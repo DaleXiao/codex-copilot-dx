@@ -342,10 +342,11 @@ test("reasoning-included cache enforces bounded LRU and revocation semantics", (
   assert.equal(inferred["X-Reasoning-Included"], "true");
 });
 
-test("custom API Responses relay synthesizes X-Reasoning-Included across SSE and JSON turns without leaking to Copilot or errors", async (t) => {
+test("custom API Responses relay scopes X-Reasoning-Included inheritance strictly to verified continuations", async (t) => {
   const originalUsage = process.env.CCDX_DISABLE_USAGE;
   process.env.CCDX_DISABLE_USAGE = "1";
   t.after(() => { if (originalUsage === undefined) delete process.env.CCDX_DISABLE_USAGE; else process.env.CCDX_DISABLE_USAGE = originalUsage; });
+
   const customProvider = {
     id: "api_relay",
     client: { getCachedModelEndpoints: () => ["/v1/responses"] },
@@ -371,40 +372,87 @@ test("custom API Responses relay synthesizes X-Reasoning-Included across SSE and
     keepaliveIntervalMs: 5000,
   };
 
-  let turn = 0;
-  const handler = createResponsesHandler({
+  const makeHandler = (responsesFn) => createResponsesHandler({
     ...commonHandlerOptions,
     provider: customProvider,
+    reasoningIncludedCache: createReasoningIncludedCache(),
     modelRegistry: { models: { data: [{ id: "gpt-6.3-astra", supported_endpoints: ["/v1/responses"] }] } },
-    responsesFn: async (body) => {
+    responsesFn,
+  });
+
+  const postResponses = async (baseUrl, body, headers = {}) => {
+    const resp = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "hello", ...body }),
+    });
+    const text = await resp.text();
+    assert.equal(resp.status, 200, text);
+    return resp.headers.get("x-reasoning-included");
+  };
+
+  // 1) Reviewer repro: independent requests without session_id / previous_response_id NEVER inherit across requests.
+  {
+    let turn = 0;
+    const handler = makeHandler(async (body) => {
       turn += 1;
       if (turn === 1) {
-        // Turn 1 SSE: response.created carries reasoning.context = "all_turns" -> Turn 1 already gets header
         return sseResponse([
-          { type: "response.created", sequence_number: 0, response: { id: "resp_1", object: "response", status: "in_progress", model: body.model, reasoning: { context: "all_turns" }, output: [] } },
-          { type: "response.completed", sequence_number: 1, response: { id: "resp_1", object: "response", status: "completed", model: body.model, output: [] } },
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_anon_1", object: "response", status: "in_progress", model: body.model, reasoning: { context: "all_turns" }, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_anon_1", object: "response", status: "completed", model: body.model, output: [] } },
         ]);
       }
       if (turn === 2) {
-        // Turn 2 SSE: response.created omits reasoning -> remembered from Turn 1
         return sseResponse([
-          { type: "response.created", sequence_number: 0, response: { id: "resp_2", object: "response", status: "in_progress", model: body.model, output: [] } },
-          { type: "response.completed", sequence_number: 1, response: { id: "resp_2", object: "response", status: "completed", model: body.model, output: [] } },
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_anon_2", object: "response", status: "in_progress", model: body.model, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_anon_2", object: "response", status: "completed", model: body.model, output: [] } },
+        ]);
+      }
+      return new Response(JSON.stringify({ id: "resp_ri_anon_3", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await withServer(handler, async (baseUrl) => {
+      assert.equal(await postResponses(baseUrl, { stream: true }), "true", "Turn 1 current-turn SSE evidence");
+      assert.equal(await postResponses(baseUrl, { stream: true }), null, "Unrelated SSE request must NOT inherit");
+      assert.equal(await postResponses(baseUrl, { stream: false }), null, "Unrelated JSON request must NOT inherit");
+    });
+  }
+
+  // 2) Same-session SSE/JSON continuation, delayed response.completed enable, current_turn revocation, and failed turn guard.
+  {
+    let turn = 0;
+    const handler = makeHandler(async (body) => {
+      turn += 1;
+      if (turn === 1) {
+        return sseResponse([
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_sess_1", object: "response", status: "in_progress", model: body.model, reasoning: { context: "all_turns" }, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_sess_1", object: "response", status: "completed", model: body.model, output: [] } },
+        ]);
+      }
+      if (turn === 2) {
+        return sseResponse([
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_sess_2", object: "response", status: "in_progress", model: body.model, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_sess_2", object: "response", status: "completed", model: body.model, output: [] } },
         ]);
       }
       if (turn === 3) {
-        // Turn 3 SSE: response.created revokes with current_turn -> no header immediately, clears memory
-        return sseResponse([
-          { type: "response.created", sequence_number: 0, response: { id: "resp_3", object: "response", status: "in_progress", model: body.model, reasoning: { context: "current_turn" }, output: [] } },
-          { type: "response.completed", sequence_number: 1, response: { id: "resp_3", object: "response", status: "completed", model: body.model, output: [] } },
-        ]);
+        return new Response(JSON.stringify({ id: "resp_ri_sess_3", object: "response", status: "completed", model: body.model, output: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
       if (turn === 4) {
-        // Turn 4 SSE: response.created flushes headers without reasoning (memory was cleared by Turn 3),
-        // then a later chunk delivers response.completed with all_turns to re-enable Turn 5.
+        return sseResponse([
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_sess_4", object: "response", status: "in_progress", model: body.model, reasoning: { context: "current_turn" }, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_sess_4", object: "response", status: "completed", model: body.model, output: [] } },
+        ]);
+      }
+      if (turn === 5) {
         const chunks = [
-          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", sequence_number: 0, response: { id: "resp_4", object: "response", status: "in_progress", model: body.model, output: [] } })}\n\n`,
-          `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", sequence_number: 1, response: { id: "resp_4", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [] } })}\n\n`,
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", sequence_number: 0, response: { id: "resp_ri_sess_5", object: "response", status: "in_progress", model: body.model, output: [] } })}\n\n`,
+          `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", sequence_number: 1, response: { id: "resp_ri_sess_5", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [] } })}\n\n`,
         ];
         return new Response(new ReadableStream({
           async start(controller) {
@@ -415,59 +463,213 @@ test("custom API Responses relay synthesizes X-Reasoning-Included across SSE and
           },
         }), { status: 200, headers: { "content-type": "text/event-stream" } });
       }
-      if (turn === 5) {
-        // Turn 5 JSON: omits reasoning, remembered from Turn 4's response.completed
-        return new Response(JSON.stringify({ id: "resp_5", object: "response", status: "completed", model: body.model, output: [] }), {
+      if (turn === 6) {
+        return new Response(JSON.stringify({ id: "resp_ri_sess_6", object: "response", status: "completed", model: body.model, output: [] }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
-      // Turn 6 JSON: failed response -> must NEVER emit X-Reasoning-Included
-      return new Response(JSON.stringify({ id: "resp_6", object: "response", status: "failed", model: body.model, reasoning: { context: "all_turns" }, output: [] }), {
+      return new Response(JSON.stringify({ id: "resp_ri_sess_7", object: "response", status: "failed", model: body.model, reasoning: { context: "all_turns" }, output: [] }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
-    },
-  });
-
-  await withServer(handler, async (baseUrl) => {
-    const call = async (stream) => {
-      const resp = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "gpt-6.3-astra", stream, input: "hello" }),
-      });
-      await resp.text();
-      return resp.headers.get("x-reasoning-included");
-    };
-    assert.equal(await call(true), "true", "Turn 1 SSE response.created all_turns");
-    assert.equal(await call(true), "true", "Turn 2 SSE remembered across turns");
-    assert.equal(await call(true), null, "Turn 3 SSE revoked by current_turn");
-    assert.equal(await call(true), null, "Turn 4 SSE absent before completed re-enables");
-    assert.equal(await call(false), "true", "Turn 5 JSON remembered from Turn 4 completed");
-    assert.equal(await call(false), null, "Turn 6 JSON failed never emits header");
-  });
-
-  // GitHub Copilot Responses relay must NOT synthesize X-Reasoning-Included without explicit upstream header
-  const githubHandler = createResponsesHandler({
-    ...commonHandlerOptions,
-    provider: createGithubProvider(),
-    modelRegistry: { models: { data: [copilotEntry("gpt-6.3-astra")] } },
-    getCachedModelEndpointsFn: () => ["/responses"],
-    responsesFn: async (body) => new Response(JSON.stringify({
-      id: "resp_gh", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [],
-    }), { status: 200, headers: { "content-type": "application/json" } }),
-  });
-
-  await withServer(githubHandler, async (baseUrl) => {
-    const resp = await fetch(`${baseUrl}/v1/responses`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-6.3-astra", stream: false, input: "hello" }),
     });
-    await resp.text();
-    assert.equal(resp.headers.get("x-reasoning-included"), null);
-  });
+    await withServer(handler, async (baseUrl) => {
+      const hdr = { session_id: "sess-continuity-1" };
+      assert.equal(await postResponses(baseUrl, { stream: true }, hdr), "true", "Turn 1 SSE response.created all_turns");
+      assert.equal(await postResponses(baseUrl, { stream: true }, hdr), "true", "Turn 2 SSE inherited in same session");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), "true", "Turn 3 JSON inherited from SSE");
+      assert.equal(await postResponses(baseUrl, { stream: true }, hdr), null, "Turn 4 SSE revoked by current_turn");
+      assert.equal(await postResponses(baseUrl, { stream: true }, hdr), null, "Turn 5 SSE absent before completed re-enables");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), "true", "Turn 6 JSON inherited from Turn 5 completed");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), null, "Turn 7 JSON failed never emits header");
+    });
+  }
+
+  // 3) Verified previous_response_id continuation across SSE/JSON without session_id, including revocation and branch isolation.
+  {
+    let turn = 0;
+    const handler = makeHandler(async (body) => {
+      turn += 1;
+      if (turn === 1) {
+        const chunks = [
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", sequence_number: 0, response: { id: "resp_ri_chain_1", object: "response", status: "in_progress", model: body.model, output: [] } })}\n\n`,
+          `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", sequence_number: 1, response: { id: "resp_ri_chain_1", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [] } })}\n\n`,
+        ];
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(Buffer.from(chunks[0]));
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            controller.enqueue(Buffer.from(chunks[1]));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (turn === 2) {
+        return sseResponse([
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_chain_2", object: "response", status: "in_progress", model: body.model, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_chain_2", object: "response", status: "completed", model: body.model, output: [] } },
+        ]);
+      }
+      if (turn === 3) {
+        return new Response(JSON.stringify({ id: "resp_ri_chain_3", object: "response", status: "completed", model: body.model, output: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (turn === 4) {
+        return new Response(JSON.stringify({ id: "resp_ri_chain_unlinked", object: "response", status: "completed", model: body.model, output: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (turn === 5) {
+        return new Response(JSON.stringify({ id: "resp_ri_chain_4", object: "response", status: "completed", model: body.model, reasoning: { context: "current_turn" }, output: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (turn === 6) {
+        return sseResponse([
+          { type: "response.created", sequence_number: 0, response: { id: "resp_ri_chain_5", object: "response", status: "in_progress", model: body.model, output: [] } },
+          { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_chain_5", object: "response", status: "completed", model: body.model, output: [] } },
+        ]);
+      }
+      return new Response(JSON.stringify({ id: "resp_ri_chain_branch", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await withServer(handler, async (baseUrl) => {
+      assert.equal(await postResponses(baseUrl, { stream: true }), null, "Chain Turn 1 completed enables children");
+      assert.equal(await postResponses(baseUrl, { stream: true, previous_response_id: "resp_ri_chain_1" }), "true", "Chain Turn 2 SSE inherits from verified parent");
+      assert.equal(await postResponses(baseUrl, { stream: false, previous_response_id: "resp_ri_chain_2" }), "true", "Chain Turn 3 JSON inherits across propagated parent");
+      assert.equal(await postResponses(baseUrl, { stream: false }), null, "Unlinked request on same account+model does not inherit");
+      assert.equal(await postResponses(baseUrl, { stream: false, previous_response_id: "resp_ri_chain_3" }), null, "Chain Turn 4 current_turn revokes child");
+      assert.equal(await postResponses(baseUrl, { stream: true, previous_response_id: "resp_ri_chain_4" }), null, "Chain Turn 5 stays revoked after current_turn");
+      assert.equal(await postResponses(baseUrl, { stream: false, previous_response_id: "resp_ri_chain_2" }), "true", "Sibling branch from resp_ri_chain_2 remains intact");
+    });
+  }
+
+  // 4) Two independent sessions interleaved on the same account and model stay strictly isolated.
+  {
+    const script = [
+      (body) => sseResponse([
+        { type: "response.created", sequence_number: 0, response: { id: "resp_ri_a1", object: "response", status: "in_progress", model: body.model, reasoning: { context: "all_turns" }, output: [] } },
+        { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_a1", object: "response", status: "completed", model: body.model, output: [] } },
+      ]),
+      (body) => sseResponse([
+        { type: "response.created", sequence_number: 0, response: { id: "resp_ri_b1", object: "response", status: "in_progress", model: body.model, output: [] } },
+        { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_b1", object: "response", status: "completed", model: body.model, output: [] } },
+      ]),
+      (body) => new Response(JSON.stringify({ id: "resp_ri_a2", object: "response", status: "completed", model: body.model, output: [] }), { status: 200, headers: { "content-type": "application/json" } }),
+      (body) => new Response(JSON.stringify({ id: "resp_ri_b2", object: "response", status: "completed", model: body.model, output: [] }), { status: 200, headers: { "content-type": "application/json" } }),
+      (body) => new Response(JSON.stringify({ id: "resp_ri_b3", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [] }), { status: 200, headers: { "content-type": "application/json" } }),
+      (body) => sseResponse([
+        { type: "response.created", sequence_number: 0, response: { id: "resp_ri_a3", object: "response", status: "in_progress", model: body.model, reasoning: { context: "current_turn" }, output: [] } },
+        { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_a3", object: "response", status: "completed", model: body.model, output: [] } },
+      ]),
+      (body) => sseResponse([
+        { type: "response.created", sequence_number: 0, response: { id: "resp_ri_b4", object: "response", status: "in_progress", model: body.model, output: [] } },
+        { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_b4", object: "response", status: "completed", model: body.model, output: [] } },
+      ]),
+      (body) => new Response(JSON.stringify({ id: "resp_ri_a4", object: "response", status: "completed", model: body.model, output: [] }), { status: 200, headers: { "content-type": "application/json" } }),
+    ];
+    let index = 0;
+    const handler = makeHandler(async (body) => script[index++](body));
+    await withServer(handler, async (baseUrl) => {
+      const sessA = { session_id: "sess-interleave-A" };
+      const sessB = { session_id: "sess-interleave-B" };
+      assert.equal(await postResponses(baseUrl, { stream: true }, sessA), "true", "Session A Turn 1 all_turns");
+      assert.equal(await postResponses(baseUrl, { stream: true }, sessB), null, "Session B Turn 1 must not inherit from A");
+      assert.equal(await postResponses(baseUrl, { stream: false }, sessA), "true", "Session A Turn 2 inherits");
+      assert.equal(await postResponses(baseUrl, { stream: false }, sessB), null, "Session B Turn 2 remains isolated");
+      assert.equal(await postResponses(baseUrl, { stream: false }, sessB), "true", "Session B Turn 3 declares all_turns");
+      assert.equal(await postResponses(baseUrl, { stream: true }, sessA), null, "Session A Turn 3 current_turn revokes A");
+      assert.equal(await postResponses(baseUrl, { stream: true }, sessB), "true", "Session B Turn 4 unaffected by A revocation");
+      assert.equal(await postResponses(baseUrl, { stream: false }, sessA), null, "Session A Turn 4 stays revoked");
+    });
+  }
+
+  // 5) Explicit upstream X-Reasoning-Included headers take precedence and explicit false revokes inheritance.
+  {
+    const script = [
+      // Turn 1: explicit header "true" without body reasoning -> passes through on Turn 1 without fabricating cache
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_1", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json", "x-reasoning-included": "true" },
+      }),
+      // Turn 2: upstream intentionally omits header and body reasoning -> must stay null
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_2", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      // Turn 3: body declares all_turns -> enables inheritance
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_3", object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      // Turn 4: explicit header "false" overrides & revokes cached inheritance
+      (body) => sseResponse([
+        { type: "response.created", sequence_number: 0, response: { id: "resp_ri_hdr_4", object: "response", status: "in_progress", model: body.model, output: [] } },
+        { type: "response.completed", sequence_number: 1, response: { id: "resp_ri_hdr_4", object: "response", status: "completed", model: body.model, output: [] } },
+      ], { "x-reasoning-included": "false" }),
+      // Turn 5: omits header & reasoning -> stays null because Turn 4 revoked
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_5", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      // Turn 6: explicit header "true" wins even when body says current_turn, while body revokes future turns
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_6", object: "response", status: "completed", model: body.model, reasoning: { context: "current_turn" }, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json", "x-reasoning-included": "true" },
+      }),
+      // Turn 7: omits header & reasoning -> null because Turn 6 body declared current_turn
+      (body) => new Response(JSON.stringify({ id: "resp_ri_hdr_7", object: "response", status: "completed", model: body.model, output: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ];
+    let index = 0;
+    const handler = makeHandler(async (body) => script[index++](body));
+    await withServer(handler, async (baseUrl) => {
+      const hdr = { session_id: "sess-explicit-headers" };
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), "true", "Explicit upstream true header passes through");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), null, "Explicit header alone does not synthesize future turns");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), "true", "Body all_turns enables session inheritance");
+      assert.equal(await postResponses(baseUrl, { stream: true }, hdr), null, "Explicit upstream false header suppresses and revokes");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), null, "Revocation from explicit false persists");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), "true", "Explicit upstream true wins on current turn");
+      assert.equal(await postResponses(baseUrl, { stream: false }, hdr), null, "Body current_turn keeps next turn uninherited");
+    });
+  }
+
+  // 6) GitHub Copilot Responses relay passes through explicit header and NEVER synthesizes from body reasoning.context.
+  {
+    let turn = 0;
+    const githubHandler = createResponsesHandler({
+      ...commonHandlerOptions,
+      provider: createGithubProvider(),
+      modelRegistry: { models: { data: [copilotEntry("gpt-6.3-astra")] } },
+      getCachedModelEndpointsFn: () => ["/responses"],
+      responsesFn: async (body) => {
+        turn += 1;
+        return new Response(JSON.stringify({
+          id: `resp_ri_gh_${turn}`, object: "response", status: "completed", model: body.model, reasoning: { context: "all_turns" }, output: [],
+        }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            ...(turn === 2 ? { "x-reasoning-included": "true" } : {}),
+          },
+        });
+      },
+    });
+    await withServer(githubHandler, async (baseUrl) => {
+      assert.equal(await postResponses(baseUrl, { stream: false }, { session_id: "sess-gh" }), null);
+      assert.equal(await postResponses(baseUrl, { stream: false }, { session_id: "sess-gh" }), "true");
+    });
+  }
 });
 
 test("HTTP Responses bridges input_audio only for custom Chat models declaring audio modality", async (t) => {

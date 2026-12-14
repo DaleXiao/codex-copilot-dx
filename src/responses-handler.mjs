@@ -23,6 +23,7 @@ import { prepareResponsesChatPayload } from "./responses-chat-payload.mjs";
 import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { proxyCopilotResponses } from "./responses-proxy.mjs";
+import { resolveReasoningIncludedScope } from "./reasoning-included.mjs";
 import { acquireResponseHistorySnapshot } from "./response-history.mjs";
 import {
   dropMaterializedResponseHistory,
@@ -535,7 +536,8 @@ export function createResponsesHandler(options) {
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
           importCompactionMappings: compactionContext?.importMappings, reserveHistory: releaseRequest.reserveResponseHistory,
           streamIdleTimeoutMs, keepaliveIntervalMs,
-          reasoningIncludedKey: provider.id?.startsWith("api_") ? `${routePlan.profile}\0${upstreamModel}` : null,
+          reasoningIncluded: resolveReasoningIncludedScope(provider, routePlan, upstreamModel, req.headers, prepared.body),
+          ...(options.reasoningIncludedCache ? { reasoningIncludedCache: options.reasoningIncludedCache } : {}),
           ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
         });
         if (result?.successful) imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));

@@ -80,7 +80,7 @@ Use `ccdx help` or `ccdx <command> --help` for options. The CLI uses English; th
 
 - [Antigravity Copilot continuation](docs/REFERENCE.md#antigravity-in-gemini-app) uses the same local tool receipts for a verified conversation across Google sign-in and CCDX gateway access.
 - [Input suggestions](docs/REFERENCE.md#optional-native-predictions) and [native image tools](docs/REFERENCE.md#native-image-generation) have their own checks on the Codex page.
-- [Local masking](docs/REFERENCE.md#local-masking) runs on this computer and is off by default.
+- [Local masking](docs/REFERENCE.md#local-masking) runs on this computer and is off by default. Inline image redaction has a separate opt-in on Apple Silicon and Windows.
 - [Updates](docs/REFERENCE.md#installation-and-updates) are in Settings. For terminal updates, run `ccdx update github`.
 - Use **Checks & repairs** or `ccdx doctor` for local diagnostics. **Ctrl+C** stops the foreground service.
 

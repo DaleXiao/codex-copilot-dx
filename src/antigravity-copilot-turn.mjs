@@ -521,8 +521,16 @@ export async function executeCopilotGeneration(runtime, turn, {
   const assertPrepareActive = () => abort.signal.throwIfAborted();
   const withStreamUsage = input => input.stream === true ? withChatStreamUsage(input) : input;
   const payloadInput = withStreamUsage(turn.converted.chat);
-  const reasoningOverheadBytes = computeAntigravityReasoningOverhead(payloadInput, withReasoning);
-  let preparedPayload = await prepareAntigravityChatPayload(payloadInput, {
+  const maskBeforeOptimize = Boolean(privacy?.prepareSession && privacy?.imagesEnabled?.());
+  let preMaskedSession = null;
+  if (maskBeforeOptimize) {
+    state.phase = "privacy";
+    preMaskedSession = await privacy.prepareSession(payloadInput, { protocol: "chat", client: "gemini", signal: abort.signal, onPrivacyWarmCancel });
+    state.session = preMaskedSession;
+  }
+  const optimizationInput = preMaskedSession ? preMaskedSession.body : payloadInput;
+  const reasoningOverheadBytes = computeAntigravityReasoningOverhead(optimizationInput, withReasoning);
+  let preparedPayload = await prepareAntigravityChatPayload(optimizationInput, {
     ...runtime.antigravityPayloadOptions,
     assertActive: assertPrepareActive,
     signal: abort.signal,
@@ -571,10 +579,14 @@ export async function executeCopilotGeneration(runtime, turn, {
     markRequestObservation({ payload_bytes: prepared.bodyBytes });
     return client.chatCompletions(prepared.wire, { ...options, bodyText: prepared.bodyText });
   };
-  state.phase = "privacy";
-  state.session = privacy?.prepareSession
-    ? await privacy.prepareSession(preparedPayload.chat, { protocol: "chat", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
-    : passthroughPrivacySession(preparedPayload.chat);
+  if (preMaskedSession) {
+    state.session = { ...preMaskedSession, body: preparedPayload.chat };
+  } else {
+    state.phase = "privacy";
+    state.session = privacy?.prepareSession
+      ? await privacy.prepareSession(preparedPayload.chat, { protocol: "chat", client: "gemini", signal: abort.signal, onPrivacyWarmCancel })
+      : passthroughPrivacySession(preparedPayload.chat);
+  }
   if (!(compacting && compaction)) {
     outboundPayload = prepareWirePayload(state.session.body);
   }

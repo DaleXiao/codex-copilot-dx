@@ -35,6 +35,8 @@ const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 const DECODED_BODY_LIMIT_MAX_MIB = 512;
 export const PRIVACY_MODES = Object.freeze(["balanced", "strict"]);
 export const DEFAULT_PRIVACY_MODE = "strict";
+export const PRIVACY_OCR_ENGINES = Object.freeze(["auto", "system", "ppocr"]);
+export const DEFAULT_PRIVACY_OCR_ENGINE = "auto";
 
 export function userSettingsPath({ env = process.env, home = os.homedir() } = {}) {
   const xdgConfigHome = String(env.XDG_CONFIG_HOME || "").trim();
@@ -59,13 +61,17 @@ export function readUserSettings({ env = process.env, home = os.homedir(), stric
         delete parsed[key];
       }
     }
-    for (const key of ["nightly_updates", "auto_save_settings", "privacy_enabled", "privacy_personal", "privacy_persist_cache"]) if (Object.hasOwn(parsed, key) && typeof parsed[key] !== "boolean") {
+    for (const key of ["nightly_updates", "auto_save_settings", "privacy_enabled", "privacy_personal", "privacy_persist_cache", "privacy_images"]) if (Object.hasOwn(parsed, key) && typeof parsed[key] !== "boolean") {
       if (strict) throw invalidSettings(filePath, `${key} must be a boolean`);
       delete parsed[key];
     }
     if (Object.hasOwn(parsed, "privacy_mode") && !PRIVACY_MODES.includes(parsed.privacy_mode)) {
       if (strict) throw invalidSettings(filePath, "privacy_mode must be balanced or strict");
       delete parsed.privacy_mode;
+    }
+    if (Object.hasOwn(parsed, "privacy_ocr_engine") && !PRIVACY_OCR_ENGINES.includes(parsed.privacy_ocr_engine)) {
+      if (strict) throw invalidSettings(filePath, "privacy_ocr_engine must be auto, system or ppocr");
+      delete parsed.privacy_ocr_engine;
     }
     if (Object.hasOwn(parsed, "terminal_color_theme") && !isColorTheme(parsed.terminal_color_theme)) {
       if (strict) throw invalidSettings(filePath, "terminal_color_theme must be green, klein, pink, mono or orange");

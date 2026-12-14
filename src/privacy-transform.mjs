@@ -353,6 +353,51 @@ function cowSetPath(root, cloned, fieldPath, value) {
   return nextRoot;
 }
 
+export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false } = {}) {
+  const spans = rules(text, personal);
+  if (forceSecret && text) spans.push({ start: 0, end: text.length, kind: "secret" });
+  if (modelSpans && modelSpans.length) {
+    const preconverted = modelSpans[PRIVACY_UTF16_SPANS];
+    if (preconverted) {
+      for (const span of preconverted) {
+        if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
+        if (!modelSpanFits(text, span.start, span.end, span.label)) continue;
+        spans.push({ start: span.start, end: span.end, kind: span.label === "common_secret" ? "secret" : span.label });
+      }
+    } else {
+      const textBytes = Buffer.from(text);
+      const isAscii = textBytes.length === text.length;
+      let cursorByte = 0, cursorUtf16 = 0;
+      for (const span of modelSpans) {
+        if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > textBytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
+        if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
+        let start, end;
+        if (isAscii) {
+          start = span.start;end = span.end;
+        } else {
+          if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
+          start = utf8ByteToUtf16Offset(textBytes, cursorByte, cursorUtf16, span.start);
+          end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
+          cursorByte = span.end;cursorUtf16 = end;
+        }
+        if (!modelSpanFits(text, start, end, span.label)) continue;
+        spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+      }
+    }
+  }
+  if (!spans.length) return [];
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged = [];
+  for (const span of spans) {
+    const prev = merged.at(-1);
+    if (prev && span.start < prev.end) {
+      if (span.end > prev.end) prev.end = span.end;
+      if (span.kind === "secret") prev.kind = "secret";
+    } else merged.push({ ...span });
+  }
+  return merged;
+}
+
 export async function maskPrivacyRequest(body, { protocol, client = "api", personal = false, secret, find, signal, onPlan, onTiming, rules = ruleSpans, seedMappings }) {
   const started=onTiming&&performance.now();
   const { items, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
@@ -365,60 +410,32 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   const detectionEnd=measure&&performance.now(),values=new Map(seedMappings),kinds={},total={count:0,bytes:0};
   let tokenCache;
   if (!Array.isArray(found) || found.length !== texts.length) throw privacyFailure("engine_invalid");
+  const mintPlaceholder = (value, kind = "secret") => {
+    if (!value || wholeTokenPattern.test(value)) return null;
+    let token = (tokenCache ??= new Map()).get(value);
+    if (token === undefined) {
+      token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
+      tokenCache.set(value, token);
+    }
+    if (!values.has(token)) {
+      total.bytes += Buffer.byteLength(value);
+      if (values.size >= 8192 || total.bytes > 4 * 1024 * 1024) throw privacyFailure("mapping_limit");
+      values.set(token, value);
+    }
+    total.count++;
+    kinds[kind] = (kinds[kind] || 0) + 1;
+    return token;
+  };
   for (let i = 0; i < items.length; i++) {
-    const item = items[i], spans = rules(item.text, personal);
-    if (item.secret) spans.push({ start: 0, end: item.text.length, kind: "secret" });
-    const modelSpans = found[i];
-    if (modelSpans && modelSpans.length) {
-      const preconverted = modelSpans[PRIVACY_UTF16_SPANS];
-      if (preconverted) {
-        for (const span of preconverted) {
-          if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
-          if (!modelSpanFits(item.text, span.start, span.end, span.label)) continue;
-          spans.push({ start: span.start, end: span.end, kind: span.label === "common_secret" ? "secret" : span.label });
-        }
-      } else {
-        const textBytes = Buffer.from(item.text);
-        const isAscii = textBytes.length === item.text.length;
-        let cursorByte = 0, cursorUtf16 = 0;
-        for (const span of modelSpans) {
-          if (!Number.isInteger(span.start) || !Number.isInteger(span.end) || span.start < 0 || span.end <= span.start || span.end > textBytes.length || !Number.isFinite(span.score)) throw privacyFailure("engine_invalid");
-          if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
-          let start, end;
-          if (isAscii) {
-            start = span.start;end = span.end;
-          } else {
-            if (span.start < cursorByte) { cursorByte = 0;cursorUtf16 = 0; }
-            start = utf8ByteToUtf16Offset(textBytes, cursorByte, cursorUtf16, span.start);
-            end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
-            cursorByte = span.end;cursorUtf16 = end;
-          }
-          if (!modelSpanFits(item.text, start, end, span.label)) continue;
-          spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
-        }
-      }
-    }
-    if (!spans.length) continue;
-    spans.sort((a, b) => a.start - b.start || b.end - a.end);
-    const merged = [];
-    for (const span of spans) {
-      const prev = merged.at(-1);
-      if (prev && span.start < prev.end) {
-        if (span.end > prev.end) prev.end = span.end;
-        if (span.kind === "secret") prev.kind = "secret";
-      } else merged.push({ ...span });
-    }
+    const item = items[i];
+    const merged = collectPrivacyTextSpans(item.text, found[i], { personal, rules, forceSecret: item.secret });
+    if (!merged.length) continue;
     let end = 0, output = "";
     for (const span of merged) {
       const value = item.text.slice(span.start, span.end);
-      if (!value || wholeTokenPattern.test(value)) continue;
-      let token = (tokenCache ??= new Map()).get(value);
-      if (token === undefined) {
-        token = `{{CCDX_${createHmac("sha256", secret).update(client + "\0" + value).digest("hex").slice(0, 24)}}}`;
-        tokenCache.set(value, token);
-      }
-      if (!values.has(token)) { total.bytes += Buffer.byteLength(value);if (values.size >= 8192 || total.bytes > 4 * 1024 * 1024) throw privacyFailure("mapping_limit");values.set(token, value); }
-      output += item.text.slice(end, span.start) + token;end = span.end;total.count++;kinds[span.kind] = (kinds[span.kind] || 0) + 1;
+      const token = mintPlaceholder(value, span.kind);
+      if (!token) continue;
+      output += item.text.slice(end, span.start) + token;end = span.end;
     }
     if (end) {
       const masked = output + item.text.slice(end);
@@ -430,7 +447,6 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       }
     }
   }
-  tokenCache?.clear();
   for (const entry of nested) {
     if (!entry.dirty) continue;
     const ordinary = JSON.stringify(entry.box.value), original = entry.original;
@@ -488,9 +504,9 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
       return restored === parsed ? text : JSON.stringify(restored);
     } catch { return restoreText(text, observe); }
   }
-  return { body: total.count ? copy : body, count: total.count, kinds, restoreText,
+  return { body: total.count ? copy : body, count: total.count, kinds, restoreText, mintPlaceholder,
     restoreValue: (value, observe) => restoreValue(value, false, observe), [SESSION_MAPPINGS]: values,
-    restoreToolValue: (value, observe) => restoreValue(value, true, observe), release: () => values.clear() };
+    restoreToolValue: (value, observe) => restoreValue(value, true, observe), release: () => { values.clear();tokenCache?.clear(); } };
 }
 
 export function observePrivacyDelivery(session) {

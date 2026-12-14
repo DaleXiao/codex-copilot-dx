@@ -2,9 +2,11 @@
   const el = id => document.getElementById(id), root = el("privacy-settings");if (!root) return;
   const words = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
   const modes = ["balanced", "strict"];
+  const ocrEngines = ["auto", "system", "ppocr"];
   let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict", transientError = null;
   const visible = () => !root.closest("[hidden]") && document.visibilityState === "visible";
   const savedMode = () => state?.mode === "balanced" ? "balanced" : "strict";
+  const savedOcrEngine = () => ocrEngines.includes(state?.ocr_engine) ? state.ocr_engine : "auto";
   function formatBytes(value) {
     const bytes = Number.isFinite(value) && value > 0 ? value : 0;
     if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -40,6 +42,93 @@
     el("privacy-enabled").checked = state.enabled;el("privacy-enabled").disabled = pending || busy && !state.enabled;
     el("privacy-personal").checked = state.personal;el("privacy-personal").disabled = busy;
     el("privacy-options").hidden = !state.enabled || ["not_downloaded", "downloading"].includes(state.state);
+    const ocrModel = state.ocr_model && typeof state.ocr_model === "object" ? state.ocr_model : null;
+    const ocrState = ocrModel?.state || "not_downloaded";
+    const ocrBusy = pending || state.ocr_action_pending || ocrState === "downloading";
+    const ocrEngine = savedOcrEngine();
+    const imageSupported = state.image_masking_supported !== false;
+    const componentUpdating = state.component_update === "downloading";
+    const imagesToggle = el("privacy-images");
+    if (imagesToggle) {
+      imagesToggle.checked = Boolean(state.images);
+      imagesToggle.disabled = busy || (!imageSupported && !state.images);
+    }
+    const imagesStatus = el("privacy-images-status");
+    if (imagesStatus) {
+      if (!imageSupported) {
+        words("privacy-images-status", "privacy_images_platform_unsupported");
+      } else if (!state.images) {
+        imagesStatus.textContent = "";
+        imagesStatus.removeAttribute("data-i18n");
+      } else if (componentUpdating) {
+        words("privacy-images-status", "privacy_images_component_downloading");
+      } else if (state.component_update === "staged" && state.image_masking !== true) {
+        words("privacy-images-status", "privacy_images_component_staged");
+      } else if (state.image_masking !== true) {
+        if (state.component_update === "error") {
+          words("privacy-images-status", "privacy_images_component_error");
+        } else if (state.state === "ready" && state.target_component_release && state.component_release === state.target_component_release) {
+          words("privacy-images-status", "privacy_images_capability_missing");
+        } else if (state.state === "ready") {
+          words("privacy-images-status", "privacy_images_upgrade_required");
+        } else {
+          imagesStatus.textContent = "";
+          imagesStatus.removeAttribute("data-i18n");
+        }
+      } else if (ocrEngine === "ppocr" || (ocrEngine === "auto" && ocrState === "installed")) {
+        words("privacy-images-status", ocrState === "installed" ? "privacy_images_status_ppocr" : "privacy_images_status_missing");
+      } else if (state.system_ocr) {
+        const label = state.system_ocr === "vision" || state.system_ocr === "apple-vision" ? "Apple Vision" : state.system_ocr === "winocr" ? "Windows OCR" : state.system_ocr;
+        words("privacy-images-status", "privacy_images_status_system", { engine: label });
+      } else {
+        words("privacy-images-status", "privacy_images_status_no_system");
+      }
+    }
+    const ocrControls = el("privacy-ocr-controls");
+    if (ocrControls) {
+      ocrControls.hidden = !state.images || !imageSupported;
+      for (const choice of ocrEngines) {
+        const input = el(`privacy-ocr-engine-${choice}`);
+        if (!input) continue;
+        input.checked = ocrEngine === choice;
+        input.disabled = busy || ocrBusy || (choice === "ppocr" && ocrState !== "installed" && ocrEngine !== "ppocr");
+      }
+      if (el("privacy-ocr-engine-hint")) words("privacy-ocr-engine-hint", `privacy_ocr_engine_${ocrEngine}_hint`);
+      const componentUpgrade = el("privacy-component-upgrade"), ocrDownload = el("privacy-ocr-download"), ocrCancel = el("privacy-ocr-cancel"), ocrRemove = el("privacy-ocr-remove"), ocrModelStatus = el("privacy-ocr-model-status");
+      if (componentUpgrade) {
+        const needsComponentUpgrade = imageSupported && Boolean(state.images) && state.state === "ready" && state.image_masking !== true
+          && !componentUpdating && (!state.target_component_release || state.component_release !== state.target_component_release || state.component_update === "error");
+        componentUpgrade.hidden = !needsComponentUpgrade;
+        componentUpgrade.disabled = busy || ocrBusy;
+      }
+      if (ocrDownload) {
+        ocrDownload.hidden = !ocrModel || ocrState === "installed" || ocrState === "downloading";
+        ocrDownload.disabled = busy || ocrBusy;
+      }
+      if (ocrCancel) {
+        ocrCancel.hidden = !ocrModel || ocrState !== "downloading";
+        ocrCancel.disabled = pending;
+      }
+      if (ocrRemove) {
+        ocrRemove.hidden = !ocrModel || ocrState !== "installed";
+        ocrRemove.disabled = busy || ocrBusy;
+      }
+      if (ocrModelStatus) {
+        if (!ocrModel) {
+          ocrModelStatus.textContent = "";
+          ocrModelStatus.removeAttribute("data-i18n");
+        } else if (ocrState === "downloading") {
+          const percent = Math.min(100, Math.round((ocrModel.downloaded_bytes || 0) * 100 / Math.max(1, ocrModel.download_bytes)));
+          words("privacy-ocr-model-status", "privacy_ocr_model_downloading", { percent });
+        } else if (ocrState === "installed") {
+          words("privacy-ocr-model-status", "privacy_ocr_model_installed", { size: formatBytes(ocrModel.download_bytes) });
+        } else if (ocrState === "error") {
+          words("privacy-ocr-model-status", "privacy_ocr_model_error");
+        } else {
+          words("privacy-ocr-model-status", "privacy_ocr_model_optional", { size: formatBytes(ocrModel.download_bytes) });
+        }
+      }
+    }
     if (el("privacy-preview-box")) el("privacy-preview-box").hidden = state.state !== "ready";
     renderMode("privacy-mode", mode, busy);
     if (el("privacy-mode-confirm")) el("privacy-mode-confirm").hidden = !confirmBalanced || mode !== "strict";
@@ -97,11 +186,18 @@
     else if (state.error) words("privacy-error", state.error === "ccdx_privacy_shared_cache_busy" ? "privacy_shared_cache_busy" : state.error.includes("download") ? "privacy_download_error" : "privacy_error");
     else if (state.enabled && state.last_response?.state === "failed") words("privacy-error", "privacy_response_error", { code: state.last_response.privacy_error || "ccdx_privacy_response_invalid" });
     else if (behindSec > 0) words("privacy-error", "privacy_behind_hint");
-    else if (check) words("privacy-error", check.code === "ccdx_privacy_busy" ? "privacy_busy" : check.code === "ccdx_privacy_check_timeout" && check.continuing ? "privacy_wait_timeout" : check.code === "ccdx_privacy_engine_invalid" ? "privacy_invalid_result" : "privacy_error");
+    else if (check) words("privacy-error", check.code === "ccdx_privacy_busy" ? "privacy_busy"
+      : check.code === "ccdx_privacy_check_timeout" && check.continuing ? "privacy_wait_timeout"
+      : check.code === "ccdx_privacy_engine_invalid" ? "privacy_invalid_result"
+      : check.code === "ccdx_privacy_image_unread" ? "privacy_image_unread"
+      : check.code === "ccdx_privacy_ocr_model_missing" ? "privacy_ocr_model_missing"
+      : check.code === "ccdx_privacy_image_component_upgrade_required" ? "privacy_image_component_upgrade_required"
+      : check.code === "ccdx_privacy_image_platform_unsupported" ? "privacy_image_platform_unsupported"
+      : "privacy_error");
     else if (transientError) words("privacy-error", transientError);
     else { el("privacy-error").textContent = "";el("privacy-error").removeAttribute("data-i18n"); }
     clearTimeout(timer);
-    if ((busy || cooldownSec > 0 || behindSec > 0) && visible()) timer = setTimeout(() => { if (Date.now() - pushed > 2500) void load();else render(); }, 3000);
+    if ((busy || ocrBusy || componentUpdating || cooldownSec > 0 || behindSec > 0) && visible()) timer = setTimeout(() => { if (Date.now() - pushed > 2500) void load();else render(); }, 3000);
   }
   async function load({ preserveError = false } = {}) {
     if (!visible() || pending) return;
@@ -119,11 +215,13 @@
         ? "privacy_changed"
         : error.code === "ccdx_privacy_shared_cache_busy"
           ? "privacy_shared_cache_busy"
-          : error.code === "ccdx_privacy_busy" && action === "clear_cache"
-            ? "privacy_clear_cache_busy"
-            : error.code === "ccdx_privacy_busy"
-              ? "privacy_busy"
-              : "privacy_error";
+          : error.code === "ccdx_privacy_image_platform_unsupported"
+            ? "privacy_image_platform_unsupported"
+            : error.code === "ccdx_privacy_busy" && action === "clear_cache"
+              ? "privacy_clear_cache_busy"
+              : error.code === "ccdx_privacy_busy"
+                ? "privacy_busy"
+                : "privacy_error";
     }
     finally { pending = false;render();if (reload) await load({ preserveError: true }); }
   }
@@ -137,6 +235,18 @@
     else void act("disable");
   });
   el("privacy-personal").addEventListener("change", () => void act("personal", { personal: el("privacy-personal").checked }));
+  el("privacy-images")?.addEventListener("change", () => void act("images", { images: el("privacy-images").checked }));
+  for (const choice of ocrEngines) {
+    const input = el(`privacy-ocr-engine-${choice}`);
+    input?.addEventListener("change", () => {
+      if (!state || input.disabled || !input.checked || savedOcrEngine() === choice) return;
+      void act("ocr_engine", { ocr_engine: choice });
+    });
+  }
+  el("privacy-component-upgrade")?.addEventListener("click", () => void act("upgrade_component"));
+  el("privacy-ocr-download")?.addEventListener("click", () => void act("ocr_download"));
+  el("privacy-ocr-cancel")?.addEventListener("click", () => void act("ocr_cancel"));
+  el("privacy-ocr-remove")?.addEventListener("click", () => void act("ocr_remove"));
   for (const mode of modes) {
     const input = el(`privacy-mode-${mode}`);
     input.addEventListener("change", () => {

@@ -862,6 +862,15 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 @media (prefers-reduced-motion:reduce) {
   .privacy-mode-group::before { transition:none; }
 }
+.privacy-ocr-group { grid-template-columns:repeat(3, minmax(max-content, 1fr)); }
+.privacy-ocr-group::before { inline-size:calc((100% - 6px) / 3); }
+.privacy-ocr-group:has(input[value="system"]:checked)::before { transform:translateX(100%); }
+.privacy-ocr-group:has(input[value="ppocr"]:checked)::before { transform:translateX(200%); }
+.privacy-ocr-controls { margin-top:4px; }
+.privacy-ocr-actions { margin-top:6px; margin-bottom:4px; }
+@media (max-width:500px) {
+  .privacy-ocr-group label span { padding-inline:9px; }
+}
 #privacy-mode-confirm { margin:8px 0 12px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-panel); background:var(--page); }
 #privacy-mode-confirm p { margin:0 0 8px; }
 #privacy-mode-confirm .section-actions { margin-top:0; }

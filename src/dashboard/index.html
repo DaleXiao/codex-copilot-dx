@@ -599,6 +599,26 @@
             <div id="privacy-mode-confirm" hidden><p class="hint" data-i18n="privacy_mode_switch_confirm">If local AI cannot finish, Balanced sends the request after applying rules. Rules may miss personal details and secrets the AI would catch.</p><div class="section-actions"><button id="privacy-mode-confirm-cancel" type="button" data-i18n="privacy_mode_keep_strict">Keep Strict</button><button id="privacy-mode-confirm-apply" type="button" data-i18n="privacy_mode_confirm_balanced">Switch to Balanced</button></div></div>
             <div class="setting-row"><label for="privacy-personal" data-i18n="privacy_personal">Include personal information</label><input id="privacy-personal" type="checkbox" role="switch"><span id="privacy-device" class="hint"></span></div>
             <p class="hint" data-i18n="privacy_personal_hint">Names and addresses may be mistaken for code.</p>
+            <div class="setting-row"><label for="privacy-images" data-i18n="privacy_images">Mask text inside images (OCR)</label><input id="privacy-images" type="checkbox" role="switch"><span id="privacy-images-status" class="hint" role="status" aria-live="polite"></span></div>
+            <p class="hint" data-i18n="privacy_images_hint">Uses 0 MB system OCR by default (macOS Vision / Windows OCR). Optional ~30 MB PP-OCRv6 model improves dense and CJK screenshots.</p>
+            <div id="privacy-ocr-controls" class="privacy-ocr-controls" hidden>
+              <div class="setting-row privacy-mode-row">
+                <span id="privacy-ocr-engine-label" data-i18n="privacy_ocr_engine">Image OCR engine</span>
+                <div class="privacy-mode-group privacy-ocr-group" role="radiogroup" aria-labelledby="privacy-ocr-engine-label" aria-describedby="privacy-ocr-engine-hint">
+                  <label><input id="privacy-ocr-engine-auto" type="radio" name="privacy-ocr-engine" value="auto" checked disabled><span data-i18n="privacy_ocr_engine_auto">Auto</span></label>
+                  <label><input id="privacy-ocr-engine-system" type="radio" name="privacy-ocr-engine" value="system" disabled><span data-i18n="privacy_ocr_engine_system">System</span></label>
+                  <label><input id="privacy-ocr-engine-ppocr" type="radio" name="privacy-ocr-engine" value="ppocr" disabled><span data-i18n="privacy_ocr_engine_ppocr">PP-OCRv6</span></label>
+                </div>
+              </div>
+              <p id="privacy-ocr-engine-hint" class="hint" aria-live="polite" data-i18n="privacy_ocr_engine_auto_hint">Uses PP-OCRv6 if downloaded, otherwise falls back to 0 MB system OCR.</p>
+              <div class="section-actions privacy-ocr-actions">
+                <button id="privacy-component-upgrade" type="button" hidden data-i18n="privacy_component_upgrade">Update component</button>
+                <button id="privacy-ocr-download" type="button" hidden data-i18n="privacy_ocr_download">Download PP-OCRv6 (~30 MB)</button>
+                <button id="privacy-ocr-cancel" type="button" hidden data-i18n="cancel">Cancel</button>
+                <button id="privacy-ocr-remove" type="button" hidden data-i18n="privacy_ocr_remove">Delete OCR model</button>
+                <span id="privacy-ocr-model-status" class="hint" role="status" aria-live="polite"></span>
+              </div>
+            </div>
             <details class="privacy-preview" id="privacy-preview-box"><summary data-i18n="privacy_try">Try locally</summary><label for="privacy-text" data-i18n="privacy_sample">Sample text</label><textarea id="privacy-text" rows="3" maxlength="8192" spellcheck="false"></textarea><div class="section-actions"><button id="privacy-preview" type="button" data-i18n="privacy_check">Check text</button><span id="privacy-preview-count" class="hint" role="status"></span></div><pre id="privacy-result" hidden></pre></details>
           </div>
           <div class="section-actions"><button id="privacy-cancel" type="button" hidden data-i18n="cancel">Cancel</button><button id="privacy-retry" type="button" hidden data-i18n="view_retry">Retry</button><button id="privacy-clear-cache" type="button" hidden data-i18n="privacy_clear_cache">Clear cache</button><button id="privacy-remove" type="button" hidden data-i18n="privacy_remove">Delete model</button><span id="privacy-cache-size" class="hint" role="status" hidden></span><p id="privacy-error" class="hint" role="alert"></p></div>

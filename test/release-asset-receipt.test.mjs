@@ -53,3 +53,72 @@ test("GitHub shipping is verified before an npm receipt exists, and the final re
   fs.appendFileSync(path.join(directory, names[0]), "changed");fs.writeFileSync(calls, "[]");
   assert.notEqual(run("receipt").status, 0);assert.deepEqual(JSON.parse(fs.readFileSync(calls)), []);
 });
+
+test("release manifest couples privacy_component version, targets, and assets with SHA256SUMS verification", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-manifest-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const pack = spawnSync(process.execPath, [fileURLToPath(new URL("../scripts/release-artifacts.mjs", import.meta.url)), directory], { encoding: "utf8" });
+  assert.equal(pack.status, 0, pack.stderr);
+
+  const manifestPath = path.join(directory, "package-manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const version = manifest.version;
+  assert.ok(manifest.privacy_component, "package-manifest.json must declare privacy_component metadata");
+  assert.equal(manifest.privacy_component.release, version);
+  assert.equal(manifest.privacy_component.abi, 1);
+  assert.deepEqual([...manifest.privacy_component.targets].sort(), ["darwin-arm64", "win32-arm64", "win32-x64"]);
+  assert.deepEqual(manifest.privacy_component.assets, [
+    "ccdx-privacy-guard-1-darwin-arm64",
+    "ccdx-privacy-guard-1-win32-arm64.exe",
+    "ccdx-privacy-guard-1-win32-x64.exe",
+  ]);
+  assert.equal(manifest.privacy_component.legacy_intel_mac_release, "1.3.13");
+
+  // Materialize synthetic platform runtimes + privacy components to test verify-release-assets.mjs end-to-end.
+  const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+  const targets = manifest.privacy_component.targets;
+  const names = [
+    `codex-copilot-dx-${version}.tgz`,
+    "ccdx-install.mjs",
+    "install.sh",
+    "install.ps1",
+    ...targets.map(target => `codex-copilot-dx-${version}-${target}.tgz`),
+    ...manifest.privacy_component.assets,
+  ];
+  for (const name of names) {
+    const file = path.join(directory, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, `synthetic bytes for ${name}`);
+  }
+  fs.writeFileSync(path.join(directory, "SHA256SUMS"), names.map(name => `${sha(fs.readFileSync(path.join(directory, name)))}  ${name}\n`).join(""));
+  for (const target of targets) {
+    const name = `codex-copilot-dx-${version}-${target}.tgz`, bytes = fs.readFileSync(path.join(directory, name));
+    fs.writeFileSync(path.join(directory, name + ".manifest.json"), JSON.stringify({
+      version, target, size: bytes.length,
+      integrity: "sha512-" + createHash("sha512").update(bytes).digest("base64"),
+    }));
+  }
+  const preload = path.join(directory, "verify.cjs");
+  fs.writeFileSync(preload, `const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto');
+    const directory=process.env.ASSET_FIXTURE;
+    cp.execFileSync=()=>JSON.stringify({isDraft:false,assets:fs.readdirSync(directory).filter(name=>name==='SHA256SUMS'||name.endsWith('.tgz')||name.startsWith('ccdx-privacy-guard-1-')||['ccdx-install.mjs','install.sh','install.ps1'].includes(name)).map(name=>{const bytes=fs.readFileSync(path.join(directory,name));return{name,size:bytes.length,digest:'sha256:'+crypto.createHash('sha256').update(bytes).digest('hex')};})});
+    globalThis.fetch=async url=>{const name=new URL(url).pathname.split('/').pop();return new Response(fs.readFileSync(path.join(directory,name)));};
+    require('node:module').syncBuiltinESMExports();`);
+  const runVerify = () => spawnSync(process.execPath, ["--require", preload, fileURLToPath(new URL("../scripts/verify-release-assets.mjs", import.meta.url)), directory, "shipping"],
+    { env: { ...process.env, ASSET_FIXTURE: directory, GITHUB_REPOSITORY: "fixture/repo" }, encoding: "utf8" });
+
+  assert.equal(runVerify().status, 0, runVerify().stderr);
+
+  // Future privacy_component.release > version must fail verification.
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, privacy_component: { ...manifest.privacy_component, release: "9.9.9" } }));
+  assert.notEqual(runVerify().status, 0);
+
+  // Missing target in privacy_component must fail verification.
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, privacy_component: { ...manifest.privacy_component, targets: ["darwin-arm64"] } }));
+  assert.notEqual(runVerify().status, 0);
+
+  // Missing privacy_component on >= 1.7.0 release must fail verification.
+  const withoutPrivacy = { ...manifest };
+  delete withoutPrivacy.privacy_component;
+  fs.writeFileSync(manifestPath, JSON.stringify(withoutPrivacy));
+  assert.notEqual(runVerify().status, 0);
+});

@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { DEFAULT_PRIVACY_MODE, PRIVACY_MODES, readUserSettings, userSettingsPath } from "./user-settings.mjs";
+import { DEFAULT_PRIVACY_MODE, DEFAULT_PRIVACY_OCR_ENGINE, PRIVACY_MODES, PRIVACY_OCR_ENGINES, readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { createChangeSignal } from "./activity-events.mjs";
 import { createPrivacyModel, privacyFailure, privacyPaths, PRIVACY_MODEL_REVISION } from "./privacy-model.mjs";
 import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, createPrivacyRuleCache, PRIVACY_RULE_CACHE_MIN_LENGTH, privacySessionMappings, restorePrivacyMappings } from "./privacy-transform.mjs";
+import { maskPrivacyImages, requestHasInlineImages } from "./privacy-image.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { createPrivacyDetectionCacheStore } from "./privacy-detection-cache-store.mjs";
 import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasCompiledPrivacyCache, hasForeignActivePrivacyLease, measureRegularFileBytes, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
@@ -30,7 +31,7 @@ export function createLocalPrivacy(options = {}) {
     : env.CCDX_PRIVACY_PERSIST_CACHE === "0"
       ? false
       : saved.privacy_persist_cache === true;
-  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false, mode: DEFAULT_PRIVACY_MODE, persist_cache: env.CCDX_PRIVACY_PERSIST_CACHE === "1" };
+  const settingsOptions = { ...options, strict: true }, absentPolicy = { enabled: false, personal: false, mode: DEFAULT_PRIVACY_MODE, images: false, ocr_engine: DEFAULT_PRIVACY_OCR_ENGINE, persist_cache: env.CCDX_PRIVACY_PERSIST_CACHE === "1" };
   let cachedPolicy;
   const settings = () => {
     const file = userSettingsPath(settingsOptions), stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
@@ -41,7 +42,14 @@ export function createLocalPrivacy(options = {}) {
     if (previous && cachedPolicy.file === file && stat.ino !== 0n && previous.ino === stat.ino && previous.dev === stat.dev
       && previous.mtimeNs === stat.mtimeNs && previous.ctimeNs === stat.ctimeNs && previous.size === stat.size && previous.mode === stat.mode) return cachedPolicy.policy;
     const saved = readUserSettings(settingsOptions);
-    const policy = { enabled: saved.privacy_enabled === true, personal: saved.privacy_personal === true, mode: saved.privacy_mode ?? DEFAULT_PRIVACY_MODE, persist_cache: resolvePersistCache(saved) };
+    const policy = {
+      enabled: saved.privacy_enabled === true,
+      personal: saved.privacy_personal === true,
+      mode: saved.privacy_mode ?? DEFAULT_PRIVACY_MODE,
+      images: saved.privacy_images === true,
+      ocr_engine: saved.privacy_ocr_engine ?? DEFAULT_PRIVACY_OCR_ENGINE,
+      persist_cache: resolvePersistCache(saved),
+    };
     cachedPolicy = { file, stat, policy };return policy;
   };
   const livePolicySafe = () => {
@@ -51,7 +59,7 @@ export function createLocalPrivacy(options = {}) {
   const allowsPersistence = live => live?.enabled === true && live.persist_cache === true;
   const isPersistenceAllowed = () => allowsPersistence(livePolicySafe());
   let initialized = false;
-  let generation = 0, pending = null, disposed = false, clearingDiskCaches = false, lastResponse = null, lastCacheAction = null;
+  let generation = 0, pending = null, ocrPending = null, disposed = false, clearingDiskCaches = false, lastResponse = null, lastCacheAction = null;
   let keyLoaded = false, actionError = null, lastCheck = null, behindUntil = 0;
   let policyEpoch = 0, lastPersistenceAllowed = isPersistenceAllowed(), confirmedComponentRelease = null;
   let cacheProbeAt = -Infinity, cacheProbeKey = "", cacheProbeValue = null;
@@ -199,6 +207,7 @@ export function createLocalPrivacy(options = {}) {
   const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
   const snapshot = () => { const saved = settings(), detector = model.snapshot(), detectionSnap = detection.snapshot(), ruleStats = rules.stats(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
+    image_masking_supported: detector.image_masking_supported ?? (detector.image_masking === true ? true : Boolean(paths.imageMaskingSupported)),
     effective_enabled: saved.enabled && detector.state === "ready",
     behind_until: behindRemaining > 0 ? new Date(behindUntil).toISOString() : null, behind_remaining_ms: behindRemaining,
     behind_wait_ms: behindWaitMs, normal_wait_ms: balancedWaitMs,
@@ -206,7 +215,7 @@ export function createLocalPrivacy(options = {}) {
       ...(lastCheck.continuing ? { continuing: detection.busy() || detector.pending_checks > 0 } : {}) }, last_response: lastResponse && { ...lastResponse }, detection: detectionSnap, rule_cache: ruleStats,
     cache: cacheSnapshot(detector, detectionSnap, ruleStats),
     ...(lastCacheAction ? { last_cache_action: { ...lastCacheAction } } : {}),
-    ...(actionError ? { error: actionError } : {}), revision: revision(saved), action_pending: Boolean(pending), scope: "conversation_text" }; };
+    ...(actionError ? { error: actionError } : {}), revision: revision(saved), action_pending: Boolean(pending), ocr_action_pending: Boolean(ocrPending), scope: saved.images ? "conversation_text_and_images" : "conversation_text" }; };
   function loadKey() {
     if (keyLoaded) return;
     const file = path.join(path.dirname(userSettingsPath(options)), "privacy-key");fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -290,22 +299,76 @@ export function createLocalPrivacy(options = {}) {
       markRequestObservation({ privacy_ms: elapsed, privacy_state: cancelled ? "cancelled" : "failed" });changes.changed();throw failure;
     } finally { clearTimeout(timer);textKeys?.clear(); }
     if (signal?.aborted) { session.release();throw signal.reason; }
+    let imageResult = null;
+    if (saved.images && requestHasInlineImages(session.body, protocol)) {
+      try {
+        imageResult = await maskPrivacyImages(session.body, {
+          protocol,
+          mode: saved.mode,
+          personal: saved.personal,
+          engine: saved.ocr_engine,
+          ocrImage: typeof model.ocrImage === "function"
+            ? args => model.ocrImage(args)
+            : async () => ({ unread: true, reason: paths.imageMaskingSupported ? "component_upgrade_required" : "platform_unsupported" }),
+          redactImage: typeof model.redactImage === "function"
+            ? args => model.redactImage(args)
+            : async () => ({ unread: true, reason: paths.imageMaskingSupported ? "component_upgrade_required" : "platform_unsupported" }),
+          detectTexts: (texts, ctx) => detection.find(texts, {
+            ...ctx,
+            allowPartial: balanced,
+            newestFirst: balanced,
+          }),
+          mintPlaceholder: session.mintPlaceholder,
+          signal,
+        });
+        session.body = imageResult.body;
+        session.count += imageResult.count;
+      } catch (error) {
+        session.release();
+        const elapsedFail = Math.round(performance.now() - start), cancelled = signal?.aborted === true;
+        lastCheck = {
+          state: cancelled ? "cancelled" : "failed",
+          mode: saved.mode,
+          at: new Date().toISOString(),
+          elapsed_ms: elapsedFail,
+          code: /^ccdx_privacy_[a-z_]+$/.test(error?.code || "") ? error.code : cancelled ? "ccdx_privacy_cancelled" : "ccdx_privacy_image_unread",
+          continuing: false,
+          wait_budget_ms: budget,
+        };
+        markRequestObservation({ privacy_ms: elapsedFail, privacy_state: cancelled ? "cancelled" : "failed", privacy_error: lastCheck.code });
+        changes.changed();
+        throw error;
+      }
+    }
+    const imageSummary = imageResult?.images > 0
+      ? {
+        images: imageResult.images,
+        redacted_images: imageResult.redacted_images,
+        unread_images: imageResult.unread_images,
+        ...(imageResult.unread_reasons.length ? { unread_reasons: imageResult.unread_reasons } : {}),
+      }
+      : null;
     const elapsed = Math.round(performance.now() - start);
     if (partial) {
       if (partial.reason === "timeout") behindUntil = now() + behindDurationMs;
       if (partial.reason !== "engine_error") actionError = null;
       markRequestObservation({ privacy_count: session.count, privacy_ms: elapsed, privacy_state: partial.state,
         privacy_checked_texts: partial.checked_texts, privacy_fallback_texts: partial.fallback_texts,
+        ...(imageSummary ? { privacy_images: imageSummary.images, privacy_redacted_images: imageSummary.redacted_images, privacy_unread_images: imageSummary.unread_images } : {}),
         ...(partial.reason === "engine_error" && partial.error_code ? { privacy_error: partial.error_code } : {}) });
       lastCheck = { state: partial.state, mode: saved.mode, reason: partial.reason,
         checked_texts: partial.checked_texts, fallback_texts: partial.fallback_texts,
         ...(partial.error_code ? { code: partial.error_code } : {}),
+        ...(imageSummary || {}),
         at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget,
         continuing: partial.reason === "timeout" && (detection.busy() || model.snapshot().pending_checks > 0), ...(timing ? { timing } : {}) };
     } else {
-      markRequestObservation({ privacy_count: session.count, privacy_ms: elapsed, privacy_state: "checked" });
+      markRequestObservation({
+        privacy_count: session.count, privacy_ms: elapsed, privacy_state: "checked",
+        ...(imageSummary ? { privacy_images: imageSummary.images, privacy_redacted_images: imageSummary.redacted_images, privacy_unread_images: imageSummary.unread_images } : {}),
+      });
       actionError = null;
-      lastCheck = { state: "checked", mode: saved.mode, at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget, ...(timing ? { timing } : {}) };
+      lastCheck = { state: "checked", mode: saved.mode, at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget, ...(imageSummary || {}), ...(timing ? { timing } : {}) };
     }
     changes.changed();
     if (onSession) { onSession(session);return session.body; }
@@ -327,8 +390,35 @@ export function createLocalPrivacy(options = {}) {
         });
       } else current.sessions.push(session);
   }
+  function triggerComponentUpgrade() {
+    if (typeof model.download !== "function" || pending || clearingDiskCaches) return;
+    const current = ++generation;
+    const work = (async () => {
+      await model.download({ background: true });
+      if (disposed || current !== generation) return;
+      const detector = model.snapshot?.() || {};
+      if (detector.state === "ready" && !detection.busy() && !detector.pending_checks
+        && detector.component_release && detector.target_component_release
+        && detector.component_release !== detector.target_component_release
+        && detector.component_update === "staged") {
+        detection.clearMemoryCache();
+        diskCache.deactivateAndWipe({ unlinkDisk: false });
+        await model.load();
+        if (disposed || current !== generation) return;
+        syncDiskCache({ allowLoadKey: true, forceUnlink: true });
+      }
+    })();
+    pending = work;
+    void work.catch(() => {
+      // Non-destructive background upgrade: preserve verified legacy text redaction while reporting component_update_error.
+    }).finally(() => {
+      if (pending === work) pending = null;
+      invalidateCacheProbe();
+      changes.changed();
+    });
+  }
   async function action(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache"].includes(key))) throw privacyFailure("action_invalid");
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache", "images", "ocr_engine"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
       if (clearingDiskCaches) throw privacyFailure("busy");
       const detectorBefore = model.snapshot?.() || {};
@@ -345,6 +435,46 @@ export function createLocalPrivacy(options = {}) {
     const before = settings();if (input.revision !== revision(before)) throw privacyFailure("settings_changed");
     if (input.action === "personal") {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
+    } else if (input.action === "images") {
+      if (typeof input.images !== "boolean") throw privacyFailure("action_invalid");
+      if (input.images && !snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
+      save({ privacy_images: input.images }, input.revision);
+      if (!input.images) void model.unloadOcr?.().catch(() => {});
+      else {
+        const detector = model.snapshot?.() || {};
+        if (detector.state === "ready" && !detector.image_masking
+          && detector.target_component_release && detector.component_release !== detector.target_component_release) {
+          triggerComponentUpgrade();
+        }
+      }
+    } else if (input.action === "upgrade_component") {
+      if (!snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
+      if (pending || clearingDiskCaches) return snapshot();
+      triggerComponentUpgrade();
+    } else if (input.action === "ocr_engine") {
+      if (!PRIVACY_OCR_ENGINES.includes(input.ocr_engine)) throw privacyFailure("action_invalid");
+      save({ privacy_ocr_engine: input.ocr_engine }, input.revision);
+    } else if (input.action === "ocr_download") {
+      if (!snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
+      if (typeof model.downloadOcr !== "function") throw privacyFailure("download_unavailable");
+      if (ocrPending) return snapshot();
+      const work = model.downloadOcr();
+      ocrPending = work;
+      void work.catch(() => {}).finally(() => { if (ocrPending === work) ocrPending = null;changes.changed(); });
+    } else if (input.action === "ocr_cancel") {
+      model.cancelOcrDownload?.();
+    } else if (input.action === "ocr_remove") {
+      if (typeof model.removeOcr !== "function") throw privacyFailure("action_invalid");
+      if (pending || ocrPending || clearingDiskCaches) throw privacyFailure("busy");
+      const work = model.removeOcr();
+      ocrPending = work;
+      try {
+        await work;
+      } finally {
+        if (ocrPending === work) ocrPending = null;
+        changes.changed();
+      }
+      if (before.ocr_engine === "ppocr") save({ privacy_ocr_engine: DEFAULT_PRIVACY_OCR_ENGINE });
     } else if (input.action === "persist_cache") {
       if (typeof input.persist_cache !== "boolean") throw privacyFailure("action_invalid");
       if (!input.persist_cache) { policyEpoch++;lastPersistenceAllowed = false; }
@@ -534,7 +664,7 @@ export function createLocalPrivacy(options = {}) {
         throw removeError;
       }
       policyEpoch++;lastPersistenceAllowed = false;
-      save({ privacy_enabled: false });
+      save({ privacy_enabled: false, privacy_images: false });
       diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink: true });
       detection.cancelQueued();
       detection.clearCache();
@@ -555,8 +685,19 @@ export function createLocalPrivacy(options = {}) {
       const current = ++generation, requestedMode = input.mode;
       const work = (async () => {
         actionError = null;behindUntil = 0;loadKey();
-        if (!await model.installed({ current: true })) await model.download({ background: model.snapshot().state === "ready" });
+        if (!await model.installed({ current: true })) {
+          const hadLegacy = await model.installed({ current: false });
+          try {
+            await model.download({ background: model.snapshot().state === "ready" || hadLegacy });
+          } catch (error) {
+            if (!hadLegacy && !await model.installed({ current: false })) throw error;
+          }
+        }
         if (current !== generation) return;
+        if (isStagedUpgradeReadyForIdleSwitch(model.snapshot?.() || {})) {
+          detection.clearMemoryCache();
+          diskCache.deactivateAndWipe({ unlinkDisk: false });
+        }
         await model.load();if (current !== generation) return;
         save({ privacy_enabled: true, ...(requestedMode ? { privacy_mode: requestedMode } : {}) }, input.revision);
         syncDiskCache({ allowLoadKey: true, forceUnlink: true });
@@ -580,7 +721,9 @@ export function createLocalPrivacy(options = {}) {
     }
   }
   try { warm(); } catch { /* Invalid preferences remain visible and are never rewritten. */ }
-  return { snapshot, action, prepare, subscribe: changes.subscribe, busy: () => Boolean(pending || clearingDiskCaches || detection.busy() || model.busy()),
+  return { snapshot, action, prepare, subscribe: changes.subscribe,
+    busy: () => Boolean(pending || ocrPending || clearingDiskCaches || detection.busy() || model.busy()),
+    imagesEnabled: () => { try { const live = settings();return live.enabled === true && live.images === true; } catch { return false; } },
     async prepareSession(body, context) {
       let session;
       const masked = await prepare(body, { ...context, onSession: value => { session = value; } });

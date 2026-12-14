@@ -1,7 +1,5 @@
-# CCDX 1.7.1
+# CCDX 1.7.2
 
-- Vertically center labels and arrows in WebUI dropdowns.
-- Close the Requests summary with a rounded border and use an even outline for selected model sources.
-- Keep request history and API authentication labels localized in the Chinese WebUI.
+- Shorten the WebUI connection label to Online so it fits on one line beside the checkmark.
 
 Unverified: Windows and Intel Mac hardware.

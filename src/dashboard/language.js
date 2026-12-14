@@ -1080,7 +1080,7 @@
     "applies_to_the_running_terminal": ["Updates the running terminal.", "保存后更新当前终端。"],
     "recent_inference_http_failures": ["Recent request issues", "近期异常"],
     "codex_responses_timing_since_startup_output_speed_is_estimated": ["Output speed is estimated for this run.", "本次运行的输出速度为估算值。"],
-    "service_reachable": ["CONNECTED LOCALLY", "已连本机"],
+    "service_reachable": ["Online", "已连本机"],
     "saved_choice_applies_to_the_running_terminal": ["Saving updates the running terminal.", "保存后更新当前终端。"],
     "effective_now": ["Active now", "已生效"],
     "next_ccdx_start": ["Next CCDX start", "重启 CCDX 后生效"],

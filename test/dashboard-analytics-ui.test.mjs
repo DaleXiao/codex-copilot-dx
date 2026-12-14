@@ -320,7 +320,7 @@ test("English copy and Chinese failures keep raw values, missing states and diag
   const h = harness({ language: true, clipboard: async (value) => { copied = value; } });
   await flush();
   assert.equal(h.nodes.get("usage-state").textContent, "LOCAL RECORDS");
-  assert.equal(h.nodes.get("connection").textContent, "CONNECTED LOCALLY");
+  assert.equal(h.nodes.get("connection").textContent, "Online");
   h.api.renderFailures([{ at: "time", model: "Comet", code: "response.failed", message: "DEFAULT {input}", retried: false }, {}]);
   h.nodes.get("language-toggle").listeners.click();
   const list = h.nodes.get("failures");
@@ -380,7 +380,7 @@ test("auth failure and slow auth do not block normal dashboard refresh or cause 
   let release;
   const h = harness({ fetchFn: (url) => url === "/_ccdx/ui/providers" ? new Promise((resolve) => { release = resolve; }) : undefined });
   await flush();
-  assert.equal(h.nodes.get("connection").textContent, "CONNECTED LOCALLY");
+  assert.equal(h.nodes.get("connection").textContent, "Online");
   assert.equal(h.nodes.get("refresh").disabled, false);
   h.nodes.get("refresh").listeners.click();
   await flush();
@@ -388,7 +388,7 @@ test("auth failure and slow auth do not block normal dashboard refresh or cause 
   release({ ok: false, json: async () => ({ error: "secret-error" }) });
   await flush();
   assert.equal(h.nodes.get("source-status-note").textContent, "UNAVAILABLE");
-  assert.equal(h.nodes.get("connection").textContent, "CONNECTED LOCALLY");
+  assert.equal(h.nodes.get("connection").textContent, "Online");
   assert.equal(h.requests.filter((url) => url === "/_ccdx/ui/providers").length, 1);
 });
 
@@ -656,7 +656,7 @@ test("failed refresh preserves prior rows and account without marking them as fr
   assert.equal(h.api.dashboardRefresh.state("usage").updatedAt, time);
   assert.match(h.nodes.get("source-status-note").textContent, /Update failed/);
   assert.equal(h.nodes.get("models-state").textContent, "CHECK FAILED");
-  assert.equal(h.nodes.get("connection").textContent, "CONNECTED LOCALLY");
+  assert.equal(h.nodes.get("connection").textContent, "Online");
 });
 
 test("saved auto-off stays off and sparse heatmap levels follow actual relative values", async () => {

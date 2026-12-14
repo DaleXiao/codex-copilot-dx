@@ -1068,9 +1068,28 @@ try {
         await page.locator("#nightly-update").uncheck();await settlePreferences();
         await page.waitForFunction(() => !document.getElementById("nightly-update").disabled);
         assert.equal(await page.locator("#nightly-rules").isVisible(), false);
-        await page.locator("#web-color-theme").focus();
-        assert.deepEqual(await page.locator("#web-color-theme").evaluate(node => ({ radius: getComputedStyle(node).borderRadius, shadow: getComputedStyle(node).boxShadow, appearance: getComputedStyle(node).appearance })),
-          { radius: "0px", shadow: "none", appearance: "none" });
+        const themeSelect = page.locator("#web-color-theme");
+        await themeSelect.focus();
+        const supportsPicker = await themeSelect.evaluate(node => {
+          const enabled = CSS.supports("appearance", "base-select") && CSS.supports("selector(select::picker(select))");
+          return { enabled, radius: getComputedStyle(node).borderRadius, appearance: getComputedStyle(node).appearance };
+        });
+        assert.equal(supportsPicker.radius, "8px", "A focused select keeps its soft corners");
+        assert.equal(supportsPicker.appearance, supportsPicker.enabled ? "base-select" : "none");
+        if (supportsPicker.enabled) {
+          const savedPalette = await themeSelect.inputValue();
+          await themeSelect.click();
+          await page.locator("#web-color-theme:open").waitFor();
+          assert.deepEqual(await themeSelect.evaluate(node => ({
+            menu: getComputedStyle(node, "::picker(select)").borderRadius,
+            row: getComputedStyle(node.selectedOptions[0]).borderRadius,
+          })), { menu: "12px", row: "7px" });
+          await page.keyboard.press("Escape");
+          await page.locator("#web-color-theme:open").waitFor({ state: "hidden" });
+          assert.equal(await themeSelect.inputValue(), savedPalette);
+        }
+        assert.equal(await page.locator("#privacy-settings").evaluate(node => getComputedStyle(node).borderRadius), "14px");
+        assert.equal(await page.locator("#action-confirm").evaluate(node => getComputedStyle(node).borderRadius), "18px");
         const fontSelect = page.locator("#web-font");
         assert.equal(await fontSelect.inputValue(), "geist");
         for (const [value, family] of [["mono", /^ui-monospace/], ["system", /^system-ui/], ["inter", /^Inter,/], ["geist", /^Geist,/]]) {

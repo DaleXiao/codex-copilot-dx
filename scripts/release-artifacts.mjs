@@ -42,11 +42,22 @@ const intelMacPaths = privacyPaths({ platform: "darwin", arch: "x64" });
 if (intelMacPaths.release !== PRIVACY_LEGACY_INTEL_MAC_RELEASE || intelMacPaths.imageMaskingSupported) {
   throw Error("Intel Mac privacy component boundary drifted from legacy text-only release");
 }
-const npmCli = [
+const npmCandidates = [
   process.env.npm_execpath,
   path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js"),
   path.join(path.dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js"),
-].find(candidate => candidate && fs.existsSync(candidate));
+];
+let npmCli = npmCandidates.find(candidate => candidate && fs.existsSync(candidate));
+if (!npmCli) {
+  const windows = process.platform === "win32";
+  try {
+    const launcher = execFileSync(windows ? "where.exe" : "/usr/bin/which", [windows ? "npm.cmd" : "npm"], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim().split(/\r?\n/, 1)[0];
+    const cli = windows ? path.join(path.dirname(launcher), "node_modules/npm/bin/npm-cli.js") : fs.realpathSync(launcher);
+    if (fs.existsSync(cli)) npmCli = cli;
+  } catch { /* Report the missing npm launcher below. */ }
+}
 if (!npmCli) throw Error("Unable to locate npm CLI");
 const result = JSON.parse(execFileSync(process.execPath, [npmCli, "pack", "--ignore-scripts", "--json", "--pack-destination", output], { cwd: root, encoding: "utf8" }));
 const entries = Array.isArray(result) ? result : Object.values(result), name = `codex-copilot-dx-${version}.tgz`;

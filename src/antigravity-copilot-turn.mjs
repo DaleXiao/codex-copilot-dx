@@ -50,7 +50,7 @@ import {
 } from "./stream-performance.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
-import { withChatStreamUsage } from "./stream-contract.mjs";
+import { splitGeminiToolCallContent, withChatStreamUsage } from "./stream-contract.mjs";
 import { cancelSourceResponse } from "./source-response.mjs";
 import {
   COPILOT_CONTINUATION_CHANNEL,
@@ -171,6 +171,7 @@ function buildCopilotChatPayload(turn, {
   const checkpoint = inspection?.checkpointChat?.(turn.converted.chat, compacting);
   if (checkpoint) turn.converted.chat = checkpoint.chat;
   if (continued?.resumeCheckpoint) turn.converted.chat = continued.resumeCheckpoint(turn.converted.chat);
+  turn.converted.chat = splitGeminiToolCallContent(turn.converted.chat);
   if (toolHistory?.legacyProjection) {
     turn.converted.chat.messages.unshift({
       role: "system",

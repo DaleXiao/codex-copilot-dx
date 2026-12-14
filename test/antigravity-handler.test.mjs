@@ -3548,3 +3548,67 @@ test("video attachments fail fast on Copilot routes while native Google and Cust
   assert.deepEqual(nativeSeen[0].request.contents[0].parts, customParts);
   assert.match(customRes.text, /"file_uri":"gs:\/\/bucket\/rendered\.mp4"/);
 });
+
+test("Copilot Gemini turns split combined assistant text from tool_calls while keeping reasoning_opaque on the tool_calls message", async () => {
+  const sent = [];
+  const f = fixture({
+    sourceProfile: () => "fixture-profile",
+    guardSource: () => "fixture-profile",
+    client: {
+      async chatCompletions(payload, options) {
+        options.onUpstreamStart?.();
+        sent.push(structuredClone(payload));
+        if (sent.length === 1) {
+          return new Response(
+            "data: " + JSON.stringify({
+              choices: [{
+                delta: {
+                  content: "Checking the file before editing.",
+                  reasoning_opaque: "opaque-gemini-sig",
+                  tool_calls: [{ index: 0, id: "call_read_1", type: "function", function: { name: "read_file", arguments: "{\"path\":\"a.txt\"}" } }],
+                },
+                finish_reason: "tool_calls",
+              }],
+            }) + "\n\ndata: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return sse("done");
+      },
+    },
+  });
+  const model = alias;
+  const tools = [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }];
+  const initial = {
+    model,
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: "split-gemini-turn" },
+      contents: [{ role: "user", parts: [{ text: "read a.txt" }] }],
+      tools,
+    },
+  };
+  const turn1 = await invoke(f.handler, initial).done;
+  assert.equal(turn1.status, 200, turn1.text);
+  const turn1Parts = turn1.text
+    .split("\n")
+    .filter(line => line.startsWith("data: "))
+    .flatMap(line => JSON.parse(line.slice(6)).response?.candidates?.[0]?.content?.parts || []);
+  const issued = turn1Parts.find(part => part.functionCall)?.functionCall;
+  assert.ok(issued?.id);
+
+  const next = structuredClone(initial);
+  next.request.contents.push(
+    { role: "model", parts: turn1Parts },
+    { role: "user", parts: [{ functionResponse: { id: issued.id, name: issued.name, response: { output: "hello" } } }] },
+  );
+  const turn2 = await invoke(f.handler, next).done;
+  assert.equal(turn2.status, 200, turn2.text);
+  assert.equal(sent.length, 2);
+  const assistantMessages = sent[1].messages.filter(message => message.role === "assistant");
+  assert.equal(assistantMessages.length, 2);
+  assert.deepEqual(assistantMessages[0], { role: "assistant", content: "Checking the file before editing." });
+  assert.equal(assistantMessages[1].content, null);
+  assert.equal(assistantMessages[1].tool_calls[0].id, "call_read_1");
+  assert.equal(assistantMessages[1].reasoning_opaque, "opaque-gemini-sig");
+});

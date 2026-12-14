@@ -5,7 +5,7 @@ import { prepareResponsesPayload, summarizeReqBody } from "./image-optimization.
 import { debugLog } from "./log.mjs";
 import { enforceResponsesPayloadByteBudget } from "./responses-byte-budget.mjs";
 import { status } from "./status.mjs";
-import { withChatStreamUsage } from "./stream-contract.mjs";
+import { splitGeminiToolCallContent, withChatStreamUsage } from "./stream-contract.mjs";
 import { markRequestObservation, markUpstreamHeaders, measureRequestStage } from "./stream-performance.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { requestOptionsEvidence } from "./response-failures.mjs";
@@ -72,7 +72,8 @@ export function createCopilotClientRuntime({
     ...sourceOptions
   } = {}) {
     const token = await tokenSession.getToken({ signal });
-    const upstreamReq = chatReq.stream === true ? withChatStreamUsage(chatReq) : chatReq;
+    const withUsage = chatReq.stream === true ? withChatStreamUsage(chatReq) : chatReq;
+    const upstreamReq = splitGeminiToolCallContent(withUsage);
     const messages = upstreamReq.messages || [];
     const serializedBody = typeof bodyText === "string" && upstreamReq === chatReq
       ? bodyText

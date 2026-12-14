@@ -199,6 +199,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       lastSequence: -1,
       toolArgumentGuard: new ToolArgumentDeltaGuard(),
       messageIds: new Map(),
+      previousResponseId: reqContext.historyParentId ?? null,
       protectCompactionResult: reqContext.protectCompactionResult,
     };
     const transformer = createResponseSseTransformer(streamState);
@@ -441,6 +442,12 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         }
       }
       if (reqContext.protectCompactionResult) response = reqContext.protectCompactionResult(response);
+      const clientPreviousId = reqContext.historyParentId ?? null;
+      if (clientPreviousId !== null && response.previous_response_id !== clientPreviousId) {
+        response = { ...response, previous_response_id: clientPreviousId };
+      } else if (clientPreviousId === null && typeof response.previous_response_id === "string" && response.previous_response_id) {
+        response = { ...response, previous_response_id: null };
+      }
       markToolActivity(response);
       rememberResponseHistory(reqContext, reqContext.privacyRestore?.(response) || response);
       if (!reqContext.compactionUsageRecorded) recordResponsesUsage({

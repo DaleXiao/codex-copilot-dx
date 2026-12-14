@@ -379,7 +379,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
         }
         if (geminiTools && error?.code === "ccdx_carbon_invalid_tool_call") {
           const incomplete = { type: "response.incomplete", sequence_number: streamMetadata.sequenceNumber,
-            response: { ...streamMetadata.response, object: "response", status: "incomplete", output: [], incomplete_details: { reason: "invalid_tool_call" } } };
+            response: { ...streamMetadata.response, object: "response", status: "incomplete", previous_response_id: prepared.historyParentId ?? null, output: [], incomplete_details: { reason: "invalid_tool_call" } } };
           await writeOrDrain(res, `event: response.incomplete\ndata: ${JSON.stringify(incomplete)}\n\n`, { signal: AbortSignal.timeout(1000) }).catch(() => false);
           markResponseTerminal("incomplete", { model: upstreamModel, origin: "carbon_tool_validation", reason: "invalid_tool_call" });
           if (!res.destroyed && !res.writableEnded) res.end();
@@ -389,6 +389,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
       }, {
         signal: abort.signal, abort, onUpstreamStart: startUpstreamTimeout, streamIdleTimeoutMs,
         chatCompletionsFn, releaseRequest: releaseChatPayload, bodyText,
+        previousResponseId: prepared.historyParentId ?? null,
         ...(carbonStream ? { toolAdapter: carbonStream } : {}),
         onUpstreamResponse: (upstreamResponse) => {
           streamResponseHeaders = safeUpstreamResponseHeaders(upstreamResponse.headers, { contentType: "text/event-stream" });
@@ -418,7 +419,11 @@ async function handleResponsesChatRoute(res, options, ctx) {
   if (!parsedChat || typeof parsedChat !== "object" || Array.isArray(parsedChat)) {
     throw invalidChatResponsesResponse("Upstream Chat returned an invalid JSON payload");
   }
-  const response = chatToResponses(parsedChat, upstreamModel, { toolChoice, ...(carbonBridge ? { toolAdapter: carbonBridge } : {}) });
+  const response = chatToResponses(parsedChat, upstreamModel, {
+    toolChoice,
+    previousResponseId: prepared.historyParentId ?? null,
+    ...(carbonBridge ? { toolAdapter: carbonBridge } : {}),
+  });
   markToolActivity(response);
   markResponseTerminal(response.status, { model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason });
   rememberResponseHistory(prepared, prepared.privacyRestore?.(response) || response);

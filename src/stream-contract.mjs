@@ -1,6 +1,44 @@
 import { cancelSourceResponse } from "./source-response.mjs";
+import { isGeminiModelId } from "./models.mjs";
 
 const DEFAULT_BLANK_TOOL_ARGUMENT_LIMIT = 20;
+const DEFAULT_BLANK_RUN_TOOL_ARGUMENT_LIMIT = 32768;
+
+function hexDigitValue(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return -1;
+}
+
+function hasSplittableGeminiAssistantContent(message) {
+  if (!message || message.role !== "assistant" || !Array.isArray(message.tool_calls) || !message.tool_calls.length) {
+    return false;
+  }
+  const { content } = message;
+  return typeof content === "string" ? content.length > 0 : Array.isArray(content) && content.length > 0;
+}
+
+// Copilot's server-side Gemini converter on /chat/completions drops
+// assistant.content whenever tool_calls is present on the same message.
+// Split combined assistant turns into a text-only message followed by the
+// tool_calls message with content: null, keeping reasoning_opaque and other
+// reasoning metadata on the tool_calls message where Copilot expects it.
+export function splitGeminiToolCallContent(chatReq) {
+  if (!chatReq || !isGeminiModelId(chatReq.model) || !Array.isArray(chatReq.messages)) return chatReq;
+  if (!chatReq.messages.some(hasSplittableGeminiAssistantContent)) return chatReq;
+  const messages = [];
+  for (const message of chatReq.messages) {
+    if (!hasSplittableGeminiAssistantContent(message)) {
+      messages.push(message);
+      continue;
+    }
+    const textMessage = { role: "assistant", content: message.content };
+    if (message.name !== undefined) textMessage.name = message.name;
+    messages.push(textMessage, { ...message, content: null });
+  }
+  return { ...chatReq, messages };
+}
 
 function streamProtocolError(message, code) {
   const error = new Error(message);
@@ -64,6 +102,14 @@ export function incompleteUpstreamStream(expectedTerminator) {
 
 export function upstreamChatStreamError(event) {
   const payload = event?.error;
+  if (typeof payload === "string") {
+    const message = payload.trim().slice(0, 500);
+    if (!message) return null;
+    return streamProtocolError(
+      `Upstream Chat Completions SSE error: ${message}`,
+      "upstream_chat_stream_error",
+    );
+  }
   if (!payload || typeof payload !== "object") return null;
   const type = typeof payload.type === "string" && payload.type ? `${payload.type}: ` : "";
   const message = typeof payload.message === "string" && payload.message
@@ -76,30 +122,71 @@ export function upstreamChatStreamError(event) {
 }
 
 export class ToolArgumentDeltaGuard {
-  constructor(limit = DEFAULT_BLANK_TOOL_ARGUMENT_LIMIT) {
+  constructor(limit = DEFAULT_BLANK_TOOL_ARGUMENT_LIMIT, blankLimit = DEFAULT_BLANK_RUN_TOOL_ARGUMENT_LIMIT) {
     this.limit = limit;
+    this.blankLimit = blankLimit;
     this.whitespaceRuns = new Map();
   }
 
-  observe(callIndex, delta) {
-    if (typeof delta !== "string") return;
+  observe(callIndex, delta, { json = true } = {}) {
+    if (typeof delta !== "string" || !delta.length) return;
     const key = callIndex ?? "unknown";
-    let count = this.whitespaceRuns.get(key) || 0;
+    let state = this.whitespaceRuns.get(key);
+    if (!state) {
+      state = { rawBreaks: 0, blanks: 0, esc: false, uRemaining: 0, uHex: 0 };
+      this.whitespaceRuns.set(key, state);
+    }
     for (let i = 0; i < delta.length; i++) {
       const code = delta.charCodeAt(i);
       if (code === 13 || code === 10 || code === 9) {
-        count += 1;
-        if (count > this.limit) {
-          this.whitespaceRuns.set(key, count);
+        state.rawBreaks += 1;
+        if (state.rawBreaks > this.limit) {
           throw streamProtocolError(
             `Upstream sent more than ${this.limit} consecutive line-break or tab characters in tool arguments`,
             "upstream_tool_arguments_stalled",
           );
         }
       } else if (code !== 32) {
-        count = 0;
+        state.rawBreaks = 0;
+      }
+
+      if (state.uRemaining > 0) {
+        const digit = hexDigitValue(code);
+        if (digit < 0) {
+          state.uRemaining = 0;
+          state.blanks = 0;
+          continue;
+        }
+        state.uHex = (state.uHex << 4) | digit;
+        state.uRemaining -= 1;
+        if (state.uRemaining > 0) continue;
+        if (state.uHex === 32 || state.uHex === 9 || state.uHex === 10 || state.uHex === 13) state.blanks += 1;
+        else state.blanks = 0;
+      } else if (state.esc) {
+        state.esc = false;
+        if (code === 110 || code === 116 || code === 114) state.blanks += 1;
+        else if (code === 117) {
+          state.uRemaining = 4;
+          state.uHex = 0;
+          continue;
+        } else {
+          state.blanks = 0;
+        }
+      } else if (json && code === 92) {
+        state.esc = true;
+        continue;
+      } else if (code === 32 || code === 9 || code === 10 || code === 13) {
+        state.blanks += 1;
+      } else {
+        state.blanks = 0;
+      }
+
+      if (state.blanks > this.blankLimit) {
+        throw streamProtocolError(
+          `Upstream sent more than ${this.blankLimit} consecutive blank characters in tool arguments`,
+          "upstream_tool_arguments_stalled",
+        );
       }
     }
-    this.whitespaceRuns.set(key, count);
   }
 }

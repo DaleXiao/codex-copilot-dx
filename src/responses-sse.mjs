@@ -122,6 +122,15 @@ function inspectResponseSseEvent(state, eventName, event) {
     if (typeof event.response.model === "string" && event.response.model) state.response.model = event.response.model;
   }
   let changed = normalizeMessageIds(state, event, eventType);
+  if (state.previousResponseId !== undefined && event.response && typeof event.response === "object" && !Array.isArray(event.response)) {
+    if (state.previousResponseId !== null && event.response.previous_response_id !== state.previousResponseId) {
+      event.response.previous_response_id = state.previousResponseId;
+      changed = true;
+    } else if (state.previousResponseId === null && typeof event.response.previous_response_id === "string" && event.response.previous_response_id) {
+      event.response.previous_response_id = null;
+      changed = true;
+    }
+  }
   if (state.protectCompactionResult) {
     if (event.item?.type === "compaction") {
       const protectedItem = state.protectCompactionResult({ output: [event.item] }).output[0];
@@ -147,7 +156,9 @@ function inspectResponseSseEvent(state, eventName, event) {
     state.sawOutput = true;
   }
   if (eventType === "response.function_call_arguments.delta" || eventType === "response.custom_tool_call_input.delta") {
-    state.toolArgumentGuard.observe(event.output_index ?? event.item_id ?? event.call_id, event.delta);
+    state.toolArgumentGuard.observe(event.output_index ?? event.item_id ?? event.call_id, event.delta, {
+      json: eventType !== "response.custom_tool_call_input.delta",
+    });
   }
   if (!RESPONSES_TERMINAL_EVENT_TYPES.has(eventType)) return changed ? event : null;
   if (eventType === "error" || eventType === "response.failed") {

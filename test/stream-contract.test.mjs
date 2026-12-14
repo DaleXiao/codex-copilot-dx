@@ -11,7 +11,11 @@ import {
   prepareResponsesRequest,
   responseHistoryStats,
 } from "../src/adapter.mjs";
-import { ToolArgumentDeltaGuard } from "../src/stream-contract.mjs";
+import {
+  splitGeminiToolCallContent,
+  ToolArgumentDeltaGuard,
+  upstreamChatStreamError,
+} from "../src/stream-contract.mjs";
 import { flushUsageWritesForTests, readUsageRecords } from "../src/usage.mjs";
 
 async function invokeAdapter(options, { url = "/v1/responses", body } = {}) {
@@ -531,4 +535,110 @@ test("Responses SSE transformer keeps sequence numbers monotonic when another it
   const output = Buffer.concat(chunks).toString("utf8");
   const sequences = [...output.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json).sequence_number);
   assert.deepEqual(sequences, [0, 2, 3, 4]);
+});
+
+test("splitGeminiToolCallContent splits combined Gemini assistant content from tool_calls while preserving reasoning_opaque", () => {
+  const toolCall = { id: "call_1", type: "function", function: { name: "check_job", arguments: "{}" } };
+  const combined = {
+    role: "assistant",
+    name: "worker",
+    content: "Progress update before calling the tool.",
+    tool_calls: [toolCall],
+    reasoning_text: "Need to check the job.",
+    reasoning_opaque: "opaque-thought-signature",
+  };
+  const original = {
+    model: "gemini-4-neon",
+    messages: [
+      { role: "user", content: "Check the job" },
+      combined,
+      { role: "tool", tool_call_id: "call_1", content: "{\"status\":\"running\"}" },
+    ],
+  };
+  const split = splitGeminiToolCallContent(original);
+  assert.equal(original.messages.length, 3);
+  assert.deepEqual(split.messages, [
+    { role: "user", content: "Check the job" },
+    { role: "assistant", name: "worker", content: "Progress update before calling the tool." },
+    {
+      role: "assistant",
+      name: "worker",
+      content: null,
+      tool_calls: [toolCall],
+      reasoning_text: "Need to check the job.",
+      reasoning_opaque: "opaque-thought-signature",
+    },
+    { role: "tool", tool_call_id: "call_1", content: "{\"status\":\"running\"}" },
+  ]);
+
+  const parts = [{ type: "text", text: "Array progress.", cache_control: { type: "ephemeral" } }];
+  const prefixed = splitGeminiToolCallContent({
+    model: "copilot/gemini-4-carbon",
+    messages: [{ role: "assistant", content: parts, tool_calls: [toolCall] }],
+  });
+  assert.deepEqual(prefixed.messages, [
+    { role: "assistant", content: parts },
+    { role: "assistant", content: null, tool_calls: [toolCall] },
+  ]);
+
+  const gptReq = { model: "gpt-4.1", messages: [combined] };
+  assert.equal(splitGeminiToolCallContent(gptReq), gptReq);
+  const alreadySplit = { model: "gemini-4-neon", messages: [{ role: "assistant", content: null, tool_calls: [toolCall] }] };
+  assert.equal(splitGeminiToolCallContent(alreadySplit), alreadySplit);
+});
+
+test("upstreamChatStreamError recognizes bare-string SSE errors and ignores blank or null strings", async () => {
+  const bare = upstreamChatStreamError({ error: "model overloaded" });
+  assert.equal(bare?.code, "upstream_chat_stream_error");
+  assert.equal(bare?.statusCode, 502);
+  assert.match(bare?.message || "", /model overloaded/);
+  assert.equal(upstreamChatStreamError({ error: "" }), null);
+  assert.equal(upstreamChatStreamError({ error: "   " }), null);
+  assert.equal(upstreamChatStreamError({ error: null }), null);
+
+  const wire = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {"error":"backend overloaded"}\n\ndata: [DONE]\n\n';
+  const result = await invokeAdapter({
+    chatCompletionsFn: async () => sseResponse(wire),
+  }, {
+    body: { model: "gpt-4o", stream: true, input: "hello" },
+  });
+  assert.equal(result.status, 200);
+  assert.match(result.text, /upstream_chat_stream_error/);
+  assert.match(result.text, /backend overloaded/);
+  assert.doesNotMatch(result.text, /response\.completed/);
+});
+
+test("tool argument guard trips on runaway pure spaces and JSON-escaped whitespace across chunk splits", () => {
+  const spaceGuard = new ToolArgumentDeltaGuard(20, 64);
+  spaceGuard.observe(0, " ".repeat(64));
+  spaceGuard.observe(0, "x");
+  spaceGuard.observe(0, " ".repeat(64));
+  assert.throws(() => spaceGuard.observe(0, " "), (error) => error.code === "upstream_tool_arguments_stalled");
+
+  const escapeGuard = new ToolArgumentDeltaGuard(20, 12);
+  escapeGuard.observe(0, '{"code":"a();\\');
+  escapeGuard.observe(0, 'n\\t\\r\\u00');
+  escapeGuard.observe(0, '20\\u0009\\u000a\\u000D\\u0020\\n\\n\\n\\n');
+  assert.throws(() => escapeGuard.observe(0, "\\n"), (error) => error.code === "upstream_tool_arguments_stalled");
+
+  // Escaped backslash followed by literal "n" is not whitespace, and raw custom-tool mode ignores JSON escapes.
+  const literalGuard = new ToolArgumentDeltaGuard(20, 8);
+  literalGuard.observe(0, "\\\\n".repeat(20));
+  literalGuard.observe(1, "\\n".repeat(20), { json: false });
+  assert.throws(() => literalGuard.observe(1, " ".repeat(9), { json: false }), (error) => error.code === "upstream_tool_arguments_stalled");
+});
+
+test("native Responses stream trips on pure-space runaway in function and custom tool inputs", async () => {
+  const payload = " ".repeat(32769);
+  for (const type of ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]) {
+    const wire = `event: ${type}\ndata: ${JSON.stringify({ type, output_index: 0, delta: payload })}\n\n`;
+    const result = await invokeAdapter({
+      responsesFn: async () => sseResponse(wire),
+    }, {
+      body: { model: "gpt-5.6-sol", stream: true, input: "hello" },
+    });
+    assert.equal(result.status, 200);
+    assert.match(result.text, /event: response\.failed/);
+    assert.match(result.text, /upstream_tool_arguments_stalled/);
+  }
 });

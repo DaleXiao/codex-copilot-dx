@@ -64,7 +64,7 @@ export function checkedApi(value) {
         || !/^[a-f0-9]{32}$/.test(model.metadata.deployment || "") || !Number.isFinite(Date.parse(model.metadata.checked_at)))
       || model.context_window !== undefined && (!Number.isSafeInteger(model.context_window) || model.context_window < 1)
       || model.reasoning_efforts !== undefined && (!Array.isArray(model.reasoning_efforts) || model.reasoning_efforts.length > 8
-        || model.reasoning_efforts.some(effort => !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)))) throw accessError("ccdx_api_models_invalid");
+        || model.reasoning_efforts.some(effort => !["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"].includes(effort)))) throw accessError("ccdx_api_models_invalid");
     seen.add(model.id);
   }
   if (value.checked_at !== undefined && (typeof value.checked_at !== "string" || !Number.isFinite(Date.parse(value.checked_at)))) throw accessError("ccdx_api_config_invalid");

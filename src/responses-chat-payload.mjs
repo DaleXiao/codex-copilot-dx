@@ -32,8 +32,8 @@ function jsonPayload(value, assertActive) {
   });
 }
 
-function chatRequest(responsesBody, stream, reasoningEfforts, cacheSupport, flattenSystemText) {
-  const chatReq = responsesToChat(responsesBody, { reasoningEfforts, cacheSupport, flattenSystemText, stream: Boolean(stream) });
+function chatRequest(responsesBody, stream, reasoningEfforts, cacheSupport, flattenSystemText, audioSupport) {
+  const chatReq = responsesToChat(responsesBody, { reasoningEfforts, cacheSupport, audioSupport, flattenSystemText, stream: Boolean(stream) });
   delete chatReq.max_tokens;
   return stream ? withChatStreamUsage(chatReq) : chatReq;
 }
@@ -83,13 +83,15 @@ export async function prepareResponsesChatPayload(reqContext, {
   useSavedLimit = false,
   reasoningEfforts,
   cacheSupport,
+  audioSupport,
   flattenSystemText,
   signal,
   stream = false,
 } = {}) {
   assertActive?.();
+  const resolvedAudioSupport = audioSupport ?? cacheSupport?.audio === true;
   const limit = configuredBodyLimit(payloadOptions, useSavedLimit);
-  let finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
+  let finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText, resolvedAudioSupport);
   assertActive?.();
   let finalChat = jsonPayload(finalChatReq, assertActive);
   const hasInlineImage = bodyHasInlineImage(reqContext.body, assertActive);
@@ -112,7 +114,7 @@ export async function prepareResponsesChatPayload(reqContext, {
     adapted = prepared.adapted;
     stage = prepared.stage;
     if (prepared.adapted) {
-      finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
+      finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText, resolvedAudioSupport);
       assertActive?.();
       finalChat = jsonPayload(finalChatReq, assertActive);
     }
@@ -137,7 +139,7 @@ export async function prepareResponsesChatPayload(reqContext, {
       initialBodyBytes: responsesPayload.bodyBytes,
     });
     if (!trimmed.adapted) break;
-    const candidateChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText);
+    const candidateChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText, resolvedAudioSupport);
     assertActive?.();
     const candidateChat = jsonPayload(candidateChatReq, assertActive);
     if (candidateChat.bodyBytes >= finalChat.bodyBytes) {

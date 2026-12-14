@@ -24,7 +24,12 @@ export function apiModelMetadata(model, { deployment, checked_at }) {
     put("structured_output", caps.structured_outputs?.supported);
     if (typeof caps.server_tools?.web_search?.supported === "boolean") put("web_search", caps.server_tools.web_search.supported ? ["messages"] : []);
     // Image/PDF flags do not establish support for arbitrary files or audio.
-    if (caps.image_input?.supported === true) put("input_modalities", ["text", "image"]);
+    if (caps.image_input?.supported === true || caps.audio_input?.supported === true) {
+      const modalities = ["text"];
+      if (caps.image_input?.supported === true) modalities.push("image");
+      if (caps.audio_input?.supported === true) modalities.push("audio");
+      put("input_modalities", modalities);
+    }
     // Native input/output limits must not leak to another gateway API.
     delete values.max_input_tokens;
   }

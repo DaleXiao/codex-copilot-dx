@@ -3,6 +3,7 @@ import { httpError } from "./http-errors.mjs";
 import { invalidUpstreamStream } from "./stream-contract.mjs";
 import { responseFailedEvent } from "./stream-errors.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
+import { responseReasoningContext } from "./reasoning-included.mjs";
 import { sourceResponseAccepted } from "./source-response.mjs";
 import { isResponsesOutputEvent, markFirstOutput, markOutputTokens, markRequestObservation, markToolActivity, responsesTimingSource } from "./stream-performance.mjs";
 
@@ -113,6 +114,8 @@ function parseResponseSseFields(chunk, bareCR) {
 function inspectResponseSseEvent(state, eventName, event) {
   const eventType = event.type || (event.error ? "error" : eventName);
   if (event.item || event.response?.output) markToolActivity(event);
+  const reasoningContext = responseReasoningContext(event.response);
+  if (reasoningContext) state.reasoningContext = reasoningContext;
   const previousSequence = state.lastSequence;
   const sequence = event.sequence_number;
   if (Number.isSafeInteger(sequence) && sequence >= 0) state.lastSequence = Math.max(previousSequence, sequence);

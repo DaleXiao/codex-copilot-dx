@@ -223,7 +223,7 @@ export function finalizeEncryptedHistoryRebase(reqContext) {
 }
 
 export function stripUnsupportedGpt6ServiceTier(body, requestedModel, upstreamModel, priorityTierModel) {
-  if (requestedModel.startsWith("gpt-6-")
+  if (/^gpt-6[.-]/.test(requestedModel)
     && upstreamModel === requestedModel
     && !priorityTierModel
     && body.service_tier === "priority") {

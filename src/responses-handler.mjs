@@ -317,8 +317,14 @@ async function handleResponsesChatRoute(res, options, ctx) {
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
-  const chatSupport = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
-    ?.find(model => model?.id === upstreamModel)?.capabilities?.supports;
+  const chatModel = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
+    ?.find(model => model?.id === upstreamModel);
+  const rawSupport = chatModel?.capabilities?.supports;
+  const chatAudio = provider.id !== "github"
+    && (chatModel?.protocol_capabilities?.chat?.values?.input_modalities
+      || chatModel?.capability?.values?.input_modalities)?.includes("audio") === true;
+  const chatSupport = chatAudio ? { ...rawSupport, audio: true }
+    : rawSupport?.audio ? { ...rawSupport, audio: false } : rawSupport;
   const geminiTools = provider.id === "github" && isGeminiModelId(upstreamModel);
   const chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
   let carbonBridge = null, carbonStream = null;
@@ -529,6 +535,7 @@ export function createResponsesHandler(options) {
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
           importCompactionMappings: compactionContext?.importMappings, reserveHistory: releaseRequest.reserveResponseHistory,
           streamIdleTimeoutMs, keepaliveIntervalMs,
+          reasoningIncludedKey: provider.id?.startsWith("api_") ? `${routePlan.profile}\0${upstreamModel}` : null,
           ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
         });
         if (result?.successful) imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));

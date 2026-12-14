@@ -1,4 +1,5 @@
 import { markToolActivity } from "./stream-performance.mjs";
+import { defaultReasoningIncludedCache, responseReasoningContext } from "./reasoning-included.mjs";
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader } from "./source-response.mjs";
 import { responses as copilotResponses } from "./copilot.mjs";
 import {
@@ -97,9 +98,13 @@ function storeCompletedResponse(reqContext, completed) {
   });
 }
 
-function streamHeaders(resp) {
+function streamHeaders(resp, reasoningIncluded = false) {
   return {
-    ...safeUpstreamResponseHeaders(resp.headers, { defaultContentType: "text/event-stream", allowReasoningIncluded: resp.ok }),
+    ...safeUpstreamResponseHeaders(resp.headers, {
+      defaultContentType: "text/event-stream",
+      allowReasoningIncluded: resp.ok,
+      reasoningIncluded,
+    }),
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
   };
@@ -172,12 +177,18 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     await requireUpstreamEventStream(resp);
     options.onStreamStart?.();
     options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
-    const headers = streamHeaders(resp);
+    const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
+    const reasoningKey = options.reasoningIncludedKey || null;
     let headersSent = false;
     const writeHeaders = () => {
       if (headersSent || res.headersSent || res.destroyed || res.writableEnded) return;
       headersSent = true;
-      res.writeHead(resp.status, headers);
+      const inferredReasoning = Boolean(reasoningKey) && !streamState.failure && (
+        streamState.reasoningContext
+          ? streamState.reasoningContext === "all_turns"
+          : reasoningCache.has(reasoningKey)
+      );
+      res.writeHead(resp.status, streamHeaders(resp, inferredReasoning));
     };
     const reader = sourceResponseReader(resp);
     let readerClosed = false;
@@ -313,6 +324,9 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       } else if (streamState.failure) {
         markStreamFailure();
         markResponseTerminal("failed", { model: reqContext.body?.model, origin: "upstream_event" });
+      }
+      if (reasoningKey && !streamState.failure && streamState.reasoningContext) {
+        reasoningCache.observe(reasoningKey, streamState.reasoningContext);
       }
       storeCompletedResponse(reqContext, streamState.completed);
       if (!res.writableEnded) res.end();
@@ -457,9 +471,17 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
           reason: response.incomplete_details?.reason,
         });
       }
+      const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
+      const reasoningKey = options.reasoningIncludedKey || null;
+      const reasoningContext = response.status !== "failed" ? responseReasoningContext(original) : "";
+      if (reasoningKey && reasoningContext) reasoningCache.observe(reasoningKey, reasoningContext);
+      const reasoningIncluded = Boolean(reasoningKey) && response.status !== "failed" && (
+        reasoningContext ? reasoningContext === "all_turns" : reasoningCache.has(reasoningKey)
+      );
       res.writeHead(resp.status, safeUpstreamResponseHeaders(resp.headers, {
         contentType: "application/json",
         allowReasoningIncluded: response.status !== "failed",
+        reasoningIncluded,
       }));
       res.end(response === original ? data : JSON.stringify(response));
       return { successful: response.status !== "failed" && response.status !== "incomplete", compacted: false };

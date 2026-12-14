@@ -207,6 +207,7 @@ export function createLocalPrivacy(options = {}) {
   const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
   const snapshot = () => { const saved = settings(), detector = model.snapshot(), detectionSnap = detection.snapshot(), ruleStats = rules.stats(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
+    image_masking_supported: detector.image_masking_supported ?? (detector.image_masking === true ? true : Boolean(paths.imageMaskingSupported)),
     effective_enabled: saved.enabled && detector.state === "ready",
     behind_until: behindRemaining > 0 ? new Date(behindUntil).toISOString() : null, behind_remaining_ms: behindRemaining,
     behind_wait_ms: behindWaitMs, normal_wait_ms: balancedWaitMs,
@@ -308,10 +309,10 @@ export function createLocalPrivacy(options = {}) {
           engine: saved.ocr_engine,
           ocrImage: typeof model.ocrImage === "function"
             ? args => model.ocrImage(args)
-            : async () => ({ unread: true, reason: "component_upgrade_required" }),
+            : async () => ({ unread: true, reason: paths.imageMaskingSupported ? "component_upgrade_required" : "platform_unsupported" }),
           redactImage: typeof model.redactImage === "function"
             ? args => model.redactImage(args)
-            : async () => ({ unread: true, reason: "component_upgrade_required" }),
+            : async () => ({ unread: true, reason: paths.imageMaskingSupported ? "component_upgrade_required" : "platform_unsupported" }),
           detectTexts: (texts, ctx) => detection.find(texts, {
             ...ctx,
             allowPartial: balanced,
@@ -389,6 +390,33 @@ export function createLocalPrivacy(options = {}) {
         });
       } else current.sessions.push(session);
   }
+  function triggerComponentUpgrade() {
+    if (typeof model.download !== "function" || pending || clearingDiskCaches) return;
+    const current = ++generation;
+    const work = (async () => {
+      await model.download({ background: true });
+      if (disposed || current !== generation) return;
+      const detector = model.snapshot?.() || {};
+      if (detector.state === "ready" && !detection.busy() && !detector.pending_checks
+        && detector.component_release && detector.target_component_release
+        && detector.component_release !== detector.target_component_release
+        && detector.component_update === "staged") {
+        detection.clearMemoryCache();
+        diskCache.deactivateAndWipe({ unlinkDisk: false });
+        await model.load();
+        if (disposed || current !== generation) return;
+        syncDiskCache({ allowLoadKey: true, forceUnlink: true });
+      }
+    })();
+    pending = work;
+    void work.catch(() => {
+      // Non-destructive background upgrade: preserve verified legacy text redaction while reporting component_update_error.
+    }).finally(() => {
+      if (pending === work) pending = null;
+      invalidateCacheProbe();
+      changes.changed();
+    });
+  }
   async function action(input) {
     if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache", "images", "ocr_engine"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
@@ -409,12 +437,25 @@ export function createLocalPrivacy(options = {}) {
       if (typeof input.personal !== "boolean") throw privacyFailure("action_invalid");save({ privacy_personal: input.personal }, input.revision);
     } else if (input.action === "images") {
       if (typeof input.images !== "boolean") throw privacyFailure("action_invalid");
+      if (input.images && !snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
       save({ privacy_images: input.images }, input.revision);
       if (!input.images) void model.unloadOcr?.().catch(() => {});
+      else {
+        const detector = model.snapshot?.() || {};
+        if (detector.state === "ready" && !detector.image_masking
+          && detector.target_component_release && detector.component_release !== detector.target_component_release) {
+          triggerComponentUpgrade();
+        }
+      }
+    } else if (input.action === "upgrade_component") {
+      if (!snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
+      if (pending || clearingDiskCaches) return snapshot();
+      triggerComponentUpgrade();
     } else if (input.action === "ocr_engine") {
       if (!PRIVACY_OCR_ENGINES.includes(input.ocr_engine)) throw privacyFailure("action_invalid");
       save({ privacy_ocr_engine: input.ocr_engine }, input.revision);
     } else if (input.action === "ocr_download") {
+      if (!snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
       if (typeof model.downloadOcr !== "function") throw privacyFailure("download_unavailable");
       if (ocrPending) return snapshot();
       const work = model.downloadOcr();
@@ -644,8 +685,19 @@ export function createLocalPrivacy(options = {}) {
       const current = ++generation, requestedMode = input.mode;
       const work = (async () => {
         actionError = null;behindUntil = 0;loadKey();
-        if (!await model.installed({ current: true })) await model.download({ background: model.snapshot().state === "ready" });
+        if (!await model.installed({ current: true })) {
+          const hadLegacy = await model.installed({ current: false });
+          try {
+            await model.download({ background: model.snapshot().state === "ready" || hadLegacy });
+          } catch (error) {
+            if (!hadLegacy && !await model.installed({ current: false })) throw error;
+          }
+        }
         if (current !== generation) return;
+        if (isStagedUpgradeReadyForIdleSwitch(model.snapshot?.() || {})) {
+          detection.clearMemoryCache();
+          diskCache.deactivateAndWipe({ unlinkDisk: false });
+        }
         await model.load();if (current !== generation) return;
         save({ privacy_enabled: true, ...(requestedMode ? { privacy_mode: requestedMode } : {}) }, input.revision);
         syncDiskCache({ allowLoadKey: true, forceUnlink: true });

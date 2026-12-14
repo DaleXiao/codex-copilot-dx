@@ -233,6 +233,7 @@ async function runBounded(items, concurrency, fn) {
 function throwForStrictUnread(reason) {
   if (reason === "ocr_model_missing") throw privacyFailure("ocr_model_missing");
   if (reason === "component_upgrade_required") throw privacyFailure("image_component_upgrade_required");
+  if (reason === "platform_unsupported") throw privacyFailure("image_platform_unsupported");
   throw privacyFailure("image_unread");
 }
 

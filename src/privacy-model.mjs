@@ -10,8 +10,13 @@ import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasForeignActivePrivacyLease, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.6.16";
+export const PRIVACY_COMPONENT_RELEASE = "1.6.19";
+export const PRIVACY_LEGACY_INTEL_MAC_RELEASE = "1.3.13";
 export const PRIVACY_COMPONENT_ABI = 1;
+export const PRIVACY_IMAGE_MASKING_TARGETS = Object.freeze(["darwin-arm64", "win32-arm64", "win32-x64"]);
+export function privacyImageMaskingSupported({ platform = process.platform, arch = process.arch } = {}) {
+  return PRIVACY_IMAGE_MASKING_TARGETS.includes(`${platform}-${arch}`);
+}
 export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx", bytes: 330781, sha256: "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a" },
   { name: "model_int8.onnx_data", bytes: 37124608, sha256: "0ba34216ceead01e0ae2dfd8e46d52b67e7aee80b04f722d9b758613a91c0067" },
@@ -51,6 +56,7 @@ export function privacyFailure(code, phase = "check", extra = {}) {
     : code === "image_unread" ? "An inline image could not be checked by local OCR. Nothing was sent; check Settings or switch to Balanced mode."
     : code === "ocr_model_missing" ? "The optional high-accuracy OCR model is not downloaded. Download it in Settings or switch OCR engine to Auto."
     : code === "image_component_upgrade_required" ? "The installed local privacy component does not support image OCR yet. Update the component or disable image redaction."
+    : code === "image_platform_unsupported" ? "Local image OCR redaction is not supported on this platform (Intel Mac uses the legacy text-only privacy component)."
     : "Local privacy check could not finish. Nothing was sent; review Settings.";
   const retryAfter = Number.isInteger(extra.retryAfter) && extra.retryAfter > 0
     ? extra.retryAfter
@@ -80,8 +86,10 @@ export function privacyPaths(options = {}) {
   const cacheBase = env.XDG_CACHE_HOME || (platform === "win32" ? env.LOCALAPPDATA || path.join(home, "AppData", "Local") : path.join(home, ".cache"));
   const legacyRoot = path.join(cacheBase, "codex-copilot-dx", "privacy");
   const root = path.join(cacheBase, "codex-copilot-dx", "privacy-v2");
-  const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
-  const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
+  const target = `${platform}-${arch}`;
+  const imageMaskingSupported = privacyImageMaskingSupported({ platform, arch });
+  const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${target}${platform === "win32" ? ".exe" : ""}`;
+  const release = platform === "darwin" && arch === "x64" ? PRIVACY_LEGACY_INTEL_MAC_RELEASE : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
   const model = path.join(root, PRIVACY_MODEL_REVISION);
   const ocr = path.join(root, "ocr", PRIVACY_OCR_MODEL_REVISION);
@@ -94,7 +102,7 @@ export function privacyPaths(options = {}) {
   const legacyCoremlCache = platform === "darwin" ? path.join(legacyModel, "coreml") : null;
   const legacyE5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
   return {
-    root, components, release, model, ocr, coremlCache, e5rtHome, e5rtCache,
+    root, components, target, release, imageMaskingSupported, model, ocr, coremlCache, e5rtHome, e5rtCache,
     legacyRoot, legacyComponents, legacyModel, legacyCoremlCache, legacyE5rtCache,
     name, runner: path.join(component, name), receipt: path.join(component, name + ".json"),
     legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json"),
@@ -450,6 +458,7 @@ export function createPrivacyModel(options = {}) {
   }
   async function download({ background = false } = {}) {
     if (install) return install;
+    upgradeAttempted = true;
     stopped = false;downloadAbort = new AbortController();const signal = downloadAbort.signal;
     const report = next => {
       if (!background) return set(next);
@@ -496,12 +505,17 @@ export function createPrivacyModel(options = {}) {
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
       await pruneSupersededComponents();
       report({ state: background ? "staged" : "installed", error: null });
-    })().catch(error => {
+    })().catch(async error => {
       if (signal.aborted || stopped) {
         report({ state: background ? null : "not_downloaded", error: null });
         throw privacyFailure("cancelled");
       }
-      report({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });
+      const errorCode = error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable";
+      if (!background && !child && await verifiedComponent(false)) {
+        set({ state: "installed", error: null, component_update: "error", component_update_error: errorCode });
+      } else {
+        report({ state: "error", error: errorCode });
+      }
       if (error.code === "ccdx_privacy_shared_cache_busy") throw error;
       throw privacyFailure("download_unavailable");
     }).finally(() => {
@@ -531,11 +545,12 @@ export function createPrivacyModel(options = {}) {
     set({
       state: stopped ? "installed" : "error", device_error: null,
       error: stopped ? null : "ccdx_privacy_engine_unavailable",
-      window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false,
+      window_cache_entries: null, window_cache_bytes: null,
+      image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
     });
   }
   function load({ bypassBackoff = true } = {}) {
-    if (child && state.state === "ready" && !install && !jobs.size && !imageJobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
+    if (child && state.state === "ready" && !install && !jobs.size && !imageJobs.size && componentRelease !== paths.release && state.component_update === "staged") stopWorker({ abortDownloads: false });
     stopped = false;
     if (bypassBackoff) resetBackoff();
     if (ready) return ready;
@@ -579,6 +594,7 @@ export function createPrivacyModel(options = {}) {
         }
         activeRunner = component.runner;componentRelease = component.release;
         set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
+          image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
           ...(componentRelease === paths.release ? { component_update: null, component_update_error: null } : {}) });
         return await new Promise((resolve, rejectPromise) => {
         let timer;
@@ -749,7 +765,9 @@ export function createPrivacyModel(options = {}) {
     if (signal?.aborted) throw signal.reason;
     if (stopped || !child || !child.stdin || child.stdin.destroyed) throw privacyFailure("engine_unavailable");
     if (!state.image_masking) {
-      return { unread: true, reason: "component_upgrade_required", error: "Installed local privacy component does not support image OCR" };
+      return paths.imageMaskingSupported
+        ? { unread: true, reason: "component_upgrade_required", error: "Installed local privacy component does not support image OCR" }
+        : { unread: true, reason: "platform_unsupported", error: "Local image OCR is not supported on this platform" };
     }
     if (imageJobs.size >= 4) throw privacyFailure("busy");
     const id = ++serial;
@@ -817,15 +835,24 @@ export function createPrivacyModel(options = {}) {
     if (!child || state.state !== "ready" || !state.image_masking) return;
     await sendImageOp({ op: "ocr_unload" }, { timeoutMs: 5000 }).catch(() => {});
   }
-  function stop() {
-    stopped = true;downloadAbort?.abort();ocrDownloadAbort?.abort();resetBackoff();
+  function stopWorker({ abortDownloads = true } = {}) {
+    stopped = true;
+    if (abortDownloads) { downloadAbort?.abort();ocrDownloadAbort?.abort(); }
+    resetBackoff();
     if (!jobs.size && !imageJobs.size) {
       loadGeneration++;
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
       child = null;ready = null;componentRelease = null;line = "";current?.kill();
-      set({ state: "installed", device_error: null, error: null, window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false });
+      set({
+        state: "installed", device_error: null, error: null,
+        window_cache_entries: null, window_cache_bytes: null,
+        image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
+      });
     }
+  }
+  function stop() {
+    stopWorker({ abortDownloads: true });
   }
   async function stopAndWait({ timeoutMs = 6000 } = {}) {
     const pendingLoad = ready, pendingInstall = install, pendingOcrInstall = ocrInstall;
@@ -880,6 +907,7 @@ export function createPrivacyModel(options = {}) {
     }
     return {
       ...state,
+      image_masking_supported: paths.imageMaskingSupported,
       ocr_model: { ...ocrState },
       component_release: componentRelease,
       target_component_release: paths.release,
@@ -912,7 +940,12 @@ export function createPrivacyModel(options = {}) {
         },
       );
       ocrInstallProbeAt = -Infinity;
-      set({ state: "not_downloaded", downloaded_bytes: 0, window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false });
+      set({
+        state: "not_downloaded", downloaded_bytes: 0,
+        window_cache_entries: null, window_cache_bytes: null,
+        image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
+        component_update: null, component_update_error: null,
+      });
       setOcr({ state: "not_downloaded", downloaded_bytes: 0, error: null });
     },
     close() {

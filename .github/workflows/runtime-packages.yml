@@ -62,10 +62,16 @@ jobs:
             ${{ runner.temp }}/ccdx-privacy-model/tokenizer.json
           key: privacy-weights-v2-7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4
       - name: Build optional privacy component and verify native inference
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           node scripts/privacy-component.mjs "$RUNNER_TEMP/privacy-component" "${{ matrix.target }}"
-          node scripts/privacy-native-replay.mjs "$RUNNER_TEMP/privacy-component" "$RUNNER_TEMP/ccdx-privacy-model"
+          mkdir -p "$RUNNER_TEMP/privacy-legacy-1.6.16"
+          legacy_name="ccdx-privacy-guard-1-${{ matrix.target }}"
+          if [[ "${{ matrix.target }}" == win32-* ]]; then legacy_name="$legacy_name.exe"; fi
+          gh release download v1.6.16 --repo "$GITHUB_REPOSITORY" --pattern "$legacy_name" --pattern SHA256SUMS --dir "$RUNNER_TEMP/privacy-legacy-1.6.16"
+          node scripts/privacy-native-replay.mjs "$RUNNER_TEMP/privacy-component" "$RUNNER_TEMP/ccdx-privacy-model" --legacy "$RUNNER_TEMP/privacy-legacy-1.6.16"
       - name: Verify independent CPU short batches with actual model weights
         shell: bash
         working-directory: native/privacy-guard

@@ -1,15 +1,6 @@
-# CCDX 1.6.18
+# CCDX 1.6.19
 
-- Count hardlinked Core ML and E5RT files once per cache group in the privacy panel.
+- Add optional local OCR redaction for inline images across Responses, Messages, Chat Completions, and Gemini Antigravity requests, using OS-native OCR (Apple Vision on Apple Silicon Macs, Windows OCR on Windows x64/ARM64) by default and an optional on-demand PP-OCRv6 model for dense or CJK screenshots.
+- Upgrade the optional native privacy component target to v1.6.19 on Apple Silicon and Windows x64/ARM64 while keeping Intel Macs explicitly on the legacy v1.3.13 text-only component and preserving legacy text redaction if a component upgrade is unavailable.
 
-- Configure the Copilot outbound request limit from the WebUI and see the decoded inbound and Copilot outbound limits on the Antigravity page.
-
-- Organize model sources around a source list and dedicated connection, app access and catalog views.
-- Remove locally saved Microsoft 365 configuration for disabled sources.
-
-- Decode common gzip and Zstandard request bodies in a single pass when their frame headers provide a usable size.
-- Reduce repeated work on live dashboard updates and prefetch sidebar pages on hover or focus.
-
-- Compress idle response history in background batches while keeping recently used conversations ready.
-
-Unverified: native Windows hardware.
+Unverified: native Windows hardware and Intel Mac (darwin-x64) hardware.

@@ -8,10 +8,14 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 
-test("new native component target stays on the previous release for Intel Macs", () => {
-  assert.equal(privacyPaths({ platform: "darwin", arch: "x64" }).release, "1.3.13");
+test("new native component target stays on the previous release for Intel Macs and declares image masking support explicitly", () => {
+  const intel = privacyPaths({ platform: "darwin", arch: "x64" });
+  assert.equal(intel.release, "1.3.13");
+  assert.equal(intel.imageMaskingSupported, false);
   for (const [platform, arch] of [["darwin", "arm64"], ["win32", "x64"], ["win32", "arm64"]]) {
-    assert.equal(privacyPaths({ platform, arch }).release, PRIVACY_COMPONENT_RELEASE);
+    const p = privacyPaths({ platform, arch });
+    assert.equal(p.release, PRIVACY_COMPONENT_RELEASE);
+    assert.equal(p.imageMaskingSupported, true);
   }
 });
 
@@ -449,4 +453,82 @@ test("removing the shared install waits for another instance's active download",
   assert.equal(await installer.installed(), true);
   await other.remove();
   assert.equal(await installer.installed(), false);
+});
+
+test("stop, crash, and remove clear image OCR capability state while idle component switch preserves active PP-OCRv6 download", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-img-state-"));
+  const weights = Buffer.from("synthetic weights"), runner16 = Buffer.from("runner-1.6.16"), runnerNew = Buffer.from("runner-new");
+  const detBytes = Buffer.from("det-onnx");
+  const ocrEntered = Promise.withResolvers(), ocrRelease = Promise.withResolvers();
+  let childRef = null;
+  const model = createPrivacyModel({
+    home, env: {}, platform: "darwin", arch: "arm64",
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    ocrModelFiles: [{ name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha(detBytes) }],
+    fetchImpl: async url => {
+      if (url.includes("det.onnx")) {
+        ocrEntered.resolve();
+        await ocrRelease.promise;
+        const res = new Response(detBytes, { status: 200 });
+        Object.defineProperty(res, "url", { value: url });
+        return res;
+      }
+      if (url.endsWith("SHA256SUMS")) return new Response(`${sha(runnerNew)}  ${model.paths.name}\n`);
+      return new Response(runnerNew);
+    },
+    spawnImpl: file => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stdin = new Writable({ write(_b, _e, done) { done(); } });
+      child.kill = () => {};
+      childRef = child;
+      const isNew = file.includes(PRIVACY_COMPONENT_RELEASE);
+      setImmediate(() => child.stdout.write(JSON.stringify({
+        ready: true, backend: "CPU",
+        ...(isNew ? { image_masking: true, system_ocr: "vision", ocr_engines: ["vision", "ppocr"] } : {}),
+      }) + "\n"));
+      return child;
+    },
+  });
+  t.after(async () => { model.close(); await fs.rm(home, { recursive: true, force: true }); });
+
+  await fs.mkdir(model.paths.model, { recursive: true });
+  await fs.writeFile(path.join(model.paths.model, "model"), weights);
+  const legacyFile = path.join(model.paths.components, "1.6.16", model.paths.name);
+  await fs.mkdir(path.dirname(legacyFile), { recursive: true });
+  await fs.writeFile(legacyFile, runner16);
+  await fs.writeFile(legacyFile + ".json", JSON.stringify({
+    release: "1.6.16", sha256: sha(runner16), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION,
+  }));
+
+  await model.load();
+  assert.equal(model.snapshot().component_release, "1.6.16");
+  assert.equal(model.snapshot().image_masking, false);
+  await model.download({ background: true });
+  assert.equal(model.snapshot().component_update, "staged");
+
+  // Start PP-OCRv6 download, then trigger idle component switch via load(); PP-OCRv6 download must NOT be aborted.
+  const ocrDl = model.downloadOcr();
+  await ocrEntered.promise;
+  await model.load();
+  assert.equal(model.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
+  assert.equal(model.snapshot().image_masking, true);
+  assert.equal(model.snapshot().system_ocr, "vision");
+  ocrRelease.resolve();
+  await ocrDl;
+  assert.equal(model.snapshot().ocr_model.state, "installed");
+
+  // Unexpected worker crash clears image_masking & system_ocr immediately.
+  childRef.emit("exit", 1);
+  assert.equal(model.snapshot().state, "error");
+  assert.equal(model.snapshot().image_masking, false);
+  assert.equal(model.snapshot().system_ocr, null);
+  assert.deepEqual(model.snapshot().ocr_engines, []);
+
+  // Reload confirms capability again, then stop() clears capability state.
+  await model.load();
+  assert.equal(model.snapshot().image_masking, true);
+  model.stop();
+  assert.equal(model.snapshot().image_masking, false);
+  assert.equal(model.snapshot().system_ocr, null);
 });

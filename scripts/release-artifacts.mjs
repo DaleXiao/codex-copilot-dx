@@ -18,6 +18,30 @@ for (const file of ["README.md", "docs/REFERENCE.md"]) {
     }
   }
 }
+const { PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_IMAGE_MASKING_TARGETS, PRIVACY_LEGACY_INTEL_MAC_RELEASE, privacyPaths } = await import("../src/privacy-model.mjs");
+const compareVersions = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
+if (!/^\d+\.\d+\.\d+$/.test(PRIVACY_COMPONENT_RELEASE) || compareVersions(PRIVACY_COMPONENT_RELEASE, version) > 0) {
+  throw Error(`Privacy component release ${PRIVACY_COMPONENT_RELEASE} exceeds package version ${version}`);
+}
+const sortedTargets = [...RELEASE_TARGETS].sort();
+const sortedImageTargets = [...PRIVACY_IMAGE_MASKING_TARGETS].sort();
+if (sortedTargets.length !== sortedImageTargets.length || sortedTargets.some((t, i) => t !== sortedImageTargets[i])) {
+  throw Error("Privacy image masking target matrix differs from release targets");
+}
+const privacyAssets = [];
+for (const target of RELEASE_TARGETS) {
+  const [platform, arch] = target.split("-");
+  const paths = privacyPaths({ platform, arch });
+  const expectedAsset = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${target}${target.startsWith("win32") ? ".exe" : ""}`;
+  if (paths.release !== PRIVACY_COMPONENT_RELEASE || !paths.imageMaskingSupported || paths.name !== expectedAsset) {
+    throw Error(`Privacy component runtime target mismatch for ${target}`);
+  }
+  privacyAssets.push(expectedAsset);
+}
+const intelMacPaths = privacyPaths({ platform: "darwin", arch: "x64" });
+if (intelMacPaths.release !== PRIVACY_LEGACY_INTEL_MAC_RELEASE || intelMacPaths.imageMaskingSupported) {
+  throw Error("Intel Mac privacy component boundary drifted from legacy text-only release");
+}
 const result = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath || fileURLToPath(new URL("../lib/node_modules/npm/bin/npm-cli.js", `file://${process.execPath}`)), "pack", "--ignore-scripts", "--json", "--pack-destination", output], { cwd: root, encoding: "utf8" }));
 const entries = Array.isArray(result) ? result : Object.values(result), name = `codex-copilot-dx-${version}.tgz`;
 if (entries.length !== 1 || entries[0].filename !== name) throw Error("Unexpected package artifact");
@@ -28,12 +52,19 @@ for (const [source, destination] of [["src/release-install.mjs", "ccdx-install.m
 }
 const names = [name, "ccdx-install.mjs", "install.sh", "install.ps1"];
 for (const target of RELEASE_TARGETS) {
-  for (const file of [`codex-copilot-dx-${version}-${target}.tgz`, `ccdx-privacy-guard-1-${target}${target.startsWith("win32") ? ".exe" : ""}`]) {
+  for (const file of [`codex-copilot-dx-${version}-${target}.tgz`, `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${target}${target.startsWith("win32") ? ".exe" : ""}`]) {
     if (fs.existsSync(path.join(output, file))) names.push(file);
   }
 }
 fs.writeFileSync(path.join(output, "SHA256SUMS"), names.map(file => `${createHash("sha256").update(fs.readFileSync(path.join(output, file))).digest("hex")}  ${file}\n`).join(""));
 fs.writeFileSync(path.join(output, "package-manifest.json"), JSON.stringify({ ...entries[0],
   commit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+  privacy_component: {
+    release: PRIVACY_COMPONENT_RELEASE,
+    abi: PRIVACY_COMPONENT_ABI,
+    targets: [...RELEASE_TARGETS],
+    assets: privacyAssets,
+    legacy_intel_mac_release: PRIVACY_LEGACY_INTEL_MAC_RELEASE,
+  },
   ...(process.env.CCDX_CI_RUN ? { ci_run: process.env.CCDX_CI_RUN } : {}) }, null, 2) + "\n");
 console.log(`Release ${version}: ${entries[0].size} bytes, ${entries[0].files.length} package files; checksummed bootstrap helpers.`);

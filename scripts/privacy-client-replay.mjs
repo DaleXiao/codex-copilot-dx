@@ -39,7 +39,7 @@ try{
  let model={load:async()=>{},find:async texts=>texts.map(()=>[]),snapshot:()=>({state:'ready'}),close(){},busy:()=>false};
  if(component){
   assert.ok(mode==='on'&&path.isAbsolute(component)&&path.isAbsolute(weights));
-  const release=opts.get('--component-release')||PRIVACY_COMPONENT_RELEASE;assert.ok([PRIVACY_COMPONENT_RELEASE,'1.3.6','1.3.9','1.3.10'].includes(release));
+  const release=opts.get('--component-release')||PRIVACY_COMPONENT_RELEASE;assert.ok([PRIVACY_COMPONENT_RELEASE,'1.6.16','1.3.6','1.3.9','1.3.10'].includes(release));
   detector=createPrivacyModel({home:root,env,fetchImpl:async()=>{throw Error('Replay forbids background downloads');}});fs.mkdirSync(detector.paths.model,{recursive:true});fs.mkdirSync(path.dirname(detector.paths.runner),{recursive:true});
   for(const file of PRIVACY_MODEL_FILES)fs.copyFileSync(path.join(weights,file.name),path.join(detector.paths.model,file.name));
   const runner=fs.readFileSync(path.join(component,detector.paths.name)),target=release==='1.3.6'?detector.paths.legacyRunner:path.join(detector.paths.components,release,detector.paths.name);fs.mkdirSync(path.dirname(target),{recursive:true});

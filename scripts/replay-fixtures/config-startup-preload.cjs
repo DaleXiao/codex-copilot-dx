@@ -7,6 +7,7 @@ const { Readable } = require("node:stream");
 const { syncBuiltinESMExports } = require("node:module");
 if (!process.env.CCDX_TEST_HOME) throw new Error("Startup replay requires an isolated profile");
 os.homedir = () => process.env.CCDX_TEST_HOME;
+process.env.CCDX_M365 = "0";
 process.env.no_proxy = [process.env.no_proxy || process.env.NO_PROXY, "startup-replay.example"].filter(Boolean).join(",");
 https.request = (options, callback) => {
   if (options.hostname !== "startup-replay.example") throw new Error("External HTTPS is disabled in startup replay");

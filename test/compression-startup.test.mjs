@@ -72,6 +72,10 @@ for (const mode of ["pending", "default-on", "removed", "timeout", "write-failur
     };
     const cold = start();
     await until(() => cold.output().includes("Ready       Local service ready"), "cold Ready");
+    const connections = await fetch(`http://127.0.0.1:${port}/_ccdx/ui/connections`, {
+      headers: { "X-CCDX-Dashboard": "1" }, signal: AbortSignal.timeout(3000),
+    }).then(response => response.json());
+    assert.equal(connections.m365_state, "disabled");
     await core();
     if (mode === "pending") {
       await until(() => cold.output().includes("Compression fixture probe received"), "probe");

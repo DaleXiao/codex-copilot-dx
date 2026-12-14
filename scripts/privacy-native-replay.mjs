@@ -72,6 +72,26 @@ async function makeSyntheticOcrPng(lines) {
   return buf.toString("base64");
 }
 
+async function stopChild(proc) {
+  if (!proc) return;
+  try { proc.stdin?.end(); } catch {}
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise(resolve => proc.once("exit", resolve));
+  try { proc.kill(); } catch {}
+  let timer;
+  try {
+    await Promise.race([
+      exited,
+      new Promise(resolve => {
+        timer = setTimeout(resolve, 5000);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function waitFor(predicate, label, timeoutMs = 120000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -149,8 +169,7 @@ try {
     if (i === 0) assert.ok(value.found[0]?.some(span => span.label === "common_secret"));
     results.push({ stage: "check", bytes: Buffer.byteLength(texts[i]), ms: Math.round(performance.now() - time), spans: value.found[0]?.length || 0 });
   }
-  child.stdin.end();
-  child.kill();
+  await stopChild(child);
   child = null;
 
   // Build deterministic synthetic PNG with a rule-matched AWS-format secret token.
@@ -247,6 +266,7 @@ try {
       await verifyRealImageRedaction(privacy, model, "fresh_install_os_ocr");
     } finally {
       privacy.close();
+      await model.stopAndWait().catch(() => {});
       model.close();
     }
   }
@@ -354,6 +374,7 @@ try {
       await verifyRealImageRedaction(privacy, model, "legacy_upgrade_os_ocr");
     } finally {
       privacy.close();
+      await model.stopAndWait().catch(() => {});
       model.close();
     }
   }
@@ -361,6 +382,6 @@ try {
   console.log(JSON.stringify({ platform: process.platform, arch: process.arch, results }));
   await fs.writeFile(path.join(directory, `privacy-native-${process.platform}-${process.arch}.json`), JSON.stringify({ results }, null, 2) + "\n");
 } finally {
-  child?.kill();
-  await fs.rm(temporary, { recursive: true, force: true });
+  await stopChild(child);
+  await fs.rm(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

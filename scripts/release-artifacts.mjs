@@ -42,7 +42,13 @@ const intelMacPaths = privacyPaths({ platform: "darwin", arch: "x64" });
 if (intelMacPaths.release !== PRIVACY_LEGACY_INTEL_MAC_RELEASE || intelMacPaths.imageMaskingSupported) {
   throw Error("Intel Mac privacy component boundary drifted from legacy text-only release");
 }
-const result = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath || fileURLToPath(new URL("../lib/node_modules/npm/bin/npm-cli.js", `file://${process.execPath}`)), "pack", "--ignore-scripts", "--json", "--pack-destination", output], { cwd: root, encoding: "utf8" }));
+const npmCli = [
+  process.env.npm_execpath,
+  path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js"),
+  path.join(path.dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js"),
+].find(candidate => candidate && fs.existsSync(candidate));
+if (!npmCli) throw Error("Unable to locate npm CLI");
+const result = JSON.parse(execFileSync(process.execPath, [npmCli, "pack", "--ignore-scripts", "--json", "--pack-destination", output], { cwd: root, encoding: "utf8" }));
 const entries = Array.isArray(result) ? result : Object.values(result), name = `codex-copilot-dx-${version}.tgz`;
 if (entries.length !== 1 || entries[0].filename !== name) throw Error("Unexpected package artifact");
 for (const [source, destination] of [["src/release-install.mjs", "ccdx-install.mjs"], ["install/install.sh", "install.sh"], ["install/install.ps1", "install.ps1"]]) {

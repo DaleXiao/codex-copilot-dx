@@ -176,9 +176,26 @@ export async function runManagementCommand(command, options = {}) {
     };
     if (path[1] === "privacy") {
       if (action === "status") return print(await request({ path: "privacy" }));
-      if (flags.preview) return print({ operation: action, saved: false, effect: action === "enable" ? "Download and prepare before activation" : "Existing protected replies retain restoration" });
-      await confirm(action === "enable" ? "Download and prepare local masking before enabling it?" : action === "remove" ? "Disable masking and delete its downloaded component and model?" : "Disable masking for later requests?");
-      return print(await changePrivacy(action));
+      const apiAction = action === "ocr-download" ? "ocr_download" : action === "ocr-remove" ? "ocr_remove" : action;
+      const previewEffect = action === "enable"
+        ? "Download and prepare before activation"
+        : action === "ocr-download"
+          ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)"
+          : action === "ocr-remove"
+            ? "Delete the optional PP-OCRv6 image OCR model; OS-native OCR remains available"
+            : "Existing protected replies retain restoration";
+      if (flags.preview) return print({ operation: action, saved: false, effect: previewEffect });
+      const prompt = action === "enable"
+        ? "Download and prepare local masking before enabling it?"
+        : action === "remove"
+          ? "Disable masking and delete its downloaded component and model?"
+          : action === "ocr-download"
+            ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)?"
+            : action === "ocr-remove"
+              ? "Delete the optional PP-OCRv6 image OCR model?"
+              : "Disable masking for later requests?";
+      await confirm(prompt);
+      return print(await changePrivacy(apiAction));
     }
     const preferenceOptions = { ...options, backupScope: "service" }, local = settingsPreferencesSnapshot(preferenceOptions);
     const effective = live => Object.fromEntries(Object.entries(live.effective || {}).filter(([key]) => Object.hasOwn(local.defaults, key)));
@@ -214,6 +231,8 @@ export async function runManagementCommand(command, options = {}) {
     if (running && values && Object.hasOwn(values, "privacy_enabled")) return print(await changePrivacy(values.privacy_enabled ? "enable" : "disable"));
     if (running && values && Object.hasOwn(values, "privacy_personal")) return print(await changePrivacy("personal", { personal: values.privacy_personal }));
     if (running && values && Object.hasOwn(values, "privacy_mode")) return print(await changePrivacy("mode", { mode: values.privacy_mode }));
+    if (running && values && Object.hasOwn(values, "privacy_images")) return print(await changePrivacy("images", { images: values.privacy_images }));
+    if (running && values && Object.hasOwn(values, "privacy_ocr_engine")) return print(await changePrivacy("ocr_engine", { ocr_engine: values.privacy_ocr_engine }));
     const body = { action: operation, revision: local.revision, ...(values ? { values } : { backup_id, scope: "service" }) };
     if (running) { const result = await request({ path: "settings", body });return print({ saved: result.preferences.values, effective: effective(result), nightly_update: result.nightly_update, effect: "Saved; restart requirements are shown in effective state" }); }
     writeSettingsPreferences(body, preferenceOptions);return print({ saved: settingsPreferencesSnapshot(preferenceOptions).values, effect: "Saved for the next CCDX start; no service was started" });

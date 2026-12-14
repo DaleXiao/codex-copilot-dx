@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/signal"
 	"sync"
@@ -11,15 +12,23 @@ import (
 	"time"
 
 	"ccdx.local/privacy/guard"
+	"ccdx.local/privacy/imgmask"
 )
 
 type request struct {
-	ID           int      `json:"id"`
-	Texts        []string `json:"texts"`
-	CancelID     int      `json:"cancel_id"`
-	CacheWindows *bool    `json:"cache_windows"`
-	PlanWindows  bool     `json:"plan_windows"`
+	ID           int            `json:"id"`
+	Op           string         `json:"op"`
+	Texts        []string       `json:"texts"`
+	CancelID     int            `json:"cancel_id"`
+	CacheWindows *bool          `json:"cache_windows"`
+	PlanWindows  bool           `json:"plan_windows"`
+	Engine       string         `json:"engine"`
+	OCRDir       string         `json:"ocr_dir"`
+	Data         string         `json:"data"`
+	ImageKey     string         `json:"image_key"`
+	Spans        []imgmask.Span `json:"spans"`
 }
+
 type span struct {
 	Start int     `json:"start"`
 	End   int     `json:"end"`
@@ -49,6 +58,10 @@ func main() {
 		"cpu_short_batch":        true,
 		"window_cache_entries":   initialEntries,
 		"window_cache_bytes":     initialBytes,
+		"image_masking":          true,
+		"system_ocr":             imgmask.System(),
+		"ocr_engines":            imgmask.Engines(),
+		"ocr_model_loaded":       imgmask.OCRModelLoaded(),
 	}
 	if backendErr != nil {
 		ready["device_error"] = backendErr.Error()
@@ -56,8 +69,15 @@ func main() {
 	out.Encode(ready)
 	var outputMu, activeMu sync.Mutex
 	active := map[int]context.CancelFunc{}
+	activeImg := map[int]struct{}{}
 	var jobs sync.WaitGroup
+	emit := func(reply map[string]any) {
+		outputMu.Lock()
+		_ = out.Encode(reply)
+		outputMu.Unlock()
+	}
 	drainModel := func() {
+		imgmask.Unload()
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = m.CloseContext(closeCtx)
 		closeCancel()
@@ -81,7 +101,7 @@ func main() {
 	}()
 	sem := make(chan struct{}, guard.Cores())
 	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 65536), 16*1024*1024)
+	in.Buffer(make([]byte, 65536), 32*1024*1024)
 	for in.Scan() {
 		var r request
 		if json.Unmarshal(in.Bytes(), &r) != nil {
@@ -96,12 +116,120 @@ func main() {
 			}
 			continue
 		}
-		if r.ID < 1 || len(r.Texts) > 8192 {
+		if r.ID < 1 {
+			os.Exit(4)
+		}
+		switch r.Op {
+		case "ocr_unload":
+			imgmask.Unload()
+			emit(map[string]any{"id": r.ID, "ok": true, "ocr_model_loaded": imgmask.OCRModelLoaded()})
+			continue
+		case "ocr_image", "redact_image":
+			activeMu.Lock()
+			if len(activeImg) >= 4 || active[r.ID] != nil {
+				activeMu.Unlock()
+				os.Exit(4)
+			}
+			if _, exists := activeImg[r.ID]; exists {
+				activeMu.Unlock()
+				os.Exit(4)
+			}
+			activeImg[r.ID] = struct{}{}
+			activeMu.Unlock()
+			jobs.Add(1)
+			go func(r request) {
+				start := time.Now()
+				var reply map[string]any
+				defer func() {
+					if recover() != nil {
+						reply = map[string]any{
+							"id":               r.ID,
+							"unread":           true,
+							"reason":           "engine_invalid",
+							"error":            "image masking panic",
+							"elapsed_ms":       time.Since(start).Milliseconds(),
+							"ocr_model_loaded": imgmask.OCRModelLoaded(),
+						}
+					}
+					activeMu.Lock()
+					delete(activeImg, r.ID)
+					activeMu.Unlock()
+					emit(reply)
+					jobs.Done()
+				}()
+				if r.Op == "ocr_image" {
+					res, readErr := imgmask.Read(r.Engine, r.OCRDir, r.Data)
+					if readErr != nil {
+						reason := "ocr_failed"
+						var ue *imgmask.UnreadError
+						if errors.As(readErr, &ue) && ue.Reason != "" {
+							reason = ue.Reason
+						}
+						reply = map[string]any{
+							"id":               r.ID,
+							"unread":           true,
+							"reason":           reason,
+							"error":            readErr.Error(),
+							"elapsed_ms":       time.Since(start).Milliseconds(),
+							"ocr_model_loaded": imgmask.OCRModelLoaded(),
+						}
+						return
+					}
+					reply = map[string]any{
+						"id":               r.ID,
+						"text":             res.Text,
+						"engine":           res.Engine,
+						"format":           res.Format,
+						"width":            res.Width,
+						"height":           res.Height,
+						"image_key":        res.ImageKey,
+						"elapsed_ms":       time.Since(start).Milliseconds(),
+						"ocr_model_loaded": imgmask.OCRModelLoaded(),
+					}
+					return
+				}
+				red, redErr := imgmask.Redact(r.ImageKey, r.Engine, r.Data, r.Spans)
+				if redErr != nil {
+					reason := "encode_failed"
+					var ue *imgmask.UnreadError
+					if errors.As(redErr, &ue) && ue.Reason != "" {
+						reason = ue.Reason
+					}
+					reply = map[string]any{
+						"id":               r.ID,
+						"unread":           true,
+						"reason":           reason,
+						"error":            redErr.Error(),
+						"elapsed_ms":       time.Since(start).Milliseconds(),
+						"ocr_model_loaded": imgmask.OCRModelLoaded(),
+					}
+					return
+				}
+				reply = map[string]any{
+					"id":               r.ID,
+					"media_type":       red.MediaType,
+					"data":             red.Data,
+					"elapsed_ms":       time.Since(start).Milliseconds(),
+					"ocr_model_loaded": imgmask.OCRModelLoaded(),
+				}
+			}(r)
+			continue
+		case "":
+			// Default text detection request.
+		default:
+			os.Exit(4)
+		}
+		if len(r.Texts) > 8192 {
 			os.Exit(4)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		activeMu.Lock()
 		if len(active) >= 8 || active[r.ID] != nil {
+			activeMu.Unlock()
+			cancel()
+			os.Exit(4)
+		}
+		if _, exists := activeImg[r.ID]; exists {
 			activeMu.Unlock()
 			cancel()
 			os.Exit(4)
@@ -130,9 +258,7 @@ func main() {
 				if failure != "" {
 					reply["error"] = failure
 				}
-				outputMu.Lock()
-				out.Encode(reply)
-				outputMu.Unlock()
+				emit(reply)
 				jobs.Done()
 			}()
 			select {
@@ -146,9 +272,7 @@ func main() {
 			var plan func(int, int, int)
 			if r.PlanWindows {
 				plan = func(index, pending, total int) {
-					outputMu.Lock()
-					out.Encode(map[string]any{"id": r.ID, "phase": "plan", "text_index": index, "pending_windows": pending, "total_windows": total})
-					outputMu.Unlock()
+					emit(map[string]any{"id": r.ID, "phase": "plan", "text_index": index, "pending_windows": pending, "total_windows": total})
 				}
 			}
 			var results [][]guard.Span

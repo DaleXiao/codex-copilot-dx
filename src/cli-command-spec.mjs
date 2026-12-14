@@ -169,8 +169,12 @@ export const MANAGED_COMMANDS = [
   command("config show", "Show service and terminal preferences", { ...read, "--effective": "flag" }),
   command("config set <key> <value>", "Save a validated service preference", confirm),
   command("config privacy status", "Show masking readiness, detection work, wait budget and the latest reply failure", read),
-  ...["enable", "disable", "remove"].map(action => command(`config privacy ${action}`,
-    action === "enable" ? "Download, verify and prepare local masking before activation" : action === "remove" ? "Disable masking and delete its local model" : "Disable masking for later requests", { ...read, ...confirm })),
+  ...["enable", "disable", "remove", "ocr-download", "ocr-remove"].map(action => command(`config privacy ${action}`,
+    action === "enable" ? "Download, verify and prepare local masking before activation"
+      : action === "remove" ? "Disable masking and delete its local model"
+      : action === "ocr-download" ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)"
+      : action === "ocr-remove" ? "Delete the optional PP-OCRv6 image OCR model"
+      : "Disable masking for later requests", { ...read, ...confirm })),
   command("config terminal", "Choose terminal color", {}),
   command("config animation", "Choose terminal animation", {}, () => ({ command: "animation" })),
   command("config limits", "Show or set decoded-body limits", { "--decoded": "value" }, flags => ({

@@ -103,6 +103,11 @@ for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]].filter
       await page.locator("#privacy-personal").click();
       await page.waitForFunction(() => document.getElementById("privacy-personal").checked && !document.getElementById("privacy-personal").disabled);
       await page.waitForTimeout(100);assert.ok(reads > 0, "a stale action must reload authoritative state after pending ends");await page.unroute("**/_ccdx/ui/privacy");
+      await page.locator("#privacy-images").click();
+      await page.waitForFunction(() => document.getElementById("privacy-images").checked && !document.getElementById("privacy-ocr-controls").hidden);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "OCR controls must not overflow at narrow viewports");
+      await page.locator("#privacy-images").click();
+      await page.waitForFunction(() => !document.getElementById("privacy-images").checked && document.getElementById("privacy-ocr-controls").hidden);
       await page.locator("#terminal-color-theme").selectOption("orange");
       await page.waitForTimeout(700);assert.equal(await page.locator("#preferences-error").textContent(), "");
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);assert.deepEqual(errors, []);

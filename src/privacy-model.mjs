@@ -17,7 +17,29 @@ export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx_data", bytes: 37124608, sha256: "0ba34216ceead01e0ae2dfd8e46d52b67e7aee80b04f722d9b758613a91c0067" },
   { name: "tokenizer.json", bytes: 1502881, sha256: "0cf3b235ef125658015a6c8026a5fe6f28088bf825101a990ec18a10200feef4" },
 ]);
+export const PRIVACY_OCR_MODEL_REVISION = "pp-ocrv6-small-202604";
+export const PRIVACY_OCR_MODEL_FILES = Object.freeze([
+  {
+    name: "det.onnx",
+    url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+    bytes: 9880512,
+    sha256: "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+  },
+  {
+    name: "rec.onnx",
+    url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx",
+    bytes: 21159378,
+    sha256: "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+  },
+  {
+    name: "rec.yml",
+    url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml",
+    bytes: 150579,
+    sha256: "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
+  },
+]);
 const PRIVACY_DOWNLOAD_BYTES = PRIVACY_MODEL_FILES.reduce((n, file) => n + file.bytes, 0);
+const PRIVACY_OCR_DOWNLOAD_BYTES = PRIVACY_OCR_MODEL_FILES.reduce((n, file) => n + file.bytes, 0);
 export function privacyFailure(code, phase = "check", extra = {}) {
   const message = phase === "response" ? "Local privacy response restoration failed. The response was stopped; review Settings."
     : phase === "waiting" ? "Local privacy detection is still running. Nothing was sent; retry shortly to reuse its results."
@@ -26,6 +48,9 @@ export function privacyFailure(code, phase = "check", extra = {}) {
     : code === "shared_cache_busy" ? "Another CCDX instance is using the local privacy cache. Close other instances and try again."
     : code === "engine_invalid" ? "The local privacy detector returned an invalid result. Nothing was sent; retry or check Settings."
     : code === "check_timeout" ? "The local privacy detector reached its processing deadline. Nothing was sent; check Settings."
+    : code === "image_unread" ? "An inline image could not be checked by local OCR. Nothing was sent; check Settings or switch to Balanced mode."
+    : code === "ocr_model_missing" ? "The optional high-accuracy OCR model is not downloaded. Download it in Settings or switch OCR engine to Auto."
+    : code === "image_component_upgrade_required" ? "The installed local privacy component does not support image OCR yet. Update the component or disable image redaction."
     : "Local privacy check could not finish. Nothing was sent; review Settings.";
   const retryAfter = Number.isInteger(extra.retryAfter) && extra.retryAfter > 0
     ? extra.retryAfter
@@ -59,6 +84,7 @@ export function privacyPaths(options = {}) {
   const release = platform === "darwin" && arch === "x64" ? "1.3.13" : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
   const model = path.join(root, PRIVACY_MODEL_REVISION);
+  const ocr = path.join(root, "ocr", PRIVACY_OCR_MODEL_REVISION);
   const legacyComponents = path.join(legacyRoot, "components");
   const legacyModel = path.join(legacyRoot, PRIVACY_MODEL_REVISION);
   const darwinHome = (options.env ? env.CFFIXED_USER_HOME : (options.home ? undefined : env.CFFIXED_USER_HOME)) || home;
@@ -68,7 +94,7 @@ export function privacyPaths(options = {}) {
   const legacyCoremlCache = platform === "darwin" ? path.join(legacyModel, "coreml") : null;
   const legacyE5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
   return {
-    root, components, release, model, coremlCache, e5rtHome, e5rtCache,
+    root, components, release, model, ocr, coremlCache, e5rtHome, e5rtCache,
     legacyRoot, legacyComponents, legacyModel, legacyCoremlCache, legacyE5rtCache,
     name, runner: path.join(component, name), receipt: path.join(component, name + ".json"),
     legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json"),
@@ -93,17 +119,32 @@ async function downloader(env) {
 export function createPrivacyModel(options = {}) {
   const env = options.env || process.env, paths = privacyPaths(options), changed = options.changed || (() => {});
   const modelFiles = options.modelFiles || PRIVACY_MODEL_FILES;
+  const ocrModelFiles = options.ocrModelFiles || PRIVACY_OCR_MODEL_FILES;
+  const ocrDownloadTotalBytes = ocrModelFiles.reduce((n, file) => n + file.bytes, 0);
   const now = options.now || Date.now;
   const retryBaseMs = Number.isSafeInteger(options.retryBaseMs) && options.retryBaseMs >= 0 ? options.retryBaseMs : 30_000;
   const retryMaxMs = Number.isSafeInteger(options.retryMaxMs) && options.retryMaxMs >= retryBaseMs ? options.retryMaxMs : Math.max(retryBaseMs, 600_000);
   const jobTimeoutMs = Number.isSafeInteger(options.jobTimeoutMs) && options.jobTimeoutMs > 0 ? options.jobTimeoutMs : 300_000;
+  const imageJobTimeoutMs = Number.isSafeInteger(options.imageJobTimeoutMs) && options.imageJobTimeoutMs > 0 ? options.imageJobTimeoutMs : 60_000;
   const cancelGraceMs = Number.isSafeInteger(options.cancelGraceMs) && options.cancelGraceMs > 0 ? options.cancelGraceMs : 5_000;
   const snapshotCacheTtlMs = 2_000;
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
-  let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, line = "", stopped = false;
-  let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity;
-  let state = { state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES, backend: null, device: null, device_error: null, error: null };
+  let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, ocrInstall = null, ocrDownloadAbort, line = "", stopped = false;
+  let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity, ocrInstallProbeAt = -Infinity;
+  let state = {
+    state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES,
+    backend: null, device: null, device_error: null, error: null,
+    image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
+  };
+  let ocrState = {
+    state: "not_downloaded",
+    downloaded_bytes: 0,
+    download_bytes: ocrDownloadTotalBytes,
+    revision: PRIVACY_OCR_MODEL_REVISION,
+    error: null,
+  };
   const jobs = new Map();
+  const imageJobs = new Map();
   const liveChildren = new Set();
   const activeLeases = new Map();
   const lockTimeoutMs = Number.isSafeInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0 ? options.lockTimeoutMs : undefined;
@@ -297,6 +338,116 @@ export function createPrivacyModel(options = {}) {
     installProbeAt = -Infinity;
     return Boolean(await verifiedComponent(current));
   }
+  const setOcr = patch => {
+    const next = { ...ocrState, ...patch };
+    if (Object.keys(next).some(k => next[k] !== ocrState[k])) { ocrState = next;changed(); }
+  };
+  async function downloadVerifiedHfFile({ fetchImpl, url, target, bytes: expectedBytes, sha256: expectedSha256, signal, onChunk }) {
+    try {
+      const st = await fs.lstat(target);
+      if (st.isFile() && st.size === expectedBytes && await digestFile(target) === expectedSha256) {
+        onChunk?.(expectedBytes);
+        return;
+      }
+    } catch {}
+    const response = await fetchImpl(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]), redirect: "follow" });
+    const host = response.url && new URL(response.url);
+    if (!response.ok || host && (host.protocol !== "https:" || !/^(?:huggingface\.co|[a-z0-9.-]+\.(?:huggingface\.co|hf\.co))$/.test(host.hostname))) {
+      await response.body?.cancel?.().catch(() => {});
+      throw privacyFailure("download_unavailable");
+    }
+    const temp = target + "." + randomUUID(), hash = createHash("sha256"), output = await fs.open(temp, "wx", 0o600);let total = 0;
+    try {
+      for await (const bytes of response.body || []) {
+        if (signal.aborted) throw signal.reason;
+        total += bytes.length;if (total > expectedBytes) throw privacyFailure("download_invalid");
+        hash.update(bytes);await output.write(bytes);onChunk?.(bytes.length);
+      }
+      if (total !== expectedBytes || hash.digest("hex") !== expectedSha256) throw privacyFailure("download_invalid");
+      await output.sync();await output.close();await fs.rename(temp, target);
+    } finally { await output.close().catch(() => {});await fs.rm(temp, { force: true }); }
+  }
+  async function ocrInstalled() {
+    ocrInstallProbeAt = -Infinity;
+    try {
+      for (const file of ocrModelFiles) {
+        const target = path.join(paths.ocr, file.name);
+        const st = await fs.lstat(target);
+        if (!st.isFile() || st.size !== file.bytes) return false;
+        if (await digestFile(target) !== file.sha256) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
+  async function downloadOcr() {
+    if (ocrInstall) return ocrInstall;
+    ocrDownloadAbort = new AbortController();const signal = ocrDownloadAbort.signal;
+    let lease;
+    ocrInstall = (async () => {
+      setOcr({ state: "downloading", error: null, downloaded_bytes: 0 });
+      lease = await acquireModelLease(signal);
+      registerLease(lease);
+      if (signal.aborted) throw privacyFailure("cancelled");
+      if (await ocrInstalled()) {
+        setOcr({ state: "installed", error: null, downloaded_bytes: ocrDownloadTotalBytes });
+        return;
+      }
+      const fetchImpl = options.fetchImpl || await downloader(env);
+      await fs.mkdir(paths.ocr, { recursive: true, mode: 0o700 });
+      for (const file of ocrModelFiles) {
+        const target = path.join(paths.ocr, file.name);
+        await downloadVerifiedHfFile({
+          fetchImpl,
+          url: file.url,
+          target,
+          bytes: file.bytes,
+          sha256: file.sha256,
+          signal,
+          onChunk: n => setOcr({ downloaded_bytes: ocrState.downloaded_bytes + n }),
+        });
+      }
+      if (signal.aborted) throw privacyFailure("cancelled");
+      ocrInstallProbeAt = -Infinity;
+      setOcr({ state: "installed", error: null, downloaded_bytes: ocrDownloadTotalBytes });
+    })().catch(error => {
+      if (signal.aborted) {
+        setOcr({ state: "not_downloaded", error: null, downloaded_bytes: 0 });
+        throw privacyFailure("cancelled");
+      }
+      setOcr({ state: "error", error: error.code?.startsWith("ccdx_privacy_") ? error.code : "ccdx_privacy_download_unavailable" });
+      if (error.code === "ccdx_privacy_shared_cache_busy") throw error;
+      throw privacyFailure("download_unavailable");
+    }).finally(() => {
+      if (lease) releaseLease(lease);
+      ocrInstall = null;ocrDownloadAbort = null;
+    });
+    return ocrInstall;
+  }
+  function cancelOcrDownload() {
+    ocrDownloadAbort?.abort();
+  }
+  async function removeOcr() {
+    ocrDownloadAbort?.abort();
+    if (ocrInstall) await ocrInstall.catch(() => {});
+    if (imageJobs.size) throw privacyFailure("busy");
+    if (child && state.state === "ready" && state.image_masking) {
+      await unloadOcr().catch(() => {});
+    }
+    await withExclusivePrivacyDirectories(
+      paths,
+      async () => {
+        await fs.rm(paths.ocr, { recursive: true, force: true });
+      },
+      {
+        ignoreLeaseIds: new Set(activeLeases.keys()),
+        ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
+        createBusyError: () => privacyFailure("shared_cache_busy"),
+      },
+    );
+    ocrInstallProbeAt = -Infinity;
+    set({ ocr_model_loaded: false });
+    setOcr({ state: "not_downloaded", downloaded_bytes: 0, error: null });
+  }
   async function download({ background = false } = {}) {
     if (install) return install;
     stopped = false;downloadAbort = new AbortController();const signal = downloadAbort.signal;
@@ -332,20 +483,15 @@ export function createPrivacyModel(options = {}) {
         model_revision: PRIVACY_MODEL_REVISION, sha256: expected }) + "\n", { mode: 0o600 });
       for (const file of modelFiles) {
         const target = path.join(paths.model, file.name);
-        try { if (await digestFile(target) === file.sha256) { report({ downloaded_bytes: state.downloaded_bytes + file.bytes });continue; } } catch {}
-        const response = await fetchImpl(`https://huggingface.co/QuantumNous/astrlink-guard/resolve/${PRIVACY_MODEL_REVISION}/int8/${file.name}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]), redirect: "follow" });
-        const host = response.url && new URL(response.url);
-        if (!response.ok || host && (host.protocol !== "https:" || !/^(?:huggingface\.co|[a-z0-9.-]+\.(?:huggingface\.co|hf\.co))$/.test(host.hostname))) { await response.body?.cancel?.().catch(() => {});throw privacyFailure("download_unavailable"); }
-        const temp = target + "." + randomUUID(), hash = createHash("sha256"), output = await fs.open(temp, "wx", 0o600);let total = 0;
-        try {
-          for await (const bytes of response.body || []) {
-            if (signal.aborted) throw signal.reason;
-            total += bytes.length;if (total > file.bytes) throw privacyFailure("download_invalid");
-            hash.update(bytes);await output.write(bytes);report({ downloaded_bytes: state.downloaded_bytes + bytes.length });
-          }
-          if (total !== file.bytes || hash.digest("hex") !== file.sha256) throw privacyFailure("download_invalid");
-          await output.sync();await output.close();await fs.rename(temp, target);
-        } finally { await output.close().catch(() => {});await fs.rm(temp, { force: true }); }
+        await downloadVerifiedHfFile({
+          fetchImpl,
+          url: `https://huggingface.co/QuantumNous/astrlink-guard/resolve/${PRIVACY_MODEL_REVISION}/int8/${file.name}`,
+          target,
+          bytes: file.bytes,
+          sha256: file.sha256,
+          signal,
+          onChunk: n => report({ downloaded_bytes: state.downloaded_bytes + n }),
+        });
       }
       if (signal.aborted || stopped) throw privacyFailure("cancelled");
       await pruneSupersededComponents();
@@ -376,11 +522,20 @@ export function createPrivacyModel(options = {}) {
       job.reject(privacyFailure("engine_unavailable"));
     }
     jobs.clear();
+    for (const job of imageJobs.values()) {
+      clearTimeout(job.timer);
+      job.reject(privacyFailure("engine_unavailable"));
+    }
+    imageJobs.clear();
     if (failedUnexpectedly) recordFailure();
-    set({ state: stopped ? "installed" : "error", device_error: null, error: stopped ? null : "ccdx_privacy_engine_unavailable", window_cache_entries: null, window_cache_bytes: null });
+    set({
+      state: stopped ? "installed" : "error", device_error: null,
+      error: stopped ? null : "ccdx_privacy_engine_unavailable",
+      window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false,
+    });
   }
   function load({ bypassBackoff = true } = {}) {
-    if (child && state.state === "ready" && !install && !jobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
+    if (child && state.state === "ready" && !install && !jobs.size && !imageJobs.size && componentRelease !== paths.release && state.component_update === "staged") stop();
     stopped = false;
     if (bypassBackoff) resetBackoff();
     if (ready) return ready;
@@ -453,7 +608,7 @@ export function createPrivacyModel(options = {}) {
         }, 60000);
         current.stdout.on("data", bytes => {
           if (current !== child || generation !== loadGeneration) return;
-          line += bytes.toString("utf8");if (Buffer.byteLength(line) > 8 * 1024 * 1024) { fail();return; }
+          line += bytes.toString("utf8");if (Buffer.byteLength(line) > 32 * 1024 * 1024) { fail();return; }
           let end;
           while ((end = line.indexOf("\n")) >= 0) {
             const part = line.slice(0, end);line = line.slice(end + 1);
@@ -464,7 +619,22 @@ export function createPrivacyModel(options = {}) {
                 const deviceError = typeof value.device_error === "string"
                   ? boundedDiagnosticText(value.device_error.split(paths.root).join("[privacy cache]"), { maxChars: 240, fallback: "" }) || null
                   : null;
-                set({ state: "ready", backend: value.backend === "CoreML" ? "CoreML" : "CPU", device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null, device_error: deviceError, window_cache: value.window_cache === true, window_plan: value.window_plan === true, cancel_between_windows: value.cancel_between_windows === true, cpu_short_batch: value.cpu_short_batch === true, window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null, window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null });
+                set({
+                  state: "ready",
+                  backend: value.backend === "CoreML" ? "CoreML" : "CPU",
+                  device: ["CPU", "GPU", "Neural Engine"].includes(value.device) ? value.device : null,
+                  device_error: deviceError,
+                  window_cache: value.window_cache === true,
+                  window_plan: value.window_plan === true,
+                  cancel_between_windows: value.cancel_between_windows === true,
+                  cpu_short_batch: value.cpu_short_batch === true,
+                  window_cache_entries: Number.isSafeInteger(value.window_cache_entries) ? value.window_cache_entries : null,
+                  window_cache_bytes: Number.isSafeInteger(value.window_cache_bytes) ? value.window_cache_bytes : null,
+                  image_masking: value.image_masking === true,
+                  system_ocr: typeof value.system_ocr === "string" && value.system_ocr ? value.system_ocr : null,
+                  ocr_engines: Array.isArray(value.ocr_engines) ? value.ocr_engines.filter(e => typeof e === "string") : [],
+                  ocr_model_loaded: value.ocr_model_loaded === true,
+                });
                 resolve();
                 if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }
               }
@@ -486,7 +656,14 @@ export function createPrivacyModel(options = {}) {
                 }
                 if (value.error || value.complete === false) job.reject(privacyFailure(value.error === "cancelled" ? "cancelled" : "engine_invalid"));
                 else job.resolve(value.found);
-                changed();if (stopped && !jobs.size) stop();
+                changed();if (stopped && !jobs.size && !imageJobs.size) stop();
+              }
+              else if (imageJobs.has(value.id)) {
+                const job = imageJobs.get(value.id);
+                imageJobs.delete(value.id);clearTimeout(job.timer);
+                if (typeof value.ocr_model_loaded === "boolean") set({ ocr_model_loaded: value.ocr_model_loaded });
+                job.resolve(value);
+                changed();if (stopped && !jobs.size && !imageJobs.size) stop();
               }
             } catch { clearTimeout(timer);reject(privacyFailure("engine_invalid"));if (current === child) fail();return; }
           }
@@ -566,23 +743,98 @@ export function createPrivacyModel(options = {}) {
       workSignal?.addEventListener("abort", cancelWork, { once: true });if (workSignal?.aborted) cancelWork();
     });
   }
+  async function sendImageOp(payload, { signal, timeoutMs = imageJobTimeoutMs } = {}) {
+    if (signal?.aborted) throw signal.reason;
+    await load({ bypassBackoff: false });
+    if (signal?.aborted) throw signal.reason;
+    if (stopped || !child || !child.stdin || child.stdin.destroyed) throw privacyFailure("engine_unavailable");
+    if (!state.image_masking) {
+      return { unread: true, reason: "component_upgrade_required", error: "Installed local privacy component does not support image OCR" };
+    }
+    if (imageJobs.size >= 4) throw privacyFailure("busy");
+    const id = ++serial;
+    const input = JSON.stringify({ id, ...payload }) + "\n";
+    const bytes = Buffer.byteLength(input);
+    if (bytes > 24 * 1024 * 1024) {
+      return { unread: true, reason: "too_large", error: "Image payload exceeds maximum IPC limit" };
+    }
+    let pendingBytes = bytes;
+    for (const job of imageJobs.values()) pendingBytes += job.bytes;
+    if (pendingBytes > 48 * 1024 * 1024) throw privacyFailure("busy");
+    return new Promise((resolve, reject) => {
+      const target = child;
+      if (stopped || !target || !target.stdin || target.stdin.destroyed) { reject(privacyFailure("engine_unavailable"));return; }
+      let settled = false;
+      const settle = fn => value => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", cancelled);
+        fn(value);
+      };
+      const finishResolve = settle(resolve), finishReject = settle(reject);
+      const cancelled = () => {
+        if (imageJobs.has(id)) {
+          imageJobs.get(id).cancelled = true;
+          finishReject(signal?.reason || privacyFailure("cancelled"));
+          changed();
+        }
+      };
+      const timer = setTimeout(() => {
+        const job = imageJobs.get(id);
+        if (!job) return;
+        job.cancelled = true;
+        finishReject(privacyFailure("check_timeout"));
+        if (target === child) fail();
+      }, timeoutMs);
+      timer.unref?.();
+      imageJobs.set(id, { resolve: finishResolve, reject: finishReject, timer, bytes });
+      signal?.addEventListener("abort", cancelled, { once: true });
+      changed();
+      try { target.stdin.write(input, error => { if (error && target === child) fail(); }); }
+      catch {
+        clearTimeout(timer);
+        imageJobs.delete(id);
+        signal?.removeEventListener("abort", cancelled);
+        changed();
+        fail();
+        finishReject(privacyFailure("engine_unavailable"));
+      }
+    });
+  }
+  async function ocrImage({ data, engine = "auto", signal, timeoutMs } = {}) {
+    return sendImageOp({ op: "ocr_image", engine, ocr_dir: paths.ocr, data }, { signal, timeoutMs });
+  }
+  async function redactImage({ imageKey, engine, data, spans, signal, timeoutMs } = {}) {
+    return sendImageOp({
+      op: "redact_image",
+      image_key: imageKey,
+      engine,
+      ...(data ? { data } : {}),
+      spans,
+    }, { signal, timeoutMs });
+  }
+  async function unloadOcr() {
+    if (!child || state.state !== "ready" || !state.image_masking) return;
+    await sendImageOp({ op: "ocr_unload" }, { timeoutMs: 5000 }).catch(() => {});
+  }
   function stop() {
-    stopped = true;downloadAbort?.abort();resetBackoff();
-    if (!jobs.size) {
+    stopped = true;downloadAbort?.abort();ocrDownloadAbort?.abort();resetBackoff();
+    if (!jobs.size && !imageJobs.size) {
       loadGeneration++;
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
       child = null;ready = null;componentRelease = null;line = "";current?.kill();
-      set({ state: "installed", device_error: null, error: null, window_cache_entries: null, window_cache_bytes: null });
+      set({ state: "installed", device_error: null, error: null, window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false });
     }
   }
   async function stopAndWait({ timeoutMs = 6000 } = {}) {
-    const pendingLoad = ready, pendingInstall = install;
+    const pendingLoad = ready, pendingInstall = install, pendingOcrInstall = ocrInstall;
     stop();
-    if (jobs.size) throw privacyFailure("busy");
+    if (jobs.size || imageJobs.size) throw privacyFailure("busy");
     const waiters = [...liveChildren].map(item => item.exited);
     if (pendingLoad) waiters.push(pendingLoad.catch(() => {}));
     if (pendingInstall) waiters.push(pendingInstall.catch(() => {}));
+    if (pendingOcrInstall) waiters.push(pendingOcrInstall.catch(() => {}));
     if (!waiters.length) return { drained: liveChildren.size === 0 && activeLeases.size === 0 };
     let timer;
     let timedOut = false;
@@ -600,8 +852,8 @@ export function createPrivacyModel(options = {}) {
     return { drained: !timedOut && liveChildren.size === 0 && activeLeases.size === 0 };
   }
   function snapshot() {
+    const currentNow = now();
     if (!child && !install && ["installed", "not_downloaded"].includes(state.state)) {
-      const currentNow = now();
       if (currentNow - installProbeAt >= snapshotCacheTtlMs) {
         installProbeAt = currentNow;
         try {
@@ -612,20 +864,42 @@ export function createPrivacyModel(options = {}) {
         } catch { state = { ...state, state: "not_downloaded" }; }
       }
     }
-    return { ...state, component_release: componentRelease, target_component_release: paths.release,
-      pending_checks: jobs.size, cancelled_checks: [...jobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
-      consecutive_failures: consecutiveFailures, retry_after_ms: retryAt > now() ? retryAt - now() : 0 };
+    if (!ocrInstall && ["installed", "not_downloaded"].includes(ocrState.state)) {
+      if (currentNow - ocrInstallProbeAt >= snapshotCacheTtlMs) {
+        ocrInstallProbeAt = currentNow;
+        try {
+          const cached = ocrModelFiles.every(file => {
+            const st = fsSync.lstatSync(path.join(paths.ocr, file.name));
+            return st.isFile() && st.size === file.bytes;
+          });
+          ocrState = { ...ocrState, state: cached ? "installed" : "not_downloaded", downloaded_bytes: cached ? ocrDownloadTotalBytes : 0 };
+        } catch {
+          ocrState = { ...ocrState, state: "not_downloaded", downloaded_bytes: 0 };
+        }
+      }
+    }
+    return {
+      ...state,
+      ocr_model: { ...ocrState },
+      component_release: componentRelease,
+      target_component_release: paths.release,
+      pending_checks: jobs.size + imageJobs.size,
+      cancelled_checks: [...jobs.values(), ...imageJobs.values()].filter(job => job.cancelled || job.cancelRequested).length,
+      consecutive_failures: consecutiveFailures,
+      retry_after_ms: retryAt > currentNow ? retryAt - currentNow : 0,
+    };
   }
   const cacheState = () => ({ state: state.state, component_release: componentRelease, component_update: state.component_update,
-    target_component_release: paths.release, pending_checks: jobs.size });
+    target_component_release: paths.release, pending_checks: jobs.size + imageJobs.size });
   return { paths, snapshot, cacheState, installed, download, load, find, stop, stopAndWait,
+    ocrInstalled, downloadOcr, cancelOcrDownload, removeOcr, ocrImage, redactImage, unloadOcr,
     activeLeaseIds: () => new Set(activeLeases.keys()),
     async remove() {
       if (hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: activeLeases.keys() })) {
         throw privacyFailure("shared_cache_busy");
       }
       const stopResult = await stopAndWait();
-      if (jobs.size || !stopResult.drained) throw privacyFailure("busy");
+      if (jobs.size || imageJobs.size || !stopResult.drained) throw privacyFailure("busy");
       await withExclusivePrivacyDirectories(
         paths,
         async () => {
@@ -637,10 +911,12 @@ export function createPrivacyModel(options = {}) {
           createBusyError: () => privacyFailure("shared_cache_busy"),
         },
       );
-      set({ state: "not_downloaded", downloaded_bytes: 0, window_cache_entries: null, window_cache_bytes: null });
+      ocrInstallProbeAt = -Infinity;
+      set({ state: "not_downloaded", downloaded_bytes: 0, window_cache_entries: null, window_cache_bytes: null, ocr_model_loaded: false });
+      setOcr({ state: "not_downloaded", downloaded_bytes: 0, error: null });
     },
     close() {
-      stopped = true;downloadAbort?.abort();resetBackoff();fail({ record: false });
+      stopped = true;downloadAbort?.abort();ocrDownloadAbort?.abort();resetBackoff();fail({ record: false });
       for (const entry of [...liveChildren]) {
         if (!(Number.isSafeInteger(entry.proc?.pid) && entry.proc.pid > 0)) {
           liveChildren.delete(entry);
@@ -648,5 +924,5 @@ export function createPrivacyModel(options = {}) {
         }
       }
     },
-    busy: () => Boolean(install || jobs.size || state.state === "loading") };
+    busy: () => Boolean(install || ocrInstall || jobs.size || imageJobs.size || state.state === "loading") };
 }

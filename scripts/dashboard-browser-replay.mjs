@@ -189,6 +189,8 @@ function dashboardSnapshot() {
       } } },
       response_failures: { recent:[{provider:"m365",code:"synthetic_error",model:"gpt-test",retried:false}] },
       http_errors: { by_category: { inference: 1, capability: 2, protocol: 2, route: 3, other: 0 },
+        history: { total: 2, groups: [{ application: "codex_app", model: "gpt-test", phase: "upstream", count: 2,
+          last: { at: "2026-10-26T01:29:00Z", request_id: "history-replay" } }] },
         capability_recent: ["upstream_http", "capability_cache"].map((origin, i) => ({ at: `2026-10-26T01:29:0${i}Z`, request_id: `count-${i}`, route: "messages_count_tokens", provider: "github", model: "count-replay", code: "ccdx_api_count_tokens_unavailable", http_status: 404, origin, upstream_attempts: i ? 0 : 1 })),
         route_recent: [{ at: "2026-10-26T01:29:00Z", request_id: "path-replay", route: "not_found", code: "http_404", http_status: 404, target: "/.well-known/oauth-authorization-server" }] },
       providers: { codex_provider: "github", m365: { state: "ready", account: { login: "synthetic@example.test" }, models: { claude: 10, gpt: 5 },
@@ -653,6 +655,10 @@ try {
         });
         assert.ok(contrast >= 4.5, `Model names must remain readable (${contrast})`);
         assert.equal(await page.locator("#model-providers [aria-selected=true] svg.source-icon").count(), 1);
+        assert.equal(await page.locator("#model-providers [aria-selected=true]").evaluate(node => {
+          const style = getComputedStyle(node);
+          return style.borderInlineStart === style.borderInlineEnd && style.boxShadow === "none";
+        }), true, "Source selection uses an even outline without a side accent");
         proxyFailure = true;await page.locator("#refresh-models").click();
         await page.waitForFunction(() => document.getElementById("model-check-fields").textContent.includes("proxy_bypass_invalid"));
         await page.locator("#model-check-details > summary").click();
@@ -1072,11 +1078,13 @@ try {
         await themeSelect.focus();
         const supportsPicker = await themeSelect.evaluate(node => {
           const enabled = CSS.supports("appearance", "base-select") && CSS.supports("selector(select::picker(select))");
-          return { enabled, radius: getComputedStyle(node).borderRadius, appearance: getComputedStyle(node).appearance };
+          const style = getComputedStyle(node);
+          return { enabled, radius: style.borderRadius, appearance: style.appearance, alignment: style.alignItems };
         });
         assert.equal(supportsPicker.radius, "8px", "A focused select keeps its soft corners");
         assert.equal(supportsPicker.appearance, supportsPicker.enabled ? "base-select" : "none");
         if (supportsPicker.enabled) {
+          assert.equal(supportsPicker.alignment, "center", "The selected label and arrow are vertically centered");
           const savedPalette = await themeSelect.inputValue();
           await themeSelect.click();
           await page.locator("#web-color-theme:open").waitFor();
@@ -1631,6 +1639,13 @@ try {
         if (width > 640) assert.ok((await page.locator("main").boundingBox()).width > expandedWidth);
         await nav("requests");
         assert.equal(await requestLink.getAttribute("aria-current"), "page");
+        assert.equal(await page.locator(".request-run-summary").evaluate(node => {
+          const style = getComputedStyle(node);
+          return style.borderTopWidth === "1px" && style.borderBottomWidth === "1px" &&
+            style.borderInlineStartWidth === "1px" && style.borderInlineEndWidth === "1px" && style.borderRadius === "14px";
+        }), true, "The run summary has a closed rounded border");
+        await page.locator("#failure-history").waitFor({ state: "visible" });
+        assert.equal(await page.locator("#failure-history-title").innerText(), language === "zh" ? "近 24 小时失败（2）" : "Failures over 24 hours (2)");
         await page.reload();
         await page.waitForFunction(() => document.documentElement.hasAttribute("data-sidebar-collapsed") &&
           document.querySelector('#sidebar-navigation a[data-route="requests"]').getAttribute("aria-current") === "page");

@@ -476,7 +476,7 @@
           failureHistorySignature = nextHistorySignature;
           historyPanel.hidden = !history?.total;
           if (history?.total) {
-            text("failure-history-title", "failure_history_count", { count: number(history.total) });
+            writeText("failure-history-title", "failure_history_count", { count: number(history.total) });
             element("failure-history-body").replaceChildren(...history.groups.map(group => {
               const row = tableRow([phrase(`flow_app_${group.application}`), group.model, phrase(group.phase === "unknown" ? "unknown" : `failure_phase_${group.phase}`),
                 number(group.count), time(group.last.at, { date: true }), group.last.request_id || "—"]);

@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { PRIVACY_COMPONENT_RELEASE } from "../src/privacy-model.mjs";
 
 test("GitHub shipping is verified before an npm receipt exists, and the final receipt can be amended", t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-public-receipt-"));t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -64,7 +65,7 @@ test("release manifest couples privacy_component version, targets, and assets wi
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const version = manifest.version;
   assert.ok(manifest.privacy_component, "package-manifest.json must declare privacy_component metadata");
-  assert.equal(manifest.privacy_component.release, version);
+  assert.equal(manifest.privacy_component.release, PRIVACY_COMPONENT_RELEASE);
   assert.equal(manifest.privacy_component.abi, 1);
   assert.deepEqual([...manifest.privacy_component.targets].sort(), ["darwin-arm64", "win32-arm64", "win32-x64"]);
   assert.deepEqual(manifest.privacy_component.assets, [

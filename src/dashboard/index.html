@@ -324,12 +324,12 @@
       <div class="connection-fields">
         <label><span data-i18n="api_name">Name</span><input id="connection-name" name="name" type="text" maxlength="60" required autocomplete="off"></label>
         <label><span data-i18n="api_base">API address</span><input id="connection-base" name="base" type="url" required autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1"></label>
-        <label><span>API Key</span><input id="connection-key" name="key" type="password" autocomplete="off" spellcheck="false"><span class="hint" data-i18n="api_key_private">Stored separately. Never sent to clients.</span></label>
+        <label><span data-i18n="api_key_label">API key</span><input id="connection-key" name="key" type="password" autocomplete="off" spellcheck="false"><span class="hint" data-i18n="api_key_private">Stored separately. Never sent to clients.</span></label>
       </div>
       <fieldset><legend data-i18n="api_protocols">Available APIs</legend><div class="connection-checks"><label><input type="checkbox" name="protocol" value="messages" checked>Messages</label><label><input type="checkbox" name="protocol" value="responses" checked>Responses</label><label><input type="checkbox" name="protocol" value="chat">Chat Completions</label><label><input type="checkbox" name="protocol" value="gemini">Gemini</label></div></fieldset>
       <details class="tool-details"><summary data-i18n="api_endpoint_options">Addresses &amp; authentication</summary><div class="connection-fields">
         <label>Messages<input name="messages_url" type="url"></label><label>Responses<input name="responses_url" type="url"></label><label>Chat Completions<input name="chat_url" type="url"></label><label>Gemini<input name="gemini_url" type="url"></label>
-        <label><span data-i18n="api_messages_auth">Messages authentication</span><select name="auth_header"><option value="x-api-key">x-api-key</option><option value="bearer">Bearer token</option></select></label>
+        <label><span data-i18n="api_messages_auth">Messages authentication</span><select name="auth_header"><option value="x-api-key">x-api-key</option><option value="bearer" data-i18n="api_bearer_token">Bearer token</option></select></label>
         <label><span data-i18n="api_key_env">Read key from environment</span><input name="key_env" type="text" autocomplete="off" spellcheck="false" placeholder="CCDX_COMPANY_API_KEY"><span class="hint" data-i18n="api_key_env_hint">Optional for servers without a credential service. Set before starting CCDX.</span></label>
       </div></details>
 
@@ -489,11 +489,11 @@
           <details class="tool-details"><summary data-i18n="record_scope">Record scope</summary><p id="context-note" class="table-note">—</p><p class="hint" data-i18n="recent_upstream_request_metadata_not_exact_live_session_occupanc">No prompts or images are stored. — means unavailable data.</p></details>
         </details>
         <details class="lower" id="recent-failures" open>
-          <summary class="panel-heading"><h2 data-i18n="recent_inference_http_failures">RECENT REQUEST ISSUES</h2><span id="failure-count">requests + events</span></summary>
+          <summary class="panel-heading"><h2 data-i18n="recent_inference_http_failures">RECENT REQUEST ISSUES</h2><span id="failure-count"></span></summary>
           <label for="failure-kind" class="sr-only" data-i18n="issue_category">Issue category</label>
           <select id="failure-kind"><option value="issues" data-i18n="issue_replies">Reply issues</option><option value="capability" data-i18n="issue_capabilities">Capability notices</option><option value="connection" data-i18n="issue_connections">Connections and paths</option><option value="discovery" data-i18n="issue_discovery">Service probes</option></select>
           <div class="table-wrap"><table class="dense-table failure-table column-table"><thead><tr><th data-width="compact" data-i18n="time">Time</th><th data-width="balanced" data-i18n="client">App</th><th data-i18n="model">Model</th><th data-i18n="failure_reason">Reason</th></tr></thead><tbody id="failures"><tr><td colspan="4" data-i18n="reading_874bf">Reading…</td></tr></tbody></table></div>
-          <details id="failure-history" class="tool-details" hidden><summary id="failure-history-title">Failures over 24 hours</summary><div class="table-wrap"><table class="dense-table column-table"><thead><tr><th data-width="balanced" data-i18n="client">App</th><th data-i18n="model">Model</th><th data-width="balanced" data-i18n="phase">Phase</th><th data-width="compact" data-i18n="failed">Failed</th><th data-width="compact" data-i18n="last_failed_at">Last failure</th><th data-i18n="last_request_id">Last request ID</th></tr></thead><tbody id="failure-history-body"></tbody></table></div></details>
+          <details id="failure-history" class="tool-details" hidden><summary id="failure-history-title" data-i18n="failure_history_title">Failures over 24 hours</summary><div class="table-wrap"><table class="dense-table column-table"><thead><tr><th data-width="balanced" data-i18n="client">App</th><th data-i18n="model">Model</th><th data-width="balanced" data-i18n="phase">Phase</th><th data-width="compact" data-i18n="failed">Failed</th><th data-width="compact" data-i18n="last_failed_at">Last failure</th><th data-i18n="last_request_id">Last request ID</th></tr></thead><tbody id="failure-history-body"></tbody></table></div></details>
         </details>
         </div>
         <div data-view="system" hidden>

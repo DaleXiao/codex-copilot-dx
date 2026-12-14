@@ -860,6 +860,7 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
   const nodes = new Map();
   const replaceCounts = new Map();
   const textWriteCounts = new Map();
+  let requestsHidden = true;
   const createNode = (id = "") => {
     let textValue = "";
     let meterValue = 0;
@@ -879,7 +880,7 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
         textWriteCounts.set(`${id}:value`, (textWriteCounts.get(`${id}:value`) || 0) + 1);
         meterValue = next;
       },
-      closest() { return null; },
+      closest() { return id === "failure-history-title" ? { hidden: requestsHidden } : null; },
       querySelectorAll() { return []; },
       get lastElementChild() { return this.children.at(-1) || null; },
       getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; },
@@ -924,6 +925,8 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
   });
 
   api.render(snapshot());
+  assert.equal(nodes.get("failure-history-title").textContent, "Failures over 24 hours (2)", "The persisted history title is prepared even when Requests starts hidden");
+  requestsHidden = false;
   assert.equal(replaceCounts.get("request-latency-body"), 1);
   assert.equal(replaceCounts.get("source-requests-body"), 1);
   assert.equal(replaceCounts.get("failure-history-body"), 1);

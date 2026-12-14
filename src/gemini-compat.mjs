@@ -143,49 +143,216 @@ export function adaptGeminiThinkingBudget(payload, { modelId, advertisedEfforts,
   return { ...payload, [gcKey]: { ...gc, [tcKey]: nextTc } };
 }
 
-function inferredKeywordType(node) {
-  if (Object.hasOwn(node, "items") || Object.hasOwn(node, "prefixItems")) return "array";
-  if (Object.hasOwn(node, "properties") || Object.hasOwn(node, "required") || Object.hasOwn(node, "additionalProperties")) return "object";
-  if (Object.hasOwn(node, "minLength") || Object.hasOwn(node, "maxLength") || Object.hasOwn(node, "pattern") || Object.hasOwn(node, "format")) return "string";
-  if (Object.hasOwn(node, "minimum") || Object.hasOwn(node, "maximum") || Object.hasOwn(node, "multipleOf")) return "number";
-  return "";
+const STANDARD_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "array", "object", "null"]);
+const STRING_ONLY_KEYWORDS = new Set([
+  "minLength",
+  "maxLength",
+  "pattern",
+  "contentEncoding",
+  "contentMediaType",
+  "contentSchema",
+]);
+const NUMBER_ONLY_KEYWORDS = new Set([
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+]);
+const ARRAY_ONLY_KEYWORDS = new Set([
+  "items",
+  "prefixItems",
+  "additionalItems",
+  "minItems",
+  "maxItems",
+  "uniqueItems",
+  "contains",
+  "minContains",
+  "maxContains",
+]);
+const OBJECT_ONLY_KEYWORDS = new Set([
+  "properties",
+  "patternProperties",
+  "additionalProperties",
+  "required",
+  "propertyNames",
+  "minProperties",
+  "maxProperties",
+  "dependentRequired",
+  "dependentSchemas",
+  "dependencies",
+  "propertyOrdering",
+]);
+const NUMERIC_INT_FORMATS = new Set(["int32", "int64"]);
+const NUMERIC_FLOAT_FORMATS = new Set(["float", "double"]);
+const COMPLEX_BRANCH_KEYS = [
+  "$ref",
+  "$dynamicRef",
+  "$recursiveRef",
+  "oneOf",
+  "anyOf",
+  "allOf",
+  "patternProperties",
+  "unevaluatedProperties",
+  "not",
+  "if",
+  "then",
+  "else",
+];
+
+function escapeJsonPointerSegment(segment) {
+  return String(segment).replaceAll("~", "~0").replaceAll("/", "~1");
 }
 
-export function flattenGeminiTypeListSchema(schema, depth = 0) {
+function collectInternalRefPaths(schema, out = new Set(), depth = 0) {
+  if (!isPlainObject(schema) || depth > 128) return out;
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "$ref" && typeof value === "string" && value.startsWith("#/")) {
+      out.add(value.slice(2));
+    } else if (SCHEMA_MAPS.has(key) && isPlainObject(value)) {
+      for (const child of Object.values(value)) collectInternalRefPaths(child, out, depth + 1);
+    } else if ((SCHEMA_LISTS.has(key) || key === "items") && Array.isArray(value)) {
+      for (const child of value) collectInternalRefPaths(child, out, depth + 1);
+    } else if (SCHEMA_VALUES.has(key) || key === "items") {
+      collectInternalRefPaths(value, out, depth + 1);
+    } else if (key === "dependencies" && isPlainObject(value)) {
+      for (const child of Object.values(value)) {
+        if (!Array.isArray(child)) collectInternalRefPaths(child, out, depth + 1);
+      }
+    }
+  }
+  return out;
+}
+
+function hasRefTargetingChildKeyword(refPaths, pointerPath) {
+  if (!refPaths.size) return false;
+  const prefix = pointerPath ? `${pointerPath}/` : "";
+  for (const ref of refPaths) {
+    if (!ref.startsWith(prefix)) continue;
+    const remainder = ref.slice(prefix.length);
+    if (!remainder) continue;
+    const top = remainder.split("/", 1)[0];
+    if (top !== "$defs" && top !== "definitions") return true;
+  }
+  return false;
+}
+
+function classifyTypeList(typeList) {
+  if (!Array.isArray(typeList) || !typeList.length) return null;
+  let hasNull = false;
+  const seen = new Map();
+  for (const item of typeList) {
+    if (typeof item !== "string") return null;
+    const canonical = item.toLowerCase();
+    if (!STANDARD_SCHEMA_TYPES.has(canonical)) return null;
+    if (canonical === "null") {
+      hasNull = true;
+    } else if (!seen.has(canonical)) {
+      seen.set(canonical, item);
+    }
+  }
+  // In JSON Schema every integer is also a number, so ["number", "integer"] is
+  // semantically identical to "number".
+  if (seen.has("number") && seen.has("integer")) seen.delete("integer");
+  return { hasNull, entries: [...seen.entries()] };
+}
+
+function keywordTargetType(key, value, buckets) {
+  if (STRING_ONLY_KEYWORDS.has(key)) return "string";
+  if (NUMBER_ONLY_KEYWORDS.has(key)) return buckets.has("number") ? "number" : "integer";
+  if (ARRAY_ONLY_KEYWORDS.has(key)) return "array";
+  if (OBJECT_ONLY_KEYWORDS.has(key)) return "object";
+  if (key === "format") {
+    if (typeof value === "string" && NUMERIC_INT_FORMATS.has(value) && (buckets.has("integer") || buckets.has("number"))) {
+      return buckets.has("integer") ? "integer" : "number";
+    }
+    if (typeof value === "string" && NUMERIC_FLOAT_FORMATS.has(value) && buckets.has("number")) {
+      return "number";
+    }
+    return "string";
+  }
+  return null;
+}
+
+function flattenTypeListNode(schema, depth, pointerPath, refPaths, preserveRootMultiType) {
   if (!isPlainObject(schema) || depth > 128) return schema;
-  const recurse = child => flattenGeminiTypeListSchema(child, depth + 1);
+  const childPath = (key, sub) => {
+    const base = pointerPath ? `${pointerPath}/${escapeJsonPointerSegment(key)}` : escapeJsonPointerSegment(key);
+    return sub === undefined ? base : `${base}/${escapeJsonPointerSegment(sub)}`;
+  };
   let next = mapChangedObject(schema, (value, key) => {
-    if (SCHEMA_MAPS.has(key) && isPlainObject(value)) return mapChangedObject(value, recurse);
-    if ((SCHEMA_LISTS.has(key) || key === "items") && Array.isArray(value)) return mapChangedArray(value, recurse);
-    if (SCHEMA_VALUES.has(key) || key === "items") return recurse(value);
+    if (SCHEMA_MAPS.has(key) && isPlainObject(value)) {
+      return mapChangedObject(value, (child, name) => flattenTypeListNode(child, depth + 1, childPath(key, name), refPaths, false));
+    }
+    if ((SCHEMA_LISTS.has(key) || key === "items") && Array.isArray(value)) {
+      return mapChangedArray(value, (child, index) => flattenTypeListNode(child, depth + 1, childPath(key, index), refPaths, false));
+    }
+    if (SCHEMA_VALUES.has(key) || key === "items") {
+      return flattenTypeListNode(value, depth + 1, childPath(key), refPaths, false);
+    }
     if (key === "dependencies" && isPlainObject(value)) {
-      return mapChangedObject(value, item => Array.isArray(item) ? item : recurse(item));
+      return mapChangedObject(value, (item, name) => (
+        Array.isArray(item) ? item : flattenTypeListNode(item, depth + 1, childPath(key, name), refPaths, false)
+      ));
     }
     return value;
   });
-  if (Array.isArray(next.type)) {
-    const preferred = inferredKeywordType(next);
-    let nullable = false;
-    let chosen = "";
-    for (const item of next.type) {
-      if (typeof item !== "string") continue;
-      if (item.toLowerCase() === "null") {
-        nullable = true;
-      } else if (!chosen || item.toLowerCase() === preferred) {
-        chosen = item;
-      }
-    }
-    if (chosen) {
-      next = { ...next, type: chosen };
-      if (nullable && next.nullable === undefined) next.nullable = true;
+  if (!Array.isArray(next.type)) return next;
+
+  const classified = classifyTypeList(next.type);
+  if (!classified) return next;
+  if (next.nullable !== undefined && typeof next.nullable !== "boolean") return next;
+  const { hasNull, entries } = classified;
+  // Never drop nullability when an existing nullable: false contradicts "null".
+  if (hasNull && next.nullable === false) return next;
+  if (!entries.length) return next;
+
+  if (entries.length === 1) {
+    const [, chosen] = entries[0];
+    next = { ...next, type: chosen };
+    if (hasNull && next.nullable === undefined) next.nullable = true;
+    return next;
+  }
+
+  // Multiple non-null types: expand losslessly into an anyOf union of single-type
+  // branches so every allowed type and type-specific constraint is preserved.
+  // If the node already declares anyOf, sits at a protocol root that requires a
+  // single object schema, or has an internal $ref targeting moved keywords, keep
+  // the original schema untouched so callers get a diagnosable result.
+  if ((depth === 0 && preserveRootMultiType)
+    || Object.hasOwn(next, "anyOf")
+    || hasRefTargetingChildKeyword(refPaths, pointerPath)) {
+    return next;
+  }
+
+  const effectiveNullable = hasNull || next.nullable === true;
+  const buckets = new Map(entries.map(([canonical, original], index) => [
+    canonical,
+    { type: original, ...(effectiveNullable && index === 0 ? { nullable: true } : {}) },
+  ]));
+  const outer = {};
+  for (const [key, value] of Object.entries(next)) {
+    if (key === "type" || key === "nullable") continue;
+    const targetType = keywordTargetType(key, value, buckets);
+    if (targetType === null) {
+      outer[key] = value;
+    } else if (buckets.has(targetType)) {
+      buckets.get(targetType)[key] = value;
     }
   }
-  return next;
+  outer.anyOf = [...buckets.values()];
+  return outer;
+}
+
+export function flattenGeminiTypeListSchema(schema, { preserveRootMultiType = false } = {}) {
+  if (!isPlainObject(schema)) return schema;
+  const refPaths = collectInternalRefPaths(schema);
+  return flattenTypeListNode(schema, 0, "", refPaths, preserveRootMultiType);
 }
 
 function schemaHasTypeArray(schema, depth = 0) {
   if (!isPlainObject(schema) || depth > 128) return false;
-  if (Array.isArray(schema.type) && schema.type.some(item => typeof item === "string" && item.toLowerCase() !== "null")) {
+  if (Array.isArray(schema.type) && schema.type.length > 0) {
     return true;
   }
   for (const [key, value] of Object.entries(schema)) {
@@ -229,29 +396,31 @@ export function isGeminiTypeListError(status, text) {
 }
 
 // Google's Proto Schema accepts a single string `type` per node (with `nullable: true`
-// for nullability). Returns the original reference untouched when no array types exist.
+// for nullability and `anyOf` for multi-type unions). Tool roots stay single-object so
+// unrepresentable multi-type roots are preserved rather than silently downgraded.
 export function flattenGeminiToolTypeLists(body) {
   if (!Array.isArray(body?.tools)) return body;
+  const rootOpts = { preserveRootMultiType: true };
   const tools = mapChangedArray(body.tools, tool => {
     if (!isPlainObject(tool)) return tool;
     let next = tool;
     if (isPlainObject(tool.function?.parameters)) {
-      const parameters = flattenGeminiTypeListSchema(tool.function.parameters);
+      const parameters = flattenGeminiTypeListSchema(tool.function.parameters, rootOpts);
       if (parameters !== tool.function.parameters) next = { ...next, function: { ...next.function, parameters } };
     }
     if (isPlainObject(tool.parameters)) {
-      const parameters = flattenGeminiTypeListSchema(tool.parameters);
+      const parameters = flattenGeminiTypeListSchema(tool.parameters, rootOpts);
       if (parameters !== tool.parameters) next = { ...next, parameters };
     }
     if (isPlainObject(tool.input_schema)) {
-      const input_schema = flattenGeminiTypeListSchema(tool.input_schema);
+      const input_schema = flattenGeminiTypeListSchema(tool.input_schema, rootOpts);
       if (input_schema !== tool.input_schema) next = { ...next, input_schema };
     }
     for (const key of ["functionDeclarations", "function_declarations"]) {
       if (Array.isArray(tool[key])) {
         const decls = mapChangedArray(tool[key], decl => {
           if (!isPlainObject(decl?.parameters)) return decl;
-          const parameters = flattenGeminiTypeListSchema(decl.parameters);
+          const parameters = flattenGeminiTypeListSchema(decl.parameters, rootOpts);
           return parameters === decl.parameters ? decl : { ...decl, parameters };
         });
         if (decls !== tool[key]) next = { ...next, [key]: decls };
@@ -302,7 +471,33 @@ function rebaseInternalRefs(schema, hoistedKeys, depth = 0) {
   });
 }
 
-function mergeAdditionalProperties(parent, child) {
+function validSchemaType(value) {
+  return value === undefined
+    || typeof value === "string"
+    || (Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string"));
+}
+
+function typeMayBeObject(value) {
+  if (value === undefined) return true;
+  if (typeof value === "string") return value === "object";
+  return Array.isArray(value) && value.includes("object");
+}
+
+function intersectSchemaTypes(outerType, branchType) {
+  if (outerType === undefined) return branchType;
+  if (branchType === undefined) return outerType;
+  if (!validSchemaType(outerType) || !validSchemaType(branchType)) return null;
+  const outerList = Array.isArray(outerType) ? outerType : [outerType];
+  const branchSet = new Set(Array.isArray(branchType) ? branchType : [branchType]);
+  const intersection = [...new Set(outerList.flatMap(item => {
+    if (branchSet.has(item) || (item === "integer" && branchSet.has("number"))) return [item];
+    return item === "number" && branchSet.has("integer") ? ["integer"] : [];
+  }))];
+  if (!intersection.length) return null;
+  return intersection.length === 1 ? intersection[0] : intersection;
+}
+
+function intersectSchemas(parent, child) {
   if (parent === undefined) return child;
   if (child === undefined) return parent;
   if (parent === false || child === false) return false;
@@ -312,55 +507,108 @@ function mergeAdditionalProperties(parent, child) {
   return { allOf: [parent, child] };
 }
 
+function isValidAdditionalProperties(value) {
+  return value === undefined || typeof value === "boolean" || isPlainObject(value);
+}
+
+function isValidRequiredList(value) {
+  return value === undefined || (Array.isArray(value) && value.every(v => typeof v === "string"));
+}
+
 function pushSharedObjectIntoBranch(branch, shared) {
   if (branch === true) return structuredClone(shared);
   if (!isPlainObject(branch)) return branch;
-  if (typeof branch.$ref === "string" || hasCombinatorKey(branch) || (branch.type !== undefined && branch.type !== "object")) {
+  const mergedType = intersectSchemaTypes(shared.type, branch.type);
+  if (!validSchemaType(branch.type)
+    || (shared.type !== undefined && branch.type !== undefined && mergedType === null)
+    || COMPLEX_BRANCH_KEYS.some(key => Object.hasOwn(branch, key))
+    || (branch.properties !== undefined && !isPlainObject(branch.properties))
+    || !isValidRequiredList(branch.required)
+    || !isValidAdditionalProperties(branch.additionalProperties)) {
     return { allOf: [structuredClone(shared), branch] };
   }
-  const branchProps = isPlainObject(branch.properties) ? branch.properties : undefined;
-  let properties = branchProps;
-  if (shared.properties !== undefined) {
-    const merged = structuredClone(shared.properties);
-    if (branchProps) {
-      for (const [name, propSchema] of Object.entries(branchProps)) {
-        if (!Object.hasOwn(merged, name)) merged[name] = propSchema;
-        else if (!isDeepStrictEqual(merged[name], propSchema)) merged[name] = { allOf: [merged[name], propSchema] };
+  // If the intersected type cannot be an object, parent object-only keywords
+  // (properties, required, additionalProperties) are vacuously satisfied.
+  if (mergedType !== undefined && !typeMayBeObject(mergedType)) {
+    return mergedType === branch.type ? branch : { ...branch, type: mergedType };
+  }
+
+  const parentProps = shared.properties;
+  const branchProps = branch.properties;
+  const parentAdd = shared.additionalProperties;
+  const branchAdd = branch.additionalProperties;
+  const additionalProperties = intersectSchemas(
+    parentAdd === undefined ? undefined : structuredClone(parentAdd),
+    branchAdd,
+  );
+
+  // Exact intersection preserving additionalProperties scoping on BOTH parent
+  // and branch: a key declared only on one side must also satisfy the other
+  // side's additionalProperties constraint (so parent additionalProperties:false
+  // continues to reject branch-only keys, and vice versa).
+  let properties;
+  if (parentProps !== undefined || branchProps !== undefined) {
+    const merged = {};
+    const names = new Set([
+      ...(parentProps ? Object.keys(parentProps) : []),
+      ...(branchProps ? Object.keys(branchProps) : []),
+    ]);
+    for (const name of names) {
+      const pConstraint = parentProps && Object.hasOwn(parentProps, name)
+        ? structuredClone(parentProps[name])
+        : (parentAdd === undefined ? undefined : structuredClone(parentAdd));
+      const bConstraint = branchProps && Object.hasOwn(branchProps, name)
+        ? branchProps[name]
+        : branchAdd;
+      const combined = intersectSchemas(pConstraint, bConstraint);
+      if (combined === false && additionalProperties === false) continue;
+      if (combined !== undefined) {
+        Object.defineProperty(merged, name, { value: combined, enumerable: true, writable: true, configurable: true });
       }
     }
     properties = merged;
   }
-  const branchReq = Array.isArray(branch.required) && branch.required.every(v => typeof v === "string") ? branch.required : undefined;
-  const required = shared.required !== undefined || branchReq !== undefined
-    ? [...new Set([...(shared.required || []), ...(branchReq || [])])]
+
+  const required = shared.required !== undefined || branch.required !== undefined
+    ? [...new Set([...(shared.required || []), ...(branch.required || [])])]
     : undefined;
-  const additionalProperties = mergeAdditionalProperties(
-    shared.additionalProperties === undefined ? undefined : structuredClone(shared.additionalProperties),
-    branch.additionalProperties,
-  );
-  return {
-    ...branch,
-    type: "object",
-    ...(properties === undefined ? {} : { properties }),
-    ...(required === undefined ? {} : { required }),
-    ...(additionalProperties === undefined ? {} : { additionalProperties }),
-  };
+  const next = { ...branch };
+  if (mergedType !== undefined) next.type = mergedType;
+  else delete next.type;
+  if (properties !== undefined) next.properties = properties;
+  else delete next.properties;
+  if (required !== undefined) next.required = required;
+  else delete next.required;
+  if (additionalProperties !== undefined) next.additionalProperties = additionalProperties;
+  else delete next.additionalProperties;
+  return next;
 }
 
 // Gemini-backed Chat Completions endpoints reject anyOf/oneOf nodes that also
 // declare sibling type: "object", properties, required, or additionalProperties
-// even inside an envelope property. Push those shared constraints into branches.
+// even inside an envelope property. Push those shared constraints into branches
+// while preserving exact JSON Schema additionalProperties and type scoping.
 function normalizeEnvelopedCombinator(schema) {
-  const hasObjectType = schema.type === "object";
-  const rawProps = isPlainObject(schema.properties) ? schema.properties : undefined;
-  const rawReq = Array.isArray(schema.required) && schema.required.every(v => typeof v === "string") ? schema.required : undefined;
+  if (["$ref", "$dynamicRef", "$recursiveRef", "patternProperties", "unevaluatedProperties"].some(key => Object.hasOwn(schema, key))) {
+    return schema;
+  }
+  if (!validSchemaType(schema.type)
+    || (schema.properties !== undefined && !isPlainObject(schema.properties))
+    || !isValidRequiredList(schema.required)
+    || !isValidAdditionalProperties(schema.additionalProperties)) {
+    return schema;
+  }
+  if (schema.type !== undefined && !typeMayBeObject(schema.type)) return schema;
+  const rawProps = schema.properties;
+  const rawReq = schema.required;
   const hasAddProps = schema.additionalProperties !== undefined;
-  const hasSiblings = hasObjectType || rawProps !== undefined || rawReq !== undefined || hasAddProps;
+  const hasSiblings = schema.type !== undefined || rawProps !== undefined || rawReq !== undefined || hasAddProps;
   if (!hasSiblings) return schema;
   const unionKey = Array.isArray(schema.anyOf) ? "anyOf" : Array.isArray(schema.oneOf) ? "oneOf" : null;
-  if (!unionKey) return schema;
+  if (!unionKey || !schema[unionKey].length) return schema;
+  if (hasRefTargetingChildKeyword(collectInternalRefPaths(schema), "")) return schema;
   const shared = {
-    type: "object",
+    ...(schema.type !== undefined ? { type: schema.type } : {}),
     ...(rawProps !== undefined ? { properties: rawProps } : {}),
     ...(rawReq !== undefined ? { required: rawReq } : {}),
     ...(hasAddProps ? { additionalProperties: schema.additionalProperties } : {}),

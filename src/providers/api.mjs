@@ -201,9 +201,16 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           const adaptedBudget = adaptGeminiThinkingBudget(body, { modelId: requestModel, advertisedEfforts: efforts, force: true });
           if (adaptedBudget !== body) retryRequest = { body: adaptedBudget };
         } else if (typeListCandidate && reason?.code === "ccdx_gemini_type_list_unsupported") {
-          rememberBounded(typeListRefusedModels, `${api}\0${requestModel || ""}`);
           const flattened = flattenGeminiToolTypeLists(body);
-          if (flattened !== body) retryRequest = { body: flattened };
+          if (flattened !== body && !hasToolSchemaTypeArray(flattened)) {
+            rememberBounded(typeListRefusedModels, `${api}\0${requestModel || ""}`);
+            retryRequest = { body: flattened };
+          } else {
+            reason = {
+              ...reason,
+              message: "The source requires a single type per tool schema node, and one or more tool schema type lists could not be losslessly converted without dropping constraints.",
+            };
+          }
         }
         if (!retryRequest) {
           if (hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }

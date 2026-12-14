@@ -49,6 +49,66 @@ function chatImagePart(part) {
   return imageUrl?.url ? { type: "image_url", image_url: imageUrl } : null;
 }
 
+const AUDIO_MIME_FORMATS = Object.freeze({
+  wav: "wav",
+  "x-wav": "wav",
+  wave: "wav",
+  mpeg: "mp3",
+  mp3: "mp3",
+  ogg: "ogg",
+  flac: "flac",
+  mp4: "m4a",
+  m4a: "m4a",
+  "x-m4a": "m4a",
+  webm: "webm",
+  aac: "aac",
+  pcm: "pcm16",
+  l16: "pcm16",
+});
+
+function parseAudioDataUri(uri) {
+  if (typeof uri !== "string") return null;
+  const match = /^data:audio\/([a-z0-9.+-]+)(?:;[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(uri.trim());
+  if (!match) return null;
+  const subtype = match[1].toLowerCase();
+  const format = AUDIO_MIME_FORMATS[subtype] || (/^[a-z0-9]{1,16}$/.test(subtype) ? subtype : null);
+  const data = match[2].replace(/\s+/g, "");
+  if (!format || !data) return null;
+  return { data, format };
+}
+
+function chatAudioPart(part) {
+  if (!part || typeof part !== "object" || part.type !== "input_audio") return null;
+  if (typeof part.audio_url === "string") {
+    const parsed = parseAudioDataUri(part.audio_url);
+    return parsed ? { type: "input_audio", input_audio: parsed } : null;
+  }
+  const source = part.input_audio && typeof part.input_audio === "object" ? part.input_audio : part;
+  if (typeof source.data !== "string" || !source.data.trim()) return null;
+  const rawData = source.data.trim();
+  const explicitFormat = typeof source.format === "string" && /^[a-z0-9]{1,16}$/i.test(source.format.trim())
+    ? source.format.trim().toLowerCase()
+    : null;
+  if (rawData.startsWith("data:")) {
+    const parsed = parseAudioDataUri(rawData);
+    if (!parsed) return null;
+    return { type: "input_audio", input_audio: { data: parsed.data, format: explicitFormat || parsed.format } };
+  }
+  if (!explicitFormat) return null;
+  return { type: "input_audio", input_audio: { data: rawData, format: explicitFormat } };
+}
+
+function contentHasInputAudio(content) {
+  return Array.isArray(content) && content.some((part) => part?.type === "input_audio");
+}
+
+export function responsesBodyHasInputAudio(body) {
+  if (!Array.isArray(body?.input)) return false;
+  return body.input.some((item) => item?.type === "input_audio"
+    || contentHasInputAudio(item?.content)
+    || contentHasInputAudio(item?.output));
+}
+
 export function responsesBodyUsesCustomTools(body) {
   if (body?.tool_choice?.type === "custom") return true;
   if (body?.tool_choice?.type === "function" && body.tool_choice.namespace != null) return true;
@@ -112,7 +172,7 @@ function displayReasoningItem(item) {
 
 const isEmptyUser = message => message.role === "user" && (message.content === "" || Array.isArray(message.content) && message.content.length === 0);
 
-export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream = true, flattenSystemText = false } = {}) {
+export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSupport = false, stream = true, flattenSystemText = false } = {}) {
   body = regroupImageToolOutputs(body);
   const messages = [];
   let emptyUserPlaceholder = false;
@@ -140,6 +200,10 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream =
       } else if (["input_image", "image_url", "image"].includes(part.type)) {
         const imagePart = chatImagePart(part);
         if (imagePart) parts.push({ ...imagePart, ...cacheFields(part) });
+        else throw chatCompatibilityError("message content", part.type);
+      } else if (audioSupport && part.type === "input_audio") {
+        const audioPart = chatAudioPart(part);
+        if (audioPart) parts.push({ ...audioPart, ...cacheFields(part) });
         else throw chatCompatibilityError("message content", part.type);
       } else {
         throw chatCompatibilityError("message content", part.type);
@@ -195,7 +259,7 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, stream =
         }
         content.push({ type: "input_text", text: "</agent-message>" });
         messages.push({ role: "user", content: messageContent(content) });
-      } else if (["input_image", "image_url", "image"].includes(item?.type)) {
+      } else if (["input_image", "image_url", "image"].includes(item?.type) || (audioSupport && item?.type === "input_audio")) {
         messages.push({ role: "user", content: messageContent([item]) });
       } else if (item?.type === "function_call") {
         const toolCalls = [];

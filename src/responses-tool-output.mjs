@@ -13,7 +13,7 @@ export function normalizeCallLessToolOutputs(body) {
     let parts;
     if (typeof item.output === "string") parts = [{ type: "input_text", text: item.output }];
     else if (Array.isArray(item.output) && item.output.every(part => part && typeof part === "object"
-      && ["input_text", "input_image", "input_file"].includes(part.type))) parts = item.output;
+      && ["input_text", "input_image", "input_audio", "input_file"].includes(part.type))) parts = item.output;
     else return null;
     const source = Object.fromEntries(["id", "name", "namespace", "caller", "status"].filter(key => item[key] != null).map(key => [key, item[key]]));
     input.push({ type: "message", role: "user", content: [{ type: "input_text", text:

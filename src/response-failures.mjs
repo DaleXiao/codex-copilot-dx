@@ -130,7 +130,7 @@ export function requestOptionsEvidence(body) {
   const result = {};
   if (!body || typeof body !== "object") return result;
   const effort = body.reasoning?.effort ?? body.output_config?.effort ?? body.reasoning_effort;
-  if (["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) result.reasoning_effort = effort;
+  if (["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "disabled"].includes(effort)) result.reasoning_effort = effort;
   if (["auto", "default", "flex", "priority", "scale"].includes(body.service_tier)) result.service_tier = body.service_tier;
   if (["text", "json_object", "json_schema"].includes(body.text?.format?.type)) result.output_format = body.text.format.type;
   if (Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens >= 0) result.max_output_tokens = body.max_output_tokens;

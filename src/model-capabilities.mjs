@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 const MODEL_PROTOCOLS = Object.freeze(["messages", "responses", "chat", "gemini"]);
-const REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]);
 const limits = ["context_window", "max_input_tokens", "max_output_tokens", "reasoning_budget_min", "reasoning_budget_max", "max_tool_definitions"];
 const MODEL_PARAMETERS = Object.freeze(["max_tokens", "max_output_tokens", "max_completion_tokens", "temperature", "top_p", "tools", "tool_choice", "parallel_tool_calls", "thinking", "output_config", "reasoning", "reasoning_effort", "response_format", "text", "stop", "stop_sequences", "stream", "stream_options"]);
 const flags = ["reasoning", "reasoning_required", "reasoning_adaptive", "tools", "parallel_tools", "streaming", "structured_output", "mid_conversation_system"];
@@ -27,9 +27,42 @@ export function deploymentModelId(source, model) {
   return `ccdx/model-${BigInt("0x" + createHash("sha256").update(source + "\0" + model).digest("hex").slice(0, 24))}`;
 }
 
+function normalizedCatalogReasoningEfforts(model, supports) {
+  if (model.reasoning_efforts !== undefined && model.reasoning_efforts !== null) return model.reasoning_efforts;
+  if (!Array.isArray(supports.reasoning_effort)) return supports.reasoning_effort;
+  const seen = new Set(), mapped = [];
+  for (const raw of supports.reasoning_effort) {
+    const effort = raw === "disabled" ? "persistent" : raw;
+    if (seen.has(effort)) continue;
+    seen.add(effort);
+    mapped.push(effort);
+  }
+  return mapped;
+}
+
+function declaredInputModalities(model, caps, supports, { builtin = false, protocol } = {}) {
+  if (model.input_modalities !== undefined && model.input_modalities !== null) return model.input_modalities;
+  if (caps.input_modalities !== undefined && caps.input_modalities !== null) return caps.input_modalities;
+  const hasVision = typeof supports.vision === "boolean";
+  const hasAudio = typeof supports.audio === "boolean";
+  const endpoints = Array.isArray(model?.supported_endpoints) ? model.supported_endpoints : [];
+  const hasResponsesEndpoint = endpoints.includes("/responses") || endpoints.includes("/v1/responses");
+  // Copilot /models omits audio capability metadata even though Copilot /responses
+  // accepts input_audio on gpt-6.3-astra (Copilot /chat/completions does not).
+  const builtinAudio = builtin && protocol !== "chat"
+    && String(model?.id || "").trim() === "gpt-6.3-astra"
+    && supports.audio !== false
+    && (Object.keys(supports).length > 0 || hasResponsesEndpoint);
+  if (!hasVision && !hasAudio && !builtinAudio) return undefined;
+  const modalities = ["text"];
+  if (supports.vision === true) modalities.push("image");
+  if (supports.audio === true || builtinAudio) modalities.push("audio");
+  return modalities;
+}
+
 // Interpret explicit fields only. A name or a working text reply is not evidence
 // for a context size, reasoning mode, image input or native search.
-export function catalogCapabilities(model) {
+export function catalogCapabilities(model, { builtin = false, protocol } = {}) {
   const caps = model?.capabilities || {}, window = caps.limits || {}, supports = caps.supports || {}, values = {};
   const first = (...items) => items.find(value => value !== undefined && value !== null);
   const candidate = {
@@ -38,8 +71,8 @@ export function catalogCapabilities(model) {
     max_output_tokens: first(model.max_output_tokens, window.max_output_tokens),
     max_tool_definitions: first(model.max_tool_definitions, window.max_tool_definitions),
     reasoning: first(typeof caps.reasoning === "boolean" ? caps.reasoning : undefined, supports.reasoning),
-    reasoning_efforts: first(model.reasoning_efforts, supports.reasoning_effort),
-    input_modalities: first(model.input_modalities, caps.input_modalities, typeof supports.vision === "boolean" ? supports.vision ? ["text", "image"] : ["text"] : undefined),
+    reasoning_efforts: normalizedCatalogReasoningEfforts(model, supports),
+    input_modalities: declaredInputModalities(model, caps, supports, { builtin, protocol }),
     tools: first(supports.tools, supports.tool_calls), parallel_tools: supports.parallel_tool_calls, streaming: supports.streaming, mid_conversation_system: supports.mid_conversation_system,
     structured_output: first(supports.structured_output, supports.structured_outputs), web_search: first(model.web_search, caps.web_search), thinking_modes: first(model.thinking_modes, caps.thinking_modes),
     ...Object.fromEntries(["reasoning_required", "reasoning_adaptive", "reasoning_budget_min", "reasoning_budget_max", "reasoning_format"].map(key => [key, first(model[key], caps[key])])),
@@ -52,7 +85,7 @@ export function catalogCapabilities(model) {
 
 export function resolveModelCapabilities(model, { revision, checkedAt = null, builtin = false, protocol } = {}) {
   const metadata = model.metadata?.deployment === revision ? model.metadata : null;
-  const fields = {}, declared = builtin ? catalogCapabilities(model) : { ...metadata?.values, ...metadata?.protocols?.[protocol] };
+  const fields = {}, declared = builtin ? catalogCapabilities(model, { builtin: true, protocol }) : { ...metadata?.values, ...metadata?.protocols?.[protocol] };
   const put = (values, source, time) => { for (const [key, value] of Object.entries(values || {})) fields[key] = { value, source, checked_at: time }; };
   put(declared, "catalog", builtin ? checkedAt : model.metadata?.checked_at || null);
   if (!builtin) {
@@ -102,9 +135,14 @@ export function constrainModelRequest(body, capability, protocol) {
   if (values.max_output_tokens && Number.isFinite(body[outputKey]) && body[outputKey] > values.max_output_tokens) {
     result = { ...result, [outputKey]: values.max_output_tokens };applied.push("output_limit");
   }
-  const effort = protocol === "responses" ? body.reasoning?.effort : protocol === "messages" ? body.output_config?.effort : body.reasoning_effort;
+  const rawEffort = protocol === "responses" ? body.reasoning?.effort : protocol === "messages" ? body.output_config?.effort : body.reasoning_effort;
+  const effort = protocol === "responses" && rawEffort === "disabled" ? "persistent" : rawEffort;
   if (effort !== undefined && (values.reasoning === false && effort !== "none" || values.reasoning_efforts && !values.reasoning_efforts.includes(effort))) {
     throw Object.assign(new Error("This model does not declare the selected reasoning level. Choose a supported level."), { code: "ccdx_api_effort_unavailable", statusCode: 400 });
+  }
+  if (protocol === "responses" && rawEffort === "persistent") {
+    result = { ...result, reasoning: { ...result.reasoning, effort: "disabled" } };
+    applied.push("persistent_effort");
   }
   if (values.reasoning === false && body.thinking && body.thinking.type !== "disabled") {
     throw Object.assign(new Error("Reasoning is disabled for this model."), { code: "ccdx_api_reasoning_unavailable", statusCode: 400 });

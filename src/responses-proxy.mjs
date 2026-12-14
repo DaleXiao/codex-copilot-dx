@@ -1,4 +1,5 @@
 import { markToolActivity } from "./stream-performance.mjs";
+import { defaultReasoningIncludedCache, explicitReasoningIncludedHeader, responseReasoningContext } from "./reasoning-included.mjs";
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader } from "./source-response.mjs";
 import { responses as copilotResponses } from "./copilot.mjs";
 import {
@@ -97,9 +98,13 @@ function storeCompletedResponse(reqContext, completed) {
   });
 }
 
-function streamHeaders(resp) {
+function streamHeaders(resp, reasoningIncluded = false) {
   return {
-    ...safeUpstreamResponseHeaders(resp.headers, { defaultContentType: "text/event-stream", allowReasoningIncluded: resp.ok }),
+    ...safeUpstreamResponseHeaders(resp.headers, {
+      defaultContentType: "text/event-stream",
+      allowReasoningIncluded: resp.ok,
+      reasoningIncluded,
+    }),
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
   };
@@ -172,12 +177,24 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     await requireUpstreamEventStream(resp);
     options.onStreamStart?.();
     options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
-    const headers = streamHeaders(resp);
+    const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
+    const reasoningScope = options.reasoningIncluded || null;
+    const inheritedReasoning = Boolean(reasoningScope) && reasoningCache.shouldInfer({
+      scope: reasoningScope.scope,
+      sessionToken: reasoningScope.sessionToken,
+      parentId: reqContext.historyParentId,
+      bodyContext: "",
+    });
     let headersSent = false;
     const writeHeaders = () => {
       if (headersSent || res.headersSent || res.destroyed || res.writableEnded) return;
       headersSent = true;
-      res.writeHead(resp.status, headers);
+      const inferredReasoning = Boolean(reasoningScope) && !streamState.failure && (
+        streamState.reasoningContext
+          ? streamState.reasoningContext === "all_turns"
+          : inheritedReasoning
+      );
+      res.writeHead(resp.status, streamHeaders(resp, inferredReasoning));
     };
     const reader = sourceResponseReader(resp);
     let readerClosed = false;
@@ -314,6 +331,16 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       } else if (streamState.failure) {
         markStreamFailure();
         markResponseTerminal("failed", { model: reqContext.body?.model, origin: "upstream_event" });
+      }
+      if (reasoningScope && !streamState.failure) {
+        reasoningCache.recordTurn({
+          scope: reasoningScope.scope,
+          sessionToken: reasoningScope.sessionToken,
+          responseId: streamState.completed?.response?.id || streamState.incomplete?.response?.id || streamState.response?.id || null,
+          bodyContext: streamState.reasoningContext || "",
+          upstreamHeader: explicitReasoningIncludedHeader(resp.headers),
+          inherited: inheritedReasoning,
+        });
       }
       storeCompletedResponse(reqContext, streamState.completed);
       if (!res.writableEnded) res.end();
@@ -464,9 +491,32 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
           reason: response.incomplete_details?.reason,
         });
       }
+      const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
+      const reasoningScope = options.reasoningIncluded || null;
+      const inheritedReasoning = Boolean(reasoningScope) && response.status !== "failed" && reasoningCache.shouldInfer({
+        scope: reasoningScope.scope,
+        sessionToken: reasoningScope.sessionToken,
+        parentId: reqContext.historyParentId,
+        bodyContext: "",
+      });
+      const reasoningContext = response.status !== "failed" ? responseReasoningContext(original) : "";
+      if (reasoningScope && response.status !== "failed") {
+        reasoningCache.recordTurn({
+          scope: reasoningScope.scope,
+          sessionToken: reasoningScope.sessionToken,
+          responseId: original.id || null,
+          bodyContext: reasoningContext,
+          upstreamHeader: explicitReasoningIncludedHeader(resp.headers),
+          inherited: inheritedReasoning,
+        });
+      }
+      const reasoningIncluded = Boolean(reasoningScope) && response.status !== "failed" && (
+        reasoningContext ? reasoningContext === "all_turns" : inheritedReasoning
+      );
       res.writeHead(resp.status, safeUpstreamResponseHeaders(resp.headers, {
         contentType: "application/json",
         allowReasoningIncluded: response.status !== "failed",
+        reasoningIncluded,
       }));
       res.end(response === original ? data : JSON.stringify(response));
       return { successful: response.status !== "failed" && response.status !== "incomplete", compacted: false };

@@ -24,6 +24,7 @@ import { prepareResponsesChatPayload } from "./responses-chat-payload.mjs";
 import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { proxyCopilotResponses } from "./responses-proxy.mjs";
+import { resolveReasoningIncludedScope } from "./reasoning-included.mjs";
 import { acquireResponseHistorySnapshot } from "./response-history.mjs";
 import {
   dropMaterializedResponseHistory,
@@ -318,8 +319,14 @@ async function handleResponsesChatRoute(res, options, ctx) {
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
-  const chatSupport = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
-    ?.find(model => model?.id === upstreamModel)?.capabilities?.supports;
+  const chatModel = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
+    ?.find(model => model?.id === upstreamModel);
+  const rawSupport = chatModel?.capabilities?.supports;
+  const chatAudio = provider.id !== "github"
+    && (chatModel?.protocol_capabilities?.chat?.values?.input_modalities
+      || chatModel?.capability?.values?.input_modalities)?.includes("audio") === true;
+  const chatSupport = chatAudio ? { ...rawSupport, audio: true }
+    : rawSupport?.audio ? { ...rawSupport, audio: false } : rawSupport;
   const geminiTools = provider.id === "github" && isGeminiModelId(upstreamModel);
   const chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
   let carbonBridge = null, carbonStream = null;
@@ -544,6 +551,8 @@ export function createResponsesHandler(options) {
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
           importCompactionMappings: compactionContext?.importMappings, reserveHistory: releaseRequest.reserveResponseHistory,
           streamIdleTimeoutMs, keepaliveIntervalMs,
+          reasoningIncluded: resolveReasoningIncludedScope(provider, routePlan, upstreamModel, req.headers, prepared.body),
+          ...(options.reasoningIncludedCache ? { reasoningIncludedCache: options.reasoningIncludedCache } : {}),
           ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
         });
         if (result?.successful) imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));

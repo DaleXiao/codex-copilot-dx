@@ -65,6 +65,7 @@ export function safeUpstreamResponseHeaders(headers, {
   contentType,
   defaultContentType,
   allowReasoningIncluded = false,
+  reasoningIncluded = false,
 } = {}) {
   const out = {};
   const resolvedContentType = contentType
@@ -73,7 +74,8 @@ export function safeUpstreamResponseHeaders(headers, {
   if (resolvedContentType) out["Content-Type"] = resolvedContentType;
   // Codex treats presence as true, even for a literal "false" value.
   // Native Responses callers opt in; never invent a declaration for other routes.
-  if (allowReasoningIncluded && headerValue(headers, "x-reasoning-included")?.trim().toLowerCase() === "true") {
+  const headerReasoning = headerValue(headers, "x-reasoning-included")?.trim().toLowerCase();
+  if (allowReasoningIncluded && (headerReasoning === "true" || (!headerReasoning && reasoningIncluded))) {
     out["X-Reasoning-Included"] = "true";
   }
 

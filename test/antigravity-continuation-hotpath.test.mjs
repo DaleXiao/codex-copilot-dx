@@ -236,3 +236,28 @@ test("inspectAntigravityContinuationStorage and migrateAntigravityContinuationSt
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("continuation store periodic maintenance runs PRAGMA shrink_memory across daily boundaries and reclamation", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-shrink-"));
+  let currentTime = 1_700_000_000_000;
+  const store = createAntigravityContinuationStore(
+    { env: { XDG_CONFIG_HOME: dir }, home: dir },
+    { now: () => currentTime },
+  );
+  try {
+    store.change("scope-a", "owner", db => db.put("tools", "t1", "settled", { blob: "z".repeat(40_000) }));
+    // Advance past 24h without crossing 91-day retention -> exercises daily shrinkMemory path.
+    currentTime += 25 * 60 * 60 * 1000;
+    store.change("scope-a", "owner", db => db.put("tools", "t2", "settled", { blob: "w".repeat(40_000) }));
+    assert.equal(store.view("scope-a", "owner", db => db.get("tools", "t1")).value.blob.length, 40_000);
+    assert.equal(store.view("scope-a", "owner", db => db.get("tools", "t2")).value.blob.length, 40_000);
+    // Advance past 91-day retention -> exercises prune + maintainStorage + shrinkMemory path.
+    currentTime += 92 * 24 * 60 * 60 * 1000;
+    store.change("scope-b", "owner", db => db.put("tools", "t3", "settled", { ok: true }));
+    assert.equal(store.view("scope-a", "owner", db => db.get("tools", "t1")), undefined);
+    assert.equal(store.view("scope-b", "owner", db => db.get("tools", "t3")).value.ok, true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -278,3 +278,48 @@ test("split CR-CR-LF frame separator across chunk boundary does not corrupt the 
   assert.equal(parsed[0].delta, `hello ${restored}`);
   assert.equal(parsed[1].type, "response.completed");
 });
+
+test("zero-parse fast path keeps sequence ordering, unicode-escaped braces, duplicate keys, and invalid JSON semantics exact", () => {
+  // 1. Out-of-order / duplicate sequence_number still rewrites monotonically.
+  const seqStream = createPrivacyStream(session());
+  const seqOut = seqStream.push(wire({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "a", sequence_number: 5, logprobs: [] }))
+    + seqStream.push(wire({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "b", sequence_number: 5, logprobs: [] }))
+    + seqStream.push(wire({ type: "response.reasoning_summary_text.delta", output_index: 0, delta: "{brace ok}", sequence_number: 6 }))
+    + seqStream.push(wire({ type: "response.completed", sequence_number: 7, response: { id: "r", status: "completed", output: [] } }))
+    + seqStream.finish();
+  assert.deepEqual(events(seqOut).map(e => e.sequence_number), [5, 6, 7, 8]);
+  assert.equal(events(seqOut)[2].delta, "{brace ok}");
+
+  // 2. Unicode-escaped \u007b placeholder inside Responses and Messages text deltas bails out of fast path and restores accurately.
+  const escaped = `\\u007b${placeholder.slice(1)}`;
+  const uniResp = createPrivacyStream(session());
+  const uniRespOut = uniResp.push(Buffer.from(`event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"${escaped}","sequence_number":1}\n\n`))
+    + uniResp.push(wire({ type: "response.completed", sequence_number: 2, response: { id: "r", status: "completed", output: [] } }))
+    + uniResp.finish();
+  assert.equal(events(uniRespOut)[0].delta, restored);
+
+  const uniMsg = createPrivacyStream(session());
+  const uniMsgOut = uniMsg.push(Buffer.from(`event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${escaped}"}}\n\n`))
+    + uniMsg.push(wire({ type: "message_stop" }))
+    + uniMsg.finish();
+  assert.equal(events(uniMsgOut)[0].delta.text, restored);
+
+  // 3. Malformed JSON or non-string delta matching fast-path prefix still throws ccdx_privacy_stream_invalid.
+  for (const bad of [
+    'data: {"type":"response.output_text.delta","delta":"ok",}\n\n',
+    'data: {"type":"response.output_text.delta","delta":123}\n\n',
+    'data: {"type":"response.output_text.delta","delta":"ok","sequence_number":01}\n\n',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":null}}\n\n',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\q"}}\n\n',
+  ]) {
+    const s = createPrivacyStream(session());
+    assert.throws(() => s.push(Buffer.from(bad)), { code: "ccdx_privacy_stream_invalid" });
+    assert.equal(s.finish(), "");
+  }
+
+  // 4. Duplicate "type" key overrides to response.failed and clears state instead of taking fast path.
+  const dup = createPrivacyStream(session());
+  dup.push(Buffer.from('data: {"type":"response.output_text.delta","delta":"ok","type":"response.failed","response":{"id":"r","status":"failed"}}\n\n'));
+  assert.equal(dup.completed(), false);
+  assert.equal(dup.finish(), "");
+});

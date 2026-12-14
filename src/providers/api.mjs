@@ -22,6 +22,12 @@ import { createApiTokenCounter } from "./api-token-count.mjs";
 import { apiModelDisplay } from "../api-model-display.mjs";
 import { adaptCallLessContext, CALL_LESS_TOOL_RETRIED, normalizeCallLessToolOutputs, regroupImageToolOutputs } from "../responses-tool-output.mjs";
 import { adaptMessagesToolSchemas, hasRootToolSchema, MESSAGES_TOOL_GUARD } from "../messages-tool-schema.mjs";
+import {
+  adaptGeminiThinkingBudget,
+  flattenGeminiToolTypeLists,
+  hasGeminiThinkingBudget,
+  hasToolSchemaTypeArray,
+} from "../gemini-compat.mjs";
 import { loadRuntimeConfig } from "../runtime-config.mjs";
 import { currentRequestContext } from "../request-context.mjs";
 import { redactDiagnosticText } from "../diagnostic-text.mjs";
@@ -62,6 +68,13 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   const initialization = createAbortAwareSingleflight(), lifetime = new AbortController();
   const healthProbes = createClaudeHealthProbes();
   const retiring = new Set();
+  const budgetRefusedModels = new Set();
+  const typeListRefusedModels = new Set();
+  const rememberBounded = (set, key) => {
+    if (!key) return;
+    if (set.size >= 128 && !set.has(key)) set.delete(set.values().next().value);
+    set.add(key);
+  };
   const codexProtocol = model => model?.protocol_capabilities.responses ? "responses" : model?.protocol_capabilities.chat ? "chat" : null;
   const registry = { models: { data: catalog.filter(codexProtocol) }, source: "configured", generation };
   const getNetwork = async signal => {
@@ -98,6 +111,10 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     }
     if (body && !options.countTokens) {
       const capability = catalog.find(model => model.id === requestModel)?.protocol_capabilities[api];
+      if (typeListRefusedModels.has(`${api}\0${requestModel || ""}`)) {
+        const flattened = flattenGeminiToolTypeLists(body);
+        if (flattened !== body) { body = flattened;options = { ...options, bodyText: undefined }; }
+      }
       const constrained = api === "gemini" ? { body, applied: [] } : constrainModelRequest(body, capability, api);
       if (constrained.body !== body) { body = constrained.body;options = { ...options, bodyText: undefined }; }
       markRequestObservation({ capability_revision: capability?.revision, capability_constraints: constrained.applied.join(",") || "none" });
@@ -152,12 +169,18 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           ? normalizeCallLessToolOutputs(body) : null;
         const schemaCandidate = api === "messages" && !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasRootToolSchema(body);
-        if (!adapted && !schemaCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
+        const budgetCandidate = api === "gemini" && !options.countTokens && [400, 422].includes(result.status)
+          && !options.compatibilityRetried && hasGeminiThinkingBudget(body);
+        const typeListCandidate = !options.countTokens && [400, 422].includes(result.status)
+          && !options.compatibilityRetried && hasToolSchemaTypeArray(body);
+        const hasRetryCandidate = Boolean(adapted || schemaCandidate || budgetCandidate || typeListCandidate);
+        if (!hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
         const context = currentRequestContext();
         const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, requestModel, api, result.status, context?.requestId);
         let reason, sourceLimit;
         try {
           reason = await readSafeUpstreamReason(result, { signal: options.signal, missingCallId: Boolean(adapted), rootToolSchema: schemaCandidate,
+            geminiThinkingBudget: budgetCandidate, geminiTypeList: typeListCandidate,
             onSourceLimit: value => { sourceLimit = sourceLimitFeedback(result.status, result.headers, value, now());sourceResponseFeedback(result, value); },
             ...(finishCapture ? { diagnosticRedact: text => text.replaceAll(key, "[redacted]") } : {}) });
         } finally {
@@ -172,9 +195,18 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           if (compatibility) {
             retryRequest = { body: compatibility.body, marker: MESSAGES_TOOL_GUARD, value: compatibility.guard };
           }
+        } else if (budgetCandidate && reason?.code === "ccdx_gemini_thinking_budget_unsupported") {
+          rememberBounded(budgetRefusedModels, requestModel);
+          const efforts = catalog.find(model => model.id === requestModel)?.protocol_capabilities?.gemini?.values?.reasoning_efforts;
+          const adaptedBudget = adaptGeminiThinkingBudget(body, { modelId: requestModel, advertisedEfforts: efforts, force: true });
+          if (adaptedBudget !== body) retryRequest = { body: adaptedBudget };
+        } else if (typeListCandidate && reason?.code === "ccdx_gemini_type_list_unsupported") {
+          rememberBounded(typeListRefusedModels, `${api}\0${requestModel || ""}`);
+          const flattened = flattenGeminiToolTypeLists(body);
+          if (flattened !== body) retryRequest = { body: flattened };
         }
         if (!retryRequest) {
-          if (adapted || schemaCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }
+          if (hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }
           const code = `ccdx_api_http_${result.status}`;
           const messagesRateLimit = api === "messages" && result.status === 429;
           const safeHeaders = { "Content-Type": "application/json" };
@@ -210,7 +242,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       throw failure;
     }
     const recovered = await request(url, retryRequest.body, { ...options, bodyText: undefined, compatibilityRetried: true }, api);
-    if (recovered.ok) Object.defineProperty(recovered, retryRequest.marker, { value: retryRequest.value });
+    if (recovered.ok && retryRequest.marker) Object.defineProperty(recovered, retryRequest.marker, { value: retryRequest.value });
     return recovered;
   }
   async function discoverGemini({ signal }) {
@@ -278,7 +310,16 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       const url = `${geminiModelsUrl}/${model.id}:${operation}${operation === "streamGenerateContent" ? "?alt=sse" : ""}`;
       if (!Array.isArray(body.request?.contents)) throw accessError("ccdx_api_config_invalid");
       const requestFields = ["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "safetySettings", "cachedContent"];
-      const nativeRequest = Object.fromEntries(requestFields.filter(key => Object.hasOwn(body.request, key)).map(key => [key, body.request[key]]));
+      let nativeRequest = Object.fromEntries(requestFields.filter(key => Object.hasOwn(body.request, key)).map(key => [key, body.request[key]]));
+      if (!options.countTokens) {
+        const efforts = model.protocol_capabilities?.gemini?.values?.reasoning_efforts;
+        nativeRequest = adaptGeminiThinkingBudget(nativeRequest, {
+          modelId: model.id,
+          advertisedEfforts: efforts,
+          force: budgetRefusedModels.has(model.id),
+        });
+        nativeRequest = flattenGeminiToolTypeLists(nativeRequest);
+      }
       const payload = options.countTokens ? { generateContentRequest: { ...nativeRequest, model: "models/" + model.id } } : nativeRequest;
       return request(url, payload, { ...options, geminiModel: model.id, geminiStream: operation === "streamGenerateContent" }, "gemini");
     },

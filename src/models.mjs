@@ -31,7 +31,11 @@ export function modelSupportsChatCompletions(model) {
 }
 
 export function isGeminiModelId(model) {
-  return typeof model === "string" && /(?:^|\/)gemini[-_.]/i.test(model);
+  return typeof model === "string" && /(?:^|[/.])gemini[-_.]/i.test(model);
+}
+
+export function isGemini4OrLaterModelId(model) {
+  return typeof model === "string" && /(?:^|[/.])gemini-(?:[4-9]|\d{2,})(?:[._-]|$)/i.test(model);
 }
 
 export function modelIsResponsesOnly(model) {

@@ -1,5 +1,6 @@
 import { isMissingCallIdError } from "./responses-tool-output.mjs";
 import { isRootToolSchemaError } from "./messages-tool-schema.mjs";
+import { isGeminiThinkingBudgetError, isGeminiTypeListError } from "./gemini-compat.mjs";
 import { redactDiagnosticText, boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { sourceResponseReader, observeSourceRead, failSourceRead, cancelSourceReader, releaseSourceReader, cancelSourceResponse } from "./source-response.mjs";
 
@@ -84,7 +85,7 @@ function readChunk(reader, signal) {
 
 // Failure responses only. A stalled body or a stalled cancellation cannot delay
 // the caller beyond the budget. The original request's cancellation wins.
-export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, diagnosticRedact, onSourceLimit } = {}) {
+export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, geminiThinkingBudget = false, geminiTypeList = false, diagnosticRedact, onSourceLimit } = {}) {
   if (signal?.aborted) {
     void cancelSourceResponse(response).catch(() => {});
     signal.throwIfAborted();
@@ -120,7 +121,11 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
       ? { code: "ccdx_missing_call_id", message: "The source requires a tool call ID." }
       : rootToolSchema && isRootToolSchemaError(response.status, text)
         ? { code: "ccdx_tool_schema_root_unsupported", message: "The source rejected a tool's root schema." }
-        : classifyUpstreamError(value,response.status);
+        : geminiThinkingBudget && isGeminiThinkingBudgetError(response.status, text)
+          ? { code: "ccdx_gemini_thinking_budget_unsupported", message: "The source requires thinkingLevel instead of thinkingBudget." }
+          : geminiTypeList && isGeminiTypeListError(response.status, text)
+            ? { code: "ccdx_gemini_type_list_unsupported", message: "The source requires a single type per tool schema node." }
+            : classifyUpstreamError(value,response.status);
     if (!diagnosticRedact) return reason;
     const error = value?.error ?? value, message = typeof error === "string" ? error : error?.message;
     if (typeof message !== "string") return reason;

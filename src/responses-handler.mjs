@@ -18,6 +18,7 @@ import {
   isGeminiModelId,
   modelContextWindowTokens,
 } from "./models.mjs";
+import { hasRootCombinatorTool, prepareChatToolSchemaEnvelope } from "./gemini-compat.mjs";
 import { chatToResponses, forwardToChat, invalidChatResponsesResponse, omitOptionalHostedSearch, responsesBodyUsesCustomTools } from "./responses-bridge.mjs";
 import { prepareResponsesChatPayload } from "./responses-chat-payload.mjs";
 import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
@@ -327,10 +328,19 @@ async function handleResponsesChatRoute(res, options, ctx) {
     carbonBridge = prepareCarbonToolBridge(chatBody, prepared.currentInputStart);
     if (streaming) carbonStream = createCarbonStreamAdapter(carbonBridge);
   }
+  const usedCarbonBridge = Boolean(carbonBridge);
   let chatContext = carbonBridge
     ? { ...prepared, body: carbonBridge.body, currentInputStart: carbonBridge.currentInputStart }
     : chatBody === prepared.body ? prepared : { ...prepared, body: chatBody };
-  if (geminiTools || carbonBridge) {
+  if (hasRootCombinatorTool(chatContext.body)) {
+    const enveloped = prepareChatToolSchemaEnvelope(chatContext.body, carbonBridge, carbonStream);
+    if (enveloped) {
+      chatContext = { ...chatContext, body: enveloped.body };
+      carbonBridge = enveloped.bridge;
+      if (streaming) carbonStream = enveloped.streamAdapter;
+    }
+  }
+  if (geminiTools || usedCarbonBridge) {
     const { normalizeCarbonToolSchemas } = await import("./carbon-tool-schema.mjs");
     chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
   }

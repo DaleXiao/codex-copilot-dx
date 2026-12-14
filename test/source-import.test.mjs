@@ -32,3 +32,29 @@ test("invalid URLs, mismatched origins and executable settings are not accepted 
   assert.throws(() => previewSourceImport({ providers: [{ name: "X", anthropic: "https://one.test", responses: "https://two.test/v1" }] }));
   assert.throws(() => previewSourceImport({ providers: { example: { name: "X", settingsConfig: { command: "execute" } } } }));
 });
+
+test("full endpoint suffixes are stripped from imported base URLs without double-pathing", () => {
+  for (const [input, expectedBase, expectedMessages] of [
+    ["https://opencode.ai/zen/go/v1/chat/completions", "https://opencode.ai/zen/go/v1", "https://opencode.ai/zen/go/v1/messages"],
+    ["https://host.example/chat/completions/", "https://host.example", "https://host.example/v1/messages"],
+    ["https://host.example/v1/MESSAGES/", "https://host.example/v1", "https://host.example/v1/messages"],
+    ["https://host.example/claude/v1/messages", "https://host.example/claude/v1", "https://host.example/claude/v1/messages"],
+    ["https://host.example/v1", "https://host.example/v1", "https://host.example/v1/messages"],
+  ]) {
+    const res = previewSourceImport({ name: "Suffix", settingsConfig: { env: { ANTHROPIC_BASE_URL: input } } });
+    assert.equal(res.drafts[0].config.base_url, expectedBase);
+    assert.equal(res.drafts[0].config.endpoints.messages, expectedMessages);
+  }
+  const magpie = previewSourceImport({
+    providers: [{
+      name: "V4",
+      anthropic: "https://host.example/api/v1/chat/completions",
+      chat: "https://host.example/api/v4/chat/completions/",
+      responses: "https://host.example/api/v1/responses/",
+    }],
+  });
+  assert.equal(magpie.drafts[0].config.base_url, "https://host.example/api/v1");
+  assert.equal(magpie.drafts[0].config.endpoints.messages, "https://host.example/api/v1/messages");
+  assert.equal(magpie.drafts[0].config.endpoints.chat, "https://host.example/api/v4/chat/completions");
+  assert.equal(magpie.drafts[0].config.endpoints.responses, "https://host.example/api/v1/responses");
+});

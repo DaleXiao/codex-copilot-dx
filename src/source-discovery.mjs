@@ -6,16 +6,14 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { readBoundedFile } from "./bounded-file.mjs";
 import { parseCodexToml } from "./config-toml.mjs";
-import { ccSwitchUsesManagedAccount, previewSourceImport } from "./source-import.mjs";
+import { ccSwitchUsesManagedAccount, joinSourceEndpoint, previewSourceImport, stripSourceEndpointSuffix } from "./source-import.mjs";
 
 const execute = promisify(execFile), pending = new Map(), tools = ["cc-switch", "magpie"];
 const failure = () => new Error("ccdx_import_discovery_invalid");
 const result = (tool, state) => ({ format: tool, saved: false, drafts: [], discovery: { tool, state, skipped: 0, truncated: false } });
 const joinEndpoint = (base, protocol) => {
   if (typeof base !== "string") throw failure();
-  const value = base.trim().replace(/\/+$/, ""), suffix = { messages: "messages", responses: "responses", chat: "chat/completions" }[protocol];
-  if (value.endsWith("/" + suffix)) return value;
-  return value + (value.endsWith("/v1") ? "/" : "/v1/") + suffix;
+  return joinSourceEndpoint(base, protocol);
 };
 
 // Foreign credentials and executable settings never enter the returned draft.
@@ -25,7 +23,7 @@ function discoveredProviderConfig(tool, row) {
     const endpoints = Object.fromEntries(Object.entries({ messages: row.anthropic, responses: row.responses, chat: row.chat })
       .filter(([, base]) => typeof base === "string" && base.trim()).map(([protocol, base]) => [protocol, joinEndpoint(base, protocol)]));
     if (!Object.keys(endpoints).length) return null;
-    return { name: row.name, base_url: row.responses || row.chat || row.anthropic, endpoints,
+    return { name: row.name, base_url: stripSourceEndpointSuffix(row.responses || row.chat || row.anthropic), endpoints,
       auth_header: row.authHeader === "x-api-key" ? "x-api-key" : "bearer", models: [] };
   }
   const settings = row.settings, meta = row.meta || {};
@@ -35,7 +33,7 @@ function discoveredProviderConfig(tool, row) {
     const config = parseCodexToml(settings.config), provider = config.model_providers?.[config.model_provider];
     const protocol = { responses: "responses", chat: "chat" }[provider?.wire_api];
     if (!protocol || typeof provider.base_url !== "string") return null;
-    return { name: row.name, base_url: provider.base_url, endpoints: { [protocol]: joinEndpoint(provider.base_url, protocol) }, auth_header: "bearer", models: [] };
+    return { name: row.name, base_url: stripSourceEndpointSuffix(provider.base_url), endpoints: { [protocol]: joinEndpoint(provider.base_url, protocol) }, auth_header: "bearer", models: [] };
   }
   if (!["claude", "claude-desktop"].includes(row.app_type)) return null;
   const legacyChat = [true, 1, "true", "1"].includes(settings.openrouter_compat_mode);
@@ -45,7 +43,7 @@ function discoveredProviderConfig(tool, row) {
   if (!protocol || typeof base !== "string") return null;
   const keyField = meta.apiKeyField ?? (Object.hasOwn(settings.env, "ANTHROPIC_AUTH_TOKEN") ? "ANTHROPIC_AUTH_TOKEN"
     : Object.hasOwn(settings.env, "ANTHROPIC_API_KEY") ? "ANTHROPIC_API_KEY" : undefined);
-  return { name: row.name, base_url: base, endpoints: { [protocol]: joinEndpoint(base, protocol) },
+  return { name: row.name, base_url: stripSourceEndpointSuffix(base), endpoints: { [protocol]: joinEndpoint(base, protocol) },
     auth_header: protocol === "messages" && keyField === "ANTHROPIC_API_KEY" ? "x-api-key" : "bearer", models: [] };
 }
 

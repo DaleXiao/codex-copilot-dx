@@ -24,3 +24,41 @@ test('native log helper correlates only bounded task and loopback HTTP metadata'
  execFileSync(process.execPath,['--disable-warning=ExperimentalWarning','--input-type=module','-e',sql,path.join(dir,'logs_2.sqlite')]);
  const result=JSON.parse(execFileSync(process.execPath,['--disable-warning=ExperimentalWarning',fileURLToPath(new URL('../src/codex-memory-probe.mjs',import.meta.url)),dir,'http://127.0.0.1:2026/v1',String(at-1)],{encoding:'utf8'}));assert.deepEqual(result,{model:'background-model',at:at*1000});
 });
+
+test('discovers logs_2.sqlite under <CODEX_HOME>/sqlite and prefers the newer copy unless sqlite_home is explicit', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.config, '[features]\nmemories=true\n');
+  const rootDir = path.join(f.home, '.codex');
+  const sqliteDir = path.join(rootDir, 'sqlite');
+  fs.mkdirSync(sqliteDir, { recursive: true });
+  fs.writeFileSync(path.join(sqliteDir, 'logs_2.sqlite'), '');
+  const seen = [];
+  let now = 100000;
+  const reader = createCodexMemoryModel({
+    ...f,
+    now: () => now,
+    probe: async dir => { seen.push(dir); return { model: 'sqlite-dir-model', at: now }; },
+  });
+  await reader.refresh();
+  assert.deepEqual(seen, [sqliteDir]);
+  assert.equal(reader.snapshot().model, 'sqlite-dir-model');
+
+  // Stale root copy + newer sqlite/ copy still picks sqlite/
+  const rootDb = path.join(rootDir, 'logs_2.sqlite');
+  fs.writeFileSync(rootDb, '');
+  fs.utimesSync(rootDb, new Date(1000), new Date(1000));
+  fs.utimesSync(path.join(sqliteDir, 'logs_2.sqlite'), new Date(5000), new Date(5000));
+  now += 61000;
+  await reader.refresh();
+  assert.equal(seen.at(-1), sqliteDir);
+
+  // Explicit sqlite_home always wins over sqlite/
+  const customDir = path.join(f.home, 'custom-sql');
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, 'logs_2.sqlite'), '');
+  fs.writeFileSync(f.config, `sqlite_home = ${JSON.stringify(customDir)}\n[features]\nmemories=true\n`);
+  now += 61000;
+  await reader.refresh();
+  assert.equal(seen.at(-1), customDir);
+  await reader.close();
+});

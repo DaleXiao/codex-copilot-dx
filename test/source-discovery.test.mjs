@@ -98,3 +98,14 @@ test("Magpie discovery is metadata-only, bounded and leaves provider and credent
   assert.equal(value.drafts.length, 16);assert.equal(value.discovery.truncated, true);assert.equal(await digest(file), before);
   assert.doesNotMatch(JSON.stringify(value), /fixture-not-a-real|"keys"/);
 });
+
+test("discovery strips accidental full endpoint suffixes from cc-switch base URLs", () => {
+  const value = previewDiscoveredProviders("cc-switch", [
+    row("ChatSuffix", { settings: { env: { ANTHROPIC_BASE_URL: "https://relay.test/v1/chat/completions/" } } }),
+    row("MsgSuffix", { meta: { apiFormat: "openai_chat" }, settings: { env: { ANTHROPIC_BASE_URL: "https://relay.test/v1/messages" } } }),
+  ]);
+  assert.equal(value.drafts[0].config.base_url, "https://relay.test/v1");
+  assert.equal(value.drafts[0].config.endpoints.messages, "https://relay.test/v1/messages");
+  assert.equal(value.drafts[1].config.base_url, "https://relay.test/v1");
+  assert.equal(value.drafts[1].config.endpoints.chat, "https://relay.test/v1/chat/completions");
+});

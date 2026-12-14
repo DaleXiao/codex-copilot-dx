@@ -12,6 +12,24 @@ import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { privateHelperEnvironment } from "./private-helper-environment.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 
+function selectCodexSqliteDirectory(config, codexDir, hasCustomProbe) {
+  if (typeof config.sqlite_home === "string" && config.sqlite_home.trim()) {
+    const explicit = path.resolve(config.sqlite_home);
+    return hasCustomProbe || fs.existsSync(path.join(explicit, "logs_2.sqlite")) ? explicit : null;
+  }
+  // Codex Desktop can keep SQLite files under <CODEX_HOME>/sqlite/ without
+  // setting sqlite_home. Prefer the newer copy when both root and sqlite/ exist.
+  const candidates = [codexDir, path.join(codexDir, "sqlite")];
+  let chosen = null, chosenMtime = -Infinity;
+  for (const dir of candidates) {
+    try {
+      const mtime = fs.statSync(path.join(dir, "logs_2.sqlite")).mtimeMs;
+      if (mtime >= chosenMtime) { chosen = dir;chosenMtime = mtime; }
+    } catch {}
+  }
+  return chosen || (hasCustomProbe ? codexDir : null);
+}
+
 const modelId = value => typeof value === "string" && /^[\w][\w./:@+-]{0,159}$/.test(value) && redactDiagnosticText(value) === value;
 export function createCodexMemoryModel({ corePort = 2026, probe, now = Date.now, ...options } = {}) {
   const paths = codexPaths(options), file = path.join(path.dirname(accessSettingsPath(options)), "codex-memory-observed.json");
@@ -45,8 +63,8 @@ export function createCodexMemoryModel({ corePort = 2026, probe, now = Date.now,
         if (modelId(configured)) { state = { model: configured, basis: "configured", enabled };return; }
         state = { model: observation?.model || null, basis: observation ? "observed" : "unknown", enabled,
           ...(observation ? { observed_at: new Date(observation.at).toISOString() } : {}) };
-        const directory = typeof config.sqlite_home === "string" ? path.resolve(config.sqlite_home) : paths.directory;
-        if (enabled === false || !probe && !fs.existsSync(path.join(directory, "logs_2.sqlite"))) return;
+        const directory = selectCodexSqliteDirectory(config, paths.directory, Boolean(probe));
+        if (enabled === false || !directory) return;
         try {
           const seen = await inspect(directory);
           if (!modelId(seen?.model) || !Number.isFinite(seen.at) || now() - seen.at < 0 || now() - seen.at >= 86400000 || controller.signal.aborted) return;

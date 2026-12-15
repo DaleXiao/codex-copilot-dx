@@ -78,7 +78,22 @@ test("buildHeaders: includes fingerprint headers and Bearer token", () => {
 test("buildHeaders: omits Copilot-Vision-Request when vision is false", () => {
   const h = buildHeaders({ token: "tok", version: "1.122.1", initiator: "user", vision: false });
   assert.equal(h["Copilot-Vision-Request"], undefined);
+  assert.equal(h["X-Interaction-Id"], undefined);
   assert.equal(h["X-Initiator"], "user");
+});
+
+test("buildHeaders: includes valid X-Interaction-Id while keeping X-Request-Id unique per call", () => {
+  const id = "123e4567-e89b-42d3-a456-426614174000";
+  const first = buildHeaders({ token: "tok", version: "1.122.1", initiator: "user", vision: false, interactionId: id });
+  const second = buildHeaders({ token: "tok", version: "1.122.1", initiator: "agent", vision: false, interactionId: id });
+  assert.equal(first["X-Interaction-Id"], id);
+  assert.equal(second["X-Interaction-Id"], id);
+  assert.notEqual(first["X-Request-Id"], second["X-Request-Id"]);
+
+  for (const invalid of ["", "with space", "bad\r\nHeader: 1", "x".repeat(129)]) {
+    const h = buildHeaders({ token: "tok", version: "1.122.1", initiator: "user", vision: false, interactionId: invalid });
+    assert.equal(h["X-Interaction-Id"], undefined);
+  }
 });
 
 test("parseVSCodeVersion: reads productVersion", () => {
@@ -962,6 +977,50 @@ test("chatCompletions: reuses prepared body text with the exact UTF-8 content le
     assert.equal(response.status, 200);
   } finally {
     resetCopilotTokenForTests();
+  }
+});
+
+test("chatCompletions and responses forward X-Interaction-Id when provided while listModels omits it", async () => {
+  resetCopilotTokenForTests();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-copilot-interaction-wire-"));
+  writeText(githubTokenPath(home), "ghu_saved");
+  const seen = [];
+  const interactionId = "123e4567-e89b-42d3-a456-426614174000";
+  try {
+    await getCopilotToken({
+      home,
+      fetchImpl: async () => jsonResp(200, {
+        token: "copilot_interaction_wire",
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        endpoints: { api: "https://api.enterprise.githubcopilot.com" },
+      }),
+    });
+    const fetchImpl = async (url, options) => {
+      seen.push({ url, headers: { ...options.headers } });
+      if (url.endsWith("/models")) return jsonResp(200, { data: [] });
+      return new Response("{}", { status: 200 });
+    };
+    await chatCompletions({ model: "gemini-4-neon", messages: [{ role: "user", content: "hi" }], stream: false }, {
+      interactionId,
+      fetchImpl,
+    });
+    await chatCompletions({ model: "gemini-4-neon", messages: [{ role: "user", content: "hi" }], stream: false }, {
+      fetchImpl,
+    });
+    await responses({ model: "gpt-6.2-sol", input: [{ role: "user", content: "hi" }], stream: false }, {
+      interactionId,
+      fetchImpl,
+    });
+    await listModels({ fetchImpl });
+
+    assert.equal(seen[0].headers["X-Interaction-Id"], interactionId);
+    assert.equal(seen[1].headers["X-Interaction-Id"], undefined);
+    assert.equal(seen[2].headers["X-Interaction-Id"], interactionId);
+    assert.equal(seen[3].headers["X-Interaction-Id"], undefined);
+    assert.notEqual(seen[0].headers["X-Request-Id"], seen[2].headers["X-Request-Id"]);
+  } finally {
+    resetCopilotTokenForTests();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

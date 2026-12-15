@@ -24,7 +24,7 @@ export function summaryRequest(body, protocol, text) {
 
 export function compactionSummarizer(body, protocol, call, { requireChatDone = false } = {}) {
   return async (text, options) => {
-    const response = await call(summaryRequest(body, protocol, text), { ...options, sourceBodyManaged: true, bodyText: undefined, payloadPrepared: false, currentInputStart: 0, countTokens: false, retryOptions: { ...options.retryOptions, retries: 0 } });
+    const response = await call(summaryRequest(body, protocol, text), { ...options, sourceBodyManaged: true, bodyText: undefined, interactionId: undefined, payloadPrepared: false, currentInputStart: 0, countTokens: false, retryOptions: { ...options.retryOptions, retries: 0 } });
     return readCompactionSummary(response, protocol, { signal: options.signal, onActivity: options.onActivity, onUsage: options.onUsage, requireChatDone });
   };
 }

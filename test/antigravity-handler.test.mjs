@@ -3612,3 +3612,198 @@ test("Copilot Gemini turns split combined assistant text from tool_calls while k
   assert.equal(assistantMessages[1].tool_calls[0].id, "call_read_1");
   assert.equal(assistantMessages[1].reasoning_opaque, "opaque-gemini-sig");
 });
+
+test("Copilot Antigravity keeps X-Interaction-Id stable within a user turn and compaction, rotates on a new turn, and omits it on unassigned/title/fallback summary calls", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ag-interaction-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const compaction = createContextCompactionService();
+  const captured = [];
+  let failPrimaryCompaction = false;
+  let callIndex = 0;
+
+  const { handler } = fixture({
+    continuationStore: store,
+    continuationIdentity: () => ({ owner: "acct-interaction", previousOwner: null }),
+    sourceProfile: () => "acct-interaction",
+    guardSource: () => "acct-interaction",
+    compaction,
+    client: {
+      async chatCompletions(value, options) {
+        callIndex++;
+        options.onUpstreamStart?.();
+        captured.push({
+          model: value.model,
+          interactionId: options.interactionId,
+          messages: value.messages,
+        });
+        if (callIndex === 1) {
+          return Response.json({
+            id: "c1",
+            choices: [{
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [{ id: "call-int-1", type: "function", function: { name: "ping", arguments: "{}" } }],
+              },
+            }],
+          });
+        }
+        if (failPrimaryCompaction && value.messages.some(m => typeof m.content === "string" && m.content.includes("Wrap your response in <summary></summary>"))) {
+          failPrimaryCompaction = false;
+          return Response.json({ error: { code: "context_length_exceeded", message: "too long" } }, { status: 400 });
+        }
+        if (value.stream) {
+          return new Response(
+            "data: " + JSON.stringify({ choices: [{ delta: { content: "<summary>condensed</summary>" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }) + "\n\ndata: [DONE]\n\n",
+            { headers: { "Content-Type": "text/event-stream" } },
+          );
+        }
+        return Response.json({
+          id: "c-" + callIndex,
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        });
+      },
+    },
+  });
+
+  const gateway = { model: alias, launch: {}, protocol: "openai", method: "chat-completions" };
+  const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }];
+  const turn1User = { role: "user", content: "<USER_REQUEST>\nfirst question\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nTime: 08:00\n</ADDITIONAL_METADATA>" };
+
+  // Turn 1 Step 1 (initial user prompt)
+  const r1 = await invoke(handler, { model: alias, stream: false, tools, messages: [turn1User] }, { gateway }).done;
+  assert.equal(r1.status, 200, r1.text);
+
+  // Turn 1 Step 2 (agent tool continuation)
+  const r2 = await invoke(handler, {
+    model: alias,
+    stream: false,
+    tools,
+    messages: [
+      turn1User,
+      { role: "assistant", content: "", tool_calls: [{ id: "call-int-1", type: "function", function: { name: "ping", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call-int-1", content: "pong" },
+    ],
+  }, { gateway }).done;
+  assert.equal(r2.status, 200, r2.text);
+
+  // Turn 1 Step 3 (compaction during Turn 1)
+  const summaryPrompt = "You have been working on the task described above but have not yet completed\nit. Write a continuation summary now.\nWrap your response in <summary></summary> tags.";
+  const r3 = await invoke(handler, {
+    model: alias,
+    stream: false,
+    tools,
+    messages: [
+      { role: "system", content: "You are an assistant." },
+      turn1User,
+      { role: "assistant", content: "", tool_calls: [{ id: "call-int-1", type: "function", function: { name: "ping", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call-int-1", content: "pong" },
+      { role: "user", content: summaryPrompt },
+    ],
+  }, { gateway }).done;
+  assert.equal(r3.status, 200, r3.text);
+
+  // Turn 2 Step 1 (new user turn rotates X-Interaction-Id)
+  const turn2User = { role: "user", content: "<USER_REQUEST>\nsecond question\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nTime: 08:05\n</ADDITIONAL_METADATA>" };
+  const r4 = await invoke(handler, {
+    model: alias,
+    stream: false,
+    tools,
+    messages: [
+      turn1User,
+      { role: "assistant", content: "", tool_calls: [{ id: "call-int-1", type: "function", function: { name: "ping", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call-int-1", content: "pong" },
+      { role: "assistant", content: "ok" },
+      turn2User,
+    ],
+  }, { gateway }).done;
+  assert.equal(r4.status, 200, r4.text);
+
+  // Internal local-compaction fallback summarizer clears interactionId while native retries keep it.
+  const fallbackTurnUser = { role: "user", content: "<USER_REQUEST>\nfallback compaction question\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nTime: 08:10\n</ADDITIONAL_METADATA>" };
+  failPrimaryCompaction = true;
+  const r5 = await invoke(handler, {
+    model: alias,
+    stream: false,
+    messages: [
+      { role: "system", content: "You are an assistant." },
+      fallbackTurnUser,
+      { role: "assistant", content: "a".repeat(2000) },
+      { role: "user", content: "follow up " + "b".repeat(2000) },
+      { role: "assistant", content: "c".repeat(2000) },
+      { role: "user", content: summaryPrompt },
+    ],
+  }, { gateway }).done;
+  assert.equal(r5.status, 200, r5.text);
+
+  // Code Assist title and unassigned background summarization omit interactionId.
+  const titleReq = {
+    model: alias,
+    requestType: "title",
+    request: { labels: { root_cascade_id: "cascade-title" }, contents: [{ role: "user", parts: [{ text: "Title?" }] }] },
+  };
+  assert.equal((await invoke(handler, titleReq).done).status, 200);
+  const bgReq = {
+    model: alias,
+    requestType: "summarization",
+    request: { contents: [{ role: "user", parts: [{ text: "Summarize orphan" }] }] },
+  };
+  assert.equal((await invoke(handler, bgReq).done).status, 200);
+
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(captured[0].interactionId, uuidV4);
+  assert.equal(captured[1].interactionId, captured[0].interactionId, "tool continuation reuses Turn 1 X-Interaction-Id");
+  assert.equal(captured[2].interactionId, captured[0].interactionId, "bound compaction reuses Turn 1 X-Interaction-Id");
+  assert.match(captured[3].interactionId, uuidV4);
+  assert.notEqual(captured[3].interactionId, captured[0].interactionId, "new user turn rotates X-Interaction-Id");
+
+  // r5 triggered: primary 400 (has fallback turn ID), internal summary chunk call (undefined), final native rewrite (same fallback turn ID).
+  const fallbackSlice = captured.slice(4, captured.length - 2);
+  assert.ok(fallbackSlice.length >= 3, `expected compaction fallback sequence, got ${fallbackSlice.length}`);
+  assert.match(fallbackSlice[0].interactionId, uuidV4);
+  assert.equal(fallbackSlice[1].interactionId, undefined, "internal chunk summarizer omits X-Interaction-Id");
+  assert.equal(fallbackSlice.at(-1).interactionId, fallbackSlice[0].interactionId);
+
+  const [titleCall, bgCall] = captured.slice(-2);
+  assert.equal(titleCall.interactionId, undefined, "title calls omit X-Interaction-Id");
+  assert.equal(bgCall.interactionId, undefined, "unassigned background calls omit X-Interaction-Id");
+
+  // Code Assist agent turn and bound summarization on the same cascade share X-Interaction-Id.
+  const caCaptured = [];
+  const ca = fixture({
+    resolveCompactionSource: () => ({ source: "github", model: alias, background: false }),
+    client: {
+      async chatCompletions(_value, options) {
+        options.onUpstreamStart?.();
+        caCaptured.push(options.interactionId);
+        return sse();
+      },
+    },
+  });
+  const caTurn = {
+    model: alias,
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: "cascade-shared-affinity" },
+      contents: [{ role: "user", parts: [{ text: "<USER_REQUEST>\ncheck build\n</USER_REQUEST>" }] }],
+    },
+  };
+  assert.equal((await invoke(ca.handler, caTurn).done).status, 200);
+  const caCompact = {
+    ...caTurn,
+    requestType: "summarization",
+    request: {
+      labels: { root_cascade_id: "cascade-shared-affinity" },
+      contents: [
+        ...caTurn.request.contents,
+        { role: "model", parts: [{ text: "working on it" }] },
+        { role: "user", parts: [{ text: "Summarize progress." }] },
+      ],
+    },
+  };
+  assert.equal((await invoke(ca.handler, caCompact).done).status, 200);
+  assert.match(caCaptured[0], uuidV4);
+  assert.equal(caCaptured[1], caCaptured[0], "bound Code Assist summarization reuses agent turn X-Interaction-Id");
+});

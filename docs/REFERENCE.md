@@ -493,6 +493,13 @@ For GitHub models, fast/priority tiers are shown only when the full source catal
 supports the existing priority route, including an eligible fast variant that is
 not itself selected in the model picker.
 
+For GitHub Copilot GPT-6.3 Astra, the Codex picker retains **Ultra** when the
+installed client offers it with multi-agent v2 and Copilot lists the corresponding
+reasoning effort on its Responses-only route. Codex uses that effort for requests
+and coordinates delegation locally. The source catalog still lists the upstream
+efforts. **Persistent** has a separate requirement. Copilot must advertise
+`disabled` or `persistent` for that mode.
+
 Claude configuration and gateway catalogs use the same compiled model plan.
 Explicit App bindings use opaque source-qualified aliases and actual model/source
 labels. Verified 3.x and 4.x App adapters can use a reasoning-compatible route when the

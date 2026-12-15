@@ -6,4 +6,4 @@
 - Recover from upstream size limits on screenshot-heavy Codex requests routed through Chat Completions.
 - Show GPT-6.3 Astra Ultra in Codex when the Copilot routes offered by the picker support its mapped reasoning effort.
 
-Unverified: Windows and Intel Mac hardware.
+Unverified: Windows and Intel Mac hardware, live Copilot Ultra + Fast, and live recovery of screenshot-heavy Codex requests and Antigravity app streams.

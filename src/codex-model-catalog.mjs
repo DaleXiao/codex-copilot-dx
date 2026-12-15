@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CODEX_GPT6_MODEL } from "./models.mjs";
+import { CODEX_GPT6_MODEL, resolveCopilotPriorityTierModel } from "./models.mjs";
 import { sourceModels } from "./client-model-plan.mjs";
 import { restoreCopilotAstraUltra } from "./clients/codex-models.mjs";
 
@@ -107,7 +107,7 @@ function copilotModel(copilotModels, id) {
 }
 
 function advertisedReasoningEfforts(model) {
-  const values = model?.capabilities?.supports?.reasoning_effort;
+  const values = model?.reasoning_efforts ?? model?.capabilities?.supports?.reasoning_effort;
   return new Set(Array.isArray(values) ? values.map((value) => String(value)) : []);
 }
 
@@ -125,15 +125,23 @@ function catalogModelForCopilot(model, copilotModels, { filterReasoning = false,
       ? model.supported_reasoning_levels.filter(({ effort }) => effortAdvertised(reasoning, effort))
       : model.supported_reasoning_levels,
   };
-  // With no effort metadata the legacy path keeps the ordinary client defaults.
-  // Neither Astra mode can be inferred from the bundled model alone.
+  // Resolve visible speed controls before checking the shared effort list.
+  const fast = model.slug === "gpt-6.3-astra" && nativeGitHub
+    ? resolveCopilotPriorityTierModel(model.slug, "priority", copilotModels)
+    : isEligibleCopilotGpt6(copilotModels, `${model.slug}-fast`);
+  if (!fast) {
+    patched.additional_speed_tiers = [];
+    patched.service_tiers = [];
+    delete patched.default_service_tier;
+  }
+  // A literal upstream "ultra" cannot opt the client into delegation. Only
+  // restore the native preset after checking the same routes as the managed picker.
   if (model.slug === "gpt-6.3-astra" && Array.isArray(patched.supported_reasoning_levels)) {
-    if (!reasoning.size || upstream.capabilities?.supports?.reasoning === false) {
-      patched.supported_reasoning_levels = patched.supported_reasoning_levels
-        .filter(({ effort }) => effort !== "ultra" && effort !== "persistent");
-    } else if (nativeGitHub) {
-      restoreCopilotAstraUltra(patched, model, upstream);
-    }
+    const enabled = reasoning.size > 0 && upstream.capabilities?.reasoning !== false
+      && upstream.capabilities?.supports?.reasoning !== false;
+    patched.supported_reasoning_levels = patched.supported_reasoning_levels
+      .filter(({ effort }) => effort !== "ultra" && (enabled || effort !== "persistent"));
+    if (enabled && nativeGitHub) restoreCopilotAstraUltra(patched, model, upstream, copilotModels);
   }
   // Only repair a supplied mapping that no longer names an advertised wire effort.
   const levels = patched.supported_reasoning_levels;
@@ -144,13 +152,6 @@ function catalogModelForCopilot(model, copilotModels, { filterReasoning = false,
       && (!reasoning.size || effortAdvertised(reasoning, level.effort)));
     const effort = supported.at(-1)?.effort;
     if (effort) patched.multi_agent_reasoning_effort = effort;
-  }
-  // The Codex catalog describes ChatGPT service tiers. Copilot must advertise
-  // an exact fast model before CCDX exposes the corresponding selector.
-  if (!isEligibleCopilotGpt6(copilotModels, `${model.slug}-fast`)) {
-    patched.additional_speed_tiers = [];
-    patched.service_tiers = [];
-    delete patched.default_service_tier;
   }
   return patched;
 }

@@ -6,15 +6,22 @@ const REASONING_EFFORT_DESCRIPTIONS = Object.freeze({
 
 // Codex resolves Ultra to the native multi-agent effort before sending Responses.
 // Keep the alias in the picker only, never in the provider's capability list.
-export function restoreCopilotAstraUltra(entry, template, upstream) {
+export function restoreCopilotAstraUltra(entry, template, upstream, github) {
   if (template?.slug !== "gpt-6.3-astra" || template.multi_agent_version !== "v2"
     || !modelIsResponsesOnly(upstream) || !Array.isArray(template.supported_reasoning_levels)) return;
   const target = template.multi_agent_reasoning_effort;
   const levels = entry.supported_reasoning_levels;
   if (!["low", "medium", "high", "xhigh", "max"].includes(target)
+    || !template.supported_reasoning_levels.some(level => level.effort === target)
     || !levels.some(level => level.effort === target) || levels.some(level => level.effort === "ultra")) return;
   const preset = template.supported_reasoning_levels.find(level => level.effort === "ultra");
   if (!preset) return;
+  // The picker has one effort list for both speeds. A Fast variant can be
+  // present in the full source registry without being selected separately.
+  const offersFast = entry.default_service_tier === "priority"
+    || (Array.isArray(entry.additional_speed_tiers) && entry.additional_speed_tiers.includes("fast"))
+    || (Array.isArray(entry.service_tiers) && entry.service_tiers.some(tier => tier?.id === "priority"));
+  if (offersFast && !resolveCopilotPriorityTierModel(template.slug, "priority", github, target)) return;
   const persistent = levels.findIndex(level => level.effort === "persistent");
   entry.supported_reasoning_levels = levels.toSpliced(persistent < 0 ? levels.length : persistent, 0, { ...preset });
 }
@@ -44,11 +51,11 @@ export function codexClientCatalog(plan, githubModels = () => null) {
     return { ...value, models: plan.models.map((model, priority) => {
       const template = model.source_id === "github" ? nativeCatalog?.models?.find(entry => entry.slug === model.id) : undefined;
       const entry = codexModelEntry(model, { priority, template, name: model.source_name || model.source_id });
-      if (template) restoreCopilotAstraUltra(entry, template, model);
       if (model.source_id === "github" && model.id === "gemini-4-carbon") entry.use_responses_lite = true;
       if (model.source_id === "github" && !resolveCopilotPriorityTierModel(model.id, "priority", github)) {
         entry.additional_speed_tiers = [];entry.service_tiers = [];delete entry.default_service_tier;
       }
+      if (template) restoreCopilotAstraUltra(entry, template, model, github);
       return entry;
     }) };
   }, { needsNativeCatalog });

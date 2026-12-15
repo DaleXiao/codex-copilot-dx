@@ -24,7 +24,7 @@ export function googleUsageEvent(value) {
 // changing bytes or reading ahead. Oversized metadata is unavailable, not zero.
 export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MAX_BYTES, parseJSON = JSON.parse }) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  let parts = [], bytes = 0, data = [], frameBytes = 0, skipLF = false, skipFrame = false, unavailable = false;
+  let parts = [], bytes = 0, data = [], frameBytes = 0, skipLF = false, skipFrame = false, unavailable = false, overflow = false;
   let rawTail = null, rawBytes = 0;
   const parse = text => {
     if (!text || text === "[DONE]") return;
@@ -36,14 +36,14 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
     if (rawTail !== null || !skipFrame && data.length === 0 && text.trimStart().startsWith("{")) {
       rawTail ??= "";
       rawBytes += Buffer.byteLength(text) + 1;
-      if (rawBytes > maxBytes) { rawTail = "";unavailable = true; }
+      if (rawBytes > maxBytes) { rawTail = "";unavailable = true;overflow = true; }
       else rawTail += text + "\n";
     } else if (!text) {
       if (!skipFrame) parse(data.join("\n"));
       data = [];frameBytes = 0;skipFrame = false;
     } else if (!skipFrame && text.startsWith("data:")) {
       const value = text.slice(5).replace(/^ /, "");frameBytes += Buffer.byteLength(value);
-      if (frameBytes > maxBytes) { data = [];skipFrame = true;unavailable = true; }
+      if (frameBytes > maxBytes) { data = [];skipFrame = true;unavailable = true;overflow = true; }
       else data.push(value);
     }
   };
@@ -51,7 +51,7 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
     if (!streaming) {
       if (unavailable) return;
       bytes += Buffer.byteLength(text);
-      if (bytes > maxBytes) { parts = [];unavailable = true; } else parts.push(text);
+      if (bytes > maxBytes) { parts = [];unavailable = true;overflow = true; } else parts.push(text);
       return;
     }
     let start = 0;
@@ -60,7 +60,7 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
     const append = fragment => {
       if (skipFrame) return;
       bytes += Buffer.byteLength(fragment);
-      if (bytes > maxBytes) { parts = [];data = [];skipFrame = true;unavailable = true; }
+      if (bytes > maxBytes) { parts = [];data = [];skipFrame = true;unavailable = true;overflow = true; }
       else parts.push(fragment);
     };
     while ((match = newline.exec(text))) {
@@ -92,7 +92,7 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
         } else if (!unavailable) parse(parts.join(""));
       } catch { unavailable = true; }
       parts = [];data = [];rawTail = null;
-      return { unavailable };
+      return { unavailable, overflow };
     },
   };
 }

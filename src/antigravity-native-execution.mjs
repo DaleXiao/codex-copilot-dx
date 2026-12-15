@@ -194,6 +194,9 @@ export async function executeGooglePassthrough(runtime, turn) {
   const nativeStreaming = /text\/event-stream/i.test(upstream.headers.get("content-type") || "");
   if (generation) state.usageMode = nativeStreaming ? "sse" : "json";
   let nativeHasToolCalls = false;
+  let nativeEmittedState = false;
+  let nativeTerminalObserved = false;
+  let nativeErrorMessage = null;
   const observer = generation && upstream.ok
     ? createGoogleResponseObserver({
       streaming: nativeStreaming,
@@ -203,20 +206,26 @@ export async function executeGooglePassthrough(runtime, turn) {
         const event = googleUsageEvent(value);
         if (event) captureUsage(event);
         const candidates = response?.candidates || [];
+        if (candidates.some(carriesGeminiState)) nativeEmittedState = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall))) nativeHasToolCalls = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall || !part.thought && typeof part.text === "string" && part.text))) {
           markFirstOutput("delta");
         }
         if (response?.error) {
           state.outcome = "failed";
+          nativeErrorMessage = typeof response.error?.message === "string" && response.error.message
+            ? response.error.message
+            : "Upstream Gemini stream failed";
           markResponseErrorOrigin("upstream_event");
           sourceResponseFailed(upstream);
         } else if (state.outcome !== "failed" && geminiPromptBlocked(response)) {
           sourceResponseAccepted(upstream);
+          nativeTerminalObserved = true;
           state.finish = "content_filter";
           state.outcome = "incomplete";
         } else if (state.outcome !== "failed" && candidates.some(candidate => candidate.finishReason)) {
           sourceResponseAccepted(upstream);
+          nativeTerminalObserved = true;
           state.finish = geminiFinish(candidates);
           state.outcome = candidates.every(candidate => candidate.finishReason === "STOP") ? "completed" : "incomplete";
         }
@@ -225,9 +234,11 @@ export async function executeGooglePassthrough(runtime, turn) {
     : null;
   res.writeHead(upstream.status, safeUpstreamResponseHeaders(upstream.headers));
   if (nativeStreaming && generation && upstream.ok && compacting) state.interruptedGatewayStream = true;
-  let observedEof = false, unavailable = false;
+  let observedEof = false, unavailable = false, observationOverflow = false;
   const finishObservation = () => {
-    unavailable = observer?.finish().unavailable === true;
+    const result = observer?.finish();
+    unavailable = result?.unavailable === true;
+    observationOverflow = result?.overflow === true;
     if (unavailable && !state.usageEvent) markRequestObservation({ usage_state: "unavailable" });
   };
   try {
@@ -264,8 +275,19 @@ export async function executeGooglePassthrough(runtime, turn) {
   } finally {
     if (!observedEof) finishObservation();
   }
+  if (nativeStreaming && generation && upstream.ok) {
+    if (state.outcome === "failed" && (nativeEmittedState || compacting)) {
+      state.interruptedGatewayStream = true;
+      throw Object.assign(httpError(nativeErrorMessage || "Upstream Gemini stream failed", 502), { origin: "upstream_event" });
+    }
+    if (!nativeTerminalObserved && !observationOverflow && (nativeEmittedState || compacting)) {
+      state.interruptedGatewayStream = true;
+      sourceResponseFailed(upstream);
+      throw Object.assign(httpError("Upstream Gemini stream ended without a terminal result", 502), { origin: "upstream_event" });
+    }
+  }
   if (generation && !upstream.ok) state.outcome = "failed";
-  if (observedEof && !unavailable && state.commitBinding) await confirmBinding();
+  if (observedEof && !unavailable && state.outcome !== "failed" && state.commitBinding) await confirmBinding();
   if (state.outcome === "failed") counts.failed++;
   if (state.outcome) {
     recordTerminal(

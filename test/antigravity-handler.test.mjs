@@ -3728,3 +3728,106 @@ test("Google-mode compaction destroys the SSE stream on mid-stream or zero-outpu
   assert.match(resumed.text, /continued after compaction/);
   assert.equal(sent.at(-1).messages.some(message => message.role === "tool" && message.content.includes("file-data")), true);
 });
+
+test("native Google SSE destroys the stream after partial output on error frame, missing terminal result, truncated tail, or socket reset", async () => {
+  const partialFrame = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"content":{"parts":[{"text":"partial native text"}]}}]}}\n\n';
+  const errorFrame = 'data: {"error":{"code":503,"message":"fixture failure"}}\n\n';
+  const finishFrame = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2},"candidates":[{"finishReason":"STOP"}]}}\n\n';
+  const cases = [
+    {
+      name: "socket_reset",
+      stream: () => {
+        let emitted = false;
+        return new ReadableStream({
+          pull(controller) {
+            if (!emitted) {
+              emitted = true;
+              controller.enqueue(Buffer.from(partialFrame));
+              return;
+            }
+            controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+          },
+        });
+      },
+      expectedOrigin: "transport",
+    },
+    {
+      name: "error_frame_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.enqueue(Buffer.from(errorFrame));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+    {
+      name: "missing_terminal_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+    {
+      name: "truncated_tail_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.enqueue(Buffer.from('data: {"response":{"candidates":[{"content":{"parts":[{"text":"cut'));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+  ];
+
+  for (const scenario of cases) {
+    let confirmed = 0;
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const tracker = metrics.begin("antigravity", { requestId: `native-${scenario.name}`, application: "gemini_app" });
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(scenario.stream(), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: `native-${scenario.name}`, streamPerformance: tracker },
+      () => invoke(f.handler, body("gemini-native")).done,
+    );
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, scenario.name);
+    assert.match(result.text, /partial native text/, scenario.name);
+    assert.equal(result.res.destroyed, true, scenario.name);
+    assert.equal(result.res.writableEnded, false, scenario.name);
+    assert.equal(confirmed, 0, scenario.name);
+    assert.equal(f.handler.snapshot().failed, 1, scenario.name);
+    assert.equal(f.records.length, 1, scenario.name);
+    assert.equal(f.records[0].outcome, "failed", scenario.name);
+    assert.equal(f.records[0].partial, true, scenario.name);
+    const row = metrics.snapshot().recent_requests[0];
+    assert.equal(row.outcome, "failed", scenario.name);
+    assert.equal(row.origin, scenario.expectedOrigin, scenario.name);
+  }
+
+  let confirmedOk = 0;
+  const okFixture = fixture({
+    prepareConversationBinding: () => () => { confirmedOk++; },
+    fetchGoogle: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(partialFrame));
+        controller.enqueue(Buffer.from(finishFrame));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const completed = await invoke(okFixture.handler, body("gemini-native")).done;
+  assert.equal(completed.status, 200);
+  assert.equal(completed.res.destroyed, false);
+  assert.equal(completed.res.writableEnded, true);
+  assert.equal(confirmedOk, 1);
+  assert.equal(okFixture.handler.snapshot().failed, 0);
+  assert.equal(okFixture.records[0].outcome, "completed");
+});

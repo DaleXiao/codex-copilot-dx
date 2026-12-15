@@ -480,13 +480,14 @@ export async function prepareResponsesPayload(reqBody, {
   optimizeImage = optimizeImageDataUrl,
   profiles = OVERSIZE_IMAGE_PROFILES,
   skipInitialOptimization = false,
+  skipBaseOptimization = false,
   signal,
 } = {}) {
   assertActive?.();
   const shouldOptimizeImages = !IMG_OPT_DISABLED && !skipInitialOptimization;
   const collection = shouldOptimizeImages ? collectImageReferences(reqBody, assertActive) : null;
   const originalImages = collection ? uniqueOriginalImages(collection.references, assertActive) : [];
-  if (collection) {
+  if (collection && !skipBaseOptimization) {
     await measureRequestStageAsync("images", () => optimizeImageReferences(collection, {
       assertActive,
       concurrency: IMG_CONCURRENCY,

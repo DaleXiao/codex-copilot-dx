@@ -5,7 +5,7 @@ import {
   readResponsesImagePart,
 } from "./responses-content.mjs";
 
-const MAX_UPSTREAM_IMAGES = 50;
+export const MAX_UPSTREAM_IMAGES = 50;
 
 function isImagePart(part) {
   return part && typeof part === "object"

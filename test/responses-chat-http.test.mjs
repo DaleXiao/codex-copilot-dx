@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { prepareResponsesRequest, rememberResponseHistory } from "../src/responses-request.mjs";
+import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
 
@@ -404,4 +405,328 @@ test("resolveProvider maps providerPreference auto_review_model and auto_review_
   assert.equal(res.statusCode, 200);
   assert.equal(upstreamBody.model, "gpt-review-custom");
   assert.equal(upstreamBody.reasoning?.effort, "medium");
+});
+
+function statelessScreenshotHistory(turns, payloadBytes = 500, { trailingTextOnly = false } = {}) {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "inspect screenshots" }] },
+  ];
+  for (let turn = 1; turn <= turns; turn += 1) {
+    input.push(
+      { type: "function_call", call_id: `call_${turn}`, name: "cua_repl", arguments: JSON.stringify({ step: turn }) },
+      {
+        type: "function_call_output",
+        call_id: `call_${turn}`,
+        output: [{
+          type: "input_image",
+          image_url: `data:image/jpeg;base64,${Buffer.alloc(payloadBytes, turn).toString("base64")}`,
+        }],
+      },
+    );
+  }
+  if (trailingTextOnly) {
+    input.push(
+      { type: "function_call", call_id: `call_${turns + 1}`, name: "cua_repl", arguments: "{}" },
+      { type: "function_call_output", call_id: `call_${turns + 1}`, output: "latest text tool output" },
+    );
+  }
+  return input;
+}
+
+function countChatImages(chatBody) {
+  let count = 0;
+  const countParts = (parts) => {
+    if (!Array.isArray(parts)) return;
+    for (const part of parts) {
+      if (part?.type === "image_url" || part?.type === "input_image" || part?.type === "image") count += 1;
+    }
+  };
+  for (const message of chatBody?.messages || []) {
+    if (Array.isArray(message?.content)) {
+      countParts(message.content);
+    } else if (typeof message?.content === "string" && message.content.startsWith("[")) {
+      try { countParts(JSON.parse(message.content)); } catch {}
+    }
+  }
+  return count;
+}
+
+test("HTTP Responses enforces model capabilities.limits.vision.max_prompt_images on Chat and native routes", async () => {
+  const neonModel = {
+    id: "gemini-4-neon",
+    supported_endpoints: ["/chat/completions"],
+    capabilities: {
+      supports: { vision: true },
+      limits: { vision: { max_prompt_images: 10 } },
+    },
+  };
+  let chatUpstreamBody;
+  const chatResponse = await invokeAdapter({
+    modelRegistry: { models: { data: [neonModel] } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    responsesPayloadOptions: { optimizeImage: async (url) => url },
+    chatCompletionsFn: async (body) => {
+      chatUpstreamBody = structuredClone(body);
+      return Response.json({
+        id: "chatcmpl_neon_cap",
+        model: "gemini-4-neon",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  }, {
+    body: {
+      model: "gemini-4-neon",
+      stream: false,
+      input: statelessScreenshotHistory(12, 64),
+    },
+  });
+
+  assert.equal(chatResponse.status, 200);
+  assert.equal(countChatImages(chatUpstreamBody), 10);
+  const newestImage = `data:image/jpeg;base64,${Buffer.alloc(64, 12).toString("base64")}`;
+  const oldestImage = `data:image/jpeg;base64,${Buffer.alloc(64, 1).toString("base64")}`;
+  assert.equal(JSON.stringify(chatUpstreamBody).includes(newestImage), true);
+  assert.equal(JSON.stringify(chatUpstreamBody).includes(oldestImage), false);
+
+  const nativeModel = {
+    id: "gpt-5.6-sol",
+    supported_endpoints: ["/responses"],
+    capabilities: {
+      supports: { vision: true },
+      limits: { vision: { max_prompt_images: 4 } },
+    },
+  };
+  let nativeUpstreamBody;
+  const nativeResponse = await invokeAdapter({
+    modelRegistry: { models: { data: [nativeModel] } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async (body) => {
+      nativeUpstreamBody = structuredClone(body);
+      return Response.json({ id: "resp_cap_ok", status: "completed", output: [] });
+    },
+  }, {
+    body: {
+      model: "gpt-5.6-sol",
+      stream: false,
+      input: statelessScreenshotHistory(7, 48),
+    },
+  });
+
+  assert.equal(nativeResponse.status, 200);
+  const keptNativeImages = nativeUpstreamBody.input
+    .flatMap((item) => Array.isArray(item.output) ? item.output : [])
+    .filter((part) => part?.type === "input_image");
+  assert.equal(keptNativeImages.length, 4);
+  assert.equal(keptNativeImages.at(-1).image_url, `data:image/jpeg;base64,${Buffer.alloc(48, 7).toString("base64")}`);
+});
+
+test("HTTP streaming Responses -> Chat recovers in-place from upstream HTTP 413 on stateless visual history and remembers ceiling", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const neonModel = {
+    id: "gemini-4-neon",
+    supported_endpoints: ["/chat/completions"],
+    capabilities: { supports: { vision: true } },
+  };
+  const gatewayLimitBytes = 7500;
+  const attempts = [];
+  const adapterOptions = {
+    imagePressure,
+    modelRegistry: { models: { data: [neonModel] } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    responsesPayloadOptions: {
+      optimizeImage: async (url, { quality }) => {
+        if (quality === 82) return url;
+        const shrinkBytes = quality === 75 ? 360 : 280;
+        const tag = url.slice(-4);
+        return `data:image/webp;base64,${Buffer.from(`${tag}:${"w".repeat(shrinkBytes)}`).toString("base64")}`;
+      },
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      attempts.push({ bytes, images: countChatImages(body), body: structuredClone(body) });
+      if (bytes > gatewayLimitBytes) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return new Response([
+        'data: {"id":"chatcmpl_413_ok","model":"gemini-4-neon","choices":[{"delta":{"content":"recovered"}}]}',
+        "",
+        "data: [DONE]",
+        "",
+      ].join("\n"), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  };
+
+  const first = await invokeAdapter(adapterOptions, {
+    headers: { session_id: "codex-cua-thread-1" },
+    body: {
+      model: "gemini-4-neon",
+      stream: true,
+      input: statelessScreenshotHistory(11, 500, { trailingTextOnly: true }),
+    },
+  });
+
+  assert.equal(first.status, 200);
+  assert.match(first.text, /response\.completed/);
+  assert.match(first.text, /recovered/);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].bytes > gatewayLimitBytes);
+  assert.ok(attempts[1].bytes <= gatewayLimitBytes);
+  assert.ok(attempts[1].images < attempts[0].images);
+  assert.ok(attempts[1].images >= 1);
+  assert.equal(JSON.stringify(attempts[1].body).includes("latest text tool output"), true);
+  assert.equal(imagePressure.snapshot().active_payload_ceilings, 1);
+  assert.equal(imagePressure.snapshot().payload_413_recorded, 1);
+  assert.equal(imagePressure.snapshot().payload_413_adaptations, 1);
+
+  // Follow-up turn on the same stateless session proactively fits under the learned ceiling without hitting 413.
+  const second = await invokeAdapter(adapterOptions, {
+    headers: { session_id: "codex-cua-thread-1" },
+    body: {
+      model: "gemini-4-neon",
+      stream: true,
+      input: statelessScreenshotHistory(12, 500),
+    },
+  });
+
+  assert.equal(second.status, 200);
+  assert.match(second.text, /response\.completed/);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[2].bytes <= gatewayLimitBytes);
+  assert.equal(imagePressure.snapshot().payload_413_recorded, 1);
+  assert.equal(imagePressure.snapshot().payload_413_adaptations, 2);
+});
+
+test("HTTP streaming Responses -> Chat steps down across two 413 retries when gateway ceiling is far below initial payload", async () => {
+  const attempts = [];
+  const strictLimitBytes = 4200;
+  const response = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      attempts.push({ bytes, images: countChatImages(body) });
+      if (bytes > strictLimitBytes) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return new Response('data: {"id":"chatcmpl_step2","model":"gpt-4o","choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: true,
+      input: statelessScreenshotHistory(11, 500, { trailingTextOnly: true }),
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /response\.completed/);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[0].bytes > strictLimitBytes);
+  assert.ok(attempts[1].bytes < attempts[0].bytes && attempts[1].bytes > strictLimitBytes);
+  assert.ok(attempts[2].bytes <= strictLimitBytes);
+  assert.ok(attempts[2].images < attempts[1].images);
+});
+
+test("HTTP non-streaming Responses -> Chat recovers from upstream HTTP 413 via oversize image profiles without repeating base q82", async () => {
+  const qualities = [];
+  const sentBytes = [];
+  const response = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url, { quality }) => {
+        qualities.push(quality);
+        if (quality === 82) return url;
+        if (quality === 75) return `data:image/webp;base64,${"b".repeat(1200)}`;
+        return `data:image/webp;base64,${"c".repeat(600)}`;
+      },
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      sentBytes.push(bytes);
+      if (bytes > 1800) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return Response.json({
+        id: "chatcmpl_413_nonstream",
+        model: "gpt-4o",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "shrunk" } }],
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: false,
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_image", image_url: `data:image/png;base64,${"a".repeat(2400)}` }],
+      }],
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(sentBytes.length, 2);
+  assert.ok(sentBytes[0] > 1800);
+  assert.ok(sentBytes[1] <= 1800);
+  assert.deepEqual(qualities, [82, 75]);
+});
+
+test("HTTP Responses -> Chat forwards unshrinkable or non-image upstream HTTP 413 without useless retries", async () => {
+  let textCalls = 0;
+  const text413 = await invokeAdapter({
+    chatCompletionsFn: async () => {
+      textCalls += 1;
+      return new Response("Request Entity Too Large", {
+        status: 413,
+        headers: { "Content-Type": "text/plain" },
+      });
+    },
+  }, {
+    body: { model: "gpt-4o", stream: false, input: "single turn text" },
+  });
+  assert.equal(text413.status, 413);
+  assert.equal(text413.text, "Request Entity Too Large");
+  assert.equal(textCalls, 1);
+
+  let imageCalls = 0;
+  const unshrinkableImage413 = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+    chatCompletionsFn: async () => {
+      imageCalls += 1;
+      return new Response("Upstream 413 unchanged", {
+        status: 413,
+        headers: { "Content-Type": "text/plain" },
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: true,
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_image", image_url: `data:image/png;base64,${"z".repeat(400)}` }],
+      }],
+    },
+  });
+  assert.equal(unshrinkableImage413.status, 413);
+  assert.equal(unshrinkableImage413.text, "Upstream 413 unchanged");
+  assert.equal(imageCalls, 1);
 });

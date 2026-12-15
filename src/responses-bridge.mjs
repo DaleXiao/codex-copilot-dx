@@ -730,38 +730,47 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
     signal,
     streamIdleTimeoutMs,
     toolAdapter,
+    upstreamErrorText,
+    upstreamResponse,
   } = options;
   options = undefined;
   if (upstreamReq !== chatReq) bodyText = undefined;
-  let resp;
-  try {
-    const chatCompletionsFn = configuredChatCompletionsFn || chatCompletions;
+  let resp = upstreamResponse;
+  if (!resp) {
     try {
-      onUpstreamStart?.();
-      resp = await chatCompletionsFn(upstreamReq, {
-        sourceBodyManaged: true,
-        signal,
-        bodyText,
-        onUpstreamStart,
-      });
-      markUpstreamHeaders(resp.status);
-    } finally {
-      bodyText = undefined;
-      chatReq = undefined;
-      upstreamReq = undefined;
-      releaseRequest?.();
+      const chatCompletionsFn = configuredChatCompletionsFn || chatCompletions;
+      try {
+        onUpstreamStart?.();
+        resp = await chatCompletionsFn(upstreamReq, {
+          sourceBodyManaged: true,
+          signal,
+          bodyText,
+          onUpstreamStart,
+        });
+        markUpstreamHeaders(resp.status);
+      } finally {
+        bodyText = undefined;
+        chatReq = undefined;
+        upstreamReq = undefined;
+        releaseRequest?.();
+      }
+    } catch (e) {
+      markResponseErrorOrigin(errorOriginOf(e));
+      markStreamFailure();
+      const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
+      await onError(statusCode, e?.message || "Upstream request failed", e);
+      return false;
     }
-  } catch (e) {
-    markResponseErrorOrigin(errorOriginOf(e));
-    markStreamFailure();
-    const statusCode = isAbortLikeError(e) ? abortErrorStatusCode(abort?.reason) : (e?.statusCode || 502);
-    await onError(statusCode, e?.message || "Upstream request failed", e);
-    return false;
+  } else {
+    bodyText = undefined;
+    chatReq = undefined;
+    upstreamReq = undefined;
+    releaseRequest?.();
   }
   if (!resp.ok) {
     markResponseErrorOrigin("upstream_http");
     markStreamFailure();
-    await onError(resp.status, await readBoundedResponseText(resp, {
+    await onError(resp.status, upstreamErrorText ?? await readBoundedResponseText(resp, {
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
       label: "Copilot Chat error body",
       signal,

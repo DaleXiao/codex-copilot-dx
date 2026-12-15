@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   autoReviewReasoningEfforts,
   modelContextWindowTokens,
+  modelMaxPromptImages,
   codexAutoReviewModelStatus,
   gptModelIdsFromCopilotModels,
   responsesModelIdsFromCopilotModels,
@@ -17,6 +18,16 @@ test("model context windows use explicit provider limits, never prompt caps or g
   for (const value of [0, -1, null, Infinity, "1050000"]) {
     data[0].capabilities.limits.max_context_window_tokens = value;
     assert.equal(modelContextWindowTokens(data, "gpt-6.1-sol"), null);
+  }
+});
+
+test("modelMaxPromptImages reads explicit positive vision.max_prompt_images limits only", () => {
+  const data = [{ id: "gemini-4-neon", capabilities: { limits: { vision: { max_prompt_images: 10 } } } }];
+  assert.equal(modelMaxPromptImages({ data }, "gemini-4-neon"), 10);
+  assert.equal(modelMaxPromptImages(data, "missing"), null);
+  for (const value of [0, -1, 1.5, null, undefined, "10"]) {
+    data[0].capabilities.limits.vision.max_prompt_images = value;
+    assert.equal(modelMaxPromptImages(data, "gemini-4-neon"), null);
   }
 });
 

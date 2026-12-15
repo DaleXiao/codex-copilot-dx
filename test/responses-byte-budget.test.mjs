@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { trimResponsesHistoryToByteBudget } from "../src/responses-byte-budget.mjs";
+import {
+  resolveResponsesHistoricalBoundary,
+  responsesHistoricalImageStats,
+  trimResponsesHistoryToByteBudget,
+} from "../src/responses-byte-budget.mjs";
 
 function imagePart(id, size = 1000) {
   return { type: "input_image", image_url: `data:image/png;base64,${id.repeat(size)}` };
@@ -196,4 +200,59 @@ test('image collection does not rescan references from earlier containers', () =
   try { trimResponsesHistoryToByteBudget(body, { currentInputStart: 1000, targetBytes: 1 }); }
   finally { Array.prototype.some = original; }
   assert.equal(body.input.length, 1000);assert.ok(comparisons <= 1000, String(comparisons));
+});
+
+test("resolveResponsesHistoricalBoundary detects trailing turn boundary on stateless multi-turn input", () => {
+  assert.equal(resolveResponsesHistoricalBoundary([imageMessage("a", 8)], 0), 0);
+  assert.equal(resolveResponsesHistoricalBoundary([
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "sys" }] },
+    imageMessage("a", 8),
+  ], 0), 0);
+
+  const toolBatchInput = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "open browser" }] },
+    { type: "function_call", call_id: "c1", name: "cua_repl", arguments: "{}" },
+    { type: "function_call_output", call_id: "c1", output: [imagePart("1", 20)] },
+    { type: "function_call", call_id: "c2a", name: "cua_repl", arguments: "{}" },
+    { type: "function_call", call_id: "c2b", name: "cua_repl", arguments: "{}" },
+    { type: "function_call_output", call_id: "c2a", output: [imagePart("2", 20)] },
+    { type: "function_call_output", call_id: "c2b", output: [imagePart("3", 20)] },
+  ];
+  assert.equal(resolveResponsesHistoricalBoundary(toolBatchInput, 0), 5);
+  assert.equal(resolveResponsesHistoricalBoundary(toolBatchInput, 3), 3);
+
+  const followUpUserInput = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "turn 1" }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "reply 1" }] },
+    imageMessage("u", 20),
+  ];
+  assert.equal(resolveResponsesHistoricalBoundary(followUpUserInput, 0), 2);
+});
+
+test("byte budget trims oldest stateless tool-output screenshots while preserving the latest trailing batch", () => {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "inspect screens" }] },
+  ];
+  for (let turn = 1; turn <= 6; turn += 1) {
+    input.push(
+      { type: "function_call", call_id: `call_${turn}`, name: "cua_repl", arguments: "{}" },
+      { type: "function_call_output", call_id: `call_${turn}`, output: [imagePart(String(turn), 800)] },
+    );
+  }
+  const body = { model: "gemini-4-neon", input };
+  const initialStats = responsesHistoricalImageStats(body.input, 0);
+  assert.equal(initialStats.historicalImages, 5);
+  assert.equal(initialStats.currentImages, 1);
+
+  const latestImage = structuredClone(body.input.at(-1));
+  const initialBytes = Buffer.byteLength(JSON.stringify(body));
+  const result = trimResponsesHistoryToByteBudget(body, {
+    currentInputStart: 0,
+    targetBytes: initialBytes - 2000,
+  });
+
+  assert.equal(result.overBudget, false);
+  assert.ok(result.imagesOmitted >= 3);
+  assert.equal(body.input[2].output[0].type, "input_text");
+  assert.deepEqual(body.input.at(-1), latestImage);
 });

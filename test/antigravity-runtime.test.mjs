@@ -2387,15 +2387,19 @@ test("Google-mode Copilot conversations expose and arm non-legacy recoveries wit
   assert.match(incomplete.text, /ccdx app antigravity recover --id ([a-f0-9]{8})/);
   const code = incomplete.text.match(/ccdx app antigravity recover --id ([a-f0-9]{8})/)[1];
 
+  let nativeRow;
   const nativeStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
-  t.after(() => nativeStore.close());
-  const nativeEngine = createAntigravityContinuation(nativeStore);
-  const nativeConv = nativeStore.conversation("native:api_fixture", "ccdx-api-api_fixture-gemini-fixture", ["session:native-hidden"]);
-  const nativeTurn = nativeEngine.prepareNative(nativeConv.scope, "native:api_fixture", { contents: firstContents }, nativeConv.aliases);
-  nativeTurn.begin();
-  nativeTurn.headersReceived();
-  nativeTurn.end();
-  const [nativeRow] = nativeEngine.recoveryRows("native:api_fixture");
+  try {
+    const nativeEngine = createAntigravityContinuation(nativeStore);
+    const nativeConv = nativeStore.conversation("native:api_fixture", "ccdx-api-api_fixture-gemini-fixture", ["session:native-hidden"]);
+    const nativeTurn = nativeEngine.prepareNative(nativeConv.scope, "native:api_fixture", { contents: firstContents }, nativeConv.aliases);
+    nativeTurn.begin();
+    nativeTurn.headersReceived();
+    nativeTurn.end();
+    [nativeRow] = nativeEngine.recoveryRows("native:api_fixture");
+  } finally {
+    nativeStore.close();
+  }
   assert.ok(nativeRow?.id);
 
   const snap = runtime.snapshot();

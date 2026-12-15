@@ -27,11 +27,16 @@ export function deploymentModelId(source, model) {
   return `ccdx/model-${BigInt("0x" + createHash("sha256").update(source + "\0" + model).digest("hex").slice(0, 24))}`;
 }
 
-function normalizedCatalogReasoningEfforts(model, supports) {
-  if (model.reasoning_efforts !== undefined && model.reasoning_efforts !== null) return model.reasoning_efforts;
-  if (!Array.isArray(supports.reasoning_effort)) return supports.reasoning_effort;
+function normalizedCatalogReasoningEfforts(model, supports, builtin) {
+  let efforts = model.reasoning_efforts ?? supports.reasoning_effort;
+  if (!Array.isArray(efforts)) return efforts;
+  // Ultra is a Codex preset. Do not let it invalidate the ordinary wire efforts.
+  if (builtin && (model.id === "gpt-6.3-astra" || model.id === "gpt-6.3-astra-fast")) {
+    efforts = efforts.filter(effort => effort !== "ultra");
+  }
+  if (model.reasoning_efforts != null) return efforts;
   const seen = new Set(), mapped = [];
-  for (const raw of supports.reasoning_effort) {
+  for (const raw of efforts) {
     const effort = raw === "disabled" ? "persistent" : raw;
     if (seen.has(effort)) continue;
     seen.add(effort);
@@ -71,7 +76,7 @@ export function catalogCapabilities(model, { builtin = false, protocol } = {}) {
     max_output_tokens: first(model.max_output_tokens, window.max_output_tokens),
     max_tool_definitions: first(model.max_tool_definitions, window.max_tool_definitions),
     reasoning: first(typeof caps.reasoning === "boolean" ? caps.reasoning : undefined, supports.reasoning),
-    reasoning_efforts: normalizedCatalogReasoningEfforts(model, supports),
+    reasoning_efforts: normalizedCatalogReasoningEfforts(model, supports, builtin),
     input_modalities: declaredInputModalities(model, caps, supports, { builtin, protocol }),
     tools: first(supports.tools, supports.tool_calls), parallel_tools: supports.parallel_tool_calls, streaming: supports.streaming, mid_conversation_system: supports.mid_conversation_system,
     structured_output: first(supports.structured_output, supports.structured_outputs), web_search: first(model.web_search, caps.web_search), thinking_modes: first(model.thinking_modes, caps.thinking_modes),

@@ -493,6 +493,17 @@ For GitHub models, fast/priority tiers are shown only when the full source catal
 supports the existing priority route, including an eligible fast variant that is
 not itself selected in the model picker.
 
+For GitHub Copilot GPT-6.3 Astra, **Ultra** is a Codex multi-agent v2 preset.
+Codex sends the preset's mapped effort, such as `xhigh`, to the Responses-only
+route. An upstream `ultra` label alone cannot enable the preset. The picker
+shares one effort list across speeds, so when Fast is selectable both routes
+must advertise the mapped effort for Ultra to appear. Without Fast, only the
+base route needs to support it.
+
+If a cached selection requests an effort the Fast variant does not advertise,
+CCDX drops the priority tier and keeps the effort on the base route.
+**Persistent** requires a separate `disabled` or `persistent` declaration.
+
 Claude configuration and gateway catalogs use the same compiled model plan.
 Explicit App bindings use opaque source-qualified aliases and actual model/source
 labels. Verified 3.x and 4.x App adapters can use a reasoning-compatible route when the

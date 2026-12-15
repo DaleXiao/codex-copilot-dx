@@ -44,7 +44,7 @@ export function modelIsResponsesOnly(model) {
   return hasResponses && !(endpoints.includes("/chat/completions") || endpoints.includes("/v1/chat/completions"));
 }
 
-export function resolveCopilotPriorityTierModel(model, serviceTier, models) {
+export function resolveCopilotPriorityTierModel(model, serviceTier, models, effort) {
   const baseModel = String(model || "").trim();
   if (!baseModel.startsWith("gpt-") || serviceTier !== "priority") return null;
   const fastModelId = `${baseModel}-fast`;
@@ -57,6 +57,17 @@ export function resolveCopilotPriorityTierModel(model, serviceTier, models) {
     || fastModel?.model_picker_enabled !== true
     || !modelIsResponsesOnly(fastModel)) {
     return null;
+  }
+  // Codex sends Ultra as an ordinary effort. Preserve that effort on the base
+  // route if a stale picker or a direct request pairs it with incompatible Fast.
+  if (baseModel === "gpt-6.3-astra" && effort != null) {
+    const supports = fastModel.capabilities?.supports;
+    const efforts = fastModel.reasoning_efforts ?? supports?.reasoning_effort;
+    if (fastModel.capabilities?.reasoning === false || supports?.reasoning === false || !Array.isArray(efforts)) return null;
+    const supported = effort === "disabled" || effort === "persistent"
+      ? efforts.includes("disabled") || efforts.includes("persistent")
+      : efforts.includes(effort);
+    if (!supported) return null;
   }
   return fastModelId;
 }

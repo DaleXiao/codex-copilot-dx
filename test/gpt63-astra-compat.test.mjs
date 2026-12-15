@@ -13,7 +13,9 @@ import {
 } from "../src/model-capabilities.mjs";
 import { checkedApi } from "../src/access-settings.mjs";
 import { codexClientCatalog, codexModelEntry } from "../src/clients/codex-models.mjs";
+import { compileClientModels } from "../src/client-model-plan.mjs";
 import { createGithubProvider } from "../src/providers/github.mjs";
+import { invokeAdapter } from "../test-support/adapter.mjs";
 import { apiModelMetadata } from "../src/providers/api-model-metadata.mjs";
 import { responsesBodyHasInputAudio, responsesToChat } from "../src/responses-bridge.mjs";
 import { normalizeCallLessToolOutputs } from "../src/responses-tool-output.mjs";
@@ -121,6 +123,153 @@ test("client-provided GPT-6.3-Astra wins, honors wire disabled as persistent, an
     codexCatalog: { models: [clientAstra] },
   }).models[0];
   assert.equal(hidden.visibility, "hide");
+});
+
+const nativeAstra = {
+  slug: "gpt-6.3-astra",
+  multi_agent_version: "v2",
+  multi_agent_reasoning_effort: "xhigh",
+  additional_speed_tiers: ["fast"],
+  service_tiers: [{ id: "priority", name: "Fast" }],
+  supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    .map(effort => ({ effort, description: `Native ${effort}` })),
+};
+
+function astraCatalogs(upstream, template = nativeAstra, source = "github", fast) {
+  const registry = { models: { data: fast ? [upstream, fast] : [upstream] } };
+  const plan = compileClientModels({
+    client: "codex", enabled: () => true, source: () => ({ id: source, registry }),
+    binding: { enabled: true, allowed: [source], deployments: [{ source, model: upstream.id }] },
+  });
+  const codexCatalog = { models: [template] };
+  const managed = codexClientCatalog(plan, () => registry.models)({}, codexCatalog).models[0];
+  const direct = buildCodexModelResponse({
+    copilotModels: registry.models, codexCatalog, restrictToUpstream: source !== "github",
+  }).models[0];
+  return { managed, direct, plan };
+}
+
+test("Copilot Astra keeps native Ultra as a Codex preset without changing provider efforts", () => {
+  for (const extra of [[], ["disabled"], ["persistent"]]) {
+    const base = ["low", "medium", "high", "xhigh", "max"];
+    const upstream = copilotEntry(nativeAstra.slug, { efforts: [...base, ...extra] });
+    const { managed, direct, plan } = astraCatalogs(upstream);
+    const persistent = extra.length ? ["persistent"] : [];
+    for (const entry of [managed, direct]) {
+      assert.deepEqual(entry.supported_reasoning_levels.map(level => level.effort), [...base, "ultra", ...persistent]);
+      assert.equal(entry.supported_reasoning_levels[5].description, "Native ultra");
+      assert.equal(entry.multi_agent_reasoning_effort, "xhigh");
+    }
+    assert.equal(managed.default_reasoning_level, "low");
+    assert.deepEqual(plan.models[0].capability.values.reasoning_efforts, [...base, ...persistent]);
+    assert.deepEqual(upstream.capabilities.supports.reasoning_effort, [...base, ...extra]);
+  }
+});
+
+test("Astra Ultra requires native delegation and its advertised Copilot effort", () => {
+  const upstream = copilotEntry(nativeAstra.slug);
+  for (const result of [
+    astraCatalogs(upstream, { ...nativeAstra, multi_agent_version: null }),
+    astraCatalogs(upstream, { ...nativeAstra, multi_agent_reasoning_effort: null }),
+    astraCatalogs(upstream, { ...nativeAstra, supported_reasoning_levels: nativeAstra.supported_reasoning_levels.slice(0, 5) }),
+    astraCatalogs(copilotEntry(nativeAstra.slug, { efforts: ["low", "max", "disabled"] })),
+    astraCatalogs(copilotEntry(nativeAstra.slug, { endpoints: ["/responses", "/chat/completions"] })),
+    astraCatalogs(upstream, nativeAstra, "m365"),
+  ]) {
+    for (const entry of [result.managed, result.direct]) {
+      assert.ok(!entry.supported_reasoning_levels.some(level => level.effort === "ultra"));
+    }
+  }
+});
+
+test("Astra mode templates alone cannot enable Ultra or Persistent", () => {
+  for (const options of [{ efforts: [] }, { supports: { reasoning: false } }]) {
+    const { managed, direct } = astraCatalogs(copilotEntry(nativeAstra.slug, options));
+    for (const entry of [managed, direct]) {
+      assert.ok(!entry.supported_reasoning_levels.some(({ effort }) => ["ultra", "persistent"].includes(effort)));
+    }
+  }
+});
+
+test("a literal Copilot ultra never bypasses native Astra eligibility or erases ordinary efforts", () => {
+  const base = ["low", "high", "xhigh", "max"];
+  for (const [efforts, endpoints, template, eligible] of [
+    [base, ["/responses"], nativeAstra, true],
+    [base, ["/responses", "/chat/completions"], nativeAstra, false],
+    [["low", "high", "max"], ["/responses", "/chat/completions"], nativeAstra, false],
+    [["low", "high", "max"], ["/responses"], nativeAstra, false],
+    [base, ["/responses"], { ...nativeAstra, multi_agent_version: null }, false],
+  ]) {
+    const upstream = copilotEntry(nativeAstra.slug, { efforts: [...efforts, "ultra"], endpoints });
+    const { managed, direct, plan } = astraCatalogs(upstream, template);
+    for (const entry of [managed, direct]) {
+      assert.deepEqual(entry.supported_reasoning_levels.map(level => level.effort),
+        eligible ? [...efforts, "ultra"] : efforts);
+    }
+    assert.deepEqual(plan.models[0].capability.values.reasoning_efforts, efforts);
+    assert.deepEqual(upstream.capabilities.supports.reasoning_effort, [...efforts, "ultra"]);
+  }
+  assert.equal(validCapabilities({ reasoning_efforts: ["ultra"] }), false);
+});
+
+test("Astra checks the full Fast catalog before offering Ultra in either picker", () => {
+  const upstream = copilotEntry(nativeAstra.slug, { efforts: ["low", "high", "xhigh", "max"] });
+  for (const [efforts, compatible] of [
+    [["low", "high", "max"], false],
+    [["low", "high", "max", "ultra"], false],
+    [[], false],
+    [["low", "xhigh"], true],
+  ]) {
+    const fast = copilotEntry("gpt-6.3-astra-fast", { efforts });
+    const { managed, direct, plan } = astraCatalogs(upstream, nativeAstra, "github", fast);
+    assert.equal(plan.models.length, 1, "the Fast variant is not selected separately");
+    for (const entry of [managed, direct]) {
+      assert.deepEqual(entry.service_tiers, nativeAstra.service_tiers);
+      assert.deepEqual(entry.additional_speed_tiers, ["fast"]);
+      assert.deepEqual(entry.supported_reasoning_levels.map(level => level.effort),
+        ["low", "high", "xhigh", "max", ...(compatible ? ["ultra"] : [])]);
+    }
+  }
+});
+
+test("unavailable Fast does not block standard Astra Ultra, even with a literal ultra label", () => {
+  const upstream = copilotEntry(nativeAstra.slug, { efforts: ["low", "xhigh", "ultra", "disabled"] });
+  const fast = copilotEntry("gpt-6.3-astra-fast", { efforts: ["low"] });
+  for (const unavailable of [undefined, { ...fast, model_picker_enabled: false },
+    { ...fast, supported_endpoints: ["/responses", "/chat/completions"] }]) {
+    const { managed, direct } = astraCatalogs(upstream, nativeAstra, "github", unavailable);
+    for (const entry of [managed, direct]) {
+      assert.deepEqual(entry.service_tiers, []);
+      assert.deepEqual(entry.additional_speed_tiers, []);
+      assert.deepEqual(entry.supported_reasoning_levels.map(level => level.effort), ["low", "xhigh", "ultra", "persistent"]);
+    }
+  }
+});
+
+test("Astra priority requests keep the requested effort on a compatible Responses route", async () => {
+  const model = nativeAstra.slug, fast = model + "-fast";
+  const base = copilotEntry(model, { efforts: ["low", "high", "xhigh", "max"] });
+  for (const [fastEfforts, effort, expected] of [
+    [["low", "high", "max"], "xhigh", model],
+    [[], "xhigh", model],
+    [["low", "high", "max"], "high", fast],
+    [["low", "xhigh"], "xhigh", fast],
+  ]) {
+    const data = [base, copilotEntry(fast, { efforts: fastEfforts })];
+    let sent;
+    const reply = await invokeAdapter({
+      codexModelRegistry: { models: { data } },
+      getCachedModelEndpointsFn: () => ["/responses"],
+      responsesFn: async body => {
+        sent = structuredClone(body);
+        return Response.json({ id: "resp_astra_priority", status: "completed", output: [] });
+      },
+    }, { body: { model, input: "test", service_tier: "priority", reasoning: { effort } } });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(sent.model, expected);
+    assert.equal(sent.reasoning.effort, effort);
+    assert.equal(Object.hasOwn(sent, "service_tier"), false);
+  }
 });
 
 test("stripUnsupportedGpt6ServiceTier covers dotted GPT-6.x models as well as gpt-6-*", () => {

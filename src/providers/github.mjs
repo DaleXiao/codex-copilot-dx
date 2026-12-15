@@ -48,7 +48,7 @@ export function createGithubProvider({ client = defaultCopilotClient, profileId 
     profileId: profile,
     selectModel(body, { requestedModel, upstreamModel }, models) {
       const priorityTierModel = requestedModel === upstreamModel
-        ? resolveCopilotPriorityTierModel(upstreamModel, body.service_tier, models) : null;
+        ? resolveCopilotPriorityTierModel(upstreamModel, body.service_tier, models, body.reasoning?.effort) : null;
       if (priorityTierModel) {
         upstreamModel = priorityTierModel;
         delete body.service_tier;

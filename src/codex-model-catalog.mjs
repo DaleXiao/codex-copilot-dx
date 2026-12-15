@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CODEX_GPT6_MODEL } from "./models.mjs";
 import { sourceModels } from "./client-model-plan.mjs";
+import { restoreCopilotAstraUltra } from "./clients/codex-models.mjs";
 
 // GPT-6 Sol/Luna compatibility metadata comes from OpenAI Codex's public models
 // catalog at commit 0a2eb4696c26ac33204bcd255721ab30220a4774. GPT-6.1 Sol
@@ -114,7 +115,7 @@ function effortAdvertised(reasoning, effort) {
   return reasoning.has(effort) || (effort === "persistent" && reasoning.has("disabled"));
 }
 
-function catalogModelForCopilot(model, copilotModels, { filterReasoning = false } = {}) {
+function catalogModelForCopilot(model, copilotModels, { filterReasoning = false, nativeGitHub = false } = {}) {
   const upstream = copilotModel(copilotModels, model.slug);
   const reasoning = advertisedReasoningEfforts(upstream);
   const patched = {
@@ -124,6 +125,16 @@ function catalogModelForCopilot(model, copilotModels, { filterReasoning = false 
       ? model.supported_reasoning_levels.filter(({ effort }) => effortAdvertised(reasoning, effort))
       : model.supported_reasoning_levels,
   };
+  // With no effort metadata the legacy path keeps the ordinary client defaults.
+  // Neither Astra mode can be inferred from the bundled model alone.
+  if (model.slug === "gpt-6.3-astra" && Array.isArray(patched.supported_reasoning_levels)) {
+    if (!reasoning.size || upstream.capabilities?.supports?.reasoning === false) {
+      patched.supported_reasoning_levels = patched.supported_reasoning_levels
+        .filter(({ effort }) => effort !== "ultra" && effort !== "persistent");
+    } else if (nativeGitHub) {
+      restoreCopilotAstraUltra(patched, model, upstream);
+    }
+  }
   // Only repair a supplied mapping that no longer names an advertised wire effort.
   const levels = patched.supported_reasoning_levels;
   if (Array.isArray(levels) && patched.multi_agent_reasoning_effort != null
@@ -203,6 +214,7 @@ export function buildCodexModelResponse({ copilotModels, codexCatalog, restrictT
     }
     if (!isEligibleCopilotGpt6(copilotModels, model.slug)) return { ...model, visibility: "hide" };
     return catalogModelForCopilot(model, copilotModels, {
+      nativeGitHub: true,
       filterReasoning: model.slug === "gpt-6.1-sol" || model.slug === "gpt-6.3-astra",
     });
   });

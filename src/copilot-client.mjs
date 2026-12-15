@@ -66,6 +66,7 @@ export function createCopilotClientRuntime({
     fetchImpl,
     retryOptions,
     bodyText,
+    interactionId,
     observeBodyWrite,
     onBodySent,
     onUpstreamStart,
@@ -83,6 +84,7 @@ export function createCopilotClientRuntime({
       version: getVSCodeVersion(),
       initiator: computeInitiator(messages),
       vision: computeVision(messages),
+      interactionId,
     });
     const bodyBytes = Buffer.byteLength(serializedBody);
     headers["Content-Length"] = String(bodyBytes);
@@ -154,6 +156,7 @@ export function createCopilotClientRuntime({
     fetchImpl,
     retryOptions,
     currentInputStart = 0,
+    interactionId,
     onUpstreamStart,
     payloadPrepared = false,
     payloadOptions = {},
@@ -177,7 +180,7 @@ export function createCopilotClientRuntime({
     console.log(status("info", `responses payload bytes=${bodyBytes} input_items=${summary.items} images=${summary.images}`));
     markRequestObservation({ payload_bytes: bodyBytes, images: summary.images });
     if (adapted) debugLog(`responses payload adapted stage=${stage} bytes=${bodyBytes}/${preparedPayload.targetBytes}`);
-    const headers = buildHeaders({ token, version: getVSCodeVersion(), initiator: "user", vision: false });
+    const headers = buildHeaders({ token, version: getVSCodeVersion(), initiator: "user", vision: false, interactionId });
     headers["Content-Type"] = "application/json; charset=utf-8";
     headers["Content-Length"] = String(bodyBytes);
     headers.Accept = reqBody.stream ? "text/event-stream" : "application/json";

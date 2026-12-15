@@ -48,6 +48,7 @@ import {
   markToolActivity,
   measureRequestStage,
 } from "./stream-performance.mjs";
+import { antigravityInteractionId } from "./copilot-interaction.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
 import { splitGeminiToolCallContent, withChatStreamUsage } from "./stream-contract.mjs";
@@ -590,11 +591,21 @@ export async function executeCopilotGeneration(runtime, turn, {
   if (!(compacting && compaction)) {
     outboundPayload = prepareWirePayload(state.session.body);
   }
+  const interactionId = bound && turn.body.requestType !== "title"
+    ? antigravityInteractionId({
+      owner: owner || verifiedProfile || "",
+      conversationKey: identity?.scope || sessionHint,
+      model: target.model,
+      contents: turn.request.contents,
+      compacting,
+    })
+    : undefined;
   let dispatchStarted = false;
   const callOptions = {
     signal: abort.signal,
     sourceBodyManaged: true,
     observeBodyWrite: true,
+    ...(interactionId ? { interactionId } : {}),
     retryOptions: {
       retries: 2,
       requireUnsent: true,

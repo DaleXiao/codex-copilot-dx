@@ -4,6 +4,7 @@ import { upstreamProvenNotSent } from "./source-transport.mjs";
 import { randomUUID } from "node:crypto";
 import { status } from "./status.mjs";
 import { debugLog } from "./log.mjs";
+import { isValidInteractionId } from "./copilot-interaction.mjs";
 import { createCopilotClientRuntime } from "./copilot-client.mjs";
 import { discardBoundedResponseBody } from "./http-transport.mjs";
 import { isAbortError, sleep } from "./async-signal.mjs";
@@ -206,7 +207,7 @@ export function computeVision(messages) {
   );
 }
 
-export function buildHeaders({ token, version, initiator, vision }) {
+export function buildHeaders({ token, version, initiator, vision, interactionId }) {
   const h = {
     "Authorization": `Bearer ${token}`,
     "Content-Type": "application/json",
@@ -220,6 +221,7 @@ export function buildHeaders({ token, version, initiator, vision }) {
     "X-Vscode-User-Agent-Library-Version": "electron-fetch",
     "X-Initiator": initiator,
   };
+  if (isValidInteractionId(interactionId)) h["X-Interaction-Id"] = interactionId;
   if (vision) h["Copilot-Vision-Request"] = "true";
   return h;
 }

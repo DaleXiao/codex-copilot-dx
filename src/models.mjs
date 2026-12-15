@@ -79,6 +79,12 @@ export function modelContextWindowTokens(models, id) {
   return Number.isSafeInteger(limit) && limit > 0 ? limit : null;
 }
 
+export function modelMaxPromptImages(models, id) {
+  const model = copilotModelData(models).find((entry) => String(entry?.id || "").trim() === id);
+  const limit = model?.capabilities?.limits?.vision?.max_prompt_images;
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : null;
+}
+
 function uniqueIds(models, predicate) {
   const ids = [];
   const seen = new Set();

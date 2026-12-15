@@ -12,7 +12,7 @@ import {
   rememberResponseHistoryNode,
   responseHistoryRootId,
 } from "./response-history.mjs";
-import { enforceResponsesImageLimit } from "./responses-image-limit.mjs";
+import { enforceResponsesImageLimit, MAX_UPSTREAM_IMAGES } from "./responses-image-limit.mjs";
 import { routePlanAffinity, sameRoutePlanAffinity } from "./route-plan.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { httpError } from "./http-errors.mjs";
@@ -126,9 +126,9 @@ export function applyResponseHistoryRoutePlan(reqContext, routePlan) {
   const sanitized = sanitizeEncryptedReasoningRequest(next, { historicalOnly: true });
   if (!sanitized) return next;
   sanitized.routePlan = routePlan;
-  const historyRootId = next.historyRootId;
+  const pressureRootId = responseHistoryPressureRootId(next);
   const rebased = finalizeEncryptedHistoryRebase(sanitized);
-  if (historyRootId) rebased[HISTORY_PRESSURE_ROOT] = historyRootId;
+  if (pressureRootId) rebased[HISTORY_PRESSURE_ROOT] = pressureRootId;
   return rebased;
 }
 
@@ -136,10 +136,48 @@ export function responseHistoryPressureRootId(reqContext) {
   return reqContext?.[HISTORY_PRESSURE_ROOT] || reqContext?.historyRootId || null;
 }
 
+export function setResponseHistoryPressureRoot(reqContext, rootId) {
+  if (!reqContext || typeof reqContext !== "object") return;
+  if (typeof rootId === "string" && rootId) reqContext[HISTORY_PRESSURE_ROOT] = rootId;
+}
+
+export function enforcePreparedResponsesImageLimit(reqContext, {
+  assertActive,
+  maxImages,
+} = {}) {
+  if (!Array.isArray(reqContext?.body?.input)) {
+    return { total: 0, kept: 0, omitted: 0, duplicates: 0, historicalOmitted: 0, currentOmitted: 0 };
+  }
+  const limit = Number.isSafeInteger(maxImages) && maxImages > 0
+    ? Math.min(maxImages, MAX_UPSTREAM_IMAGES)
+    : MAX_UPSTREAM_IMAGES;
+  if (limit < MAX_UPSTREAM_IMAGES) reqContext.maxPromptImages = limit;
+  if (limit >= MAX_UPSTREAM_IMAGES) {
+    return { total: 0, kept: 0, omitted: 0, duplicates: 0, historicalOmitted: 0, currentOmitted: 0 };
+  }
+  const imageLimit = enforceResponsesImageLimit(reqContext.body.input, {
+    assertActive,
+    currentInputStart: reqContext.currentInputStart ?? 0,
+    maxImages: limit,
+    beforeMutate: ({ currentOmitted }) => {
+      if (currentOmitted > 0 && Array.isArray(reqContext.historyInputItems)) {
+        const cloned = cloneJson(reqContext.historyInputItems);
+        reqContext.historyInputItems = cloned;
+        if (Object.hasOwn(reqContext, RELEASE_HISTORY_INPUT)) reqContext[RELEASE_HISTORY_INPUT] = cloned;
+      }
+    },
+  });
+  if (imageLimit.omitted > 0) {
+    debugLog(`responses model image window limit=${limit} total=${imageLimit.total} kept=${imageLimit.kept} omitted=${imageLimit.omitted} duplicates=${imageLimit.duplicates} historical=${imageLimit.historicalOmitted} current=${imageLimit.currentOmitted}`);
+  }
+  return imageLimit;
+}
+
 export function prepareResponsesRequest(reqBody, {
   assertActive,
   copilotBoundary = true,
   historySnapshot,
+  maxImages,
   mutate = false,
   resolveCompaction,
 } = {}) {
@@ -182,6 +220,7 @@ export function prepareResponsesRequest(reqBody, {
   const imageLimit = enforceResponsesImageLimit(body.input, {
     assertActive,
     currentInputStart: historyItems.length,
+    ...(Number.isSafeInteger(maxImages) && maxImages > 0 ? { maxImages: Math.min(maxImages, MAX_UPSTREAM_IMAGES) } : {}),
     beforeMutate: ({ currentOmitted }) => {
       if (currentOmitted > 0) historyInputItems = cloneJson(currentInputItems);
     },
@@ -257,9 +296,12 @@ export function restoreMaterializedResponseHistoryForRetry(reqContext, { assertA
     assertActive,
     copilotBoundary: false,
     historySnapshot,
+    ...(reqContext.maxPromptImages ? { maxImages: reqContext.maxPromptImages } : {}),
     mutate: true,
     resolveCompaction,
   });
+  if (reqContext.maxPromptImages) restored.maxPromptImages = reqContext.maxPromptImages;
+  if (reqContext[HISTORY_PRESSURE_ROOT]) restored[HISTORY_PRESSURE_ROOT] = reqContext[HISTORY_PRESSURE_ROOT];
   restored.surface = reqContext.surface;
   restored.privacyRestore = reqContext.privacyRestore;
   restored.protectCompactionResult = reqContext.protectCompactionResult;

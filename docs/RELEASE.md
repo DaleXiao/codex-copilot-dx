@@ -2,5 +2,7 @@
 
 - Shorten the WebUI connection label to Online so it fits on one line beside the checkmark.
 - Keep Antigravity tool requests in the same turn associated with one Copilot interaction.
+- Prevent interrupted Antigravity replies from appearing complete and make eligible Google-mode turns recoverable.
+- Recover from upstream size limits on screenshot-heavy Codex requests routed through Chat Completions.
 
 Unverified: Windows and Intel Mac hardware.

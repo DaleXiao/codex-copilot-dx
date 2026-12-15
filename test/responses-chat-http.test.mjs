@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { prepareResponsesRequest, rememberResponseHistory } from "../src/responses-request.mjs";
+import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
+import { createGithubProvider } from "../src/providers/github.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
 
@@ -404,4 +406,679 @@ test("resolveProvider maps providerPreference auto_review_model and auto_review_
   assert.equal(res.statusCode, 200);
   assert.equal(upstreamBody.model, "gpt-review-custom");
   assert.equal(upstreamBody.reasoning?.effort, "medium");
+});
+
+function statelessScreenshotHistory(turns, payloadBytes = 500, { trailingTextOnly = false } = {}) {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "inspect screenshots" }] },
+  ];
+  for (let turn = 1; turn <= turns; turn += 1) {
+    input.push(
+      { type: "function_call", call_id: `call_${turn}`, name: "cua_repl", arguments: JSON.stringify({ step: turn }) },
+      {
+        type: "function_call_output",
+        call_id: `call_${turn}`,
+        output: [{
+          type: "input_image",
+          image_url: `data:image/jpeg;base64,${Buffer.alloc(payloadBytes, turn).toString("base64")}`,
+        }],
+      },
+    );
+  }
+  if (trailingTextOnly) {
+    input.push(
+      { type: "function_call", call_id: `call_${turns + 1}`, name: "cua_repl", arguments: "{}" },
+      { type: "function_call_output", call_id: `call_${turns + 1}`, output: "latest text tool output" },
+    );
+  }
+  return input;
+}
+
+function countChatImages(chatBody) {
+  let count = 0;
+  const countParts = (parts) => {
+    if (!Array.isArray(parts)) return;
+    for (const part of parts) {
+      if (part?.type === "image_url" || part?.type === "input_image" || part?.type === "image") count += 1;
+    }
+  };
+  for (const message of chatBody?.messages || []) {
+    if (Array.isArray(message?.content)) {
+      countParts(message.content);
+    } else if (typeof message?.content === "string" && message.content.startsWith("[")) {
+      try { countParts(JSON.parse(message.content)); } catch {}
+    }
+  }
+  return count;
+}
+
+test("HTTP Responses enforces model capabilities.limits.vision.max_prompt_images on Chat and native routes", async () => {
+  const neonModel = {
+    id: "gemini-4-neon",
+    supported_endpoints: ["/chat/completions"],
+    capabilities: {
+      supports: { vision: true },
+      limits: { vision: { max_prompt_images: 10 } },
+    },
+  };
+  let chatUpstreamBody;
+  const chatResponse = await invokeAdapter({
+    modelRegistry: { models: { data: [neonModel] } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    responsesPayloadOptions: { optimizeImage: async (url) => url },
+    chatCompletionsFn: async (body) => {
+      chatUpstreamBody = structuredClone(body);
+      return Response.json({
+        id: "chatcmpl_neon_cap",
+        model: "gemini-4-neon",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  }, {
+    body: {
+      model: "gemini-4-neon",
+      stream: false,
+      input: statelessScreenshotHistory(12, 64),
+    },
+  });
+
+  assert.equal(chatResponse.status, 200);
+  assert.equal(countChatImages(chatUpstreamBody), 10);
+  const newestImage = `data:image/jpeg;base64,${Buffer.alloc(64, 12).toString("base64")}`;
+  const oldestImage = `data:image/jpeg;base64,${Buffer.alloc(64, 1).toString("base64")}`;
+  assert.equal(JSON.stringify(chatUpstreamBody).includes(newestImage), true);
+  assert.equal(JSON.stringify(chatUpstreamBody).includes(oldestImage), false);
+
+  const nativeModel = {
+    id: "gpt-5.6-sol",
+    supported_endpoints: ["/responses"],
+    capabilities: {
+      supports: { vision: true },
+      limits: { vision: { max_prompt_images: 4 } },
+    },
+  };
+  let nativeUpstreamBody;
+  const nativeResponse = await invokeAdapter({
+    modelRegistry: { models: { data: [nativeModel] } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async (body) => {
+      nativeUpstreamBody = structuredClone(body);
+      return Response.json({ id: "resp_cap_ok", status: "completed", output: [] });
+    },
+  }, {
+    body: {
+      model: "gpt-5.6-sol",
+      stream: false,
+      input: statelessScreenshotHistory(7, 48),
+    },
+  });
+
+  assert.equal(nativeResponse.status, 200);
+  const keptNativeImages = nativeUpstreamBody.input
+    .flatMap((item) => Array.isArray(item.output) ? item.output : [])
+    .filter((part) => part?.type === "input_image");
+  assert.equal(keptNativeImages.length, 4);
+  assert.equal(keptNativeImages.at(-1).image_url, `data:image/jpeg;base64,${Buffer.alloc(48, 7).toString("base64")}`);
+});
+
+test("HTTP streaming Responses -> Chat recovers in-place from upstream HTTP 413 on stateless visual history and remembers ceiling", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const neonModel = {
+    id: "gemini-4-neon",
+    supported_endpoints: ["/chat/completions"],
+    capabilities: { supports: { vision: true } },
+  };
+  const gatewayLimitBytes = 7500;
+  const attempts = [];
+  const adapterOptions = {
+    imagePressure,
+    modelRegistry: { models: { data: [neonModel] } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    responsesPayloadOptions: {
+      optimizeImage: async (url, { quality }) => {
+        if (quality === 82) return url;
+        const shrinkBytes = quality === 75 ? 360 : 280;
+        const tag = url.slice(-4);
+        return `data:image/webp;base64,${Buffer.from(`${tag}:${"w".repeat(shrinkBytes)}`).toString("base64")}`;
+      },
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      attempts.push({ bytes, images: countChatImages(body), body: structuredClone(body) });
+      if (bytes > gatewayLimitBytes) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return new Response([
+        'data: {"id":"chatcmpl_413_ok","model":"gemini-4-neon","choices":[{"delta":{"content":"recovered"}}]}',
+        "",
+        "data: [DONE]",
+        "",
+      ].join("\n"), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  };
+
+  const first = await invokeAdapter(adapterOptions, {
+    headers: { session_id: "codex-cua-thread-1" },
+    body: {
+      model: "gemini-4-neon",
+      stream: true,
+      input: statelessScreenshotHistory(11, 500, { trailingTextOnly: true }),
+    },
+  });
+
+  assert.equal(first.status, 200);
+  assert.match(first.text, /response\.completed/);
+  assert.match(first.text, /recovered/);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].bytes > gatewayLimitBytes);
+  assert.ok(attempts[1].bytes <= gatewayLimitBytes);
+  assert.ok(attempts[1].images < attempts[0].images);
+  assert.ok(attempts[1].images >= 1);
+  assert.equal(JSON.stringify(attempts[1].body).includes("latest text tool output"), true);
+  assert.equal(imagePressure.snapshot().active_payload_ceilings, 1);
+  assert.equal(imagePressure.snapshot().payload_413_recorded, 1);
+  assert.equal(imagePressure.snapshot().payload_413_adaptations, 1);
+
+  // Follow-up turn on the same stateless session proactively fits under the learned ceiling without hitting 413.
+  const second = await invokeAdapter(adapterOptions, {
+    headers: { session_id: "codex-cua-thread-1" },
+    body: {
+      model: "gemini-4-neon",
+      stream: true,
+      input: statelessScreenshotHistory(12, 500),
+    },
+  });
+
+  assert.equal(second.status, 200);
+  assert.match(second.text, /response\.completed/);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[2].bytes <= gatewayLimitBytes);
+  assert.equal(imagePressure.snapshot().payload_413_recorded, 1);
+  assert.equal(imagePressure.snapshot().payload_413_adaptations, 2);
+});
+
+test("HTTP streaming Responses -> Chat steps down across two 413 retries when gateway ceiling is far below initial payload", async () => {
+  const attempts = [];
+  const strictLimitBytes = 4200;
+  const response = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      attempts.push({ bytes, images: countChatImages(body) });
+      if (bytes > strictLimitBytes) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return new Response('data: {"id":"chatcmpl_step2","model":"gpt-4o","choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: true,
+      input: statelessScreenshotHistory(11, 500, { trailingTextOnly: true }),
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.match(response.text, /response\.completed/);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[0].bytes > strictLimitBytes);
+  assert.ok(attempts[1].bytes < attempts[0].bytes && attempts[1].bytes > strictLimitBytes);
+  assert.ok(attempts[2].bytes <= strictLimitBytes);
+  assert.ok(attempts[2].images < attempts[1].images);
+});
+
+test("HTTP non-streaming Responses -> Chat recovers from upstream HTTP 413 via oversize image profiles without repeating base q82", async () => {
+  const qualities = [];
+  const sentBytes = [];
+  const response = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url, { quality }) => {
+        qualities.push(quality);
+        if (quality === 82) return url;
+        if (quality === 75) return `data:image/webp;base64,${"b".repeat(1200)}`;
+        return `data:image/webp;base64,${"c".repeat(600)}`;
+      },
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      sentBytes.push(bytes);
+      if (bytes > 1800) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return Response.json({
+        id: "chatcmpl_413_nonstream",
+        model: "gpt-4o",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "shrunk" } }],
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: false,
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_image", image_url: `data:image/png;base64,${"a".repeat(2400)}` }],
+      }],
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(sentBytes.length, 2);
+  assert.ok(sentBytes[0] > 1800);
+  assert.ok(sentBytes[1] <= 1800);
+  assert.deepEqual(qualities, [82, 75]);
+});
+
+test("HTTP Responses -> Chat forwards unshrinkable or non-image upstream HTTP 413 without useless retries", async () => {
+  let textCalls = 0;
+  const text413 = await invokeAdapter({
+    chatCompletionsFn: async () => {
+      textCalls += 1;
+      return new Response("Request Entity Too Large", {
+        status: 413,
+        headers: { "Content-Type": "text/plain" },
+      });
+    },
+  }, {
+    body: { model: "gpt-4o", stream: false, input: "single turn text" },
+  });
+  assert.equal(text413.status, 413);
+  assert.equal(text413.text, "Request Entity Too Large");
+  assert.equal(textCalls, 1);
+
+  let imageCalls = 0;
+  const unshrinkableImage413 = await invokeAdapter({
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+    chatCompletionsFn: async () => {
+      imageCalls += 1;
+      return new Response("Upstream 413 unchanged", {
+        status: 413,
+        headers: { "Content-Type": "text/plain" },
+      });
+    },
+  }, {
+    body: {
+      model: "gpt-4o",
+      stream: true,
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_image", image_url: `data:image/png;base64,${"z".repeat(400)}` }],
+      }],
+    },
+  });
+  assert.equal(unshrinkableImage413.status, 413);
+  assert.equal(unshrinkableImage413.text, "Upstream 413 unchanged");
+  assert.equal(imageCalls, 1);
+});
+
+test("HTTP Responses -> Chat scopes learned 413 byte ceilings by provider, deployment profile, and upstream model", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const seen = [];
+  const makeChatClient = (sourceLabel, limitBytesForModel = () => 0) => ({
+    getCachedModelEndpoints: () => ["/chat/completions"],
+    responses: async () => { throw new Error("unexpected responses call"); },
+    responsesCompact: async () => { throw new Error("unexpected compact call"); },
+    chatCompletions: async (body, { bodyText } = {}) => {
+      const bytes = Buffer.byteLength(bodyText || JSON.stringify(body));
+      const images = countChatImages(body);
+      seen.push({ sourceLabel, model: body.model, bytes, images });
+      const limitBytes = limitBytesForModel(body.model);
+      if (limitBytes && bytes > limitBytes) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return Response.json({
+        id: `chatcmpl_${sourceLabel}_${body.model}`,
+        model: body.model,
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  });
+
+  const providerA = createGithubProvider({
+    client: makeChatClient("github-a", (model) => (model === "gpt-4o" ? 6000 : 0)),
+    profileId: "github-profile-a",
+  });
+  const providerADeployB = createGithubProvider({
+    client: makeChatClient("github-b"),
+    profileId: "github-profile-b",
+  });
+  const providerCustom = {
+    ...createGithubProvider({
+      client: makeChatClient("api-custom"),
+      profileId: "api-profile-1",
+    }),
+    id: "api_custom",
+  };
+  let activeProvider = providerA;
+  const adapterOptions = {
+    imagePressure,
+    providerRuntime: {
+      current: () => activeProvider,
+      resolveCodex: () => activeProvider,
+    },
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+  };
+  const sharedHeaders = { session_id: "shared-stateless-session" };
+
+  // 1. gpt-4o on providerA hits 413 with 10 screenshots and recovers by dropping historical images.
+  const r1 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: statelessScreenshotHistory(10, 500) },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].images, 10);
+  assert.ok(seen[1].images < 10 && seen[1].bytes <= 6000);
+
+  // 2. Switching upstream model to gpt-4o-mini with the SAME session_id must NOT inherit gpt-4o's ceiling.
+  const r2 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o-mini", stream: false, input: statelessScreenshotHistory(10, 500) },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].sourceLabel, "github-a");
+  assert.equal(seen[2].model, "gpt-4o-mini");
+  assert.equal(seen[2].images, 10);
+
+  // 3. Switching deployment profile (same provider id & model & session_id) must NOT inherit profile-a's ceiling.
+  activeProvider = providerADeployB;
+  const r3 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: statelessScreenshotHistory(10, 500) },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(seen.length, 4);
+  assert.equal(seen[3].sourceLabel, "github-b");
+  assert.equal(seen[3].images, 10);
+
+  // 4. Switching provider source (same model & session_id) must NOT inherit github-a's ceiling.
+  activeProvider = providerCustom;
+  const r4 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: statelessScreenshotHistory(10, 500) },
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].sourceLabel, "api-custom");
+  assert.equal(seen[4].images, 10);
+
+  // 5. Returning to the original providerA + gpt-4o + same session_id proactively applies its learned ceiling on attempt 1.
+  activeProvider = providerA;
+  const r5 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: statelessScreenshotHistory(10, 500) },
+  });
+  assert.equal(r5.status, 200);
+  assert.equal(seen.length, 6);
+  assert.equal(seen[5].sourceLabel, "github-a");
+  assert.equal(seen[5].model, "gpt-4o");
+  assert.ok(seen[5].images < 10 && seen[5].bytes <= 6000);
+});
+
+test("HTTP Responses -> Chat scopes stateless visual timeout recovery by provider, deployment profile, and upstream model", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const seen = [];
+  let fail408OnProviderAGpt4o = true;
+  const makeClient = (sourceLabel) => ({
+    getCachedModelEndpoints: () => ["/chat/completions"],
+    responses: async () => { throw new Error("unexpected responses call"); },
+    responsesCompact: async (body) => Response.json({
+      id: "cmp_route_scoped",
+      object: "response.compaction",
+      status: "completed",
+      model: body.model,
+      output: [{ type: "compaction", encrypted_content: "compact-token" }],
+    }),
+    chatCompletions: async (body) => {
+      const images = countChatImages(body);
+      seen.push({ sourceLabel, model: body.model, images });
+      if (sourceLabel === "github-a" && body.model === "gpt-4o" && fail408OnProviderAGpt4o) {
+        fail408OnProviderAGpt4o = false;
+        return Response.json({ error: { message: "request timed out" } }, { status: 408 });
+      }
+      return Response.json({
+        id: `chatcmpl_408_${sourceLabel}_${body.model}`,
+        model: body.model,
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  });
+
+  const providerA = createGithubProvider({
+    client: makeClient("github-a"),
+    profileId: "github-profile-a",
+  });
+  const providerADeployB = createGithubProvider({
+    client: makeClient("github-b"),
+    profileId: "github-profile-b",
+  });
+  const providerCustom = {
+    ...createGithubProvider({
+      client: makeClient("api-custom"),
+      profileId: "api-profile-1",
+    }),
+    id: "api_custom",
+  };
+  let activeProvider = providerA;
+  const adapterOptions = {
+    imagePressure,
+    providerRuntime: {
+      current: () => activeProvider,
+      resolveCodex: () => activeProvider,
+    },
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+  };
+  const sharedHeaders = { session_id: "timeout-route-session" };
+  const build30Screenshots = () => statelessScreenshotHistory(30, 128, { trailingTextOnly: true });
+
+  // 1. gpt-4o on providerA receives normal pressure window (16 screenshots) and returns HTTP 408.
+  const r1 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r1.status, 408);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].images, 16);
+  assert.equal(imagePressure.snapshot().active_recovery_trees, 1);
+
+  // 2. Same session_id on gpt-4o-mini must stay in normal pressure mode (16 screenshots), NOT recovery mode (8).
+  const r2 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o-mini", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].sourceLabel, "github-a");
+  assert.equal(seen[1].model, "gpt-4o-mini");
+  assert.equal(seen[1].images, 16);
+
+  // 3. Same session_id + model on a different deployment profile must stay in normal pressure mode (16 screenshots).
+  activeProvider = providerADeployB;
+  const r3 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].sourceLabel, "github-b");
+  assert.equal(seen[2].images, 16);
+
+  // 4. Same session_id + model on a different provider must stay in normal pressure mode (16 screenshots).
+  activeProvider = providerCustom;
+  const r4 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(seen.length, 4);
+  assert.equal(seen[3].sourceLabel, "api-custom");
+  assert.equal(seen[3].images, 16);
+
+  // 5. Returning to the original providerA + gpt-4o route with the same session_id applies recovery mode (8 screenshots).
+  activeProvider = providerA;
+  const r5 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r5.status, 200);
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].sourceLabel, "github-a");
+  assert.equal(seen[4].model, "gpt-4o");
+  assert.equal(seen[4].images, 8);
+
+  // 6. Compaction on the same session_id clears route-scoped recovery state so the next gpt-4o turn returns to 16.
+  const compacted = await invokeAdapter(adapterOptions, {
+    url: "/v1/responses/compact",
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", input: build30Screenshots() },
+  });
+  assert.equal(compacted.status, 200);
+  assert.equal(imagePressure.snapshot().active_recovery_trees, 0);
+
+  const r6 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r6.status, 200);
+  assert.equal(seen.length, 6);
+  assert.equal(seen[5].images, 16);
+});
+
+test("HTTP Responses -> Chat keeps multi-turn non-image 413s out of visual recovery and preserves historical text under visual ceilings", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const largeHistoricalText = `PRIOR_TOOL_TEXT:${"x".repeat(4500)}`;
+  const buildTextOnlyMultiTurnInput = () => [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "inspect logs" }] },
+    { type: "function_call", call_id: "call_text_1", name: "read_logs", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_text_1", output: largeHistoricalText },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "Checked the logs." }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "summarize the error" }] },
+  ];
+
+  // 1. Multi-turn stateless text-only 413 passes through untouched without retrying or omitting text.
+  const textAttempts = [];
+  const text413 = await invokeAdapter({
+    imagePressure,
+    chatCompletionsFn: async (body, { bodyText }) => {
+      textAttempts.push(bodyText || JSON.stringify(body));
+      return new Response("Text payload too large", {
+        status: 413,
+        headers: { "Content-Type": "text/plain" },
+      });
+    },
+  }, {
+    headers: { session_id: "text-only-session" },
+    body: { model: "gpt-4o", stream: false, input: buildTextOnlyMultiTurnInput() },
+  });
+  assert.equal(text413.status, 413);
+  assert.equal(text413.text, "Text payload too large");
+  assert.equal(textAttempts.length, 1);
+  assert.equal(textAttempts[0].includes(largeHistoricalText), true);
+  assert.equal(textAttempts[0].includes("earlier tool output omitted"), false);
+  assert.equal(imagePressure.snapshot().payload_413_recorded, 0);
+
+  // 2. Mixed request (historical image + large historical text tool output) hitting 413 drops ONLY the image, never the text.
+  const mixedAttempts = [];
+  const mixedSessionHeaders = { session_id: "mixed-visual-session" };
+  const mixedInput = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "inspect screenshot and logs" }] },
+    { type: "function_call", call_id: "call_img_1", name: "screenshot", arguments: "{}" },
+    {
+      type: "function_call_output",
+      call_id: "call_img_1",
+      output: [{ type: "input_image", image_url: `data:image/png;base64,${"i".repeat(1200)}` }],
+    },
+    { type: "function_call", call_id: "call_text_1", name: "read_logs", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_text_1", output: largeHistoricalText },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reviewed both." }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "what failed?" }] },
+  ];
+  const mixedAdapterOptions = {
+    imagePressure,
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+    chatCompletionsFn: async (body, { bodyText }) => {
+      const text = bodyText || JSON.stringify(body);
+      mixedAttempts.push({ bytes: Buffer.byteLength(text), images: countChatImages(body), text });
+      if (countChatImages(body) > 0) {
+        return new Response("Too large with image", { status: 413, headers: { "Content-Type": "text/plain" } });
+      }
+      return Response.json({
+        id: "chatcmpl_mixed_ok",
+        model: "gpt-4o",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "recovered" } }],
+      });
+    },
+  };
+  const mixedResult = await invokeAdapter(mixedAdapterOptions, {
+    headers: mixedSessionHeaders,
+    body: { model: "gpt-4o", stream: false, input: mixedInput },
+  });
+  assert.equal(mixedResult.status, 200);
+  assert.equal(mixedAttempts.length, 2);
+  assert.equal(mixedAttempts[0].images, 1);
+  assert.equal(mixedAttempts[1].images, 0);
+  assert.equal(mixedAttempts[1].text.includes(largeHistoricalText), true);
+  assert.equal(mixedAttempts[1].text.includes("earlier tool output omitted"), false);
+
+  // 3. A subsequent text-only multi-turn request on the SAME session and route ignores the learned visual ceiling.
+  const followUpTextAttempts = [];
+  const followUpResult = await invokeAdapter({
+    imagePressure,
+    chatCompletionsFn: async (body, { bodyText }) => {
+      followUpTextAttempts.push(bodyText || JSON.stringify(body));
+      return Response.json({
+        id: "chatcmpl_text_followup",
+        model: "gpt-4o",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  }, {
+    headers: mixedSessionHeaders,
+    body: {
+      model: "gpt-4o",
+      stream: false,
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "inspect bigger logs" }] },
+        { type: "function_call", call_id: "call_text_2", name: "read_logs", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_text_2", output: `BIGGER_TEXT:${"y".repeat(9000)}` },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Read." }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "next?" }] },
+      ],
+    },
+  });
+  assert.equal(followUpResult.status, 200);
+  assert.equal(followUpTextAttempts.length, 1);
+  assert.equal(followUpTextAttempts[0].includes(`BIGGER_TEXT:${"y".repeat(9000)}`), true);
+  assert.equal(followUpTextAttempts[0].includes("earlier tool output omitted"), false);
 });

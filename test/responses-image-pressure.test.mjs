@@ -2,10 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { responsesHistoricalImageStats } from "../src/responses-byte-budget.mjs";
 import {
+  adaptivePayloadTargetBytes,
   applyResponsesImagePressure,
   createResponsesImagePressureController,
   responsesImagePressureEligible,
 } from "../src/responses-image-pressure.mjs";
+import { setResponseHistoryPressureRoot } from "../src/responses-request.mjs";
 
 function imageMessage(index, size = 128) {
   return {
@@ -173,4 +175,123 @@ test("image pressure cooperatively stops long synchronous scans", () => {
     },
   }), (error) => error === deadline);
   assert.equal(checks, 4);
+});
+
+test("stateless multi-turn visual history adapts earlier screenshots while preserving historyInputItems and trailing turn", () => {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "start" }] },
+  ];
+  for (let turn = 1; turn <= 12; turn += 1) {
+    input.push(
+      { type: "function_call", call_id: `call_${turn}`, name: "cua_repl", arguments: "{}" },
+      {
+        type: "function_call_output",
+        call_id: `call_${turn}`,
+        output: [{
+          type: "input_image",
+          image_url: `data:image/png;base64,${Buffer.alloc(128, turn).toString("base64")}`,
+        }],
+      },
+    );
+  }
+  const latestUrl = input.at(-1).output[0].image_url;
+  const originalSnapshot = structuredClone(input);
+  const context = {
+    body: { model: "gemini-4-neon", stream: true, input },
+    currentInputStart: 0,
+    historyRootId: null,
+    historyInputItems: input,
+  };
+  setResponseHistoryPressureRoot(context, "session:stateless-thread");
+  const controller = createResponsesImagePressureController({
+    policy: { triggerHistoricalImages: 6, pressureHistoricalImages: 4 },
+  });
+
+  const result = controller.apply(context);
+  assert.equal(result.adapted, true);
+  assert.equal(result.historicalImages, 4);
+  assert.equal(result.currentImages, 1);
+  assert.equal(context.body.input.at(-1).output[0].image_url, latestUrl);
+  assert.deepEqual(context.historyInputItems, originalSnapshot);
+});
+
+test("image pressure controller tracks bounded expiring learned 413 payload ceilings", () => {
+  assert.equal(adaptivePayloadTargetBytes(5_000_000, 0), 3_250_000);
+  assert.equal(adaptivePayloadTargetBytes(3_250_000, 1), 1_625_000);
+
+  let timestamp = 1000;
+  const controller = createResponsesImagePressureController({
+    now: () => timestamp,
+    maxEntries: 2,
+    recoveryTtlMs: 500,
+  });
+
+  assert.equal(controller.payloadCeiling("session:a"), null);
+  assert.equal(controller.recordPayloadTooLarge("session:a", {
+    rejectedBytes: 5_000_000,
+    succeededBytes: 3_100_000,
+    imagesOmitted: 4,
+  }), 3_100_000);
+  assert.equal(controller.payloadCeiling("session:a"), 3_100_000);
+  // Learned 413 ceilings stay active across normal turn successes until TTL expiry or clear.
+  controller.markSuccess("session:a");
+  controller.markSuccess("session:a");
+  assert.equal(controller.payloadCeiling("session:a"), 3_100_000);
+
+  controller.recordPayloadTooLarge("session:b", { rejectedBytes: 4_000_000 });
+  controller.recordPayloadTooLarge("session:c", { rejectedBytes: 4_000_000 });
+  assert.equal(controller.payloadCeiling("session:a"), null);
+  assert.equal(controller.snapshot().active_payload_ceilings, 2);
+  assert.equal(controller.snapshot().payload_413_recorded, 3);
+  assert.equal(controller.snapshot().payload_413_adaptations, 1);
+  assert.equal(controller.snapshot().historical_images_omitted, 4);
+
+  assert.equal(controller.clear("session:b"), true);
+  assert.equal(controller.payloadCeiling("session:b"), null);
+  timestamp = 1600;
+  assert.equal(controller.payloadCeiling("session:c"), null);
+  assert.equal(controller.snapshot().active_payload_ceilings, 0);
+
+  const scoped = createResponsesImagePressureController({
+    now: () => timestamp,
+    recoveryTtlMs: 1_000,
+  });
+  scoped.recordPayloadTooLarge('["chat","github","codex","gpt-4o"]\0session:shared', {
+    rejectedBytes: 5_000_000,
+    succeededBytes: 2_500_000,
+    rootId: "session:shared",
+  });
+  scoped.recordPayloadTooLarge('["chat","api_custom","api:v1","gpt-4o"]\0session:shared', {
+    rejectedBytes: 4_000_000,
+    succeededBytes: 2_000_000,
+    rootId: "session:shared",
+  });
+  scoped.recordPayloadTooLarge('["chat","github","codex","gpt-4o"]\0session:other', {
+    rejectedBytes: 4_000_000,
+    succeededBytes: 2_200_000,
+    rootId: "session:other",
+  });
+  assert.equal(scoped.snapshot().active_payload_ceilings, 3);
+  assert.equal(scoped.markTimeout('["chat","github","codex","gpt-4o"]\0session:shared', {
+    eligible: true,
+    rootId: "session:shared",
+  }), true);
+  assert.equal(scoped.markTimeout('["responses","github","codex","gpt-4o"]\0session:shared', {
+    eligible: true,
+    rootId: "session:shared",
+  }), true);
+  assert.equal(scoped.markTimeout('["chat","github","codex","gpt-4o"]\0session:other', {
+    eligible: true,
+    rootId: "session:other",
+  }), true);
+  assert.equal(scoped.snapshot().active_recovery_trees, 3);
+  assert.equal(scoped.clear("session:shared"), true);
+  assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:shared'), null);
+  assert.equal(scoped.payloadCeiling('["chat","api_custom","api:v1","gpt-4o"]\0session:shared'), null);
+  assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:other'), 2_200_000);
+  assert.equal(scoped.snapshot().active_recovery_trees, 1);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:shared'), false);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:other'), false);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:other'), true);
+  assert.equal(scoped.snapshot().active_recovery_trees, 0);
 });

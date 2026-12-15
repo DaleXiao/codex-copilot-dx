@@ -9,6 +9,37 @@ import {
 import { measureRequestStage } from "./stream-performance.mjs";
 
 const IMAGE_OMISSION_TEXT = "[CCDX: earlier image omitted to fit the upstream request byte budget.]";
+const ASSISTANT_HISTORY_ITEM_TYPES = new Set([
+  "agent_message",
+  "reasoning",
+  "function_call",
+  "custom_tool_call",
+  "local_shell_call",
+  "tool_search_call",
+  "web_search_call",
+  "mcp_call",
+  "compaction",
+  "compaction_summary",
+]);
+
+function isAssistantHistoryBoundaryItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.type === "message") return item.role === "assistant";
+  return ASSISTANT_HISTORY_ITEM_TYPES.has(item.type);
+}
+
+export function resolveResponsesHistoricalBoundary(inputItems, currentInputStart = 0) {
+  if (!Array.isArray(inputItems) || inputItems.length === 0) return 0;
+  const explicit = Number.isFinite(currentInputStart) && currentInputStart > 0
+    ? Math.min(Math.floor(currentInputStart), inputItems.length)
+    : 0;
+  if (explicit > 0) return explicit;
+  for (let index = inputItems.length - 1; index >= 0; index -= 1) {
+    if (!isAssistantHistoryBoundaryItem(inputItems[index])) continue;
+    return index + 1 < inputItems.length ? index + 1 : index;
+  }
+  return 0;
+}
 
 function bodyPayload(reqBody, assertActive) {
   return measureRequestStage("serialization", () => {
@@ -27,7 +58,7 @@ function matchInlineImage(part) {
 function collectResponseImages(inputItems, currentInputStart, assertActive) {
   return collectResponsesImageContainers(inputItems, {
     assertActive,
-    currentInputStart,
+    currentInputStart: resolveResponsesHistoricalBoundary(inputItems, currentInputStart),
     matchPart: matchInlineImage,
   });
 }
@@ -138,7 +169,7 @@ function applyImageDrops(records, refs, selected, assertActive) {
 function omitHistoricalToolOutputs(inputItems, currentInputStart, bodyBytes, targetBytes, assertActive) {
   let omitted = 0;
   let projectedBytes = bodyBytes;
-  const historicalCount = Math.min(Math.max(0, currentInputStart), inputItems.length);
+  const historicalCount = resolveResponsesHistoricalBoundary(inputItems, currentInputStart);
   for (let itemIndex = 0; itemIndex < historicalCount && projectedBytes > targetBytes; itemIndex += 1) {
     if ((itemIndex & 63) === 0) assertActive?.();
     const item = inputItems[itemIndex];

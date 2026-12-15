@@ -340,10 +340,19 @@ function reportResponsesFailure(res, abort, error, applyAdaptiveTimeout, label =
   sendJsonError(res, responseError, 502);
 }
 
+function chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId }) {
+  const providerId = typeof provider?.id === "string" && provider.id ? provider.id : "unknown";
+  const deploymentProfile = (typeof routePlan?.profile === "string" && routePlan.profile)
+    || (typeof provider?.profileId === "function" && provider.profileId("chat"))
+    || "";
+  const routeScope = JSON.stringify(["chat", providerId, deploymentProfile, upstreamModel || ""]);
+  return pressureRootId ? `${routeScope}\0${pressureRootId}` : `route:${routeScope}`;
+}
+
 async function handleResponsesChatRoute(res, options, ctx) {
   const {
     lifecycle: { abort, assertPrepareActive }, active: { provider, modelRegistry },
-    prepared, upstreamModel, streaming, chatCompletionsFn,
+    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn,
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
@@ -380,7 +389,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
     chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
   }
   const pressureRootId = responseHistoryPressureRootId(prepared);
-  const payloadCeilingKey = pressureRootId || `route:chat:${provider.id}:${upstreamModel}`;
+  const payloadCeilingKey = chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId });
   const learnedCeiling = imagePressure?.payloadCeiling?.(payloadCeilingKey) || null;
   const prepareChatAttempt = ({ adaptiveTargetBytes, skipBaseOptimization = false } = {}) => prepareResponsesChatPayload(chatContext, {
     adaptiveTargetBytes,
@@ -409,8 +418,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
     let lastRejectedBytes = 0;
     let totalRecoveredImagesOmitted = 0;
     for (let attempt = 0; ; attempt += 1) {
-      const canRetry413 = attempt < MAX_CHAT_413_RECOVERY_ATTEMPTS
-        && (payload.hasInlineImage || payload.historicalBoundary > 0);
+      const canRetry413 = attempt < MAX_CHAT_413_RECOVERY_ATTEMPTS && payload.hasInlineImage;
       startUpstreamTimeout();
       const upstream = await chatCompletionsFn(chatReq, {
         sourceBodyManaged: true,
@@ -441,9 +449,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
           continue;
         }
         markUpstreamHeaders(upstream.status);
-        if (lastRejectedBytes > 0 || payload.hasInlineImage || payload.historicalBoundary > 0) {
-          imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes });
-        }
+        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes, rootId: pressureRootId });
         return { upstream, errorText: rejectedErrorText, chatReq };
       }
       markUpstreamHeaders(upstream.status);
@@ -452,9 +458,10 @@ async function handleResponsesChatRoute(res, options, ctx) {
           rejectedBytes: lastRejectedBytes,
           succeededBytes: payload.bodyBytes,
           imagesOmitted: totalRecoveredImagesOmitted,
+          rootId: pressureRootId,
         });
-      } else if (upstream.status === 413 && (lastRejectedBytes > 0 || payload.hasInlineImage || payload.historicalBoundary > 0)) {
-        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes });
+      } else if (upstream.status === 413 && payload.hasInlineImage) {
+        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes, rootId: pressureRootId });
       }
       return { upstream, errorText: undefined, chatReq };
     }
@@ -682,7 +689,7 @@ export function createResponsesHandler(options) {
         else markAdaptiveHttpTimeout(result?.upstreamStatus);
       } else if (routePlan.protocol === "openai-chat-completions") {
         await handleResponsesChatRoute(res, options, {
-          lifecycle, active, prepared, upstreamModel, streaming, chatCompletionsFn,
+          lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn,
           startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
         });
       } else {

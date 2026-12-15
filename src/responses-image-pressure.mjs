@@ -197,7 +197,7 @@ export function createResponsesImagePressureController({
       prune();
       return payloadCeilings.get(key)?.targetBytes ?? null;
     },
-    recordPayloadTooLarge(key, { rejectedBytes, succeededBytes = 0, imagesOmitted = 0 } = {}) {
+    recordPayloadTooLarge(key, { rejectedBytes, succeededBytes = 0, imagesOmitted = 0, rootId = null } = {}) {
       if (!key || !(Number.isFinite(rejectedBytes) && rejectedBytes > 0)) return null;
       prune();
       const rejected = Math.floor(rejectedBytes);
@@ -208,10 +208,12 @@ export function createResponsesImagePressureController({
       const targetBytes = existing && existing.targetBytes < rejected
         ? Math.min(existing.targetBytes, candidateTarget)
         : candidateTarget;
+      const normalizedRootId = typeof rootId === "string" && rootId ? rootId : (existing?.rootId || null);
       payloadCeilings.delete(key);
       payloadCeilings.set(key, {
         targetBytes,
         rejectedBytes: rejected,
+        rootId: normalizedRootId,
         expiresAt: now() + recoveryTtlMs,
       });
       counters.payload413Recorded += 1;
@@ -254,7 +256,13 @@ export function createResponsesImagePressureController({
     clear(rootId) {
       if (!rootId) return false;
       const clearedRecovery = recovery.delete(rootId);
-      const clearedCeiling = payloadCeilings.delete(rootId);
+      let clearedCeiling = payloadCeilings.delete(rootId);
+      for (const [key, state] of payloadCeilings) {
+        if (state.rootId === rootId) {
+          payloadCeilings.delete(key);
+          clearedCeiling = true;
+        }
+      }
       return clearedRecovery || clearedCeiling;
     },
     snapshot() {

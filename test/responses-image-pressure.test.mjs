@@ -251,4 +251,29 @@ test("image pressure controller tracks bounded expiring learned 413 payload ceil
   timestamp = 1600;
   assert.equal(controller.payloadCeiling("session:c"), null);
   assert.equal(controller.snapshot().active_payload_ceilings, 0);
+
+  const scoped = createResponsesImagePressureController({
+    now: () => timestamp,
+    recoveryTtlMs: 1_000,
+  });
+  scoped.recordPayloadTooLarge('["chat","github","codex","gpt-4o"]\0session:shared', {
+    rejectedBytes: 5_000_000,
+    succeededBytes: 2_500_000,
+    rootId: "session:shared",
+  });
+  scoped.recordPayloadTooLarge('["chat","api_custom","api:v1","gpt-4o"]\0session:shared', {
+    rejectedBytes: 4_000_000,
+    succeededBytes: 2_000_000,
+    rootId: "session:shared",
+  });
+  scoped.recordPayloadTooLarge('["chat","github","codex","gpt-4o"]\0session:other', {
+    rejectedBytes: 4_000_000,
+    succeededBytes: 2_200_000,
+    rootId: "session:other",
+  });
+  assert.equal(scoped.snapshot().active_payload_ceilings, 3);
+  assert.equal(scoped.clear("session:shared"), true);
+  assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:shared'), null);
+  assert.equal(scoped.payloadCeiling('["chat","api_custom","api:v1","gpt-4o"]\0session:shared'), null);
+  assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:other'), 2_200_000);
 });

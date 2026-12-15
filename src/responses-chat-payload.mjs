@@ -2,6 +2,7 @@ import { prepareResponsesPayload, resolveMaxUpstreamBodyBytes } from "./image-op
 import {
   enforceResponsesPayloadByteBudget,
   resolveResponsesHistoricalBoundary,
+  trimResponsesHistoricalImages,
   trimResponsesHistoryToByteBudget,
 } from "./responses-byte-budget.mjs";
 import { responsesToChat } from "./responses-bridge.mjs";
@@ -96,12 +97,12 @@ export async function prepareResponsesChatPayload(reqContext, {
   const resolvedAudioSupport = audioSupport ?? cacheSupport?.audio === true;
   const limit = configuredBodyLimit(payloadOptions, useSavedLimit);
   const softTarget = positiveInt(adaptiveTargetBytes, 0);
-  const targetLimit = softTarget > 0 && softTarget < limit ? softTarget : limit;
   const historicalBoundary = resolveResponsesHistoricalBoundary(reqContext.body?.input, reqContext.currentInputStart);
   let finalChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText, resolvedAudioSupport);
   assertActive?.();
   let finalChat = jsonPayload(finalChatReq, assertActive);
   const hasInlineImage = bodyHasInlineImage(reqContext.body, assertActive);
+  const targetLimit = hasInlineImage && softTarget > 0 && softTarget < limit ? softTarget : limit;
   if (!hasInlineImage && (finalChat.bodyBytes <= targetLimit || !(historicalBoundary > 0))) {
     return checkedChatPayload(finalChatReq, finalChat, limit, "chat", false, assertActive, {
       hasInlineImage,
@@ -139,21 +140,31 @@ export async function prepareResponsesChatPayload(reqContext, {
   while (finalChat.bodyBytes > targetLimit) {
     assertActive?.();
     if (!(historicalBoundary > 0)) break;
+    const exceedsHardLimit = finalChat.bodyBytes > limit;
+    const stepLimit = exceedsHardLimit ? limit : targetLimit;
     const targetBytes = adjustedResponsesTarget(
-      targetLimit,
+      stepLimit,
       responsesPayload.bodyBytes,
       finalChat.bodyBytes,
     );
     const bodyBeforeTrim = structuredClone(reqContext.body);
     assertActive?.();
     const responsesBeforeTrim = responsesPayload;
-    const trimmed = trimResponsesHistoryToByteBudget(reqContext.body, {
-      assertActive,
-      currentInputStart: historicalBoundary,
-      targetBytes,
-      initialBodyText: responsesPayload.bodyText,
-      initialBodyBytes: responsesPayload.bodyBytes,
-    });
+    const trimmed = exceedsHardLimit
+      ? trimResponsesHistoryToByteBudget(reqContext.body, {
+        assertActive,
+        currentInputStart: historicalBoundary,
+        targetBytes,
+        initialBodyText: responsesPayload.bodyText,
+        initialBodyBytes: responsesPayload.bodyBytes,
+      })
+      : trimResponsesHistoricalImages(reqContext.body, {
+        assertActive,
+        currentInputStart: historicalBoundary,
+        targetBytes,
+        initialBodyText: responsesPayload.bodyText,
+        initialBodyBytes: responsesPayload.bodyBytes,
+      });
     if (!trimmed.adapted) break;
     const candidateChatReq = chatRequest(reqContext.body, stream, reasoningEfforts, cacheSupport, flattenSystemText, resolvedAudioSupport);
     assertActive?.();
@@ -167,8 +178,8 @@ export async function prepareResponsesChatPayload(reqContext, {
       historySnapshotNotified = true;
       onHistoryMutate?.(bodyBeforeTrim.input);
     }
-    imagesOmitted += trimmed.imagesOmitted;
-    toolOutputsOmitted += trimmed.toolOutputsOmitted;
+    imagesOmitted += trimmed.imagesOmitted || 0;
+    toolOutputsOmitted += trimmed.toolOutputsOmitted || 0;
     responsesPayload = trimmed;
     finalChatReq = candidateChatReq;
     finalChat = candidateChat;
@@ -177,8 +188,9 @@ export async function prepareResponsesChatPayload(reqContext, {
   }
 
   assertActive?.();
+  const remainingInlineImage = hasInlineImage && (imagesOmitted === 0 || bodyHasInlineImage(reqContext.body, assertActive));
   return checkedChatPayload(finalChatReq, finalChat, limit, stage, adapted, assertActive, {
-    hasInlineImage,
+    hasInlineImage: remainingInlineImage,
     historicalBoundary,
     imagesOmitted,
     toolOutputsOmitted,

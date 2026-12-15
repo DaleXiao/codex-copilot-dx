@@ -842,6 +842,137 @@ test("HTTP Responses -> Chat scopes learned 413 byte ceilings by provider, deplo
   assert.ok(seen[5].images < 10 && seen[5].bytes <= 6000);
 });
 
+test("HTTP Responses -> Chat scopes stateless visual timeout recovery by provider, deployment profile, and upstream model", async () => {
+  const imagePressure = createResponsesImagePressureController();
+  const seen = [];
+  let fail408OnProviderAGpt4o = true;
+  const makeClient = (sourceLabel) => ({
+    getCachedModelEndpoints: () => ["/chat/completions"],
+    responses: async () => { throw new Error("unexpected responses call"); },
+    responsesCompact: async (body) => Response.json({
+      id: "cmp_route_scoped",
+      object: "response.compaction",
+      status: "completed",
+      model: body.model,
+      output: [{ type: "compaction", encrypted_content: "compact-token" }],
+    }),
+    chatCompletions: async (body) => {
+      const images = countChatImages(body);
+      seen.push({ sourceLabel, model: body.model, images });
+      if (sourceLabel === "github-a" && body.model === "gpt-4o" && fail408OnProviderAGpt4o) {
+        fail408OnProviderAGpt4o = false;
+        return Response.json({ error: { message: "request timed out" } }, { status: 408 });
+      }
+      return Response.json({
+        id: `chatcmpl_408_${sourceLabel}_${body.model}`,
+        model: body.model,
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      });
+    },
+  });
+
+  const providerA = createGithubProvider({
+    client: makeClient("github-a"),
+    profileId: "github-profile-a",
+  });
+  const providerADeployB = createGithubProvider({
+    client: makeClient("github-b"),
+    profileId: "github-profile-b",
+  });
+  const providerCustom = {
+    ...createGithubProvider({
+      client: makeClient("api-custom"),
+      profileId: "api-profile-1",
+    }),
+    id: "api_custom",
+  };
+  let activeProvider = providerA;
+  const adapterOptions = {
+    imagePressure,
+    providerRuntime: {
+      current: () => activeProvider,
+      resolveCodex: () => activeProvider,
+    },
+    responsesPayloadOptions: {
+      optimizeImage: async (url) => url,
+    },
+  };
+  const sharedHeaders = { session_id: "timeout-route-session" };
+  const build30Screenshots = () => statelessScreenshotHistory(30, 128, { trailingTextOnly: true });
+
+  // 1. gpt-4o on providerA receives normal pressure window (16 screenshots) and returns HTTP 408.
+  const r1 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r1.status, 408);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].images, 16);
+  assert.equal(imagePressure.snapshot().active_recovery_trees, 1);
+
+  // 2. Same session_id on gpt-4o-mini must stay in normal pressure mode (16 screenshots), NOT recovery mode (8).
+  const r2 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o-mini", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].sourceLabel, "github-a");
+  assert.equal(seen[1].model, "gpt-4o-mini");
+  assert.equal(seen[1].images, 16);
+
+  // 3. Same session_id + model on a different deployment profile must stay in normal pressure mode (16 screenshots).
+  activeProvider = providerADeployB;
+  const r3 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].sourceLabel, "github-b");
+  assert.equal(seen[2].images, 16);
+
+  // 4. Same session_id + model on a different provider must stay in normal pressure mode (16 screenshots).
+  activeProvider = providerCustom;
+  const r4 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(seen.length, 4);
+  assert.equal(seen[3].sourceLabel, "api-custom");
+  assert.equal(seen[3].images, 16);
+
+  // 5. Returning to the original providerA + gpt-4o route with the same session_id applies recovery mode (8 screenshots).
+  activeProvider = providerA;
+  const r5 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r5.status, 200);
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].sourceLabel, "github-a");
+  assert.equal(seen[4].model, "gpt-4o");
+  assert.equal(seen[4].images, 8);
+
+  // 6. Compaction on the same session_id clears route-scoped recovery state so the next gpt-4o turn returns to 16.
+  const compacted = await invokeAdapter(adapterOptions, {
+    url: "/v1/responses/compact",
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", input: build30Screenshots() },
+  });
+  assert.equal(compacted.status, 200);
+  assert.equal(imagePressure.snapshot().active_recovery_trees, 0);
+
+  const r6 = await invokeAdapter(adapterOptions, {
+    headers: sharedHeaders,
+    body: { model: "gpt-4o", stream: false, input: build30Screenshots() },
+  });
+  assert.equal(r6.status, 200);
+  assert.equal(seen.length, 6);
+  assert.equal(seen[5].images, 16);
+});
+
 test("HTTP Responses -> Chat keeps multi-turn non-image 413s out of visual recovery and preserves historical text under visual ceilings", async () => {
   const imagePressure = createResponsesImagePressureController();
   const largeHistoricalText = `PRIOR_TOOL_TEXT:${"x".repeat(4500)}`;

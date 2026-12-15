@@ -303,12 +303,9 @@ async function prepareIncomingResponsesRequest(req, res, options, lifecycle, { c
     releaseRequest,
     setHistorySnapshot: lifecycle.setHistorySnapshot,
   });
-  if (!prepared.historyRootId) {
-    const sessionRoot = statelessSessionPressureRoot(req, prepared.body);
-    if (sessionRoot) setResponseHistoryPressureRoot(prepared, sessionRoot);
-  }
+  const statelessSessionRoot = !prepared.historyRootId ? statelessSessionPressureRoot(req, prepared.body) : null;
   parsed = null;
-  return { active, compactionContext, parsedModel, prepared, releaseRequest };
+  return { active, compactionContext, parsedModel, prepared, releaseRequest, statelessSessionRoot };
 }
 
 function wrapCompactionAndPrivacy(options, res, lifecycle, active, prepared, compactionContext, {
@@ -340,19 +337,29 @@ function reportResponsesFailure(res, abort, error, applyAdaptiveTimeout, label =
   sendJsonError(res, responseError, 502);
 }
 
-function chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId }) {
+function responsesRouteScope({ provider, routePlan, upstreamModel, protocol }) {
+  const resolvedProtocol = protocol || (routePlan?.protocol === "openai-chat-completions" ? "chat" : "responses");
   const providerId = typeof provider?.id === "string" && provider.id ? provider.id : "unknown";
   const deploymentProfile = (typeof routePlan?.profile === "string" && routePlan.profile)
-    || (typeof provider?.profileId === "function" && provider.profileId("chat"))
+    || (typeof provider?.profileId === "function" && provider.profileId(resolvedProtocol))
     || "";
-  const routeScope = JSON.stringify(["chat", providerId, deploymentProfile, upstreamModel || ""]);
+  return JSON.stringify([resolvedProtocol, providerId, deploymentProfile, upstreamModel || ""]);
+}
+
+function routeScopedPressureRoot({ provider, routePlan, upstreamModel, rootId, protocol }) {
+  if (!rootId) return null;
+  return `${responsesRouteScope({ provider, routePlan, upstreamModel, protocol })}\0${rootId}`;
+}
+
+function chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId }) {
+  const routeScope = responsesRouteScope({ provider, routePlan, upstreamModel, protocol: "chat" });
   return pressureRootId ? `${routeScope}\0${pressureRootId}` : `route:${routeScope}`;
 }
 
 async function handleResponsesChatRoute(res, options, ctx) {
   const {
     lifecycle: { abort, assertPrepareActive }, active: { provider, modelRegistry },
-    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn,
+    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, pressureRootBaseId,
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
@@ -388,8 +395,8 @@ async function handleResponsesChatRoute(res, options, ctx) {
     const { normalizeCarbonToolSchemas } = await import("./carbon-tool-schema.mjs");
     chatContext = { ...chatContext, body: normalizeCarbonToolSchemas(chatContext.body) };
   }
-  const pressureRootId = responseHistoryPressureRootId(prepared);
-  const payloadCeilingKey = chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId });
+  const ceilingRootId = pressureRootBaseId || responseHistoryPressureRootId(prepared);
+  const payloadCeilingKey = chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId: ceilingRootId });
   const learnedCeiling = imagePressure?.payloadCeiling?.(payloadCeilingKey) || null;
   const prepareChatAttempt = ({ adaptiveTargetBytes, skipBaseOptimization = false } = {}) => prepareResponsesChatPayload(chatContext, {
     adaptiveTargetBytes,
@@ -449,7 +456,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
           continue;
         }
         markUpstreamHeaders(upstream.status);
-        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes, rootId: pressureRootId });
+        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes, rootId: ceilingRootId });
         return { upstream, errorText: rejectedErrorText, chatReq };
       }
       markUpstreamHeaders(upstream.status);
@@ -458,10 +465,10 @@ async function handleResponsesChatRoute(res, options, ctx) {
           rejectedBytes: lastRejectedBytes,
           succeededBytes: payload.bodyBytes,
           imagesOmitted: totalRecoveredImagesOmitted,
-          rootId: pressureRootId,
+          rootId: ceilingRootId,
         });
       } else if (upstream.status === 413 && payload.hasInlineImage) {
-        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes, rootId: pressureRootId });
+        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes, rootId: ceilingRootId });
       }
       return { upstream, errorText: undefined, chatReq };
     }
@@ -582,8 +589,10 @@ export function createResponsesHandler(options) {
     const { abort, assertPrepareActive, releaseHistorySnapshot } = lifecycle;
     let releaseRequest = () => {};
     let prepared = null;
+    let statelessSessionRoot = null;
     let imagePressureResult = null;
     let upstreamPayloadReleased = false;
+    const pressureRootBaseId = () => statelessSessionRoot || prepared?.historyRootId || null;
     const startUpstreamTimeout = () => {
       assertPrepareActive();
       const streaming = prepared?.body?.stream === true;
@@ -615,11 +624,17 @@ export function createResponsesHandler(options) {
     };
     const applyAdaptiveTimeout = (error) => {
       if (error.sourceQueue || !VISUAL_TIMEOUT_REASONS.has(abort.reason)) return error;
-      const activated = imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), { eligible: imagePressureResult?.pressureEligible === true });
+      const activated = imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), {
+        eligible: imagePressureResult?.pressureEligible === true,
+        rootId: pressureRootBaseId(),
+      });
       return activated ? formatVisualTimeoutError(error, "Responses") : error;
     };
     const markAdaptiveHttpTimeout = (statusCode) => statusCode === 408
-      && (imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), { eligible: imagePressureResult?.pressureEligible === true }) || false);
+      && (imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), {
+        eligible: imagePressureResult?.pressureEligible === true,
+        rootId: pressureRootBaseId(),
+      }) || false);
     const releaseUpstreamPayload = (finalContext) => {
       if (upstreamPayloadReleased) return;
       upstreamPayloadReleased = true;
@@ -634,10 +649,8 @@ export function createResponsesHandler(options) {
       const { active, compactionContext } = incoming;
       const { provider, modelRegistry, getCachedModelEndpointsFn, openAIModelEnv } = active;
       prepared = incoming.prepared;
+      statelessSessionRoot = incoming.statelessSessionRoot;
       assertPrepareActive();
-      imagePressureResult = imagePressure?.apply?.(prepared, { assertActive: assertPrepareActive }) || null;
-      assertPrepareActive();
-      logVisualHistoryAdaptation("responses", imagePressureResult?.mode, imagePressureResult);
       prepared.surface = "responses";
       const streaming = prepared.body.stream === true;
       const { requestedModel, upstreamModel, forceResponses, upstreamLog } = selectNormalizedModel(prepared, active, prepared.body.model || "unknown");
@@ -650,6 +663,14 @@ export function createResponsesHandler(options) {
         requestedModel, upstreamModel, forceResponses: forceResponses || inlineCompacting,
         surface: "responses", getCachedModelEndpoints: getCachedModelEndpointsFn,
       });
+      if (!prepared.historyRootId && statelessSessionRoot) {
+        setResponseHistoryPressureRoot(prepared, routeScopedPressureRoot({
+          provider, routePlan, upstreamModel, rootId: statelessSessionRoot,
+        }));
+      }
+      imagePressureResult = imagePressure?.apply?.(prepared, { assertActive: assertPrepareActive }) || null;
+      assertPrepareActive();
+      logVisualHistoryAdaptation("responses", imagePressureResult?.mode, imagePressureResult);
       const selected = applySelectedRoute(prepared, routePlan, {
         req, env: openAIModelEnv, signal: abort.signal,
         assertActive: assertPrepareActive, reserveHistory: releaseRequest.reserveResponseHistory,
@@ -690,6 +711,7 @@ export function createResponsesHandler(options) {
       } else if (routePlan.protocol === "openai-chat-completions") {
         await handleResponsesChatRoute(res, options, {
           lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn,
+          pressureRootBaseId: pressureRootBaseId(),
           startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
         });
       } else {
@@ -714,10 +736,13 @@ export function createResponsesCompactHandler(options) {
     const { abort, assertPrepareActive, releaseHistorySnapshot } = lifecycle;
     let releaseRequest = () => {};
     let prepared = null;
+    let statelessSessionRoot = null;
     let upstreamPayloadReleased = false;
+    const pressureRootBaseId = () => statelessSessionRoot || prepared?.historyRootId || null;
     const startUpstreamTimeout = () => { assertPrepareActive(); lifecycle.setDeadline(upstreamTimeoutMs, "upstream_timeout"); };
     const markCompactTimeout = () => imagePressure?.markTimeout?.(responseHistoryPressureRootId(prepared), {
       eligible: imagePressure?.isEligible?.(prepared) === true,
+      rootId: pressureRootBaseId(),
     }) || false;
     const applyAdaptiveTimeout = (error) => COMPACT_TIMEOUT_REASONS.has(abort.reason) && markCompactTimeout()
       ? formatVisualTimeoutError(error, "Responses compact") : error;
@@ -732,17 +757,24 @@ export function createResponsesCompactHandler(options) {
       const { active, compactionContext, parsedModel } = incoming;
       const { provider, modelRegistry, openAIModelEnv } = active;
       prepared = incoming.prepared;
-      logVisualHistoryAdaptation("responses compact", "recovery", imagePressure?.applyRecovery?.(prepared, { assertActive: assertPrepareActive }) || null);
-      prepared = measureRequestStage("history", () => prepareResponsesCompactionRequest(prepared));
-      assertPrepareActive();
+      statelessSessionRoot = incoming.statelessSessionRoot;
       prepared.surface = "responses_compact";
       const { requestedModel, upstreamModel, forceResponses, upstreamLog } = selectNormalizedModel(prepared, active, parsedModel);
       markRequestObservation({ context_window_tokens: modelContextWindowTokens(modelRegistry?.models, upstreamModel) });
       console.log(status("info", `responses compact model=${requestedModel}${upstreamLog} stream=false`));
       markResponseModel(upstreamModel, { requestedModel, configuredModel: provider.configuredModels === true });
-      const selected = applySelectedRoute(prepared, provider.route(prepared.body, {
+      const routePlan = provider.route(prepared.body, {
         requestedModel, upstreamModel, forceResponses, surface: "responses-compact",
-      }), { req, env: openAIModelEnv, signal: abort.signal, assertActive: assertPrepareActive, reserveHistory: releaseRequest.reserveResponseHistory });
+      });
+      if (!prepared.historyRootId && statelessSessionRoot) {
+        setResponseHistoryPressureRoot(prepared, routeScopedPressureRoot({
+          provider, routePlan, upstreamModel, rootId: statelessSessionRoot,
+        }));
+      }
+      logVisualHistoryAdaptation("responses compact", "recovery", imagePressure?.applyRecovery?.(prepared, { assertActive: assertPrepareActive }) || null);
+      prepared = measureRequestStage("history", () => prepareResponsesCompactionRequest(prepared));
+      assertPrepareActive();
+      const selected = applySelectedRoute(prepared, routePlan, { req, env: openAIModelEnv, signal: abort.signal, assertActive: assertPrepareActive, reserveHistory: releaseRequest.reserveResponseHistory });
       prepared = selected instanceof Promise ? await selected : selected;
       releaseHistorySnapshot();
       const modelImageLimit = modelMaxPromptImages(modelRegistry?.models, upstreamModel);
@@ -762,7 +794,7 @@ export function createResponsesCompactHandler(options) {
         onUpstreamStart: startUpstreamTimeout, releaseRequest: releaseUpstreamPayload,
         ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),
       });
-      if (result?.compacted) imagePressure?.clear?.(responseHistoryPressureRootId(prepared));
+      if (result?.compacted) imagePressure?.clear?.(pressureRootBaseId() || responseHistoryPressureRootId(prepared));
       else if (result?.upstreamStatus === 408) markCompactTimeout();
     } catch (error) {
       reportResponsesFailure(res, abort, error, applyAdaptiveTimeout, "Responses compact");

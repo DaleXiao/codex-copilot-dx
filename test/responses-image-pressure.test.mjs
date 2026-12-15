@@ -272,8 +272,26 @@ test("image pressure controller tracks bounded expiring learned 413 payload ceil
     rootId: "session:other",
   });
   assert.equal(scoped.snapshot().active_payload_ceilings, 3);
+  assert.equal(scoped.markTimeout('["chat","github","codex","gpt-4o"]\0session:shared', {
+    eligible: true,
+    rootId: "session:shared",
+  }), true);
+  assert.equal(scoped.markTimeout('["responses","github","codex","gpt-4o"]\0session:shared', {
+    eligible: true,
+    rootId: "session:shared",
+  }), true);
+  assert.equal(scoped.markTimeout('["chat","github","codex","gpt-4o"]\0session:other', {
+    eligible: true,
+    rootId: "session:other",
+  }), true);
+  assert.equal(scoped.snapshot().active_recovery_trees, 3);
   assert.equal(scoped.clear("session:shared"), true);
   assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:shared'), null);
   assert.equal(scoped.payloadCeiling('["chat","api_custom","api:v1","gpt-4o"]\0session:shared'), null);
   assert.equal(scoped.payloadCeiling('["chat","github","codex","gpt-4o"]\0session:other'), 2_200_000);
+  assert.equal(scoped.snapshot().active_recovery_trees, 1);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:shared'), false);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:other'), false);
+  assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:other'), true);
+  assert.equal(scoped.snapshot().active_recovery_trees, 0);
 });

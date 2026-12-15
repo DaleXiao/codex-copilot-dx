@@ -230,32 +230,43 @@ export function createResponsesImagePressureController({
       counters.adaptedRequests += 1;
       if (imagesOmitted > 0) counters.imagesOmitted += imagesOmitted;
     },
-    markTimeout(rootId, { eligible = false } = {}) {
-      if (!rootId || !eligible) return false;
+    markTimeout(key, { eligible = false, rootId = null } = {}) {
+      if (!key || !eligible) return false;
       prune();
-      const existing = recovery.get(rootId);
-      recovery.delete(rootId);
-      recovery.set(rootId, { expiresAt: now() + recoveryTtlMs, successes: 0 });
+      const existing = recovery.get(key);
+      const normalizedRootId = typeof rootId === "string" && rootId ? rootId : (existing?.rootId || null);
+      recovery.delete(key);
+      recovery.set(key, {
+        expiresAt: now() + recoveryTtlMs,
+        successes: 0,
+        ...(normalizedRootId ? { rootId: normalizedRootId } : {}),
+      });
       counters.timeoutsRecorded += 1;
       if (!existing) counters.recoveryActivations += 1;
       prune();
       return true;
     },
-    markSuccess(rootId) {
-      if (!rootId) return false;
+    markSuccess(key) {
+      if (!key) return false;
       prune();
-      const state = recovery.get(rootId);
+      const state = recovery.get(key);
       if (!state) return false;
       state.successes += 1;
       if (state.successes >= successesToClear) {
-        recovery.delete(rootId);
+        recovery.delete(key);
         return true;
       }
       return false;
     },
     clear(rootId) {
       if (!rootId) return false;
-      const clearedRecovery = recovery.delete(rootId);
+      let clearedRecovery = recovery.delete(rootId);
+      for (const [key, state] of recovery) {
+        if (state.rootId === rootId) {
+          recovery.delete(key);
+          clearedRecovery = true;
+        }
+      }
       let clearedCeiling = payloadCeilings.delete(rootId);
       for (const [key, state] of payloadCeilings) {
         if (state.rootId === rootId) {

@@ -126,9 +126,9 @@ export function applyResponseHistoryRoutePlan(reqContext, routePlan) {
   const sanitized = sanitizeEncryptedReasoningRequest(next, { historicalOnly: true });
   if (!sanitized) return next;
   sanitized.routePlan = routePlan;
-  const historyRootId = next.historyRootId;
+  const pressureRootId = responseHistoryPressureRootId(next);
   const rebased = finalizeEncryptedHistoryRebase(sanitized);
-  if (historyRootId) rebased[HISTORY_PRESSURE_ROOT] = historyRootId;
+  if (pressureRootId) rebased[HISTORY_PRESSURE_ROOT] = pressureRootId;
   return rebased;
 }
 

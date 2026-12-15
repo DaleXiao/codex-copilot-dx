@@ -346,8 +346,9 @@ async function handleTurnFailure(runtime, turn, error) {
     error.message += ". CCDX recovery " + recoveryCode + ": run ccdx app antigravity recover --id " + recoveryCode + ", then send a new message in the original conversation.";
   }
   if (res.headersSent && !res.writableEnded && !res.destroyed) {
-    // The standalone App can treat a normally ended HTTP 200 response
-    // as success even when its last SSE event reports a failure.
+    // Antigravity (both standalone gateway and Google launch mode) can treat a
+    // normally ended HTTP 200 SSE response as success even when its last event
+    // reports an error, committing partial replies or truncated compactions.
     if (state.interruptedGatewayStream && state.outcome === "failed") turn.failedStreamResponse = handoff?.recipient ?? physicalResponse;
     else res.end("data: " + JSON.stringify({ error: { code: error.statusCode || 502, message: error.message } }) + "\n\n");
   } else {

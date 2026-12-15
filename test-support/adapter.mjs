@@ -38,6 +38,12 @@ export async function invokeAdapterRequest(options, req, sharedHandler) {
     finish();
     return res;
   };
+  res.destroy = () => {
+    res.destroyed = true;
+    res.emit("close");
+    finish();
+    return res;
+  };
 
   const handler = sharedHandler || createAdapterHandler(options);
   try {
@@ -47,6 +53,7 @@ export async function invokeAdapterRequest(options, req, sharedHandler) {
       status: res.statusCode,
       headers: res.headers,
       text: Buffer.concat(chunks).toString("utf8"),
+      destroyed: res.destroyed,
     };
   } finally {
     if (!sharedHandler) handler.cleanup?.();

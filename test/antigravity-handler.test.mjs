@@ -1857,13 +1857,13 @@ test("large tool integers survive the incoming request and outgoing function cal
   const raw=JSON.stringify(value).replace('"n":1','"n":9007199254740993');const result=await invoke(f.handler,value,{raw}).done;
   assert.equal(result.status,200);assert.match(seen.messages.find(x=>x.tool_calls).tool_calls[0].function.arguments,/9007199254740993/);assert.match(result.text,/9007199254740993/);
 });
-test("a truncated upstream stream reports an error without a successful finish",async()=>{
+test("a truncated upstream stream after partial output destroys the response instead of ending 200 cleanly",async()=>{
   const f=fixture({client:{chatCompletions:async()=>new Response('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')}}),result=await invoke(f.handler,body()).done;
   assert.equal(result.status,200);assert.match(result.text,/partial/);
-  assert.match(result.text,/ended before completion\. Missing finish_reason and \[DONE\]/);
-  assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+  assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);
+  assert.doesNotMatch(result.text,/"finishReason":"STOP"|"error"/);
 });
-test("a malformed Copilot event after output fails the same stream without replay", async()=>{
+test("a malformed Copilot event after output fails the same stream on the wire without replay", async()=>{
   let calls=0;
   const perf=createStreamPerformanceMetrics({routeNames:["antigravity"]}),tracker=perf.begin("antigravity");
   const f=fixture({client:{chatCompletions:async()=>{
@@ -1872,7 +1872,8 @@ test("a malformed Copilot event after output fails the same stream without repla
   const result=await runWithRequestContext({streamPerformance:tracker},()=>invoke(f.handler,body()).done);
   tracker.finish({statusCode:result.status});
   assert.equal(result.status,200);assert.equal(calls,1);
-  assert.match(result.text,/partial/);assert.match(result.text,/"error"/);assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+  assert.match(result.text,/partial/);assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);
+  assert.doesNotMatch(result.text,/"finishReason":"STOP"|"error"/);
   assert.equal(perf.snapshot().recent_requests.at(-1).outcome,"failed");
 });
 test("privacy sessions restore split text tokens and release on completion",async()=>{
@@ -3806,4 +3807,320 @@ test("Copilot Antigravity keeps X-Interaction-Id stable within a user turn and c
   assert.equal((await invoke(ca.handler, caCompact).done).status, 200);
   assert.match(caCaptured[0], uuidV4);
   assert.equal(caCaptured[1], caCaptured[0], "bound Code Assist summarization reuses agent turn X-Interaction-Id");
+});
+
+test("Google-mode compaction destroys the SSE stream on mid-stream or zero-output upstream reset instead of ending 200 cleanly", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-google-compact-reset-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let mode = "tool";
+  const sent = [];
+  const f = fixture({
+    continuationStore: store,
+    continuationOwner: () => "owner",
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => alias,
+    resolveCompactionSource: () => ({ source: "github", model: alias }),
+    client: {
+      async chatCompletions(value, options) {
+        await options.onUpstreamStart();
+        sent.push(value);
+        if (mode === "tool") {
+          return new Response(
+            "data: " + JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [{ index: 0, id: "call_compact_1", type: "function", function: { name: "read_file", arguments: "{\"path\":\"a.txt\"}" } }],
+                },
+                finish_reason: "tool_calls",
+              }],
+            }) + "\n\ndata: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (mode === "partial_reset" || mode === "zero_reset") {
+          let emitted = mode === "zero_reset";
+          const stream = new ReadableStream({
+            pull(controller) {
+              if (!emitted) {
+                emitted = true;
+                controller.enqueue(Buffer.from("data: " + JSON.stringify({
+                  choices: [{ delta: { content: "truncated compaction summary" } }],
+                }) + "\n\n"));
+                return;
+              }
+              controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+            },
+          });
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+        }
+        return sse(mode === "compact_ok" ? "complete compaction summary" : "continued after compaction");
+      },
+    },
+  });
+  const tools = [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }];
+  const baseContents = [{ role: "user", parts: [{ text: "inspect a.txt" }] }];
+  const turn1 = await invoke(f.handler, {
+    model: alias,
+    requestType: "agent",
+    request: { labels: { root_cascade_id: "google-compact-reset" }, contents: baseContents, tools },
+  }).done;
+  assert.equal(turn1.status, 200, turn1.text);
+  const issued = turn1.text.split("\n").filter(line => line.startsWith("data: "))
+    .flatMap(line => JSON.parse(line.slice(6)).response?.candidates?.[0]?.content?.parts || [])
+    .find(part => part.functionCall)?.functionCall;
+  assert.ok(issued?.id);
+
+  const compactReq = {
+    model: alias,
+    requestType: "checkpoint",
+    request: {
+      labels: { root_cascade_id: "google-compact-reset" },
+      contents: [
+        ...baseContents,
+        { role: "model", parts: [{ functionCall: issued }] },
+        { role: "user", parts: [{ functionResponse: { id: issued.id, name: issued.name, response: { output: "file-data" } } }] },
+        { role: "user", parts: [{ text: "Summarize the conversation." }] },
+      ],
+    },
+  };
+
+  mode = "partial_reset";
+  const cutPartial = await invoke(f.handler, compactReq).done;
+  assert.equal(cutPartial.status, 200);
+  assert.match(cutPartial.text, /truncated compaction summary/);
+  assert.equal(cutPartial.res.destroyed, true);
+  assert.equal(cutPartial.res.writableEnded, false);
+  assert.doesNotMatch(cutPartial.text, /"finishReason"|"error"|<!--ccdx-pending:/);
+
+  mode = "zero_reset";
+  const cutZero = await invoke(f.handler, compactReq).done;
+  assert.equal(cutZero.status, 200);
+  assert.equal(cutZero.res.destroyed, true);
+  assert.equal(cutZero.res.writableEnded, false);
+  assert.doesNotMatch(cutZero.text, /"finishReason"|"error"|<!--ccdx-pending:/);
+
+  mode = "compact_ok";
+  const completedCompact = await invoke(f.handler, compactReq).done;
+  assert.equal(completedCompact.status, 200, completedCompact.text);
+  assert.equal(completedCompact.res.destroyed, false);
+  assert.equal(completedCompact.res.writableEnded, true);
+  const markerMatch = completedCompact.text.match(/<!--ccdx-pending:[a-f0-9]+-->/);
+  assert.ok(markerMatch, completedCompact.text);
+
+  mode = "continue";
+  const resumed = await invoke(f.handler, {
+    model: alias,
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: "google-compact-reset" },
+      contents: [{ role: "user", parts: [{ text: "complete compaction summary\n" + markerMatch[0] }] }],
+      tools,
+    },
+  }).done;
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /continued after compaction/);
+  assert.equal(sent.at(-1).messages.some(message => message.role === "tool" && message.content.includes("file-data")), true);
+});
+
+test("native Google SSE destroys the stream after partial output on error frame, missing terminal result, truncated tail, or socket reset", async () => {
+  const partialFrame = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"content":{"parts":[{"text":"partial native text"}]}}]}}\n\n';
+  const errorFrame = 'data: {"error":{"code":503,"message":"fixture failure"}}\n\n';
+  const finishFrame = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2},"candidates":[{"finishReason":"STOP"}]}}\n\n';
+  const cases = [
+    {
+      name: "socket_reset",
+      stream: () => {
+        let emitted = false;
+        return new ReadableStream({
+          pull(controller) {
+            if (!emitted) {
+              emitted = true;
+              controller.enqueue(Buffer.from(partialFrame));
+              return;
+            }
+            controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+          },
+        });
+      },
+      expectedOrigin: "transport",
+    },
+    {
+      name: "error_frame_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.enqueue(Buffer.from(errorFrame));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+    {
+      name: "missing_terminal_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+    {
+      name: "truncated_tail_eof",
+      stream: () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(partialFrame));
+          controller.enqueue(Buffer.from('data: {"response":{"candidates":[{"content":{"parts":[{"text":"cut'));
+          controller.close();
+        },
+      }),
+      expectedOrigin: "upstream_event",
+    },
+  ];
+
+  for (const scenario of cases) {
+    let confirmed = 0;
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const tracker = metrics.begin("antigravity", { requestId: `native-${scenario.name}`, application: "gemini_app" });
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(scenario.stream(), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: `native-${scenario.name}`, streamPerformance: tracker },
+      () => invoke(f.handler, body("gemini-native")).done,
+    );
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, scenario.name);
+    assert.match(result.text, /partial native text/, scenario.name);
+    assert.equal(result.res.destroyed, true, scenario.name);
+    assert.equal(result.res.writableEnded, false, scenario.name);
+    assert.equal(confirmed, 0, scenario.name);
+    assert.equal(f.handler.snapshot().failed, 1, scenario.name);
+    assert.equal(f.records.length, 1, scenario.name);
+    assert.equal(f.records[0].outcome, "failed", scenario.name);
+    assert.equal(f.records[0].partial, true, scenario.name);
+    const row = metrics.snapshot().recent_requests[0];
+    assert.equal(row.outcome, "failed", scenario.name);
+    assert.equal(row.origin, scenario.expectedOrigin, scenario.name);
+  }
+
+  let confirmedOk = 0;
+  const okFixture = fixture({
+    prepareConversationBinding: () => () => { confirmedOk++; },
+    fetchGoogle: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(partialFrame));
+        controller.enqueue(Buffer.from(finishFrame));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const completed = await invoke(okFixture.handler, body("gemini-native")).done;
+  assert.equal(completed.status, 200);
+  assert.equal(completed.res.destroyed, false);
+  assert.equal(completed.res.writableEnded, true);
+  assert.equal(confirmedOk, 1);
+  assert.equal(okFixture.handler.snapshot().failed, 0);
+  assert.equal(okFixture.records[0].outcome, "completed");
+});
+
+test("native Google SSE requires a terminal result for every requested candidate", async () => {
+  const twoCandidateBody = () => {
+    const payload = body("gemini-native");
+    payload.request.generationConfig = { candidateCount: 2 };
+    return payload;
+  };
+  const cand0Stop = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"index":0,"content":{"parts":[{"text":"candidate zero"}]},"finishReason":"STOP"}]}}\n\n';
+  const cand0MaxTokens = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"index":0,"content":{"parts":[{"text":"candidate zero"}]},"finishReason":"MAX_TOKENS"}]}}\n\n';
+  const cand1Partial = 'data: {"response":{"candidates":[{"index":1,"content":{"parts":[{"text":"candidate one partial"}]}}]}}\n\n';
+  const cand1Stop = 'data: {"response":{"candidates":[{"index":1,"content":{"parts":[{"text":"candidate one done"}]},"finishReason":"STOP"}]}}\n\n';
+  const usageTrailer = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3}}}\n\n';
+
+  const incompleteCases = [
+    { name: "second_candidate_partial_without_finish", frames: [cand0Stop, cand1Partial] },
+    { name: "second_candidate_missing_before_eof", frames: [cand0Stop] },
+  ];
+  for (const scenario of incompleteCases) {
+    let confirmed = 0;
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const tracker = metrics.begin("antigravity", { requestId: `native-mc-${scenario.name}`, application: "gemini_app" });
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (const frame of scenario.frames) controller.enqueue(Buffer.from(frame));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: `native-mc-${scenario.name}`, streamPerformance: tracker },
+      () => invoke(f.handler, twoCandidateBody()).done,
+    );
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, scenario.name);
+    assert.equal(result.res.destroyed, true, scenario.name);
+    assert.equal(result.res.writableEnded, false, scenario.name);
+    assert.equal(confirmed, 0, scenario.name);
+    assert.equal(f.handler.snapshot().failed, 1, scenario.name);
+    assert.equal(f.records[0].outcome, "failed", scenario.name);
+    const row = metrics.snapshot().recent_requests[0];
+    assert.equal(row.outcome, "failed", scenario.name);
+    assert.equal(row.origin, "upstream_event", scenario.name);
+  }
+
+  for (const [name, frames, expectedOutcome, expectedConfirmed] of [
+    ["all_stop_with_usage_trailer", [cand0Stop, cand1Partial, cand1Stop, usageTrailer], "completed", 1],
+    ["mixed_max_tokens_and_stop", [cand0MaxTokens, cand1Stop], "incomplete", 0],
+  ]) {
+    let confirmed = 0;
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (const frame of frames) controller.enqueue(Buffer.from(frame));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await invoke(f.handler, twoCandidateBody()).done;
+    assert.equal(result.status, 200, name);
+    assert.equal(result.res.destroyed, false, name);
+    assert.equal(result.res.writableEnded, true, name);
+    assert.equal(confirmed, expectedConfirmed, name);
+    assert.equal(f.handler.snapshot().failed, 0, name);
+    assert.equal(f.records[0].outcome, expectedOutcome, name);
+  }
+
+  let customConfirmed = 0;
+  const customSource = {
+    source: "api_fixture",
+    model: "fixture-native",
+    transport: {
+      profileId: () => "native-owner",
+      client: {
+        async gemini(_body, options) {
+          options.onUpstreamStart();
+          return nativeEventStream(
+            geminiFrame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "c0" }] }, finishReason: "STOP" }] })
+            + geminiFrame({ candidates: [{ index: 1, content: { role: "model", parts: [{ text: "c1 partial" }] } }] }),
+          );
+        },
+      },
+    },
+  };
+  const customFixture = fixture({
+    resolveNativeModel: () => customSource,
+    prepareConversationBinding: () => () => { customConfirmed++; },
+  });
+  const customPayload = body("ccdx-gemini-api_fixture-native");
+  customPayload.request.generationConfig = { candidateCount: 2 };
+  const customResult = await invoke(customFixture.handler, customPayload).done;
+  assert.equal(customResult.status, 200);
+  assert.equal(customResult.res.destroyed, true);
+  assert.equal(customResult.res.writableEnded, false);
+  assert.equal(customConfirmed, 0);
 });

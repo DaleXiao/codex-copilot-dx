@@ -161,7 +161,7 @@ export async function deliverCopilotStreamReply(runtime, turn, reply) {
     return restorer;
   };
   const headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };
-  state.interruptedGatewayStream = Boolean(gateway);
+  state.interruptedGatewayStream = Boolean(gateway || compacting);
   res.writeHead(200, headers);
   if (reconnectKey) handoff.saveHeaders(200, headers);
   res.flushHeaders();
@@ -189,6 +189,7 @@ export async function deliverCopilotStreamReply(runtime, turn, reply) {
     }
     state.keepalive.activity();
     const written = await writeOrDrain(res, wire, { signal: abort.signal });
+    if (written && carriesGeminiState(candidate)) state.interruptedGatewayStream = true;
     if (written && candidate?.finishReason) state.deliveredStreamOutput = true;
     if (written && !deliveredContent && candidate?.content?.parts?.some(part => part.functionCall || !part.thought && part.text)) {
       deliveredContent = true;

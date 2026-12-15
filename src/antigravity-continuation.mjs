@@ -23,6 +23,7 @@ import {
   turnChanged,
   undeliveredReply,
   unresolved,
+  unresolvedUnmatched,
   withPriorRequest,
 } from "./antigravity-continuation-errors.mjs";
 import {
@@ -630,7 +631,9 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
               submitted.push({ id: result.id, digest: resultDigest });
             }
           }
-          if (!recovering && ![...waitingIds].every(call => results.has(call))) throw withPriorRequest(unresolved(latest?.id), latest);
+          if (!recovering && ![...waitingIds].every(call => results.has(call))) {
+            throw withPriorRequest(boundary !== undefined ? unresolved(latest?.id) : unresolvedUnmatched(), latest);
+          }
           // A verified, previously submitted result identifies a concrete
           // occurrence even when the App replaces the history before it.
           const suffix = hasNewUserInput && receiptBoundary !== undefined

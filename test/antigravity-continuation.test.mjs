@@ -613,7 +613,20 @@ test("a compacted conversation can keep verified progress without replaying pend
     });
 
     const missing = prepare([summary, followup]);
-    assert.throws(() => missing.begin(convert(missing)), { code: "ccdx_antigravity_continuation_outcome_unknown" });
+    assert.throws(() => missing.begin(convert(missing)), error => {
+      assert.equal(error.code, "ccdx_antigravity_continuation_outcome_unknown");
+      assert.equal(error.noRetry, true);
+      assert.doesNotMatch(error.message, /ccdx app antigravity recover/);
+      assert.match(error.message, /Start a new Antigravity conversation/);
+      return true;
+    });
+    const intactMissing = engine.prepare(scope, owner, { contents: [...prefix, followup] }, [], false);
+    assert.throws(() => intactMissing.begin(convert(intactMissing)), error => {
+      assert.equal(error.code, "ccdx_antigravity_continuation_outcome_unknown");
+      assert.equal(error.noRetry, true);
+      assert.match(error.message, new RegExp("ccdx app antigravity recover --id " + first.id.slice(0, 8)));
+      return true;
+    });
     const compacted = [summary, ...(legacy ? [] : prefix.slice(-3)), group, receipt, followup];
     const resumed = prepare(compacted);
     assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");

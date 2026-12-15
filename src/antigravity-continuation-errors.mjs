@@ -35,6 +35,10 @@ export const unresolved = id => needsUserAction(id
   ? "CCDX has an unfinished turn. Run " + recoveryCommand(id) + ", then send a new message in the original Antigravity conversation."
   : "CCDX has an unfinished turn. Send a new message in the original Antigravity conversation.");
 
+export const unresolvedUnmatched = () => needsUserAction(
+  "CCDX has an unfinished turn and could not match the confirmed history of this conversation. Start a new Antigravity conversation to continue.",
+);
+
 export const newMessageRequired = () => needsUserAction(
   "The previous reply was interrupted. Send a new message in the original Antigravity conversation to continue from confirmed progress.",
 );

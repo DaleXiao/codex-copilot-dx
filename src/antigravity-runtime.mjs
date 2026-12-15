@@ -357,9 +357,9 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(wire.method!=="countTokens")res.once("finish",()=>{if(res.statusCode>=200&&res.statusCode<300)listener.observe?.("inference");});
     return handler(req,res,{...wire,launch:listener});
   }
-  function recoveryOwners(saved, sourceEnabled, legacyOnly=false){
+  function recoveryOwners(saved, sourceEnabled, includeNative=true){
     const copilot=saved.enabled&&sourceEnabled?continuationIdentity():null;
-    const native=!legacyOnly&&saved.native_source&&profileFor(saved.native_source);
+    const native=includeNative&&saved.native_source&&profileFor(saved.native_source);
     return [...new Set([copilot?.owner,copilot?.previousOwner,native].filter(Boolean))];
   }
   function snapshot(){
@@ -384,8 +384,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
     let recoveries=[],continuationUnavailable=false;
     if(gatewayActive||config.enabled&&sourceEnabled)try{
-      const legacyOnly=!gatewayActive;
-      recoveries=recoveryOwners(config,sourceEnabled,legacyOnly).flatMap(owner=>handler.continuation.recoveryRows(owner,{legacyOnly}))
+      recoveries=recoveryOwners(config,sourceEnabled,gatewayActive).flatMap(owner=>handler.continuation.recoveryRows(owner))
         .sort((a,b)=>b.at-a.at).slice(0,20);
     }catch{continuationUnavailable=true;}
     const gatewaySources=[...(config.enabled&&sourceEnabled?["GitHub Copilot"]:[]),...(selectedNative?[selectedNative.name]:[])];
@@ -418,11 +417,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(input.recovery_id!==undefined&&operation!=="recover")throw httpError("Recovery requires the recover operation",400);
     if(operation==="recover"){
       if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Provide one full recovery ID and confirm recovery",400);
-      const legacyOnly=gateway?.active()!==true;
-      const owners=recoveryOwners(settings(),access().providers.github,legacyOnly);
+      const owners=recoveryOwners(settings(),access().providers.github,gateway?.active()===true);
       if(!owners.length)throw httpError("Antigravity recovery is unavailable",409);
       for(const [index,owner] of owners.entries()){
-        try{handler.continuation.arm(owner,input.recovery_id,{legacyOnly});break;}
+        try{handler.continuation.arm(owner,input.recovery_id);break;}
         catch(error){if(error.code!=="ccdx_antigravity_continuation_recovery_expired"||index===owners.length-1)throw error;}
       }
       lastOperation={action:operation,status:"recovery_ready",at:new Date().toISOString()};

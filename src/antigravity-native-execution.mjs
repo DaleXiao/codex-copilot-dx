@@ -168,6 +168,7 @@ export async function executeGooglePassthrough(runtime, turn) {
     }
     return result;
   };
+  const rawCandidateCount = antigravityProtocolNumber(turn.body?.request?.generationConfig?.candidateCount);
   state.phase = "upstream";
   const upstream = compacting && compaction
     ? await compaction.run({
@@ -193,7 +194,16 @@ export async function executeGooglePassthrough(runtime, turn) {
   }
   const nativeStreaming = /text\/event-stream/i.test(upstream.headers.get("content-type") || "");
   if (generation) state.usageMode = nativeStreaming ? "sse" : "json";
+  const expectedCandidateCount = nativeStreaming && Number.isSafeInteger(rawCandidateCount) && rawCandidateCount > 1
+    ? rawCandidateCount
+    : 0;
   let nativeHasToolCalls = false;
+  let nativeEmittedState = false;
+  let nativeTerminalObserved = false;
+  let nativePromptBlocked = false;
+  let nativeErrorMessage = null;
+  const seenCandidates = new Set();
+  const finishedCandidates = new Map();
   const observer = generation && upstream.ok
     ? createGoogleResponseObserver({
       streaming: nativeStreaming,
@@ -203,30 +213,58 @@ export async function executeGooglePassthrough(runtime, turn) {
         const event = googleUsageEvent(value);
         if (event) captureUsage(event);
         const candidates = response?.candidates || [];
+        if (candidates.some(carriesGeminiState)) nativeEmittedState = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall))) nativeHasToolCalls = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall || !part.thought && typeof part.text === "string" && part.text))) {
           markFirstOutput("delta");
         }
         if (response?.error) {
           state.outcome = "failed";
+          nativeErrorMessage = typeof response.error?.message === "string" && response.error.message
+            ? response.error.message
+            : "Upstream Gemini stream failed";
           markResponseErrorOrigin("upstream_event");
           sourceResponseFailed(upstream);
         } else if (state.outcome !== "failed" && geminiPromptBlocked(response)) {
           sourceResponseAccepted(upstream);
+          nativePromptBlocked = true;
+          nativeTerminalObserved = true;
           state.finish = "content_filter";
           state.outcome = "incomplete";
-        } else if (state.outcome !== "failed" && candidates.some(candidate => candidate.finishReason)) {
-          sourceResponseAccepted(upstream);
-          state.finish = geminiFinish(candidates);
-          state.outcome = candidates.every(candidate => candidate.finishReason === "STOP") ? "completed" : "incomplete";
+        } else if (state.outcome !== "failed" && !nativePromptBlocked && candidates.length > 0) {
+          for (let position = 0; position < candidates.length; position++) {
+            const candidate = candidates[position];
+            const index = candidate?.index ?? position;
+            if (!Number.isSafeInteger(index) || index < 0) continue;
+            if (carriesGeminiState(candidate)) seenCandidates.add(index);
+            if (candidate?.finishReason) finishedCandidates.set(index, candidate.finishReason);
+          }
+          const expectedTerminalsReached = expectedCandidateCount > 1
+            ? [...finishedCandidates.keys()].filter(index => index < expectedCandidateCount).length === expectedCandidateCount
+            : finishedCandidates.size > 0;
+          const allSeenFinished = [...seenCandidates].every(index => finishedCandidates.has(index));
+          if (expectedTerminalsReached && allSeenFinished) {
+            sourceResponseAccepted(upstream);
+            nativeTerminalObserved = true;
+            const reasons = [...finishedCandidates.values()];
+            state.finish = reasons.find(reason => reason !== "STOP") || "STOP";
+            state.outcome = state.finish === "STOP" ? "completed" : "incomplete";
+          } else {
+            nativeTerminalObserved = false;
+            state.finish = null;
+            state.outcome = null;
+          }
         }
       },
     })
     : null;
   res.writeHead(upstream.status, safeUpstreamResponseHeaders(upstream.headers));
-  let observedEof = false, unavailable = false;
+  if (nativeStreaming && generation && upstream.ok && compacting) state.interruptedGatewayStream = true;
+  let observedEof = false, unavailable = false, observationOverflow = false;
   const finishObservation = () => {
-    unavailable = observer?.finish().unavailable === true;
+    const result = observer?.finish();
+    unavailable = result?.unavailable === true;
+    observationOverflow = result?.overflow === true;
     if (unavailable && !state.usageEvent) markRequestObservation({ usage_state: "unavailable" });
   };
   try {
@@ -253,6 +291,7 @@ export async function executeGooglePassthrough(runtime, turn) {
           if (!await writeOrDrain(res, next.value, { signal: abort.signal })) {
             throw httpError("Antigravity client disconnected", 499);
           }
+          if (nativeStreaming && generation && upstream.ok && next.value?.byteLength) state.interruptedGatewayStream = true;
         }
       } finally {
         await cancelSourceReader(reader).catch(() => {});
@@ -262,8 +301,19 @@ export async function executeGooglePassthrough(runtime, turn) {
   } finally {
     if (!observedEof) finishObservation();
   }
+  if (nativeStreaming && generation && upstream.ok) {
+    if (state.outcome === "failed" && (nativeEmittedState || compacting)) {
+      state.interruptedGatewayStream = true;
+      throw Object.assign(httpError(nativeErrorMessage || "Upstream Gemini stream failed", 502), { origin: "upstream_event" });
+    }
+    if (!nativeTerminalObserved && !observationOverflow && (nativeEmittedState || compacting)) {
+      state.interruptedGatewayStream = true;
+      sourceResponseFailed(upstream);
+      throw Object.assign(httpError("Upstream Gemini stream ended without a terminal result", 502), { origin: "upstream_event" });
+    }
+  }
   if (generation && !upstream.ok) state.outcome = "failed";
-  if (observedEof && !unavailable && state.commitBinding) await confirmBinding();
+  if (observedEof && !unavailable && state.outcome !== "failed" && state.commitBinding) await confirmBinding();
   if (state.outcome === "failed") counts.failed++;
   if (state.outcome) {
     recordTerminal(
@@ -376,6 +426,7 @@ function createNativeReplyEmitter(runtime, turn, {
     hasOutput: false,
     hasToolCalls: false,
     deliveredContent: false,
+    emittedState: false,
     terminalDelivered: false,
   };
   const emit = async value => {
@@ -398,8 +449,9 @@ function createNativeReplyEmitter(runtime, turn, {
     const blocked = geminiPromptBlocked(reply);
     const terminal = geminiFinish(candidates);
     if (terminal && candidateTerminals) {
-      for (const candidate of candidates) {
-        const index = candidate.index ?? 0;
+      for (let position = 0; position < candidates.length; position++) {
+        const candidate = candidates[position];
+        const index = candidate.index ?? position;
         if (candidate.finishReason && Number.isInteger(index) && index >= 0 && index < candidateCount) {
           candidateTerminals.set(index, candidate.finishReason);
         }
@@ -449,6 +501,7 @@ function createNativeReplyEmitter(runtime, turn, {
       if (!await writeOrDrain(res, "data: " + wrapped + "\n\n", { signal: abort.signal })) {
         throw httpError("Antigravity client disconnected", 499);
       }
+      if (commits) progress.emittedState = true;
       if (visible || hasTerminal || candidates.some(candidate => candidate.content?.parts?.some(part => part?.thoughtSignature || part?.thought_signature))) {
         state.deliveredStreamOutput = true;
       }
@@ -509,7 +562,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
   const source = selected.transport;
   const candidateCount = antigravityProtocolNumber(turn.body.request.generationConfig?.candidateCount) ?? 1;
   const boundedTrailer = gateway && stream && Number.isSafeInteger(candidateCount) && candidateCount > 0;
-  const candidateTerminals = boundedTrailer && candidateCount > 1 ? new Map() : null;
+  const candidateTerminals = stream && Number.isSafeInteger(candidateCount) && candidateCount > 1 ? new Map() : null;
   const maxOutputTokens = antigravityProtocolNumber(turn.body.request.generationConfig?.maxOutputTokens) || 0;
   state.usageProvider = selected.source;
   state.usageModel = selected.model;
@@ -663,7 +716,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
           if (next.done) {
             if (observe.finish().unavailable && !progress.terminalDelivered) throw httpError("Invalid Gemini stream", 502);
             for (const value of events.splice(0)) await emit(value);
-            if (candidateTerminals && !progress.terminalDelivered) sourceResponseFailed(upstream);
+            if (candidateTerminals && !state.outcome) sourceResponseFailed(upstream);
             observeSourceRead(reader, next);
             break;
           }
@@ -694,7 +747,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
       }
       await emit(value);
     }
-    if (candidateTerminals && !progress.terminalDelivered) throw httpError("Gemini response ended before all candidates finished", 502);
+    if (candidateTerminals && !state.outcome) throw httpError("Gemini response ended before all candidates finished", 502);
     if (!state.outcome) throw httpError("Gemini response ended without a terminal result", 502);
     if (state.outcome === "completed" && !progress.hasOutput) throw emptyNativeReply();
     if (!progress.terminalDelivered) nativeTurn?.finish();
@@ -704,7 +757,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   } catch (error) {
-    state.interruptedGatewayStream = Boolean(gateway && stream && !progress.terminalDelivered);
+    state.interruptedGatewayStream = Boolean((gateway || compacting || progress.emittedState) && stream && !progress.terminalDelivered);
     if (!progress.terminalDelivered) sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream).catch(() => {});
     markResponseErrorOrigin("upstream_event");

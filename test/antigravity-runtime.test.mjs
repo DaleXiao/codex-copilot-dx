@@ -1741,7 +1741,7 @@ test("parallel model choices commit in request order and a failed SSE cannot rep
   }finally{release.resolve();}
   assert.equal((await old).status,200);
   const failed=await call(carbon,{stream:true});
-  assert.equal(failed.status,200);assert.match(failed.text,/"error"/);
+  assert.equal(failed.status,200);assert.equal(failed.destroyed,true);assert.match(failed.text,/partial/);assert.doesNotMatch(failed.text,/"finishReason":"STOP"|"error"/);
   assert.equal((await call("placeholder",{type:"summarization"})).status,200);
   assert.deepEqual(sent,["gemini-4-carbon",argon,"gemini-4-carbon",argon]);
 });
@@ -2318,4 +2318,111 @@ test("antigravity runtime exposes lightweight busy() reflecting active requests"
   release.resolve();
   await pending;
   assert.equal(runtime.busy(), false);
+});
+
+test("Google-mode Copilot conversations expose and arm non-legacy recoveries without exposing native gateway rows", async t => {
+  const f = fixture(t, "stopped");
+  let failTurn = false;
+  const runtime = f.createRuntime({
+    ...f.options,
+    guardSource: undefined,
+    readToken: () => "fixture-google-mode-user",
+    nativeSources: () => [{ id: "api_fixture", name: "Gemini fixture", models: [{ id: "gemini-fixture" }] }],
+    getSource: () => ({ profileId: () => "native:api_fixture", client: {} }),
+    client: {
+      async chatCompletions(body, dispatch) {
+        await dispatch.onUpstreamStart();
+        if (failTurn) {
+          return new Response(
+            "data: " + JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [{ index: 0, id: "call_google_recover_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+                },
+                finish_reason: "tool_calls",
+              }],
+            }) + "\n\ndata: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response(
+          "data: " + JSON.stringify({ choices: [{ delta: { content: "recovered in google mode" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n",
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    },
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "models", native_source: "api_fixture" });
+  const send = contents => {
+    const req = Readable.from([JSON.stringify({
+      model: "ccdx-copilot-gemini-4-carbon-high",
+      requestType: "agent",
+      request: {
+        labels: { root_cascade_id: "google-mode-recovery" },
+        tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+        contents,
+      },
+    })]);
+    Object.assign(req, {
+      method: "POST",
+      url: "/antigravity/v1internal:streamGenerateContent?alt=sse",
+      headers: { host: "127.0.0.1:2026", "content-type": "application/json", authorization: "Bearer GOOGLE_FIXTURE" },
+      socket: { remoteAddress: "127.0.0.1" },
+    });
+    return invokeAdapterRequest({}, req, runtime.handle);
+  };
+
+  failTurn = true;
+  const firstContents = [{ role: "user", parts: [{ text: "run lookup" }] }];
+  const first = await send(firstContents);
+  assert.equal(first.status, 200, first.text);
+
+  // Trigger a recoverable incomplete tool turn while in Google mode (gateway inactive).
+  const incomplete = await send([
+    ...firstContents,
+    { role: "model", parts: [{ functionCall: { id: "call_google_recover_1", name: "lookup", args: {} } }] },
+  ]);
+  assert.equal(incomplete.status, 400, incomplete.text);
+  assert.match(incomplete.text, /ccdx app antigravity recover --id ([a-f0-9]{8})/);
+  const code = incomplete.text.match(/ccdx app antigravity recover --id ([a-f0-9]{8})/)[1];
+
+  let nativeRow;
+  const nativeStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const nativeEngine = createAntigravityContinuation(nativeStore);
+    const nativeConv = nativeStore.conversation("native:api_fixture", "ccdx-api-api_fixture-gemini-fixture", ["session:native-hidden"]);
+    const nativeTurn = nativeEngine.prepareNative(nativeConv.scope, "native:api_fixture", { contents: firstContents }, nativeConv.aliases);
+    nativeTurn.begin();
+    nativeTurn.headersReceived();
+    nativeTurn.end();
+    [nativeRow] = nativeEngine.recoveryRows("native:api_fixture");
+  } finally {
+    nativeStore.close();
+  }
+  assert.ok(nativeRow?.id);
+
+  const snap = runtime.snapshot();
+  assert.equal(snap.enterprise_gateway_running, false);
+  const row = snap.recoveries.find(item => item.id.startsWith(code));
+  assert.ok(row, JSON.stringify(snap.recoveries));
+  assert.equal(row.state, "tool");
+  assert.equal(row.interrupted, true);
+  assert.equal(snap.recoveries.some(item => item.id === nativeRow.id), false);
+  await assert.rejects(
+    runtime.action({ action: "recover", confirmed: true, recovery_id: nativeRow.id }),
+    { code: "ccdx_antigravity_continuation_recovery_expired" },
+  );
+
+  const armed = await runtime.action({ action: "recover", confirmed: true, recovery_id: row.id });
+  assert.equal(armed.recoveries.find(item => item.id === row.id)?.state, "ready");
+
+  failTurn = false;
+  const resumed = await send([
+    ...firstContents,
+    { role: "user", parts: [{ text: "continue without that tool" }] },
+  ]);
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /recovered in google mode/);
+  assert.equal(runtime.snapshot().recoveries.some(item => item.id === row.id), false);
 });

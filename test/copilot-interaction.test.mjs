@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { antigravityChatRequest } from "../src/antigravity-chat-request.mjs";
 import {
   antigravityInteractionId,
   antigravityInteractionTurnAnchor,
@@ -199,4 +200,158 @@ test("antigravityInteractionId isolates accounts, conversations, and models and 
   assert.notEqual(a, diffOwner);
   assert.notEqual(a, diffConv);
   assert.notEqual(a, diffModel);
+});
+
+test("antigravityInteractionId keeps plain Chat history anchored across active tool loops, ephemeral reminders, and tool images", () => {
+  const base = { owner: "acct-1", conversationKey: "scope-plain-chat", model: "gemini-4-neon", salt: TEST_SALT };
+  const sys = { role: "system", content: "You are a coding assistant." };
+  const turn1Msg = { role: "user", content: "Inspect the build" };
+  const call1 = {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "read_file", arguments: "{}" } }],
+  };
+  const result1 = { role: "tool", tool_call_id: "call_1", content: "{\"ok\":true}" };
+  const ephemeral = { role: "user", content: "<EPHEMERAL_MESSAGE>stay concise</EPHEMERAL_MESSAGE>" };
+  const toolImage = {
+    role: "user",
+    content: [{ type: "image_url", image_url: { url: "data:image/png;base64,c2NyZWVuc2hvdA==" } }],
+  };
+  const call2 = {
+    role: "assistant",
+    content: "Checking screenshot.",
+    tool_calls: [{ id: "call_2", type: "function", function: { name: "inspect_ui", arguments: "{}" } }],
+  };
+  const result2 = { role: "tool", tool_call_id: "call_2", content: "{\"ok\":true}" };
+
+  const parse = messages => antigravityChatRequest({ model: base.model, messages });
+
+  const initial = parse([sys, turn1Msg]);
+  const withToolResult = parse([sys, turn1Msg, call1, result1]);
+  const withEphemeral = parse([sys, turn1Msg, call1, result1, ephemeral]);
+  const withToolImage = parse([sys, turn1Msg, call1, result1, toolImage]);
+  const withMultiRound = parse([sys, turn1Msg, call1, result1, ephemeral, call2, result2, toolImage, toolImage, ephemeral]);
+
+  const idInitial = antigravityInteractionId({ ...base, contents: initial.request.contents });
+  assert.match(idInitial, UUID_V4);
+  for (const [label, parsed] of [
+    ["tool result", withToolResult],
+    ["ephemeral after tool result", withEphemeral],
+    ["image-only after tool result", withToolImage],
+    ["multi-round ephemeral and images", withMultiRound],
+  ]) {
+    assert.equal(antigravityInteractionTurnAnchor(parsed.request.contents)?.index, 0, `${label} stays anchored at index 0`);
+    assert.equal(
+      antigravityInteractionId({ ...base, contents: parsed.request.contents }),
+      idInitial,
+      `${label} keeps Turn 1 X-Interaction-Id`,
+    );
+  }
+
+  // After a settled assistant reply, a standalone ephemeral reminder does not hijack the turn,
+  // while a real plain text or image-only follow-up rotates cleanly and stays anchored across its own tool loop.
+  const settledReply = { role: "assistant", content: "Build failed on lint." };
+  const afterSettledEphemeral = parse([sys, turn1Msg, call1, result1, settledReply, ephemeral]);
+  assert.equal(antigravityInteractionTurnAnchor(afterSettledEphemeral.request.contents)?.index, 0);
+  assert.equal(antigravityInteractionId({ ...base, contents: afterSettledEphemeral.request.contents }), idInitial);
+
+  const settledCompaction = parse([
+    sys,
+    turn1Msg,
+    call1,
+    result1,
+    settledReply,
+    {
+      role: "user",
+      content: "You have been working on the task described above but have not yet completed\nit. Write a continuation summary now.\nWrap your response in <summary></summary> tags.",
+    },
+  ]);
+  assert.equal(settledCompaction.compacting, true);
+  assert.equal(
+    antigravityInteractionId({ ...base, contents: settledCompaction.request.contents, compacting: settledCompaction.compacting }),
+    idInitial,
+  );
+
+  const turn2Msg = { role: "user", content: "Fix the lint error" };
+  const turn2Start = parse([sys, turn1Msg, call1, result1, settledReply, turn2Msg]);
+  const turn2ToolEphemeral = parse([sys, turn1Msg, call1, result1, settledReply, turn2Msg, call2, result2, ephemeral, toolImage]);
+  const idTurn2 = antigravityInteractionId({ ...base, contents: turn2Start.request.contents });
+  assert.equal(antigravityInteractionTurnAnchor(turn2Start.request.contents)?.index, 4);
+  assert.notEqual(idTurn2, idInitial);
+  assert.equal(antigravityInteractionTurnAnchor(turn2ToolEphemeral.request.contents)?.index, 4);
+  assert.equal(antigravityInteractionId({ ...base, contents: turn2ToolEphemeral.request.contents }), idTurn2);
+
+  const uploadedImg = {
+    role: "user",
+    content: [{ type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } }],
+  };
+  const imgTurn2Start = parse([sys, turn1Msg, settledReply, uploadedImg]);
+  const imgTurn2Tool = parse([sys, turn1Msg, settledReply, uploadedImg, call2, result2, toolImage]);
+  const idImgTurn2 = antigravityInteractionId({ ...base, contents: imgTurn2Start.request.contents });
+  assert.equal(antigravityInteractionTurnAnchor(imgTurn2Start.request.contents)?.index, 2);
+  assert.notEqual(idImgTurn2, idInitial);
+  assert.equal(antigravityInteractionTurnAnchor(imgTurn2Tool.request.contents)?.index, 2);
+  assert.equal(antigravityInteractionId({ ...base, contents: imgTurn2Tool.request.contents }), idImgTurn2);
+});
+
+test("antigravityInteractionTurnAnchor traverses consecutive tool-result image runs in strictly linear reads", () => {
+  const countReads = items => {
+    let reads = 0;
+    const proxied = new Proxy(items, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) reads++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return { proxied, getReads: () => reads };
+  };
+
+  const base = { owner: "acct-1", conversationKey: "scope-linear", model: "gemini-4-neon", salt: TEST_SALT };
+  const envelopedTurn = user("<USER_REQUEST>\ninspect all screenshots\n</USER_REQUEST>");
+  const plainTurn = user("inspect all screenshots");
+  const expectedEnveloped = antigravityInteractionId({ ...base, contents: [envelopedTurn] });
+  const expectedPlain = antigravityInteractionId({ ...base, contents: [plainTurn] });
+
+  for (const imageCount of [256, 512]) {
+    const toolImages = Array.from({ length: imageCount }, (_, i) => imageUser(`img-${i}`));
+
+    const envelopedContents = [envelopedTurn, modelCall("c1", "capture"), toolResult("c1", "capture"), ...toolImages];
+    const envProbe = countReads(envelopedContents);
+    const envAnchor = antigravityInteractionTurnAnchor(envProbe.proxied);
+    assert.equal(envAnchor?.index, 0);
+    assert.ok(
+      envProbe.getReads() <= envelopedContents.length,
+      `enveloped ${imageCount}-image run should read linearly (got ${envProbe.getReads()} reads for ${envelopedContents.length} items)`,
+    );
+    assert.equal(antigravityInteractionId({ ...base, contents: envelopedContents }), expectedEnveloped);
+
+    const plainContents = [plainTurn, modelCall("c1", "capture"), toolResult("c1", "capture"), ...toolImages];
+    const plainProbe = countReads(plainContents);
+    const plainAnchor = antigravityInteractionTurnAnchor(plainProbe.proxied);
+    assert.equal(plainAnchor?.index, 0);
+    assert.ok(
+      plainProbe.getReads() <= plainContents.length,
+      `plain ${imageCount}-image run should read linearly (got ${plainProbe.getReads()} reads for ${plainContents.length} items)`,
+    );
+    assert.equal(antigravityInteractionId({ ...base, contents: plainContents }), expectedPlain);
+  }
+
+  // A multi-image follow-up after a settled reply stays anchored on its first image even after a multi-image tool result.
+  const settledMulti = [
+    envelopedTurn,
+    modelText("upload the screenshots"),
+    imageUser("upload-1"),
+    imageUser("upload-2"),
+    modelCall("c2", "diff"),
+    toolResult("c2", "diff"),
+    ...Array.from({ length: 64 }, (_, i) => imageUser(`diff-${i}`)),
+  ];
+  const settledProbe = countReads(settledMulti);
+  const settledAnchor = antigravityInteractionTurnAnchor(settledProbe.proxied);
+  assert.equal(settledAnchor?.index, 2);
+  assert.ok(settledProbe.getReads() <= settledMulti.length);
+  assert.equal(
+    antigravityInteractionId({ ...base, contents: settledMulti }),
+    antigravityInteractionId({ ...base, contents: settledMulti.slice(0, 4) }),
+  );
 });

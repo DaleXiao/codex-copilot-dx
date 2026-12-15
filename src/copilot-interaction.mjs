@@ -75,57 +75,64 @@ function hasUserRequestEnvelope(item) {
     && item.parts.some(part => typeof part?.text === "string" && part.text.trimStart().startsWith("<USER_REQUEST>"));
 }
 
-function hasUserImagePart(item) {
+function isEphemeralUserMessage(item) {
   return isAntigravityUserInput(item)
-    && item.parts.some(part => {
-      const image = part?.inlineData ?? part?.inline_data;
-      return typeof image?.data === "string" && image.data.length > 0;
-    });
+    && item.parts.every(part => typeof part?.text === "string"
+      && (!part.text.trim() || part.text.trimStart().startsWith("<EPHEMERAL_MESSAGE>")));
 }
 
 function isSettledModelReply(item) {
   return item?.role === "model"
     && Array.isArray(item.parts)
+    && item.parts.length > 0
     && !item.parts.some(part => Boolean(part?.functionCall));
 }
 
 // Locate the start of the active authored user turn in canonical Antigravity
-// contents. Tool responses, mid-turn ephemeral text reminders, tool-result
-// image attachments, and terminal compaction prompts remain anchored to the
-// user turn that initiated them.
+// contents with a single linear backward pass. Explicit <USER_REQUEST> envelopes
+// always start a turn; non-enveloped user-input runs start a turn only at index 0
+// or after a settled model reply, keeping tool responses, mid-turn ephemeral
+// reminders, tool-result image runs, and terminal compaction prompts anchored to
+// the initiating user turn.
 export function antigravityInteractionTurnAnchor(contents, { compacting = false } = {}) {
   if (!Array.isArray(contents) || !contents.length) return null;
   let end = contents.length;
-  if (contents.some(hasUserRequestEnvelope)) {
-    for (let i = end - 1; i >= 0; i--) {
-      if (hasUserRequestEnvelope(contents[i])) return { index: i, item: contents[i] };
-      if (hasUserImagePart(contents[i]) && !(compacting && i === end - 1)) {
-        let start = i;
-        while (start > 0 && isAntigravityUserInput(contents[start - 1])) {
-          start--;
-          if (hasUserRequestEnvelope(contents[start])) return { index: start, item: contents[start] };
-        }
-        if (start > 0 && isSettledModelReply(contents[start - 1])) {
-          return { index: start, item: contents[start] };
-        }
-      }
-    }
-    return null;
-  }
-
-  if (compacting && end > 1 && isAntigravityUserInput(contents[end - 1])) {
-    for (let i = end - 2; i >= 0; i--) {
-      if (isAntigravityUserInput(contents[i])) {
-        end--;
-        break;
-      }
-    }
+  if (compacting && end > 1) {
+    const last = contents[end - 1];
+    if (isAntigravityUserInput(last) && !hasUserRequestEnvelope(last)) end--;
   }
   for (let i = end - 1; i >= 0; i--) {
-    if (!isAntigravityUserInput(contents[i])) continue;
+    const item = contents[i];
+    if (!isAntigravityUserInput(item)) continue;
     let start = i;
-    while (start > 0 && isAntigravityUserInput(contents[start - 1])) start--;
-    return { index: start, item: contents[start] };
+    let envelopeIndex = hasUserRequestEnvelope(item) ? i : -1;
+    let envelopeItem = envelopeIndex >= 0 ? item : null;
+    let firstAuthoredIndex = isEphemeralUserMessage(item) ? -1 : i;
+    let firstAuthoredItem = firstAuthoredIndex >= 0 ? item : null;
+    let beforeRun = null;
+    while (start > 0) {
+      const prev = contents[start - 1];
+      if (!isAntigravityUserInput(prev)) {
+        beforeRun = prev;
+        break;
+      }
+      start--;
+      if (envelopeIndex < 0 && hasUserRequestEnvelope(prev)) {
+        envelopeIndex = start;
+        envelopeItem = prev;
+      }
+      if (!isEphemeralUserMessage(prev)) {
+        firstAuthoredIndex = start;
+        firstAuthoredItem = prev;
+      }
+    }
+    if (envelopeIndex >= 0) return { index: envelopeIndex, item: envelopeItem };
+    if (firstAuthoredIndex >= 0 && (start === 0 || isSettledModelReply(beforeRun))) {
+      return { index: firstAuthoredIndex, item: firstAuthoredItem };
+    }
+    // Skip the entire consecutive user-input run (and the non-user-input entry
+    // already read at start - 1) so each history index is visited at most once.
+    i = start - 1;
   }
   return null;
 }

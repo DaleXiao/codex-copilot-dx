@@ -1857,13 +1857,13 @@ test("large tool integers survive the incoming request and outgoing function cal
   const raw=JSON.stringify(value).replace('"n":1','"n":9007199254740993');const result=await invoke(f.handler,value,{raw}).done;
   assert.equal(result.status,200);assert.match(seen.messages.find(x=>x.tool_calls).tool_calls[0].function.arguments,/9007199254740993/);assert.match(result.text,/9007199254740993/);
 });
-test("a truncated upstream stream reports an error without a successful finish",async()=>{
+test("a truncated upstream stream after partial output destroys the response instead of ending 200 cleanly",async()=>{
   const f=fixture({client:{chatCompletions:async()=>new Response('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')}}),result=await invoke(f.handler,body()).done;
   assert.equal(result.status,200);assert.match(result.text,/partial/);
-  assert.match(result.text,/ended before completion\. Missing finish_reason and \[DONE\]/);
-  assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+  assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);
+  assert.doesNotMatch(result.text,/"finishReason":"STOP"|"error"/);
 });
-test("a malformed Copilot event after output fails the same stream without replay", async()=>{
+test("a malformed Copilot event after output fails the same stream on the wire without replay", async()=>{
   let calls=0;
   const perf=createStreamPerformanceMetrics({routeNames:["antigravity"]}),tracker=perf.begin("antigravity");
   const f=fixture({client:{chatCompletions:async()=>{
@@ -1872,7 +1872,8 @@ test("a malformed Copilot event after output fails the same stream without repla
   const result=await runWithRequestContext({streamPerformance:tracker},()=>invoke(f.handler,body()).done);
   tracker.finish({statusCode:result.status});
   assert.equal(result.status,200);assert.equal(calls,1);
-  assert.match(result.text,/partial/);assert.match(result.text,/"error"/);assert.doesNotMatch(result.text,/"finishReason":"STOP"/);
+  assert.match(result.text,/partial/);assert.equal(result.res.destroyed,true);assert.equal(result.res.writableEnded,false);
+  assert.doesNotMatch(result.text,/"finishReason":"STOP"|"error"/);
   assert.equal(perf.snapshot().recent_requests.at(-1).outcome,"failed");
 });
 test("privacy sessions restore split text tokens and release on completion",async()=>{
@@ -3611,4 +3612,119 @@ test("Copilot Gemini turns split combined assistant text from tool_calls while k
   assert.equal(assistantMessages[1].content, null);
   assert.equal(assistantMessages[1].tool_calls[0].id, "call_read_1");
   assert.equal(assistantMessages[1].reasoning_opaque, "opaque-gemini-sig");
+});
+
+test("Google-mode compaction destroys the SSE stream on mid-stream or zero-output upstream reset instead of ending 200 cleanly", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-google-compact-reset-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  let mode = "tool";
+  const sent = [];
+  const f = fixture({
+    continuationStore: store,
+    continuationOwner: () => "owner",
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => alias,
+    resolveCompactionSource: () => ({ source: "github", model: alias }),
+    client: {
+      async chatCompletions(value, options) {
+        await options.onUpstreamStart();
+        sent.push(value);
+        if (mode === "tool") {
+          return new Response(
+            "data: " + JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [{ index: 0, id: "call_compact_1", type: "function", function: { name: "read_file", arguments: "{\"path\":\"a.txt\"}" } }],
+                },
+                finish_reason: "tool_calls",
+              }],
+            }) + "\n\ndata: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (mode === "partial_reset" || mode === "zero_reset") {
+          let emitted = mode === "zero_reset";
+          const stream = new ReadableStream({
+            pull(controller) {
+              if (!emitted) {
+                emitted = true;
+                controller.enqueue(Buffer.from("data: " + JSON.stringify({
+                  choices: [{ delta: { content: "truncated compaction summary" } }],
+                }) + "\n\n"));
+                return;
+              }
+              controller.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+            },
+          });
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+        }
+        return sse(mode === "compact_ok" ? "complete compaction summary" : "continued after compaction");
+      },
+    },
+  });
+  const tools = [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }];
+  const baseContents = [{ role: "user", parts: [{ text: "inspect a.txt" }] }];
+  const turn1 = await invoke(f.handler, {
+    model: alias,
+    requestType: "agent",
+    request: { labels: { root_cascade_id: "google-compact-reset" }, contents: baseContents, tools },
+  }).done;
+  assert.equal(turn1.status, 200, turn1.text);
+  const issued = turn1.text.split("\n").filter(line => line.startsWith("data: "))
+    .flatMap(line => JSON.parse(line.slice(6)).response?.candidates?.[0]?.content?.parts || [])
+    .find(part => part.functionCall)?.functionCall;
+  assert.ok(issued?.id);
+
+  const compactReq = {
+    model: alias,
+    requestType: "checkpoint",
+    request: {
+      labels: { root_cascade_id: "google-compact-reset" },
+      contents: [
+        ...baseContents,
+        { role: "model", parts: [{ functionCall: issued }] },
+        { role: "user", parts: [{ functionResponse: { id: issued.id, name: issued.name, response: { output: "file-data" } } }] },
+        { role: "user", parts: [{ text: "Summarize the conversation." }] },
+      ],
+    },
+  };
+
+  mode = "partial_reset";
+  const cutPartial = await invoke(f.handler, compactReq).done;
+  assert.equal(cutPartial.status, 200);
+  assert.match(cutPartial.text, /truncated compaction summary/);
+  assert.equal(cutPartial.res.destroyed, true);
+  assert.equal(cutPartial.res.writableEnded, false);
+  assert.doesNotMatch(cutPartial.text, /"finishReason"|"error"|<!--ccdx-pending:/);
+
+  mode = "zero_reset";
+  const cutZero = await invoke(f.handler, compactReq).done;
+  assert.equal(cutZero.status, 200);
+  assert.equal(cutZero.res.destroyed, true);
+  assert.equal(cutZero.res.writableEnded, false);
+  assert.doesNotMatch(cutZero.text, /"finishReason"|"error"|<!--ccdx-pending:/);
+
+  mode = "compact_ok";
+  const completedCompact = await invoke(f.handler, compactReq).done;
+  assert.equal(completedCompact.status, 200, completedCompact.text);
+  assert.equal(completedCompact.res.destroyed, false);
+  assert.equal(completedCompact.res.writableEnded, true);
+  const markerMatch = completedCompact.text.match(/<!--ccdx-pending:[a-f0-9]+-->/);
+  assert.ok(markerMatch, completedCompact.text);
+
+  mode = "continue";
+  const resumed = await invoke(f.handler, {
+    model: alias,
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: "google-compact-reset" },
+      contents: [{ role: "user", parts: [{ text: "complete compaction summary\n" + markerMatch[0] }] }],
+      tools,
+    },
+  }).done;
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.match(resumed.text, /continued after compaction/);
+  assert.equal(sent.at(-1).messages.some(message => message.role === "tool" && message.content.includes("file-data")), true);
 });

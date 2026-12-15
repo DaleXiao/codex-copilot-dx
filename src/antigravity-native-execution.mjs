@@ -224,6 +224,7 @@ export async function executeGooglePassthrough(runtime, turn) {
     })
     : null;
   res.writeHead(upstream.status, safeUpstreamResponseHeaders(upstream.headers));
+  if (nativeStreaming && generation && upstream.ok && compacting) state.interruptedGatewayStream = true;
   let observedEof = false, unavailable = false;
   const finishObservation = () => {
     unavailable = observer?.finish().unavailable === true;
@@ -253,6 +254,7 @@ export async function executeGooglePassthrough(runtime, turn) {
           if (!await writeOrDrain(res, next.value, { signal: abort.signal })) {
             throw httpError("Antigravity client disconnected", 499);
           }
+          if (nativeStreaming && generation && upstream.ok && next.value?.byteLength) state.interruptedGatewayStream = true;
         }
       } finally {
         await cancelSourceReader(reader).catch(() => {});
@@ -376,6 +378,7 @@ function createNativeReplyEmitter(runtime, turn, {
     hasOutput: false,
     hasToolCalls: false,
     deliveredContent: false,
+    emittedState: false,
     terminalDelivered: false,
   };
   const emit = async value => {
@@ -449,6 +452,7 @@ function createNativeReplyEmitter(runtime, turn, {
       if (!await writeOrDrain(res, "data: " + wrapped + "\n\n", { signal: abort.signal })) {
         throw httpError("Antigravity client disconnected", 499);
       }
+      if (commits) progress.emittedState = true;
       if (visible || hasTerminal || candidates.some(candidate => candidate.content?.parts?.some(part => part?.thoughtSignature || part?.thought_signature))) {
         state.deliveredStreamOutput = true;
       }
@@ -704,7 +708,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
       if (!res.writableEnded && !res.destroyed) res.end();
     }
   } catch (error) {
-    state.interruptedGatewayStream = Boolean(gateway && stream && !progress.terminalDelivered);
+    state.interruptedGatewayStream = Boolean((gateway || compacting || progress.emittedState) && stream && !progress.terminalDelivered);
     if (!progress.terminalDelivered) sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream).catch(() => {});
     markResponseErrorOrigin("upstream_event");

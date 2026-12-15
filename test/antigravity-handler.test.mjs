@@ -3831,3 +3831,101 @@ test("native Google SSE destroys the stream after partial output on error frame,
   assert.equal(okFixture.handler.snapshot().failed, 0);
   assert.equal(okFixture.records[0].outcome, "completed");
 });
+
+test("native Google SSE requires a terminal result for every requested candidate", async () => {
+  const twoCandidateBody = () => {
+    const payload = body("gemini-native");
+    payload.request.generationConfig = { candidateCount: 2 };
+    return payload;
+  };
+  const cand0Stop = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"index":0,"content":{"parts":[{"text":"candidate zero"}]},"finishReason":"STOP"}]}}\n\n';
+  const cand0MaxTokens = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1},"candidates":[{"index":0,"content":{"parts":[{"text":"candidate zero"}]},"finishReason":"MAX_TOKENS"}]}}\n\n';
+  const cand1Partial = 'data: {"response":{"candidates":[{"index":1,"content":{"parts":[{"text":"candidate one partial"}]}}]}}\n\n';
+  const cand1Stop = 'data: {"response":{"candidates":[{"index":1,"content":{"parts":[{"text":"candidate one done"}]},"finishReason":"STOP"}]}}\n\n';
+  const usageTrailer = 'data: {"response":{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3}}}\n\n';
+
+  const incompleteCases = [
+    { name: "second_candidate_partial_without_finish", frames: [cand0Stop, cand1Partial] },
+    { name: "second_candidate_missing_before_eof", frames: [cand0Stop] },
+  ];
+  for (const scenario of incompleteCases) {
+    let confirmed = 0;
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const tracker = metrics.begin("antigravity", { requestId: `native-mc-${scenario.name}`, application: "gemini_app" });
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (const frame of scenario.frames) controller.enqueue(Buffer.from(frame));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: `native-mc-${scenario.name}`, streamPerformance: tracker },
+      () => invoke(f.handler, twoCandidateBody()).done,
+    );
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, scenario.name);
+    assert.equal(result.res.destroyed, true, scenario.name);
+    assert.equal(result.res.writableEnded, false, scenario.name);
+    assert.equal(confirmed, 0, scenario.name);
+    assert.equal(f.handler.snapshot().failed, 1, scenario.name);
+    assert.equal(f.records[0].outcome, "failed", scenario.name);
+    const row = metrics.snapshot().recent_requests[0];
+    assert.equal(row.outcome, "failed", scenario.name);
+    assert.equal(row.origin, "upstream_event", scenario.name);
+  }
+
+  for (const [name, frames, expectedOutcome, expectedConfirmed] of [
+    ["all_stop_with_usage_trailer", [cand0Stop, cand1Partial, cand1Stop, usageTrailer], "completed", 1],
+    ["mixed_max_tokens_and_stop", [cand0MaxTokens, cand1Stop], "incomplete", 0],
+  ]) {
+    let confirmed = 0;
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (const frame of frames) controller.enqueue(Buffer.from(frame));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const result = await invoke(f.handler, twoCandidateBody()).done;
+    assert.equal(result.status, 200, name);
+    assert.equal(result.res.destroyed, false, name);
+    assert.equal(result.res.writableEnded, true, name);
+    assert.equal(confirmed, expectedConfirmed, name);
+    assert.equal(f.handler.snapshot().failed, 0, name);
+    assert.equal(f.records[0].outcome, expectedOutcome, name);
+  }
+
+  let customConfirmed = 0;
+  const customSource = {
+    source: "api_fixture",
+    model: "fixture-native",
+    transport: {
+      profileId: () => "native-owner",
+      client: {
+        async gemini(_body, options) {
+          options.onUpstreamStart();
+          return nativeEventStream(
+            geminiFrame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "c0" }] }, finishReason: "STOP" }] })
+            + geminiFrame({ candidates: [{ index: 1, content: { role: "model", parts: [{ text: "c1 partial" }] } }] }),
+          );
+        },
+      },
+    },
+  };
+  const customFixture = fixture({
+    resolveNativeModel: () => customSource,
+    prepareConversationBinding: () => () => { customConfirmed++; },
+  });
+  const customPayload = body("ccdx-gemini-api_fixture-native");
+  customPayload.request.generationConfig = { candidateCount: 2 };
+  const customResult = await invoke(customFixture.handler, customPayload).done;
+  assert.equal(customResult.status, 200);
+  assert.equal(customResult.res.destroyed, true);
+  assert.equal(customResult.res.writableEnded, false);
+  assert.equal(customConfirmed, 0);
+});

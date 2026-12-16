@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createPrivacyStream } from "../src/privacy-stream.mjs";
-import { protectPrivacyResponse } from "../src/privacy-transform.mjs";
+import { protectPrivacyResponse, restorePrivacyMappings } from "../src/privacy-transform.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
 
@@ -322,4 +322,40 @@ test("zero-parse fast path keeps sequence ordering, unicode-escaped braces, dupl
   dup.push(Buffer.from('data: {"type":"response.output_text.delta","delta":"ok","type":"response.failed","response":{"id":"r","status":"failed"}}\n\n'));
   assert.equal(dup.completed(), false);
   assert.equal(dup.finish(), "");
+});
+
+test("streaming restores split OCR lookalike placeholders across text, JSON tool arguments, and terminal events", async () => {
+  const canonical = "{{CCDX_0123456789abcdef01234567}}";
+  const secretVal = 'ocr-"secret"\\val';
+  const realSession = await restorePrivacyMappings([[canonical, secretVal]]);
+
+  // 1. Text deltas split 1 code unit at a time for fullwidth + spaced + confusable lookalikes, plus ordinary {braces}.
+  const textPayload = "ok {keep} ｛｛CC0X-Ol23456789abcdcf01234567｝｝ and {{ CCDX_0123456789ABCDEF01234567 }} done";
+  const textStream = createPrivacyStream(realSession);
+  let textOut = "";
+  for (const ch of textPayload) {
+    textOut += textStream.push(wire({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: ch }));
+  }
+  textOut += textStream.push(wire({
+    type: "response.completed",
+    response: { id: "r_ocr", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "｛｛CCDX_0123456789abcdef01234567｝｝" }] }] },
+  }));
+  textOut += textStream.finish();
+  assert.equal(textStream.completed(), true);
+  const parsedText = events(textOut);
+  const joinedText = parsedText.filter(e => e.type === "response.output_text.delta").map(e => e.delta).join("");
+  assert.equal(joinedText, `ok {keep} ${secretVal} and ${secretVal} done`);
+  assert.equal(parsedText.at(-1).response.output[0].content[0].text, secretVal);
+
+  // 2. JSON tool argument deltas split 1 char at a time with fullwidth lookalike placeholder.
+  const argStream = createPrivacyStream(realSession);
+  const encoded = JSON.stringify({ k: "｛｛CCDX-Ol23456789abcdef01234567｝｝", n: 7 });
+  let argOut = argStream.push(wire({ type: "response.output_item.added", output_index: 0, item: { id: "fc_ocr", type: "function_call", arguments: "" } }));
+  for (const ch of encoded) {
+    argOut += argStream.push(wire({ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_ocr", delta: ch }));
+  }
+  argOut += argStream.push(wire({ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_ocr", arguments: encoded }));
+  argOut += argStream.finish();
+  assert.deepEqual(JSON.parse(argsFor(argOut, 0)), { k: secretVal, n: 7 });
+  realSession.release();
 });

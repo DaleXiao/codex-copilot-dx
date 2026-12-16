@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 )
 
 // An ONNX file is a protobuf message; only its graph's initializers (the
@@ -32,11 +33,12 @@ const (
 )
 
 // readONNX reads the initializers of the model at path, the ones kept in
-// an external data file (beside it) too.
-func readONNX(path string) (map[string]*tensor, error) {
+// an external data file (beside it) too. Callers must invoke the returned
+// release function once all tensor slices have been copied out.
+func readONNX(path string) (map[string]*tensor, func(), error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var graph []byte
 	err = fields(b, func(num int, wire int, v uint64, data []byte) error {
@@ -46,28 +48,42 @@ func readONNX(path string) (map[string]*tensor, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if graph == nil {
-		return nil, errors.New("no graph")
+		return nil, nil, errors.New("no graph")
 	}
 	out := map[string]*tensor{}
 	ext := map[string][]byte{}
+	var cleanups []func()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			for _, fn := range cleanups {
+				fn()
+			}
+			cleanups = nil
+		})
+	}
 	err = fields(graph, func(num int, wire int, v uint64, data []byte) error {
 		if num != 5 || wire != 2 { // GraphProto.initializer
 			return nil
 		}
-		name, t, err := readTensor(data, filepath.Dir(path), ext)
+		name, t, err := readTensor(data, filepath.Dir(path), ext, &cleanups)
 		if err != nil {
 			return fmt.Errorf("initializer %q: %w", name, err)
 		}
 		out[name] = t
 		return nil
 	})
-	return out, err
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return out, release, nil
 }
 
-func readTensor(b []byte, dir string, ext map[string][]byte) (string, *tensor, error) {
+func readTensor(b []byte, dir string, ext map[string][]byte, cleanups *[]func()) (string, *tensor, error) {
 	t := &tensor{}
 	var name, location string
 	var offset, length int64 = 0, -1
@@ -141,11 +157,13 @@ func readTensor(b []byte, dir string, ext map[string][]byte) (string, *tensor, e
 		}
 		data, ok := ext[location]
 		if !ok {
-			data, err = os.ReadFile(filepath.Join(dir, location))
+			var unmap func()
+			data, unmap, err = mapFileReadOnly(filepath.Join(dir, location))
 			if err != nil {
 				return name, nil, err
 			}
 			ext[location] = data
+			*cleanups = append(*cleanups, unmap)
 		}
 		if length < 0 {
 			length = n * size

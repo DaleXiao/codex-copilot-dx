@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 )
@@ -565,7 +566,11 @@ func parseVocab(raw []byte, fn func(piece []byte, score float64)) error {
 		for i < n && raw[i] != ']' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' {
 			i++
 		}
-		score, err := strconv.ParseFloat(string(raw[numStart:i]), 64)
+		numStr := ""
+		if i > numStart {
+			numStr = unsafe.String(unsafe.SliceData(raw[numStart:i]), i-numStart)
+		}
+		score, err := strconv.ParseFloat(numStr, 64)
 		if err != nil {
 			return err
 		}

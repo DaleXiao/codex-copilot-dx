@@ -67,11 +67,12 @@ jobs:
         shell: bash
         run: |
           node scripts/privacy-component.mjs "$RUNNER_TEMP/privacy-component" "${{ matrix.target }}"
-          mkdir -p "$RUNNER_TEMP/privacy-legacy-1.6.16"
+          mkdir -p "$RUNNER_TEMP/privacy-legacy-1.6.16" "$RUNNER_TEMP/privacy-legacy-1.7.0"
           legacy_name="ccdx-privacy-guard-1-${{ matrix.target }}"
           if [[ "${{ matrix.target }}" == win32-* ]]; then legacy_name="$legacy_name.exe"; fi
           gh release download v1.6.16 --repo "$GITHUB_REPOSITORY" --pattern "$legacy_name" --pattern SHA256SUMS --dir "$RUNNER_TEMP/privacy-legacy-1.6.16"
-          node scripts/privacy-native-replay.mjs "$RUNNER_TEMP/privacy-component" "$RUNNER_TEMP/ccdx-privacy-model" --legacy "$RUNNER_TEMP/privacy-legacy-1.6.16"
+          gh release download v1.7.0 --repo "$GITHUB_REPOSITORY" --pattern "$legacy_name" --pattern SHA256SUMS --dir "$RUNNER_TEMP/privacy-legacy-1.7.0"
+          node scripts/privacy-native-replay.mjs "$RUNNER_TEMP/privacy-component" "$RUNNER_TEMP/ccdx-privacy-model" --legacy "$RUNNER_TEMP/privacy-legacy-1.6.16" --previous-1-7-0 "$RUNNER_TEMP/privacy-legacy-1.7.0"
       - name: Verify independent CPU short batches with actual model weights
         shell: bash
         working-directory: native/privacy-guard

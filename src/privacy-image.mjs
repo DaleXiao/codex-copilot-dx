@@ -311,7 +311,7 @@ export async function maskPrivacyImages(body, {
     if (signal?.aborted) throw signal.reason;
     const found = detectTexts ? await detectTexts([ocrText], { signal }) : [[]];
     if (!Array.isArray(found) || found.length !== 1) throw privacyFailure("engine_invalid");
-    const merged = collectPrivacyTextSpans(ocrText, found[0], { personal });
+    const merged = collectPrivacyTextSpans(ocrText, found[0], { personal, valueOnly: true });
     if (!merged.length) {
       return { changed: false, count: 0, engine: readRes.engine || engine };
     }

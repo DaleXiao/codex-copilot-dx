@@ -1,9 +1,11 @@
 import { StringDecoder } from "node:string_decoder";
 import { privacyFailure } from "./privacy-model.mjs";
 
-const START = "{{CCDX_";
-const TOKEN_LENGTH = 33;
 const TOKEN_STICKY = /\{\{CCDX_[a-f0-9]{24}\}\}/y;
+const LOOKALIKE_TOKEN_STICKY = /(?:[\{｛]{2}) ?[Cc][Cc][Dd0Oo][Xx][_\- ][0-9A-Fa-fOoIilL|ZzSsGgTq]{24} ?(?:[\}｝]{2})/y;
+const MAX_LOOKALIKE_TOKEN_LENGTH = 35;
+const FULLWIDTH_LBRACE = 65371; // ｛
+const FULLWIDTH_RBRACE = 65373; // ｝
 const REASONING_EVENT_PATTERN = /\.reasoning(?:_|\.)/;
 const EVENT_TYPE_PATTERN = /^[a-z0-9_.]{1,80}$/;
 const CHANNEL_INDEX_PATTERN = /^r:i:(\d+):c:/;
@@ -39,27 +41,89 @@ const ROLE_NONE = 0;
 const ROLE_KEY = 1;
 const ROLE_VALUE = 2;
 
+function isOpenBrace(code) {
+  return code === 123 /* { */ || code === FULLWIDTH_LBRACE;
+}
+
+function isCloseBrace(code) {
+  return code === 125 /* } */ || code === FULLWIDTH_RBRACE;
+}
+
+function hasPossiblePlaceholder(text) {
+  return text.indexOf("{{") !== -1 || text.indexOf("｛") !== -1;
+}
+
+function findNextOpenBrace(text, from = 0) {
+  const a = text.indexOf("{", from);
+  const b = text.indexOf("｛", from);
+  if (a === -1) return b;
+  if (b === -1) return a;
+  return a < b ? a : b;
+}
+
+function isLookalikePayloadCode(c) {
+  return (c >= 48 && c <= 57) // 0-9
+    || (c >= 97 && c <= 102) // a-f
+    || (c >= 65 && c <= 70) // A-F
+    || c === 79 || c === 111 // O, o
+    || c === 73 || c === 105 || c === 108 || c === 76 || c === 124 // I, i, l, L, |
+    || c === 90 || c === 122 // Z, z
+    || c === 83 || c === 115 // S, s
+    || c === 71 || c === 103 // G, g
+    || c === 84 // T
+    || c === 113; // q
+}
+
+function matchPlaceholderAt(value, offset) {
+  TOKEN_STICKY.lastIndex = offset;
+  const canonical = TOKEN_STICKY.exec(value);
+  if (canonical) return canonical[0];
+  LOOKALIKE_TOKEN_STICKY.lastIndex = offset;
+  const lookalike = LOOKALIKE_TOKEN_STICKY.exec(value);
+  return lookalike ? lookalike[0] : null;
+}
+
 function possibleTail(value, offset) {
-  const remaining = value.length - offset;
-  if (remaining <= 0 || remaining >= TOKEN_LENGTH) return false;
-  if (remaining <= START.length) {
-    for (let i = 0; i < remaining; i++) {
-      if (value.charCodeAt(offset + i) !== START.charCodeAt(i)) return false;
-    }
-    return true;
+  const len = value.length;
+  const remaining = len - offset;
+  if (remaining <= 0 || remaining >= MAX_LOOKALIKE_TOKEN_LENGTH) return false;
+  let p = offset;
+  if (!isOpenBrace(value.charCodeAt(p))) return false;
+  if (++p === len) return true;
+  if (!isOpenBrace(value.charCodeAt(p))) return false;
+  if (++p === len) return true;
+  if (value.charCodeAt(p) === 32) {
+    if (++p === len) return true;
   }
-  for (let i = 0; i < START.length; i++) {
-    if (value.charCodeAt(offset + i) !== START.charCodeAt(i)) return false;
+  let c = value.charCodeAt(p);
+  if (c !== 67 && c !== 99) return false; // C/c
+  if (++p === len) return true;
+  c = value.charCodeAt(p);
+  if (c !== 67 && c !== 99) return false; // C/c
+  if (++p === len) return true;
+  c = value.charCodeAt(p);
+  if (c !== 68 && c !== 100 && c !== 48 && c !== 79 && c !== 111) return false; // D/d/0/O/o
+  if (++p === len) return true;
+  c = value.charCodeAt(p);
+  if (c !== 88 && c !== 120) return false; // X/x
+  if (++p === len) return true;
+  c = value.charCodeAt(p);
+  if (c !== 95 && c !== 45 && c !== 32) return false; // _, -, space
+  if (++p === len) return true;
+  let payloadLen = 0;
+  while (p < len && payloadLen < 24 && isLookalikePayloadCode(value.charCodeAt(p))) {
+    p++;
+    payloadLen++;
   }
-  let end = value.length;
-  if (value.charCodeAt(end - 1) === 125 /* } */) end--;
-  const hexLen = end - (offset + START.length);
-  if (hexLen > 24) return false;
-  for (let i = offset + START.length; i < end; i++) {
-    const code = value.charCodeAt(i);
-    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) return false;
+  if (p === len) return true;
+  if (payloadLen < 24) return false;
+  if (value.charCodeAt(p) === 32) {
+    if (++p === len) return true;
   }
-  return true;
+  if (isCloseBrace(value.charCodeAt(p))) {
+    if (++p === len) return true;
+  }
+  return false;
 }
 
 // Validate streamed JSON without retaining its values. Only container states,
@@ -188,20 +252,19 @@ function fragments(session, json, onRetained) {
   return {
     push(delta) {
       if (!json) {
-        if (!tail && delta.indexOf("{") === -1) return delta;
+        if (!tail && delta.indexOf("{") === -1 && delta.indexOf("｛") === -1) return delta;
         const value = tail ? tail + delta : delta;
         tail = "";
         let lastEmit = 0, out = "";
-        let at = value.indexOf("{");
+        let at = findNextOpenBrace(value);
         while (at !== -1) {
-          TOKEN_STICKY.lastIndex = at;
-          const match = TOKEN_STICKY.exec(value);
-          if (match) {
+          const matched = matchPlaceholderAt(value, at);
+          if (matched) {
             if (at > lastEmit) out += value.slice(lastEmit, at);
-            out += restoreText ? restoreText(match[0]) : match[0];
-            at += TOKEN_LENGTH;
+            out += restoreText ? restoreText(matched) : matched;
+            at += matched.length;
             lastEmit = at;
-            at = value.indexOf("{", at);
+            at = findNextOpenBrace(value, at);
             continue;
           }
           if (possibleTail(value, at)) {
@@ -210,7 +273,7 @@ function fragments(session, json, onRetained) {
             lastEmit = value.length;
             break;
           }
-          at = value.indexOf("{", at + 1);
+          at = findNextOpenBrace(value, at + 1);
         }
         if (lastEmit === 0) return value;
         if (lastEmit < value.length) out += value.slice(lastEmit);
@@ -223,14 +286,13 @@ function fragments(session, json, onRetained) {
       let lastEmit = 0, out = "";
       for (let at = 0; at < len;) {
         const code = value.charCodeAt(at);
-        if (code === 123 /* { */ && parser.valueString()) {
-          TOKEN_STICKY.lastIndex = at;
-          const match = TOKEN_STICKY.exec(value);
-          if (match) {
+        if (isOpenBrace(code) && parser.valueString()) {
+          const matched = matchPlaceholderAt(value, at);
+          if (matched) {
             if (at > lastEmit) out += value.slice(lastEmit, at);
-            const restored = restoreText ? restoreText(match[0]) : match[0];
+            const restored = restoreText ? restoreText(matched) : matched;
             out += JSON.stringify(restored).slice(1, -1);
-            at += TOKEN_LENGTH;
+            at += matched.length;
             lastEmit = at;
             continue;
           }
@@ -247,7 +309,7 @@ function fragments(session, json, onRetained) {
           if (plainRole === ROLE_VALUE) {
             while (at < len) {
               const c = value.charCodeAt(at);
-              if (c < 32 || c === 34 || c === 92 || c === 123) break;
+              if (c < 32 || c === 34 || c === 92 || c === 123 || c === FULLWIDTH_LBRACE) break;
               at++;
             }
           } else {
@@ -346,7 +408,7 @@ function scanJsonString(str, pos, end, forbidBrace) {
       pos++;
       continue;
     }
-    if (c < 32 || (forbidBrace && c === 123 /* { */)) return -1;
+    if (c < 32 || (forbidBrace && (c === 123 /* { */ || c === FULLWIDTH_LBRACE))) return -1;
     pos++;
   }
   return -1;
@@ -699,7 +761,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
     if (deltaType === "thinking_delta" || deltaType === "signature_delta" || REASONING_EVENT_PATTERN.test(eventType)) return emit(wire, event);
     if (eventType === "error" || eventType === "response.failed" || eventType === "response.incomplete") {
       ended = true; clear();
-      return data.includes(START) ? emit(wire, session.restoreValue(event), true) : emit(wire, event);
+      return (hasPossiblePlaceholder(data) || data.includes("\\u")) ? emit(wire, session.restoreValue(event), true) : emit(wire, event);
     }
     let target, field, kind, changed = false, before = "";
     if (eventType === "content_block_delta" && deltaType === "input_json_delta") { target = event.delta; field = "partial_json"; kind = "json"; }
@@ -712,12 +774,12 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
       channelType = kind;
       if (typeof target[field] !== "string") throw fail("stream_invalid");
       const original = target[field];
-      if (kind === "text" && channels.size === 0 && maxChannels > 0 && eventType !== "response.output_item.added" && original.indexOf("{") === -1) {
+      if (kind === "text" && channels.size === 0 && maxChannels > 0 && eventType !== "response.output_item.added" && original.indexOf("{") === -1 && original.indexOf("｛") === -1) {
         return emit(wire, event, false);
       }
       const id = eventType.startsWith("content_block_") ? "m:" + event.index : key(event);
       let channel = channels.get(id);
-      if (kind === "text" && !channel && channels.size < maxChannels && original.indexOf("{") === -1) {
+      if (kind === "text" && !channel && channels.size < maxChannels && original.indexOf("{") === -1 && original.indexOf("｛") === -1) {
         return emit(wire, event, false);
       }
       if (!channel) {
@@ -773,7 +835,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
         }
         for (const entry of aliases.values()) bufferedBytes -= entry.bytes; aliases.clear();
       }
-      if (data.includes(START)) {
+      if (hasPossiblePlaceholder(data) || data.includes("\\u")) {
         const restored = session.restoreValue(event);
         if (restored !== event && JSON.stringify(restored) !== JSON.stringify(event)) { event = restored; changed = true; }
       }

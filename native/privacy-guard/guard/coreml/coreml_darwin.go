@@ -206,8 +206,11 @@ static char *gmlRunSlot(void *mp, int slotIdx, const float *x, const float *mask
 import "C"
 
 import (
+	"context"
 	"errors"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -229,11 +232,19 @@ func Compile(pkg, out string) error {
 }
 
 // Model is a compiled program, opened for the Neural Engine, the GPU or
-// the CPU, whichever CoreML picks; it is let go with the last reference.
+// the CPU, whichever CoreML picks; callers may release it deterministically
+// with Close, and a GC cleanup acts as a safety net.
 type Model struct {
-	m      unsafe.Pointer
-	slots  chan int
-	SeqLen int
+	mu         sync.RWMutex
+	m          unsafe.Pointer
+	closed     bool
+	closing    atomic.Bool
+	closeMu    sync.Mutex
+	closeDone  chan struct{}
+	cleanup    runtime.Cleanup
+	hasCleanup bool
+	slots      chan int
+	SeqLen     int
 	// Device is where CoreML's plan runs most of the program, by its
 	// estimated cost: "Neural Engine", "GPU" or "CPU"; "" where the plan
 	// can't be read (before macOS 14.4), and DeviceErr says why.
@@ -318,19 +329,102 @@ func OpenWithOptions(path string, seqLen int, preferNE, checkPlan bool) (*Model,
 	} else if preferNE {
 		m.Device = "Neural Engine"
 	}
-	runtime.AddCleanup(m, func(p unsafe.Pointer) { C.gmlClose(p) }, p)
+	m.cleanup = runtime.AddCleanup(m, func(p unsafe.Pointer) { C.gmlClose(p) }, p)
+	m.hasCleanup = true
 	return m, nil
+}
+
+func (m *Model) closeSync() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	p := m.m
+	m.m = nil
+	cleanup := m.cleanup
+	hasCleanup := m.hasCleanup
+	m.cleanup = runtime.Cleanup{}
+	m.hasCleanup = false
+	m.mu.Unlock()
+	if hasCleanup {
+		cleanup.Stop()
+	}
+	runtime.KeepAlive(m)
+	if p != nil {
+		C.gmlClose(p)
+	}
+}
+
+func (m *Model) startClose() <-chan struct{} {
+	m.closing.Store(true)
+	m.closeMu.Lock()
+	if m.closeDone == nil {
+		done := make(chan struct{})
+		m.closeDone = done
+		go func() {
+			m.closeSync()
+			close(done)
+		}()
+	}
+	done := m.closeDone
+	m.closeMu.Unlock()
+	return done
+}
+
+// Close deterministically releases CoreML model and slot buffers after waiting
+// for any in-flight predictions on this model to finish. It is safe to call
+// multiple times and on zero-value or nil receivers.
+func (m *Model) Close() {
+	if m == nil {
+		return
+	}
+	<-m.startClose()
+}
+
+// CloseContext behaves like Close but stops waiting once ctx expires.
+// Underlying CoreML handles remain safe while any in-flight prediction holds
+// the read lock and are released once that prediction returns.
+func (m *Model) CloseContext(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := m.startClose()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Run is the logits [valid, k] for x [valid, h] (zero-padded to s) and mask [s].
 func (m *Model) Run(x, mask []float32, valid, s, h, k int) ([]float32, error) {
+	if m == nil || m.closing.Load() {
+		return nil, errors.New("model closed")
+	}
 	if valid < 1 || valid > s || len(x) != valid*h || len(mask) != s {
 		return nil, errors.New("inputs of another size")
 	}
 	out := make([]float32, valid*k)
+	m.mu.RLock()
+	if m.closed || m.m == nil {
+		m.mu.RUnlock()
+		return nil, errors.New("model closed")
+	}
 	slot := <-m.slots
 	ce := C.gmlRunSlot(m.m, C.int(slot), (*C.float)(&x[0]), (*C.float)(&mask[0]), C.long(valid), C.long(s), C.long(h), (*C.float)(&out[0]), C.long(k))
 	m.slots <- slot
+	m.mu.RUnlock()
 	runtime.KeepAlive(m)
 	if ce != nil {
 		defer C.free(unsafe.Pointer(ce))

@@ -65,10 +65,11 @@ type net struct {
 }
 
 func loadNet(path string) (*net, error) {
-	ts, err := readONNX(path)
+	ts, release, err := readONNX(path)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 	var missing error
 	get := func(name string, dtype int, dims ...int64) *tensor {
 		t := ts[name]
@@ -552,7 +553,10 @@ func layerNorm(x []float32, rows int, w, b []float32) {
 // maxPos tokens with its <s> and </s>: [len(ids), labels], read over procs
 // goroutines.
 func (nt *net) logits(ids []int, procs int) []float32 {
-	return nt.encode(nt.embed(ids, 0), len(ids), procs)
+	n := len(ids)
+	eb, x := acquireEmbedBuf(n * hidden)
+	defer releaseEmbedBuf(eb, n*hidden)
+	return nt.encode(nt.embedInto(ids, x), n, procs)
 }
 
 // embed is the layer-normed embeddings of ids, [len(ids), hidden], in a
@@ -560,6 +564,12 @@ func (nt *net) logits(ids []int, procs int) []float32 {
 func (nt *net) embed(ids []int, rows int) []float32 {
 	n := len(ids)
 	x := make([]float32, max(n, rows)*hidden)
+	nt.embedInto(ids, x[:n*hidden])
+	return x
+}
+
+func (nt *net) embedInto(ids []int, x []float32) []float32 {
+	n := len(ids)
 	for t, id := range ids {
 		row := x[t*hidden : t*hidden+hidden]
 		w := nt.word[id*hidden : id*hidden+hidden]
@@ -569,7 +579,7 @@ func (nt *net) embed(ids []int, rows int) []float32 {
 		}
 	}
 	layerNorm(x, n, nt.embLNw, nt.embLNb)
-	return x
+	return x[:n*hidden]
 }
 
 // encode is the classifier's scores for embeddings x of n tokens, over

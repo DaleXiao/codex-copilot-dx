@@ -5,8 +5,88 @@ import { privacyFailure } from "./privacy-model.mjs";
 import { PRIVACY_UTF16_SPANS } from "./privacy-detection.mjs";
 import { markRequestObservation, markResponseTerminal } from "./stream-performance.mjs";
 
-const TOKEN_START = "{{CCDX_", tokenPattern = /\{\{CCDX_[a-f0-9]{24}\}\}/g;
+const TOKEN_START = "{{CCDX_";
 const wholeTokenPattern = /^\{\{CCDX_[a-f0-9]{24}\}\}$/;
+const lookalikeTokenPattern = /(?:[\{｛]{2}) ?[Cc][Cc][Dd0Oo][Xx][_\- ]([0-9A-Fa-fOoIilL|ZzSsGgTq]{24}) ?(?:[\}｝]{2})/g;
+const OCR_PAYLOAD_MAP = Object.freeze({
+  A: "a", B: "b", C: "c", D: "d", E: "e", F: "f",
+  O: "0", o: "0",
+  I: "1", i: "1", l: "1", L: "1", "|": "1",
+  Z: "2", z: "2",
+  S: "5", s: "5",
+  G: "6", g: "6",
+  T: "7",
+  q: "9",
+});
+const HEX_CONFUSABLE = Object.freeze({
+  0: "689cd",
+  1: "7f",
+  2: "7",
+  3: "89e",
+  4: "a",
+  5: "68",
+  6: "058be",
+  7: "12",
+  8: "03569b",
+  9: "038a",
+  a: "49de",
+  b: "68d",
+  c: "0e",
+  d: "0ab",
+  e: "36ac",
+  f: "1",
+});
+const MAX_CONFUSABLE_HEX_DIFFS = 2;
+function hasPossiblePlaceholder(text) {
+  return text.indexOf("{{") !== -1 || text.indexOf("｛") !== -1;
+}
+function normalizeLookalikePayload(payload) {
+  let out = "";
+  for (let i = 0; i < payload.length; i++) {
+    const ch = payload[i];
+    const code = ch.charCodeAt(0);
+    if ((code >= 48 && code <= 57) || (code >= 97 && code <= 102)) {
+      out += ch;
+      continue;
+    }
+    const mapped = OCR_PAYLOAD_MAP[ch];
+    if (!mapped) return null;
+    out += mapped;
+  }
+  return out.length === 24 ? out : null;
+}
+function findUniqueConfusableMatch(values, normalizedHex) {
+  let bestDist = MAX_CONFUSABLE_HEX_DIFFS + 1;
+  let bestKey = null;
+  let bestVal;
+  let tied = false;
+  for (const [key, val] of values) {
+    if (key.length !== 33) continue;
+    let dist = 0;
+    for (let i = 0; i < 24; i++) {
+      const a = normalizedHex[i];
+      const b = key[7 + i];
+      if (a === b) continue;
+      const conf = HEX_CONFUSABLE[a];
+      if (!conf || conf.indexOf(b) === -1) {
+        dist = MAX_CONFUSABLE_HEX_DIFFS + 1;
+        break;
+      }
+      dist++;
+      if (dist > MAX_CONFUSABLE_HEX_DIFFS || dist > bestDist) break;
+    }
+    if (dist > MAX_CONFUSABLE_HEX_DIFFS) continue;
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestKey = key;
+      bestVal = val;
+      tied = false;
+    } else if (dist === bestDist) {
+      tied = true;
+    }
+  }
+  return bestKey && !tied ? { key: bestKey, value: bestVal } : null;
+}
 const embeddedMedia = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,\s]+)*;base64,[a-z0-9+/]+={0,2}$/i;
 const SESSION_MAPPINGS = Symbol("privacy-session-mappings");
 export const privacySessionMappings = session => [...(session?.[SESSION_MAPPINGS] || [])];
@@ -353,7 +433,63 @@ function cowSetPath(root, cloned, fieldPath, value) {
   return nextRoot;
 }
 
-export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false } = {}) {
+const valueOnlyUrlPrefix = /^[a-z][a-z0-9+.-]*:\/\//i;
+const valueOnlyEnvPrefix = /^(?:["'`]?[A-Za-z_][A-Za-z0-9_.-]{0,40}["'`]?\s*=(?![=>])\s*)/;
+const valueOnlyColonPrefixes = [
+  /^[\p{Script=Han}A-Za-z0-9_ .-]{1,32}\s*：\s*/u,
+  /^["'][A-Za-z_][A-Za-z0-9_ .-]{0,40}["']\s*:\s*/,
+  /^[A-Za-z][A-Za-z0-9_ -]{0,36}:\s+/,
+  /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|authorization|token|secret|credential|email|phone|tel|mobile|account|address|card|name|密钥|密码|令牌|口令|邮箱|手机|电话|账号|卡号|地址|姓名)\s*:\s*/i,
+];
+const valueOnlySchemePrefix = /^(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+/i;
+
+function trimSpanToValue(text, origStart, origEnd, kind) {
+  let start = origStart, end = origEnd;
+  while (start < end && /\s/.test(text[start])) start++;
+  while (end > start && /\s/.test(text[end - 1])) end--;
+  if (end <= start) return { start: origStart, end: origEnd };
+  const initial = text.slice(start, end);
+  if (initial.startsWith("-----BEGIN ") || kind === "url" || valueOnlyUrlPrefix.test(initial)) {
+    return { start, end };
+  }
+  for (let pass = 0; pass < 3 && start < end; pass++) {
+    const slice = text.slice(start, end);
+    let trimmed = 0;
+    const envMatch = valueOnlyEnvPrefix.exec(slice);
+    if (envMatch && slice.length - envMatch[0].length >= 2) {
+      trimmed = envMatch[0].length;
+    } else {
+      for (const pattern of valueOnlyColonPrefixes) {
+        const m = pattern.exec(slice);
+        if (m && slice.length - m[0].length >= 2) {
+          trimmed = m[0].length;
+          break;
+        }
+      }
+      if (!trimmed && kind === "secret") {
+        const schemeMatch = valueOnlySchemePrefix.exec(slice);
+        if (schemeMatch && slice.length - schemeMatch[0].length >= 2) {
+          trimmed = schemeMatch[0].length;
+        }
+      }
+    }
+    if (!trimmed) break;
+    start += trimmed;
+    while (start < end && /\s/.test(text[start])) start++;
+  }
+  if (end - start >= 3) {
+    const first = text[start], last = text[end - 1];
+    if (first === last && (first === '"' || first === "'" || first === "`") && !text.slice(start + 1, end - 1).includes(first)) {
+      start++;
+      end--;
+    }
+  }
+  while (start < end && /\s/.test(text[start])) start++;
+  while (end > start && /\s/.test(text[end - 1])) end--;
+  return end > start ? { start, end } : { start: origStart, end: origEnd };
+}
+
+export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false } = {}) {
   const spans = rules(text, personal);
   if (forceSecret && text) spans.push({ start: 0, end: text.length, kind: "secret" });
   if (modelSpans && modelSpans.length) {
@@ -361,8 +497,11 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
     if (preconverted) {
       for (const span of preconverted) {
         if (span.score < 0.8 || span.label !== "common_secret" && !(personal && personalKinds.has(span.label))) continue;
-        if (!modelSpanFits(text, span.start, span.end, span.label)) continue;
-        spans.push({ start: span.start, end: span.end, kind: span.label === "common_secret" ? "secret" : span.label });
+        const kind = span.label === "common_secret" ? "secret" : span.label;
+        let start = span.start, end = span.end;
+        if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
+        if (!modelSpanFits(text, start, end, span.label)) continue;
+        spans.push({ start, end, kind });
       }
     } else {
       const textBytes = Buffer.from(text);
@@ -380,8 +519,10 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
           end = utf8ByteToUtf16Offset(textBytes, span.start, start, span.end);
           cursorByte = span.end;cursorUtf16 = end;
         }
+        const kind = span.label === "common_secret" ? "secret" : span.label;
+        if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
         if (!modelSpanFits(text, start, end, span.label)) continue;
-        spans.push({ start, end, kind: span.label === "common_secret" ? "secret" : span.label });
+        spans.push({ start, end, kind });
       }
     }
   }
@@ -457,14 +598,40 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   if(measure)onTiming({ scan_ms: Math.round(scanEnd-started), detection_ms: Math.round(detectionEnd-scanEnd),
     merge_ms: Math.round(performance.now()-detectionEnd) });
   const restoreText = (text, observe) => {
-    if (!text.includes(TOKEN_START)) return text;
+    if (!hasPossiblePlaceholder(text)) return text;
     let changed = false;
-    const replaced = text.replace(tokenPattern, token => {
-      const restored = values.get(token);
-      observe?.(token, restored !== undefined);
-      if (restored === undefined) return token;
-      changed = true;
-      return restored;
+    const replaced = text.replace(lookalikeTokenPattern, (raw, payload) => {
+      const isCanonical = wholeTokenPattern.test(raw);
+      if (isCanonical) {
+        const exact = values.get(raw);
+        if (exact !== undefined) {
+          observe?.(raw, true);
+          changed = true;
+          return exact;
+        }
+      }
+      const normalized = isCanonical ? payload : normalizeLookalikePayload(payload);
+      if (normalized) {
+        if (!isCanonical) {
+          const canonical = `${TOKEN_START}${normalized}}}`;
+          const direct = values.get(canonical);
+          if (direct !== undefined) {
+            observe?.(canonical, true);
+            changed = true;
+            return direct;
+          }
+        }
+        if (values.size > 0) {
+          const fuzzy = findUniqueConfusableMatch(values, normalized);
+          if (fuzzy) {
+            observe?.(fuzzy.key, true);
+            changed = true;
+            return fuzzy.value;
+          }
+        }
+      }
+      if (isCanonical) observe?.(raw, false);
+      return raw;
     });
     return changed ? replaced : text;
   };
@@ -498,7 +665,7 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     return out || value;
   }
   function restoreArguments(text, observe) {
-    if (!text.includes(TOKEN_START) && !text.includes("\\u")) return text;
+    if (!hasPossiblePlaceholder(text) && !text.includes("\\u")) return text;
     try {
       const parsed = parseToolArguments(text), restored = restoreValue(parsed, true, observe);
       return restored === parsed ? text : JSON.stringify(restored);

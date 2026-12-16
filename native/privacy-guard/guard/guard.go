@@ -42,6 +42,8 @@ type Model struct {
 	warmClosed  bool
 	warmCancel  context.CancelFunc
 	warmWg      sync.WaitGroup
+	closeDone   chan struct{}
+	closeML     func(*coreml.Model)
 	// MLErr is why CoreML isn't used, on a Mac.
 	MLErr error
 	// mlFail is why CoreML's last read failed and bert.go read the window
@@ -125,13 +127,21 @@ func Load(dir string) (*Model, error) {
 	}
 	nt, netErr = loadNet(filepath.Join(dir, "model_int8.onnx"))
 	wg.Wait()
+	closeML := func() {
+		if ml != nil {
+			ml.Close()
+		}
+	}
 	if tokErr != nil {
+		closeML()
 		return nil, fmt.Errorf("tokenizer: %w", tokErr)
 	}
 	if netErr != nil {
+		closeML()
 		return nil, fmt.Errorf("model: %w", netErr)
 	}
 	if nt.labels != len(labels) {
+		closeML()
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
 	m := &Model{dir: dir, tok: tok, net: nt}
@@ -173,7 +183,13 @@ func (m *Model) openReadyCompactBucketsContext(ctx context.Context) []int {
 		spec := coremlCompactSpecs[i]
 		path := coremlCachePathFor(m.dir, spec)
 		if bm, err := coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, false); err == nil {
-			m.mlBuckets[i].Store(bm)
+			if ctx.Err() != nil {
+				bm.Close()
+				return nil
+			}
+			if prev := m.mlBuckets[i].Swap(bm); prev != nil {
+				prev.Close()
+			}
 		}
 	}
 	return missing
@@ -198,9 +214,15 @@ func (m *Model) compileCompactBucketsContext(ctx context.Context, indices []int)
 		}
 		spec := coremlCompactSpecs[i]
 		path := coremlCachePathFor(m.dir, spec)
-		if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil && bm.Device == "Neural Engine" {
-			markCompactCoreMLReady(path)
-			m.mlBuckets[i].Store(bm)
+		if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil {
+			if bm.Device == "Neural Engine" && ctx.Err() == nil {
+				markCompactCoreMLReady(path)
+				if prev := m.mlBuckets[i].Swap(bm); prev != nil {
+					prev.Close()
+				}
+			} else {
+				bm.Close()
+			}
 		}
 	}
 }
@@ -239,27 +261,79 @@ func (m *Model) triggerCompactBucketWarmup() {
 	}()
 }
 
-// Close cancels pending background CoreML bucket warmup and waits for any
-// in-flight open or compile step to finish so e5rt does not strand temporary
-// bundles on process exit.
-func (m *Model) Close() {
-	_ = m.CloseContext(context.Background())
+func (m *Model) closeCoreMLModel(bm *coreml.Model) {
+	if bm == nil {
+		return
+	}
+	if m.closeML != nil {
+		m.closeML(bm)
+		return
+	}
+	bm.Close()
 }
 
-// CloseContext behaves like Close but stops waiting once ctx expires.
-func (m *Model) CloseContext(ctx context.Context) error {
+func (m *Model) startClose() <-chan struct{} {
 	m.warmMu.Lock()
 	m.warmClosed = true
 	cancel := m.warmCancel
+	done := m.closeDone
+	if done == nil {
+		done = make(chan struct{})
+		m.closeDone = done
+		go func() {
+			defer close(done)
+			m.warmWg.Wait()
+			var wg sync.WaitGroup
+			closeAsync := func(bm *coreml.Model) {
+				if bm == nil {
+					return
+				}
+				wg.Add(1)
+				go func(model *coreml.Model) {
+					defer wg.Done()
+					m.closeCoreMLModel(model)
+				}(bm)
+			}
+			for i := range m.mlBuckets {
+				closeAsync(m.mlBuckets[i].Swap(nil))
+			}
+			closeAsync(m.ml)
+			wg.Wait()
+		}()
+	}
 	m.warmMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		m.warmWg.Wait()
-		close(done)
-	}()
+	return done
+}
+
+// Close cancels pending background CoreML bucket warmup, releases CoreML
+// handles, and waits for any in-flight open, compile, or prediction step to
+// finish so e5rt does not strand temporary bundles on process exit.
+func (m *Model) Close() {
+	if m == nil {
+		return
+	}
+	_ = m.CloseContext(context.Background())
+}
+
+// CloseContext behaves like Close but stops waiting once ctx expires,
+// including while waiting for background warmup or a CoreML Close() blocked
+// behind an in-flight prediction.
+func (m *Model) CloseContext(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := m.startClose()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
 	select {
 	case <-done:
 		return nil

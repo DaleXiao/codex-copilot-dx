@@ -27,7 +27,7 @@ function activeRuntimeExclude(root) {
 }
 
 // Explicit invocation only. One repair and one affected recheck per operation.
-export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
+export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, arch = process.arch, fetchImpl = fetch,
   adapterRunning = false,
   command = inspectWindowsCommand, config = repairCodexConfig, inspectConfig = inspectCodexConfig,
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
@@ -170,7 +170,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
     });
   }
   if (platform === "darwin") {
-    const compiledPaths = privacyPaths({ home, env, platform });
+    const compiledPaths = privacyPaths({ home, env, platform, arch });
     let compiledCache = null;
     try { compiledCache = inspectCompiledCache(compiledPaths, { platform }); } catch { compiledCache = null; }
     if (compiledCache?.exists && compiledCache.needsPrune) {

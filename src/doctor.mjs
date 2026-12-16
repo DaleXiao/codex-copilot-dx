@@ -200,6 +200,7 @@ export async function collectDoctorChecks({
   inspectCredentialPermissionsFn = inspectCredentialPermissions,
   env = process.env,
   platform = process.platform,
+  arch = process.arch,
   inspectWindowsCommandFn = inspectWindowsCommand,
   readPredictionSettingsFn = readPredictionSettings,
   inspectPredictionEnvironmentFn = inspectPredictionEnvironment,
@@ -382,7 +383,7 @@ export async function collectDoctorChecks({
 
   if (platform === "darwin") {
     try {
-      const report = inspectPrivacyCompiledCacheFn(privacyPaths({ home, env, platform }), { platform });
+      const report = inspectPrivacyCompiledCacheFn(privacyPaths({ home, env, platform, arch }), { platform });
       if (report?.exists && report.needsPrune) {
         const details = [];
         if (report.deadTmpBundles?.length) details.push(`${report.deadTmpBundles.length} dead temporary bundle(s)`);

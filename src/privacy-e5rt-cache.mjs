@@ -75,19 +75,57 @@ function hardlinkKey(stat) {
   return `${dev}:${stat.ino}`;
 }
 
+function mergeSharedInodes(target, source) {
+  if (!source) return;
+  for (const [key, size] of source) {
+    if (!target.has(key)) target.set(key, size);
+  }
+}
+
+function addInodesToSet(target, source) {
+  if (!source) return;
+  for (const key of source.keys()) {
+    target.add(key);
+  }
+}
+
+function computeIncrementalBytes(item, ownedInodes) {
+  let total = item.uniqueBytes || 0;
+  if (item.sharedInodes) {
+    for (const [key, size] of item.sharedInodes) {
+      if (!ownedInodes.has(key)) total += size;
+    }
+  }
+  return total;
+}
+
+function claimReclaimableBytes(item, retainedInodes, claimedInodes) {
+  let total = item.uniqueBytes || 0;
+  if (item.sharedInodes) {
+    for (const [key, size] of item.sharedInodes) {
+      if (retainedInodes.has(key) || claimedInodes.has(key)) continue;
+      claimedInodes.add(key);
+      total += size;
+    }
+  }
+  return total;
+}
+
 function inspectTreeMetrics(dirPath, { maxDepth = DEFAULT_MAX_DEPTH, maxEntries = DEFAULT_MAX_ENTRIES, seenInodes } = {}) {
   const seen = seenInodes instanceof Set ? seenInodes : new Set();
+  const sharedInodes = new Map();
   let rootStat;
   try {
     rootStat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
   } catch {
-    return { bytes: 0, fileCount: 0, newestMtimeMs: 0, hasAnalyticsMil: false, hasMilHash: false };
+    return { bytes: 0, uniqueBytes: 0, sharedInodes, fileCount: 0, newestMtimeMs: 0, hasAnalyticsMil: false, hasMilHash: false };
   }
   if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return { bytes: 0, fileCount: 0, newestMtimeMs: 0, hasAnalyticsMil: false, hasMilHash: false };
+    return { bytes: 0, uniqueBytes: 0, sharedInodes, fileCount: 0, newestMtimeMs: 0, hasAnalyticsMil: false, hasMilHash: false };
   }
   const stack = [{ dir: dirPath, depth: 0 }];
   let bytes = 0;
+  let uniqueBytes = 0;
   let fileCount = 0;
   let newestMtimeMs = rootStat.mtimeMs;
   let hasAnalyticsMil = false;
@@ -117,8 +155,11 @@ function inspectTreeMetrics(dirPath, { maxDepth = DEFAULT_MAX_DEPTH, maxEntries 
           if (entry.name === "model.milhash" && size > 0) hasMilHash = true;
           const key = hardlinkKey(stat);
           if (key) {
+            if (!sharedInodes.has(key)) sharedInodes.set(key, size);
             if (seen.has(key)) continue;
             seen.add(key);
+          } else {
+            uniqueBytes += size;
           }
           bytes += size;
         } catch {}
@@ -133,7 +174,7 @@ function inspectTreeMetrics(dirPath, { maxDepth = DEFAULT_MAX_DEPTH, maxEntries 
       }
     }
   }
-  return { bytes, fileCount, newestMtimeMs, hasAnalyticsMil, hasMilHash };
+  return { bytes, uniqueBytes, sharedInodes, fileCount, newestMtimeMs, hasAnalyticsMil, hasMilHash };
 }
 
 function parseTmpBundlePid(name) {
@@ -158,6 +199,10 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
     return null;
   }
   let bytes = 0;
+  let uniqueBytes = 0;
+  const sharedInodes = new Map();
+  let retainedUniqueBytes = 0;
+  const retainedSharedInodes = new Map();
   let newestMtimeMs = rootStat.mtimeMs;
   let finalBundleCount = 0;
   let hasAnalyticsMil = false;
@@ -174,6 +219,8 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
       if (entry.name.startsWith(".tmp.")) {
         const metrics = inspectTreeMetrics(childPath, { seenInodes });
         bytes += metrics.bytes;
+        uniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(sharedInodes, metrics.sharedInodes);
         if (metrics.newestMtimeMs > newestMtimeMs) newestMtimeMs = metrics.newestMtimeMs;
         const pid = parseTmpBundlePid(entry.name);
         const live = pid !== null
@@ -181,13 +228,33 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
           : (nowMs - metrics.newestMtimeMs) < tmpFallbackAgeMs;
         if (live) {
           hasLiveTmp = true;
-          liveTmpBundles.push({ path: childPath, parentDir: hashDirPath, pid, bytes: metrics.bytes });
+          retainedUniqueBytes += metrics.uniqueBytes;
+          mergeSharedInodes(retainedSharedInodes, metrics.sharedInodes);
+          liveTmpBundles.push({
+            path: childPath,
+            parentDir: hashDirPath,
+            pid,
+            bytes: metrics.bytes,
+            uniqueBytes: metrics.uniqueBytes,
+            sharedInodes: metrics.sharedInodes,
+          });
         } else {
-          deadTmpBundles.push({ path: childPath, parentDir: hashDirPath, pid, bytes: metrics.bytes });
+          deadTmpBundles.push({
+            path: childPath,
+            parentDir: hashDirPath,
+            pid,
+            bytes: metrics.bytes,
+            uniqueBytes: metrics.uniqueBytes,
+            sharedInodes: metrics.sharedInodes,
+          });
         }
       } else if (entry.name.endsWith(".bundle")) {
         const metrics = inspectTreeMetrics(childPath, { seenInodes });
         bytes += metrics.bytes;
+        uniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(sharedInodes, metrics.sharedInodes);
+        retainedUniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(retainedSharedInodes, metrics.sharedInodes);
         if (metrics.newestMtimeMs > newestMtimeMs) newestMtimeMs = metrics.newestMtimeMs;
         if (metrics.fileCount > 0) {
           finalBundleCount++;
@@ -196,6 +263,10 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
       } else {
         const metrics = inspectTreeMetrics(childPath, { seenInodes });
         bytes += metrics.bytes;
+        uniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(sharedInodes, metrics.sharedInodes);
+        retainedUniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(retainedSharedInodes, metrics.sharedInodes);
         if (metrics.newestMtimeMs > newestMtimeMs) newestMtimeMs = metrics.newestMtimeMs;
         if (metrics.fileCount > 0) otherFileCount += metrics.fileCount;
         if (metrics.hasAnalyticsMil) hasAnalyticsMil = true;
@@ -214,8 +285,16 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
           otherFileCount++;
         }
         const key = hardlinkKey(stat);
-        if (!key || !seenInodes.has(key)) {
-          if (key) seenInodes.add(key);
+        if (key) {
+          if (!sharedInodes.has(key)) sharedInodes.set(key, size);
+          if (!retainedSharedInodes.has(key)) retainedSharedInodes.set(key, size);
+          if (!seenInodes.has(key)) {
+            seenInodes.add(key);
+            bytes += size;
+          }
+        } else {
+          uniqueBytes += size;
+          retainedUniqueBytes += size;
           bytes += size;
         }
       } catch {}
@@ -228,6 +307,10 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
   return {
     path: hashDirPath,
     bytes,
+    uniqueBytes,
+    sharedInodes,
+    retainedUniqueBytes,
+    retainedSharedInodes,
     mtimeMs: newestMtimeMs,
     finalBundleCount,
     hasAnalyticsMil,
@@ -242,6 +325,10 @@ function analyzeE5rtHashDir(hashDirPath, { nowMs, processAlive, tmpFallbackAgeMs
 
 function scanBuildForTmpAndBytes(buildDirPath, { nowMs, processAlive, tmpFallbackAgeMs, seenInodes }) {
   let bytes = 0;
+  let uniqueBytes = 0;
+  const sharedInodes = new Map();
+  let nonDeadUniqueBytes = 0;
+  const nonDeadSharedInodes = new Map();
   let hasLiveTmp = false;
   const deadTmpBundles = [];
   const liveTmpBundles = [];
@@ -249,7 +336,7 @@ function scanBuildForTmpAndBytes(buildDirPath, { nowMs, processAlive, tmpFallbac
   try {
     entries = fs.readdirSync(buildDirPath, { withFileTypes: true });
   } catch {
-    return { bytes: 0, hasLiveTmp: false, deadTmpBundles, liveTmpBundles };
+    return { bytes: 0, uniqueBytes: 0, sharedInodes, nonDeadUniqueBytes: 0, nonDeadSharedInodes, hasLiveTmp: false, deadTmpBundles, liveTmpBundles };
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
@@ -258,13 +345,31 @@ function scanBuildForTmpAndBytes(buildDirPath, { nowMs, processAlive, tmpFallbac
       if (entry.name.startsWith(".tmp.")) {
         const metrics = inspectTreeMetrics(childPath, { seenInodes });
         bytes += metrics.bytes;
+        uniqueBytes += metrics.uniqueBytes;
+        mergeSharedInodes(sharedInodes, metrics.sharedInodes);
         const pid = parseTmpBundlePid(entry.name);
         const live = pid !== null ? processAlive(pid) : (nowMs - metrics.newestMtimeMs) < tmpFallbackAgeMs;
         if (live) {
           hasLiveTmp = true;
-          liveTmpBundles.push({ path: childPath, parentDir: buildDirPath, pid, bytes: metrics.bytes });
+          nonDeadUniqueBytes += metrics.uniqueBytes;
+          mergeSharedInodes(nonDeadSharedInodes, metrics.sharedInodes);
+          liveTmpBundles.push({
+            path: childPath,
+            parentDir: buildDirPath,
+            pid,
+            bytes: metrics.bytes,
+            uniqueBytes: metrics.uniqueBytes,
+            sharedInodes: metrics.sharedInodes,
+          });
         } else {
-          deadTmpBundles.push({ path: childPath, parentDir: buildDirPath, pid, bytes: metrics.bytes });
+          deadTmpBundles.push({
+            path: childPath,
+            parentDir: buildDirPath,
+            pid,
+            bytes: metrics.bytes,
+            uniqueBytes: metrics.uniqueBytes,
+            sharedInodes: metrics.sharedInodes,
+          });
         }
         continue;
       }
@@ -277,6 +382,10 @@ function scanBuildForTmpAndBytes(buildDirPath, { nowMs, processAlive, tmpFallbac
       });
       if (!analyzed) continue;
       bytes += analyzed.bytes;
+      uniqueBytes += analyzed.uniqueBytes;
+      mergeSharedInodes(sharedInodes, analyzed.sharedInodes);
+      nonDeadUniqueBytes += analyzed.retainedUniqueBytes;
+      mergeSharedInodes(nonDeadSharedInodes, analyzed.retainedSharedInodes);
       if (analyzed.hasLiveTmp) hasLiveTmp = true;
       deadTmpBundles.push(...analyzed.deadTmpBundles);
       liveTmpBundles.push(...analyzed.liveTmpBundles);
@@ -284,18 +393,27 @@ function scanBuildForTmpAndBytes(buildDirPath, { nowMs, processAlive, tmpFallbac
       try {
         const stat = fs.lstatSync(childPath, { bigint: true });
         if (stat.isSymbolicLink() || !stat.isFile()) continue;
+        const size = Number(stat.size);
         const key = hardlinkKey(stat);
-        if (!key || !seenInodes.has(key)) {
-          if (key) seenInodes.add(key);
-          bytes += Number(stat.size);
+        if (key) {
+          if (!sharedInodes.has(key)) sharedInodes.set(key, size);
+          if (!nonDeadSharedInodes.has(key)) nonDeadSharedInodes.set(key, size);
+          if (!seenInodes.has(key)) {
+            seenInodes.add(key);
+            bytes += size;
+          }
+        } else {
+          uniqueBytes += size;
+          nonDeadUniqueBytes += size;
+          bytes += size;
         }
       } catch {}
     }
   }
-  return { bytes, hasLiveTmp, deadTmpBundles, liveTmpBundles };
+  return { bytes, uniqueBytes, sharedInodes, nonDeadUniqueBytes, nonDeadSharedInodes, hasLiveTmp, deadTmpBundles, liveTmpBundles };
 }
 
-export function inspectPrivacyCompiledCache(paths, options = {}) {
+function inspectPrivacyCompiledCacheInternal(paths, options = {}) {
   const nowMs = typeof options.now === "function" ? options.now() : Date.now();
   const processAlive = typeof options.processAlive === "function" ? options.processAlive : isProcessAlive;
   const maxE5rtBytes = Number.isSafeInteger(options.maxE5rtBytes) && options.maxE5rtBytes > 0 ? options.maxE5rtBytes : DEFAULT_E5RT_MAX_BYTES;
@@ -333,7 +451,19 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     needsPrune: false,
     reclaimableBytes: 0,
   };
-  if (!paths || typeof paths !== "object") return empty;
+  const emptyMeta = {
+    retainedManagedInodes: new Set(),
+    candidates: {
+      staleBuildCandidates: [],
+      deadTmpCandidates: [],
+      emptyModelCandidates: [],
+      overBudgetE5rtCandidates: [],
+      orphanedCoremlPkgCandidates: [],
+      excessCoremlCandidates: [],
+      missingAnalyticsCandidates: [],
+    },
+  };
+  if (!paths || typeof paths !== "object") return { report: empty, meta: emptyMeta };
 
   let exists = false;
   let e5rtBytes = 0;
@@ -342,17 +472,18 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
   let e5rtModelDirCount = 0;
   let coremlDirCount = 0;
 
-  const staleBuildDirs = [];
-  const deadTmpBundles = [];
+  const staleBuildCandidates = [];
+  const deadTmpCandidates = [];
   const liveTmpBundles = [];
-  const emptyModelDirs = [];
-  const missingAnalyticsDirs = [];
-  const overBudgetE5rtDirs = [];
-  const orphanedCoremlPkgDirs = [];
-  const excessCoremlDirs = [];
+  const emptyModelCandidates = [];
+  const missingAnalyticsCandidates = [];
+  const overBudgetE5rtCandidates = [];
+  const orphanedCoremlPkgCandidates = [];
+  const excessCoremlCandidates = [];
   let missingAnalytics = false;
 
   const managedSeen = new Set();
+  const retainedManagedInodes = new Set();
 
   // 1. Inspect managed privacy-v2 CoreML cache (<model>/coreml).
   if (
@@ -369,17 +500,18 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
       entries = fs.readdirSync(paths.coremlCache, { withFileTypes: true });
     } catch {}
     const coremlSubdirs = [];
+    const topLevelCoremlInodes = new Set();
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const childPath = path.join(paths.coremlCache, entry.name);
       if (entry.isDirectory()) {
-        const metrics = inspectTreeMetrics(childPath, { seenInodes: new Set() });
-        const dedupMetrics = inspectTreeMetrics(childPath, { seenInodes: managedSeen });
-        coremlBytes += dedupMetrics.bytes;
+        const metrics = inspectTreeMetrics(childPath, { seenInodes: managedSeen });
+        coremlBytes += metrics.bytes;
         coremlSubdirs.push({
           name: entry.name,
           path: childPath,
-          bytes: metrics.bytes,
+          uniqueBytes: metrics.uniqueBytes,
+          sharedInodes: metrics.sharedInodes,
           mtimeMs: metrics.newestMtimeMs,
         });
       } else if (entry.isFile()) {
@@ -387,6 +519,10 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
           const stat = fs.lstatSync(childPath, { bigint: true });
           if (!stat.isSymbolicLink() && stat.isFile()) {
             const key = hardlinkKey(stat);
+            if (key) {
+              topLevelCoremlInodes.add(key);
+              retainedManagedInodes.add(key);
+            }
             if (!key || !managedSeen.has(key)) {
               if (key) managedSeen.add(key);
               coremlBytes += Number(stat.size);
@@ -397,16 +533,18 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     }
     coremlDirCount = coremlSubdirs.length;
     coremlSubdirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const budgetSeen = new Set();
+    const retainedCoremlInodes = new Set(topLevelCoremlInodes);
     let keptCoremlCount = 0;
     let keptCoremlBytes = 0;
     for (const dir of coremlSubdirs) {
-      const incremental = inspectTreeMetrics(dir.path, { seenInodes: budgetSeen }).bytes;
+      const incremental = computeIncrementalBytes(dir, retainedCoremlInodes);
       if (keptCoremlCount < maxCoremlDirs && keptCoremlBytes + incremental <= maxCoremlBytes) {
         keptCoremlCount++;
         keptCoremlBytes += incremental;
+        addInodesToSet(retainedCoremlInodes, dir.sharedInodes);
+        addInodesToSet(retainedManagedInodes, dir.sharedInodes);
       } else {
-        excessCoremlDirs.push({ path: dir.path, bytes: incremental, mtimeMs: dir.mtimeMs });
+        excessCoremlCandidates.push(dir);
       }
     }
   }
@@ -421,7 +559,14 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     orphanedCoremlPkgBytes += metrics.bytes;
     const isOrphan = includeRecentOrphanCoremlPkg || !hasActiveLease || (nowMs - metrics.newestMtimeMs) >= tmpFallbackAgeMs;
     if (isOrphan) {
-      orphanedCoremlPkgDirs.push({ path: pkg.path, bytes: metrics.bytes, mtimeMs: metrics.newestMtimeMs });
+      orphanedCoremlPkgCandidates.push({
+        path: pkg.path,
+        mtimeMs: metrics.newestMtimeMs,
+        uniqueBytes: metrics.uniqueBytes,
+        sharedInodes: metrics.sharedInodes,
+      });
+    } else {
+      addInodesToSet(retainedManagedInodes, metrics.sharedInodes);
     }
   }
 
@@ -448,6 +593,7 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
             const stat = fs.lstatSync(entryPath, { bigint: true });
             if (!stat.isSymbolicLink() && stat.isFile()) {
               const key = hardlinkKey(stat);
+              if (key) retainedManagedInodes.add(key);
               if (!key || !managedSeen.has(key)) {
                 if (key) managedSeen.add(key);
                 e5rtBytes += Number(stat.size);
@@ -462,11 +608,19 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
       if (activeBuild && entry.name !== activeBuild && isMacBuildName) {
         const staleScan = scanBuildForTmpAndBytes(entryPath, { nowMs, processAlive, tmpFallbackAgeMs, seenInodes: managedSeen });
         e5rtBytes += staleScan.bytes;
-        liveTmpBundles.push(...staleScan.liveTmpBundles);
+        for (const live of staleScan.liveTmpBundles) {
+          liveTmpBundles.push({ path: live.path, parentDir: live.parentDir, pid: live.pid, bytes: live.bytes });
+        }
         if (!staleScan.hasLiveTmp) {
-          staleBuildDirs.push({ name: entry.name, path: entryPath, bytes: staleScan.bytes });
+          staleBuildCandidates.push({
+            name: entry.name,
+            path: entryPath,
+            uniqueBytes: staleScan.uniqueBytes,
+            sharedInodes: staleScan.sharedInodes,
+          });
         } else {
-          deadTmpBundles.push(...staleScan.deadTmpBundles);
+          addInodesToSet(retainedManagedInodes, staleScan.nonDeadSharedInodes);
+          deadTmpCandidates.push(...staleScan.deadTmpBundles);
         }
         continue;
       }
@@ -475,8 +629,11 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
         // Non-OS-build directory (e.g. legacy or test fixture dir): account bytes and dead tmp only, never delete as stale OS build.
         const otherScan = scanBuildForTmpAndBytes(entryPath, { nowMs, processAlive, tmpFallbackAgeMs, seenInodes: managedSeen });
         e5rtBytes += otherScan.bytes;
-        deadTmpBundles.push(...otherScan.deadTmpBundles);
-        liveTmpBundles.push(...otherScan.liveTmpBundles);
+        addInodesToSet(retainedManagedInodes, otherScan.nonDeadSharedInodes);
+        deadTmpCandidates.push(...otherScan.deadTmpBundles);
+        for (const live of otherScan.liveTmpBundles) {
+          liveTmpBundles.push({ path: live.path, parentDir: live.parentDir, pid: live.pid, bytes: live.bytes });
+        }
         continue;
       }
 
@@ -494,6 +651,7 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
               const stat = fs.lstatSync(hashPath, { bigint: true });
               if (!stat.isSymbolicLink() && stat.isFile()) {
                 const key = hardlinkKey(stat);
+                if (key) retainedManagedInodes.add(key);
                 if (!key || !managedSeen.has(key)) {
                   if (key) managedSeen.add(key);
                   e5rtBytes += Number(stat.size);
@@ -512,10 +670,17 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
         });
         if (!analyzed) continue;
         e5rtBytes += analyzed.bytes;
-        deadTmpBundles.push(...analyzed.deadTmpBundles);
-        liveTmpBundles.push(...analyzed.liveTmpBundles);
+        deadTmpCandidates.push(...analyzed.deadTmpBundles);
+        for (const live of analyzed.liveTmpBundles) {
+          liveTmpBundles.push({ path: live.path, parentDir: live.parentDir, pid: live.pid, bytes: live.bytes });
+        }
         if (analyzed.isEmptyDebris) {
-          emptyModelDirs.push({ path: analyzed.path, bytes: analyzed.bytes, mtimeMs: analyzed.mtimeMs });
+          emptyModelCandidates.push({
+            path: analyzed.path,
+            mtimeMs: analyzed.mtimeMs,
+            uniqueBytes: analyzed.retainedUniqueBytes,
+            sharedInodes: analyzed.retainedSharedInodes,
+          });
         } else {
           activeHashDirs.push(analyzed);
         }
@@ -525,32 +690,84 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     e5rtModelDirCount = activeHashDirs.length;
     const finalBundleDirs = activeHashDirs.filter(dir => dir.finalBundleCount > 0);
     const bundlesWithAnalytics = finalBundleDirs.filter(dir => dir.hasAnalyticsMil).length;
+    const missingAnalyticsPathSet = new Set();
     // Healthy 1.7.0 installs produce 1 primary bucket WITH analytics.mil and 4 compact buckets WITHOUT analytics.mil.
     // Missing analytics is only unhealthy when compiled bundles exist yet ZERO of them contain analytics.mil.
     if (finalBundleDirs.length > 0 && bundlesWithAnalytics === 0) {
       missingAnalytics = true;
       for (const dir of finalBundleDirs) {
         if (!dir.hasLiveTmp) {
-          missingAnalyticsDirs.push({ path: dir.path, bytes: dir.bytes, mtimeMs: dir.mtimeMs });
+          missingAnalyticsPathSet.add(dir.path);
+          missingAnalyticsCandidates.push({
+            path: dir.path,
+            mtimeMs: dir.mtimeMs,
+            uniqueBytes: dir.retainedUniqueBytes,
+            sharedInodes: dir.retainedSharedInodes,
+          });
         }
       }
     }
 
     // Apply LRU size & directory budget (newest kept first) across active build hash dirs.
     activeHashDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const retainedE5rtInodes = new Set();
     let keptCount = 0;
     let keptBytes = 0;
     for (const dir of activeHashDirs) {
-      const deadTmpBytes = dir.deadTmpBundles.reduce((sum, item) => sum + item.bytes, 0);
-      const effectiveBytes = Math.max(0, dir.bytes - deadTmpBytes);
-      if (dir.hasLiveTmp || (keptCount < maxE5rtModelDirs && keptBytes + effectiveBytes <= maxE5rtBytes)) {
+      const retainedView = { uniqueBytes: dir.retainedUniqueBytes, sharedInodes: dir.retainedSharedInodes };
+      const incremental = computeIncrementalBytes(retainedView, retainedE5rtInodes);
+      if (dir.hasLiveTmp || (keptCount < maxE5rtModelDirs && keptBytes + incremental <= maxE5rtBytes)) {
         keptCount++;
-        keptBytes += effectiveBytes;
+        keptBytes += incremental;
+        addInodesToSet(retainedE5rtInodes, dir.retainedSharedInodes);
+        if (!(purgeMissingAnalytics && missingAnalyticsPathSet.has(dir.path))) {
+          addInodesToSet(retainedManagedInodes, dir.retainedSharedInodes);
+        }
       } else {
-        overBudgetE5rtDirs.push({ path: dir.path, bytes: effectiveBytes, mtimeMs: dir.mtimeMs });
+        overBudgetE5rtCandidates.push({
+          path: dir.path,
+          mtimeMs: dir.mtimeMs,
+          uniqueBytes: dir.retainedUniqueBytes,
+          sharedInodes: dir.retainedSharedInodes,
+        });
       }
     }
   }
+
+  // Finalize reclaimable bytes only after every retention decision is complete so
+  // inodes still owned by any retained managed entry are never counted as reclaimed.
+  const reclaimedPaths = new Set();
+  const claimedInodes = new Set();
+  let reclaimableBytes = 0;
+  const materialize = (candidates, toPublic, { countInReclaim = true } = {}) => {
+    const out = [];
+    for (const item of candidates) {
+      let bytes = 0;
+      if (countInReclaim) {
+        if (!reclaimedPaths.has(item.path)) {
+          reclaimedPaths.add(item.path);
+          bytes = claimReclaimableBytes(item, retainedManagedInodes, claimedInodes);
+          reclaimableBytes += bytes;
+        }
+      } else {
+        bytes = computeIncrementalBytes(item, new Set());
+      }
+      out.push(toPublic(item, bytes));
+    }
+    return out;
+  };
+
+  const staleBuildDirs = materialize(staleBuildCandidates, (item, bytes) => ({ name: item.name, path: item.path, bytes }));
+  const deadTmpBundles = materialize(deadTmpCandidates, (item, bytes) => ({ path: item.path, parentDir: item.parentDir, pid: item.pid, bytes }));
+  const emptyModelDirs = materialize(emptyModelCandidates, (item, bytes) => ({ path: item.path, bytes, mtimeMs: item.mtimeMs }));
+  const overBudgetE5rtDirs = materialize(overBudgetE5rtCandidates, (item, bytes) => ({ path: item.path, bytes, mtimeMs: item.mtimeMs }));
+  const orphanedCoremlPkgDirs = materialize(orphanedCoremlPkgCandidates, (item, bytes) => ({ path: item.path, bytes, mtimeMs: item.mtimeMs }));
+  const excessCoremlDirs = materialize(excessCoremlCandidates, (item, bytes) => ({ path: item.path, bytes, mtimeMs: item.mtimeMs }));
+  const missingAnalyticsDirs = materialize(
+    missingAnalyticsCandidates,
+    (item, bytes) => ({ path: item.path, bytes, mtimeMs: item.mtimeMs }),
+    { countInReclaim: purgeMissingAnalytics },
+  );
 
   const hasTier1Work = deadTmpBundles.length > 0;
   const hasTier2Work = staleBuildDirs.length > 0
@@ -561,46 +778,47 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     || (purgeMissingAnalytics && missingAnalyticsDirs.length > 0);
   const needsPrune = hasTier1Work || hasTier2Work || missingAnalytics;
 
-  const reclaimedPaths = new Set();
-  let reclaimableBytes = 0;
-  const addReclaimable = items => {
-    for (const item of items) {
-      if (reclaimedPaths.has(item.path)) continue;
-      reclaimedPaths.add(item.path);
-      reclaimableBytes += item.bytes || 0;
-    }
-  };
-  addReclaimable(staleBuildDirs);
-  addReclaimable(deadTmpBundles);
-  addReclaimable(emptyModelDirs);
-  addReclaimable(overBudgetE5rtDirs);
-  addReclaimable(orphanedCoremlPkgDirs);
-  addReclaimable(excessCoremlDirs);
-  if (purgeMissingAnalytics) addReclaimable(missingAnalyticsDirs);
-
   return {
-    exists,
-    activeBuild,
-    totalBytes: e5rtBytes + coremlBytes + orphanedCoremlPkgBytes,
-    e5rtBytes,
-    coremlBytes,
-    orphanedCoremlPkgBytes,
-    e5rtModelDirCount,
-    coremlDirCount,
-    staleBuildDirs,
-    deadTmpBundles,
-    liveTmpBundles,
-    emptyModelDirs,
-    missingAnalytics,
-    missingAnalyticsDirs,
-    overBudgetE5rtDirs,
-    orphanedCoremlPkgDirs,
-    excessCoremlDirs,
-    hasTier1Work,
-    hasTier2Work,
-    needsPrune,
-    reclaimableBytes,
+    report: {
+      exists,
+      activeBuild,
+      totalBytes: e5rtBytes + coremlBytes + orphanedCoremlPkgBytes,
+      e5rtBytes,
+      coremlBytes,
+      orphanedCoremlPkgBytes,
+      e5rtModelDirCount,
+      coremlDirCount,
+      staleBuildDirs,
+      deadTmpBundles,
+      liveTmpBundles,
+      emptyModelDirs,
+      missingAnalytics,
+      missingAnalyticsDirs,
+      overBudgetE5rtDirs,
+      orphanedCoremlPkgDirs,
+      excessCoremlDirs,
+      hasTier1Work,
+      hasTier2Work,
+      needsPrune,
+      reclaimableBytes,
+    },
+    meta: {
+      retainedManagedInodes,
+      candidates: {
+        staleBuildCandidates,
+        deadTmpCandidates,
+        emptyModelCandidates,
+        overBudgetE5rtCandidates,
+        orphanedCoremlPkgCandidates,
+        excessCoremlCandidates,
+        missingAnalyticsCandidates,
+      },
+    },
   };
+}
+
+export function inspectPrivacyCompiledCache(paths, options = {}) {
+  return inspectPrivacyCompiledCacheInternal(paths, options).report;
 }
 
 async function safeRemoveDirectory(targetPath, expectedParent) {
@@ -630,7 +848,7 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
     ? options.exclusiveTimeoutMs
     : 100;
 
-  const initial = inspectPrivacyCompiledCache(paths, {
+  const { report: initial, meta: initialMeta } = inspectPrivacyCompiledCacheInternal(paths, {
     ...normalizedOptions,
     purgeMissingAnalytics,
   });
@@ -654,13 +872,31 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
   // Whole obsolete OS-build directories may still hold compiled bundles used by a
   // live shared-lease holder and are gated behind the Tier 2 exclusive lease.
   const touchedHashParents = new Set();
-  for (const deadTmp of initial.deadTmpBundles) {
+  const tier1SurvivingInodes = new Set(initialMeta.retainedManagedInodes);
+  for (const list of [
+    initialMeta.candidates.staleBuildCandidates,
+    initialMeta.candidates.emptyModelCandidates,
+    initialMeta.candidates.overBudgetE5rtCandidates,
+    initialMeta.candidates.orphanedCoremlPkgCandidates,
+    initialMeta.candidates.excessCoremlCandidates,
+    initialMeta.candidates.missingAnalyticsCandidates,
+  ]) {
+    for (const candidate of list) addInodesToSet(tier1SurvivingInodes, candidate.sharedInodes);
+  }
+  const removedDeadTmpCandidates = [];
+  for (const deadTmp of initialMeta.candidates.deadTmpCandidates) {
     if (await safeRemoveDirectory(deadTmp.path, deadTmp.parentDir)) {
       result.removedDeadTmp++;
-      result.reclaimedBytes += deadTmp.bytes;
+      removedDeadTmpCandidates.push(deadTmp);
       result.pruned = true;
       touchedHashParents.add(deadTmp.parentDir);
+    } else {
+      addInodesToSet(tier1SurvivingInodes, deadTmp.sharedInodes);
     }
+  }
+  const tier1ClaimedInodes = new Set();
+  for (const deadTmp of removedDeadTmpCandidates) {
+    result.reclaimedBytes += claimReclaimableBytes(deadTmp, tier1SurvivingInodes, tier1ClaimedInodes);
   }
   for (const parentDir of touchedHashParents) {
     const grandParent = path.dirname(parentDir);
@@ -682,67 +918,42 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
     await withExclusivePrivacyDirectories(
       paths,
       async () => {
-        const fresh = inspectPrivacyCompiledCache(paths, {
+        const { meta: freshMeta } = inspectPrivacyCompiledCacheInternal(paths, {
           ...normalizedOptions,
           purgeMissingAnalytics,
           includeRecentOrphanCoremlPkg: true,
         });
         const removedSet = new Set();
-        for (const staleBuild of fresh.staleBuildDirs) {
-          if (removedSet.has(staleBuild.path)) continue;
-          if (await safeRemoveDirectory(staleBuild.path, paths.e5rtCache)) {
-            removedSet.add(staleBuild.path);
-            result.removedStaleBuilds++;
-            result.reclaimedBytes += staleBuild.bytes;
-            result.pruned = true;
-          }
+        const removedTier2Candidates = [];
+        const tier2SurvivingInodes = new Set(freshMeta.retainedManagedInodes);
+        for (const deadTmp of freshMeta.candidates.deadTmpCandidates) {
+          addInodesToSet(tier2SurvivingInodes, deadTmp.sharedInodes);
         }
-        for (const dir of fresh.emptyModelDirs) {
-          if (removedSet.has(dir.path)) continue;
-          if (await safeRemoveDirectory(dir.path, path.dirname(dir.path))) {
-            removedSet.add(dir.path);
-            result.removedEmptyDirs++;
-            result.reclaimedBytes += dir.bytes;
-            result.pruned = true;
-          }
-        }
-        if (purgeMissingAnalytics) {
-          for (const dir of fresh.missingAnalyticsDirs) {
-            if (removedSet.has(dir.path)) continue;
-            if (await safeRemoveDirectory(dir.path, path.dirname(dir.path))) {
-              removedSet.add(dir.path);
-              result.removedMissingAnalytics++;
-              result.reclaimedBytes += dir.bytes;
+        const removeCandidates = async (candidates, getExpectedParent, counterKey) => {
+          for (const candidate of candidates) {
+            if (removedSet.has(candidate.path)) continue;
+            if (await safeRemoveDirectory(candidate.path, getExpectedParent(candidate))) {
+              removedSet.add(candidate.path);
+              removedTier2Candidates.push(candidate);
+              result[counterKey]++;
               result.pruned = true;
+            } else {
+              addInodesToSet(tier2SurvivingInodes, candidate.sharedInodes);
             }
           }
+        };
+        await removeCandidates(freshMeta.candidates.staleBuildCandidates, () => paths.e5rtCache, "removedStaleBuilds");
+        await removeCandidates(freshMeta.candidates.emptyModelCandidates, dir => path.dirname(dir.path), "removedEmptyDirs");
+        if (purgeMissingAnalytics) {
+          await removeCandidates(freshMeta.candidates.missingAnalyticsCandidates, dir => path.dirname(dir.path), "removedMissingAnalytics");
         }
-        for (const dir of fresh.overBudgetE5rtDirs) {
-          if (removedSet.has(dir.path)) continue;
-          if (await safeRemoveDirectory(dir.path, path.dirname(dir.path))) {
-            removedSet.add(dir.path);
-            result.removedOverBudgetE5rt++;
-            result.reclaimedBytes += dir.bytes;
-            result.pruned = true;
-          }
-        }
-        for (const pkg of fresh.orphanedCoremlPkgDirs) {
-          if (removedSet.has(pkg.path)) continue;
-          if (await safeRemoveDirectory(pkg.path, paths.model)) {
-            removedSet.add(pkg.path);
-            result.removedOrphanedCoremlPkg++;
-            result.reclaimedBytes += pkg.bytes;
-            result.pruned = true;
-          }
-        }
-        for (const dir of fresh.excessCoremlDirs) {
-          if (removedSet.has(dir.path)) continue;
-          if (await safeRemoveDirectory(dir.path, paths.coremlCache)) {
-            removedSet.add(dir.path);
-            result.removedExcessCoreml++;
-            result.reclaimedBytes += dir.bytes;
-            result.pruned = true;
-          }
+        await removeCandidates(freshMeta.candidates.overBudgetE5rtCandidates, dir => path.dirname(dir.path), "removedOverBudgetE5rt");
+        await removeCandidates(freshMeta.candidates.orphanedCoremlPkgCandidates, () => paths.model, "removedOrphanedCoremlPkg");
+        await removeCandidates(freshMeta.candidates.excessCoremlCandidates, () => paths.coremlCache, "removedExcessCoreml");
+
+        const tier2ClaimedInodes = new Set();
+        for (const candidate of removedTier2Candidates) {
+          result.reclaimedBytes += claimReclaimableBytes(candidate, tier2SurvivingInodes, tier2ClaimedInodes);
         }
       },
       {

@@ -283,6 +283,170 @@ test("enforces LRU size and directory count budgets on e5rt and coreml caches an
   assert.equal(probePrivacyDiskCacheBytes({ paths }).coreml_bytes, 0);
 });
 
+test("hardlinked CoreML dirs count shared inodes against budget until retained and never claim bytes while a managed link remains", async t => {
+  // Case 1: Two hardlinked 12-byte dirs under a 10-byte budget -> neither fits, both removed, 12 bytes reclaimed.
+  {
+    const { paths } = makeFixture(t);
+    const nowMs = Date.now();
+    const olderDir = path.join(paths.coremlCache, "older.mlmodelc");
+    const newerDir = path.join(paths.coremlCache, "newer.mlmodelc");
+    const olderWeight = path.join(olderDir, "weights", "weight.bin");
+    const newerWeight = path.join(newerDir, "weights", "weight.bin");
+    writeSized(olderWeight, Buffer.alloc(12, 0x11));
+    fs.mkdirSync(path.dirname(newerWeight), { recursive: true });
+    fs.linkSync(olderWeight, newerWeight);
+    setDirMtimeRecursive(olderDir, nowMs - 20_000);
+    setDirMtimeRecursive(newerDir, nowMs - 10_000);
+
+    const inspected = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 10,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(inspected.coremlBytes, 12);
+    assert.equal(inspected.excessCoremlDirs.length, 2, "rejected newer dir must not let older hardlink pass budget at zero cost");
+    assert.equal(inspected.reclaimableBytes, 12);
+
+    const pruned = await prunePrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      allowExclusive: true,
+      maxCoremlBytes: 10,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(pruned.pruned, true);
+    assert.equal(pruned.removedExcessCoreml, 2);
+    assert.equal(pruned.reclaimedBytes, 12);
+    assert.equal(fs.existsSync(newerDir), false);
+    assert.equal(fs.existsSync(olderDir), false);
+
+    const after = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 10,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(after.coremlBytes, 0);
+    assert.equal(after.coremlDirCount, 0);
+    assert.equal(after.excessCoremlDirs.length, 0);
+    assert.equal(after.needsPrune, false);
+  }
+
+  // Case 2: Rejected newer dir (12B shared + 4B unique = 16B) and retained older dir (12B shared) under a 12-byte budget ->
+  // only the 4 unique bytes are reclaimable/reclaimed because the shared inode survives in older.mlmodelc.
+  {
+    const { paths } = makeFixture(t);
+    const nowMs = Date.now();
+    const olderDir = path.join(paths.coremlCache, "older.mlmodelc");
+    const newerDir = path.join(paths.coremlCache, "newer.mlmodelc");
+    const olderWeight = path.join(olderDir, "weights", "weight.bin");
+    const newerWeight = path.join(newerDir, "weights", "weight.bin");
+    writeSized(olderWeight, Buffer.alloc(12, 0x22));
+    fs.mkdirSync(path.dirname(newerWeight), { recursive: true });
+    fs.linkSync(olderWeight, newerWeight);
+    writeSized(path.join(newerDir, "extra.bin"), Buffer.alloc(4, 0x33));
+    setDirMtimeRecursive(olderDir, nowMs - 20_000);
+    setDirMtimeRecursive(newerDir, nowMs - 10_000);
+
+    const inspected = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(inspected.coremlBytes, 16);
+    assert.equal(inspected.excessCoremlDirs.length, 1);
+    assert.equal(inspected.excessCoremlDirs[0].path, newerDir);
+    assert.equal(inspected.excessCoremlDirs[0].bytes, 4);
+    assert.equal(inspected.reclaimableBytes, 4);
+
+    const pruned = await prunePrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      allowExclusive: true,
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(pruned.pruned, true);
+    assert.equal(pruned.removedExcessCoreml, 1);
+    assert.equal(pruned.reclaimedBytes, 4);
+    assert.equal(fs.existsSync(newerDir), false);
+    assert.equal(fs.existsSync(olderDir), true);
+
+    const after = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 10,
+      now: () => nowMs,
+    });
+    assert.equal(after.coremlBytes, 12);
+    assert.equal(after.coremlDirCount, 1);
+    assert.equal(after.excessCoremlDirs.length, 0);
+    assert.equal(after.needsPrune, false);
+  }
+
+  // Case 3: Retained newer dir and count-evicted older dir sharing only the same 12-byte inode ->
+  // removing older.mlmodelc reports 0 bytes reclaimed while the managed link survives in newer.mlmodelc.
+  {
+    const { paths } = makeFixture(t);
+    const nowMs = Date.now();
+    const olderDir = path.join(paths.coremlCache, "older.mlmodelc");
+    const newerDir = path.join(paths.coremlCache, "newer.mlmodelc");
+    const olderWeight = path.join(olderDir, "weights", "weight.bin");
+    const newerWeight = path.join(newerDir, "weights", "weight.bin");
+    writeSized(olderWeight, Buffer.alloc(12, 0x44));
+    fs.mkdirSync(path.dirname(newerWeight), { recursive: true });
+    fs.linkSync(olderWeight, newerWeight);
+    setDirMtimeRecursive(olderDir, nowMs - 20_000);
+    setDirMtimeRecursive(newerDir, nowMs - 10_000);
+
+    const inspected = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 1,
+      now: () => nowMs,
+    });
+    assert.equal(inspected.coremlBytes, 12);
+    assert.equal(inspected.excessCoremlDirs.length, 1);
+    assert.equal(inspected.excessCoremlDirs[0].path, olderDir);
+    assert.equal(inspected.excessCoremlDirs[0].bytes, 0);
+    assert.equal(inspected.reclaimableBytes, 0);
+
+    const pruned = await prunePrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      allowExclusive: true,
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 1,
+      now: () => nowMs,
+    });
+    assert.equal(pruned.pruned, true);
+    assert.equal(pruned.removedExcessCoreml, 1);
+    assert.equal(pruned.reclaimedBytes, 0);
+    assert.equal(fs.existsSync(olderDir), false);
+    assert.equal(fs.existsSync(newerDir), true);
+
+    const after = inspectPrivacyCompiledCache(paths, {
+      platform: "darwin",
+      activeBuild: "26C62",
+      maxCoremlBytes: 12,
+      maxCoremlDirs: 1,
+      now: () => nowMs,
+    });
+    assert.equal(after.coremlBytes, 12);
+    assert.equal(after.coremlDirCount, 1);
+    assert.equal(after.needsPrune, false);
+  }
+});
+
 test("foreign active lease skips Tier 2 eviction cleanly while still reclaiming Tier 1 dead-PID .tmp debris", async t => {
   const { paths } = makeFixture(t);
   const nowMs = Date.now();

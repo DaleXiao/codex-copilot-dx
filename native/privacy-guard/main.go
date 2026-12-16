@@ -47,13 +47,20 @@ func main() {
 	var loadedModel *guard.Model
 	shuttingDown := false
 	drainModel := func(m *guard.Model) {
-		imgmask.Unload()
-		if m == nil {
-			return
-		}
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.CloseContext(closeCtx)
-		closeCancel()
+		defer closeCancel()
+		unloadDone := make(chan struct{})
+		go func() {
+			imgmask.Unload()
+			close(unloadDone)
+		}()
+		if m != nil {
+			_ = m.CloseContext(closeCtx)
+		}
+		select {
+		case <-unloadDone:
+		case <-closeCtx.Done():
+		}
 	}
 	// Register OS signal handling before loading ONNX/CoreML so termination
 	// signals arriving during cold start still tear down cleanly.

@@ -42,6 +42,8 @@ type Model struct {
 	warmClosed  bool
 	warmCancel  context.CancelFunc
 	warmWg      sync.WaitGroup
+	closeDone   chan struct{}
+	closeML     func(*coreml.Model)
 	// MLErr is why CoreML isn't used, on a Mac.
 	MLErr error
 	// mlFail is why CoreML's last read failed and bert.go read the window
@@ -259,37 +261,81 @@ func (m *Model) triggerCompactBucketWarmup() {
 	}()
 }
 
-// Close cancels pending background CoreML bucket warmup and waits for any
-// in-flight open or compile step to finish so e5rt does not strand temporary
-// bundles on process exit.
-func (m *Model) Close() {
-	_ = m.CloseContext(context.Background())
+func (m *Model) closeCoreMLModel(bm *coreml.Model) {
+	if bm == nil {
+		return
+	}
+	if m.closeML != nil {
+		m.closeML(bm)
+		return
+	}
+	bm.Close()
 }
 
-// CloseContext behaves like Close but stops waiting once ctx expires.
-func (m *Model) CloseContext(ctx context.Context) error {
+func (m *Model) startClose() <-chan struct{} {
 	m.warmMu.Lock()
 	m.warmClosed = true
 	cancel := m.warmCancel
+	done := m.closeDone
+	if done == nil {
+		done = make(chan struct{})
+		m.closeDone = done
+		go func() {
+			defer close(done)
+			m.warmWg.Wait()
+			var wg sync.WaitGroup
+			closeAsync := func(bm *coreml.Model) {
+				if bm == nil {
+					return
+				}
+				wg.Add(1)
+				go func(model *coreml.Model) {
+					defer wg.Done()
+					m.closeCoreMLModel(model)
+				}(bm)
+			}
+			for i := range m.mlBuckets {
+				closeAsync(m.mlBuckets[i].Swap(nil))
+			}
+			closeAsync(m.ml)
+			wg.Wait()
+		}()
+	}
 	m.warmMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		m.warmWg.Wait()
-		close(done)
-	}()
+	return done
+}
+
+// Close cancels pending background CoreML bucket warmup, releases CoreML
+// handles, and waits for any in-flight open, compile, or prediction step to
+// finish so e5rt does not strand temporary bundles on process exit.
+func (m *Model) Close() {
+	if m == nil {
+		return
+	}
+	_ = m.CloseContext(context.Background())
+}
+
+// CloseContext behaves like Close but stops waiting once ctx expires,
+// including while waiting for background warmup or a CoreML Close() blocked
+// behind an in-flight prediction.
+func (m *Model) CloseContext(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := m.startClose()
 	select {
 	case <-done:
-		for i := range m.mlBuckets {
-			if bm := m.mlBuckets[i].Swap(nil); bm != nil {
-				bm.Close()
-			}
-		}
-		if m.ml != nil {
-			m.ml.Close()
-		}
+		return nil
+	default:
+	}
+	select {
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

@@ -206,9 +206,11 @@ static char *gmlRunSlot(void *mp, int slotIdx, const float *x, const float *mask
 import "C"
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -236,6 +238,9 @@ type Model struct {
 	mu         sync.RWMutex
 	m          unsafe.Pointer
 	closed     bool
+	closing    atomic.Bool
+	closeMu    sync.Mutex
+	closeDone  chan struct{}
 	cleanup    runtime.Cleanup
 	hasCleanup bool
 	slots      chan int
@@ -329,13 +334,7 @@ func OpenWithOptions(path string, seqLen int, preferNE, checkPlan bool) (*Model,
 	return m, nil
 }
 
-// Close deterministically releases CoreML model and slot buffers after waiting
-// for any in-flight predictions on this model to finish. It is safe to call
-// multiple times and on zero-value or nil receivers.
-func (m *Model) Close() {
-	if m == nil {
-		return
-	}
+func (m *Model) closeSync() {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -358,8 +357,61 @@ func (m *Model) Close() {
 	}
 }
 
+func (m *Model) startClose() <-chan struct{} {
+	m.closing.Store(true)
+	m.closeMu.Lock()
+	if m.closeDone == nil {
+		done := make(chan struct{})
+		m.closeDone = done
+		go func() {
+			m.closeSync()
+			close(done)
+		}()
+	}
+	done := m.closeDone
+	m.closeMu.Unlock()
+	return done
+}
+
+// Close deterministically releases CoreML model and slot buffers after waiting
+// for any in-flight predictions on this model to finish. It is safe to call
+// multiple times and on zero-value or nil receivers.
+func (m *Model) Close() {
+	if m == nil {
+		return
+	}
+	<-m.startClose()
+}
+
+// CloseContext behaves like Close but stops waiting once ctx expires.
+// Underlying CoreML handles remain safe while any in-flight prediction holds
+// the read lock and are released once that prediction returns.
+func (m *Model) CloseContext(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := m.startClose()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Run is the logits [valid, k] for x [valid, h] (zero-padded to s) and mask [s].
 func (m *Model) Run(x, mask []float32, valid, s, h, k int) ([]float32, error) {
+	if m == nil || m.closing.Load() {
+		return nil, errors.New("model closed")
+	}
 	if valid < 1 || valid > s || len(x) != valid*h || len(mask) != s {
 		return nil, errors.New("inputs of another size")
 	}

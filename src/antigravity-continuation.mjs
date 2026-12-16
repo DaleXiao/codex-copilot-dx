@@ -69,17 +69,21 @@ function canonicalToolResultContent(content) {
   return canonical(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { output: content });
 }
 
+function awaitingHeadersError(attempt, active) {
+  if (!attempt?.value.awaitingHeaders || attempt.state !== "unknown" && attempt.state !== "sent") return null;
+  return withPriorRequest(
+    active.has(attempt.id) || dispatchIsAlive(attempt) === true ? headerBusy() : headerTimeout(attempt.value.preHeaderFailure),
+    attempt,
+  );
+}
+
 function throwExistingAttemptError(existing, active) {
   if (existing.value.generationFailed) throw previousGenerationFailure(existing);
   if (existing.value.replyNotDelivered && ["unknown", "tool_wait"].includes(existing.state)) {
     throw withPriorRequest(undeliveredReply(), existing);
   }
-  if (existing.value.awaitingHeaders && (existing.state === "unknown" || existing.state === "sent")) {
-    throw withPriorRequest(
-      active.has(existing.id) || dispatchIsAlive(existing) === true ? headerBusy() : headerTimeout(existing.value.preHeaderFailure),
-      existing,
-    );
-  }
+  const preHeader = awaitingHeadersError(existing, active);
+  if (preHeader) throw preHeader;
   if (existing.state === "unknown" || existing.state === "recovery") throw withPriorRequest(newMessageRequired(), existing);
   if (existing.state === "sent") {
     throw withPriorRequest(dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired(), existing);
@@ -280,7 +284,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       if (savedBoundary !== undefined && previousRecoveryInput) {
         throw waiting.value.generationFailed ? previousGenerationFailure(waiting)
           : waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
-          : withPriorRequest(newMessageRequired(), waiting);
+          : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
       }
       throw withPriorRequest(legacyRecoveryPending(waiting.id), waiting);
     }
@@ -288,7 +292,8 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       throw previousGenerationFailure(waiting);
     }
     if ((manualRecovery || canRecover && noToolIssued) && previousRecoveryInput && !newRecoveryInput) {
-      throw withPriorRequest(waiting.value.replyNotDelivered ? undeliveredReply() : newMessageRequired(), waiting);
+      throw waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
+        : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
     }
 
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
@@ -331,7 +336,11 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       }
     }
     if (manualRecovery || canRecover) {
-      if (!userInterrupted) throw withPriorRequest(newUserInput && boundary === undefined ? historyUnverified() : newMessageRequired(), waiting);
+      if (!userInterrupted) {
+        throw newUserInput && boundary === undefined ? withPriorRequest(historyUnverified(), waiting)
+          : waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
+          : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
+      }
       if (!recovering) {
         const known = batch?.results.length || 0;
         const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
@@ -406,7 +415,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
   }
 
   function prepare(scope, owner, request, aliases = [], allowInterruption = false, dispatchIdentity,
-    { trackResponseHeaders = true, history, previousDispatchKey, inspectOnly = false, legacyRecovery = false,
+    { trackResponseHeaders = Boolean(dispatchIdentity), history, previousDispatchKey, inspectOnly = false, legacyRecovery = false,
       codeAssist = false, allowUnframedRecoveryTools = !codeAssist, model, upstreamModel, previousModel } = {}) {
     if (!Array.isArray(request.contents)) return { request };
     const raw = request.contents;
@@ -438,7 +447,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) {
         throw earlier?.value.generationFailed ? previousGenerationFailure(earlier)
           : earlier?.value.replyNotDelivered && ["unknown", "tool_wait"].includes(earlier.state) ? withPriorRequest(undeliveredReply(), earlier)
-          : withPriorRequest(replay(), earlier);
+          : awaitingHeadersError(earlier, active) ?? withPriorRequest(replay(), earlier);
       }
     }
 
@@ -724,7 +733,8 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
             } : {}),
             ...(compactedMatches ? { compactedHistoryShift } : {}),
             ...(typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId) ? { requestId } : {}),
-            ...(dispatchIdentity ? { awaitingHeaders: trackResponseHeaders, beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}),
+            ...(trackResponseHeaders ? { awaitingHeaders: true } : {}),
+            ...(dispatchIdentity ? { beforeDispatch: !atDispatch, dispatchIdentity, replayAllowed: Boolean(replayAllowed) } : {}),
           });
           if (receiptTail) put("attempt-index", receiptTail, "verified", { id });
           if (previousRecoveryInput && recovering && savedBoundary !== undefined) {
@@ -821,14 +831,17 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       rejectionDelivered() { if (pendingRefusal) acknowledgeRefusal(scope, owner, id, dispatchIdentity); },
       notSent() { unwindDispatch({}); },
       generationFailed() {
-        if (!active.has(id) || finished) return;
+        if (!active.has(id) || finished) return false;
+        let recorded = false;
         store.change(scope, owner, db => {
           const entry = db.get("attempt", id);
           if (entry?.state === "sent") {
             db.put("attempt", id, "unknown", { ...entry.value, awaitingHeaders: false, generationFailed: true });
+            recorded = true;
           }
         });
         finished = true;
+        return recorded;
       },
       end({ preHeaderFailure } = {}) {
         if (!active.delete(id) || finished) return;

@@ -664,7 +664,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
     counts.failed++;
     markResponseErrorOrigin("upstream_http");
     recordTerminal(state.outcome, { origin: "upstream_http" });
-    sendUpstreamError(res, { status, headers: upstreamRejectionHeaders(status, headers) }, JSON.stringify({ error: "Gemini generation was refused (HTTP " + status + ")" }));
+    sendUpstreamError(res, { status, headers: upstreamRejectionHeaders(status, headers) }, JSON.stringify({ error: "Gemini generation was refused (HTTP " + status + ")" }), { noRetry: Boolean(nativeTurn?.recoveryCode?.()) });
     try {
       nativeTurn?.rejectionDelivered();
     } catch {

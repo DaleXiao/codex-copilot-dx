@@ -13,6 +13,8 @@ import { inspectGeminiApp } from "./gemini-app.mjs";
 import { inspectImageHostLauncher, prepareImageHostLaunch } from "./codex-image-host-launch.mjs";
 import { nightlyRuntimeRoot, pruneNightlyRuntimes } from "./nightly-update.mjs";
 import { inspectAntigravityContinuationStorage, migrateAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
+import { privacyPaths } from "./privacy-model.mjs";
+import { formatCacheBytes, inspectPrivacyCompiledCache, prunePrivacyCompiledCache } from "./privacy-e5rt-cache.mjs";
 
 const SELF_MODULE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -25,7 +27,7 @@ function activeRuntimeExclude(root) {
 }
 
 // Explicit invocation only. One repair and one affected recheck per operation.
-export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, fetchImpl = fetch,
+export async function repairDoctor({ home, env = process.env, host, port, platform = process.platform, arch = process.arch, fetchImpl = fetch,
   adapterRunning = false,
   command = inspectWindowsCommand, config = repairCodexConfig, inspectConfig = inspectCodexConfig,
   savedToken = readSavedGithubToken, importToken = importDiscoveredGithubToken,
@@ -33,6 +35,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   inspectAntigravityApp = inspectGeminiApp,
   inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
   pruneRuntimes = pruneNightlyRuntimes,
+  inspectCompiledCache = inspectPrivacyCompiledCache, pruneCompiledCache = prunePrivacyCompiledCache,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
   const run = async (id, task) => {
@@ -165,6 +168,43 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
         message: "Antigravity continuation database could not be verified after migration",
       };
     });
+  }
+  if (platform === "darwin") {
+    const compiledPaths = privacyPaths({ home, env, platform, arch });
+    let compiledCache = null;
+    try { compiledCache = inspectCompiledCache(compiledPaths, { platform }); } catch { compiledCache = null; }
+    if (compiledCache?.exists && compiledCache.needsPrune) {
+      await run("privacy-compiled-cache", async () => {
+        const allowExclusive = !adapterRunning;
+        const result = await pruneCompiledCache(compiledPaths, {
+          platform,
+          allowExclusive,
+          purgeMissingAnalytics: allowExclusive && compiledCache.missingAnalytics,
+        });
+        const remaining = inspectCompiledCache(compiledPaths, { platform });
+        if (!remaining.needsPrune) {
+          return {
+            kind: "ok",
+            result: result.pruned ? "fixed_verified" : "unchanged",
+            message: result.pruned
+              ? `Local privacy compiled cache cleaned (reclaimed ${formatCacheBytes(result.reclaimedBytes)}, now ${formatCacheBytes(remaining.totalBytes)})`
+              : `Local privacy compiled cache unchanged (${formatCacheBytes(remaining.totalBytes)})`,
+          };
+        }
+        if (adapterRunning || result.tier2SkippedBusy) {
+          return {
+            kind: "warn",
+            result: "needs_service_stop",
+            message: `Local privacy compiled cache still has ${formatCacheBytes(remaining.reclaimableBytes)} reclaimable${result.pruned ? ` (reclaimed ${formatCacheBytes(result.reclaimedBytes)} safely)` : ""}; stop CCDX and retry ccdx doctor --fix`,
+          };
+        }
+        return {
+          kind: "warn",
+          result: "needs_review",
+          message: `Local privacy compiled cache still reports ${formatCacheBytes(remaining.reclaimableBytes)} reclaimable after cleanup; review manually`,
+        };
+      });
+    }
   }
   await run("prediction", async () => {
     if (!predictionSettings({ home, env }).enabled) return { kind: "info", result: "disabled", message: "Predictions are off; no optional feature was enabled" };

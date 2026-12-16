@@ -224,11 +224,15 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           }
           if (/^\d{1,8}$/.test(retry || "")) safeHeaders["Retry-After"] = retry;
           else if (retry && Number.isFinite(Date.parse(retry))) safeHeaders["Retry-After"] = new Date(retry).toUTCString();
+          if (result.headers.get("x-should-retry")?.trim().toLowerCase() === "false" || reason?.code === "content_policy_violation") {
+            safeHeaders["X-Should-Retry"] = "false";
+          }
           const requestId=currentRequestContext()?.requestId;
           const contextOverflow = api === "messages" && ["context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
           const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(requestModel||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
           const errorType = messagesRateLimit ? "rate_limit_error"
-            : api === "messages" && ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code) ? "invalid_request_error" : "api_error";
+            : api === "messages" && (["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code)
+              || (reason?.code === "content_policy_violation" && [400, 422].includes(result.status))) ? "invalid_request_error" : "api_error";
           const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,
             ...(reason ? { upstream_code: reason.code, ...(reason.parameter ? { param: reason.parameter } : {}), ...(reason.maximum ? { maximum: reason.maximum } : {}) } : {}) } }), { status: result.status, headers: safeHeaders });
           if (sourceLimit) Object.defineProperty(failure, SOURCE_LIMIT_EVIDENCE, { value: sourceLimit });

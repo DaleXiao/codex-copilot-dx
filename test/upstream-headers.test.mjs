@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { sendUpstreamError } from "../src/http-transport.mjs";
-import { safeUpstreamResponseHeaders } from "../src/upstream-headers.mjs";
+import { safeUpstreamResponseHeaders, upstreamRejectionHeaders } from "../src/upstream-headers.mjs";
 
 async function invokeAdapter(options, { url = "/v1/responses", body } = {}) {
   const req = Readable.from([Buffer.from(JSON.stringify(body))]);
@@ -191,4 +191,17 @@ test("native JSON/SSE preserve true without declaring it for errors or the Chat 
   const converted = await invokeAdapter({ chatCompletionsFn: async () => declared({ id: "chat_1", choices: [{ message: { role: "assistant", content: "ok" } }] }) },
     { body: { model: "gpt-4o", stream: false, input: "test" } });
   assert.equal(Object.hasOwn(converted.headers, "X-Reasoning-Included"), false);
+});
+
+test("upstream headers propagate only validated x-should-retry: false", () => {
+  for (const value of ["false", "FALSE", " false "]) {
+    const headers = new Headers({ "x-should-retry": value, "set-cookie": "secret" });
+    assert.deepEqual(safeUpstreamResponseHeaders(headers), { "X-Should-Retry": "false" });
+    assert.equal(upstreamRejectionHeaders(400, headers).get("X-Should-Retry"), "false");
+  }
+  for (const value of ["true", "TRUE", "0", "no", "", "false, true"]) {
+    const headers = new Headers({ "x-should-retry": value });
+    assert.deepEqual(safeUpstreamResponseHeaders(headers), {});
+    assert.equal(upstreamRejectionHeaders(500, headers).get("X-Should-Retry"), null);
+  }
 });

@@ -23,3 +23,45 @@ test("explicit legacy policy retains existing custom API compatibility independe
   assert.equal(applyMessagesSystemPolicy(body), body);
   assert.throws(() => applyMessagesSystemPolicy({ messages: [{ role: "system", content: [{ type: "image" }] }] }, "legacy"), { code: "ccdx_messages_system_invalid" });
 });
+
+test("blank system strings and blocks are omitted while hoisting cache_control to the preceding block", () => {
+  const mark = { type: "ephemeral" };
+  for (const mode of ["passthrough", "native", "legacy"]) {
+    const blankString = { system: "   \n\t ", messages: [{ role: "user", content: "hi" }] };
+    const cleanedString = applyMessagesSystemPolicy(blankString, mode);
+    assert.equal(Object.hasOwn(cleanedString, "system"), false);
+    assert.equal(blankString.system, "   \n\t ");
+
+    const blankArray = {
+      system: [{ type: "text", text: "" }, { type: "text", text: "  \n " }],
+      messages: [{ role: "user", content: "hi" }],
+    };
+    assert.equal(Object.hasOwn(applyMessagesSystemPolicy(blankArray, mode), "system"), false);
+
+    const mixed = {
+      system: [
+        { type: "text", text: "keep me" },
+        { type: "text", text: "   ", cache_control: mark },
+        { type: "text", text: "second", cache_control: { type: "ephemeral", ttl: "1h" } },
+        { type: "text", text: "", cache_control: mark },
+      ],
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const cleanedMixed = applyMessagesSystemPolicy(mixed, mode);
+    assert.deepEqual(cleanedMixed.system, [
+      { type: "text", text: "keep me", cache_control: mark },
+      { type: "text", text: "second", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ]);
+  }
+
+  // Inline blank system messages in native/legacy modes also leave no blank system blocks.
+  const leadingBlank = { messages: [{ role: "system", content: "   " }, { role: "user", content: "hi" }] };
+  const nativeCleaned = applyMessagesSystemPolicy(leadingBlank, "native");
+  assert.equal(Object.hasOwn(nativeCleaned, "system"), false);
+  assert.deepEqual(nativeCleaned.messages, [{ role: "user", content: "hi" }]);
+
+  // Non-blank bodies preserve exact object identity.
+  const clean = { system: [{ type: "text", text: "valid" }], messages: [{ role: "user", content: "hi" }] };
+  assert.equal(applyMessagesSystemPolicy(clean, "passthrough"), clean);
+  assert.equal(applyMessagesSystemPolicy(clean, "native"), clean);
+});

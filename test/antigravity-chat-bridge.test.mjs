@@ -613,3 +613,46 @@ test("video attachments fail fast with actionable guidance on Antigravity Copilo
     }), false);
   }
 });
+
+test("Gemini role:function tool responses convert to Chat tool messages while rejecting non-functionResponse parts", () => {
+  const contents = [
+    { role: "user", parts: [{ text: "read a" }] },
+    { role: "model", parts: [{ functionCall: { id: "call-fn-1", name: "view_file", args: { AbsolutePath: "/tmp/a" } } }] },
+    { role: "function", parts: [{ functionResponse: { id: "call-fn-1", name: "view_file", response: { output: "ok" } } }] },
+  ];
+
+  // Direct antigravityToChat and validateAntigravityChatHistory accept functionResponse-only role:"function".
+  const direct = antigravityToChat({ contents }, { model: "gemini-4-carbon", effort: "high" }).chat;
+  assert.equal(direct.messages[2].role, "tool");
+  assert.equal(direct.messages[2].tool_call_id, "call-fn-1");
+  assert.equal(JSON.parse(direct.messages[2].content).output, "ok");
+  assert.doesNotThrow(() => validateAntigravityChatHistory({ contents }, { verifyTools: () => true }));
+
+  // copilotGatewayHistory normalizes both unsigned and signed role:"function" items to role:"user".
+  const normalized = copilotGatewayHistory(contents).contents;
+  assert.equal(normalized[2].role, "user");
+  const signedContents = [
+    contents[0],
+    contents[1],
+    { role: "function", parts: [{ functionResponse: { id: "call-fn-1", name: "view_file", response: { output: "ok" } }, thoughtSignature: "sig" }] },
+  ];
+  const normalizedSigned = copilotGatewayHistory(signedContents).contents;
+  assert.equal(normalizedSigned[2].role, "user");
+  assert.equal(Object.hasOwn(normalizedSigned[2].parts[0], "thoughtSignature"), false);
+  const fromNormalized = antigravityToChat({ contents: normalizedSigned }, { model: "gemini-4-carbon", effort: "high" }).chat;
+  assert.equal(fromNormalized.messages[2].role, "tool");
+  assert.equal(fromNormalized.messages[2].tool_call_id, "call-fn-1");
+
+  // Empty or non-functionResponse role:"function" messages remain rejected with HTTP 400.
+  for (const invalidParts of [
+    [],
+    [{ text: "not a tool result" }],
+    [{ functionResponse: null }],
+    [{ functionResponse: { id: "call-fn-1", name: "view_file", response: { output: "ok" } } }, { text: "extra" }],
+  ]) {
+    assert.throws(
+      () => antigravityToChat({ contents: [contents[0], contents[1], { role: "function", parts: invalidParts }] }, { model: "gemini-4-carbon" }),
+      { statusCode: 400, message: /Invalid Gemini message/ },
+    );
+  }
+});

@@ -180,3 +180,56 @@ test('Custom API responsesCompact strips Copilot-only compaction_trigger and str
   assert.equal(classifyUpstreamError({ error: { message: 'Invalid URL (POST /v1/responses/compact)' } }, 400)?.code, 'compaction_unavailable');
   assert.equal(classifyUpstreamError({ error: { message: 'Compaction is not supported for this model' } }, 400)?.code, 'compaction_unavailable');
 });
+
+test('content policy refusals classify cleanly and propagate non-retryable X-Should-Retry: false', async t => {
+  const { classifyUpstreamError } = await import('../src/safe-upstream-error.mjs');
+  for (const [status, message] of [
+    [400, 'Output blocked by content filtering policy'],
+    [400, 'This request violates our Usage Policy and cannot be fulfilled.'],
+    [403, 'The response was filtered due to Azure content management policy.'],
+    [422, 'Prompt rejected by safety policy safeguards.'],
+  ]) {
+    assert.equal(classifyUpstreamError({ error: { message } }, status)?.code, 'content_policy_violation');
+  }
+  assert.equal(classifyUpstreamError({ error: { message: 'Invalid parameter: temperature must be between 0 and 1' } }, 400), null);
+
+  let nextResponse;
+  const provider = createApiProvider({
+    config: {
+      id: 'api_policy', name: 'Policy', base_url: 'https://example.test/v1',
+      endpoints: { messages: 'https://example.test/v1/messages' },
+      auth_header: 'bearer', secret_ref: 'a'.repeat(32),
+      models: [{ id: 'm', protocols: ['messages'] }],
+    },
+    env: {}, secrets: { get: async () => 'synthetic-key' },
+    networkFactory: async () => ({ close() {}, fetch: async () => nextResponse() }),
+  });
+  t.after(() => provider.close());
+
+  nextResponse = () => Response.json(
+    { error: { type: 'invalid_request_error', message: 'Output blocked by content filtering policy; echo: private-text' } },
+    { status: 400 },
+  );
+  const policyRes = await provider.client.messages({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 });
+  const policyBody = await policyRes.json();
+  assert.equal(policyRes.status, 400);
+  assert.equal(policyRes.headers.get('x-should-retry'), 'false');
+  assert.equal(policyBody.error.type, 'invalid_request_error');
+  assert.equal(policyBody.error.upstream_code, 'content_policy_violation');
+  assert.doesNotMatch(JSON.stringify(policyBody), /private-text/);
+
+  nextResponse = () => Response.json(
+    { error: { message: 'Upstream rejected request' } },
+    { status: 500, headers: { 'x-should-retry': 'false' } },
+  );
+  const noRetryRes = await provider.client.messages({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 });
+  assert.equal(noRetryRes.status, 500);
+  assert.equal(noRetryRes.headers.get('x-should-retry'), 'false');
+
+  nextResponse = () => Response.json(
+    { error: { message: 'Transient error' } },
+    { status: 500, headers: { 'x-should-retry': 'true' } },
+  );
+  const retryTrueRes = await provider.client.messages({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 });
+  assert.equal(retryTrueRes.headers.get('x-should-retry'), null);
+});

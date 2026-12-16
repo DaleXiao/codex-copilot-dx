@@ -26,6 +26,84 @@ function normalizedPolicy(policy = {}) {
   return { ...DEFAULT_RESPONSES_IMAGE_PRESSURE_POLICY, ...policy };
 }
 
+const JSON_STRING_ESCAPE_RE = /[\x00-\x1f"\\\uD800-\uDFFF]/;
+const MAX_JSON_ESTIMATE_DEPTH = 64;
+
+function stringJsonByteUpperBound(value, remaining) {
+  const worstCase = value.length * 6 + 2;
+  if (worstCase <= remaining) return worstCase;
+  if (value.length + 2 > remaining) return remaining + 1;
+  if (!JSON_STRING_ESCAPE_RE.test(value)) {
+    const exact = Buffer.byteLength(value, "utf8") + 2;
+    return exact <= remaining ? exact : remaining + 1;
+  }
+  return remaining + 1;
+}
+
+// Sound upper bound on Buffer.byteLength(JSON.stringify(root)). Returns a value
+// <= limit only when the exact serialized byte length is guaranteed <= limit;
+// otherwise returns > limit so callers fall back to exact JSON.stringify.
+function jsonByteLengthUpperBound(root, limit, assertActive) {
+  if (!(Number.isFinite(limit) && limit >= 0)) return Number.POSITIVE_INFINITY;
+  let total = 0;
+  let nodes = 0;
+  const visit = (value, depth) => {
+    if (total > limit || depth > MAX_JSON_ESTIMATE_DEPTH) return false;
+    if ((nodes++ & 63) === 0) assertActive?.();
+    if (value === null || value === undefined) {
+      total += 4;
+      return total <= limit;
+    }
+    const kind = typeof value;
+    if (kind === "string") {
+      total += stringJsonByteUpperBound(value, limit - total);
+      return total <= limit;
+    }
+    if (kind === "number") {
+      total += 25;
+      return total <= limit;
+    }
+    if (kind === "boolean") {
+      total += 5;
+      return total <= limit;
+    }
+    if (kind === "bigint") return false;
+    if (kind !== "object") {
+      total += 4;
+      return total <= limit;
+    }
+    if (typeof value.toJSON === "function"
+      || value instanceof String
+      || value instanceof Number
+      || value instanceof Boolean
+      || (typeof JSON.isRawJSON === "function" && JSON.isRawJSON(value))) {
+      return false;
+    }
+    if (Array.isArray(value)) {
+      total += 2 + value.length;
+      if (total > limit) return false;
+      for (let i = 0; i < value.length; i += 1) {
+        if (!visit(value[i], depth + 1)) return false;
+      }
+      return true;
+    }
+    total += 2;
+    if (total > limit) return false;
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const child = value[key];
+      if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+      const keyBound = stringJsonByteUpperBound(key, limit - total);
+      total += keyBound + 2;
+      if (total > limit) return false;
+      if (!visit(child, depth + 1)) return false;
+    }
+    return true;
+  };
+  return visit(root, 0) ? total : limit + 1;
+}
+
 function bodyPayload(body, assertActive) {
   assertActive?.();
   const bodyText = JSON.stringify(body);
@@ -44,6 +122,9 @@ export function responsesImagePressureEligible(reqContext, {
   const images = responsesHistoricalImageStats(reqContext?.body?.input, currentInputStart, { assertActive });
   if (images.historicalImages === 0) return false;
   if (images.historicalImages > policy.triggerHistoricalImages) return true;
+  if (jsonByteLengthUpperBound(reqContext?.body, policy.triggerBodyBytes, assertActive) <= policy.triggerBodyBytes) {
+    return false;
+  }
   return bodyPayload(reqContext?.body, assertActive).bodyBytes > policy.triggerBodyBytes;
 }
 
@@ -75,16 +156,39 @@ export function applyResponsesImagePressure(reqContext, {
     };
   }
 
-  const initial = bodyPayload(body, assertActive);
-  const pressureEligible = initialImages.historicalImages > 0 && (
-    initialImages.historicalImages > policy.triggerHistoricalImages
-      || initial.bodyBytes > policy.triggerBodyBytes
-  );
   const recovery = mode === "recovery";
   const maxHistoricalImages = recovery
     ? policy.recoveryHistoricalImages
     : policy.pressureHistoricalImages;
   const targetBytes = recovery ? policy.recoveryBodyBytes : policy.pressureBodyBytes;
+  const fastImageLimit = recovery
+    ? Math.min(maxHistoricalImages, policy.triggerHistoricalImages)
+    : policy.triggerHistoricalImages;
+  const fastByteLimit = recovery
+    ? Math.min(targetBytes, policy.triggerBodyBytes)
+    : policy.triggerBodyBytes;
+  if (initialImages.historicalImages <= fastImageLimit
+    && jsonByteLengthUpperBound(body, fastByteLimit, assertActive) <= fastByteLimit) {
+    return {
+      mode: "normal",
+      pressureEligible: false,
+      adapted: false,
+      imagesOmitted: 0,
+      initialBodyBytes: null,
+      bodyBytes: null,
+      initialHistoricalImages: initialImages.historicalImages,
+      historicalImages: initialImages.historicalImages,
+      currentImages: initialImages.currentImages,
+      overBudget: false,
+      overImageBudget: false,
+    };
+  }
+
+  const initial = bodyPayload(body, assertActive);
+  const pressureEligible = initialImages.historicalImages > 0 && (
+    initialImages.historicalImages > policy.triggerHistoricalImages
+      || initial.bodyBytes > policy.triggerBodyBytes
+  );
   const shouldAdapt = initialImages.historicalImages > 0 && (recovery
     ? initialImages.historicalImages > maxHistoricalImages || initial.bodyBytes > targetBytes
     : pressureEligible);

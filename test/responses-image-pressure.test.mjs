@@ -295,3 +295,71 @@ test("image pressure controller tracks bounded expiring learned 413 payload ceil
   assert.equal(scoped.markSuccess('["chat","github","codex","gpt-4o"]\0session:other'), true);
   assert.equal(scoped.snapshot().active_recovery_trees, 0);
 });
+
+test("image pressure skips JSON.stringify on below-threshold multi-MB base64 payloads and falls back on toJSON", () => {
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = function (...args) {
+    stringifyCalls += 1;
+    return originalStringify.apply(this, args);
+  };
+  try {
+    // 2 MB raw -> ~2.67 MB base64 (> triggerBodyBytes / 6 so worst-case 6x exceeds 4 MB,
+    // while exact UTF-8 byte length of clean ASCII base64 is safely below 4 MB).
+    const largeImage = imageMessage(0, 2 * 1024 * 1024);
+    const context = {
+      body: {
+        model: "gpt-5.6-sol",
+        stream: true,
+        input: [largeImage, { type: "message", role: "user", content: "continue" }],
+      },
+      currentInputStart: 1,
+      historyRootId: "resp_fast",
+    };
+
+    assert.equal(responsesImagePressureEligible(context), false);
+    const normal = applyResponsesImagePressure(context);
+    assert.equal(normal.adapted, false);
+    assert.equal(normal.pressureEligible, false);
+    assert.equal(normal.initialBodyBytes, null);
+    assert.equal(stringifyCalls, 0);
+
+    // Recovery mode also skips serialization when safely under recovery image & byte thresholds.
+    const smallRecovery = requestContext(2);
+    const recoverySkipped = applyResponsesImagePressure(smallRecovery, { mode: "recovery" });
+    assert.equal(recoverySkipped.adapted, false);
+    assert.equal(recoverySkipped.initialBodyBytes, null);
+    assert.equal(stringifyCalls, 0);
+
+    // Recovery mode triggers exact serialization and trims when exceeding recoveryBodyBytes.
+    const largeRecovery = {
+      body: {
+        model: "gpt-5.6-sol",
+        stream: true,
+        input: [imageMessage(0, 1200), imageMessage(1, 1200), { type: "message", role: "user", content: "continue" }],
+      },
+      currentInputStart: 2,
+      historyRootId: "resp_rec",
+    };
+    const adaptedRecovery = applyResponsesImagePressure(largeRecovery, {
+      mode: "recovery",
+      policy: { recoveryHistoricalImages: 8, recoveryBodyBytes: 2000, triggerBodyBytes: 50000 },
+    });
+    assert.equal(adaptedRecovery.adapted, true);
+    assert.equal(adaptedRecovery.mode, "recovery");
+    assert.ok(stringifyCalls > 0);
+
+    // Objects with custom toJSON() bypass the upper-bound shortcut and fall back to exact JSON.stringify.
+    stringifyCalls = 0;
+    const expanded = requestContext(2);
+    expanded.body.extra = { toJSON: () => "x".repeat(5000) };
+    const result = applyResponsesImagePressure(expanded, {
+      policy: { triggerHistoricalImages: 24, triggerBodyBytes: 2000, pressureBodyBytes: 1500 },
+    });
+    assert.ok(stringifyCalls > 0);
+    assert.equal(result.pressureEligible, true);
+    assert.equal(result.adapted, true);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+});

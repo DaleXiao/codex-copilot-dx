@@ -218,7 +218,10 @@ function walkAntigravityChatHistory(contents, { verifyTools, allowsUnansweredToo
   const pending = new Map(), queues = new Map();
   let recoveredPending;
   for (let i = 0; i < contents.length; i++) {
-    const item = contents[i], role = item?.role === "model" ? "assistant" : item?.role === "user" ? "user" : null;
+    const item = contents[i];
+    const functionResponseOnly = item?.role === "function" && Array.isArray(item.parts)
+      && item.parts.length > 0 && item.parts.every(part => object(part) && object(part.functionResponse));
+    const role = item?.role === "model" ? "assistant" : item?.role === "user" || functionResponseOnly ? "user" : null;
     if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
     const toolHistory = role === "assistant" && verifyTools && item.parts.some(part => part?.functionCall);
     const trustedToolTurn = toolHistory ? verifyTools(item.parts) : null;

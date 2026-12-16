@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 
 test("new native component target stays on the previous release for Intel Macs and declares image masking support explicitly", () => {
+  assert.equal(PRIVACY_COMPONENT_RELEASE, "1.7.3");
   const intel = privacyPaths({ platform: "darwin", arch: "x64" });
   assert.equal(intel.release, "1.3.13");
   assert.equal(intel.imageMaskingSupported, false);
@@ -16,6 +17,7 @@ test("new native component target stays on the previous release for Intel Macs a
     const p = privacyPaths({ platform, arch });
     assert.equal(p.release, PRIVACY_COMPONENT_RELEASE);
     assert.equal(p.imageMaskingSupported, true);
+    assert.ok(p.runner.endsWith(path.join("components", "1.7.3", p.name)));
   }
 });
 
@@ -531,4 +533,130 @@ test("stop, crash, and remove clear image OCR capability state while idle compon
   model.stop();
   assert.equal(model.snapshot().image_masking, false);
   assert.equal(model.snapshot().system_ocr, null);
+});
+
+test("installed 1.7.0 component upgrades cleanly to 1.7.3 across macOS and Windows targets while preserving 1.7.0 rollback", async t => {
+  for (const { platform, arch, systemOcr } of [
+    { platform: "darwin", arch: "arm64", systemOcr: "vision" },
+    { platform: "win32", arch: "x64", systemOcr: "winocr" },
+    { platform: "win32", arch: "arm64", systemOcr: "winocr" },
+  ]) {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), `ccdx-upgrade-170-${platform}-${arch}-`));
+    t.after(async () => { await fs.rm(home, { recursive: true, force: true }); });
+    const weights = Buffer.from("synthetic weights");
+    const runner170 = Buffer.from(`synthetic runner 1.7.0 ${platform}-${arch}`);
+    const runner173 = Buffer.from(`synthetic runner ${PRIVACY_COMPONENT_RELEASE} ${platform}-${arch}`);
+    const requests = [];
+    const spawned = [];
+    let downloadMode = "offline";
+
+    const model = createPrivacyModel({
+      home,
+      env: {},
+      platform,
+      arch,
+      modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+      fetchImpl: async url => {
+        requests.push(url);
+        if (downloadMode === "offline") throw Error("simulated offline");
+        if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)) {
+          return new Response(`${sha(runner173)}  ${model.paths.name}\n`, { status: 200 });
+        }
+        if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${model.paths.name}`)) {
+          return new Response(downloadMode === "corrupt" ? Buffer.from("corrupt-173") : runner173, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      spawnImpl: file => {
+        spawned.push(file);
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stdin = new Writable({
+          write(chunk, _enc, done) {
+            const msg = JSON.parse(chunk.toString("utf8"));
+            if (Array.isArray(msg.texts)) {
+              setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
+            }
+            done();
+          },
+        });
+        child.kill = () => {};
+        setImmediate(() => child.stdout.write(JSON.stringify({
+          ready: true,
+          backend: "CPU",
+          image_masking: true,
+          system_ocr: systemOcr,
+          ocr_engines: [systemOcr, "ppocr"],
+        }) + "\n"));
+        return child;
+      },
+    });
+    t.after(() => model.close());
+
+    const expectedAsset = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
+    assert.equal(model.paths.release, "1.7.3");
+    assert.equal(model.paths.name, expectedAsset);
+
+    await fs.mkdir(model.paths.model, { recursive: true });
+    await fs.writeFile(path.join(model.paths.model, "model"), weights);
+    const runner170Path = path.join(model.paths.components, "1.7.0", expectedAsset);
+    await fs.mkdir(path.dirname(runner170Path), { recursive: true });
+    await fs.writeFile(runner170Path, runner170, { mode: 0o700 });
+    await fs.writeFile(runner170Path + ".json", JSON.stringify({
+      release: "1.7.0",
+      abi: PRIVACY_COMPONENT_ABI,
+      model_revision: PRIVACY_MODEL_REVISION,
+      sha256: sha(runner170),
+    }));
+    const supersededDir = path.join(model.paths.components, "1.6.16");
+    await fs.mkdir(supersededDir, { recursive: true });
+    await fs.writeFile(path.join(supersededDir, expectedAsset), "old-1616");
+
+    assert.equal(await model.installed({ current: false }), true);
+    assert.equal(await model.installed({ current: true }), false);
+
+    // Offline/corrupt 1.7.3 download preserves verified 1.7.0 worker without writing 1.7.3 runner.
+    await model.load();
+    await model.download({ background: true }).catch(() => {});
+    assert.equal(model.snapshot().state, "ready");
+    assert.equal(model.snapshot().component_release, "1.7.0");
+    assert.equal(model.snapshot().target_component_release, "1.7.3");
+    assert.equal(model.snapshot().image_masking, true);
+    assert.equal(model.snapshot().system_ocr, systemOcr);
+    assert.equal(model.snapshot().component_update, "error");
+    assert.equal(model.snapshot().component_update_error, "ccdx_privacy_download_unavailable");
+    await assert.rejects(fs.access(model.paths.runner));
+
+    downloadMode = "corrupt";
+    await model.download({ background: true }).catch(() => {});
+    assert.equal(model.snapshot().component_release, "1.7.0");
+    assert.equal(model.snapshot().component_update, "error");
+    assert.equal(model.snapshot().component_update_error, "ccdx_privacy_download_invalid");
+    await assert.rejects(fs.access(model.paths.runner));
+
+    // Valid 1.7.3 download stages 1.7.3 from /v1.7.3/ without re-downloading HF weights, keeps 1.7.0 rollback, prunes 1.6.16.
+    requests.length = 0;
+    downloadMode = "valid";
+    await model.download({ background: true });
+    assert.equal(model.snapshot().component_update, "staged");
+    assert.equal(model.snapshot().component_release, "1.7.0");
+    assert.deepEqual(requests, [
+      `https://github.com/DaleXiao/codex-copilot-dx/releases/download/v1.7.3/SHA256SUMS`,
+      `https://github.com/DaleXiao/codex-copilot-dx/releases/download/v1.7.3/${expectedAsset}`,
+    ]);
+    assert.equal(await model.installed({ current: true }), true);
+    assert.deepEqual((await fs.readdir(model.paths.components)).sort(), ["1.7.0", "1.7.3"]);
+
+    // Idle boundary switches live worker from 1.7.0 to 1.7.3.
+    assert.deepEqual(await model.find(["ordinary check"]), [[]]);
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[0], runner170Path);
+    assert.equal(spawned[1], model.paths.runner);
+    assert.equal(model.snapshot().component_release, "1.7.3");
+    assert.equal(model.snapshot().component_update, null);
+    assert.equal(model.snapshot().component_update_error, null);
+    assert.equal(model.snapshot().image_masking, true);
+    assert.equal(model.snapshot().system_ocr, systemOcr);
+    assert.deepEqual(await fs.readFile(runner170Path), runner170);
+  }
 });

@@ -1177,3 +1177,178 @@ test("maskPrivacyImages trims NER label prefixes so screenshot redaction covers 
     ["sup3r_secret_value", "987654321"],
   );
 });
+
+test("installed 1.7.0 component upgrades cleanly to 1.7.3 through local privacy across macOS and Windows targets", async t => {
+  const sha = buf => createHash("sha256").update(buf).digest("hex");
+  const waitUntil = async (fn, label, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fn()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error(`Timed out waiting for ${label}`);
+  };
+  const pngSecret = await makePngBase64(32, 32, { r: 255, g: 255, b: 255 });
+  const pngMasked = await makePngBase64(32, 32, { r: 0, g: 0, b: 0 });
+  const textSecret = "ghp_" + "w".repeat(36);
+  const imageSecret = "AKIA" + "Q".repeat(16);
+  const textWeights = Buffer.from("synthetic-text-model-weights-170");
+  const modelFiles = [{ name: "model", bytes: textWeights.length, sha256: sha(textWeights) }];
+
+  for (const { platform, arch, systemOcr } of [
+    { platform: "darwin", arch: "arm64", systemOcr: "vision" },
+    { platform: "win32", arch: "x64", systemOcr: "winocr" },
+    { platform: "win32", arch: "arm64", systemOcr: "winocr" },
+  ]) {
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), `ccdx-local-170-${platform}-${arch}-`));
+    t.after(() => fsp.rm(home, { recursive: true, force: true }));
+    const runner170Bytes = Buffer.from(`1.7.0-runner-${platform}-${arch}`);
+    const runner173Bytes = Buffer.from(`1.7.3-runner-${platform}-${arch}`);
+    const requests = [];
+    const spawned = [];
+    let downloadMode = "offline";
+
+    const model = createPrivacyModel({
+      home,
+      env: {},
+      platform,
+      arch,
+      modelFiles,
+      fetchImpl: async url => {
+        requests.push(url);
+        if (downloadMode === "offline") throw Error("simulated offline");
+        if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)) {
+          return new Response(`${sha(runner173Bytes)}  ${model.paths.name}\n`, { status: 200 });
+        }
+        if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${model.paths.name}`)) {
+          return new Response(downloadMode === "corrupt" ? Buffer.from("corrupt-173-runner") : runner173Bytes, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      spawnImpl: file => {
+        spawned.push(file);
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stdin = new Writable({
+          write(chunk, _enc, done) {
+            const msg = JSON.parse(chunk.toString("utf8"));
+            if (msg.op === "ocr_image") {
+              setImmediate(() => child.stdout.write(JSON.stringify({
+                id: msg.id,
+                image_key: "img-170-upgrade",
+                engine: systemOcr,
+                text: `SECRET ${imageSecret}`,
+              }) + "\n"));
+            } else if (msg.op === "redact_image") {
+              setImmediate(() => child.stdout.write(JSON.stringify({
+                id: msg.id,
+                media_type: "image/png",
+                data: pngMasked,
+              }) + "\n"));
+            } else if (Array.isArray(msg.texts)) {
+              setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
+            }
+            done();
+          },
+        });
+        child.kill = () => {};
+        setImmediate(() => child.stdout.write(JSON.stringify({
+          ready: true,
+          backend: "CPU",
+          image_masking: true,
+          system_ocr: systemOcr,
+          ocr_engines: [systemOcr, "ppocr"],
+        }) + "\n"));
+        return child;
+      },
+    });
+
+    // Seed verified 1.7.0 component + weights + persisted privacy settings as after upgrading CCDX 1.7.2 -> 1.7.3.
+    await fsp.mkdir(model.paths.model, { recursive: true });
+    await fsp.writeFile(path.join(model.paths.model, "model"), textWeights);
+    const runner170Path = path.join(model.paths.components, "1.7.0", model.paths.name);
+    await fsp.mkdir(path.dirname(runner170Path), { recursive: true });
+    await fsp.writeFile(runner170Path, runner170Bytes, { mode: 0o700 });
+    await fsp.writeFile(runner170Path + ".json", JSON.stringify({
+      release: "1.7.0",
+      abi: PRIVACY_COMPONENT_ABI,
+      model_revision: PRIVACY_MODEL_REVISION,
+      sha256: sha(runner170Bytes),
+    }));
+    const settingsFile = userSettingsPath({ home, env: {} });
+    await fsp.mkdir(path.dirname(settingsFile), { recursive: true });
+    await fsp.writeFile(settingsFile, JSON.stringify({
+      privacy_enabled: true,
+      privacy_mode: "strict",
+      privacy_images: true,
+    }) + "\n");
+
+    const privacy = createLocalPrivacy({ home, env: {}, platform, arch, model });
+    t.after(() => { privacy.close(); model.close(); });
+
+    // Startup boots verified 1.7.0 while background v1.7.3 fetch fails offline -> 1.7.0 text & image masking stay active.
+    await waitUntil(
+      () => privacy.snapshot().state === "ready" && privacy.snapshot().component_update === "error" && !model.busy(),
+      `1.7.0 startup fallback ready (${platform}-${arch})`,
+    );
+    assert.equal(privacy.snapshot().component_release, "1.7.0");
+    assert.equal(privacy.snapshot().target_component_release, "1.7.3");
+    assert.equal(privacy.snapshot().image_masking, true);
+    assert.equal(privacy.snapshot().system_ocr, systemOcr);
+    assert.equal(privacy.snapshot().component_update_error, "ccdx_privacy_download_unavailable");
+    assert.equal(fs.existsSync(model.paths.runner), false);
+
+    const mixedReq = {
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: `Prompt token ${textSecret}` },
+          { type: "image_url", image_url: { url: `data:image/png;base64,${pngSecret}` } },
+        ],
+      }],
+    };
+    const beforeUpgrade = await privacy.prepareSession(mixedReq, { protocol: "chat", client: "codex" });
+    assert.ok(!beforeUpgrade.body.messages[0].content[0].text.includes(textSecret));
+    assert.equal(beforeUpgrade.body.messages[0].content[1].image_url.url, `data:image/png;base64,${pngMasked}`);
+    assert.equal(privacy.snapshot().last_check.redacted_images, 1);
+    beforeUpgrade.release();
+
+    // Corrupt v1.7.3 download via upgrade_component keeps 1.7.0 intact.
+    downloadMode = "corrupt";
+    await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
+    await waitUntil(
+      () => !privacy.snapshot().action_pending && privacy.snapshot().component_update_error === "ccdx_privacy_download_invalid",
+      `corrupt 1.7.3 upgrade error (${platform}-${arch})`,
+    );
+    assert.equal(privacy.snapshot().component_release, "1.7.0");
+    assert.equal(fs.existsSync(model.paths.runner), false);
+
+    // Valid v1.7.3 download via upgrade_component fetches v1.7.3 asset, reuses text weights, and switches worker to 1.7.3.
+    requests.length = 0;
+    downloadMode = "valid";
+    await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
+    await waitUntil(
+      () => !privacy.snapshot().action_pending && privacy.snapshot().component_release === "1.7.3",
+      `1.7.0 -> 1.7.3 upgrade ready (${platform}-${arch})`,
+    );
+    assert.equal(privacy.snapshot().component_release, "1.7.3");
+    assert.equal(privacy.snapshot().target_component_release, "1.7.3");
+    assert.equal(privacy.snapshot().image_masking, true);
+    assert.equal(privacy.snapshot().system_ocr, systemOcr);
+    assert.equal(privacy.snapshot().component_update, null);
+    assert.equal(privacy.snapshot().component_update_error, null);
+    assert.deepEqual(requests, [
+      `https://github.com/DaleXiao/codex-copilot-dx/releases/download/v1.7.3/SHA256SUMS`,
+      `https://github.com/DaleXiao/codex-copilot-dx/releases/download/v1.7.3/${model.paths.name}`,
+    ]);
+    assert.equal(spawned[0], runner170Path);
+    assert.equal(spawned.at(-1), model.paths.runner);
+    assert.equal(fs.existsSync(runner170Path), true);
+
+    const afterUpgrade = await privacy.prepareSession(mixedReq, { protocol: "chat", client: "codex" });
+    assert.ok(!afterUpgrade.body.messages[0].content[0].text.includes(textSecret));
+    assert.equal(afterUpgrade.body.messages[0].content[1].image_url.url, `data:image/png;base64,${pngMasked}`);
+    assert.equal(privacy.snapshot().last_check.redacted_images, 1);
+    afterUpgrade.release();
+  }
+});

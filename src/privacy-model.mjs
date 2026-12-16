@@ -10,7 +10,7 @@ import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasForeignActivePrivacyLease, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.7.0";
+export const PRIVACY_COMPONENT_RELEASE = "1.7.3";
 export const PRIVACY_LEGACY_INTEL_MAC_RELEASE = "1.3.13";
 export const PRIVACY_COMPONENT_ABI = 1;
 export const PRIVACY_IMAGE_MASKING_TARGETS = Object.freeze(["darwin-arm64", "win32-arm64", "win32-x64"]);

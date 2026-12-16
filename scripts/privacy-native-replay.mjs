@@ -104,9 +104,12 @@ async function waitFor(predicate, label, timeoutMs = 120000) {
 const args = process.argv.slice(2);
 const positional = [];
 let legacyDir = null;
+let previous170Dir = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--legacy") {
     legacyDir = args[++i] || null;
+  } else if (args[i] === "--previous-1-7-0") {
+    previous170Dir = args[++i] || null;
   } else {
     positional.push(args[i]);
   }
@@ -115,6 +118,7 @@ for (let i = 0; i < args.length; i++) {
 const directory = positional[0];
 if (!directory || !path.isAbsolute(directory)) throw Error("Supply the component directory");
 if (legacyDir && !path.isAbsolute(legacyDir)) throw Error("Supply an absolute --legacy directory");
+if (previous170Dir && !path.isAbsolute(previous170Dir)) throw Error("Supply an absolute --previous-1-7-0 directory");
 const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-privacy-native-"));
 const modelDir = positional[1] || temporary, results = [];
@@ -372,6 +376,90 @@ try {
 
       // Confirm upgraded worker performs real end-to-end OCR & visual redaction on synthetic PNG.
       await verifyRealImageRedaction(privacy, model, "legacy_upgrade_os_ocr");
+    } finally {
+      privacy.close();
+      await model.stopAndWait().catch(() => {});
+      model.close();
+    }
+  }
+
+  // 4) Real installed v1.7.0 -> target upgrade + fallback + N-1 rollback verification when --previous-1-7-0 is provided.
+  if (previous170Dir) {
+    const previousSums = await fs.readFile(path.join(previous170Dir, "SHA256SUMS"), "utf8");
+    const previousBytes = await fs.readFile(path.join(previous170Dir, name));
+    const previousSha = sha(previousBytes);
+    assert.ok(previousSums.includes(`${previousSha}  ${name}`), "Downloaded v1.7.0 binary did not match v1.7.0 SHA256SUMS");
+
+    const upgrade170Home = path.join(temporary, "upgrade-170-home");
+    const upgrade170Env = { ...process.env, XDG_CONFIG_HOME: path.join(upgrade170Home, "config"), XDG_CACHE_HOME: path.join(upgrade170Home, "cache") };
+    const requests = [];
+    let releaseMode = "corrupt";
+    const model = createPrivacyModel({ home: upgrade170Home, env: upgrade170Env, fetchImpl: makeReleaseFetch({ mode: () => releaseMode, requests }) });
+
+    // Seed verified 1.7.0 install (plus an older superseded 1.6.16 dir) + verified text weights + saved privacy_enabled & privacy_images.
+    await fs.mkdir(model.paths.model, { recursive: true });
+    for (const file of PRIVACY_MODEL_FILES) {
+      await fs.copyFile(path.join(modelDir, file.name), path.join(model.paths.model, file.name));
+    }
+    const previousRunner = path.join(model.paths.components, "1.7.0", name);
+    await fs.mkdir(path.dirname(previousRunner), { recursive: true });
+    await fs.writeFile(previousRunner, previousBytes, { mode: 0o700 });
+    await fs.writeFile(previousRunner + ".json", JSON.stringify({
+      release: "1.7.0",
+      abi: PRIVACY_COMPONENT_ABI,
+      model_revision: PRIVACY_MODEL_REVISION,
+      sha256: previousSha,
+    }) + "\n", { mode: 0o600 });
+    const supersededDir = path.join(model.paths.components, "1.6.16");
+    await fs.mkdir(supersededDir, { recursive: true });
+    await fs.writeFile(path.join(supersededDir, name), "superseded");
+
+    const settingsFile = userSettingsPath({ home: upgrade170Home, env: upgrade170Env });
+    await fs.mkdir(path.dirname(settingsFile), { recursive: true });
+    await fs.writeFile(settingsFile, JSON.stringify({
+      privacy_enabled: true,
+      privacy_mode: "strict",
+      privacy_images: true,
+    }) + "\n");
+
+    const privacy = createLocalPrivacy({ home: upgrade170Home, env: upgrade170Env, model });
+    try {
+      // 4a) Corrupt target download fails SHA-256 while preserving working 1.7.0 text + image OCR redaction.
+      await waitFor(
+        () => privacy.snapshot().state === "ready" && privacy.snapshot().component_update === "error" && !model.busy(),
+        "installed 1.7.0 ready with failed upgrade",
+      );
+      const fallbackSnap = privacy.snapshot();
+      assert.equal(fallbackSnap.component_release, "1.7.0");
+      assert.equal(fallbackSnap.target_component_release, PRIVACY_COMPONENT_RELEASE);
+      assert.equal(fallbackSnap.image_masking, true);
+      assert.equal(fallbackSnap.component_update_error, "ccdx_privacy_download_invalid");
+      if (expectedSystemOcr) assert.equal(fallbackSnap.system_ocr, expectedSystemOcr);
+      await assert.rejects(fs.access(model.paths.runner));
+      await verifyRealImageRedaction(privacy, model, "previous_1.7.0_fallback_os_ocr");
+
+      // 4b) Normal upgrade_component switches 1.7.0 -> target without re-downloading HF weights and keeps 1.7.0 as N-1 rollback.
+      requests.length = 0;
+      releaseMode = "valid";
+      await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
+      await waitFor(
+        () => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready" && privacy.snapshot().component_release === PRIVACY_COMPONENT_RELEASE,
+        "upgrade 1.7.0 -> target ready",
+      );
+      const upgradedSnap = privacy.snapshot();
+      assert.equal(upgradedSnap.component_release, PRIVACY_COMPONENT_RELEASE);
+      assert.equal(upgradedSnap.target_component_release, PRIVACY_COMPONENT_RELEASE);
+      assert.equal(upgradedSnap.image_masking, true);
+      assert.equal(upgradedSnap.component_update, null);
+      assert.equal(upgradedSnap.component_update_error, null);
+      if (expectedSystemOcr) assert.equal(upgradedSnap.system_ocr, expectedSystemOcr);
+      assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)));
+      assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${name}`)));
+      assert.equal(requests.some(u => u.includes("huggingface.co")), false, "component upgrade from 1.7.0 must reuse verified text model weights");
+      const remaining = (await fs.readdir(model.paths.components)).sort();
+      assert.deepEqual(remaining, ["1.7.0", PRIVACY_COMPONENT_RELEASE].sort());
+
+      await verifyRealImageRedaction(privacy, model, "upgrade_1.7.0_to_target_os_ocr");
     } finally {
       privacy.close();
       await model.stopAndWait().catch(() => {});

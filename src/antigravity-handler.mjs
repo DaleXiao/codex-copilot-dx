@@ -113,6 +113,7 @@ function createTurnContext(runtime, req, res, gateway) {
     interruptedGatewayStream: false,
     deliveredChatContent: false,
     deliveredStreamOutput: false,
+    deliveredReasoning: false,
     preHeaderFailure: undefined,
   };
   const turn = {
@@ -334,6 +335,7 @@ async function handleTurnFailure(runtime, turn, error) {
     state.phase === "upstream_event"
     && !state.deliveredChatContent
     && !state.deliveredStreamOutput
+    && !state.deliveredReasoning
     && !abort.signal.aborted
     && error.code !== "ccdx_antigravity_upstream_finish_error"
     && !(error.statusCode >= 400 && error.statusCode < 500)

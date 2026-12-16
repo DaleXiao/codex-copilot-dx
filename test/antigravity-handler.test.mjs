@@ -4146,7 +4146,7 @@ test("zero-output post-headers transport reset allows bounded retries while pres
   };
 
   for (const mode of ["genai", "chat"]) {
-    let calls = 0, behavior = "thinking-reset";
+    let calls = 0, behavior = "usage-only-reset";
     const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
     const { handler } = fixture({
       models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
@@ -4159,6 +4159,15 @@ test("zero-output post-headers transport reset allows bounded retries while pres
         async chatCompletions(_value, options) {
           await options.onUpstreamStart();
           calls++;
+          if (behavior === "usage-only-reset") {
+            return makeResetStream(
+              [
+                'data: {"id":"chatcmpl-info","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+                'data: {"id":"chatcmpl-info","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}\n\n',
+              ],
+              () => new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) }),
+            );
+          }
           if (behavior === "thinking-reset") {
             return makeResetStream(
               ['data: {"choices":[{"delta":{"reasoning_content":"planning step"}}]}\n\n'],
@@ -4203,10 +4212,10 @@ test("zero-output post-headers transport reset allows bounded retries while pres
       ? { model: modelAlias, stream: true, tools, messages: [{ role: "system", content: "sys" }, ...texts.map(text => ({ role: "user", content: text }))] }
       : { sessionId, tools, contents: texts.map(text => ({ role: "user", parts: [{ text }] })) };
 
-    // 1) Thinking-only reset -> retry #1 (buffered tool reset) -> retry #2 succeeds!
+    // 1) Informational usage-only reset -> retry #1 (buffered tool reset) -> retry #2 succeeds!
     const t1 = framed(`retry recover ${mode}`, "13:00");
     const req1 = build(`recover-${mode}`, [t1]);
-    behavior = "thinking-reset";
+    behavior = "usage-only-reset";
     const tracker1 = metrics.begin("antigravity", { requestId: `zero-retry-${mode}-1`, method: "POST" });
     const attempt1 = await runWithRequestContext(
       { requestId: `zero-retry-${mode}-1`, streamPerformance: tracker1 },
@@ -4214,6 +4223,7 @@ test("zero-output post-headers transport reset allows bounded retries while pres
     );
     tracker1.finish({ statusCode: attempt1.status });
     assert.equal(attempt1.res.destroyed, true, mode);
+    assert.equal(attempt1.text, "", `${mode}: informational usage-only reset must deliver no turn state`);
     assert.equal(calls, 1, mode);
     const recent1 = metrics.snapshot().recent_requests.find(row => row.request_id === `zero-retry-${mode}-1`);
     assert.equal(recent1?.context?.zero_delivery_retry_allowed, 1, mode);
@@ -4221,6 +4231,7 @@ test("zero-output post-headers transport reset allows bounded retries while pres
     behavior = "buffered-tool-reset";
     const attempt2 = await invoke(handler, req1, { gateway }).done;
     assert.equal(attempt2.res.destroyed, true, mode);
+    assert.equal(attempt2.text, "", `${mode}: buffered partial tool call must deliver no turn state`);
     assert.equal(calls, 2, mode);
 
     behavior = "ok";
@@ -4233,7 +4244,7 @@ test("zero-output post-headers transport reset allows bounded retries while pres
     // 2) Exhausting the cap (default 2 retries = 3 total attempts) fences attempt #4 with 409 outcome_unknown.
     const t2 = framed(`retry cap ${mode}`, "13:05");
     const req2 = build(`cap-${mode}`, [t2]);
-    behavior = "thinking-reset";
+    behavior = "usage-only-reset";
     for (let i = 0; i < 3; i++) {
       const failed = await invoke(handler, req2, { gateway }).done;
       assert.equal(failed.res.destroyed, true, `${mode} attempt ${i + 1}`);
@@ -4246,12 +4257,38 @@ test("zero-output post-headers transport reset allows bounded retries while pres
     assert.match(fenced.text, /previous reply was interrupted|unfinished turn/, mode);
     assert.equal(calls, 6, mode);
 
-    // 3) Tool-result turn hitting zero-output reset unwinds tool receipts so retry succeeds cleanly.
+    // 3) Reasoning written to the downstream client BEFORE reset fences retry #1 immediately with 409.
+    const tThink = framed(`thinking reset ${mode}`, "13:07");
+    const reqThink = build(`thinking-reset-${mode}`, [tThink]);
+    behavior = "thinking-reset";
+    const thinkTracker = metrics.begin("antigravity", { requestId: `thinking-reset-${mode}`, method: "POST" });
+    const thinkAttempt = await runWithRequestContext(
+      { requestId: `thinking-reset-${mode}`, streamPerformance: thinkTracker },
+      () => invoke(handler, reqThink, { gateway }).done,
+    );
+    thinkTracker.finish({ statusCode: thinkAttempt.status });
+    assert.equal(thinkAttempt.res.destroyed, true, mode);
+    if (mode === "genai") {
+      assert.match(thinkAttempt.text, /"text":"planning step"/, mode);
+      assert.match(thinkAttempt.text, /"thought":true/, mode);
+    } else {
+      assert.match(thinkAttempt.text, /"reasoning_content":"planning step"/, mode);
+    }
+    const thinkRecent = metrics.snapshot().recent_requests.find(row => row.request_id === `thinking-reset-${mode}`);
+    assert.equal(thinkRecent?.context?.zero_delivery_retry_allowed, undefined, mode);
+    assert.equal(calls, 7, mode);
+    behavior = "ok";
+    const thinkRetry = await invoke(handler, reqThink, { gateway }).done;
+    assert.equal(thinkRetry.status, 409, `${mode}: ${thinkRetry.text}`);
+    assert.equal(thinkRetry.res.headers["x-should-retry"], "false", mode);
+    assert.equal(calls, 7, mode);
+
+    // 4) Tool-result turn hitting zero-output reset unwinds tool receipts so retry succeeds cleanly.
     const tTool = framed(`tool turn ${mode}`, "13:10");
     behavior = "emit-tool";
     const issuedReply = await invoke(handler, build(`tool-${mode}`, [tTool]), { gateway }).done;
     assert.equal(issuedReply.status, 200, `${mode}: ${issuedReply.text}`);
-    assert.equal(calls, 7, mode);
+    assert.equal(calls, 8, mode);
     const toolId = `call_retry_${mode}_1`;
     const toolResultReq = mode === "chat"
       ? {
@@ -4277,38 +4314,38 @@ test("zero-output post-headers transport reset allows bounded retries while pres
     behavior = "buffered-tool-reset";
     const toolFail = await invoke(handler, toolResultReq, { gateway }).done;
     assert.equal(toolFail.res.destroyed, true, mode);
-    assert.equal(calls, 8, mode);
+    assert.equal(calls, 9, mode);
     behavior = "ok";
     const toolRetry = await invoke(handler, toolResultReq, { gateway }).done;
     assert.equal(toolRetry.status, 200, `${mode}: ${toolRetry.text}`);
-    assert.match(toolRetry.text, new RegExp(`recovered-${mode}-9`), mode);
-    assert.equal(calls, 9, mode);
+    assert.match(toolRetry.text, new RegExp(`recovered-${mode}-10`), mode);
+    assert.equal(calls, 10, mode);
 
-    // 4) Partial visible output before reset STILL fences retry #1 immediately with 409.
+    // 5) Partial visible output before reset STILL fences retry #1 immediately with 409.
     const tPartial = framed(`partial reset ${mode}`, "13:15");
     const reqPartial = build(`partial-reset-${mode}`, [tPartial]);
     behavior = "partial-reset";
     const partial = await invoke(handler, reqPartial, { gateway }).done;
     assert.equal(partial.res.destroyed, true, mode);
     assert.match(partial.text, /visible partial output/, mode);
-    assert.equal(calls, 10, mode);
+    assert.equal(calls, 11, mode);
     behavior = "ok";
     const partialRetry = await invoke(handler, reqPartial, { gateway }).done;
     assert.equal(partialRetry.status, 409, `${mode}: ${partialRetry.text}`);
     assert.equal(partialRetry.res.headers["x-should-retry"], "false", mode);
-    assert.equal(calls, 10, mode);
+    assert.equal(calls, 11, mode);
 
-    // 5) Upstream JSON error frame mentioning "terminated" is NOT treated as a transport reset.
+    // 6) Upstream JSON error frame mentioning "terminated" is NOT treated as a transport reset.
     const tErrFrame = framed(`error frame ${mode}`, "13:20");
     const reqErrFrame = build(`errframe-${mode}`, [tErrFrame]);
     behavior = "upstream-error-frame";
     const errFrame = await invoke(handler, reqErrFrame, { gateway }).done;
     assert.equal(errFrame.res.destroyed, true, mode);
-    assert.equal(calls, 11, mode);
+    assert.equal(calls, 12, mode);
     behavior = "ok";
     const errFrameRetry = await invoke(handler, reqErrFrame, { gateway }).done;
     assert.equal(errFrameRetry.status, 409, `${mode}: ${errFrameRetry.text}`);
-    assert.equal(calls, 11, mode);
+    assert.equal(calls, 12, mode);
   }
 
   // 6) zeroDeliveryRetries: 0 disables retries immediately.

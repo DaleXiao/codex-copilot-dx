@@ -8,8 +8,10 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
 import {
+  DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES,
   createAntigravityContinuation,
   antigravityHistoryDigests,
+  parseAntigravityZeroDeliveryRetries,
   prepareAntigravityCopilotHistory,
 } from "../src/antigravity-continuation.mjs";
 import {
@@ -1063,4 +1065,86 @@ test("continuation store avoids per-call existsSync checks after opening the dat
   assert.deepEqual(store.referencedModels(), []);
   assert.deepEqual(store.recoveryRows("owner"), []);
   assert.equal(spy.mock.callCount(), 0);
+});
+
+test("zeroDeliveryTransportFailed bounds retries, unwinds tool_wait state, persists across restarts, and stops at cap", t => {
+  assert.equal(DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES, 2);
+  assert.equal(parseAntigravityZeroDeliveryRetries(undefined), 2);
+  assert.equal(parseAntigravityZeroDeliveryRetries("0"), 0);
+  assert.equal(parseAntigravityZeroDeliveryRetries("3"), 3);
+  assert.equal(parseAntigravityZeroDeliveryRetries(5), 5);
+  assert.equal(parseAntigravityZeroDeliveryRetries("-1"), 2);
+  assert.equal(parseAntigravityZeroDeliveryRetries("99"), 2);
+  assert.equal(parseAntigravityZeroDeliveryRetries("invalid"), 2);
+
+  const { open } = fixture(t), owner = "owner", scope = "zero-retry-scope";
+  const store1 = open();
+  const engine1 = createAntigravityContinuation(store1);
+
+  // Turn 1 issues a tool call so turn 2 is a tool-result continuation with reversible state.
+  const turn1Req = { contents: [user("read file")] };
+  const turn1 = engine1.prepare(scope, owner, turn1Req, [], true, "key-1");
+  turn1.begin({ messages: [{ role: "user", content: "read file" }] }, undefined, { atDispatch: true });
+  turn1.headersReceived();
+  turn1.finish([{ id: "call-1", name: "read_file", args: { path: "a.txt" } }]);
+
+  const turn2Req = {
+    contents: [
+      user("read file"),
+      { role: "model", parts: [{ functionCall: { id: "call-1", name: "read_file", args: { path: "a.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call-1", name: "read_file", response: { content: "hello" } } }] },
+    ],
+  };
+  const turn2Chat = {
+    messages: [
+      { role: "user", content: "read file" },
+      { role: "assistant", content: null, tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+      { role: "tool", tool_call_id: "call-1", content: '{"content":"hello"}' },
+    ],
+  };
+
+  // Attempt 1 fails mid-stream after headers with zero output -> unwound (retry count = 1).
+  const attempt1 = engine1.prepare(scope, owner, turn2Req, [], true, "key-2");
+  assert.equal(Boolean(attempt1.verifyTools(turn2Req.contents[1].parts)), true);
+  attempt1.begin(turn2Chat, undefined, { atDispatch: true });
+  attempt1.headersReceived();
+  assert.equal(attempt1.zeroDeliveryTransportFailed(), true);
+  assert.equal(attempt1.recoveryCode(), null);
+  attempt1.end();
+
+  // Attempt 2 runs on a freshly opened store/engine to prove retry count and unwound tool_wait survive restarts.
+  const engine2 = createAntigravityContinuation(open());
+  const attempt2 = engine2.prepare(scope, owner, turn2Req, [], true, "key-2");
+  assert.equal(Boolean(attempt2.verifyTools(turn2Req.contents[1].parts)), true);
+  attempt2.begin(turn2Chat, undefined, { atDispatch: true });
+  attempt2.headersReceived();
+  assert.equal(attempt2.zeroDeliveryTransportFailed(), true);
+  attempt2.end();
+
+  // Attempt 3 hits the cap (prior = 2 >= 2) -> zeroDeliveryTransportFailed returns false and end() marks unknown.
+  const attempt3 = engine2.prepare(scope, owner, turn2Req, [], true, "key-2");
+  assert.equal(Boolean(attempt3.verifyTools(turn2Req.contents[1].parts)), true);
+  attempt3.begin(turn2Chat, undefined, { atDispatch: true });
+  attempt3.headersReceived();
+  assert.equal(attempt3.zeroDeliveryTransportFailed(), false);
+  attempt3.end();
+
+  // Attempt 4 is fenced with 409 outcome_unknown (noRetry).
+  assert.throws(
+    () => engine2.prepare(scope, owner, turn2Req, [], true, "key-2"),
+    { statusCode: 409, code: "ccdx_antigravity_continuation_outcome_unknown", noRetry: true },
+  );
+
+  // Strict mode (zeroDeliveryRetries: 0) refuses to unwind on the very first failure.
+  const strictEngine = createAntigravityContinuation(open(), { zeroDeliveryRetries: 0 });
+  const strictReq = { contents: [user("strict mode")] };
+  const strictAttempt = strictEngine.prepare("strict-scope", owner, strictReq, [], true, "strict-key");
+  strictAttempt.begin({ messages: [{ role: "user", content: "strict mode" }] }, undefined, { atDispatch: true });
+  strictAttempt.headersReceived();
+  assert.equal(strictAttempt.zeroDeliveryTransportFailed(), false);
+  strictAttempt.end();
+  assert.throws(
+    () => strictEngine.prepare("strict-scope", owner, strictReq, [], true, "strict-key"),
+    { statusCode: 409, code: "ccdx_antigravity_continuation_outcome_unknown", noRetry: true },
+  );
 });

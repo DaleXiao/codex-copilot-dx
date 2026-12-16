@@ -57,6 +57,23 @@ export {
   appendsAntigravityUserMessage,
 };
 
+export const DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES = 2;
+const MAX_ANTIGRAVITY_ZERO_DELIVERY_RETRIES = 5;
+
+export function parseAntigravityZeroDeliveryRetries(value) {
+  if (value === undefined || value === null || value === "") return DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES;
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 && value <= MAX_ANTIGRAVITY_ZERO_DELIVERY_RETRIES
+      ? value
+      : DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_ANTIGRAVITY_ZERO_DELIVERY_RETRIES) return parsed;
+  }
+  return DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES;
+}
+
 const MAX_TOOL_RESULT_DIGEST_CACHE = 2048;
 const INLINE_TOOL_RESULT_KEY_MAX_CHARS = 2048;
 
@@ -87,7 +104,8 @@ function throwExistingAttemptError(existing, active) {
   throw withPriorRequest(replay(), existing);
 }
 
-export function createAntigravityContinuation(store, { allowFamily = false } = {}) {
+export function createAntigravityContinuation(store, { allowFamily = false, zeroDeliveryRetries = DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES } = {}) {
+  const zeroDeliveryRetryCap = parseAntigravityZeroDeliveryRetries(zeroDeliveryRetries);
   const active = new Set();
   const toolResultDigestCache = new Map();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
@@ -709,7 +727,13 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
             }
           }
           idless = claim?.(previousRows ? { ...db, put } : db) === true;
-          const replayAllowed = dispatchIdentity && !recovering && !submitted.length && !db.get("attempt", id)?.value.dispatchIdentity;
+          const currentAttempt = attempts.get(id);
+          const priorZeroDeliveryRetries = currentAttempt?.state === "rejected"
+            && Number.isSafeInteger(currentAttempt.value?.zeroDeliveryRetries)
+            && currentAttempt.value.zeroDeliveryRetries > 0
+            ? currentAttempt.value.zeroDeliveryRetries
+            : 0;
+          const replayAllowed = dispatchIdentity && !recovering && !submitted.length && !currentAttempt?.value.dispatchIdentity;
           db.put("attempt", id, "sent", {
             checkpoint,
             fingerprint: digest,
@@ -717,6 +741,7 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
             tail,
             at: Date.now(),
             workerPid: process.pid,
+            ...(priorZeroDeliveryRetries > 0 ? { zeroDeliveryRetries: priorZeroDeliveryRetries } : {}),
             ...(recovering?.normalTools ? { recoveryToolsLive: true } : {}),
             ...(legacy?.migration || continuingLegacy && recovering ? {
               legacyRecovery: true,
@@ -820,6 +845,32 @@ export function createAntigravityContinuation(store, { allowFamily = false } = {
       },
       rejectionDelivered() { if (pendingRefusal) acknowledgeRefusal(scope, owner, id, dispatchIdentity); },
       notSent() { unwindDispatch({}); },
+      zeroDeliveryTransportFailed({ maxRetries = zeroDeliveryRetryCap } = {}) {
+        const cap = Number.isSafeInteger(maxRetries) && maxRetries > 0 ? maxRetries : 0;
+        if (!cap || finished || !active.has(id)) return false;
+        const unwound = store.change(scope, owner, db => {
+          const attempt = db.get("attempt", id);
+          if (attempt?.state !== "sent") return false;
+          const prior = Number.isSafeInteger(attempt.value?.zeroDeliveryRetries) && attempt.value.zeroDeliveryRetries > 0
+            ? attempt.value.zeroDeliveryRetries
+            : 0;
+          if (prior >= cap) return false;
+          for (const { kind, record, before } of reversible?.values() || []) {
+            if (before) db.put(kind, record, before.state, before.value);
+            else db.remove(kind, record);
+          }
+          db.put("attempt", id, "rejected", {
+            ...attempt.value,
+            awaitingHeaders: false,
+            zeroDeliveryRetries: prior + 1,
+          });
+          return true;
+        });
+        if (!unwound) return false;
+        finished = true;
+        reversible = null;
+        return true;
+      },
       generationFailed() {
         if (!active.has(id) || finished) return;
         store.change(scope, owner, db => {

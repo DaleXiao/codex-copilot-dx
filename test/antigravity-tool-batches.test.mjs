@@ -23,7 +23,9 @@ test("reported large tool batches remain deliverable while oversized batches sta
     { role: "user", parts: [{ functionResponse: { name: calls[0].name, id: calls[0].id, response: { ok: true } } }] },
   ] });
   assert.equal(next.call.id, "b");
-  assert.throws(() => batches.stage({}, "scope", anchor, [{ ...calls[0], args: { text: "x".repeat(129 * 1024) } }]),
+  const largeCalls = ["c", "d"].map(id => ({ id, name: "write_file", args: { text: "y".repeat(100 * 1024) } }));
+  batches.stage({}, "scope-large", anchor, largeCalls);
+  assert.throws(() => batches.stage({}, "scope", anchor, [{ ...calls[0], args: { text: "x".repeat(513 * 1024) } }]),
     { code: "ccdx_antigravity_tool_batch_capacity" });
 });
 

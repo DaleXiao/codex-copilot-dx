@@ -4124,3 +4124,221 @@ test("native Google SSE requires a terminal result for every requested candidate
   assert.equal(customResult.res.writableEnded, false);
   assert.equal(customConfirmed, 0);
 });
+
+test("zero-output post-headers transport reset allows bounded retries while preserving partial-output and protocol fences", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-zero-retry-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", modelAlias = "ccdx-copilot-gemini-4-carbon-high";
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+
+  const makeResetStream = (frames, errorFactory) => {
+    let index = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (index < frames.length) {
+          controller.enqueue(new TextEncoder().encode(frames[index++]));
+          return;
+        }
+        controller.error(errorFactory());
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+
+  for (const mode of ["genai", "chat"]) {
+    let calls = 0, behavior = "thinking-reset";
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { handler } = fixture({
+      models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+      continuationStore: store,
+      continuationOwner: () => owner,
+      sourceProfile: () => "profile",
+      guardSource: () => "profile",
+      resolveCopilotConversationModel: () => modelAlias,
+      client: {
+        async chatCompletions(_value, options) {
+          await options.onUpstreamStart();
+          calls++;
+          if (behavior === "thinking-reset") {
+            return makeResetStream(
+              ['data: {"choices":[{"delta":{"reasoning_content":"planning step"}}]}\n\n'],
+              () => new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) }),
+            );
+          }
+          if (behavior === "buffered-tool-reset") {
+            return makeResetStream(
+              ['data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_buf_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\""}}]}}]}\n\n'],
+              () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+            );
+          }
+          if (behavior === "partial-reset") {
+            return makeResetStream(
+              ['data: {"choices":[{"delta":{"content":"visible partial output"}}]}\n\n'],
+              () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+            );
+          }
+          if (behavior === "upstream-error-frame") {
+            return new Response(
+              'data: {"error":{"type":"server_error","message":"Request terminated by policy"}}\n\n',
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          if (behavior === "emit-tool") {
+            return new Response(
+              `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_retry_${mode}_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          return sse(`recovered-${mode}-${calls}`);
+        },
+      },
+    });
+    const gateway = mode === "chat"
+      ? { launch: {}, method: "chat-completions" }
+      : { launch: {}, method: "streamGenerateContent", model: modelAlias };
+    const tools = mode === "chat"
+      ? [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } } } } }]
+      : [{ functionDeclarations: [{ name: "read_file", parameters: { type: "OBJECT", properties: { path: { type: "STRING" } } } }] }];
+    const build = (sessionId, texts) => mode === "chat"
+      ? { model: modelAlias, stream: true, tools, messages: [{ role: "system", content: "sys" }, ...texts.map(text => ({ role: "user", content: text }))] }
+      : { sessionId, tools, contents: texts.map(text => ({ role: "user", parts: [{ text }] })) };
+
+    // 1) Thinking-only reset -> retry #1 (buffered tool reset) -> retry #2 succeeds!
+    const t1 = framed(`retry recover ${mode}`, "13:00");
+    const req1 = build(`recover-${mode}`, [t1]);
+    behavior = "thinking-reset";
+    const tracker1 = metrics.begin("antigravity", { requestId: `zero-retry-${mode}-1`, method: "POST" });
+    const attempt1 = await runWithRequestContext(
+      { requestId: `zero-retry-${mode}-1`, streamPerformance: tracker1 },
+      () => invoke(handler, req1, { gateway }).done,
+    );
+    tracker1.finish({ statusCode: attempt1.status });
+    assert.equal(attempt1.res.destroyed, true, mode);
+    assert.equal(calls, 1, mode);
+    const recent1 = metrics.snapshot().recent_requests.find(row => row.request_id === `zero-retry-${mode}-1`);
+    assert.equal(recent1?.context?.zero_delivery_retry_allowed, 1, mode);
+
+    behavior = "buffered-tool-reset";
+    const attempt2 = await invoke(handler, req1, { gateway }).done;
+    assert.equal(attempt2.res.destroyed, true, mode);
+    assert.equal(calls, 2, mode);
+
+    behavior = "ok";
+    const attempt3 = await invoke(handler, req1, { gateway }).done;
+    assert.equal(attempt3.status, 200, `${mode}: ${attempt3.text}`);
+    assert.equal(attempt3.res.destroyed, false, mode);
+    assert.match(attempt3.text, new RegExp(`recovered-${mode}-3`), mode);
+    assert.equal(calls, 3, mode);
+
+    // 2) Exhausting the cap (default 2 retries = 3 total attempts) fences attempt #4 with 409 outcome_unknown.
+    const t2 = framed(`retry cap ${mode}`, "13:05");
+    const req2 = build(`cap-${mode}`, [t2]);
+    behavior = "thinking-reset";
+    for (let i = 0; i < 3; i++) {
+      const failed = await invoke(handler, req2, { gateway }).done;
+      assert.equal(failed.res.destroyed, true, `${mode} attempt ${i + 1}`);
+    }
+    assert.equal(calls, 6, mode);
+    behavior = "ok";
+    const fenced = await invoke(handler, req2, { gateway }).done;
+    assert.equal(fenced.status, 409, `${mode}: ${fenced.text}`);
+    assert.equal(fenced.res.headers["x-should-retry"], "false", mode);
+    assert.match(fenced.text, /previous reply was interrupted|unfinished turn/, mode);
+    assert.equal(calls, 6, mode);
+
+    // 3) Tool-result turn hitting zero-output reset unwinds tool receipts so retry succeeds cleanly.
+    const tTool = framed(`tool turn ${mode}`, "13:10");
+    behavior = "emit-tool";
+    const issuedReply = await invoke(handler, build(`tool-${mode}`, [tTool]), { gateway }).done;
+    assert.equal(issuedReply.status, 200, `${mode}: ${issuedReply.text}`);
+    assert.equal(calls, 7, mode);
+    const toolId = `call_retry_${mode}_1`;
+    const toolResultReq = mode === "chat"
+      ? {
+        model: modelAlias,
+        stream: true,
+        tools,
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: tTool },
+          { role: "assistant", content: null, tool_calls: [{ id: toolId, type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] },
+          { role: "tool", tool_call_id: toolId, content: '{"ok":true}' },
+        ],
+      }
+      : {
+        sessionId: `tool-${mode}`,
+        tools,
+        contents: [
+          { role: "user", parts: [{ text: tTool }] },
+          { role: "model", parts: [{ functionCall: { id: toolId, name: "read_file", args: { path: "a.txt" } } }] },
+          { role: "user", parts: [{ functionResponse: { id: toolId, name: "read_file", response: { ok: true } } }] },
+        ],
+      };
+    behavior = "buffered-tool-reset";
+    const toolFail = await invoke(handler, toolResultReq, { gateway }).done;
+    assert.equal(toolFail.res.destroyed, true, mode);
+    assert.equal(calls, 8, mode);
+    behavior = "ok";
+    const toolRetry = await invoke(handler, toolResultReq, { gateway }).done;
+    assert.equal(toolRetry.status, 200, `${mode}: ${toolRetry.text}`);
+    assert.match(toolRetry.text, new RegExp(`recovered-${mode}-9`), mode);
+    assert.equal(calls, 9, mode);
+
+    // 4) Partial visible output before reset STILL fences retry #1 immediately with 409.
+    const tPartial = framed(`partial reset ${mode}`, "13:15");
+    const reqPartial = build(`partial-reset-${mode}`, [tPartial]);
+    behavior = "partial-reset";
+    const partial = await invoke(handler, reqPartial, { gateway }).done;
+    assert.equal(partial.res.destroyed, true, mode);
+    assert.match(partial.text, /visible partial output/, mode);
+    assert.equal(calls, 10, mode);
+    behavior = "ok";
+    const partialRetry = await invoke(handler, reqPartial, { gateway }).done;
+    assert.equal(partialRetry.status, 409, `${mode}: ${partialRetry.text}`);
+    assert.equal(partialRetry.res.headers["x-should-retry"], "false", mode);
+    assert.equal(calls, 10, mode);
+
+    // 5) Upstream JSON error frame mentioning "terminated" is NOT treated as a transport reset.
+    const tErrFrame = framed(`error frame ${mode}`, "13:20");
+    const reqErrFrame = build(`errframe-${mode}`, [tErrFrame]);
+    behavior = "upstream-error-frame";
+    const errFrame = await invoke(handler, reqErrFrame, { gateway }).done;
+    assert.equal(errFrame.res.destroyed, true, mode);
+    assert.equal(calls, 11, mode);
+    behavior = "ok";
+    const errFrameRetry = await invoke(handler, reqErrFrame, { gateway }).done;
+    assert.equal(errFrameRetry.status, 409, `${mode}: ${errFrameRetry.text}`);
+    assert.equal(calls, 11, mode);
+  }
+
+  // 6) zeroDeliveryRetries: 0 disables retries immediately.
+  let strictCalls = 0;
+  const { handler: strictHandler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store,
+    continuationOwner: () => owner,
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => modelAlias,
+    zeroDeliveryRetries: 0,
+    client: {
+      async chatCompletions(_value, options) {
+        await options.onUpstreamStart();
+        strictCalls++;
+        if (strictCalls === 1) {
+          return makeResetStream([], () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+        }
+        return sse("should not run");
+      },
+    },
+  });
+  const strictGateway = { launch: {}, method: "streamGenerateContent", model: modelAlias };
+  const strictReq = { sessionId: "strict-zero-retry", contents: [{ role: "user", parts: [{ text: framed("strict", "13:25") }] }] };
+  const strictFirst = await invoke(strictHandler, strictReq, { gateway: strictGateway }).done;
+  assert.equal(strictFirst.res.destroyed, true);
+  assert.equal(strictCalls, 1);
+  const strictSecond = await invoke(strictHandler, strictReq, { gateway: strictGateway }).done;
+  assert.equal(strictSecond.status, 409, strictSecond.text);
+  assert.equal(strictSecond.res.headers["x-should-retry"], "false");
+  assert.equal(strictCalls, 1);
+});

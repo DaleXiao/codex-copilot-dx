@@ -4,7 +4,7 @@ import { MAX_OPAQUE_LENGTH, compatibleOpaqueReasoningModel } from "./antigravity
 import { antigravityHistoryDigests, isAntigravityUserInput } from "./antigravity-continuation.mjs";
 
 const MAX_PENDING_BATCHES = 24;
-const MAX_BATCH_BYTES = 128 * 1024;
+const MAX_BATCH_BYTES = 512 * 1024;
 const MAX_LAUNCH_BYTES = 16 * 1024 * 1024;
 
 const canonical = value => JSON.stringify(value, (_key, item) =>

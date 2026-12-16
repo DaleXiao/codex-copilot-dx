@@ -412,7 +412,7 @@ export function measureCacheDirectoryBytes(dirPath, parentDir, { maxDepth = DEFA
   return total;
 }
 
-function isProtectedLegacyTarget(target, paths) {
+export function isProtectedLegacyTarget(target, paths) {
   if (typeof target !== "string" || !target || !paths || typeof paths !== "object") return false;
   const resolved = path.resolve(target);
   if (typeof paths.legacyCoremlCache === "string" && paths.legacyCoremlCache && resolved === path.resolve(paths.legacyCoremlCache)) {
@@ -432,11 +432,48 @@ function isProtectedLegacyTarget(target, paths) {
   return false;
 }
 
+const COREML_PKG_TEMP_PREFIX = "ccdx-coreml-pkg-";
+
+export function listOrphanedCoremlPackageDirs(paths) {
+  if (!paths || typeof paths !== "object" || typeof paths.model !== "string" || !paths.model) return [];
+  if (!paths.coremlCache || isProtectedLegacyTarget(paths.model, paths)) return [];
+  let parentStat;
+  try {
+    parentStat = fs.lstatSync(paths.model, { throwIfNoEntry: false });
+  } catch {
+    return [];
+  }
+  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(paths.model, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const results = [];
+  for (const entry of entries) {
+    if (!entry.name.startsWith(COREML_PKG_TEMP_PREFIX)) continue;
+    if (entry.isSymbolicLink()) continue;
+    const dirPath = path.join(paths.model, entry.name);
+    try {
+      const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      results.push({ name: entry.name, path: dirPath, mtimeMs: stat.mtimeMs });
+    } catch {}
+  }
+  return results;
+}
+
 function compiledCacheTargets(paths) {
   if (!paths || typeof paths !== "object") return [];
   const targets = [];
   if (paths.coremlCache && paths.model && !isProtectedLegacyTarget(paths.coremlCache, paths)) {
     targets.push([paths.coremlCache, paths.model]);
+  }
+  for (const pkg of listOrphanedCoremlPackageDirs(paths)) {
+    if (!isProtectedLegacyTarget(pkg.path, paths)) {
+      targets.push([pkg.path, paths.model]);
+    }
   }
   if (paths.e5rtCache && !isProtectedLegacyTarget(paths.e5rtCache, paths)) {
     targets.push([paths.e5rtCache, path.dirname(paths.e5rtCache)]);
@@ -487,9 +524,12 @@ export function hasLegacyPrivacyInstall(paths) {
 export function probePrivacyDiskCacheBytes({ encryptedCachePath, paths } = {}) {
   const encrypted_disk_bytes = measureRegularFileBytes(encryptedCachePath);
   const managedSeen = new Set();
-  const coreml_bytes = paths?.coremlCache && paths?.model && !isProtectedLegacyTarget(paths.coremlCache, paths)
+  let coreml_bytes = paths?.coremlCache && paths?.model && !isProtectedLegacyTarget(paths.coremlCache, paths)
     ? measureCacheDirectoryBytes(paths.coremlCache, paths.model, { seenInodes: managedSeen })
     : 0;
+  for (const pkg of listOrphanedCoremlPackageDirs(paths)) {
+    coreml_bytes += measureCacheDirectoryBytes(pkg.path, paths.model, { seenInodes: managedSeen });
+  }
   const e5rt_bytes = paths?.e5rtCache && !isProtectedLegacyTarget(paths.e5rtCache, paths)
     ? measureCacheDirectoryBytes(paths.e5rtCache, path.dirname(paths.e5rtCache), { seenInodes: managedSeen })
     : 0;

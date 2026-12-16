@@ -67,6 +67,7 @@ export function createLocalPrivacy(options = {}) {
   const lockTimeoutMs = Number.isSafeInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0 ? options.lockTimeoutMs : undefined;
   const model = options.model || createPrivacyModel({
     ...options,
+    onCacheMaintenance: invalidateCacheProbe,
     changed: () => {
       if (initialized) syncDiskCache({ allowLoadKey: false, forceUnlink: false });
       changes.changed();

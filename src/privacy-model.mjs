@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { createNpmReleaseFetch, releaseBytes, releaseChecksum, RELEASE_BASE, stableVersion } from "./release-install.mjs";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasForeignActivePrivacyLease, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
+import { inspectPrivacyCompiledCache, prunePrivacyCompiledCache } from "./privacy-e5rt-cache.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
 export const PRIVACY_COMPONENT_RELEASE = "1.7.0";
@@ -126,6 +127,13 @@ async function downloader(env) {
 }
 export function createPrivacyModel(options = {}) {
   const env = options.env || process.env, paths = privacyPaths(options), changed = options.changed || (() => {});
+  const compiledCachePlatform = options.platform ?? process.platform;
+  const compiledCacheArch = options.arch ?? process.arch;
+  const onCacheMaintenance = typeof options.onCacheMaintenance === "function" ? options.onCacheMaintenance : null;
+  const cacheMaintenanceIntervalMs = Number.isSafeInteger(options.cacheMaintenanceIntervalMs) && options.cacheMaintenanceIntervalMs >= 0
+    ? options.cacheMaintenanceIntervalMs
+    : 30 * 60 * 1000;
+  const compiledCacheOptions = options.compiledCacheOptions || {};
   const modelFiles = options.modelFiles || PRIVACY_MODEL_FILES;
   const ocrModelFiles = options.ocrModelFiles || PRIVACY_OCR_MODEL_FILES;
   const ocrDownloadTotalBytes = ocrModelFiles.reduce((n, file) => n + file.bytes, 0);
@@ -137,7 +145,8 @@ export function createPrivacyModel(options = {}) {
   const cancelGraceMs = Number.isSafeInteger(options.cancelGraceMs) && options.cancelGraceMs > 0 ? options.cancelGraceMs : 5_000;
   const snapshotCacheTtlMs = 2_000;
   let activeRunner = paths.runner, componentRelease = null, upgradeAttempted = false;
-  let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, ocrInstall = null, ocrDownloadAbort, line = "", stopped = false;
+  let child, serial = 0, loadGeneration = 0, ready = null, rejectLoad, install = null, downloadAbort, ocrInstall = null, ocrDownloadAbort, line = "", stopped = false, closed = false;
+  let externalStopCounter = 0, cacheMaintenanceTimer = null, cacheMaintenanceInFlight = null, aneSelfHealAttempted = false, aneSelfHealPending = false;
   let consecutiveFailures = 0, retryAt = 0, installProbeAt = -Infinity, ocrInstallProbeAt = -Infinity;
   let state = {
     state: "not_downloaded", downloaded_bytes: 0, download_bytes: PRIVACY_DOWNLOAD_BYTES,
@@ -169,6 +178,76 @@ export function createPrivacyModel(options = {}) {
     if (lease.id) activeLeases.delete(lease.id);
     lease.release();
   }
+  const hasManagedCompiledCache = () => Boolean(paths.e5rtCache || paths.coremlCache);
+  async function runCompiledCacheMaintenance({ allowExclusive = false, purgeMissingAnalytics = false } = {}) {
+    if (closed || !hasManagedCompiledCache()) return null;
+    try {
+      const result = await prunePrivacyCompiledCache(paths, {
+        ...compiledCacheOptions,
+        platform: compiledCachePlatform,
+        allowExclusive,
+        purgeMissingAnalytics,
+        ignoreLeaseIds: new Set(activeLeases.keys()),
+      });
+      if (result?.pruned) {
+        try { onCacheMaintenance?.(result); } catch {}
+        changed();
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+  function startCacheMaintenanceTimer() {
+    if (closed || !hasManagedCompiledCache() || cacheMaintenanceIntervalMs <= 0 || cacheMaintenanceTimer) return;
+    cacheMaintenanceTimer = setInterval(() => {
+      if (closed || stopped || cacheMaintenanceInFlight) return;
+      cacheMaintenanceInFlight = runCompiledCacheMaintenance({ allowExclusive: false })
+        .finally(() => { cacheMaintenanceInFlight = null; });
+    }, cacheMaintenanceIntervalMs);
+    cacheMaintenanceTimer.unref?.();
+  }
+  function stopCacheMaintenanceTimer() {
+    if (!cacheMaintenanceTimer) return;
+    clearInterval(cacheMaintenanceTimer);
+    cacheMaintenanceTimer = null;
+  }
+  function terminateWorker(proc, { graceful = false, graceMs = 250 } = {}) {
+    if (!proc) return;
+    if (
+      graceful
+      && compiledCachePlatform === "darwin"
+      && Number.isSafeInteger(proc.pid)
+      && proc.pid > 0
+      && proc.stdin
+      && !proc.stdin.destroyed
+    ) {
+      let finished = false;
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(killTimer);
+        proc.off?.("exit", cleanup);
+        proc.off?.("close", cleanup);
+        proc.off?.("error", cleanup);
+      };
+      const killTimer = setTimeout(() => {
+        cleanup();
+        try { proc.kill(); } catch {}
+      }, graceMs);
+      killTimer.unref?.();
+      proc.once?.("exit", cleanup);
+      proc.once?.("close", cleanup);
+      proc.once?.("error", cleanup);
+      try {
+        proc.stdin.end();
+        return;
+      } catch {
+        cleanup();
+      }
+    }
+    try { proc.kill(); } catch {}
+  }
   function trackChildExit(proc, lease = null) {
     if (!proc || typeof proc.once !== "function") {
       releaseLease(lease);
@@ -186,6 +265,10 @@ export function createPrivacyModel(options = {}) {
         done = true;
         liveChildren.delete(entry);
         releaseLease(lease);
+        if (!closed && !stopped && hasManagedCompiledCache()) {
+          const allowExclusive = liveChildren.size === 0 && !child;
+          void runCompiledCacheMaintenance({ allowExclusive });
+        }
         resolve();
       };
       proc.once("exit", finish);
@@ -525,6 +608,7 @@ export function createPrivacyModel(options = {}) {
     return install;
   }
   function fail({ record = true } = {}) {
+    stopCacheMaintenanceTimer();
     const failedUnexpectedly = !stopped && record;
     const current = child;
     loadGeneration++;
@@ -592,6 +676,10 @@ export function createPrivacyModel(options = {}) {
           await fs.mkdir(path.join(paths.e5rtHome, "Library", "Caches"), { recursive: true, mode: 0o700 });
           if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
         }
+        if (hasManagedCompiledCache()) {
+          await runCompiledCacheMaintenance({ allowExclusive: liveChildren.size === 0 });
+          if (stopped || generation !== loadGeneration) throw privacyFailure("cancelled");
+        }
         activeRunner = component.runner;componentRelease = component.release;
         set({ state: "loading", error: null, downloaded_bytes: PRIVACY_DOWNLOAD_BYTES,
           image_masking: false, system_ocr: null, ocr_engines: [], ocr_model_loaded: false,
@@ -651,8 +739,43 @@ export function createPrivacyModel(options = {}) {
                   ocr_engines: Array.isArray(value.ocr_engines) ? value.ocr_engines.filter(e => typeof e === "string") : [],
                   ocr_model_loaded: value.ocr_model_loaded === true,
                 });
+                startCacheMaintenanceTimer();
                 resolve();
                 if (componentRelease === paths.release) { void pruneSupersededComponents().catch(() => {}); } else if (!upgradeAttempted) { upgradeAttempted = true;void download({ background: true }).catch(() => {}); }
+                if (
+                  compiledCachePlatform === "darwin"
+                  && compiledCacheArch === "arm64"
+                  && value.backend === "CoreML"
+                  && !["CPU", "GPU", "Neural Engine"].includes(value.device)
+                  && !aneSelfHealAttempted
+                  && !aneSelfHealPending
+                  && hasManagedCompiledCache()
+                ) {
+                  const ownLeases = new Set(activeLeases.keys());
+                  const report = inspectPrivacyCompiledCache(paths, {
+                    ...compiledCacheOptions,
+                    platform: compiledCachePlatform,
+                    ignoreLeaseIds: ownLeases,
+                  });
+                  if (report.missingAnalytics && !hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: ownLeases })) {
+                    aneSelfHealAttempted = true;
+                    aneSelfHealPending = true;
+                    const stopSnapshot = externalStopCounter;
+                    void (async () => {
+                      try {
+                        if (closed || stopped || externalStopCounter !== stopSnapshot || jobs.size || imageJobs.size) return;
+                        const drain = await stopAndWaitInternal({ timeoutMs: 4000, countExternalStop: false });
+                        if (closed || externalStopCounter !== stopSnapshot || !drain.drained) return;
+                        const pruned = await runCompiledCacheMaintenance({ allowExclusive: true, purgeMissingAnalytics: true });
+                        if (!closed && externalStopCounter === stopSnapshot && pruned?.removedMissingAnalytics > 0) {
+                          await load({ bypassBackoff: true }).catch(() => {});
+                        }
+                      } finally {
+                        aneSelfHealPending = false;
+                      }
+                    })();
+                  }
+                }
               }
               else if (jobs.has(value.id)) {
                 const job = jobs.get(value.id);
@@ -835,15 +958,18 @@ export function createPrivacyModel(options = {}) {
     if (!child || state.state !== "ready" || !state.image_masking) return;
     await sendImageOp({ op: "ocr_unload" }, { timeoutMs: 5000 }).catch(() => {});
   }
-  function stopWorker({ abortDownloads = true } = {}) {
+  function stopWorker({ abortDownloads = true, graceful = false } = {}) {
     stopped = true;
+    stopCacheMaintenanceTimer();
     if (abortDownloads) { downloadAbort?.abort();ocrDownloadAbort?.abort(); }
     resetBackoff();
     if (!jobs.size && !imageJobs.size) {
       loadGeneration++;
       rejectLoad?.(privacyFailure("cancelled"));
       const current = child;
-      child = null;ready = null;componentRelease = null;line = "";current?.kill();
+      const wasReady = state.state === "ready";
+      child = null;ready = null;componentRelease = null;line = "";
+      terminateWorker(current, { graceful: graceful && wasReady });
       set({
         state: "installed", device_error: null, error: null,
         window_cache_entries: null, window_cache_bytes: null,
@@ -852,11 +978,13 @@ export function createPrivacyModel(options = {}) {
     }
   }
   function stop() {
+    externalStopCounter++;
     stopWorker({ abortDownloads: true });
   }
-  async function stopAndWait({ timeoutMs = 6000 } = {}) {
+  async function stopAndWaitInternal({ timeoutMs = 6000, countExternalStop = true } = {}) {
+    if (countExternalStop) externalStopCounter++;
     const pendingLoad = ready, pendingInstall = install, pendingOcrInstall = ocrInstall;
-    stop();
+    stopWorker({ abortDownloads: true, graceful: true });
     if (jobs.size || imageJobs.size) throw privacyFailure("busy");
     const waiters = [...liveChildren].map(item => item.exited);
     if (pendingLoad) waiters.push(pendingLoad.catch(() => {}));
@@ -877,6 +1005,9 @@ export function createPrivacyModel(options = {}) {
       clearTimeout(timer);
     }
     return { drained: !timedOut && liveChildren.size === 0 && activeLeases.size === 0 };
+  }
+  async function stopAndWait(options = {}) {
+    return stopAndWaitInternal({ ...options, countExternalStop: true });
   }
   function snapshot() {
     const currentNow = now();
@@ -949,7 +1080,7 @@ export function createPrivacyModel(options = {}) {
       setOcr({ state: "not_downloaded", downloaded_bytes: 0, error: null });
     },
     close() {
-      stopped = true;downloadAbort?.abort();ocrDownloadAbort?.abort();resetBackoff();fail({ record: false });
+      closed = true;stopped = true;externalStopCounter++;stopCacheMaintenanceTimer();downloadAbort?.abort();ocrDownloadAbort?.abort();resetBackoff();fail({ record: false });
       for (const entry of [...liveChildren]) {
         if (!(Number.isSafeInteger(entry.proc?.pid) && entry.proc.pid > 0)) {
           liveChildren.delete(entry);

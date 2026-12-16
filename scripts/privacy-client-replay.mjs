@@ -85,5 +85,5 @@ try{
  assert.equal(code,0);assert.equal(rounds,targetRounds);assert.equal(executed?.executions,targetRounds-1);assert.ok(executed?.valid&&returned&&stdout.includes('NATIVE_TOOL_ROUND_OK'),'native tool execution/return/continuation did not complete');
 }finally{
  if(child&&child.exitCode===null){try{if(process.platform==='win32')child.kill();else process.kill(-child.pid,'SIGTERM');}catch{}}
- if(kind==='codex'&&server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}else await server?.close();privacy?.close();detector?.close();fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+ if(kind==='codex'&&server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}else await server?.close();await detector?.stopAndWait?.().catch(()=>{});privacy?.close();detector?.close();fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
 }

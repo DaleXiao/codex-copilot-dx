@@ -27,6 +27,8 @@ import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
 import { readProviderSettings } from "./provider-settings.mjs";
 import { inspectAntigravityCatalogIdentifiers } from "./antigravity-catalog-state.mjs";
 import { inspectAntigravityContinuationStorage } from "./antigravity-continuation-store.mjs";
+import { privacyPaths } from "./privacy-model.mjs";
+import { formatCacheBytes, inspectPrivacyCompiledCache } from "./privacy-e5rt-cache.mjs";
 export { selectCompatibilityModels, inspectAdapterCompatibility } from "./doctor-compat.mjs";
 
 export { inspectCodexConfig };
@@ -205,6 +207,7 @@ export async function collectDoctorChecks({
   inspectImageHostLauncherFn = inspectImageHostLauncher,
   inspectNightlyRuntimesFn = inspectNightlyRuntimes,
   inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
+  inspectPrivacyCompiledCacheFn = inspectPrivacyCompiledCache,
   providerControlFn,
 } = {}) {
   if (configOnly) return inspectCodexConfig({ home, env, host, port });
@@ -376,6 +379,28 @@ export async function collectDoctorChecks({
       });
     }
   } catch { /* Read-only SQLite storage inspection is best-effort. */ }
+
+  if (platform === "darwin") {
+    try {
+      const report = inspectPrivacyCompiledCacheFn(privacyPaths({ home, env, platform }), { platform });
+      if (report?.exists && report.needsPrune) {
+        const details = [];
+        if (report.deadTmpBundles?.length) details.push(`${report.deadTmpBundles.length} dead temporary bundle(s)`);
+        if (report.staleBuildDirs?.length) details.push(`${report.staleBuildDirs.length} obsolete macOS build cache(s)`);
+        if (report.emptyModelDirs?.length) details.push(`${report.emptyModelDirs.length} empty cache dir(s)`);
+        if (report.orphanedCoremlPkgDirs?.length) details.push(`${report.orphanedCoremlPkgDirs.length} orphaned CoreML temp package(s)`);
+        if (report.overBudgetE5rtDirs?.length) details.push(`${report.overBudgetE5rtDirs.length} over-budget e5rt bundle(s)`);
+        if (report.excessCoremlDirs?.length) details.push(`${report.excessCoremlDirs.length} excess CoreML cache dir(s)`);
+        if (report.missingAnalytics) details.push("missing CoreML ANE analytics metadata");
+        checks.push({
+          id: "privacy-compiled-cache",
+          kind: "warn",
+          message: `Local privacy compiled cache (${formatCacheBytes(report.totalBytes)}) has ${details.join(", ") || "reclaimable entries"}${report.reclaimableBytes > 0 ? ` (~${formatCacheBytes(report.reclaimableBytes)} reclaimable)` : ""}; run ccdx doctor --fix`,
+          fix: "ccdx doctor --fix",
+        });
+      }
+    } catch { /* Read-only privacy compiled cache inspection is best-effort. */ }
+  }
 
   if (compat) {
     if (!running?.ok) {

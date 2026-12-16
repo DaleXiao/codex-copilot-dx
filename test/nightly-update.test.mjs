@@ -298,7 +298,8 @@ test('readProcessStartTime parses Linux, macOS, and Windows start times and stay
     exec: async (cmd, args, opts) => {
       assert.equal(cmd, 'powershell.exe');
       assert.equal(opts.windowsHide, true);
-      assert.match(args.at(-1), /ProcessId=108/);
+      assert.match(args.at(-1), /GetProcessById\(108\)/);
+      assert.doesNotMatch(args.at(-1), /Get-CimInstance/);
       return { stdout: '2026-12-08T02:45:31.1234567Z\r\n' };
     },
   });
@@ -379,6 +380,8 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   const legacyLive = makeRuntime('current-leg777', { owner: 1007 });
   const mismatchedNs = makeRuntime('current-nsp888', { owner: 1001, ownerStartedAt: 'linux:12345' });
   const invalidTime = makeRuntime('current-bad999', { owner: 1001, ownerStartedAt: 'darwin:invalid' });
+  const win32CompatMatch = makeRuntime('current-win108', { owner: 1008, ownerStartedAt: 'win32:2026-12-08T02:00:00.1234560Z' });
+  const win32Reused = makeRuntime('current-win109', { owner: 1009, ownerStartedAt: 'win32:2026-12-08T02:00:00.1234560Z' });
 
   const inspected = [];
   const fakeKill = pid => {
@@ -393,14 +396,16 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
     [1005, 'darwin:2026-12-08T02:00:05.000Z'],
     [1006, null],
     [1007, 'darwin:2026-12-08T02:32:00.000Z'],
+    [1008, 'win32:2026-12-08T02:00:00.1234567Z'],
+    [1009, 'win32:2026-12-08T02:00:00.5000000Z'],
   ]);
   const result = await pruneNightlyRuntimes(pruneRoot, {
     kill: fakeKill,
     readProcessStartTime: async pid => { inspected.push(pid); return liveStartTimes.get(pid) ?? null; },
   });
 
-  assert.equal(result.removed, 3);
-  assert.equal(result.kept, 6);
+  assert.equal(result.removed, 4);
+  assert.equal(result.kept, 7);
   assert.equal(fs.existsSync(reusedLive), false, 'live PID with mismatched start time is pruned');
   assert.equal(fs.existsSync(reusedEperm), false, 'EPERM PID with verified mismatched start time is pruned');
   assert.equal(fs.existsSync(reusedBoth), false, 'reused owner + ESRCH worker is pruned');
@@ -410,6 +415,8 @@ test('runtime leases record owner/worker start times and pruneNightlyRuntimes re
   assert.equal(fs.existsSync(legacyLive), true, 'legacy lease without startedAt is preserved');
   assert.equal(fs.existsSync(mismatchedNs), true, 'incompatible start-time namespace is preserved');
   assert.equal(fs.existsSync(invalidTime), true, 'malformed process identity is preserved');
+  assert.equal(fs.existsSync(win32CompatMatch), true, 'Windows WMI vs Process.StartTime sub-ms rounding matches safely');
+  assert.equal(fs.existsSync(win32Reused), false, 'Windows reused PID with distinct start time is pruned');
   assert.equal(inspected.includes(1003), false, 'ESRCH PID skips start-time inspection');
   assert.equal(inspected.includes(1007), false, 'legacy lease skips start-time inspection');
 });

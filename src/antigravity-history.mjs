@@ -98,7 +98,8 @@ export function copilotGatewayHistory(contents) {
   const history = [], boundaries = [0];
   let modelRun;
   for (const item of contents) {
-    if (!Array.isArray(item?.parts) || item.role !== "model" && !item.parts.some(hasSignature)) {
+    const functionRole = item?.role === "function";
+    if (!Array.isArray(item?.parts) || item.role !== "model" && !functionRole && !item.parts.some(hasSignature)) {
       modelRun = null;
       history.push(item);
       boundaries.push(history.length);
@@ -115,7 +116,11 @@ export function copilotGatewayHistory(contents) {
       }
       if (item.role !== "model" || !textPart(part) || part.text) parts.push(part);
     }
-    if (item.role !== "model") {
+    if (functionRole) {
+      modelRun = null;
+      const role = parts.length > 0 && parts.every(part => part && typeof part === "object" && part.functionResponse && typeof part.functionResponse === "object" && !Array.isArray(part.functionResponse)) ? "user" : item.role;
+      history.push({ ...item, role, parts });
+    } else if (item.role !== "model") {
       modelRun = null;
       history.push({ ...item, parts });
     } else if (parts.some(part => part?.functionResponse)) {

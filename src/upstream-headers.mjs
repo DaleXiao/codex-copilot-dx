@@ -43,6 +43,11 @@ export function upstreamRejectionHeaders(status, headers) {
     const retry = upstreamRetryAfter(headers);
     if (retry !== null) out.set("Retry-After", retry);
   }
+  const shouldRetry = headerValue(headers, "x-should-retry")?.trim().toLowerCase();
+  if (shouldRetry === "false") {
+    out.set("X-Should-Retry", "false");
+  }
+
   for (const name of REQUEST_ID_HEADERS) {
     const id = headerValue(headers, name)?.trim();
     if (/^[A-Za-z0-9._:/-]{1,160}$/.test(id || "")) { out.set(name, id);break; }
@@ -85,6 +90,11 @@ export function safeUpstreamResponseHeaders(headers, {
       if (!isSafeMetadataHeader(name)) continue;
       out[canonicalHeaderName(name)] = value;
     }
+  }
+
+  const shouldRetry = headerValue(headers, "x-should-retry")?.trim().toLowerCase();
+  if (shouldRetry === "false") {
+    out["X-Should-Retry"] = "false";
   }
 
   for (const name of REQUEST_ID_HEADERS) {

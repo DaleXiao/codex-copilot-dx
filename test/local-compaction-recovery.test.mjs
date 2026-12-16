@@ -176,8 +176,19 @@ test("cancellation and deadlines stop recovery without changing stored history",
 });
 
 test("overlapping recovery shares source decoding but independently validates and owns each result", async t => {
-  const f = fixture(t), originalOpen = fsp.open.bind(fsp);let reads = 0;
-  t.mock.method(fsp, "open", async (...args) => { reads++;return originalOpen(...args); });
+  const f = fixture(t), originalOpen = fsp.open.bind(fsp), originalRealpath = fsp.realpath.bind(fsp);
+  let reads = 0, entered = 0, releaseOpen;
+  const openGate = new Promise(resolve => { releaseOpen = resolve; });
+  t.mock.method(fsp, "realpath", async (target, ...args) => {
+    const resolved = await originalRealpath(target, ...args);
+    if (target === f.root && ++entered === 8) setImmediate(releaseOpen);
+    return resolved;
+  });
+  t.mock.method(fsp, "open", async (...args) => {
+    reads++;
+    await openGate;
+    return originalOpen(...args);
+  });
   const contexts = Array.from({ length: 8 }, () => structuredClone(f.context));
   contexts[7].body.input[0] = message("user", "wrong retained prefix");
   const results = await Promise.allSettled(contexts.map(context => recoverLocalCompaction(context, f)));

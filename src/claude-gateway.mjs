@@ -44,10 +44,52 @@ const systemTextBlocks = content => {
   throw invalidSystemPolicy();
 };
 
+function sanitizeSystemBlocks(blocks) {
+  let hasBlank = false;
+  for (const block of blocks) {
+    if (block?.type === "text" && typeof block.text === "string" && !block.text.trim()) {
+      hasBlank = true;
+      break;
+    }
+  }
+  if (!hasBlank) return blocks;
+  const kept = [];
+  for (const block of blocks) {
+    if (block?.type === "text" && typeof block.text === "string" && !block.text.trim()) {
+      if (block.cache_control !== undefined && kept.length > 0 && kept.at(-1).cache_control === undefined) {
+        kept[kept.length - 1] = { ...kept.at(-1), cache_control: block.cache_control };
+      }
+      continue;
+    }
+    kept.push(block);
+  }
+  return kept;
+}
+
+function sanitizeBodySystem(body) {
+  if (typeof body.system === "string") {
+    if (body.system.trim()) return body;
+    const next = { ...body };
+    delete next.system;
+    return next;
+  }
+  if (Array.isArray(body.system)) {
+    const cleaned = sanitizeSystemBlocks(body.system);
+    if (cleaned === body.system) return body;
+    if (!cleaned.length) {
+      const next = { ...body };
+      delete next.system;
+      return next;
+    }
+    return { ...body, system: cleaned };
+  }
+  return body;
+}
+
 // Alias mapping never selects a content transformation. The resolved endpoint's
 // protocol policy owns it; a model can explicitly override inline-role support.
 export function applyMessagesSystemPolicy(body, mode = "passthrough") {
-  if (mode === "passthrough") return body;
+  if (mode === "passthrough") return sanitizeBodySystem(body);
   if (!["native", "legacy"].includes(mode)) throw invalidSystemPolicy();
   const messages = [], instructions = [];
   let leading = true;
@@ -58,7 +100,14 @@ export function applyMessagesSystemPolicy(body, mode = "passthrough") {
       leading = false;
     }
   }
-  return instructions.length ? { ...body, system: [...(body.system === undefined ? [] : systemTextBlocks(body.system)), ...instructions], messages } : body;
+  if (!instructions.length) return sanitizeBodySystem(body);
+  const combined = sanitizeSystemBlocks([...(body.system === undefined ? [] : systemTextBlocks(body.system)), ...instructions]);
+  if (!combined.length) {
+    const next = { ...body, messages };
+    delete next.system;
+    return next;
+  }
+  return { ...body, system: combined, messages };
 }
 
 function claudeClientLabel(headers) {

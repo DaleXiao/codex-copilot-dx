@@ -132,7 +132,8 @@ test("reclaims dead-PID .tmp bundles, obsolete macOS builds, and empty parents w
   const legacyFile = path.join(paths.legacyE5rtCache, "25B78", "legacy-hash", `.tmp.${deadPid}_1.bundle`, "x.bin");
   writeSized(legacyFile, Buffer.alloc(2048, 6), nowMs - 3_600_000);
 
-  const result = await prunePrivacyCompiledCache(paths, {
+  // Non-exclusive sweep (Tier 1) reclaims dead-PID tmp and empty parents, while leaving whole OS build dirs gated behind exclusive lease.
+  const tier1 = await prunePrivacyCompiledCache(paths, {
     platform: "darwin",
     activeBuild: "26C62",
     allowExclusive: false,
@@ -140,16 +141,83 @@ test("reclaims dead-PID .tmp bundles, obsolete macOS builds, and empty parents w
     processAlive: pid => pid === livePid,
   });
 
-  assert.equal(result.pruned, true);
-  assert.equal(result.removedStaleBuilds, 1);
-  assert.equal(result.removedDeadTmp, 2);
-  assert.equal(result.removedEmptyDirs, 1);
+  assert.equal(tier1.pruned, true);
+  assert.equal(tier1.removedStaleBuilds, 0, "obsolete macOS build dir must not be removed without exclusive lease");
+  assert.equal(tier1.removedDeadTmp, 2);
+  assert.equal(tier1.removedEmptyDirs, 1);
   assert.equal(fs.existsSync(path.dirname(deadTmpDir)), false, "empty parent hash dir left by dead tmp must be removed");
   assert.equal(fs.existsSync(path.join(mixedHash, "H16G.bundle", "analytics.mil")), true, "valid sibling bundle must stay intact");
   assert.equal(fs.existsSync(liveTmpDir), true, "live-PID tmp bundle must be preserved");
-  assert.equal(fs.existsSync(staleBuildDir), false, "obsolete macOS build dir must be removed");
+  assert.equal(fs.existsSync(staleBuildDir), true, "obsolete macOS build dir must wait for exclusive lease");
   assert.equal(fs.existsSync(path.join(nonBuildDir, "graph.e5")), true, "non-build directory must not be deleted as stale OS build");
   assert.equal(fs.existsSync(legacyFile), true, "legacy unmanaged e5rt cache must never be touched");
+
+  // Exclusive sweep (Tier 2) reclaims the obsolete OS build dir while preserving non-build and legacy dirs.
+  const tier2 = await prunePrivacyCompiledCache(paths, {
+    platform: "darwin",
+    activeBuild: "26C62",
+    allowExclusive: true,
+    now: () => nowMs,
+    processAlive: pid => pid === livePid,
+  });
+
+  assert.equal(tier2.pruned, true);
+  assert.equal(tier2.removedStaleBuilds, 1);
+  assert.equal(fs.existsSync(staleBuildDir), false, "obsolete macOS build dir must be removed under exclusive lease");
+  assert.equal(fs.existsSync(path.join(nonBuildDir, "graph.e5")), true, "non-build directory must not be deleted as stale OS build");
+  assert.equal(fs.existsSync(legacyFile), true, "legacy unmanaged e5rt cache must never be touched");
+});
+
+test("obsolete OS-build directory removal waits for shared privacy lease release", async t => {
+  const { paths } = makeFixture(t);
+  const nowMs = Date.now();
+  const staleBuildDir = path.join(paths.e5rtCache, "26C61");
+  const existingBundle = path.join(staleBuildDir, "compiled-hash", "H16G.bundle", "H16G.e5");
+  writeSized(existingBundle, Buffer.alloc(16384, 7), nowMs - 3_600_000);
+
+  const lease = await acquireSharedPrivacyLease(paths);
+  let released = false;
+  t.after(async () => {
+    if (!released) await lease.release();
+  });
+
+  // Periodic non-exclusive sweep must never remove an obsolete build directory while a shared lease is held.
+  const nonExclusive = await prunePrivacyCompiledCache(paths, {
+    platform: "darwin",
+    activeBuild: "26C62",
+    allowExclusive: false,
+    now: () => nowMs,
+  });
+  assert.equal(nonExclusive.removedStaleBuilds, 0);
+  assert.equal(nonExclusive.pruned, false);
+  assert.equal(fs.existsSync(existingBundle), true);
+
+  // Exclusive sweep must also skip busy and preserve the bundle while the shared lease is held.
+  const busyExclusive = await prunePrivacyCompiledCache(paths, {
+    platform: "darwin",
+    activeBuild: "26C62",
+    allowExclusive: true,
+    exclusiveTimeoutMs: 50,
+    now: () => nowMs,
+  });
+  assert.equal(busyExclusive.removedStaleBuilds, 0);
+  assert.equal(busyExclusive.tier2SkippedBusy, true);
+  assert.equal(fs.existsSync(existingBundle), true);
+
+  // Once the shared lease is released, exclusive pruning removes the obsolete build directory cleanly.
+  await lease.release();
+  released = true;
+
+  const afterRelease = await prunePrivacyCompiledCache(paths, {
+    platform: "darwin",
+    activeBuild: "26C62",
+    allowExclusive: true,
+    now: () => nowMs,
+  });
+  assert.equal(afterRelease.pruned, true);
+  assert.equal(afterRelease.removedStaleBuilds, 1);
+  assert.equal(afterRelease.tier2SkippedBusy, false);
+  assert.equal(fs.existsSync(staleBuildDir), false);
 });
 
 test("enforces LRU size and directory count budgets on e5rt and coreml caches and reclaims orphaned ccdx-coreml-pkg-*", async t => {

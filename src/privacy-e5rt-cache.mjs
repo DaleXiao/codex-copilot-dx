@@ -552,8 +552,9 @@ export function inspectPrivacyCompiledCache(paths, options = {}) {
     }
   }
 
-  const hasTier1Work = deadTmpBundles.length > 0 || staleBuildDirs.length > 0;
-  const hasTier2Work = emptyModelDirs.length > 0
+  const hasTier1Work = deadTmpBundles.length > 0;
+  const hasTier2Work = staleBuildDirs.length > 0
+    || emptyModelDirs.length > 0
     || overBudgetE5rtDirs.length > 0
     || orphanedCoremlPkgDirs.length > 0
     || excessCoremlDirs.length > 0
@@ -649,15 +650,10 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
   };
   if (!initial.exists || !initial.needsPrune) return result;
 
-  // Tier 1 (always-safe): dead-PID .tmp.*.bundle dirs & obsolete macOS OS build dirs.
+  // Tier 1 (always-safe): dead-PID .tmp.*.bundle dirs only.
+  // Whole obsolete OS-build directories may still hold compiled bundles used by a
+  // live shared-lease holder and are gated behind the Tier 2 exclusive lease.
   const touchedHashParents = new Set();
-  for (const staleBuild of initial.staleBuildDirs) {
-    if (await safeRemoveDirectory(staleBuild.path, paths.e5rtCache)) {
-      result.removedStaleBuilds++;
-      result.reclaimedBytes += staleBuild.bytes;
-      result.pruned = true;
-    }
-  }
   for (const deadTmp of initial.deadTmpBundles) {
     if (await safeRemoveDirectory(deadTmp.path, deadTmp.parentDir)) {
       result.removedDeadTmp++;
@@ -675,7 +671,7 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
     }
   }
 
-  // Tier 2 (exclusive): budget eviction, empty model dirs, orphaned ccdx-coreml-pkg-*, excess CoreML dirs, missing-analytics self-heal.
+  // Tier 2 (exclusive): obsolete OS build dirs, budget eviction, empty model dirs, orphaned ccdx-coreml-pkg-*, excess CoreML dirs, missing-analytics self-heal.
   if (!allowExclusive) return result;
 
   // Re-inspect cheaply if Tier 1 changed disk state, or check if Tier 2 work exists.
@@ -692,6 +688,15 @@ export async function prunePrivacyCompiledCache(paths, options = {}) {
           includeRecentOrphanCoremlPkg: true,
         });
         const removedSet = new Set();
+        for (const staleBuild of fresh.staleBuildDirs) {
+          if (removedSet.has(staleBuild.path)) continue;
+          if (await safeRemoveDirectory(staleBuild.path, paths.e5rtCache)) {
+            removedSet.add(staleBuild.path);
+            result.removedStaleBuilds++;
+            result.reclaimedBytes += staleBuild.bytes;
+            result.pruned = true;
+          }
+        }
         for (const dir of fresh.emptyModelDirs) {
           if (removedSet.has(dir.path)) continue;
           if (await safeRemoveDirectory(dir.path, path.dirname(dir.path))) {

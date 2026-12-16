@@ -89,7 +89,7 @@ export async function readProcessStartTime(pid, { platform = process.platform, e
       return Number.isFinite(ms) ? `darwin:${new Date(ms).toISOString()}` : null;
     }
     if (platform === 'win32') {
-      const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue;if($p -and $p.CreationDate){$p.CreationDate.ToUniversalTime().ToString('o')}`;
+      const script = `try{[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().ToString('o')}catch{}`;
       const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
         encoding: 'utf8', timeout: 3000, maxBuffer: 4096, windowsHide: true, signal,
       });
@@ -106,8 +106,9 @@ function startTimesDiffer(recorded, current) {
   const after = typeof current === 'string' && format.exec(current);
   if (!before || !after || (before[1] ?? before[3]) !== (after[1] ?? after[3])) return false;
   if (before[1]) return BigInt(before[2]) !== BigInt(after[2]);
-  const valid = match => Number.isFinite(Date.parse(match[4]));
-  return valid(before) && valid(after) && before[4].replace(/0+Z$/, 'Z') !== after[4].replace(/0+Z$/, 'Z');
+  const beforeMs = Date.parse(before[4]), afterMs = Date.parse(after[4]);
+  if (!Number.isFinite(beforeMs) || !Number.isFinite(afterMs)) return false;
+  return before[3] === 'win32' ? Math.abs(beforeMs - afterMs) > 1 : beforeMs !== afterMs;
 }
 
 async function leaseHolderPresent(pid, startedAt, { kill, readStartTime }) {

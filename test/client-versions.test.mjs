@@ -82,10 +82,24 @@ test("a damaged observation file is preserved and failed or stuck checks cannot 
   const state = await monitor.refresh();assert.equal(state.claude[0].version, "5.0.0");assert.equal(state.persistence, "unavailable");
   assert.equal(await fs.readFile(file, "utf8"), "not valid JSON");monitor.close();
 
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
   let release, calls = 0;
-  const blocked = createClientVersionMonitor({ ...f, timeoutMs: 20, inspect: () => { calls++;return new Promise(resolve => { release = resolve; }); } });
+  const entered = Promise.withResolvers();
+  const blocked = createClientVersionMonitor({
+    ...f,
+    timeoutMs: 20,
+    inspect: () => {
+      calls++;
+      entered.resolve();
+      return new Promise(resolve => { release = resolve; });
+    },
+  });
   assert.equal(blocked.snapshot().checked_at, null);assert.equal(calls, 0);
-  const [one, two] = await Promise.all([blocked.refresh(), blocked.refresh()]);
+  const pending = Promise.all([blocked.refresh(), blocked.refresh()]);
+  await entered.promise;
+  t.mock.timers.tick(20);
+  const [one, two] = await pending;
   assert.deepEqual(one.codex, []);assert.deepEqual(two.claude, []);assert.equal(calls, 1);
   await blocked.refresh();assert.equal(calls, 1);release([]);blocked.close();
 });

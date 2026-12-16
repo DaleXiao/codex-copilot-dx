@@ -287,9 +287,10 @@ async function handleTurnFailure(runtime, turn, error) {
       /* Retain the prior replay fence if storage is unavailable. */
     }
   }
+  let generationFailedRecorded = false;
   if (error.code === "ccdx_antigravity_upstream_finish_error" && !state.deliveredChatContent && !abort.signal.aborted) {
     try {
-      state.continued?.generationFailed?.();
+      generationFailedRecorded = state.continued?.generationFailed?.() === true;
     } catch {
       /* Leave the outcome unknown if the ledger cannot be updated. */
     }
@@ -354,6 +355,8 @@ async function handleTurnFailure(runtime, turn, error) {
   } else {
     turn.detachedStatusCode = error.statusCode || 502;
     const noRetry = error.noRetry === true
+      || Boolean(recoveryCode)
+      || generationFailedRecorded
       || typeof error.code === "string" && (terminalContinuationErrors.has(error.code) || error.code.startsWith("ccdx_compaction_"));
     sendJsonError(res, error, turn.detachedStatusCode, { noRetry });
   }

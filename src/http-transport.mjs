@@ -372,16 +372,21 @@ export function sendJsonError(res, err, fallbackStatus = 400, { noRetry = false 
   res.end(JSON.stringify(err?.jsonBody || { error: err?.message || "Request failed" }));
 }
 
-export function sendUpstreamError(res, response, text) {
+export function sendUpstreamError(res, response, text, { noRetry = false } = {}) {
   const context = currentRequestContext();
   if (context?.onHttpError) context.onHttpError({
     ...upstreamErrorEvidence(text, { includeMessage: context.includeHttpErrorDetails === true, status: response.status }),
     origin: "upstream_http", headers: response.headers,
   });
   if (!res.headersSent) {
-    res.writeHead(response.status || 502, safeUpstreamResponseHeaders(response.headers, {
+    const headers = safeUpstreamResponseHeaders(response.headers, {
       defaultContentType: "application/json",
-    }));
+    });
+    if (noRetry) {
+      delete headers["Retry-After"];
+      headers["x-should-retry"] = "false";
+    }
+    res.writeHead(response.status || 502, headers);
   }
   res.end(text || JSON.stringify({ error: "Upstream request failed" }));
 }

@@ -1064,3 +1064,57 @@ test("continuation store avoids per-call existsSync checks after opening the dat
   assert.deepEqual(store.recoveryRows("owner"), []);
   assert.equal(spy.mock.callCount(), 0);
 });
+
+test("pre-header tracking without dispatchIdentity surfaces header_busy and header_timeout across exact, repackaged, and unframed retries", t => {
+  const { open } = fixture(t), engine = createAntigravityContinuation(open()), owner = "owner", scope = "google-preheader-scope";
+  const framed = (text, time) => user(`<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`);
+  const tools = [{ functionDeclarations: [{ name: "lookup" }] }];
+  const turn1 = [framed("check workspace", "10:00")];
+  const repackagedTurn1 = [user(`${turn1[0].parts[0].text}\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>`)];
+  const syntheticRetry = [...turn1, user("The generation failed. Try again.")];
+  const prepare = contents => engine.prepare(scope, owner, { contents, tools }, [], true, undefined, {
+    codeAssist: true,
+    trackResponseHeaders: true,
+  });
+
+  const initial = prepare(turn1);
+  initial.begin({ messages: [] }, undefined, { atDispatch: true, requestId: "req-google-preheader" });
+
+  // While in flight before headers arrive, exact and repackaged retries surface 503 header_busy.
+  assert.throws(
+    () => prepare(turn1),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_header_busy", reconnectRequestId: "req-google-preheader" },
+  );
+  assert.throws(
+    () => prepare(repackagedTurn1),
+    { statusCode: 503, code: "ccdx_antigravity_continuation_header_busy", reconnectRequestId: "req-google-preheader" },
+  );
+
+  initial.end({ preHeaderFailure: "disconnected" });
+
+  // After pre-header failure, exact, synthetic, and repackaged retries all report 409 header_timeout (transport, noRetry).
+  const expected = {
+    statusCode: 409,
+    code: "ccdx_antigravity_continuation_header_timeout",
+    reconnectRequestId: "req-google-preheader",
+    noRetry: true,
+    origin: "transport",
+    message: /connection to the source dropped before response headers arrived/,
+  };
+  assert.throws(() => prepare(turn1), expected);
+  assert.throws(() => prepare(syntheticRetry), expected);
+  assert.throws(() => prepare(repackagedTurn1), expected);
+
+  // Sending a distinct framed user turn recovers cleanly with tools intact.
+  const recovered = prepare([...syntheticRetry, framed("continue after drop", "10:01")]);
+  assert.deepEqual(recovered.request.tools, tools);
+  recovered.begin({ messages: [] }, undefined, { atDispatch: true, requestId: "req-google-postheader" });
+  recovered.headersReceived();
+  recovered.end({ preHeaderFailure: "disconnected" });
+
+  // Once headers were received, an interrupted turn reports outcome_unknown instead of header_timeout.
+  assert.throws(
+    () => prepare([...syntheticRetry, framed("continue after drop", "10:01")]),
+    { statusCode: 409, code: "ccdx_antigravity_continuation_outcome_unknown", reconnectRequestId: "req-google-postheader", noRetry: true },
+  );
+});

@@ -373,7 +373,7 @@ export async function executeCopilotGeneration(runtime, turn, {
   const legacyRecovery = Boolean(identity && turn.preparedHistory && resolvedPreviousModel);
   const { continued, inspection, toolHistory, batch: resumedBatch } = measureRequestStage("history", () => {
     const nextContinued = batchScope && continuation?.prepare(batchScope, owner, turn.request, identity?.aliases, allowInterruption, reconnectKey, {
-      trackResponseHeaders: stream,
+      trackResponseHeaders: true,
       history: turn.preparedHistory,
       previousDispatchKey,
       legacyRecovery,
@@ -668,7 +668,7 @@ export async function executeCopilotGeneration(runtime, turn, {
   if (continued) {
     try {
       if (sourceRejected) continued.rejected?.(upstream.status, rejectionRetryAt(upstream));
-      else if (reconnectKey && stream && !upstream.ok) continued.headersReceived?.();
+      else if (!upstream.ok) continued.headersReceived?.();
     } catch (error) {
       await cancelSourceResponse(upstream).catch(() => {});
       throw error;
@@ -686,9 +686,9 @@ export async function executeCopilotGeneration(runtime, turn, {
     await cancelSourceResponse(upstream).catch(() => {});
     throw copilotAccountChangedError();
   }
-  if (reconnectKey && stream && upstream.ok) {
+  if (upstream.ok && continued) {
     try {
-      continued?.headersReceived?.();
+      continued.headersReceived?.();
     } catch (error) {
       await cancelSourceResponse(upstream).catch(() => {});
       throw error;
@@ -704,7 +704,7 @@ export async function executeCopilotGeneration(runtime, turn, {
     state.outcome = "failed";
     recordTerminal(state.outcome, { origin: "upstream_http" });
     const code = continued?.recoveryCode?.();
-    sendUpstreamError(res, { status, headers }, JSON.stringify({ error: "Copilot generation was refused (HTTP " + status + ")" + (code ? ". CCDX recovery " + code : "") }));
+    sendUpstreamError(res, { status, headers }, JSON.stringify({ error: "Copilot generation was refused (HTTP " + status + ")" + (code ? ". CCDX recovery " + code : "") }), { noRetry: Boolean(code) });
     try {
       continued?.rejectionDelivered?.();
     } catch {
@@ -713,7 +713,7 @@ export async function executeCopilotGeneration(runtime, turn, {
     return;
   }
   abort.setTimeout(stream ? copilotStreamIdleMs : upstreamTimeoutMs, stream ? "stream_idle_timeout" : "upstream_timeout");
-  if (reconnectKey) state.recordDeliveryLoss = () => continued?.deliveryLost?.();
+  if (continued) state.recordDeliveryLoss = () => continued.deliveryLost?.();
   const reply = {
     upstream, converted: turn.converted, target, toolsAllowed, reconnectKey, continued,
     batchScope, scope, checkpoint, copilotStreamIdleMs, finishContinuation, savePendingCheckpoint, saveChatCheckpoint,

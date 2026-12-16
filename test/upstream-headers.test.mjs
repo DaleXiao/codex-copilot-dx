@@ -114,7 +114,35 @@ test("sendUpstreamError preserves safe retry metadata without forwarding secrets
   assert.equal(result.headers["Retry-After"], "4");
   assert.equal(result.headers["X-Upstream-Request-Id"], "upstream-rate-limit");
   assert.equal(Object.hasOwn(result.headers, "Set-Cookie"), false);
+  assert.equal(Object.hasOwn(result.headers, "x-should-retry"), false);
   assert.equal(result.body, "rate limited");
+
+  const fenced = { status: null, headers: null, body: null };
+  const fencedRes = {
+    headersSent: false,
+    writeHead(status, headers) {
+      fenced.status = status;
+      fenced.headers = headers;
+      this.headersSent = true;
+    },
+    end(body) { fenced.body = body; },
+  };
+  const upstream503 = new Response("unavailable", {
+    status: 503,
+    headers: {
+      "content-type": "text/plain",
+      "retry-after": "5",
+      "x-request-id": "upstream-503",
+      "set-cookie": "session=secret",
+    },
+  });
+  sendUpstreamError(fencedRes, upstream503, "unavailable", { noRetry: true });
+  assert.equal(fenced.status, 503);
+  assert.equal(fenced.headers["x-should-retry"], "false");
+  assert.equal(Object.hasOwn(fenced.headers, "Retry-After"), false);
+  assert.equal(fenced.headers["X-Upstream-Request-Id"], "upstream-503");
+  assert.equal(Object.hasOwn(fenced.headers, "Set-Cookie"), false);
+  assert.equal(fenced.body, "unavailable");
 });
 
 test("successful native and converted Responses replies propagate only safe metadata", async () => {

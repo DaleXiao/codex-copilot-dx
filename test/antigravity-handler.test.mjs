@@ -1224,7 +1224,9 @@ test("the native provider preserves pre-send proof without releasing ambiguous d
     t.after(()=>provider.close());
     const {handler,gateway}=nativeGatewayFixture(t,provider.client.gemini);
     const request=nativeInput("native-pre-send-"+proven),options={gateway:{...gateway,method:"generateContent"}};
-    assert.equal((await invoke(handler,request,options).done).status,502);
+    const first=await invoke(handler,request,options).done;
+    assert.equal(first.status,502);
+    assert.equal(first.res.headers["x-should-retry"],proven?undefined:"false");
     const retry=await invoke(handler,request,options).done;
     assert.equal(retry.status,proven?200:409,retry.text);
     if(!proven){
@@ -3432,6 +3434,7 @@ test("pre-header upstream ECONNRESET returns 502 then 409 noRetry transport conf
 
   const first = await invoke(handler, request1, { gateway }).done;
   assert.equal(first.status, 502, first.text);
+  assert.equal(first.res.headers["x-should-retry"], "false");
   assert.equal(calls, 1);
 
   fail = false;
@@ -3439,6 +3442,18 @@ test("pre-header upstream ECONNRESET returns 502 then 409 noRetry transport conf
   assert.equal(retry.status, 409, retry.text);
   assert.equal(retry.res.headers["x-should-retry"], "false");
   assert.match(retry.text, /connection to the source dropped before response headers arrived/);
+  assert.equal(calls, 1);
+
+  const autoRetry = await invoke(handler, {
+    sessionId: "econnreset-session",
+    contents: [
+      { role: "user", parts: [{ text: turn1 }] },
+      { role: "user", parts: [{ text: "The generation failed. Try again." }] },
+    ],
+  }, { gateway }).done;
+  assert.equal(autoRetry.status, 409, autoRetry.text);
+  assert.equal(autoRetry.res.headers["x-should-retry"], "false");
+  assert.match(autoRetry.text, /connection to the source dropped before response headers arrived/);
   assert.equal(calls, 1);
 
   const recovered = await invoke(handler, {
@@ -4123,4 +4138,157 @@ test("native Google SSE requires a terminal result for every requested candidate
   assert.equal(customResult.res.destroyed, true);
   assert.equal(customResult.res.writableEnded, false);
   assert.equal(customConfirmed, 0);
+});
+
+test("Google sign-in mode pre-header failures, upstream 5xx, and zero-output timeouts signal noRetry and preserve transport conflicts", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-google-preheader-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+  const tools = [{ functionDeclarations: [{ name: "lookup", parameters: { type: "OBJECT", properties: {} } }] }];
+  let calls = 0, behavior = "econnreset", lastWire = null;
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store,
+    continuationOwner: () => "owner",
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => alias,
+    upstreamTimeoutMs: 30,
+    streamIdleTimeoutMs: 30,
+    client: {
+      async chatCompletions(wire, options) {
+        await options.onUpstreamStart();
+        calls++;
+        lastWire = wire;
+        if (behavior === "econnreset") {
+          throw Object.assign(new Error("API transport failed"), { code: "ECONNRESET" });
+        }
+        if (behavior === "preheader-timeout") {
+          return new Promise((_resolve, reject) => {
+            options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+          });
+        }
+        if (behavior === "upstream-503") {
+          return new Response("service unavailable", { status: 503, headers: { "retry-after": "5" } });
+        }
+        if (behavior === "upstream-429") {
+          return new Response("rate limited", { status: 429, headers: { "retry-after": "7" } });
+        }
+        if (behavior === "zero-output-timeout") {
+          return new Response(new ReadableStream({
+            start(controller) {
+              options.signal.addEventListener("abort", () => controller.error(options.signal.reason), { once: true });
+            },
+          }), { headers: { "content-type": "text/event-stream" } });
+        }
+        return sse("google mode recovered");
+      },
+    },
+  });
+  const googleReq = (rootId, texts) => ({
+    model: alias,
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: rootId },
+      tools,
+      contents: texts.map(text => ({ role: "user", parts: [{ text }] })),
+    },
+  });
+
+  // 1) Google-mode streamGenerateContent pre-header ECONNRESET -> 502 with x-should-retry: false;
+  //    exact, synthetic, and repackaged retries all report 409 header_timeout without redispatching;
+  //    a new framed message recovers automatically with tools intact.
+  const t1 = framed("continue thread", "09:07");
+  const first = await invoke(handler, googleReq("google-econnreset", [t1])).done;
+  assert.equal(first.status, 502, first.text);
+  assert.equal(first.res.headers["x-should-retry"], "false");
+  assert.equal(calls, 1);
+
+  behavior = "ok";
+  for (const retryTexts of [
+    [t1],
+    [t1, "The generation failed. Try again."],
+    [`${t1}\n\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>`],
+  ]) {
+    const retry = await invoke(handler, googleReq("google-econnreset", retryTexts)).done;
+    assert.equal(retry.status, 409, retry.text);
+    assert.equal(retry.res.headers["x-should-retry"], "false");
+    assert.match(retry.text, /connection to the source dropped before response headers arrived/);
+    assert.equal(calls, 1);
+  }
+
+  const recovered = await invoke(handler, googleReq("google-econnreset", [t1, "The generation failed. Try again.", framed("carry on", "09:08")])).done;
+  assert.equal(recovered.status, 200, recovered.text);
+  assert.match(recovered.text, /google mode recovered/);
+  assert.ok(Array.isArray(lastWire?.tools) && lastWire.tools.length === 1);
+  assert.equal(calls, 2);
+
+  // 2) Google-mode non-streaming generateContent pre-header upstream_timeout -> 504 with x-should-retry: false,
+  //    then 409 header_timeout ("timed out before the source responded").
+  behavior = "preheader-timeout";
+  const t2 = framed("json turn", "09:10");
+  const timedOut = await bounded(invoke(handler, googleReq("google-json-timeout", [t2]), { url: "/antigravity/v1internal:generateContent" }).done);
+  assert.equal(timedOut.status, 504, timedOut.text);
+  assert.equal(timedOut.res.headers["x-should-retry"], "false");
+  assert.equal(calls, 3);
+
+  behavior = "ok";
+  const timeoutRetry = await invoke(handler, googleReq("google-json-timeout", [t2]), { url: "/antigravity/v1internal:generateContent" }).done;
+  assert.equal(timeoutRetry.status, 409, timeoutRetry.text);
+  assert.equal(timeoutRetry.res.headers["x-should-retry"], "false");
+  assert.match(timeoutRetry.text, /timed out before the source responded/);
+  assert.equal(calls, 3);
+
+  // 3) Fenced upstream HTTP 503 sends x-should-retry: false and strips Retry-After;
+  //    headersReceived() clears awaitingHeaders so a retry reports outcome_unknown (not header_timeout).
+  behavior = "upstream-503";
+  const t3 = framed("upstream 503", "09:15");
+  const err503 = await invoke(handler, googleReq("google-503", [t3])).done;
+  assert.equal(err503.status, 503, err503.text);
+  assert.equal(err503.res.headers["x-should-retry"], "false");
+  assert.equal(Object.hasOwn(err503.res.headers, "Retry-After"), false);
+  assert.equal(calls, 4);
+
+  behavior = "ok";
+  const retry503 = await invoke(handler, googleReq("google-503", [t3])).done;
+  assert.equal(retry503.status, 409, retry503.text);
+  assert.equal(retry503.res.headers["x-should-retry"], "false");
+  assert.match(retry503.text, /previous reply was interrupted/);
+  assert.equal(calls, 4);
+
+  // 4) Unwound source rejection (HTTP 429) keeps Retry-After and omits x-should-retry: false.
+  behavior = "upstream-429";
+  const t4 = framed("upstream 429", "09:20");
+  const err429 = await invoke(handler, googleReq("google-429", [t4])).done;
+  assert.equal(err429.status, 429, err429.text);
+  assert.equal(err429.res.headers["Retry-After"], "7");
+  assert.equal(Object.hasOwn(err429.res.headers, "x-should-retry"), false);
+  assert.equal(calls, 5);
+
+  // 5) Google-mode zero-output post-headers stream_idle_timeout records reply_not_delivered.
+  behavior = "zero-output-timeout";
+  const t5 = framed("zero output", "09:25");
+  const zeroOut = await bounded(invoke(handler, googleReq("google-zero-output", [t5])).done);
+  assert.match(zeroOut.text, /"code":504/);
+  assert.equal(calls, 6);
+
+  behavior = "ok";
+  for (const retryTexts of [[t5], [t5, "The generation failed. Try again."]]) {
+    const retry = await invoke(handler, googleReq("google-zero-output", retryTexts)).done;
+    assert.equal(retry.status, 409, retry.text);
+    assert.equal(retry.res.headers["x-should-retry"], "false");
+    assert.match(retry.text, /could not confirm delivery/);
+    assert.equal(calls, 6);
+  }
+
+  // 6) Native Gemini gateway upstream HTTP 503 with live continuation fence also sets x-should-retry: false and strips Retry-After.
+  const { handler: nativeHandler, gateway: nativeGateway } = nativeGatewayFixture(t, async (_input, options) => {
+    options.onUpstreamStart();
+    return new Response("unavailable", { status: 503, headers: { "retry-after": "5" } });
+  });
+  const native503 = await invoke(nativeHandler, nativeInput("native-503"), { gateway: nativeGateway }).done;
+  assert.equal(native503.status, 503, native503.text);
+  assert.equal(native503.res.headers["x-should-retry"], "false");
+  assert.equal(Object.hasOwn(native503.res.headers, "Retry-After"), false);
 });

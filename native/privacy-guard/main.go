@@ -40,11 +40,65 @@ func main() {
 	if len(os.Args) != 2 {
 		os.Exit(2)
 	}
+	var outputMu, activeMu, shutdownMu sync.Mutex
+	active := map[int]context.CancelFunc{}
+	activeImg := map[int]struct{}{}
+	var jobs sync.WaitGroup
+	var loadedModel *guard.Model
+	shuttingDown := false
+	drainModel := func(m *guard.Model) {
+		imgmask.Unload()
+		if m == nil {
+			return
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.CloseContext(closeCtx)
+		closeCancel()
+	}
+	// Register OS signal handling before loading ONNX/CoreML so termination
+	// signals arriving during cold start still tear down cleanly.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			shutdownMu.Lock()
+			shuttingDown = true
+			m := loadedModel
+			shutdownMu.Unlock()
+			activeMu.Lock()
+			for _, cancel := range active {
+				cancel()
+			}
+			activeMu.Unlock()
+			drainModel(m)
+			os.Exit(0)
+		case <-done:
+		}
+	}()
 	m, err := guard.Load(os.Args[1])
 	if err != nil {
+		close(done)
 		os.Exit(3)
 	}
+	shutdownMu.Lock()
+	if shuttingDown {
+		shutdownMu.Unlock()
+		drainModel(m)
+		os.Exit(0)
+	}
+	loadedModel = m
+	shutdownMu.Unlock()
 	m.SelfTest("Local privacy detection is ready for English and 中文 text.")
+	shutdownMu.Lock()
+	if shuttingDown {
+		shutdownMu.Unlock()
+		drainModel(m)
+		os.Exit(0)
+	}
+	shutdownMu.Unlock()
 	out := json.NewEncoder(os.Stdout)
 	via, device, backendErr := m.Backend()
 	initialEntries, initialBytes := m.WindowCacheUsage()
@@ -67,38 +121,11 @@ func main() {
 		ready["device_error"] = backendErr.Error()
 	}
 	out.Encode(ready)
-	var outputMu, activeMu sync.Mutex
-	active := map[int]context.CancelFunc{}
-	activeImg := map[int]struct{}{}
-	var jobs sync.WaitGroup
 	emit := func(reply map[string]any) {
 		outputMu.Lock()
 		_ = out.Encode(reply)
 		outputMu.Unlock()
 	}
-	drainModel := func() {
-		imgmask.Unload()
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.CloseContext(closeCtx)
-		closeCancel()
-	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-sigCh:
-			activeMu.Lock()
-			for _, cancel := range active {
-				cancel()
-			}
-			activeMu.Unlock()
-			drainModel()
-			os.Exit(0)
-		case <-done:
-		}
-	}()
 	sem := make(chan struct{}, guard.Cores())
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 65536), 32*1024*1024)
@@ -297,7 +324,7 @@ func main() {
 	}
 	close(done)
 	jobs.Wait()
-	drainModel()
+	drainModel(m)
 	if in.Err() != nil {
 		os.Exit(5)
 	}

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { maskPrivacyRequest, observePrivacyDelivery, createPrivacyStream, protectPrivacyResponse, createPrivacyRuleCache } from "../src/privacy-transform.mjs";
+import { maskPrivacyRequest, observePrivacyDelivery, createPrivacyStream, protectPrivacyResponse, createPrivacyRuleCache, collectPrivacyTextSpans, restorePrivacyMappings } from "../src/privacy-transform.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
 
 const secret = Buffer.alloc(32, 7), noModel = async texts => texts.map(() => []);
@@ -516,4 +516,72 @@ test("maskPrivacyRequest handles empty and string-literal tool arguments and pre
   assert.equal(session.restoreValue({ arguments: session.body.input[3].arguments }).arguments, stringArgCall.arguments);
   assert.equal(session.body.input[4].content[0].text.includes(key), false);
   session.release();
+});
+
+test("collectPrivacyTextSpans valueOnly trims field labels, auth schemes, and balanced quotes without corrupting raw values", () => {
+  const mkSpan = (text, sub, label = "common_secret") => {
+    const start = Buffer.byteLength(text.slice(0, text.indexOf(sub)));
+    return [{ start, end: start + Buffer.byteLength(sub), label, score: 0.99 }];
+  };
+  const cases = [
+    ["API_KEY=sup3rs3cr3tval", "API_KEY=sup3rs3cr3tval", "sup3rs3cr3tval", "common_secret", false],
+    ["Authorization: Bearer tok_live_987654321", "Authorization: Bearer tok_live_987654321", "tok_live_987654321", "common_secret", false],
+    ['"secret_key": "quoted_secret_val"', '"secret_key": "quoted_secret_val"', "quoted_secret_val", "common_secret", false],
+    ["密钥：987654321", "密钥：987654321", "987654321", "common_secret", false],
+    ["Email: alice@company.io", "Email: alice@company.io", "alice@company.io", "email", true],
+    ["alice:s3cr3tPass", "alice:s3cr3tPass", "alice:s3cr3tPass", "common_secret", false],
+    ["https://secret.internal.example/path", "https://secret.internal.example/path", "https://secret.internal.example/path", "common_secret", false],
+  ];
+  for (const [text, raw, want, label, personal] of cases) {
+    const spans = collectPrivacyTextSpans(text, mkSpan(text, raw, label), { personal, valueOnly: true });
+    assert.equal(spans.length, 1, `expected 1 span for ${text}`);
+    assert.equal(text.slice(spans[0].start, spans[0].end), want, `valueOnly trim mismatch for ${text}`);
+  }
+  const pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----";
+  const pemSpans = collectPrivacyTextSpans(pem, mkSpan(pem, pem), { valueOnly: true });
+  assert.equal(pem.slice(pemSpans[0].start, pemSpans[0].end), pem);
+});
+
+test("restoreText and restoreArguments recover OCR-corrupted lookalike placeholders while rejecting ambiguous or distant matches", async () => {
+  const canonical = "{{CCDX_0123456789abcdef01234567}}";
+  const secretVal = "sk-live-secret-ocr-test";
+  const session = await restorePrivacyMappings([[canonical, secretVal]]);
+  const delivery = observePrivacyDelivery(session);
+  const observations = [];
+  runWithRequestContext({ streamPerformance: { observeContext: value => observations.push(value) } }, () => {
+    // Uppercase, non-hex lookalikes (O->0, l/I/|->1, Z->2, S->5, G->6, T->7, q->9), prefix slips, spaces, and fullwidth braces.
+    assert.equal(delivery.restoreText("{{CCDX_0123456789ABCDEF01234567}}"), secretVal);
+    assert.equal(delivery.restoreText("{{CCDX_OlZ34SGT8qabcdefOI234567}}"), secretVal);
+    assert.equal(delivery.restoreText("{{ cc0x-0123456789abcdef01234567 }}"), secretVal);
+    assert.equal(delivery.restoreText("｛｛CCDX_0123456789abcdef01234567｝｝"), secretVal);
+    assert.equal(delivery.restoreText("{{CCDX 0123456789abcdef01234567}}"), secretVal);
+
+    // 1-2 visual hex confusable substitutions (0->8, e->c) recover uniquely.
+    assert.equal(delivery.restoreText("{{CCDX_8123456789abcdc001234567}}"), "{{CCDX_8123456789abcdc001234567}}", "3 visual diffs exceed bound");
+    assert.equal(delivery.restoreText("{{CCDX_8123456789abcdc701234567}}"), "{{CCDX_8123456789abcdc701234567}}", "non-confusable f->7 diff rejected");
+    assert.equal(delivery.restoreText("{{CCDX_8123456789abcdcf01234567}}"), secretVal, "2 confusable diffs (0->8, e->c) restore uniquely");
+    assert.equal(delivery.restoreText("｛｛CC0X-8123456789abcdcf01234567｝｝"), secretVal, "combined wrapper + confusable diff restores");
+
+    // Works inside JSON tool arguments as well.
+    assert.equal(
+      delivery.restoreValue({ arguments: '{"token":"｛｛CCDX-Ol23456789abcdef01234567｝｝"}' }).arguments,
+      JSON.stringify({ token: secretVal }),
+    );
+
+    // Unrelated non-canonical lookalike does not pollute unresolved metrics and keeps object reference intact.
+    const untouched = { text: "{{CCDX-ffffffffffffffffffffffff}}" };
+    assert.equal(delivery.restoreValue(untouched), untouched);
+  });
+  // Only the 1 canonical token restored plus the 2 canonical unresolved tokens (3-diff & non-confusable).
+  assert.deepEqual(observations.at(-1), { privacy_restored: 1, privacy_unresolved: 2 });
+  delivery.release();
+
+  // Ambiguous tie between two session tokens at identical confusable distance 1 must refuse restoration.
+  const tokA = "{{CCDX_0aaaaaaaaaaaaaaaaaaaaaaa}}";
+  const tokB = "{{CCDX_6aaaaaaaaaaaaaaaaaaaaaaa}}";
+  const tieSession = await restorePrivacyMappings([[tokA, "val-a"], [tokB, "val-b"]]);
+  // '8' is confusable with both '0' and '6' at position 0 -> distance 1 tie.
+  const ambiguous = "{{CCDX_8aaaaaaaaaaaaaaaaaaaaaaa}}";
+  assert.equal(tieSession.restoreText(ambiguous), ambiguous);
+  tieSession.release();
 });

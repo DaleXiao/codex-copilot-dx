@@ -125,13 +125,21 @@ func Load(dir string) (*Model, error) {
 	}
 	nt, netErr = loadNet(filepath.Join(dir, "model_int8.onnx"))
 	wg.Wait()
+	closeML := func() {
+		if ml != nil {
+			ml.Close()
+		}
+	}
 	if tokErr != nil {
+		closeML()
 		return nil, fmt.Errorf("tokenizer: %w", tokErr)
 	}
 	if netErr != nil {
+		closeML()
 		return nil, fmt.Errorf("model: %w", netErr)
 	}
 	if nt.labels != len(labels) {
+		closeML()
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
 	m := &Model{dir: dir, tok: tok, net: nt}
@@ -173,7 +181,13 @@ func (m *Model) openReadyCompactBucketsContext(ctx context.Context) []int {
 		spec := coremlCompactSpecs[i]
 		path := coremlCachePathFor(m.dir, spec)
 		if bm, err := coreml.OpenWithOptions(path, spec.seqLen, spec.preferNE, false); err == nil {
-			m.mlBuckets[i].Store(bm)
+			if ctx.Err() != nil {
+				bm.Close()
+				return nil
+			}
+			if prev := m.mlBuckets[i].Swap(bm); prev != nil {
+				prev.Close()
+			}
 		}
 	}
 	return missing
@@ -198,9 +212,15 @@ func (m *Model) compileCompactBucketsContext(ctx context.Context, indices []int)
 		}
 		spec := coremlCompactSpecs[i]
 		path := coremlCachePathFor(m.dir, spec)
-		if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil && bm.Device == "Neural Engine" {
-			markCompactCoreMLReady(path)
-			m.mlBuckets[i].Store(bm)
+		if bm, err := openCoreMLSpec(m.dir, m.net, spec, true); err == nil {
+			if bm.Device == "Neural Engine" && ctx.Err() == nil {
+				markCompactCoreMLReady(path)
+				if prev := m.mlBuckets[i].Swap(bm); prev != nil {
+					prev.Close()
+				}
+			} else {
+				bm.Close()
+			}
 		}
 	}
 }
@@ -262,6 +282,14 @@ func (m *Model) CloseContext(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		for i := range m.mlBuckets {
+			if bm := m.mlBuckets[i].Swap(nil); bm != nil {
+				bm.Close()
+			}
+		}
+		if m.ml != nil {
+			m.ml.Close()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

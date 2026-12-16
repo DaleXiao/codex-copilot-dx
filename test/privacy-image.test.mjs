@@ -1132,3 +1132,48 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
     assert.equal(privacy.snapshot().images, false);
   }
 });
+
+test("maskPrivacyImages trims NER label prefixes so screenshot redaction covers values only and shares prompt placeholders", async () => {
+  const png = await makePngBase64(24, 24);
+  const redacted = await makePngBase64(24, 24, { r: 0, g: 0, b: 0 });
+  const ocrText = "API_KEY=sup3r_secret_value\n密钥：987654321";
+  const paintedSpans = [];
+  const mintedValues = [];
+
+  const result = await maskPrivacyImages(
+    { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] }] },
+    {
+      protocol: "chat",
+      mode: "strict",
+      personal: false,
+      engine: "auto",
+      ocrImage: async () => ({ image_key: "val-only-1", engine: "apple-vision", text: ocrText }),
+      detectTexts: async ([text]) => {
+        const line1 = "API_KEY=sup3r_secret_value";
+        const line2 = "密钥：987654321";
+        const off1 = Buffer.byteLength(text.slice(0, text.indexOf(line1)));
+        const off2 = Buffer.byteLength(text.slice(0, text.indexOf(line2)));
+        return [[
+          { start: off1, end: off1 + Buffer.byteLength(line1), label: "common_secret", score: 0.98 },
+          { start: off2, end: off2 + Buffer.byteLength(line2), label: "common_secret", score: 0.97 },
+        ]];
+      },
+      mintPlaceholder: value => {
+        mintedValues.push(value);
+        return `{{CCDX_${String(mintedValues.length).repeat(24)}}}`;
+      },
+      redactImage: async ({ spans }) => {
+        paintedSpans.push(...spans);
+        return { media_type: "image/png", data: redacted };
+      },
+    },
+  );
+
+  assert.equal(result.redacted_images, 1);
+  assert.deepEqual(mintedValues, ["sup3r_secret_value", "987654321"]);
+  const utf8 = Buffer.from(ocrText, "utf8");
+  assert.deepEqual(
+    paintedSpans.map(s => utf8.subarray(s.start, s.end).toString("utf8")),
+    ["sup3r_secret_value", "987654321"],
+  );
+});

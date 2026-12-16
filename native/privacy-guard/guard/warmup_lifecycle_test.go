@@ -79,3 +79,20 @@ func TestCompactBucketHelpersRespectCancelledContext(t *testing.T) {
 		}
 	}
 }
+
+func TestModelCloseReleasesCoreMLBucketsAndIsIdempotent(t *testing.T) {
+	m := &Model{
+		dir: t.TempDir(),
+		ml:  &coreml.Model{Device: "Neural Engine"},
+	}
+	m.mlBuckets[0].Store(&coreml.Model{SeqLen: 64, Device: "Neural Engine"})
+	m.mlBuckets[1].Store(&coreml.Model{SeqLen: 128, Device: "Neural Engine"})
+	m.Close()
+	for i := range m.mlBuckets {
+		if m.mlBuckets[i].Load() != nil {
+			t.Fatalf("bucket %d was not cleared by Model.Close()", i)
+		}
+	}
+	// Closing a second time must remain safe and idempotent.
+	m.Close()
+}

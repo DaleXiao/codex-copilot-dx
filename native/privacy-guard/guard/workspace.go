@@ -97,3 +97,26 @@ func (ws *inferWorkspace) quantBufs(rows, k int, needS bool) ([]uint8, []int8, [
 	xsum := ensureSlice(&ws.xsum, rows)
 	return q, s, xsum
 }
+
+type embedBuf struct {
+	data []float32
+}
+
+var embedPool = sync.Pool{
+	New: func() any { return &embedBuf{} },
+}
+
+func acquireEmbedBuf(n int) (*embedBuf, []float32) {
+	eb := embedPool.Get().(*embedBuf)
+	if cap(eb.data) < n {
+		clear(eb.data[:cap(eb.data)])
+		eb.data = make([]float32, n)
+	}
+	eb.data = eb.data[:n]
+	return eb, eb.data
+}
+
+func releaseEmbedBuf(eb *embedBuf, n int) {
+	clearPrefix(eb.data, n)
+	embedPool.Put(eb)
+}

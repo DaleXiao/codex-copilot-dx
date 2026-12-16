@@ -396,5 +396,7 @@ func coremlLogits(m *coreml.Model, nt *net, ids []int) ([]float32, error) {
 	for t := n; t < s; t++ {
 		mask[t] = -1e4
 	}
-	return m.Run(nt.embed(ids, 0), mask[:s], n, s, hidden, nt.labels)
+	eb, x := acquireEmbedBuf(n * hidden)
+	defer releaseEmbedBuf(eb, n*hidden)
+	return m.Run(nt.embedInto(ids, x), mask[:s], n, s, hidden, nt.labels)
 }

@@ -31,7 +31,7 @@ const CONTEXT_INTEGER_KEYS = new Set([
   "privacy_count", "privacy_ms", "privacy_queue_ms", "privacy_engine_ms",
   "privacy_checked_texts", "privacy_fallback_texts", "privacy_pending_bytes", "privacy_new_bytes",
   "privacy_pending_windows", "privacy_wait_budget_ms", "privacy_buffered_bytes", "privacy_terminal_seen",
-  "client_tool_errors_received", "gateway_tool_batch_replay",
+  "client_tool_errors_received", "gateway_tool_batch_replay", "zero_delivery_retry_allowed",
 ]);
 const HEALTH_PROBE_GROUP_PATTERN = /^[a-f0-9]{16}$/;
 const REQUESTED_MODEL_PATTERN = /^[\w][\w./:@+-]{0,159}$/;

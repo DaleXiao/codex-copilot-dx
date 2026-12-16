@@ -21,8 +21,10 @@ import {
   gatewayConversationIds,
 } from "./antigravity-tool-batches.mjs";
 import {
+  DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES,
   appendsAntigravityUserMessage,
   createAntigravityContinuation,
+  parseAntigravityZeroDeliveryRetries,
 } from "./antigravity-continuation.mjs";
 import {
   antigravityReconnectBusy,
@@ -111,6 +113,7 @@ function createTurnContext(runtime, req, res, gateway) {
     interruptedGatewayStream: false,
     deliveredChatContent: false,
     deliveredStreamOutput: false,
+    deliveredReasoning: false,
     preHeaderFailure: undefined,
   };
   const turn = {
@@ -275,6 +278,39 @@ function resolveChatGatewayIdentity(runtime, turn) {
   }
 }
 
+const ZERO_DELIVERY_TRANSPORT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "ENETRESET",
+  "UND_ERR_SOCKET",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CLOSED",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_HTTP2_STREAM_ERROR",
+  "ERR_HTTP2_SESSION_ERROR",
+  "ERR_SOCKET_CLOSED",
+]);
+const ZERO_DELIVERY_TRANSPORT_MESSAGE = /\b(?:ECONNRESET|EPIPE|ECONNABORTED|socket hang up|terminated|premature close|other side closed)\b/i;
+
+function isZeroDeliveryStreamTransportFailure(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.statusCode !== undefined || error.origin === "upstream_event" || error.jsonBody !== undefined) return false;
+  let current = error;
+  for (let depth = 0; current && depth < 5; depth++) {
+    if (typeof current.code === "string") {
+      if (ZERO_DELIVERY_TRANSPORT_ERROR_CODES.has(current.code)) return true;
+      if (current.code.startsWith("ccdx_") || current.code.startsWith("upstream_")) return false;
+    }
+    if (typeof current.message === "string" && ZERO_DELIVERY_TRANSPORT_MESSAGE.test(current.message)) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
 async function handleTurnFailure(runtime, turn, error) {
   const { counts } = runtime;
   const { res, physicalResponse, handoff, abort, state, recordTerminal } = turn;
@@ -295,10 +331,30 @@ async function handleTurnFailure(runtime, turn, error) {
       /* Leave the outcome unknown if the ledger cannot be updated. */
     }
   }
+  let zeroDeliveryRetryAllowed = false;
+  if (
+    state.phase === "upstream_event"
+    && !state.deliveredChatContent
+    && !state.deliveredStreamOutput
+    && !state.deliveredReasoning
+    && !abort.signal.aborted
+    && error.code !== "ccdx_antigravity_upstream_finish_error"
+    && !(error.statusCode >= 400 && error.statusCode < 500)
+    && isZeroDeliveryStreamTransportFailure(error)
+  ) {
+    try {
+      if (state.continued?.zeroDeliveryTransportFailed?.() === true) {
+        zeroDeliveryRetryAllowed = true;
+        markRequestObservation({ zero_delivery_retry_allowed: 1 });
+      }
+    } catch {
+      /* Leave the outcome unknown if the ledger cannot be updated. */
+    }
+  }
   if (error.reconnectRequestId) markRequestObservation({ reconnect_request_id: error.reconnectRequestId });
   if (handoff) {
     handoff.clearSavedHeaders();
-    await handoff.deliver(abort.signal);
+    if (!(zeroDeliveryRetryAllowed && handoff.detached)) await handoff.deliver(abort.signal);
   }
   const zeroOutputTimeout = !state.deliveredStreamOutput && error.code !== "ccdx_antigravity_upstream_finish_error"
     && ["stream_idle_timeout", "upstream_timeout"].includes(abort.reason);
@@ -451,6 +507,7 @@ export function createAntigravityHandler({
   requestSettings,
   continuationStore,
   shareGemini4Reasoning = false,
+  zeroDeliveryRetries = DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES,
   continuationOwner,
   continuationIdentity = () => ({ owner: continuationOwner?.() }),
   bindGatewaySource,
@@ -464,7 +521,10 @@ export function createAntigravityHandler({
   }
   const acquireControl = createRequestAdmission({ maxBytes: 4 * CONTROL_BODY_BYTES, maxQueued: 8 });
   const reasoningOptions = { allowFamily: shareGemini4Reasoning };
-  const continuation = continuationStore && createAntigravityContinuation(continuationStore, reasoningOptions);
+  const continuation = continuationStore && createAntigravityContinuation(continuationStore, {
+    ...reasoningOptions,
+    zeroDeliveryRetries: parseAntigravityZeroDeliveryRetries(zeroDeliveryRetries),
+  });
   const runtime = {
     client,
     privacy,

@@ -160,9 +160,9 @@ export async function writeInformationalFrame(handoff, wire, keepalive, signal) 
   // Use the physical recipient so an optional frame waiting for drain does
   // not keep the original flight blocked after that socket closes.
   const recipient = handoff.recipient;
-  if (!recipient) return;
+  if (!recipient) return false;
   keepalive?.activity();
-  await writeOrDrain(recipient, wire, { signal });
+  return await writeOrDrain(recipient, wire, { signal });
 }
 
 export function rejectionRetryAt(upstream) {

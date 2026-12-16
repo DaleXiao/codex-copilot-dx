@@ -502,6 +502,9 @@ function createNativeReplyEmitter(runtime, turn, {
         throw httpError("Antigravity client disconnected", 499);
       }
       if (commits) progress.emittedState = true;
+      if (candidates.some(candidate => candidate.content?.parts?.some(part => part?.thought && typeof part.text === "string" && part.text.length > 0))) {
+        state.deliveredReasoning = true;
+      }
       if (visible || hasTerminal || candidates.some(candidate => candidate.content?.parts?.some(part => part?.thoughtSignature || part?.thought_signature))) {
         state.deliveredStreamOutput = true;
       }

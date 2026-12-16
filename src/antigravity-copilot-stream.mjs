@@ -110,6 +110,7 @@ async function finishChatGatewayStream(ctx) {
     if (!await writeOrDrain(res, "data: " + JSON.stringify(frame) + "\n\n", { signal: abort.signal })) {
       throw httpError("Antigravity client disconnected", 499);
     }
+    if (reasoningTails.length) state.deliveredReasoning = true;
     if (tail || refusalTail) {
       state.deliveredChatContent = true;
       state.deliveredStreamOutput = true;
@@ -191,6 +192,13 @@ export async function deliverCopilotStreamReply(runtime, turn, reply) {
     const written = await writeOrDrain(res, wire, { signal: abort.signal });
     if (written && carriesGeminiState(candidate)) state.interruptedGatewayStream = true;
     if (written && candidate?.finishReason) state.deliveredStreamOutput = true;
+    if (written && candidate?.content?.parts?.some(part => part && (
+      (part.thought && typeof part.text === "string" && part.text.length > 0)
+      || part.thoughtSignature
+      || part.thought_signature
+    ))) {
+      state.deliveredReasoning = true;
+    }
     if (written && !deliveredContent && candidate?.content?.parts?.some(part => part.functionCall || !part.thought && part.text)) {
       deliveredContent = true;
       state.deliveredChatContent = true;
@@ -283,15 +291,22 @@ export async function deliverCopilotStreamReply(runtime, turn, reply) {
             ? content.some(part => part?.type === "text" ? Boolean(part.text) : Boolean(part))
             : Boolean(content));
         });
+        const hasReasoning = restored.choices?.some(({ delta }) => [
+          delta?.reasoning_content,
+          delta?.reasoning_text,
+          delta?.reasoning,
+        ].some(value => typeof value === "string" ? value.length > 0 : Array.isArray(value) ? value.length > 0 : Boolean(value)));
         const wire = "data: " + JSON.stringify({ ...restored, model: target.id }) + "\n\n";
         if (reconnectKey && !outputStarted) {
           if (!hasContent) {
-            await writeInformationalFrame(handoff, wire, state.keepalive, abort.signal);
+            const wroteInfo = await writeInformationalFrame(handoff, wire, state.keepalive, abort.signal);
+            if (wroteInfo && hasReasoning) state.deliveredReasoning = true;
             continue;
           }
           if (!await startOutput()) throw httpError("Antigravity client disconnected", 499);
         }
         if (!await writeOrDrain(res, wire, { signal: abort.signal })) throw httpError("Antigravity client disconnected", 499);
+        if (hasReasoning) state.deliveredReasoning = true;
         if (hasContent) {
           state.deliveredChatContent = true;
           state.deliveredStreamOutput = true;

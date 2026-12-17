@@ -91,6 +91,10 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     retireImages,
     async configure({ initialModels } = {}) {
       try {
+        const { retirePredictionIntegration } = await import("./prediction-retirement.mjs");
+        retirePredictionIntegration();
+      } catch { /* Legacy cleanup is optional; never interrupt or clutter core startup. */ }
+      try {
         const result = ensureCodexConfig(port, { host, initialModels, ...(configLog ? { log: configLog } : {}) });
         codexSetup = { setup: result.coreSetup, checked_at: new Date().toISOString() };
       } catch (error) { codexSetup = { setup: "configuration_unavailable", checked_at: new Date().toISOString() };throw error; }

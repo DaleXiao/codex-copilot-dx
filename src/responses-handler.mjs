@@ -28,6 +28,8 @@ import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { adaptivePayloadTargetBytes } from "./responses-image-pressure.mjs";
 import { proxyCopilotResponses } from "./responses-proxy.mjs";
+import { requestApplication } from "./request-application.mjs";
+import { withCodexVisualizeRule } from "./responses-visualize.mjs";
 import { resolveReasoningIncludedScope } from "./reasoning-included.mjs";
 import { acquireResponseHistorySnapshot } from "./response-history.mjs";
 import {
@@ -685,9 +687,14 @@ export function createResponsesHandler(options) {
         });
       }
       provider.applyRequestPolicies(prepared.body);
+      const upstreamResponses = active.responsesFn;
+      const useVisualize = options.codexVisualize && routePlan.protocol === "openai-responses"
+        && !inlineCompacting && requestedModel !== CODEX_AUTO_REVIEW_MODEL
+        && currentRequestContext()?.purpose === "conversation" && requestApplication(req.headers) === "codex_app";
       const { primaryFn: responsesFn, chatFn: chatCompletionsFn } = wrapCompactionAndPrivacy(options, res, lifecycle, active, prepared, compactionContext, {
         compactKind: inlineCompacting ? "inline" : null, forceResponses, idleTimeoutMs: streamIdleTimeoutMs,
-        primaryFn: active.responsesFn, wrapChat: true,
+        primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body), requestOptions) : upstreamResponses,
+        wrapChat: true,
       });
       if (routePlan.protocol === "openai-responses") {
         const restorePlaintextHistory = async (context, { reserveHistory } = {}) => {

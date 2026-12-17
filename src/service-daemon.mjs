@@ -68,6 +68,7 @@ export function buildServiceEnvironment({ nodePath = process.execPath, env = pro
   const address = parseAdapterAddressOptions(env);
   if (String(env?.ADAPTER_HOST || "").trim()) vars.ADAPTER_HOST = address.adapterHost;
   if (String(env?.ADAPTER_PORT || "").trim()) vars.ADAPTER_PORT = String(address.adapterPort);
+  if (env?.CCDX_CODEX_VISUALIZE === "1") vars.CCDX_CODEX_VISUALIZE = "1";
   return vars;
 }
 

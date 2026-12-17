@@ -97,6 +97,7 @@ test("renderLaunchAgentPlist escapes XML, sets safe daemon options, and never pe
       PATH: "/custom/bin:/usr/bin",
       ADAPTER_HOST: "127.0.0.1",
       ADAPTER_PORT: "2030",
+      CCDX_CODEX_VISUALIZE: "1",
       GITHUB_TOKEN: "secret-github-token-never-write",
       OPENAI_API_KEY: "secret-openai-key-never-write",
       GH_TOKEN: "secret-gh-token-never-write",
@@ -106,6 +107,7 @@ test("renderLaunchAgentPlist escapes XML, sets safe daemon options, and never pe
   assert.match(xml, /<string>--no-browser<\/string>\s*<string>--daemon<\/string>/);
   assert.match(xml, /<key>CCDX_DAEMON<\/key>\s*<string>1<\/string>/);
   assert.match(xml, /<key>ADAPTER_PORT<\/key>\s*<string>2030<\/string>/);
+  assert.match(xml, /<key>CCDX_CODEX_VISUALIZE<\/key>\s*<string>1<\/string>/);
   assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
   assert.match(xml, /<key>SuccessfulExit<\/key>\s*<false\/>/);
   assert.match(xml, /<key>ThrottleInterval<\/key>\s*<integer>10<\/integer>/);

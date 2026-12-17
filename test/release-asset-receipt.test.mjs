@@ -65,7 +65,7 @@ test("release manifest couples privacy_component version, targets, and assets wi
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const version = manifest.version;
   assert.ok(manifest.privacy_component, "package-manifest.json must declare privacy_component metadata");
-  assert.equal(version, "1.7.3");
+  assert.equal(version, JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   assert.equal(manifest.privacy_component.release, "1.7.3");
   assert.equal(manifest.privacy_component.release, PRIVACY_COMPONENT_RELEASE);
   assert.equal(manifest.privacy_component.abi, 1);

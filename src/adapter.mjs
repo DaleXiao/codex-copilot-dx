@@ -492,6 +492,7 @@ export function createAdapterHandler(options = {}) {
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
+    codexVisualize: (options.env || process.env).CCDX_CODEX_VISUALIZE === "1",
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
     resolveProvider: (body, req) => options.providerRuntime?.resolveCodex?.(body, req),
     providerPreference: id => options.providerRuntime?.providerPreference?.(id),

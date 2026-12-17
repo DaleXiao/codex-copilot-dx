@@ -23,6 +23,42 @@ function responsesSse(...events) {
   });
 }
 
+test("Responses adds Visualize guidance only to eligible Codex Desktop developer messages", async () => {
+  const skill = { type: "input_text", text: "### Available skills\n- visualize: Create interactive visuals. (file: /skills/visualize/SKILL.md)" };
+  const developer = { type: "message", role: "developer", content: [skill] };
+  const user = { type: "message", role: "user", content: [{ type: "input_text", text: "Compare different guest counts." }] };
+  const desktop = { originator: "codex_desktop" };
+  const cases = [
+    { name: "eligible", expected: true },
+    { name: "disabled", enabled: false },
+    { name: "CLI", headers: { originator: "codex_cli_rs" } },
+    { name: "compaction", headers: { ...desktop, "x-ccdx-purpose": "compaction" } },
+    { name: "missing skill", input: [user] },
+    { name: "only user claims skill", input: [{ ...user, content: [skill] }] },
+    { name: "structured response", extra: { text: { format: { type: "json_object" } } } },
+    { name: "tools disabled", extra: { tool_choice: "none" } },
+  ];
+  for (const [index, item] of cases.entries()) {
+    let sent;
+    const body = { model: "gpt-6.2-sol", instructions: "Existing instructions.", input: item.input || [developer, user], ...item.extra };
+    const response = await invokeAdapter({
+      env: { ...process.env, CCDX_CODEX_VISUALIZE: item.enabled === false ? "0" : "1" },
+      getCachedModelEndpointsFn: () => ["/responses"],
+      responsesFn: async value => {
+        sent = structuredClone(value);
+        return Response.json({ id: `resp_visualize_fixture_${index}`, status: "completed", output: [] });
+      },
+    }, { headers: item.headers || desktop, body });
+    assert.equal(response.status, 200, item.name);
+    assert.equal(sent.instructions, body.instructions, item.name);
+    if (item.expected) {
+      assert.deepEqual(sent.input[1], user);
+      assert.deepEqual(sent.input[0].content.slice(0, -1), [skill]);
+      assert.match(sent.input[0].content.at(-1).text, /默认直接交付可操作的内联控件/);
+    } else assert.deepEqual(sent.input, body.input, item.name);
+  }
+});
+
 test("native Responses repairs parallel empty tool completions from late deltas or the final snapshot", async () => {
   const first = { id: "fc_first", call_id: "call_first", type: "function_call", name: "lookup", arguments: "" };
   const second = { id: "fc_second", call_id: "call_second", type: "function_call", name: "lookup", arguments: "" };

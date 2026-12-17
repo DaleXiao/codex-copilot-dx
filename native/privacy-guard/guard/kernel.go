@@ -6,15 +6,16 @@ import "math"
 // Registered in priority order by kernel_*.go; selectInt8Kernel picks the
 // highest-priority kernel whose kAlign divides the inner dimension k.
 type int8Kernel struct {
-	name   string
-	u8s8   bool // true: takes raw uint8 activations (no q-128 shift)
-	mr     int  // tile height in rows (1..4)
-	nr     int  // tile width in columns (4 or 8)
-	kAlign int  // required multiple of k
-	tileU8 func(a []uint8, b []int8, k int, out []int32)
-	dot4U8 func(a []uint8, b []int8, out *[4]int32)
-	tileS8 func(a []int8, b []int8, k int, out []int32)
-	dot4S8 func(a []int8, b []int8, out *[4]int32)
+	name    string
+	u8s8    bool // true: takes raw uint8 activations (no q-128 shift)
+	mr      int  // tile height in rows (1..4)
+	nr      int  // tile width in columns (4 or 8)
+	kAlign  int  // required multiple of k
+	tileU8  func(a []uint8, b []int8, k int, out []int32)
+	dot4U8  func(a []uint8, b []int8, out *[4]int32)
+	tileS8  func(a []int8, b []int8, k int, out []int32)
+	dot4S8  func(a []int8, b []int8, out *[4]int32)
+	blockU8 func(q []uint8, w []int8, k, n, rStart, rEnd, cStart, cEnd int, xsum, zp, wsum []int32, wscale, bias, out []float32, xs float32, xz, offsetBias int32)
 }
 
 var int8Kernels []int8Kernel
@@ -92,8 +93,8 @@ var (
 	mix2Fast       func(c *[2][32]float32, p0, p1, v []float32)
 	softmaxFast    func(p []float32)
 	geluSmoothFast func(x, bias, smooth []float32)
-	minMaxFast     func(x []float32) (lo, hi float32)
-	quantRowFast   func(x []float32, scale float32, zp int32, q []uint8, s []int8) int32
+	minMaxFast   func(x []float32) (lo, hi float32)
+	quantRowFast func(x []float32, scale float32, zp int32, q []uint8, s []int8) int32
 )
 
 // scores sets out[u] to Σ q[i]·kt[i*len(out)+u]: q against each key, with

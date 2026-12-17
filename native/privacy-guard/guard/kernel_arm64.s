@@ -16,6 +16,38 @@
 #define FMINNMV_S4(vd, vn)    WORD $(0x6eb0c800 | ((vn)<<5) | (vd))
 #define FMAXNMV_S4(vd, vn)    WORD $(0x6e30c800 | ((vn)<<5) | (vd))
 #define ADDV_S4(vd, vn)       WORD $(0x4eb1b800 | ((vn)<<5) | (vd))
+#define MUL_S4(vd, vn, vm)    WORD $(0x4ea09c00 | ((vm)<<16) | ((vn)<<5) | (vd))
+#define MLS_S4(vd, vn, vm)    WORD $(0x6ea09400 | ((vm)<<16) | ((vn)<<5) | (vd))
+#define SCVTF_S4(vd, vn)      WORD $(0x4e21d800 | ((vn)<<5) | (vd))
+
+#define LOAD_DEQUANT_META \
+	MOVD  32(R19), R9; \
+	ADD   R26, R9, R9; \
+	VLD1  (R9), [V24.S4]; \
+	MOVD  40(R19), R15; \
+	ADD   R26, R15, R15; \
+	VLD1  (R15), [V25.S4]; \
+	MOVD  48(R19), R17; \
+	ADD   R26, R17, R17; \
+	VLD1  (R17), [V26.S4]; \
+	MOVW  96(R19), R9; \
+	VDUP  R9, V28.S4; \
+	MOVW  100(R19), R15; \
+	VDUP  R15, V29.S4; \
+	FMOVS 104(R19), F30; \
+	VDUP  V30.S[0], V30.S4; \
+	MUL_S4(25, 25, 28); \
+	MUL_S4(23, 24, 29); \
+	VADD  V23.S4, V25.S4, V25.S4; \
+	VFMUL V30.S4, V26.S4, V26.S4; \
+	MOVD  56(R19), R16
+
+#define DEQUANT_ROW(vreg, vnum) \
+	VLD1R.P 4(R13), [V31.S4]; \
+	VADD    V25.S4, vreg.S4, vreg.S4; \
+	MLS_S4(vnum, 24, 31); \
+	SCVTF_S4(vnum, vnum); \
+	VFMUL   V26.S4, vreg.S4, vreg.S4
 
 // func dot4usdot(a *uint8, b *int8, k int, out *[4]int32)
 // out[j] = Σ uint8(a[i]) * int8(b[j*k+i]) for i < k, k > 0 a multiple of 16.
@@ -986,4 +1018,555 @@ qr_done:
 	ADDV_S4(25, 25)
 	FMOVS F25, R8
 	MOVW  R8, ret+40(FP)
+	RET
+
+// func matmulColsUsdot(p *matmulU8Params)
+// Fused column-strip USDOT matmul + exact IEEE-754 NEON dequant + optional bias.
+// Processes cols4 strips of 4 columns over rows (1..64) using 5x4, 4x4, 3x4, 2x4,
+// and 1x4 micro-tiles so short sequences read each weight column strip only once.
+TEXT ·matmulColsUsdot(SB), NOSPLIT, $0-8
+	MOVD p+0(FP), R19
+	MOVD 8(R19), R20          // bCol = &w[cStart*k]
+	MOVD 16(R19), R21         // outCol = &out[rStart*n + cStart]
+	MOVD 64(R19), R23         // k (multiple of 16, > 0)
+	MOVD 72(R19), R24
+	LSL  $2, R24, R24         // outStride = n * 4 bytes
+	MOVD 80(R19), R25         // rows (> 0)
+	MOVD 88(R19), R22         // cols4 (> 0)
+	MOVD $0, R26              // colOff byte offset into zp, wsum, wscale, bias
+
+mc_col_loop:
+	MOVD 0(R19), R11          // aCur = &q[rStart*k]
+	MOVD R21, R12             // outCur = outCol
+	MOVD 24(R19), R13         // xsumCur = &xsum[rStart]
+	MOVD R25, R14             // remRows = rows
+
+mc_row_loop:
+	CBZ  R14, mc_col_next
+	CMP  $5, R14
+	BEQ  mc_tile5
+	CMP  $4, R14
+	BGE  mc_tile4
+	CMP  $3, R14
+	BEQ  mc_tile3
+	CMP  $2, R14
+	BEQ  mc_tile2
+
+	// ---- 1x4 tile (remRows == 1) ----
+	MOVD R11, R0
+	MOVD R20, R4
+	ADD  R23, R4, R5
+	ADD  R23, R5, R6
+	ADD  R23, R6, R7
+	MOVD R23, R8
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+	CMP  $32, R8
+	BLT  mc1_tail16
+mc1_loop32:
+	VLD1.P 32(R0), [V8.B16, V9.B16]
+	VLD1.P 32(R4), [V10.B16, V11.B16]
+	VLD1.P 32(R5), [V12.B16, V13.B16]
+	VLD1.P 32(R6), [V14.B16, V15.B16]
+	VLD1.P 32(R7), [V16.B16, V17.B16]
+	USDOT(0, 8, 10)
+	USDOT(4, 9, 11)
+	USDOT(1, 8, 12)
+	USDOT(5, 9, 13)
+	USDOT(2, 8, 14)
+	USDOT(6, 9, 15)
+	USDOT(3, 8, 16)
+	USDOT(7, 9, 17)
+	SUB  $32, R8, R8
+	CMP  $32, R8
+	BGE  mc1_loop32
+mc1_tail16:
+	CBZ  R8, mc1_done
+	VLD1.P 16(R0), [V8.B16]
+	VLD1.P 16(R4), [V10.B16]
+	VLD1.P 16(R5), [V12.B16]
+	VLD1.P 16(R6), [V14.B16]
+	VLD1.P 16(R7), [V16.B16]
+	USDOT(0, 8, 10)
+	USDOT(1, 8, 12)
+	USDOT(2, 8, 14)
+	USDOT(3, 8, 16)
+mc1_done:
+	VADD  V4.S4, V0.S4, V0.S4
+	VADD  V5.S4, V1.S4, V1.S4
+	VADD  V6.S4, V2.S4, V2.S4
+	VADD  V7.S4, V3.S4, V3.S4
+	VADDP V1.S4, V0.S4, V0.S4
+	VADDP V3.S4, V2.S4, V2.S4
+	VADDP V2.S4, V0.S4, V0.S4
+
+	LOAD_DEQUANT_META
+	DEQUANT_ROW(V0, 0)
+	CBZ   R16, mc1_store
+	ADD   R26, R16, R16
+	VLD1  (R16), [V27.S4]
+	VFADD V27.S4, V0.S4, V0.S4
+mc1_store:
+	VST1  [V0.S4], (R12)
+	B     mc_col_next
+
+	// ---- 2x4 tile (remRows == 2) ----
+mc_tile2:
+	MOVD R11, R0
+	ADD  R23, R0, R1
+	MOVD R20, R4
+	ADD  R23, R4, R5
+	ADD  R23, R5, R6
+	ADD  R23, R6, R7
+	MOVD R23, R8
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+	CMP  $32, R8
+	BLT  mc2_tail16
+mc2_loop32:
+	VLD1.P 32(R0), [V16.B16, V17.B16]
+	VLD1.P 32(R1), [V18.B16, V19.B16]
+	VLD1.P 32(R4), [V24.B16, V25.B16]
+	VLD1.P 32(R5), [V26.B16, V27.B16]
+	VLD1.P 32(R6), [V28.B16, V29.B16]
+	VLD1.P 32(R7), [V30.B16, V31.B16]
+	USDOT(0, 16, 24)
+	USDOT(1, 16, 26)
+	USDOT(2, 16, 28)
+	USDOT(3, 16, 30)
+	USDOT(4, 18, 24)
+	USDOT(5, 18, 26)
+	USDOT(6, 18, 28)
+	USDOT(7, 18, 30)
+	USDOT(0, 17, 25)
+	USDOT(1, 17, 27)
+	USDOT(2, 17, 29)
+	USDOT(3, 17, 31)
+	USDOT(4, 19, 25)
+	USDOT(5, 19, 27)
+	USDOT(6, 19, 29)
+	USDOT(7, 19, 31)
+	SUB  $32, R8, R8
+	CMP  $32, R8
+	BGE  mc2_loop32
+mc2_tail16:
+	CBZ  R8, mc2_done
+	VLD1.P 16(R0), [V16.B16]
+	VLD1.P 16(R1), [V17.B16]
+	VLD1.P 16(R4), [V20.B16]
+	VLD1.P 16(R5), [V21.B16]
+	VLD1.P 16(R6), [V22.B16]
+	VLD1.P 16(R7), [V23.B16]
+	USDOT(0, 16, 20)
+	USDOT(1, 16, 21)
+	USDOT(2, 16, 22)
+	USDOT(3, 16, 23)
+	USDOT(4, 17, 20)
+	USDOT(5, 17, 21)
+	USDOT(6, 17, 22)
+	USDOT(7, 17, 23)
+mc2_done:
+	VADDP V1.S4, V0.S4, V0.S4
+	VADDP V3.S4, V2.S4, V2.S4
+	VADDP V2.S4, V0.S4, V0.S4
+	VADDP V5.S4, V4.S4, V4.S4
+	VADDP V7.S4, V6.S4, V6.S4
+	VADDP V6.S4, V4.S4, V4.S4
+
+	LOAD_DEQUANT_META
+	DEQUANT_ROW(V0, 0)
+	DEQUANT_ROW(V4, 4)
+	CBZ   R16, mc2_store
+	ADD   R26, R16, R16
+	VLD1  (R16), [V27.S4]
+	VFADD V27.S4, V0.S4, V0.S4
+	VFADD V27.S4, V4.S4, V4.S4
+mc2_store:
+	VST1  [V0.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V4.S4], (R12)
+	B     mc_col_next
+
+	// ---- 3x4 tile (remRows == 3) ----
+mc_tile3:
+	MOVD R11, R0
+	ADD  R23, R0, R1
+	ADD  R23, R1, R2
+	MOVD R20, R4
+	ADD  R23, R4, R5
+	ADD  R23, R5, R6
+	ADD  R23, R6, R7
+	MOVD R23, R8
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+
+	CMP  $32, R8
+	BLT  mc3_tail16
+mc3_loop32:
+	VLD1.P 32(R0), [V16.B16, V17.B16]
+	VLD1.P 32(R1), [V18.B16, V19.B16]
+	VLD1.P 32(R2), [V20.B16, V21.B16]
+	VLD1.P 32(R4), [V24.B16, V25.B16]
+	VLD1.P 32(R5), [V26.B16, V27.B16]
+	VLD1.P 32(R6), [V28.B16, V29.B16]
+	VLD1.P 32(R7), [V30.B16, V31.B16]
+	USDOT(0, 16, 24)
+	USDOT(1, 16, 26)
+	USDOT(2, 16, 28)
+	USDOT(3, 16, 30)
+	USDOT(4, 18, 24)
+	USDOT(5, 18, 26)
+	USDOT(6, 18, 28)
+	USDOT(7, 18, 30)
+	USDOT(8, 20, 24)
+	USDOT(9, 20, 26)
+	USDOT(10, 20, 28)
+	USDOT(11, 20, 30)
+	USDOT(0, 17, 25)
+	USDOT(1, 17, 27)
+	USDOT(2, 17, 29)
+	USDOT(3, 17, 31)
+	USDOT(4, 19, 25)
+	USDOT(5, 19, 27)
+	USDOT(6, 19, 29)
+	USDOT(7, 19, 31)
+	USDOT(8, 21, 25)
+	USDOT(9, 21, 27)
+	USDOT(10, 21, 29)
+	USDOT(11, 21, 31)
+	SUB  $32, R8, R8
+	CMP  $32, R8
+	BGE  mc3_loop32
+mc3_tail16:
+	CBZ  R8, mc3_done
+	VLD1.P 16(R0), [V16.B16]
+	VLD1.P 16(R1), [V17.B16]
+	VLD1.P 16(R2), [V18.B16]
+	VLD1.P 16(R4), [V20.B16]
+	VLD1.P 16(R5), [V21.B16]
+	VLD1.P 16(R6), [V22.B16]
+	VLD1.P 16(R7), [V23.B16]
+	USDOT(0, 16, 20)
+	USDOT(1, 16, 21)
+	USDOT(2, 16, 22)
+	USDOT(3, 16, 23)
+	USDOT(4, 17, 20)
+	USDOT(5, 17, 21)
+	USDOT(6, 17, 22)
+	USDOT(7, 17, 23)
+	USDOT(8, 18, 20)
+	USDOT(9, 18, 21)
+	USDOT(10, 18, 22)
+	USDOT(11, 18, 23)
+mc3_done:
+	VADDP V1.S4, V0.S4, V0.S4
+	VADDP V3.S4, V2.S4, V2.S4
+	VADDP V2.S4, V0.S4, V0.S4
+	VADDP V5.S4, V4.S4, V4.S4
+	VADDP V7.S4, V6.S4, V6.S4
+	VADDP V6.S4, V4.S4, V4.S4
+	VADDP V9.S4, V8.S4, V8.S4
+	VADDP V11.S4, V10.S4, V10.S4
+	VADDP V10.S4, V8.S4, V8.S4
+
+	LOAD_DEQUANT_META
+	DEQUANT_ROW(V0, 0)
+	DEQUANT_ROW(V4, 4)
+	DEQUANT_ROW(V8, 8)
+	CBZ   R16, mc3_store
+	ADD   R26, R16, R16
+	VLD1  (R16), [V27.S4]
+	VFADD V27.S4, V0.S4, V0.S4
+	VFADD V27.S4, V4.S4, V4.S4
+	VFADD V27.S4, V8.S4, V8.S4
+mc3_store:
+	VST1  [V0.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V4.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V8.S4], (R12)
+	B     mc_col_next
+
+	// ---- 4x4 tile (remRows >= 4, != 5) ----
+mc_tile4:
+	MOVD R11, R0
+	ADD  R23, R0, R1
+	ADD  R23, R1, R2
+	ADD  R23, R2, R3
+	MOVD R20, R4
+	ADD  R23, R4, R5
+	ADD  R23, R5, R6
+	ADD  R23, R6, R7
+	MOVD R23, R8
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+	CMP  $32, R8
+	BLT  mc4_tail16
+mc4_loop32:
+	VLD1.P 32(R0), [V16.B16, V17.B16]
+	VLD1.P 32(R1), [V18.B16, V19.B16]
+	VLD1.P 32(R2), [V20.B16, V21.B16]
+	VLD1.P 32(R3), [V22.B16, V23.B16]
+	VLD1.P 32(R4), [V24.B16, V25.B16]
+	VLD1.P 32(R5), [V26.B16, V27.B16]
+	VLD1.P 32(R6), [V28.B16, V29.B16]
+	VLD1.P 32(R7), [V30.B16, V31.B16]
+	USDOT(0, 16, 24)
+	USDOT(1, 16, 26)
+	USDOT(2, 16, 28)
+	USDOT(3, 16, 30)
+	USDOT(4, 18, 24)
+	USDOT(5, 18, 26)
+	USDOT(6, 18, 28)
+	USDOT(7, 18, 30)
+	USDOT(8, 20, 24)
+	USDOT(9, 20, 26)
+	USDOT(10, 20, 28)
+	USDOT(11, 20, 30)
+	USDOT(12, 22, 24)
+	USDOT(13, 22, 26)
+	USDOT(14, 22, 28)
+	USDOT(15, 22, 30)
+	USDOT(0, 17, 25)
+	USDOT(1, 17, 27)
+	USDOT(2, 17, 29)
+	USDOT(3, 17, 31)
+	USDOT(4, 19, 25)
+	USDOT(5, 19, 27)
+	USDOT(6, 19, 29)
+	USDOT(7, 19, 31)
+	USDOT(8, 21, 25)
+	USDOT(9, 21, 27)
+	USDOT(10, 21, 29)
+	USDOT(11, 21, 31)
+	USDOT(12, 23, 25)
+	USDOT(13, 23, 27)
+	USDOT(14, 23, 29)
+	USDOT(15, 23, 31)
+	SUB  $32, R8, R8
+	CMP  $32, R8
+	BGE  mc4_loop32
+mc4_tail16:
+	CBZ  R8, mc4_done
+	VLD1.P 16(R0), [V16.B16]
+	VLD1.P 16(R1), [V17.B16]
+	VLD1.P 16(R2), [V18.B16]
+	VLD1.P 16(R3), [V19.B16]
+	VLD1.P 16(R4), [V20.B16]
+	VLD1.P 16(R5), [V21.B16]
+	VLD1.P 16(R6), [V22.B16]
+	VLD1.P 16(R7), [V23.B16]
+	USDOT(0, 16, 20)
+	USDOT(1, 16, 21)
+	USDOT(2, 16, 22)
+	USDOT(3, 16, 23)
+	USDOT(4, 17, 20)
+	USDOT(5, 17, 21)
+	USDOT(6, 17, 22)
+	USDOT(7, 17, 23)
+	USDOT(8, 18, 20)
+	USDOT(9, 18, 21)
+	USDOT(10, 18, 22)
+	USDOT(11, 18, 23)
+	USDOT(12, 19, 20)
+	USDOT(13, 19, 21)
+	USDOT(14, 19, 22)
+	USDOT(15, 19, 23)
+mc4_done:
+	VADDP V1.S4, V0.S4, V0.S4
+	VADDP V3.S4, V2.S4, V2.S4
+	VADDP V2.S4, V0.S4, V0.S4
+	VADDP V5.S4, V4.S4, V4.S4
+	VADDP V7.S4, V6.S4, V6.S4
+	VADDP V6.S4, V4.S4, V4.S4
+	VADDP V9.S4, V8.S4, V8.S4
+	VADDP V11.S4, V10.S4, V10.S4
+	VADDP V10.S4, V8.S4, V8.S4
+	VADDP V13.S4, V12.S4, V12.S4
+	VADDP V15.S4, V14.S4, V14.S4
+	VADDP V14.S4, V12.S4, V12.S4
+
+	LOAD_DEQUANT_META
+	DEQUANT_ROW(V0, 0)
+	DEQUANT_ROW(V4, 4)
+	DEQUANT_ROW(V8, 8)
+	DEQUANT_ROW(V12, 12)
+	CBZ   R16, mc4_store
+	ADD   R26, R16, R16
+	VLD1  (R16), [V27.S4]
+	VFADD V27.S4, V0.S4, V0.S4
+	VFADD V27.S4, V4.S4, V4.S4
+	VFADD V27.S4, V8.S4, V8.S4
+	VFADD V27.S4, V12.S4, V12.S4
+mc4_store:
+	VST1  [V0.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V4.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V8.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V12.S4], (R12)
+	ADD   R24, R12, R12
+	MOVD  R3, R11             // R3 now points to aCur + 4*k
+	SUB   $4, R14, R14
+	B     mc_row_loop
+
+	// ---- 5x4 tile (remRows == 5) ----
+mc_tile5:
+	MOVD R11, R0
+	ADD  R23, R0, R1
+	ADD  R23, R1, R2
+	ADD  R23, R2, R3
+	ADD  R23, R3, R10
+	MOVD R20, R4
+	ADD  R23, R4, R5
+	ADD  R23, R5, R6
+	ADD  R23, R6, R7
+	MOVD R23, R8
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+
+mc5_loop16:
+	VLD1.P 16(R4), [V20.B16]
+	VLD1.P 16(R5), [V21.B16]
+	VLD1.P 16(R6), [V22.B16]
+	VLD1.P 16(R7), [V23.B16]
+	VLD1.P 16(R0), [V24.B16]
+	VLD1.P 16(R1), [V25.B16]
+	VLD1.P 16(R2), [V26.B16]
+	VLD1.P 16(R3), [V27.B16]
+	VLD1.P 16(R10), [V28.B16]
+	USDOT(0, 24, 20)
+	USDOT(1, 24, 21)
+	USDOT(2, 24, 22)
+	USDOT(3, 24, 23)
+	USDOT(4, 25, 20)
+	USDOT(5, 25, 21)
+	USDOT(6, 25, 22)
+	USDOT(7, 25, 23)
+	USDOT(8, 26, 20)
+	USDOT(9, 26, 21)
+	USDOT(10, 26, 22)
+	USDOT(11, 26, 23)
+	USDOT(12, 27, 20)
+	USDOT(13, 27, 21)
+	USDOT(14, 27, 22)
+	USDOT(15, 27, 23)
+	USDOT(16, 28, 20)
+	USDOT(17, 28, 21)
+	USDOT(18, 28, 22)
+	USDOT(19, 28, 23)
+	SUB  $16, R8, R8
+	CBNZ R8, mc5_loop16
+
+	VADDP V1.S4, V0.S4, V0.S4
+	VADDP V3.S4, V2.S4, V2.S4
+	VADDP V2.S4, V0.S4, V0.S4
+	VADDP V5.S4, V4.S4, V4.S4
+	VADDP V7.S4, V6.S4, V6.S4
+	VADDP V6.S4, V4.S4, V4.S4
+	VADDP V9.S4, V8.S4, V8.S4
+	VADDP V11.S4, V10.S4, V10.S4
+	VADDP V10.S4, V8.S4, V8.S4
+	VADDP V13.S4, V12.S4, V12.S4
+	VADDP V15.S4, V14.S4, V14.S4
+	VADDP V14.S4, V12.S4, V12.S4
+	VADDP V17.S4, V16.S4, V16.S4
+	VADDP V19.S4, V18.S4, V18.S4
+	VADDP V18.S4, V16.S4, V16.S4
+
+	LOAD_DEQUANT_META
+	DEQUANT_ROW(V0, 0)
+	DEQUANT_ROW(V4, 4)
+	DEQUANT_ROW(V8, 8)
+	DEQUANT_ROW(V12, 12)
+	DEQUANT_ROW(V16, 16)
+	CBZ   R16, mc5_store
+	ADD   R26, R16, R16
+	VLD1  (R16), [V27.S4]
+	VFADD V27.S4, V0.S4, V0.S4
+	VFADD V27.S4, V4.S4, V4.S4
+	VFADD V27.S4, V8.S4, V8.S4
+	VFADD V27.S4, V12.S4, V12.S4
+	VFADD V27.S4, V16.S4, V16.S4
+mc5_store:
+	VST1  [V0.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V4.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V8.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V12.S4], (R12)
+	ADD   R24, R12, R12
+	VST1  [V16.S4], (R12)
+
+mc_col_next:
+	LSL  $2, R23, R9
+	ADD  R9, R20, R20
+	ADD  $16, R21, R21
+	ADD  $16, R26, R26
+	SUB  $1, R22, R22
+	CBNZ R22, mc_col_loop
 	RET

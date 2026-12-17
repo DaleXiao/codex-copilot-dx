@@ -6,6 +6,28 @@ import (
 	"golang.org/x/sys/cpu"
 )
 
+// matmulU8Params matches the field offsets read by matmulColsUsdot in kernel_arm64.s.
+type matmulU8Params struct {
+	a          *uint8   // offset 0
+	b          *int8    // offset 8
+	out        *float32 // offset 16
+	xsum       *int32   // offset 24
+	zp         *int32   // offset 32
+	wsum       *int32   // offset 40
+	wscale     *float32 // offset 48
+	bias       *float32 // offset 56 (nil if no bias)
+	k          int      // offset 64 (multiple of 16)
+	n          int      // offset 72 (output row stride)
+	rows       int      // offset 80 (rEnd - rStart)
+	cols4      int      // offset 88 ((cEnd - cStart) / 4)
+	offsetBias int32    // offset 96
+	kxz        int32    // offset 100
+	xs         float32  // offset 104
+}
+
+//go:noescape
+func matmulColsUsdot(p *matmulU8Params)
+
 //go:noescape
 func gemm4x4usdot(a *uint8, b *int8, k int, out *[16]int32)
 
@@ -65,6 +87,43 @@ func init() {
 			dot4U8: func(a []uint8, b []int8, out *[4]int32) {
 				_ = b[4*len(a)-1]
 				dot4usdot(&a[0], &b[0], len(a), out)
+			},
+			blockU8: func(q []uint8, w []int8, k, n, rStart, rEnd, cStart, cEnd int, xsum, zp, wsum []int32, wscale, bias, out []float32, xs float32, xz, offsetBias int32) {
+				rows := rEnd - rStart
+				cols4 := (cEnd - cStart) / 4
+				if rows <= 0 || cols4 <= 0 || k <= 0 {
+					return
+				}
+				_ = q[rEnd*k-1]
+				_ = w[cEnd*k-1]
+				_ = xsum[rEnd-1]
+				_ = zp[cEnd-1]
+				_ = wsum[cEnd-1]
+				_ = wscale[cEnd-1]
+				_ = out[(rEnd-1)*n+cEnd-1]
+				var biasPtr *float32
+				if len(bias) > 0 {
+					_ = bias[cEnd-1]
+					biasPtr = &bias[cStart]
+				}
+				params := matmulU8Params{
+					a:          &q[rStart*k],
+					b:          &w[cStart*k],
+					out:        &out[rStart*n+cStart],
+					xsum:       &xsum[rStart],
+					zp:         &zp[cStart],
+					wsum:       &wsum[cStart],
+					wscale:     &wscale[cStart],
+					bias:       biasPtr,
+					k:          k,
+					n:          n,
+					rows:       rows,
+					cols4:      cols4,
+					offsetBias: offsetBias,
+					kxz:        int32(k) * xz,
+					xs:         xs,
+				}
+				matmulColsUsdot(&params)
 			},
 		})
 	}

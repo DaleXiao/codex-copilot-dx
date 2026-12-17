@@ -294,10 +294,10 @@ func quant(x []float32) (q []uint8, scale float32, zp int32) {
 // uint8 sum into xsum, and when needS is true also stores q-128 into s (int8).
 // Arithmetic is identical to quant(x).
 func quantInto(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool) (scale float32, zp int32) {
-	return quantIntoWork(x, rows, k, procs, q, s, xsum, needS, nil)
+	return quantIntoWork(x, rows, k, procs, q, s, xsum, needS)
 }
 
-func quantIntoWork(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool, ws *inferWorkspace) (scale float32, zp int32) {
+func quantIntoWork(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool) (scale float32, zp int32) {
 	lo, hi := float32(0), float32(0)
 	if procs > 1 && len(x) >= 32768 {
 		parts := min(procs, rows)
@@ -364,7 +364,7 @@ func quantIntoWork(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []
 	if procs > 1 && len(x) >= 16384 {
 		qProcs = procs
 	}
-	ws.parallel(qProcs, rows, func(r0, r1 int) {
+	parallel(qProcs, rows, func(r0, r1 int) {
 		for r := r0; r < r1; r++ {
 			off := r * k
 			xr := x[off : off+k]
@@ -435,7 +435,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 	}
 	needS := kern != nil && !kern.u8s8
 	q, s, xsum := ws.quantBufs(rows, m.k, needS)
-	xs, xz := quantIntoWork(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS, ws)
+	xs, xz := quantIntoWork(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS)
 
 	k := m.k
 	n := m.n
@@ -448,15 +448,20 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 		offsetBias = -xz
 	}
 
-	// Avoid goroutine fan-out overhead on very small matmuls (e.g. short cls).
+	// Avoid goroutine fan-out overhead on short sequences where a single core
+	// finishes faster and with lower variance than multi-goroutine barriers.
 	groups := (n + 3) / 4
 	procs := t
-	if procs > 1 && rows*n*k < 256*1024 {
+	minParallelOps := 256 * 1024
+	if kern != nil && kern.blockU8 != nil {
+		minParallelOps = 5 * 1024 * 1024
+	}
+	if procs > 1 && rows*n*k < minParallelOps {
 		procs = 1
 	}
 
 	const rowBlock = 64
-	ws.parallel(procs, groups, func(g0, g1 int) {
+	parallel(procs, groups, func(g0, g1 int) {
 		cStart := g0 * 4
 		cEnd := min(n, g1*4)
 		var acc16 [16]int32
@@ -468,7 +473,15 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 
 		for rBlock := 0; rBlock < rows; rBlock += rowBlock {
 			rBlockEnd := min(rows, rBlock+rowBlock)
-			for c0 := cStart; c0 < cEnd; {
+			c0 := cStart
+			if kern != nil && kern.blockU8 != nil {
+				c4End := cStart + ((cEnd - cStart) &^ 3)
+				if c4End > cStart {
+					kern.blockU8(q, w, k, n, rBlock, rBlockEnd, cStart, c4End, xsum, m.zp, m.sum, m.scale, bias, out, xs, xz, offsetBias)
+					c0 = c4End
+				}
+			}
+			for ; c0 < cEnd; {
 				// 4-column micro-tile or dot4 strip.
 				if c0+4 <= cEnd {
 					for j := 0; j < 4; j++ {
@@ -661,14 +674,6 @@ func (nt *net) embedInto(ids []int, x []float32) []float32 {
 func (nt *net) encode(x []float32, n, procs int) []float32 {
 	ws := acquireWorkspace()
 	defer releaseWorkspace(ws)
-	if procs > 1 {
-		team := startEncodeTeam(procs)
-		ws.team = team
-		defer func() {
-			ws.team = nil
-			team.close()
-		}()
-	}
 
 	qkvBuffer := ws.f32(0, &ws.qkv, n*3*hidden)
 	contextBuffer := ws.f32(1, &ws.ctx, n*hidden)
@@ -685,16 +690,16 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 		qkv := l.qkv.matmulWork(x, n, procs, qkvBuffer, l.qkvBias, ws)
 		ctx := attentionWork(qkv, n, procs, contextBuffer, ws)
 		a := l.attnOut.matmulWork(ctx, n, procs, attentionBuffer, nil, ws)
-		skipNorm(a, x, n, procs, l.attnBias, l.ln1w, l.ln1b, ws)
+		skipNorm(a, x, n, procs, l.attnBias, l.ln1w, l.ln1b)
 		x = a
 		h := l.up.matmulWork(x, n, procs, hiddenBuffer, nil, ws)
-		ws.parallel(geluProcs, n, func(t0, t1 int) {
+		parallel(geluProcs, n, func(t0, t1 int) {
 			for t := t0; t < t1; t++ {
 				geluSmoothRow(h[t*inter:t*inter+inter], l.upBias, l.smooth)
 			}
 		})
 		o := l.down.matmulWork(h, n, procs, outputBuffer, nil, ws)
-		skipNorm(o, x, n, procs, l.downBias, l.ln2w, l.ln2b, ws)
+		skipNorm(o, x, n, procs, l.downBias, l.ln2w, l.ln2b)
 		x = o
 	}
 	out := make([]float32, n*nt.labels)
@@ -702,12 +707,12 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 }
 
 // skipNorm is SkipLayerNormalization: out = norm(out + skip + bias).
-func skipNorm(out, skip []float32, rows, procs int, bias, w, b []float32, ws *inferWorkspace) {
+func skipNorm(out, skip []float32, rows, procs int, bias, w, b []float32) {
 	normProcs := procs
 	if rows < 32 {
 		normProcs = 1
 	}
-	ws.parallel(normProcs, rows, func(r0, r1 int) {
+	parallel(normProcs, rows, func(r0, r1 int) {
 		for r := r0; r < r1; r++ {
 			o := out[r*hidden : r*hidden+hidden]
 			s := skip[r*hidden : r*hidden+hidden]
@@ -756,7 +761,7 @@ func attentionWork(qkv []float32, n, procs int, ctx []float32, ws *inferWorkspac
 	if n < 32 {
 		transProcs = 1
 	}
-	ws.parallel(transProcs, heads, func(h0, h1 int) {
+	parallel(transProcs, heads, func(h0, h1 int) {
 		for h := h0; h < h1; h++ {
 			qHead := q[h*n*d : (h+1)*n*d]
 			vHead := v[h*n*d : (h+1)*n*d]
@@ -783,7 +788,7 @@ func attentionWork(qkv []float32, n, procs int, ctx []float32, ws *inferWorkspac
 	if heads*n < 128 {
 		attnProcs = 1
 	}
-	ws.parallel(attnProcs, heads*n, func(a, b int) {
+	parallel(attnProcs, heads*n, func(a, b int) {
 		var pBuf [4 * maxPos]float32
 		var p4 []float32
 		if 4*np <= len(pBuf) {

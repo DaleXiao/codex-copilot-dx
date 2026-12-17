@@ -76,3 +76,20 @@ func TestReadONNXExternalDataMappingAndRelease(t *testing.T) {
 		t.Fatal("expected error for missing external data file")
 	}
 }
+
+func TestPrefaultReadOnly(t *testing.T) {
+	if got := prefaultReadOnly(nil); got != 0 {
+		t.Fatalf("prefaultReadOnly(nil) = %d, want 0", got)
+	}
+	if got := prefaultReadOnly([]byte{0x5a}); got != 0x5a {
+		t.Fatalf("prefaultReadOnly([0x5a]) = %#x, want 0x5a", got)
+	}
+	for _, size := range []int{65536, 65537} {
+		buf := make([]byte, size)
+		buf[0] = 0x5a
+		buf[len(buf)-1] = 0x3c
+		if got := prefaultReadOnly(buf); got != (0x5a ^ 0x3c) {
+			t.Fatalf("prefaultReadOnly(len=%d) = %#x, want %#x", size, got, 0x5a^0x3c)
+		}
+	}
+}

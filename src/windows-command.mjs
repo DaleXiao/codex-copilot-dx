@@ -89,8 +89,24 @@ export function inspectWindowsCommand({ platform = process.platform,
 }
 
 export function windowsPowerShellEnvironment(env = process.env) {
-  // PowerShell 7 can export a Core-only PSModulePath. Prefer the bundled
-  // Windows PowerShell modules for this child, retaining user module paths.
-  const modules = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules");
-  return { ...env, PSModulePath: [modules, env.PSModulePath].filter(Boolean).join(";") };
+  // PowerShell 7 can export a Core-only PSModulePath (often under PSMODULEPATH).
+  // Normalize casing on plain env objects so Windows PowerShell does not receive
+  // duplicate PSModulePath entries that break cmdlet autoloading.
+  const next = {};
+  const existingPaths = [];
+  let systemRoot = "";
+  let windir = "";
+  for (const [key, value] of Object.entries(env)) {
+    const lower = key.toLowerCase();
+    if (lower === "psmodulepath") {
+      if (value) existingPaths.push(value);
+      continue;
+    }
+    if (lower === "systemroot" && !systemRoot && value) systemRoot = value;
+    if (lower === "windir" && !windir && value) windir = value;
+    next[key] = value;
+  }
+  const modules = path.win32.join(systemRoot || windir || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules");
+  next.PSModulePath = [modules, ...existingPaths].join(";");
+  return next;
 }

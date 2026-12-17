@@ -28,6 +28,22 @@ test("Windows PowerShell children prefer bundled modules without changing the ca
   assert.equal(child.CODEX_HOME, "existing");assert.equal(env.PSModulePath.startsWith("C:\\Program Files"), true);
 });
 
+test("Windows PowerShell environment normalizes PSModulePath and SystemRoot casing without duplicate keys", () => {
+  const upperEnv = Object.freeze({
+    SYSTEMROOT: "D:\\Windows",
+    PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom",
+    CODEX_HOME: "existing",
+  });
+  const upperChild = windowsPowerShellEnvironment(upperEnv);
+  assert.equal(upperChild.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + upperEnv.PSMODULEPATH);
+  assert.deepEqual(Object.keys(upperChild).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+  assert.equal(upperChild.CODEX_HOME, "existing");
+
+  const lowerChild = windowsPowerShellEnvironment(Object.freeze({ psmodulepath: "C:\\user\\Modules" }));
+  assert.equal(lowerChild.PSModulePath, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;C:\\user\\Modules");
+  assert.deepEqual(Object.keys(lowerChild).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+});
+
 test("Windows discovery uses registered Store metadata, not guessed executables or a shell", t => {
   t.mock.method(fs, "existsSync", file => file === archive);
   let call;

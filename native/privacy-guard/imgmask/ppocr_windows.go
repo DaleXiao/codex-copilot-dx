@@ -1,16 +1,20 @@
+//go:build windows
+
 package imgmask
 
 import (
-	"errors"
 	"fmt"
 	"image"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"ccdx.local/privacy/ppocr"
 )
+
+const ppSupported = true
 
 const (
 	ppDetFile = "det.onnx"
@@ -27,9 +31,6 @@ var pp struct {
 	idle *time.Timer
 }
 
-// ErrOCRModelMissing indicates the optional PP-OCRv6 files are not installed.
-var ErrOCRModelMissing = errors.New("optional PP-OCR model is not installed")
-
 func ppFilesExist(dir string) bool {
 	if dir == "" {
 		return false
@@ -42,6 +43,8 @@ func ppFilesExist(dir string) bool {
 	}
 	return true
 }
+
+func ppEngineFor(dir string) Engine { return ppEngine{dir: dir} }
 
 type ppEngine struct {
 	dir string
@@ -102,6 +105,7 @@ func ppLoad(dir string) (*ppocr.Reader, error) {
 
 func ppUnload() {
 	pp.mu.Lock()
+	wasLoaded := pp.r != nil
 	pp.r = nil
 	pp.dir = ""
 	if pp.idle != nil {
@@ -109,6 +113,9 @@ func ppUnload() {
 		pp.idle = nil
 	}
 	pp.mu.Unlock()
+	if wasLoaded {
+		debug.FreeOSMemory()
+	}
 }
 
 func ppLoaded() bool {

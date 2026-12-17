@@ -9,6 +9,8 @@ import (
 	"image/draw"
 	"image/gif"
 	"image/png"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -157,5 +159,49 @@ func TestPlatformOCRSmoke(t *testing.T) {
 	text, _ := textOf(lines)
 	if !strings.Contains(strings.ToUpper(text), "987654") {
 		t.Logf("platform OCR %s read %q (bitmap font smoke test completed without crash)", e.Name(), text)
+	}
+}
+
+func TestPlatformOCREngineSelection(t *testing.T) {
+	wantPP := runtime.GOOS == "windows"
+	if ppSupported != wantPP {
+		t.Fatalf("ppSupported = %v on %s, want %v", ppSupported, runtime.GOOS, wantPP)
+	}
+	if got := slices.Contains(Engines(), "ppocr"); got != wantPP {
+		t.Fatalf("Engines() = %v, contains ppocr = %v, want %v", Engines(), got, wantPP)
+	}
+
+	defer func() {
+		systemHook = nil
+	}()
+	fe := &fakeEngine{name: "fake-system"}
+	systemHook = func() Engine { return fe }
+
+	if wantPP {
+		if _, err := resolveEngine("ppocr", ""); err == nil {
+			t.Fatal("expected ocr_model_missing when ppocr dir is empty on Windows")
+		} else {
+			var ue *UnreadError
+			if !errors.As(err, &ue) || ue.Reason != "ocr_model_missing" || !errors.Is(err, ErrOCRModelMissing) {
+				t.Fatalf("unexpected Windows ppocr error: %v", err)
+			}
+		}
+	} else {
+		e, err := resolveEngine("ppocr", "")
+		if err != nil {
+			t.Fatalf("expected legacy ppocr mode to fall back to system engine on %s, got err: %v", runtime.GOOS, err)
+		}
+		if e.Name() != "fake-system" {
+			t.Fatalf("fallback engine = %q, want fake-system", e.Name())
+		}
+	}
+
+	if _, err := resolveEngine("bogus", ""); err == nil {
+		t.Fatal("expected invalid_engine error for unknown mode")
+	} else {
+		var ue *UnreadError
+		if !errors.As(err, &ue) || ue.Reason != "invalid_engine" {
+			t.Fatalf("unexpected unknown engine error: %v", err)
+		}
 	}
 }

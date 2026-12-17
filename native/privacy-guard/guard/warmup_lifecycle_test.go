@@ -75,7 +75,7 @@ func TestCompactBucketHelpersRespectCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	m := &Model{dir: t.TempDir()}
-	m.compileCompactBucketsContext(ctx, []int{0, 1})
+	m.compileCompactBucketsContext(ctx, []int{0})
 	for i := range coremlCompactSpecs {
 		if m.mlBuckets[i].Load() != nil {
 			t.Fatalf("bucket %d unexpectedly populated under cancelled context", i)
@@ -88,8 +88,7 @@ func TestModelCloseReleasesCoreMLBucketsAndIsIdempotent(t *testing.T) {
 		dir: t.TempDir(),
 		ml:  &coreml.Model{Device: "Neural Engine"},
 	}
-	m.mlBuckets[0].Store(&coreml.Model{SeqLen: 64, Device: "Neural Engine"})
-	m.mlBuckets[1].Store(&coreml.Model{SeqLen: 128, Device: "Neural Engine"})
+	m.mlBuckets[0].Store(&coreml.Model{SeqLen: 128, Device: "Neural Engine"})
 	m.Close()
 	for i := range m.mlBuckets {
 		if m.mlBuckets[i].Load() != nil {
@@ -102,14 +101,13 @@ func TestModelCloseReleasesCoreMLBucketsAndIsIdempotent(t *testing.T) {
 
 func TestCloseContextHonorsDeadlineWhenCoreMLCloseBlocks(t *testing.T) {
 	primary := &coreml.Model{SeqLen: 512, Device: "Neural Engine"}
-	bucket0 := &coreml.Model{SeqLen: 64, Device: "Neural Engine"}
-	bucket1 := &coreml.Model{SeqLen: 128, Device: "Neural Engine"}
+	bucket0 := &coreml.Model{SeqLen: 128, Device: "Neural Engine"}
 
 	primaryEntered := make(chan struct{})
 	releasePrimary := make(chan struct{})
 	var primaryAttempts atomic.Int32
 	var bucketsClosed sync.WaitGroup
-	bucketsClosed.Add(2)
+	bucketsClosed.Add(1)
 
 	m := &Model{
 		dir: t.TempDir(),
@@ -126,7 +124,6 @@ func TestCloseContextHonorsDeadlineWhenCoreMLCloseBlocks(t *testing.T) {
 		},
 	}
 	m.mlBuckets[0].Store(bucket0)
-	m.mlBuckets[1].Store(bucket1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()

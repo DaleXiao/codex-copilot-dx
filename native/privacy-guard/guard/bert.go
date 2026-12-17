@@ -3,6 +3,7 @@ package guard
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 )
@@ -69,7 +70,12 @@ func loadNet(path string) (*net, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	keepMapping := false
+	defer func() {
+		if !keepMapping {
+			release()
+		}
+	}()
 	var missing error
 	get := func(name string, dtype int, dims ...int64) *tensor {
 		t := ts[name]
@@ -99,22 +105,21 @@ func loadNet(path string) (*net, error) {
 		}
 		return t.floats()
 	}
-	embQ := func(name string, rows int64) ([]uint8, []float32, []int32) {
+	embQ := func(name string, rows int64) ([]uint8, []float32, []int32, bool) {
 		q := get(name+".weight_quantized", tUint8, rows, hidden)
 		s := get(name+".weight_scale", tFloat, hidden)
 		z := get(name+".weight_zero_point", tUint8, hidden)
 		if missing != nil {
-			return nil, nil, nil
+			return nil, nil, nil, false
 		}
 		zp := make([]int32, hidden)
 		for c := range zp {
 			zp[c] = int32(z.raw[c])
 		}
-		// a copy: raw is a slice of the whole data file, which is let go
-		return slices.Clone(q.raw), s.floats(), zp
+		return q.raw, s.floats(), zp, q.mapped
 	}
 	emb := func(name string, rows int64) []float32 {
-		q, sc, zp := embQ(name, rows)
+		q, sc, zp, _ := embQ(name, rows)
 		if q == nil {
 			return nil
 		}
@@ -142,11 +147,22 @@ func loadNet(path string) (*net, error) {
 		if missing != nil {
 			return
 		}
-		*dst = qmat{k: int(k), n: int(n), w: make([]int8, k*n), scale: s.floats(), zp: make([]int32, n), sum: make([]int32, n)}
+		*dst = qmat{k: int(k), n: int(n), scale: s.floats()}
 		jobs = append(jobs, matJob{dst: dst, raw: q.raw, z: z.raw})
 	}
 	nt := &net{}
-	nt.word, nt.wordScale, nt.wordZP = embQ("inner.bert.embeddings.word_embeddings", vocabSize)
+	wordRaw, wordScale, wordZP, wordMapped := embQ("inner.bert.embeddings.word_embeddings", vocabSize)
+	nt.wordScale, nt.wordZP = wordScale, wordZP
+	if wordRaw != nil {
+		if wordMapped {
+			// Keep the read-only mmap backing word embeddings directly (0 dirty
+			// Go heap, 0 memcpy). Released via runtime.AddCleanup when nt is GC'd.
+			nt.word = wordRaw
+		} else {
+			// Copy out of the heap-backed external file buffer so it can be GC'd.
+			nt.word = slices.Clone(wordRaw)
+		}
+	}
 	nt.pos = emb("inner.bert.embeddings.position_embeddings", maxPos)
 	nt.typ = emb("inner.bert.embeddings.token_type_embeddings", 2)
 	if t := get("onnx::Slice_206", tInt64, 1, maxPos); t != nil {
@@ -180,11 +196,38 @@ func loadNet(path string) (*net, error) {
 	if missing != nil {
 		return nil, missing
 	}
+	// Allocate all column-major int8 weights in one 64-byte-aligned slab and
+	// per-column zero-point / weight-sum metadata in one int32 slab to cut
+	// startup allocator churn, eliminate false sharing during parallel
+	// transpose, and keep every weight matrix cache-line aligned.
+	totalW, totalCols := 0, 0
+	for _, job := range jobs {
+		totalW += (job.dst.k*job.dst.n + 63) &^ 63
+		totalCols += ((job.dst.n + 15) &^ 15) * 2
+	}
+	weightSlab := make([]int8, totalW)
+	colSlab := make([]int32, totalCols)
+	wOff, cOff := 0, 0
+	for _, job := range jobs {
+		sz := job.dst.k * job.dst.n
+		job.dst.w = weightSlab[wOff : wOff+sz : wOff+sz]
+		wOff += (sz + 63) &^ 63
+		n := job.dst.n
+		alignedN := (n + 15) &^ 15
+		job.dst.zp = colSlab[cOff : cOff+n : cOff+n]
+		cOff += alignedN
+		job.dst.sum = colSlab[cOff : cOff+n : cOff+n]
+		cOff += alignedN
+	}
 	parallel(Cores(), len(jobs), func(a, b int) {
 		for _, job := range jobs[a:b] {
 			transposeQMat(job.dst, job.raw, job.z)
 		}
 	})
+	if wordMapped {
+		keepMapping = true
+		runtime.AddCleanup(nt, func(fn func()) { fn() }, release)
+	}
 	return nt, nil
 }
 
@@ -578,6 +621,7 @@ func (nt *net) embedInto(ids []int, x []float32) []float32 {
 			row[i] = (float32(int32(w[i])-nt.wordZP[i])*nt.wordScale[i] + nt.typ[i]) + p[i]
 		}
 	}
+	runtime.KeepAlive(nt)
 	layerNorm(x, n, nt.embLNw, nt.embLNb)
 	return x[:n*hidden]
 }

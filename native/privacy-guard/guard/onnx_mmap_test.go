@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -56,6 +57,9 @@ func TestReadONNXExternalDataMappingAndRelease(t *testing.T) {
 		t.Fatalf("readONNX failed: %v", err)
 	}
 	got := append([]byte(nil), ts["w"].raw...)
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && !ts["w"].mapped {
+		t.Fatal("expected external tensor to be backed by read-only mmap on Unix")
+	}
 	release()
 	// Repeated release must be idempotent.
 	release()

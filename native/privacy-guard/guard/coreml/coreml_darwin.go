@@ -207,10 +207,14 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 )
 
@@ -293,6 +297,113 @@ func shares(cost [3]C.double, ops [3]C.long) [3]float64 {
 	return out
 }
 
+const (
+	computePlanCacheFile    = ".ccdx-compute-plan.json"
+	computePlanCacheVersion = 1
+)
+
+type computePlanHost struct {
+	osBuild string
+	hwModel string
+}
+
+var darwinPlanHost = sync.OnceValue(func() computePlanHost {
+	osBuild, _ := syscall.Sysctl("kern.osversion")
+	hwModel, _ := syscall.Sysctl("hw.model")
+	return computePlanHost{osBuild: osBuild, hwModel: hwModel}
+})
+
+type cachedComputePlan struct {
+	Version    int    `json:"v"`
+	OSBuild    string `json:"os_build"`
+	HWModel    string `json:"hw_model"`
+	PreferNE   bool   `json:"prefer_ne"`
+	MILSize    int64  `json:"mil_size"`
+	MILModUnix int64  `json:"mil_mod_ns"`
+	Device     string `json:"device"`
+}
+
+func isValidPlanDevice(device string) bool {
+	return device == "Neural Engine" || device == "GPU" || device == "CPU"
+}
+
+func modelMILStamp(path string) (size int64, modUnix int64, ok bool) {
+	fi, err := os.Stat(filepath.Join(path, "model.mil"))
+	if err != nil || fi.IsDir() || fi.Size() <= 0 {
+		return 0, 0, false
+	}
+	return fi.Size(), fi.ModTime().UnixNano(), true
+}
+
+func loadCachedPlanDevice(path string, preferNE bool) (string, bool) {
+	milSize, milMod, ok := modelMILStamp(path)
+	if !ok {
+		return "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(path, computePlanCacheFile))
+	if err != nil {
+		return "", false
+	}
+	var cached cachedComputePlan
+	if err := json.Unmarshal(raw, &cached); err != nil {
+		return "", false
+	}
+	host := darwinPlanHost()
+	if cached.Version != computePlanCacheVersion ||
+		cached.OSBuild == "" || cached.OSBuild != host.osBuild ||
+		cached.HWModel == "" || cached.HWModel != host.hwModel ||
+		cached.PreferNE != preferNE ||
+		cached.MILSize != milSize ||
+		cached.MILModUnix != milMod ||
+		!isValidPlanDevice(cached.Device) {
+		return "", false
+	}
+	return cached.Device, true
+}
+
+func storeCachedPlanDevice(path string, preferNE bool, device string) {
+	if !isValidPlanDevice(device) {
+		return
+	}
+	milSize, milMod, ok := modelMILStamp(path)
+	if !ok {
+		return
+	}
+	host := darwinPlanHost()
+	if host.osBuild == "" || host.hwModel == "" {
+		return
+	}
+	raw, err := json.Marshal(cachedComputePlan{
+		Version:    computePlanCacheVersion,
+		OSBuild:    host.osBuild,
+		HWModel:    host.hwModel,
+		PreferNE:   preferNE,
+		MILSize:    milSize,
+		MILModUnix: milMod,
+		Device:     device,
+	})
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(path, ".ccdx-compute-plan-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(path, computePlanCacheFile)); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
 // Open opens the compiled program at path using all available compute units.
 func Open(path string) (*Model, error) {
 	return OpenWithOptions(path, 512, false, true)
@@ -321,10 +432,14 @@ func OpenWithOptions(path string, seqLen int, preferNE, checkPlan bool) (*Model,
 	}
 	m := &Model{m: p, slots: slots, SeqLen: seqLen}
 	if checkPlan {
-		if sh, err := planWithUnits(path, preferNE); err != nil {
+		if cached, ok := loadCachedPlanDevice(path, preferNE); ok {
+			m.Device = cached
+		} else if sh, err := planWithUnits(path, preferNE); err != nil {
 			m.DeviceErr = err
 		} else if m.Device = Most(sh); m.Device == "" {
 			m.DeviceErr = errors.New("the compute plan places no operation")
+		} else {
+			storeCachedPlanDevice(path, preferNE, m.Device)
 		}
 	} else if preferNE {
 		m.Device = "Neural Engine"

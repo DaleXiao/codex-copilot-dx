@@ -98,19 +98,30 @@ export async function switchServiceVersion({ worker, current, candidate, baselin
   } finally { signal?.removeEventListener('abort',abort); }
 }
 
-export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,prepare,apply,status=()=>{},onFailure=()=>{},now=()=>new Date(),state={attempted_day:null,paused_version:null},persist=()=>{}}) {
- let attemptedDay=state.attempted_day,flight=null,controller,lastBusyAt=now().getTime(),lastTickAt=lastBusyAt,lastCount=null,pausedVersion=state.paused_version;
+export function createNightlyScheduler({enabled,inspect,probe=inspect,currentVersion,lookup,prepare,apply,status=()=>{},onFailure=()=>{},now=()=>new Date(),state={attempted_day:null,paused_version:null},persist=()=>{}}) {
+ let attemptedDay=state.attempted_day,flight=null,controller,lastBusyAt=now().getTime(),lastTickAt=lastBusyAt,lastCount=null,pausedVersion=state.paused_version,lastPhase=null;
  const save=()=>persist({attempted_day:attemptedDay,paused_version:pausedVersion});
- const publish=(phase,extra={})=>status({phase,...extra});
+ const publish=(phase,extra={})=>{
+  const hasExtra=Object.keys(extra).length>0;
+  if(!hasExtra&&phase==='watching'&&lastPhase==='watching')return;
+  lastPhase=phase;
+  status({phase,...extra});
+ };
  async function tick(){
   if(flight||!enabled())return;
   flight=(async()=>{
-   const sample=await inspect(),date=now(),time=date.getTime();
+   const date=now(),time=date.getTime();
+   if(!nightlyWindow(date)||attemptedDay===nightlyDay(date)){
+    lastBusyAt=time;lastTickAt=time;lastCount=null;
+    publish('watching');
+    return;
+   }
+   const sample=await probe();
    if(time-lastTickAt>120000||time<lastTickAt)lastBusyAt=time;
    lastTickAt=time;
    const count=sample.activity.total;
    if(sample.busy||sample.antigravity_gateway_active||sample.activity.active>0||lastCount!==count){lastBusyAt=time;lastCount=count;}
-   if(!nightlyWindow(date)||attemptedDay===nightlyDay(date)||time-lastBusyAt<NIGHTLY_IDLE_MS){publish('watching');return;}
+   if(time-lastBusyAt<NIGHTLY_IDLE_MS){publish('watching');return;}
    const previousAttemptedDay=attemptedDay;
    attemptedDay=nightlyDay(date);controller=new AbortController();save();
    const defer=nextCount=>{attemptedDay=previousAttemptedDay;lastBusyAt=now().getTime();if(nextCount!==undefined)lastCount=nextCount;save();};
@@ -122,7 +133,7 @@ export function createNightlyScheduler({enabled,inspect,currentVersion,lookup,pr
     let latest;
     try{latest=await inspect();}catch(error){candidate.cleanup();throw error;}
     if(!enabled()||controller.signal.aborted||!nightlyWindow(now())||latest.busy||latest.antigravity_gateway_active||latest.activity.active||latest.activity.total!==count){candidate.cleanup();defer(latest.activity?.total);publish('deferred');return;}
-    try{await apply(candidate,sample,{signal:controller.signal});publish('updated',{version:release.version});}
+    try{await apply(candidate,latest,{signal:controller.signal});publish('updated',{version:release.version});}
     catch(error){if(!controller.signal.aborted&&!['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message)){pausedVersion=release.version;save();}throw error;}
    }catch(error){
     const deferred=['service_busy','antigravity_gateway_active','state_too_large','service_changed','update_cancelled','candidate_unavailable'].includes(error.message);
@@ -202,6 +213,10 @@ export async function runServiceSupervisor({args=process.argv.slice(2),env=proce
   requestManualUpdate=manualUpdate;
   scheduler=createNightlyScheduler({enabled:()=>!stopping&&!manualFlight&&retired.size===0&&state!==null&&nightlyUpdatePreference({env}),now,currentVersion:()=>version,state:state||undefined,
    persist:value=>atomicWriteFileIfChangedSync(stateFile,JSON.stringify(value)+'\n',{mode:0o600}),
+   probe:async()=>{
+     try{return await worker.call('probe');}
+     catch(error){if(error.message==='unknown_action')return worker.call('inspect');throw error;}
+   },
    inspect:()=>worker.call('inspect'),status:value=>worker.status(value),
    onFailure:code=>worker.notice(code),
    lookup:readRelease,

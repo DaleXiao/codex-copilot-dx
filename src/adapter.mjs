@@ -156,6 +156,33 @@ function buildActivitySnapshot({ options, requestMetrics, streamPerformanceMetri
   };
 }
 
+function buildActivityProbe({ options, requestMetrics, nativeImages, codexModelRegistry, getAntigravity }) {
+  const routes = requestMetrics.snapshot().by_route;
+  const image = nativeImages.stats();
+  const active = ACTIVE_MODEL_ROUTES.reduce((sum, route) => sum + (routes[route]?.active || 0), image?.active || 0);
+  const total = ["responses", "responses_compact", "messages", "antigravity", "search"]
+    .reduce((sum, key) => sum + (routes[key]?.total || 0), image?.total || 0);
+  const providers = options.providerRuntime?.snapshot?.();
+  let refreshInFlight = codexModelRegistry?.refreshInFlight === true;
+  if (providers?.codex_provider === "m365") {
+    refreshInFlight = providers.m365?.refresh_in_flight === true;
+  } else if (providers?.codex_provider?.startsWith("api_")) {
+    refreshInFlight = false;
+  }
+  const antigravityInstance = getAntigravity();
+  let enterpriseGatewayRunning = false;
+  if (antigravityInstance) {
+    try { enterpriseGatewayRunning = antigravityInstance.snapshot()?.enterprise_gateway_running === true; }
+    catch { enterpriseGatewayRunning = true; }
+  }
+  return {
+    active,
+    total,
+    refresh_in_flight: refreshInFlight,
+    antigravity_gateway_running: enterpriseGatewayRunning,
+  };
+}
+
 function buildStatusSnapshot({
   options, requestMetrics, streamPerformanceMetrics, acquireRequest, imagePressure,
   responseFailures, nativeImages, codexModelRegistry, codexClient, codexModelCatalog,
@@ -469,6 +496,9 @@ export function createAdapterHandler(options = {}) {
     sources: [requestMetrics, streamPerformanceMetrics, options.providerRuntime?.claudePerformance, privacy],
     snapshot: () => buildActivitySnapshot({ options, requestMetrics, streamPerformanceMetrics, nativeImages, privacy, httpErrors, responseFailures }),
   });
+  const activityProbe = () => buildActivityProbe({
+    options, requestMetrics, nativeImages, codexModelRegistry, getAntigravity: () => antigravity,
+  });
   const statusSnapshot = () => buildStatusSnapshot({
     options, requestMetrics, streamPerformanceMetrics, acquireRequest, imagePressure,
     responseFailures, nativeImages, codexModelRegistry, codexClient, codexModelCatalog,
@@ -636,6 +666,7 @@ export function createAdapterHandler(options = {}) {
     }
   };
   handler.snapshot = statusSnapshot;
+  handler.activityProbe = activityProbe;
   handler.subscribeActivity = activityEvents.subscribe;
   handler.closeActivity = activityEvents.close;
   handler.disconnectActivityStreams = activityEvents.disconnectStreams;
@@ -697,6 +728,7 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   const handler = createAdapterHandler({ ...options, terminalActivity });
   const server = http.createServer(handler);
   server.ccdxSnapshot = handler.snapshot;
+  server.ccdxActivityProbe = handler.activityProbe;
   server.ccdxSubscribeActivity = handler.subscribeActivity;
   server.ccdxCloseActivity = handler.closeActivity;
   server.ccdxDisconnectActivityStreams = handler.disconnectActivityStreams;

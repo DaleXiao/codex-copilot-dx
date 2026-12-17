@@ -22,7 +22,12 @@ export async function checkedImage(value, maxBytes, mime) {
   const bytes = Buffer.from(value, "base64");
   if (!bytes.length || bytes.length > maxBytes || bytes.toString("base64") !== value) throw httpError("Invalid image data", 400);
   let info;
-  try { const { default: sharp } = await import("sharp");info = await sharp(bytes, { limitInputPixels: 40_000_000 }).metadata(); }
+  try {
+    const { default: sharp } = await import("sharp");
+    if (typeof sharp?.cache === "function") sharp.cache(false);
+    if (typeof sharp?.concurrency === "function") sharp.concurrency(2);
+    info = await sharp(bytes, { limitInputPixels: 40_000_000 }).metadata();
+  }
   catch { throw httpError("Image must be a valid PNG, JPEG or WebP", 400); }
   const type = { png: "image/png", jpeg: "image/jpeg", webp: "image/webp" }[info.format];
   if (!type || mime && mime !== type) throw httpError("Image format does not match its data", 400);

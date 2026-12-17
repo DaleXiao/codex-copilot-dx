@@ -212,7 +212,7 @@ export async function startNativePrediction({ env = process.env, platform = proc
   // touches the model path. A failed read turns off this optional overlay.
   let enabled = servicePreferences(opts).prediction_enabled, preferenceRevision;
   const preferenceFiles = [paths.settings, userSettingsPath(opts)];
-  const timer = setInterval(() => {
+  const syncPreference = () => {
     try {
       const revision = preferenceFiles.map(file => {
         const stat = fs.statSync(file, { throwIfNoEntry: false });
@@ -224,15 +224,31 @@ export async function startNativePrediction({ env = process.env, platform = proc
       state?.configure(configured);
       preferenceRevision = revision;
     } catch { enabled = false;preferenceRevision = undefined; }
-  }, 1000);
+  };
+  syncPreference();
+  const watchers = [];
+  for (const dir of new Set(preferenceFiles.map(file => path.dirname(file)))) {
+    try {
+      const watcher = fs.watch(dir, { persistent: false }, () => syncPreference());
+      watcher.on?.("error", () => {});
+      watchers.push(watcher);
+    } catch { /* Fall back to bounded polling when directory watching is unavailable. */ }
+  }
+  const timer = setInterval(syncPreference, 10_000);
   timer.unref();
+  const stopPreferenceMonitor = () => {
+    clearInterval(timer);
+    for (const watcher of watchers.splice(0)) {
+      try { watcher.close(); } catch {}
+    }
+  };
   let transport;
   let windowsNetwork;
   try {
     if (network.settings) {
       const { startWindowsPredictionNetwork } = await import("./windows-prediction-network.mjs");
       windowsNetwork = await startWindowsPredictionNetwork({ settings: network.settings, env, onFailure(error) {
-        clearInterval(timer);state?.unavailable(error);void transport?.close();
+        stopPreferenceMonitor();state?.unavailable(error);void transport?.close();
       } });
       // Automatic detection enabled does not prove a company PAC exists.
       // A native "not found" result retains the configured static/direct route.
@@ -266,7 +282,7 @@ export async function startNativePrediction({ env = process.env, platform = proc
       }, { timeoutMs: 2000 });
     }
   } catch (error) {
-    clearInterval(timer);await transport?.close();windowsNetwork?.close();
+    stopPreferenceMonitor();await transport?.close();windowsNetwork?.close();
     if (error.code === "EADDRINUSE" && settings.bridgePort !== undefined) {
       error.message = `Saved prediction port ${settings.bridgePort} is already in use; it was not replaced. Native predictions are unavailable; the core adapter remains available`;
     }
@@ -317,6 +333,6 @@ export async function startNativePrediction({ env = process.env, platform = proc
       }
     },
     args: [...(platform === "win32" ? [`--user-data-dir=${paths.profile}`] : []), `--proxy-pac-url=${transport.pacUrl}`],
-    async close() { clearInterval(timer); await transport.close(); windowsNetwork?.close(); state?.stopped(); },
+    async close() { stopPreferenceMonitor(); await transport.close(); windowsNetwork?.close(); state?.stopped(); },
   };
 }

@@ -340,7 +340,7 @@ test("collectDoctorChecks reports stale image host launcher, stale runtimes, and
     inspectNightlyRuntimesFn: async () => ({ total: 3, staleLeased: 0, partial: 0, legacyUnowned: 2 }),
   });
   const runtimeCheck = runtimeChecks.find(check => check.id === "nightly-runtimes");
-  assert.equal(runtimeCheck?.kind, "ok");
-  assert.equal(runtimeCheck?.fix, undefined);
-  assert.match(runtimeCheck?.message, /older runtime snapshots kept because they lack a lease: 2/);
+  assert.equal(runtimeCheck?.kind, "warn");
+  assert.equal(runtimeCheck?.fix, "ccdx doctor --fix");
+  assert.match(runtimeCheck?.message, /Legacy unowned runtime snapshots older than 24h: 2/);
 });

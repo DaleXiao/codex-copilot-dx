@@ -34,7 +34,7 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   inspectCatalogSlots = inspectAntigravityCatalogIdentifiers, pruneCatalogSlots = pruneAntigravityCatalogIdentifiers,
   inspectAntigravityApp = inspectGeminiApp,
   inspectImageLauncher = inspectImageHostLauncher, prepareImageLauncher = prepareImageHostLaunch,
-  pruneRuntimes = pruneNightlyRuntimes,
+  pruneRuntimes = pruneNightlyRuntimes, listProcessCommands, bootTimeMs,
   inspectCompiledCache = inspectPrivacyCompiledCache, pruneCompiledCache = prunePrivacyCompiledCache,
   predictionSettings = readPredictionSettings, fixPrediction = requestPredictionFix } = {}) {
   const checks = [];
@@ -122,9 +122,24 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
     const launcherExcluded = currentLauncher?.runtime_snapshot ? [currentLauncher.runtime_snapshot] : [];
     const result = await pruneRuntimes(root, {
       exclude: [...activeRuntimeExclude(root), ...launcherExcluded],
+      reclaimLegacyUnowned: true,
+      adapterRunning,
+      platform,
+      ...(Number.isFinite(bootTimeMs) ? { bootTimeMs } : {}),
+      ...(listProcessCommands ? { listProcessCommands } : {}),
     });
     const removed = Number(result?.removed) || 0;
     const kept = Number(result?.kept) || 0;
+    const skippedRunningLegacy = Number(result?.skippedRunningLegacy) || 0;
+    if (skippedRunningLegacy > 0) {
+      return {
+        kind: "warn",
+        result: "needs_service_stop",
+        message: removed > 0
+          ? `Runtime snapshots: removed ${removed} stale ${removed === 1 ? "directory" : "directories"}; ${skippedRunningLegacy} post-boot unowned snapshot(s) preserved while CCDX is running — stop CCDX and retry ccdx doctor --fix`
+          : `Runtime snapshots: ${skippedRunningLegacy} post-boot unowned snapshot(s) preserved while CCDX is running; stop CCDX and retry ccdx doctor --fix`,
+      };
+    }
     return {
       kind: "ok",
       result: removed > 0 ? "fixed_verified" : "unchanged",

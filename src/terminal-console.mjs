@@ -37,9 +37,12 @@ export function createTerminalConsole({ output = process.stdout, errorOutput = p
   output.on?.("resize", resized);
   const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
   const clip = (value, width) => {
-    let text = "";
+    let text = "", used = 0;
     for (const { segment } of segmenter.segment(terminalCell(value, { fallback: "" }))) {
-      if (displayWidth(text + segment) > width) break;text += segment;
+      const segWidth = displayWidth(segment);
+      if (used + segWidth > width) break;
+      text += segment;
+      used += segWidth;
     }
     return text;
   };
@@ -78,7 +81,7 @@ export function createTerminalConsole({ output = process.stdout, errorOutput = p
     const width = Math.max(1, Math.min(160, Number(output.columns) || 80) - 1);
     const active = readFailed ? null : projection.activity;
     let motion = active === null ? "?" : active ? "●" : "○";
-    frameDelay = 1000;
+    frameDelay = subscribe && !active && !readFailed ? Math.max(1000, 10000 - Math.max(0, now() - lastRead)) : 1000;
     if (active && current.terminal_animation_enabled && !flagOff(env.CCDX_TERMINAL_ANIMATION) && width >= 24) {
       frame %= getTerminalAnimationCycleLength(current.theme);
       const metadata = TERMINAL_ANIMATION_THEMES.find(theme => theme.id === current.theme), index = metadata.startFrame + frame;

@@ -222,7 +222,7 @@ test("createAntigravityCatalogIdentifiers clears obsolete gemini_antigravity_cat
   assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(settingsPath, "utf8")), "gemini_antigravity_catalog_seed"), false);
 });
 
-test("doctor --fix cleans stale partial runtimes and preserves complete snapshots without an ownership record", async t => {
+test("doctor --fix cleans stale partial and verified-unused legacy unowned runtimes while preserving active, recent, running-post-boot, or unverified snapshots", async t => {
   const f = fixture(t);
   const root = path.join(f.home, ".local", "share", "codex-copilot-dx", "runtime");
   const oldOrphan = path.join(root, "current-old999");
@@ -236,22 +236,61 @@ test("doctor --fix cleans stale partial runtimes and preserves complete snapshot
   }
   const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
   fs.utimesSync(oldOrphan, ancient, ancient);
+  fs.utimesSync(path.join(oldOrphan, "codex-copilot-dx", "package.json"), ancient, ancient);
   fs.utimesSync(activeOrphan, ancient, ancient);
+  fs.utimesSync(path.join(activeOrphan, "codex-copilot-dx", "package.json"), ancient, ancient);
   fs.utimesSync(incomplete, ancient, ancient);
 
-  const checks = await repairDoctor({
+  // If process inspection fails, complete legacy unowned runtimes are preserved (fail-closed).
+  const failClosed = await repairDoctor({
     ...f,
+    adapterRunning: false,
     command: () => ({ status: "not_applicable" }),
     config: () => ({ status: "unchanged" }),
     inspectConfig: () => [],
     savedToken: () => "fixture",
     predictionSettings: () => ({ enabled: false }),
+    listProcessCommands: async () => null,
   });
-  assert.match(checks.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
+  assert.match(failClosed.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
   assert.equal(fs.existsSync(incomplete), false);
   assert.equal(fs.existsSync(oldOrphan), true);
   assert.equal(fs.existsSync(activeOrphan), true);
 
+  // While adapter is running and snapshot is post-boot, legacy unowned snapshot is preserved with needs_service_stop.
+  const runningPostBoot = await repairDoctor({
+    ...f,
+    adapterRunning: true,
+    bootTimeMs: ancient.getTime() - 60_000,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    listProcessCommands: async () => [],
+  });
+  const runningCheck = runningPostBoot.find(check => check.id === "nightly-runtimes");
+  assert.equal(runningCheck?.kind, "warn");
+  assert.equal(runningCheck?.result, "needs_service_stop");
+  assert.equal(fs.existsSync(oldOrphan), true);
+
+  // With adapter stopped and verified process table, unused >24h orphan is reclaimed while active and recent survive.
+  const checks = await repairDoctor({
+    ...f,
+    adapterRunning: false,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    listProcessCommands: async () => [`node ${path.join(activeOrphan, "codex-copilot-dx", "bin", "cli.mjs")}`],
+  });
+  const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
+  assert.equal(runtimeCheck?.kind, "ok");
+  assert.equal(runtimeCheck?.result, "fixed_verified");
+  assert.match(runtimeCheck.message, /removed 1 stale directory \(2 preserved\)/);
+  assert.equal(fs.existsSync(oldOrphan), false);
+  assert.equal(fs.existsSync(activeOrphan), true);
   assert.equal(fs.existsSync(recentOrphan), true);
 });
 
@@ -287,11 +326,12 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
     predictionSettings: () => ({ enabled: false }),
     inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
     prepareImageLauncher: async () => { throw new Error("App unavailable"); },
+    listProcessCommands: async () => [],
   });
   assert.equal(failedChecks.find(check => check.id === "image-host-launcher")?.kind, "warn");
   assert.equal(fs.existsSync(snapDir), true, "snapshot referenced by unrefreshed launcher must be excluded from pruning");
 
-  // When launcher refresh succeeds, the wrapper updates to the installed entry.
+  // When launcher refresh succeeds, the wrapper updates to the installed entry and verified-unused snapshot is reclaimed.
   const okChecks = await repairDoctor({
     home: f.home, env, platform: "darwin",
     command: () => ({ status: "not_applicable" }),
@@ -307,9 +347,11 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
       discoverApp: async () => ({ app: path.join(f.home, "ChatGPT.app") }),
       exec: async () => ({ stdout: "codex-cli 0.166.0" }),
     }),
+    listProcessCommands: async () => [],
   });
   assert.equal(okChecks.find(check => check.id === "image-host-launcher")?.result, "fixed_verified");
-  assert.equal(fs.existsSync(snapDir), true, "an older snapshot without a lease remains available");
+  assert.equal(okChecks.find(check => check.id === "nightly-runtimes")?.result, "fixed_verified");
+  assert.equal(fs.existsSync(snapDir), false, "unreferenced stale snapshot should be cleaned after launcher refresh");
 
   // Custom non-CCDX launcher is preserved without overwriting.
   fs.writeFileSync(launcherPath, "#!/bin/sh\nexec /custom/codex \"$@\"\n", { mode: 0o700 });

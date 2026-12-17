@@ -12,7 +12,12 @@ let sharpPromise = null;
 async function loadSharp() {
   if (!sharpPromise) {
     sharpPromise = import("sharp")
-      .then(mod => mod.default || mod)
+      .then(mod => {
+        const sharpFn = mod.default || mod;
+        if (typeof sharpFn?.cache === "function") sharpFn.cache(false);
+        if (typeof sharpFn?.concurrency === "function") sharpFn.concurrency(MAX_CONCURRENT_IMAGES);
+        return sharpFn;
+      })
       .catch(() => null);
   }
   return sharpPromise;

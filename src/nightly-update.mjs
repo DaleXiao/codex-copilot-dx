@@ -141,18 +141,85 @@ async function removeRuntimeDirectory(directory) {
   await fs.promises.rm(directory, RUNTIME_RM_OPTIONS);
 }
 
-async function hasRuntimePayload(directory) {
+async function findRuntimePayload(directory) {
   for (const relative of [
     ['codex-copilot-dx', 'package.json'],
     ['lib', 'node_modules', 'codex-copilot-dx', 'package.json'],
     ['node_modules', 'codex-copilot-dx', 'package.json'],
   ]) {
-    try { await fs.promises.access(path.join(directory, ...relative)); return true; } catch {}
+    const file = path.join(directory, ...relative);
+    try { await fs.promises.access(file); return file; } catch {}
   }
-  return false;
+  return null;
 }
 
 const LEGACY_UNOWNED_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+const PRE_BOOT_MARGIN_MS = 60_000;
+
+export async function listActiveProcessCommands({ platform = process.platform, exec = run, signal } = {}) {
+  try {
+    if (platform === 'darwin' || platform === 'linux') {
+      const { stdout } = await exec(platform === 'darwin' ? '/bin/ps' : 'ps', ['-axww', '-o', 'pid=,args='], {
+        encoding: 'utf8', timeout: 3000, maxBuffer: 8 * 1024 * 1024, signal,
+        env: { LC_ALL: 'C', LANG: 'C' },
+      });
+      const commands = [];
+      let seenSelf = false;
+      for (const line of String(stdout || '').split('\n')) {
+        const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+        if (!match) continue;
+        if (Number(match[1]) === process.pid) seenSelf = true;
+        if (match[2]) commands.push(match[2]);
+      }
+      return seenSelf && commands.length > 0 ? commands : null;
+    }
+    if (platform === 'win32') {
+      const script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
+      const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8', timeout: 3000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal,
+      });
+      const commands = [];
+      let seenSelf = false;
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const tab = line.indexOf('\t');
+        if (tab <= 0) continue;
+        const pid = Number(line.slice(0, tab).trim());
+        if (pid === process.pid) seenSelf = true;
+        const cmd = line.slice(tab + 1).trim();
+        if (cmd) commands.push(cmd);
+      }
+      return seenSelf && commands.length > 0 ? commands : null;
+    }
+  } catch { /* Treat unreadable process tables conservatively. */ }
+  return null;
+}
+
+function processCommandsUseDirectory(commands, directory, platform = process.platform) {
+  const candidates = [path.resolve(directory)];
+  try {
+    const real = fs.realpathSync(directory);
+    if (real && !candidates.includes(real)) candidates.push(real);
+  } catch { /* Keep resolved path when realpath is unavailable. */ }
+  const fold = platform === 'darwin' || platform === 'win32';
+  const needles = fold ? candidates.map(value => value.toLowerCase()) : candidates;
+  return commands.some(command => {
+    if (typeof command !== 'string' || !command) return false;
+    const haystack = fold ? command.toLowerCase() : command;
+    return needles.some(needle => haystack.includes(needle));
+  });
+}
+
+async function isStrictlyPreBoot(dirStat, payloadPath, bootTimeMs) {
+  if (!Number.isFinite(bootTimeMs)) return false;
+  const cutoff = bootTimeMs - PRE_BOOT_MARGIN_MS;
+  if (!(dirStat.mtimeMs < cutoff)) return false;
+  try {
+    const payloadStat = await fs.promises.lstat(payloadPath);
+    return !payloadStat.isSymbolicLink() && payloadStat.mtimeMs < cutoff;
+  } catch {
+    return false;
+  }
+}
 
 export async function inspectNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, legacyMinAgeMs = LEGACY_UNOWNED_MIN_AGE_MS, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
@@ -173,7 +240,7 @@ export async function inspectNightlyRuntimes(root, { now = Date.now, minAgeMs = 
         const dirStat = await fs.promises.lstat(directory);
         if (dirStat.isSymbolicLink()) continue;
         const age = now() - dirStat.mtimeMs;
-        if (await hasRuntimePayload(directory)) {
+        if (await findRuntimePayload(directory)) {
           if (age >= Math.max(minAgeMs, legacyMinAgeMs)) legacyUnowned++;
         } else if (age >= minAgeMs) {
           partial++;
@@ -200,12 +267,32 @@ export async function inspectNightlyRuntimes(root, { now = Date.now, minAgeMs = 
   return { total, staleLeased, partial, legacyUnowned };
 }
 
-export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 300_000, exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime } = {}) {
+export async function pruneNightlyRuntimes(root, {
+  now = Date.now, minAgeMs = 300_000, legacyMinAgeMs = LEGACY_UNOWNED_MIN_AGE_MS,
+  reclaimLegacyUnowned = false, adapterRunning = false, bootTimeMs,
+  platform = process.platform, listProcessCommands = listActiveProcessCommands,
+  exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime,
+} = {}) {
   const excluded = new Set(exclude.filter(Boolean).map(value => path.resolve(value)));
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
-  catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0 };throw error; }
-  let removed = 0, kept = 0;
+  catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0, skippedRunningLegacy: 0 };throw error; }
+  const effectiveBootTimeMs = Number.isFinite(bootTimeMs)
+    ? bootTimeMs
+    : (typeof os.uptime === 'function' ? now() - os.uptime() * 1000 : Number.NaN);
+  let removed = 0, kept = 0, skippedRunningLegacy = 0;
+  let cachedProcessCommands;
+  const activeProcessCommands = async () => {
+    if (cachedProcessCommands !== undefined) return cachedProcessCommands;
+    if (typeof listProcessCommands !== 'function') return (cachedProcessCommands = null);
+    try {
+      const result = await listProcessCommands({ platform });
+      cachedProcessCommands = Array.isArray(result) ? result : null;
+    } catch {
+      cachedProcessCommands = null;
+    }
+    return cachedProcessCommands;
+  };
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^(?:current|candidate)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name), file = path.join(directory, RUNTIME_LEASE);
@@ -216,8 +303,26 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
       catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const dirStat = await fs.promises.lstat(directory);
-        if (!dirStat.isSymbolicLink() && now() - dirStat.mtimeMs >= minAgeMs && !await hasRuntimePayload(directory)) {
+        if (dirStat.isSymbolicLink()) { kept++;continue; }
+        const age = now() - dirStat.mtimeMs;
+        const payloadPath = await findRuntimePayload(directory);
+        if (!payloadPath && age >= minAgeMs) {
           await removeRuntimeDirectory(directory);removed++;
+        } else if (reclaimLegacyUnowned && payloadPath && age >= Math.max(minAgeMs, legacyMinAgeMs)) {
+          const preBoot = await isStrictlyPreBoot(dirStat, payloadPath, effectiveBootTimeMs);
+          if (adapterRunning && !preBoot) {
+            skippedRunningLegacy++;
+            kept++;
+          } else {
+            const commands = await activeProcessCommands();
+            if (commands && !processCommandsUseDirectory(commands, directory, platform)) {
+              let leaseAppeared = false;
+              try { await fs.promises.lstat(file); leaseAppeared = true; }
+              catch (leaseError) { if (leaseError?.code !== 'ENOENT') leaseAppeared = true; }
+              if (!leaseAppeared) { await removeRuntimeDirectory(directory);removed++; }
+              else kept++;
+            } else kept++;
+          }
         } else kept++;
         continue;
       }
@@ -240,7 +345,7 @@ export async function pruneNightlyRuntimes(root, { now = Date.now, minAgeMs = 30
       } else kept++;
     } catch { kept++;/* Unowned or concurrently removed runtime. */ }
   }
-  return { removed, kept };
+  return { removed, kept, skippedRunningLegacy };
 }
 
 function ownNightlyRuntime(root, prefix, { readStartTime = readProcessStartTime } = {}) {

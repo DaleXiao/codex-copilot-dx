@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
-import { computeUpdatedCodexConfig, ensureCodexConfig, initialCodexConfig } from "../src/config.mjs";
+import { computeImageMcpCodexConfig, computeUpdatedCodexConfig, ensureCodexConfig, initialCodexConfig } from "../src/config.mjs";
 
 test("fresh Codex startup config prefers the advertised GPT-6.2 Sol High", () => {
   const model = { id: "gpt-6.2-sol", supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: ["high"] } } };
@@ -163,7 +163,7 @@ examples = [
 [projects.sample]
 trust_level = "trusted"
 `;
-  const { content } = computeUpdatedCodexConfig(before, 2026, "127.0.0.1");
+  const { content } = computeUpdatedCodexConfig(before, 2026, "127.0.0.1", { imageProviderEnabled: false });
   const original = parse(before);
   const updated = parse(content);
   assert.equal(updated.notes, original.notes);
@@ -171,6 +171,18 @@ trust_level = "trusted"
   assert.deepEqual(updated.projects, original.projects);
   assert.equal(updated.openai_base_url, "http://127.0.0.1:2026/v1");
   assert.equal(updated.features.context_management, true);
+});
+
+test("image setup recognizes quoted, dotted, inline, and commented user-owned server declarations", () => {
+  for (const before of [
+    '["mcp_servers"."ccdx_image"]\nurl = "http://example.test/mcp"\n',
+    '[mcp_servers.ccdx_image] # owned by user\nurl = "http://example.test/mcp"\n',
+    'mcp_servers.ccdx_image.url = "http://example.test/mcp"\n',
+    'mcp_servers = { ccdx_image = { url = "http://example.test/mcp" } }\n',
+  ]) {
+    assert.doesNotThrow(() => parse(before));
+    assert.throws(() => computeImageMcpCodexConfig(before, { enabled: true }), /retired/);
+  }
 });
 
 test("startup refuses invalid TOML without overwriting the existing file or leaking its content", (t) => {
@@ -193,6 +205,21 @@ test("startup refuses invalid TOML without overwriting the existing file or leak
   assert.deepEqual(fs.readFileSync(filePath), invalidUtf8);
 });
 
+test("image block removal cannot delete settings outside the managed image server", () => {
+  const before = `# ccdx:image-mcp:start
+[mcp_servers.ccdx_image]
+url = "http://127.0.0.1:2026/mcp/image"
+[projects.sample]
+trust_level = "trusted"
+# ccdx:image-mcp:end
+`;
+  for (const enabled of [false]) {
+    const result = computeImageMcpCodexConfig(before, { enabled });
+    assert.equal(result.content, before);
+    assert.deepEqual(parse(result.content).projects, parse(before).projects);
+  }
+});
+
 test("multiline managed strings are replaced without consuming following comments or declarations", () => {
   const before = `${currentTopLevel.replace('openai_base_url = "http://127.0.0.1:2026/v1"', '"openai_base_url" = """http://old.test/v1""" # endpoint')}
 notes = """
@@ -206,6 +233,11 @@ context_management = false
   assert.equal(parse(content).notes, parse(before).notes);
   assert.equal(parse(content).openai_base_url, "http://127.0.0.1:2026/v1");
   assert.match(content, /# endpoint/);
+});
+
+test("empty MCP parent tables survive legacy image retirement", () => {
+  const before = "[mcp_servers]\n";
+  assert.equal(computeImageMcpCodexConfig(before, { enabled: false }).content, before);
 });
 
 test("computeUpdatedCodexConfig: does not treat a section key as top-level openai_base_url", () => {

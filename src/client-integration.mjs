@@ -1,5 +1,6 @@
 import { servicePreferences } from "./user-settings.mjs";
 import { ensureCodexConfig } from "./config.mjs";
+import { retireLegacyImages } from "./image-retirement.mjs";
 import { ensureCodexThreadCompression } from "./codex-thread-compression.mjs";
 import { runInBackground } from "./startup.mjs";
 import { createPredictionState } from "./native-prediction-state.mjs";
@@ -74,7 +75,11 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     })().finally(() => { launcherRefresh = null; });
     return launcherRefresh;
   }
-  function scheduleImageHostLauncherRefresh() {
+  function retireImages() {
+    try {
+      const retired = retireLegacyImages({ adapterPort: port, adapterHost: host });
+      if (retired.preserved) warning("User-modified legacy image files were preserved; review them manually. The old image service is retired.");
+    } catch { warning("Legacy image cleanup was incomplete; review the old image files before the next CCDX start. The old image service is retired."); }
     runInBackground(() => refreshImageHostLauncher());
   }
   return {
@@ -83,13 +88,13 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
       catch (error) { warning(error.message);return null; }
     },
     refreshImageHostLauncher,
-    scheduleImageHostLauncherRefresh,
+    retireImages,
     async configure({ initialModels } = {}) {
       try {
         const result = ensureCodexConfig(port, { host, initialModels, ...(configLog ? { log: configLog } : {}) });
         codexSetup = { setup: result.coreSetup, checked_at: new Date().toISOString() };
       } catch (error) { codexSetup = { setup: "configuration_unavailable", checked_at: new Date().toISOString() };throw error; }
-      scheduleImageHostLauncherRefresh();
+      retireImages();
       return { imageEnabled: servicePreferences().image_enabled, imageMcpSkipped: false, compressionSetup: runInBackground(ensureCodexThreadCompression) };
     },
     start({ autoSetup = true } = {}) { return serialize("start", async () => {

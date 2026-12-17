@@ -5,9 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { createServiceControl } from "../src/service-control.mjs";
 import { runImageCommand } from "../src/cli-image.mjs";
+import { legacyImageProviderPath } from "../src/image-retirement.mjs";
 import { readUserSettings } from "../src/user-settings.mjs";
-
-const legacyImageProviderPath = ({ home }) => path.join(home, ".config", "codex-copilot-dx", "image-provider.json");
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-native-image-control-"));t.after(() => fs.rmSync(home, { recursive: true, force: true }));

@@ -56,13 +56,16 @@ type coremlBucketSpec struct {
 	preferNE  bool
 }
 
-// coremlCompactSpecs holds the single compact Neural Engine bucket used on
-// Apple Silicon to avoid padding short/medium windows (16..128 tokens) to 512.
-// Using one 128-token compact bucket alongside the 512-token primary bucket
-// cuts resident CoreML/e5rt bundles from 5 to 2 while keeping sub-5ms ANE
-// latency for short windows and avoiding 4-bucket background compilation churn.
+// coremlCompactSpecs are fixed-length Neural Engine buckets used on Apple
+// Silicon to avoid padding short and medium windows all the way to 512 tokens.
+// Keeping compact buckets in the standard attention layout keeps first-time
+// ANE compilation around ~1.2s and warm opens around ~15ms, while preferNE
+// keeps them strictly on the Neural Engine rather than GPU.
 var coremlCompactSpecs = [...]coremlBucketSpec{
+	{seqLen: 64, flatHeads: false, preferNE: true},
 	{seqLen: 128, flatHeads: false, preferNE: true},
+	{seqLen: 256, flatHeads: false, preferNE: true},
+	{seqLen: 384, flatHeads: false, preferNE: true},
 }
 
 func coremlPrimarySpec(arch string) coremlBucketSpec {

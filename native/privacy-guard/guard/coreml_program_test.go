@@ -290,7 +290,7 @@ func TestCoreMLBucketsMatchBaselineScoresAndRunConcurrently(t *testing.T) {
 		strings.Repeat("ordinary english sentence for testing larger buckets. ", 20) + "Contact " + email + " for details.",
 		strings.Repeat("ordinary english sentence for testing full window buckets. ", 28) + "Contact " + email + " for details.",
 	}
-	wantBuckets := []int{128, 128, maxPos, maxPos, maxPos}
+	wantBuckets := []int{64, 128, 256, 384, maxPos}
 	for idx, text := range samples {
 		toks := m.tok.encode(text)
 		ids := make([]int, len(toks)+2)

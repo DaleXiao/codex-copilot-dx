@@ -394,3 +394,83 @@ test("history digest raw cache group reuses strides without evicting canonical p
   assert.equal(canonical2.reusedStrides, 2);
   clearHistoryDigestPrefixCache();
 });
+
+test("capacity reclamation never strips reasoning_opaque from unsettled attempts or pending batches", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-protect-unsettled-"));
+  const hour = 60 * 60 * 1000;
+  let clock = 200 * hour;
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const store = createAntigravityContinuationStore(options, { now: () => clock, maxBytes: 58_000 });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const owner = "owner";
+  const opaque = "Q".repeat(30_000);
+  try {
+    // Scope A: real tool turn left in tool_wait with 30,000 bytes of opaque reasoning.
+    const contentsA = [{ role: "user", parts: [{ text: "run tool" }] }];
+    const turn1 = cont.prepare("scope-a", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat1 = antigravityToChat(turn1.request, { model: "gemini-4-neon", verifyTools: turn1.verifyTools });
+    turn1.begin(chat1.chat);
+    turn1.finish([{ id: "call_wait", name: "read_file", args: { path: "/tmp/wait.txt" } }], { value: opaque, ids: ["call_wait"], model: "gemini-4-neon" });
+    turn1.end();
+
+    // Advance past the 24h proactive grace window so both grace & pressure passes evaluate scope-a.
+    clock += 30 * hour;
+
+    // Cross-scope write under 58,000-byte budget must NOT strip scope-a's tool_wait opaque reasoning;
+    // since no settled scope can be reclaimed, capacity fails closed with 503 and preserves scope-a.
+    const proofB = durableToolTurn(
+      [{ id: "call_b", name: "read_file", args: { path: "/tmp/b.txt" } }],
+      { value: "B".repeat(25_000), ids: ["call_b"], model: "gemini-4-neon" },
+    );
+    assert.throws(() => {
+      store.change("scope-b", owner, db => db.put("tools", "t-b", "verified", proofB));
+    }, error => error?.statusCode === 503);
+
+    // Submitting the pending tool result for scope-a still reattaches the exact 30,000-byte reasoning_opaque.
+    contentsA.push(
+      { role: "model", parts: [{ functionCall: { id: "call_wait", name: "read_file", args: { path: "/tmp/wait.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_wait", name: "read_file", response: { content: "ok" } } }] },
+    );
+    const turn2 = cont.prepare("scope-a", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat2 = antigravityToChat(turn2.request, { model: "gemini-4-neon", verifyTools: turn2.verifyTools });
+    const withReasoning = turn2.attachReasoning(chat2.chat);
+    assert.equal(withReasoning.messages.find(m => m.role === "assistant")?.reasoning_opaque, opaque);
+
+    // Same-scope & cross-scope protection for pending batches.
+    const batchDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-protect-batch-"));
+    const batchStore = createAntigravityContinuationStore({ env: { XDG_CONFIG_HOME: batchDir }, home: batchDir }, { now: () => clock, maxBytes: 155_000 });
+    try {
+      batchStore.change("batch-scope", owner, db => {
+        db.put("batch", "b1", "pending", { pending: true });
+      });
+      for (let i = 0; i < 34; i++) {
+        const id = `call_batch_${i}`;
+        const proof = durableToolTurn(
+          [{ id, name: "read_file", args: { idx: i } }],
+          { value: "P".repeat(2_500), ids: [id], model: "gemini-4-neon" },
+        );
+        batchStore.change("batch-scope", owner, db => db.put("tools", `bk_${i}`, "verified", proof));
+      }
+      // Next write overflows 155 KB: because batch-scope has a pending batch, same-scope trimming must NOT strip bk_0.
+      const overflow = durableToolTurn(
+        [{ id: "call_overflow", name: "read_file", args: { idx: 99 } }],
+        { value: "P".repeat(25_000), ids: ["call_overflow"], model: "gemini-4-neon" },
+      );
+      assert.throws(() => {
+        batchStore.change("batch-scope", owner, db => db.put("tools", "bk_overflow", "verified", overflow));
+      }, error => error?.statusCode === 503);
+      assert.equal(batchStore.view("batch-scope", owner, db => db.get("tools", "bk_0"))?.value.value?.length, 2_500);
+      // Cross-scope write also cannot strip batch-scope while batch is pending.
+      assert.throws(() => {
+        batchStore.change("other-scope", owner, db => db.put("tools", "ok_overflow", "verified", overflow));
+      }, error => error?.statusCode === 503);
+      assert.equal(batchStore.view("batch-scope", owner, db => db.get("tools", "bk_0"))?.value.value?.length, 2_500);
+    } finally {
+      batchStore.close();
+      fs.rmSync(batchDir, { recursive: true, force: true });
+    }
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

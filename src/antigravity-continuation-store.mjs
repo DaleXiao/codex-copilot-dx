@@ -202,11 +202,23 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           AND records.scope <> ?
           AND scopes.accessed <= ?
           AND (scopes.accessed > ? OR (scopes.accessed = ? AND records.rowid > ?))
+          AND NOT EXISTS (
+            SELECT 1 FROM records active WHERE active.scope = records.scope AND (
+              (active.kind = 'attempt' AND active.state IN ('sent','unknown','recovery','tool_wait'))
+              OR (active.kind = 'batch' AND active.state = 'pending')
+            )
+          )
         ORDER BY scopes.accessed ASC, records.rowid ASC
         LIMIT ?`);
       opaqueCandidatesSelfStmt = handle.prepare(`SELECT rowid, scope, kind, id, state, body
         FROM records
         WHERE scope = ? AND kind = 'tools' AND state = 'verified'
+          AND NOT EXISTS (
+            SELECT 1 FROM records active WHERE active.scope = records.scope AND (
+              (active.kind = 'attempt' AND active.state IN ('sent','unknown','recovery','tool_wait'))
+              OR (active.kind = 'batch' AND active.state = 'pending')
+            )
+          )
         ORDER BY rowid ASC`);
       freelistCountStmt = handle.prepare("PRAGMA freelist_count");
       dataVersionStmt = handle.prepare("PRAGMA data_version");

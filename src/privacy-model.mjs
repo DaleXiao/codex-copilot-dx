@@ -11,12 +11,16 @@ import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasForeignActive
 import { inspectPrivacyCompiledCache, prunePrivacyCompiledCache } from "./privacy-e5rt-cache.mjs";
 
 export const PRIVACY_MODEL_REVISION = "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4";
-export const PRIVACY_COMPONENT_RELEASE = "1.7.3";
+export const PRIVACY_COMPONENT_RELEASE = "1.7.4";
 export const PRIVACY_LEGACY_INTEL_MAC_RELEASE = "1.3.13";
 export const PRIVACY_COMPONENT_ABI = 1;
 export const PRIVACY_IMAGE_MASKING_TARGETS = Object.freeze(["darwin-arm64", "win32-arm64", "win32-x64"]);
+export const PRIVACY_PPOCR_TARGETS = Object.freeze(["win32-arm64", "win32-x64"]);
 export function privacyImageMaskingSupported({ platform = process.platform, arch = process.arch } = {}) {
   return PRIVACY_IMAGE_MASKING_TARGETS.includes(`${platform}-${arch}`);
+}
+export function privacyPpocrSupported({ platform = process.platform, arch = process.arch } = {}) {
+  return PRIVACY_PPOCR_TARGETS.includes(`${platform}-${arch}`);
 }
 export const PRIVACY_MODEL_FILES = Object.freeze([
   { name: "model_int8.onnx", bytes: 330781, sha256: "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a" },
@@ -56,6 +60,7 @@ export function privacyFailure(code, phase = "check", extra = {}) {
     : code === "check_timeout" ? "The local privacy detector reached its processing deadline. Nothing was sent; check Settings."
     : code === "image_unread" ? "An inline image could not be checked by local OCR. Nothing was sent; check Settings or switch to Balanced mode."
     : code === "ocr_model_missing" ? "The optional high-accuracy OCR model is not downloaded. Download it in Settings or switch OCR engine to Auto."
+    : code === "ocr_platform_unsupported" ? "Optional PP-OCRv6 is only available on Windows. macOS uses 0 MB Apple Vision natively."
     : code === "image_component_upgrade_required" ? "The installed local privacy component does not support image OCR yet. Update the component or disable image redaction."
     : code === "image_platform_unsupported" ? "Local image OCR redaction is not supported on this platform (Intel Mac uses the legacy text-only privacy component)."
     : "Local privacy check could not finish. Nothing was sent; review Settings.";
@@ -89,6 +94,7 @@ export function privacyPaths(options = {}) {
   const root = path.join(cacheBase, "codex-copilot-dx", "privacy-v2");
   const target = `${platform}-${arch}`;
   const imageMaskingSupported = privacyImageMaskingSupported({ platform, arch });
+  const ppocrSupported = privacyPpocrSupported({ platform, arch });
   const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${target}${platform === "win32" ? ".exe" : ""}`;
   const release = platform === "darwin" && arch === "x64" ? PRIVACY_LEGACY_INTEL_MAC_RELEASE : PRIVACY_COMPONENT_RELEASE;
   const components = path.join(root, "components"), component = path.join(components, release);
@@ -103,7 +109,7 @@ export function privacyPaths(options = {}) {
   const legacyCoremlCache = platform === "darwin" ? path.join(legacyModel, "coreml") : null;
   const legacyE5rtCache = platform === "darwin" ? path.join(darwinHome, "Library", "Caches", name, "com.apple.e5rt.e5bundlecache") : null;
   return {
-    root, components, target, release, imageMaskingSupported, model, ocr, coremlCache, e5rtHome, e5rtCache,
+    root, components, target, release, imageMaskingSupported, ppocrSupported, model, ocr, coremlCache, e5rtHome, e5rtCache,
     legacyRoot, legacyComponents, legacyModel, legacyCoremlCache, legacyE5rtCache,
     name, runner: path.join(component, name), receipt: path.join(component, name + ".json"),
     legacyRunner: path.join(root, name), legacyReceipt: path.join(root, name + ".json"),
@@ -471,6 +477,7 @@ export function createPrivacyModel(options = {}) {
     } catch { return false; }
   }
   async function downloadOcr() {
+    if (!paths.ppocrSupported) throw privacyFailure("ocr_platform_unsupported");
     if (ocrInstall) return ocrInstall;
     ocrDownloadAbort = new AbortController();const signal = ocrDownloadAbort.signal;
     let lease;
@@ -1039,6 +1046,7 @@ export function createPrivacyModel(options = {}) {
     return {
       ...state,
       image_masking_supported: paths.imageMaskingSupported,
+      ppocr_supported: paths.ppocrSupported && (state.state !== "ready" || !state.image_masking || state.ocr_engines.includes("ppocr")),
       ocr_model: { ...ocrState },
       component_release: componentRelease,
       target_component_release: paths.release,

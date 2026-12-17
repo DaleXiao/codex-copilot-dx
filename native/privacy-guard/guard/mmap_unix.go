@@ -6,8 +6,7 @@ import (
 	"math"
 	"os"
 	"sync"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 // mapFileReadOnly maps path into read-only memory so large external ONNX weight
@@ -37,7 +36,7 @@ func mapFileReadOnly(path string) ([]byte, bool, func(), error) {
 		}
 		return b, false, func() {}, nil
 	}
-	data, err := unix.Mmap(int(f.Fd()), 0, int(size), unix.PROT_READ, unix.MAP_SHARED)
+	data, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
 	_ = f.Close()
 	if err != nil {
 		b, rerr := os.ReadFile(path)
@@ -46,13 +45,10 @@ func mapFileReadOnly(path string) ([]byte, bool, func(), error) {
 		}
 		return b, false, func() {}, nil
 	}
-	// Best-effort readahead hint so unseen word-embedding pages are prefetched
-	// into the OS page cache asynchronously without dirtying process memory.
-	_ = unix.Madvise(data, unix.MADV_WILLNEED)
 	var once sync.Once
 	return data, true, func() {
 		once.Do(func() {
-			_ = unix.Munmap(data)
+			_ = syscall.Munmap(data)
 		})
 	}, nil
 }

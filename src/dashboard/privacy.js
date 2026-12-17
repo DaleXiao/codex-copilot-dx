@@ -47,7 +47,9 @@
     const ocrBusy = pending || state.ocr_action_pending || ocrState === "downloading";
     const ocrEngine = savedOcrEngine();
     const imageSupported = state.image_masking_supported !== false;
+    const ppocrSupported = state.ppocr_supported !== false;
     const componentUpdating = state.component_update === "downloading";
+    if (el("privacy-images-hint")) words("privacy-images-hint", ppocrSupported ? "privacy_images_hint" : "privacy_images_hint_system_only");
     const imagesToggle = el("privacy-images");
     if (imagesToggle) {
       imagesToggle.checked = Boolean(state.images);
@@ -75,7 +77,7 @@
           imagesStatus.textContent = "";
           imagesStatus.removeAttribute("data-i18n");
         }
-      } else if (ocrEngine === "ppocr" || (ocrEngine === "auto" && ocrState === "installed")) {
+      } else if (ppocrSupported && (ocrEngine === "ppocr" || (ocrEngine === "auto" && ocrState === "installed"))) {
         words("privacy-images-status", ocrState === "installed" ? "privacy_images_status_ppocr" : "privacy_images_status_missing");
       } else if (state.system_ocr) {
         const label = state.system_ocr === "vision" || state.system_ocr === "apple-vision" ? "Apple Vision" : state.system_ocr === "winocr" ? "Windows OCR" : state.system_ocr;
@@ -87,13 +89,15 @@
     const ocrControls = el("privacy-ocr-controls");
     if (ocrControls) {
       ocrControls.hidden = !state.images || !imageSupported;
+      const engineRow = el("privacy-ocr-engine-row");
+      if (engineRow) engineRow.hidden = !ppocrSupported;
       for (const choice of ocrEngines) {
         const input = el(`privacy-ocr-engine-${choice}`);
         if (!input) continue;
         input.checked = ocrEngine === choice;
-        input.disabled = busy || ocrBusy || (choice === "ppocr" && ocrState !== "installed" && ocrEngine !== "ppocr");
+        input.disabled = busy || ocrBusy || !ppocrSupported || (choice === "ppocr" && ocrState !== "installed" && ocrEngine !== "ppocr");
       }
-      if (el("privacy-ocr-engine-hint")) words("privacy-ocr-engine-hint", `privacy_ocr_engine_${ocrEngine}_hint`);
+      if (el("privacy-ocr-engine-hint")) words("privacy-ocr-engine-hint", ppocrSupported ? `privacy_ocr_engine_${ocrEngine}_hint` : "privacy_ocr_engine_vision_only_hint");
       const componentUpgrade = el("privacy-component-upgrade"), ocrDownload = el("privacy-ocr-download"), ocrCancel = el("privacy-ocr-cancel"), ocrRemove = el("privacy-ocr-remove"), ocrModelStatus = el("privacy-ocr-model-status");
       if (componentUpgrade) {
         const needsComponentUpgrade = imageSupported && Boolean(state.images) && state.state === "ready" && state.image_masking !== true
@@ -102,7 +106,7 @@
         componentUpgrade.disabled = busy || ocrBusy;
       }
       if (ocrDownload) {
-        ocrDownload.hidden = !ocrModel || ocrState === "installed" || ocrState === "downloading";
+        ocrDownload.hidden = !ppocrSupported || !ocrModel || ocrState === "installed" || ocrState === "downloading";
         ocrDownload.disabled = busy || ocrBusy;
       }
       if (ocrCancel) {
@@ -114,14 +118,14 @@
         ocrRemove.disabled = busy || ocrBusy;
       }
       if (ocrModelStatus) {
-        if (!ocrModel) {
+        if (!ocrModel || (!ppocrSupported && ocrState !== "installed" && ocrState !== "downloading")) {
           ocrModelStatus.textContent = "";
           ocrModelStatus.removeAttribute("data-i18n");
         } else if (ocrState === "downloading") {
           const percent = Math.min(100, Math.round((ocrModel.downloaded_bytes || 0) * 100 / Math.max(1, ocrModel.download_bytes)));
           words("privacy-ocr-model-status", "privacy_ocr_model_downloading", { percent });
         } else if (ocrState === "installed") {
-          words("privacy-ocr-model-status", "privacy_ocr_model_installed", { size: formatBytes(ocrModel.download_bytes) });
+          words("privacy-ocr-model-status", ppocrSupported ? "privacy_ocr_model_installed" : "privacy_ocr_model_unused_mac", { size: formatBytes(ocrModel.download_bytes) });
         } else if (ocrState === "error") {
           words("privacy-ocr-model-status", "privacy_ocr_model_error");
         } else {
@@ -217,7 +221,9 @@
           ? "privacy_shared_cache_busy"
           : error.code === "ccdx_privacy_image_platform_unsupported"
             ? "privacy_image_platform_unsupported"
-            : error.code === "ccdx_privacy_busy" && action === "clear_cache"
+            : error.code === "ccdx_privacy_ocr_platform_unsupported"
+              ? "privacy_ocr_platform_unsupported"
+              : error.code === "ccdx_privacy_busy" && action === "clear_cache"
               ? "privacy_clear_cache_busy"
               : error.code === "ccdx_privacy_busy"
                 ? "privacy_busy"

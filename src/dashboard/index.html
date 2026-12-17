@@ -600,9 +600,9 @@
             <div class="setting-row"><label for="privacy-personal" data-i18n="privacy_personal">Include personal information</label><input id="privacy-personal" type="checkbox" role="switch"><span id="privacy-device" class="hint"></span></div>
             <p class="hint" data-i18n="privacy_personal_hint">Names and addresses may be mistaken for code.</p>
             <div class="setting-row"><label for="privacy-images" data-i18n="privacy_images">Mask text inside images (OCR)</label><input id="privacy-images" type="checkbox" role="switch"><span id="privacy-images-status" class="hint" role="status" aria-live="polite"></span></div>
-            <p class="hint" data-i18n="privacy_images_hint">Uses 0 MB system OCR by default (macOS Vision / Windows OCR). Optional ~30 MB PP-OCRv6 model improves dense and CJK screenshots.</p>
+            <p id="privacy-images-hint" class="hint" data-i18n="privacy_images_hint">Uses 0 MB system OCR by default (macOS Vision / Windows OCR). Optional ~30 MB PP-OCRv6 model improves dense and CJK screenshots.</p>
             <div id="privacy-ocr-controls" class="privacy-ocr-controls" hidden>
-              <div class="setting-row privacy-mode-row">
+              <div id="privacy-ocr-engine-row" class="setting-row privacy-mode-row">
                 <span id="privacy-ocr-engine-label" data-i18n="privacy_ocr_engine">Image OCR engine</span>
                 <div class="privacy-mode-group privacy-ocr-group" role="radiogroup" aria-labelledby="privacy-ocr-engine-label" aria-describedby="privacy-ocr-engine-hint">
                   <label><input id="privacy-ocr-engine-auto" type="radio" name="privacy-ocr-engine" value="auto" checked disabled><span data-i18n="privacy_ocr_engine_auto">Auto</span></label>

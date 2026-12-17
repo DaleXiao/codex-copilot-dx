@@ -105,11 +105,14 @@ const args = process.argv.slice(2);
 const positional = [];
 let legacyDir = null;
 let previous170Dir = null;
+let previous173Dir = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--legacy") {
     legacyDir = args[++i] || null;
   } else if (args[i] === "--previous-1-7-0") {
     previous170Dir = args[++i] || null;
+  } else if (args[i] === "--previous-1-7-3") {
+    previous173Dir = args[++i] || null;
   } else {
     positional.push(args[i]);
   }
@@ -119,6 +122,7 @@ const directory = positional[0];
 if (!directory || !path.isAbsolute(directory)) throw Error("Supply the component directory");
 if (legacyDir && !path.isAbsolute(legacyDir)) throw Error("Supply an absolute --legacy directory");
 if (previous170Dir && !path.isAbsolute(previous170Dir)) throw Error("Supply an absolute --previous-1-7-0 directory");
+if (previous173Dir && !path.isAbsolute(previous173Dir)) throw Error("Supply an absolute --previous-1-7-3 directory");
 const name = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-privacy-native-"));
 const modelDir = positional[1] || temporary, results = [];
@@ -160,6 +164,11 @@ try {
   assert.equal(ready.image_masking, true);
   const expectedSystemOcr = process.platform === "darwin" ? "vision" : process.platform === "win32" ? "winocr" : "";
   if (expectedSystemOcr) assert.equal(ready.system_ocr, expectedSystemOcr);
+  if (process.platform === "darwin") {
+    assert.deepEqual(ready.ocr_engines, ["vision"], "macOS worker must use Apple Vision only (no bundled PP-OCR)");
+  } else if (process.platform === "win32") {
+    assert.ok(Array.isArray(ready.ocr_engines) && ready.ocr_engines.includes("winocr") && ready.ocr_engines.includes("ppocr"), "Windows worker must advertise winocr + ppocr");
+  }
   results.push({ stage: "load", ms: Math.round(performance.now() - start), backend: ready.backend || "CPU", device: ready.device, system_ocr: ready.system_ocr || "" });
 
   const texts = ["The password is my-private-passphrase. Please keep it private.", "const options = { timeout: 5000, retries: 2 };\n".repeat(128)];
@@ -383,38 +392,39 @@ try {
     }
   }
 
-  // 4) Real installed v1.7.0 -> target upgrade + fallback + N-1 rollback verification when --previous-1-7-0 is provided.
-  if (previous170Dir) {
-    const previousSums = await fs.readFile(path.join(previous170Dir, "SHA256SUMS"), "utf8");
-    const previousBytes = await fs.readFile(path.join(previous170Dir, name));
+  // 4) Real installed previous-release (1.7.0 / 1.7.3) -> target upgrade + fallback + N-1 rollback verification.
+  async function verifyPreviousReleaseUpgrade(previousRelease, previousDir, supersededRelease) {
+    const previousSums = await fs.readFile(path.join(previousDir, "SHA256SUMS"), "utf8");
+    const previousBytes = await fs.readFile(path.join(previousDir, name));
     const previousSha = sha(previousBytes);
-    assert.ok(previousSums.includes(`${previousSha}  ${name}`), "Downloaded v1.7.0 binary did not match v1.7.0 SHA256SUMS");
+    assert.ok(previousSums.includes(`${previousSha}  ${name}`), `Downloaded v${previousRelease} binary did not match v${previousRelease} SHA256SUMS`);
 
-    const upgrade170Home = path.join(temporary, "upgrade-170-home");
-    const upgrade170Env = { ...process.env, XDG_CONFIG_HOME: path.join(upgrade170Home, "config"), XDG_CACHE_HOME: path.join(upgrade170Home, "cache") };
+    const safeTag = previousRelease.replace(/\./g, "");
+    const upgradeHome = path.join(temporary, `upgrade-${safeTag}-home`);
+    const upgradeEnv = { ...process.env, XDG_CONFIG_HOME: path.join(upgradeHome, "config"), XDG_CACHE_HOME: path.join(upgradeHome, "cache") };
     const requests = [];
     let releaseMode = "corrupt";
-    const model = createPrivacyModel({ home: upgrade170Home, env: upgrade170Env, fetchImpl: makeReleaseFetch({ mode: () => releaseMode, requests }) });
+    const model = createPrivacyModel({ home: upgradeHome, env: upgradeEnv, fetchImpl: makeReleaseFetch({ mode: () => releaseMode, requests }) });
 
-    // Seed verified 1.7.0 install (plus an older superseded 1.6.16 dir) + verified text weights + saved privacy_enabled & privacy_images.
+    // Seed verified previous install (plus an older superseded dir) + verified text weights + saved privacy_enabled & privacy_images.
     await fs.mkdir(model.paths.model, { recursive: true });
     for (const file of PRIVACY_MODEL_FILES) {
       await fs.copyFile(path.join(modelDir, file.name), path.join(model.paths.model, file.name));
     }
-    const previousRunner = path.join(model.paths.components, "1.7.0", name);
+    const previousRunner = path.join(model.paths.components, previousRelease, name);
     await fs.mkdir(path.dirname(previousRunner), { recursive: true });
     await fs.writeFile(previousRunner, previousBytes, { mode: 0o700 });
     await fs.writeFile(previousRunner + ".json", JSON.stringify({
-      release: "1.7.0",
+      release: previousRelease,
       abi: PRIVACY_COMPONENT_ABI,
       model_revision: PRIVACY_MODEL_REVISION,
       sha256: previousSha,
     }) + "\n", { mode: 0o600 });
-    const supersededDir = path.join(model.paths.components, "1.6.16");
+    const supersededDir = path.join(model.paths.components, supersededRelease);
     await fs.mkdir(supersededDir, { recursive: true });
     await fs.writeFile(path.join(supersededDir, name), "superseded");
 
-    const settingsFile = userSettingsPath({ home: upgrade170Home, env: upgrade170Env });
+    const settingsFile = userSettingsPath({ home: upgradeHome, env: upgradeEnv });
     await fs.mkdir(path.dirname(settingsFile), { recursive: true });
     await fs.writeFile(settingsFile, JSON.stringify({
       privacy_enabled: true,
@@ -422,49 +432,62 @@ try {
       privacy_images: true,
     }) + "\n");
 
-    const privacy = createLocalPrivacy({ home: upgrade170Home, env: upgrade170Env, model });
+    const privacy = createLocalPrivacy({ home: upgradeHome, env: upgradeEnv, model });
     try {
-      // 4a) Corrupt target download fails SHA-256 while preserving working 1.7.0 text + image OCR redaction.
+      // 4a) Corrupt target download fails SHA-256 while preserving working previous text + image OCR redaction.
       await waitFor(
         () => privacy.snapshot().state === "ready" && privacy.snapshot().component_update === "error" && !model.busy(),
-        "installed 1.7.0 ready with failed upgrade",
+        `installed ${previousRelease} ready with failed upgrade`,
       );
       const fallbackSnap = privacy.snapshot();
-      assert.equal(fallbackSnap.component_release, "1.7.0");
+      assert.equal(fallbackSnap.component_release, previousRelease);
       assert.equal(fallbackSnap.target_component_release, PRIVACY_COMPONENT_RELEASE);
       assert.equal(fallbackSnap.image_masking, true);
       assert.equal(fallbackSnap.component_update_error, "ccdx_privacy_download_invalid");
       if (expectedSystemOcr) assert.equal(fallbackSnap.system_ocr, expectedSystemOcr);
       await assert.rejects(fs.access(model.paths.runner));
-      await verifyRealImageRedaction(privacy, model, "previous_1.7.0_fallback_os_ocr");
+      await verifyRealImageRedaction(privacy, model, `previous_${previousRelease}_fallback_os_ocr`);
 
-      // 4b) Normal upgrade_component switches 1.7.0 -> target without re-downloading HF weights and keeps 1.7.0 as N-1 rollback.
+      // 4b) Normal upgrade_component switches previous -> target without re-downloading HF weights and keeps previous as N-1 rollback.
       requests.length = 0;
       releaseMode = "valid";
       await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
       await waitFor(
         () => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready" && privacy.snapshot().component_release === PRIVACY_COMPONENT_RELEASE,
-        "upgrade 1.7.0 -> target ready",
+        `upgrade ${previousRelease} -> target ready`,
       );
       const upgradedSnap = privacy.snapshot();
       assert.equal(upgradedSnap.component_release, PRIVACY_COMPONENT_RELEASE);
       assert.equal(upgradedSnap.target_component_release, PRIVACY_COMPONENT_RELEASE);
       assert.equal(upgradedSnap.image_masking, true);
+      assert.equal(upgradedSnap.ppocr_supported, process.platform === "win32");
       assert.equal(upgradedSnap.component_update, null);
       assert.equal(upgradedSnap.component_update_error, null);
       if (expectedSystemOcr) assert.equal(upgradedSnap.system_ocr, expectedSystemOcr);
+      if (process.platform === "darwin") {
+        assert.deepEqual(upgradedSnap.ocr_engines, ["vision"]);
+      } else if (process.platform === "win32") {
+        assert.ok(upgradedSnap.ocr_engines.includes("winocr") && upgradedSnap.ocr_engines.includes("ppocr"));
+      }
       assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)));
       assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${name}`)));
-      assert.equal(requests.some(u => u.includes("huggingface.co")), false, "component upgrade from 1.7.0 must reuse verified text model weights");
+      assert.equal(requests.some(u => u.includes("huggingface.co")), false, `component upgrade from ${previousRelease} must reuse verified text model weights`);
       const remaining = (await fs.readdir(model.paths.components)).sort();
-      assert.deepEqual(remaining, ["1.7.0", PRIVACY_COMPONENT_RELEASE].sort());
+      assert.deepEqual(remaining, [previousRelease, PRIVACY_COMPONENT_RELEASE].sort());
 
-      await verifyRealImageRedaction(privacy, model, "upgrade_1.7.0_to_target_os_ocr");
+      await verifyRealImageRedaction(privacy, model, `upgrade_${previousRelease}_to_target_os_ocr`);
     } finally {
       privacy.close();
       await model.stopAndWait().catch(() => {});
       model.close();
     }
+  }
+
+  if (previous170Dir) {
+    await verifyPreviousReleaseUpgrade("1.7.0", previous170Dir, "1.6.16");
+  }
+  if (previous173Dir) {
+    await verifyPreviousReleaseUpgrade("1.7.3", previous173Dir, "1.7.0");
   }
 
   console.log(JSON.stringify({ platform: process.platform, arch: process.arch, results }));

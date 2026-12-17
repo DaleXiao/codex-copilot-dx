@@ -207,8 +207,18 @@ export function createLocalPrivacy(options = {}) {
   initialized = true;
   const splitWindowsAntigravity = env.CCDX_ANTIGRAVITY_PRIVACY_PIECES === "1";
   const revision = saved => createHash("sha256").update(JSON.stringify(saved)).digest("hex");
-  const snapshot = () => { const saved = settings(), detector = model.snapshot(), detectionSnap = detection.snapshot(), ruleStats = rules.stats(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0;return { ...detector, ...saved,
+  const isPpocrSupported = (detector = model.snapshot?.() || {}) => (
+    detector.ppocr_supported !== undefined
+      ? Boolean(detector.ppocr_supported)
+      : Array.isArray(detector.ocr_engines) && detector.ocr_engines.length > 0
+        ? detector.ocr_engines.includes("ppocr")
+        : Boolean(paths.ppocrSupported)
+  );
+  const effectiveOcrEngine = (engine, ppocrSupported) => (!ppocrSupported && engine === "ppocr" ? "system" : engine);
+  const snapshot = () => { const saved = settings(), detector = model.snapshot(), detectionSnap = detection.snapshot(), ruleStats = rules.stats(), behindRemaining = behindUntil > now() ? behindUntil - now() : 0, ppocrSupported = isPpocrSupported(detector);return { ...detector, ...saved,
+    ocr_engine: effectiveOcrEngine(saved.ocr_engine, ppocrSupported),
     image_masking_supported: detector.image_masking_supported ?? (detector.image_masking === true ? true : Boolean(paths.imageMaskingSupported)),
+    ppocr_supported: ppocrSupported,
     effective_enabled: saved.enabled && detector.state === "ready",
     behind_until: behindRemaining > 0 ? new Date(behindUntil).toISOString() : null, behind_remaining_ms: behindRemaining,
     behind_wait_ms: behindWaitMs, normal_wait_ms: balancedWaitMs,
@@ -302,12 +312,13 @@ export function createLocalPrivacy(options = {}) {
     if (signal?.aborted) { session.release();throw signal.reason; }
     let imageResult = null;
     if (saved.images && requestHasInlineImages(session.body, protocol)) {
+      const ppocrSupported = isPpocrSupported();
       try {
         imageResult = await maskPrivacyImages(session.body, {
           protocol,
           mode: saved.mode,
           personal: saved.personal,
-          engine: saved.ocr_engine,
+          engine: effectiveOcrEngine(saved.ocr_engine, ppocrSupported),
           ocrImage: typeof model.ocrImage === "function"
             ? args => model.ocrImage(args)
             : async () => ({ unread: true, reason: paths.imageMaskingSupported ? "component_upgrade_required" : "platform_unsupported" }),
@@ -454,9 +465,11 @@ export function createLocalPrivacy(options = {}) {
       triggerComponentUpgrade();
     } else if (input.action === "ocr_engine") {
       if (!PRIVACY_OCR_ENGINES.includes(input.ocr_engine)) throw privacyFailure("action_invalid");
+      if (input.ocr_engine === "ppocr" && !snapshot().ppocr_supported) throw privacyFailure("ocr_platform_unsupported");
       save({ privacy_ocr_engine: input.ocr_engine }, input.revision);
     } else if (input.action === "ocr_download") {
       if (!snapshot().image_masking_supported) throw privacyFailure("image_platform_unsupported");
+      if (!snapshot().ppocr_supported) throw privacyFailure("ocr_platform_unsupported");
       if (typeof model.downloadOcr !== "function") throw privacyFailure("download_unavailable");
       if (ocrPending) return snapshot();
       const work = model.downloadOcr();

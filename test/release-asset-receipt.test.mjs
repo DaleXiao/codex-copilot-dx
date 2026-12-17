@@ -65,8 +65,8 @@ test("release manifest couples privacy_component version, targets, and assets wi
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const version = manifest.version;
   assert.ok(manifest.privacy_component, "package-manifest.json must declare privacy_component metadata");
-  assert.equal(version, "1.7.3");
-  assert.equal(manifest.privacy_component.release, "1.7.3");
+  assert.equal(version, "1.7.4");
+  assert.equal(manifest.privacy_component.release, "1.7.4");
   assert.equal(manifest.privacy_component.release, PRIVACY_COMPONENT_RELEASE);
   assert.equal(manifest.privacy_component.abi, 1);
   assert.deepEqual([...manifest.privacy_component.targets].sort(), ["darwin-arm64", "win32-arm64", "win32-x64"]);

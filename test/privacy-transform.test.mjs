@@ -663,4 +663,19 @@ test("recognized secret context preserves short labelled PINs/passcodes and exte
     assert.equal(session.restoreText(session.body.messages[0].content), text);
     session.release();
   }
+
+  // Call-expression exclusion must still run before the secret-context override so
+  // ordinary code references after secret-shaped labels are forwarded unchanged.
+  const callExpressions = [
+    [join("const tok", "en = ", "get", "Token();"), join("get", "Token")],
+    [join("const api", "Key = ", "auth.", "getKey();"), join("auth.", "getKey")],
+    [join("const pass", "word = ", "read", "Secret();"), join("read", "Secret")],
+    [join("sec", "ret: ", "load", "Token()"), join("load", "Token")],
+  ];
+  for (const [text, target] of callExpressions) {
+    const session = await maskPrivacyRequest(body(text), { ...options, personal: true, find: mkFind(target) });
+    assert.equal(session.count, 0, `expected call expression not masked: "${target}" in "${text}"`);
+    assert.equal(session.body.messages[0].content, text);
+    session.release();
+  }
 });

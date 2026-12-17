@@ -406,11 +406,11 @@ function modelSpanFits(text, start, end, label) {
   if (asciiWordChar.test(value[0]) && start > 0 && asciiIdentChar.test(text[start - 1])) return false;
   if (asciiWordChar.test(value[value.length - 1]) && end < text.length && asciiIdentChar.test(text[end])) return false;
   if (label === "common_secret") {
+    if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
     // Preserve recognized secret context before applying false-positive filters so
     // short labelled PINs/passcodes and extension-shaped passwords stay masked.
     if (hasSecretKeywordPrefix(text, start)) return true;
     if (value.length < 4) return false;
-    if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
     if (/^\d+$/.test(value)) return false;
     if (fileExtensionSpan.test(value)) return false;
     if (start > 0 && text[start - 1] === "." && bareExtensionWord.test(value)) return false;

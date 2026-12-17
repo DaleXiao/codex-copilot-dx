@@ -64,6 +64,7 @@ export async function createServiceWorker({ processObj = process } = {}) {
     try {
       let value;
       if (message.action === 'inspect') value = handlers.inspect();
+      else if (message.action === 'probe') value = handlers.probe ? handlers.probe() : handlers.inspect();
       else if (message.action === 'commit') { value = handlers.inspect();await handlers.activate?.();preserving = false;draining = false; }
       else if (message.action === 'resume') {
         try { if (released) { await handlers.resume?.();released = false; } }

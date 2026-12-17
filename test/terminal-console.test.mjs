@@ -172,3 +172,26 @@ test("terminal notices preserve closing text, expose last_notice_at, and auto-cl
   assert.ok(f.terminal.snapshot().last_notice.length <= 360);
   f.terminal.cleanup();
 });
+
+test("idle subscribed terminal backs off timer wakeups to the 10s snapshot cadence", () => {
+  const timers = new Map();
+  let time = 1000;
+  const terminal = createTerminalConsole({
+    env: {},
+    output: { isTTY: true, columns: 100, rows: 30, write() {} },
+    errorOutput: { isTTY: true },
+    now: () => time,
+    snapshot: () => ({ uptime_ms: 1000, model_activity: { active: 0 }, requests: { by_route: { responses: { active: 0, total: 0 } } } }),
+    subscribe: () => () => {},
+    timers: { setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); } },
+  });
+  terminal.start();
+  const [firstFn, firstDelay] = [...timers.entries()][0];
+  assert.equal(firstDelay, 10000);
+  timers.delete(firstFn);
+  time += firstDelay;
+  firstFn();
+  const [, secondDelay] = [...timers.entries()][0];
+  assert.equal(secondDelay, 10000);
+  terminal.cleanup();
+});

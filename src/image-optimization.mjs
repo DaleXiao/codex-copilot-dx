@@ -186,11 +186,16 @@ export function resetImageOptimizationCacheForTests({ sharpImporter: nextImporte
   sharpImporter = typeof nextImporter === "function" ? nextImporter : () => import("sharp");
 }
 
+function configureSharp(sharpFn) {
+  if (typeof sharpFn?.cache === "function") sharpFn.cache(false);
+  if (typeof sharpFn?.concurrency === "function") sharpFn.concurrency(Math.min(IMG_CONCURRENCY, DEFAULT_IMG_CONCURRENCY));
+  return sharpFn;
+}
+
 async function sharp() {
-  const pending = (sharpImport ||= Promise.resolve().then(() => sharpImporter()));
+  const pending = (sharpImport ||= Promise.resolve().then(() => sharpImporter()).then((mod) => configureSharp(mod?.default || mod)));
   try {
-    const mod = await pending;
-    return mod.default || mod;
+    return await pending;
   } catch (error) {
     if (sharpImport === pending) sharpImport = null;
     throw error;

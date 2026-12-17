@@ -454,6 +454,26 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
           earlyIntegration.retireImages();
           setImmediate(() => void clientVersions.refresh().catch(() => {}));
         },
+        probe: () => {
+          const probe = activeServer.ccdxActivityProbe?.();
+          if (!probe) {
+            const data = activeServer.ccdxSnapshot(), routes = data.requests.by_route;
+            const gatewayRunning = data.gemini?.enterprise_gateway_running === true && serviceControl.applicationControl.antigravityGatewayInUse();
+            const gatewayBusy = activeServer.ccdxGatewayBusy?.() === true;
+            return {
+              antigravity_gateway_active: gatewayRunning && gatewayBusy,
+              busy: activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || data.models.refresh_in_flight === true || data.model_activity.active === null || data.model_activity.active > 0,
+              activity: { active: data.model_activity.active || 0, total: ["responses", "responses_compact", "messages", "antigravity", "search"].reduce((n, key) => n + (routes[key]?.total || 0), data.image_generation?.total || 0) },
+            };
+          }
+          const gatewayRunning = probe.antigravity_gateway_running === true && serviceControl.applicationControl.antigravityGatewayInUse();
+          const gatewayBusy = activeServer.ccdxGatewayBusy?.() === true;
+          return {
+            antigravity_gateway_active: gatewayRunning && gatewayBusy,
+            busy: activeServer.ccdxBusy() || clientIntegration.busy() || serviceControl.busy() || probe.refresh_in_flight === true || probe.active > 0,
+            activity: { active: probe.active || 0, total: probe.total || 0 },
+          };
+        },
         inspect: () => {
           const data = activeServer.ccdxSnapshot(), routes = data.requests.by_route;
           let fingerprint = null;try { fingerprint = clientStateFingerprint(); } catch {}

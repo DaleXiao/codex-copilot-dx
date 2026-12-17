@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eligiblePatch, inspectNightlyRuntimes, lookupNightlyRelease, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
+import { eligiblePatch, inspectNightlyRuntimes, listActiveProcessCommands, lookupNightlyRelease, nightlyWindow, NIGHTLY_IDLE_MS, pruneNightlyRuntimes, readProcessStartTime, retainCurrentRuntime } from '../src/nightly-update.mjs';
 import { prepareNightlyRelease } from '../src/nightly-update.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -539,33 +539,280 @@ test('lookupNightlyRelease preserves release_unavailable when cancelling a non-O
   assert.equal(cancelled, 1);
 });
 
-test('inspectNightlyRuntimes reports older unowned snapshots without reclaiming them', async t => {
+test('listActiveProcessCommands validates self presence, resolves relevant cwds, and fails closed on errors', async () => {
+  const selfPid = process.pid;
+  const darwin = await listActiveProcessCommands({
+    platform: 'darwin',
+    exec: async (bin) => bin.endsWith('lsof')
+      ? { stdout: `p42\nn/tmp/other-cwd\n` }
+      : { stdout: `  1 /sbin/launchd\n 42 /opt/homebrew/bin/node bin/cli.mjs\n ${selfPid} /usr/local/bin/node /tmp/test.mjs\n` },
+  });
+  assert.deepEqual(darwin, [
+    { pid: 1, command: '/sbin/launchd', cwd: null },
+    { pid: 42, command: '/opt/homebrew/bin/node bin/cli.mjs', cwd: '/tmp/other-cwd' },
+    { pid: selfPid, command: '/usr/local/bin/node /tmp/test.mjs', cwd: process.cwd() },
+  ]);
+  assert.equal(await listActiveProcessCommands({
+    platform: 'darwin',
+    exec: async () => ({ stdout: '  1 /sbin/launchd\n' }),
+  }), null, 'missing self PID must fail closed');
+  const win = await listActiveProcessCommands({
+    platform: 'win32',
+    exec: async () => ({ stdout: `4\tSystem\r\n${selfPid}\tnode.exe C:\\\\ccdx\\\\cli.mjs\r\n` }),
+  });
+  assert.deepEqual(win, [
+    { pid: 4, command: 'System', cwd: null },
+    { pid: selfPid, command: 'node.exe C:\\\\ccdx\\\\cli.mjs', cwd: process.cwd() },
+  ]);
+  assert.equal(await listActiveProcessCommands({
+    platform: 'linux',
+    exec: async () => { throw new Error('ps failed'); },
+  }), null);
+});
+
+test('inspectNightlyRuntimes and reclaimLegacyUnowned enforce age, process table, and boot-time proofs', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-legacy-prune-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const unused = path.join(root, 'current-old111');
+  const preBootUnused = path.join(root, 'current-old111');
+  const postBootUnused = path.join(root, 'current-old333');
   const inUse = path.join(root, 'current-old222');
-  const fresh = path.join(root, 'current-new333');
-  const partial = path.join(root, 'current-inc444');
+  const fresh = path.join(root, 'current-new444');
+  const partial = path.join(root, 'current-inc555');
   fs.mkdirSync(partial, { recursive: true });
-  for (const dir of [unused, inUse, fresh]) {
+  for (const dir of [preBootUnused, postBootUnused, inUse, fresh]) {
     fs.mkdirSync(path.join(dir, 'codex-copilot-dx'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'codex-copilot-dx', 'package.json'), '{"version":"1.6.4"}');
   }
-  const ancient = new Date(Date.now() - 25 * 60 * 60 * 1000);
-  fs.utimesSync(unused, ancient, ancient);
-  fs.utimesSync(inUse, ancient, ancient);
-  fs.utimesSync(partial, ancient, ancient);
+  const nowMs = Date.now();
+  const bootTimeMs = nowMs - 36 * 60 * 60 * 1000;
+  const beforeBoot = new Date(bootTimeMs - 2 * 60 * 60 * 1000);
+  const afterBoot = new Date(nowMs - 25 * 60 * 60 * 1000);
+  for (const [dir, ts] of [[preBootUnused, beforeBoot], [postBootUnused, afterBoot], [inUse, beforeBoot], [partial, afterBoot]]) {
+    fs.utimesSync(dir, ts, ts);
+    const pkg = path.join(dir, 'codex-copilot-dx', 'package.json');
+    if (fs.existsSync(pkg)) fs.utimesSync(pkg, ts, ts);
+  }
 
-  const summary = await inspectNightlyRuntimes(root);
-  assert.equal(summary.total, 4);
-  assert.equal(summary.legacyUnowned, 2);
+  const summary = await inspectNightlyRuntimes(root, { now: () => nowMs });
+  assert.equal(summary.total, 5);
+  assert.equal(summary.legacyUnowned, 3);
   assert.equal(summary.partial, 1);
 
-  // Default prune preserves both complete unowned runtimes.
-  await pruneNightlyRuntimes(root);
-  assert.equal(fs.existsSync(unused), true);
+  // Default prune preserves all complete unowned runtimes and cleans partial residue.
+  await pruneNightlyRuntimes(root, { now: () => nowMs, listProcessCommands: async () => [] });
+  assert.equal(fs.existsSync(preBootUnused), true);
+  assert.equal(fs.existsSync(postBootUnused), true);
   assert.equal(fs.existsSync(inUse), true);
   assert.equal(fs.existsSync(partial), false);
 
+  // Opt-in legacy reclaim with null process table fails closed.
+  await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false, listProcessCommands: async () => null,
+  });
+  assert.equal(fs.existsSync(preBootUnused), true);
+  assert.equal(fs.existsSync(postBootUnused), true);
+
+  // While adapter is running, strictly pre-boot unused orphan is safely reclaimed while post-boot and in-use survive.
+  const runningPrune = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: true,
+    listProcessCommands: async () => [`/opt/homebrew/bin/node ${path.join(inUse, 'codex-copilot-dx', 'bin', 'cli.mjs')}`],
+  });
+  assert.equal(runningPrune.removed, 1);
+  assert.equal(runningPrune.skippedRunningLegacy, 1);
+  assert.equal(fs.existsSync(preBootUnused), false);
+  assert.equal(fs.existsSync(postBootUnused), true);
+  assert.equal(fs.existsSync(inUse), true);
+
+  // When adapter is stopped, post-boot verified-unused >24h orphan is also reclaimed while in-use and fresh survive.
+  const stoppedPrune = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    listProcessCommands: async () => [`/opt/homebrew/bin/node ${path.join(inUse, 'codex-copilot-dx', 'bin', 'cli.mjs')}`],
+  });
+  assert.equal(stoppedPrune.removed, 1);
+  assert.equal(stoppedPrune.skippedRunningLegacy, 0);
+  assert.equal(fs.existsSync(postBootUnused), false);
+  assert.equal(fs.existsSync(inUse), true);
   assert.equal(fs.existsSync(fresh), true);
+});
+
+test('nightly scheduler skips worker probes outside the nightly window and uses lightweight probes until update apply', async () => {
+  let clock = new Date(2026, 9, 25, 14, 0), probes = 0, inspects = 0, appliedBaseline = null;
+  const phases = [];
+  const scheduler = createNightlyScheduler({
+    enabled: () => true,
+    now: () => clock,
+    currentVersion: () => '1.7.3',
+    probe: async () => { probes++; return { busy: false, antigravity_gateway_active: false, activity: { active: 0, total: 5 } }; },
+    inspect: async () => { inspects++; return { busy: false, antigravity_gateway_active: false, fingerprint: 'fp-full', business: [], activity: { active: 0, total: 5 } }; },
+    lookup: async () => ({ version: '1.7.4', published_at: new Date(+clock - 90_000_000).toISOString() }),
+    prepare: async () => ({ cleanup() {} }),
+    apply: async (_candidate, baseline) => { appliedBaseline = baseline; },
+    status: value => phases.push(value.phase),
+  });
+
+  // Outside 00:00-03:59: zero probe/inspect IPC calls and deduplicated 'watching' status.
+  for (let i = 0; i < 5; i++) {
+    clock = new Date(+clock + 60_000);
+    await scheduler.tick();
+  }
+  assert.equal(probes, 0);
+  assert.equal(inspects, 0);
+  assert.deepEqual(phases, ['watching']);
+
+  // Enter the nightly window at 00:00: must observe a full 10-minute idle interval via lightweight probe, then full inspect once on apply.
+  clock = new Date(2026, 9, 26, 0, 0);
+  await scheduler.tick();
+  for (let i = 0; i < 10; i++) {
+    clock = new Date(+clock + 60_000);
+    await scheduler.tick();
+  }
+  assert.equal(probes, 11);
+  assert.equal(inspects, 1);
+  assert.equal(appliedBaseline?.fingerprint, 'fp-full');
+
+  // Subsequent ticks on the same attempted day skip probes completely.
+  clock = new Date(+clock + 60_000);
+  await scheduler.tick();
+  assert.equal(probes, 11);
+  assert.equal(inspects, 1);
+  await scheduler.close();
+});
+
+test('service worker routes probe action to handlers.probe when provided and falls back to handlers.inspect', async () => {
+  const { createServiceWorker } = await import('../src/service-worker.mjs');
+  const { EventEmitter } = await import('node:events');
+  const proc = new EventEmitter();
+  const sent = [];
+  proc.send = msg => { sent.push(msg); };
+  const pending = createServiceWorker({ processObj: proc });
+  proc.emit('message', { type: 'ccdx:init', protocol: 1 });
+  const worker = await pending;
+  let probeCalls = 0, inspectCalls = 0;
+  await worker.ready({
+    probe: () => { probeCalls++; return { busy: false, activity: { active: 0, total: 2 } }; },
+    inspect: () => { inspectCalls++; return { busy: false, activity: { active: 0, total: 2 }, fingerprint: 'fp', business: [] }; },
+    stop: async () => {},
+  });
+  proc.emit('message', { type: 'ccdx:call', id: 1, action: 'probe' });
+  while (!sent.some(m => m.type === 'ccdx:reply' && m.id === 1)) await new Promise(resolve => setImmediate(resolve));
+  const reply = sent.find(m => m.type === 'ccdx:reply' && m.id === 1);
+  assert.equal(reply.error, undefined);
+  assert.equal(reply.value.activity.total, 2);
+  assert.equal(probeCalls, 1);
+  assert.equal(inspectCalls, 1, 'inspect only ran once during ready()');
+});
+
+test('reclaimLegacyUnowned preserves snapshots used via relative entry points and fails closed on unresolved relevant processes', async t => {
+  const { spawn } = await import('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-legacy-rel-'));
+  const unrelated = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-unrelated-cwd-'));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(unrelated, { recursive: true, force: true });
+  });
+  const snapshot = path.join(root, 'current-rel111');
+  const pkgDir = path.join(snapshot, 'codex-copilot-dx');
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"version":"1.6.4"}');
+  const entry = path.join(pkgDir, 'hold.mjs');
+  fs.writeFileSync(entry, 'process.stdout.write("ready\\n"); setInterval(() => {}, 60_000);\n');
+  const nowMs = Date.now();
+  const bootTimeMs = nowMs - 36 * 60 * 60 * 1000;
+  const beforeBoot = new Date(bootTimeMs - 2 * 60 * 60 * 1000);
+  fs.utimesSync(snapshot, beforeBoot, beforeBoot);
+  fs.utimesSync(path.join(pkgDir, 'package.json'), beforeBoot, beforeBoot);
+
+  const child = spawn(process.execPath, ['codex-copilot-dx/hold.mjs'], { cwd: snapshot, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('child ready timeout')), 5000);
+    child.stdout.once('data', () => { clearTimeout(timer); resolve(); });
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`child exited early: ${code}`)); });
+  });
+  const realArgv = `${process.execPath} codex-copilot-dx/hold.mjs`;
+
+  // 1. Plain argv without cwd must fail closed rather than deleting a running relative-entry snapshot.
+  const withoutCwd = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    listProcessCommands: async () => [realArgv],
+  });
+  assert.equal(withoutCwd.removed, 0);
+  assert.equal(fs.existsSync(snapshot), true);
+
+  // 2. Relative entry resolved against snapshot cwd preserves the snapshot.
+  const withSnapshotCwd = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    listProcessCommands: async () => [{ pid: child.pid, command: realArgv, cwd: snapshot }],
+  });
+  assert.equal(withSnapshotCwd.removed, 0);
+  assert.equal(fs.existsSync(snapshot), true);
+
+  // 3. Relative entry from parent dir pointing into snapshot also preserves the snapshot.
+  const withParentCwd = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    listProcessCommands: async () => [{ pid: child.pid, command: `${process.execPath} current-rel111/codex-copilot-dx/hold.mjs`, cwd: root }],
+  });
+  assert.equal(withParentCwd.removed, 0);
+  assert.equal(fs.existsSync(snapshot), true);
+
+  // 4. Live process-table scan preserves the running child snapshot on macOS/Linux.
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    const live = await pruneNightlyRuntimes(root, {
+      now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    });
+    assert.equal(live.removed, 0);
+    assert.equal(fs.existsSync(snapshot), true);
+  }
+
+  // 5. Once the process is proven to run from an unrelated cwd, reclamation succeeds.
+  child.kill('SIGKILL');
+  const unrelatedPrune = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, bootTimeMs, reclaimLegacyUnowned: true, adapterRunning: false,
+    listProcessCommands: async () => [{ pid: 999_999, command: `${process.execPath} bin/unrelated.mjs`, cwd: unrelated }],
+  });
+  assert.equal(unrelatedPrune.removed, 1);
+  assert.equal(fs.existsSync(snapshot), false);
+});
+
+test('pruneNightlyRuntimes reads uptime lazily and never fails normal cleanup when os.uptime throws EPERM', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccdx-uptime-eperm-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const partial = path.join(root, 'current-prt111');
+  const legacy = path.join(root, 'current-leg222');
+  fs.mkdirSync(partial, { recursive: true });
+  fs.mkdirSync(path.join(legacy, 'codex-copilot-dx'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'codex-copilot-dx', 'package.json'), '{"version":"1.6.4"}');
+  const nowMs = Date.now();
+  const ancient = new Date(nowMs - 48 * 60 * 60 * 1000);
+  fs.utimesSync(partial, ancient, ancient);
+  fs.utimesSync(legacy, ancient, ancient);
+  fs.utimesSync(path.join(legacy, 'codex-copilot-dx', 'package.json'), ancient, ancient);
+
+  let uptimeCalls = 0;
+  const throwingUptime = () => {
+    uptimeCalls++;
+    const error = new Error('operation not permitted');
+    error.code = 'EPERM';
+    throw error;
+  };
+
+  // Normal cleanup (reclaimLegacyUnowned=false) must NOT call uptime at all and still removes stale partials.
+  const normal = await pruneNightlyRuntimes(root, { now: () => nowMs, uptime: throwingUptime });
+  assert.equal(uptimeCalls, 0);
+  assert.equal(normal.removed, 1);
+  assert.equal(fs.existsSync(partial), false);
+  assert.equal(fs.existsSync(legacy), true);
+
+  // Legacy cleanup with adapterRunning=true treats unavailable uptime as no proof of pre-boot ownership (no throw, kept).
+  fs.mkdirSync(partial, { recursive: true });
+  fs.utimesSync(partial, ancient, ancient);
+  const legacyRun = await pruneNightlyRuntimes(root, {
+    now: () => nowMs, uptime: throwingUptime, reclaimLegacyUnowned: true, adapterRunning: true,
+    listProcessCommands: async () => [{ pid: process.pid, command: `${process.execPath} /tmp/self.mjs`, cwd: os.tmpdir() }],
+  });
+  assert.equal(uptimeCalls, 1);
+  assert.equal(legacyRun.removed, 1, 'stale partial still removed even when uptime fails');
+  assert.equal(legacyRun.skippedRunningLegacy, 1, 'legacy snapshot preserved when boot time is unavailable');
+  assert.equal(fs.existsSync(partial), false);
+  assert.equal(fs.existsSync(legacy), true);
 });

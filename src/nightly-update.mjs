@@ -156,56 +156,300 @@ async function findRuntimePayload(directory) {
 const LEGACY_UNOWNED_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 const PRE_BOOT_MARGIN_MS = 60_000;
 
-export async function listActiveProcessCommands({ platform = process.platform, exec = run, signal } = {}) {
+function tokenizeCommand(command, platform = process.platform) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaped) { current += ch; escaped = false; continue; }
+    if (platform !== 'win32' && ch === '\\' && quote !== "'") { escaped = true; continue; }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (current) { tokens.push(current); current = ''; }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function isAbsolutePathForPlatform(value, platform = process.platform) {
+  if (!value || typeof value !== 'string') return false;
+  if (platform === 'win32') return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+  return path.isAbsolute(value);
+}
+
+function executableBasename(token, platform = process.platform) {
+  if (!token) return '';
+  const cleaned = platform === 'win32' ? token.replace(/\\/g, '/') : token;
+  const base = path.posix.basename(cleaned).toLowerCase();
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+}
+
+function isRelevantRuntimeCommand(command, platform = process.platform) {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  const lower = command.toLowerCase();
+  if (lower.includes('codex-copilot-dx') || /\bccdx\b/.test(lower)) return true;
+  const tokens = tokenizeCommand(command, platform);
+  if (!tokens.length) return false;
+  const runtimeBins = new Set(['node', 'nodejs', 'ccdx', 'codex-copilot-dx', 'npm', 'npx']);
+  let idx = 0;
+  if (executableBasename(tokens[0], platform) === 'env') {
+    idx = 1;
+    while (idx < tokens.length && (tokens[idx].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) idx++;
+  }
+  return idx < tokens.length && runtimeBins.has(executableBasename(tokens[idx], platform));
+}
+
+async function readProcessCwds(pids, { platform = process.platform, exec = run, signal } = {}) {
+  const cwds = new Map();
+  const unique = [...new Set(pids.filter(pid => Number.isSafeInteger(pid) && pid > 0))];
+  const foreign = [];
+  for (const pid of unique) {
+    if (pid === process.pid) {
+      try { cwds.set(pid, process.cwd()); } catch {}
+    } else {
+      foreign.push(pid);
+    }
+  }
+  if (!foreign.length) return cwds;
+  if (platform === 'linux') {
+    await Promise.all(foreign.map(async pid => {
+      try {
+        const link = await fs.promises.readlink(`/proc/${pid}/cwd`);
+        if (link) cwds.set(pid, link);
+      } catch { /* Process exited or permission denied; leave unresolved to fail closed. */ }
+    }));
+    return cwds;
+  }
+  if (platform === 'darwin') {
+    try {
+      const { stdout } = await exec('/usr/sbin/lsof', ['-a', '-d', 'cwd', '-Fn', '-p', foreign.join(',')], {
+        encoding: 'utf8', timeout: 3000, maxBuffer: 4 * 1024 * 1024, signal,
+        env: { LC_ALL: 'C', LANG: 'C' },
+      });
+      let currentPid = null;
+      for (const line of String(stdout || '').split('\n')) {
+        if (!line) continue;
+        if (line[0] === 'p') {
+          const parsed = Number(line.slice(1).trim());
+          currentPid = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+        } else if (line[0] === 'n' && currentPid !== null) {
+          const value = line.slice(1);
+          if (value) cwds.set(currentPid, value);
+        }
+      }
+    } catch { /* lsof unavailable or restricted; leave foreign CWDs unresolved to fail closed. */ }
+  }
+  return cwds;
+}
+
+export async function listActiveProcessCommands({ platform = process.platform, exec = run, readCwds = readProcessCwds, signal } = {}) {
   try {
     if (platform === 'darwin' || platform === 'linux') {
       const { stdout } = await exec(platform === 'darwin' ? '/bin/ps' : 'ps', ['-axww', '-o', 'pid=,args='], {
         encoding: 'utf8', timeout: 3000, maxBuffer: 8 * 1024 * 1024, signal,
         env: { LC_ALL: 'C', LANG: 'C' },
       });
-      const commands = [];
+      const entries = [];
       let seenSelf = false;
       for (const line of String(stdout || '').split('\n')) {
         const match = /^\s*(\d+)\s+(.*)$/.exec(line);
         if (!match) continue;
-        if (Number(match[1]) === process.pid) seenSelf = true;
-        if (match[2]) commands.push(match[2]);
+        const pid = Number(match[1]);
+        const command = match[2];
+        if (pid === process.pid) seenSelf = true;
+        if (command) entries.push({ pid, command, cwd: null });
       }
-      return seenSelf && commands.length > 0 ? commands : null;
+      if (!seenSelf || entries.length === 0) return null;
+      if (typeof readCwds === 'function') {
+        const relevantPids = entries
+          .filter(entry => isRelevantRuntimeCommand(entry.command, platform))
+          .map(entry => entry.pid);
+        if (relevantPids.length) {
+          try {
+            const cwds = await readCwds(relevantPids, { platform, exec, signal });
+            if (cwds instanceof Map) {
+              for (const entry of entries) {
+                if (cwds.has(entry.pid)) entry.cwd = cwds.get(entry.pid);
+              }
+            }
+          } catch { /* Leave CWDs null to fail closed for ambiguous relevant processes. */ }
+        }
+      }
+      return entries;
     }
     if (platform === 'win32') {
       const script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
       const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
         encoding: 'utf8', timeout: 3000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal,
       });
-      const commands = [];
+      const entries = [];
       let seenSelf = false;
       for (const line of String(stdout || '').split(/\r?\n/)) {
         const tab = line.indexOf('\t');
         if (tab <= 0) continue;
         const pid = Number(line.slice(0, tab).trim());
         if (pid === process.pid) seenSelf = true;
-        const cmd = line.slice(tab + 1).trim();
-        if (cmd) commands.push(cmd);
+        const command = line.slice(tab + 1).trim();
+        if (command) entries.push({ pid, command, cwd: pid === process.pid ? process.cwd() : null });
       }
-      return seenSelf && commands.length > 0 ? commands : null;
+      return seenSelf && entries.length > 0 ? entries : null;
     }
   } catch { /* Treat unreadable process tables conservatively. */ }
   return null;
 }
 
+function normalizePathForCompare(value, platform = process.platform) {
+  const sep = platform === 'win32' ? '\\' : '/';
+  const normalized = platform === 'win32' ? value.replace(/\//g, '\\') : value;
+  const trimmed = normalized.length > 1 && normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized;
+  return (platform === 'darwin' || platform === 'win32') ? trimmed.toLowerCase() : trimmed;
+}
+
+function pathWithinRoots(candidate, roots, platform = process.platform) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const sep = platform === 'win32' ? '\\' : '/';
+  const forms = [path.resolve(candidate)];
+  try {
+    const real = fs.realpathSync(candidate);
+    if (real && !forms.includes(real)) forms.push(real);
+  } catch { /* Candidate may not exist on this host (e.g. cross-platform test fixture). */ }
+  for (const form of forms) {
+    const target = normalizePathForCompare(form, platform);
+    for (const root of roots) {
+      if (target === root || target.startsWith(root + sep)) return true;
+    }
+  }
+  return false;
+}
+
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists',
+  '--redirect-warnings', '--diagnostic-dir', '--heapsnapshot-signal',
+  '--max-old-space-size', '--title', '--input-type',
+]);
+const NODE_PATH_FLAGS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--env-file', '--env-file-if-exists']);
+const NODE_EVAL_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
+function extractNodeScriptRefs(tokens, platform = process.platform) {
+  let idx = 0;
+  if (executableBasename(tokens[0], platform) === 'env') {
+    idx = 1;
+    while (idx < tokens.length && (tokens[idx].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) idx++;
+  }
+  const bin = idx < tokens.length ? executableBasename(tokens[idx], platform) : '';
+  const refs = [];
+  let hasEval = false;
+  let entryScript = null;
+  if (bin === 'node' || bin === 'nodejs') {
+    idx++;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (tok === '--') { idx++; break; }
+      if (tok === '-') { hasEval = true; idx++; break; }
+      if (NODE_EVAL_FLAGS.has(tok)) { hasEval = true; idx += 2; continue; }
+      const eq = tok.indexOf('=');
+      if (tok.startsWith('-') && eq > 0) {
+        const flag = tok.slice(0, eq), val = tok.slice(eq + 1);
+        if (NODE_EVAL_FLAGS.has(flag)) hasEval = true;
+        else if (NODE_PATH_FLAGS.has(flag) && val) refs.push(val);
+        idx++;
+        continue;
+      }
+      if (NODE_VALUE_FLAGS.has(tok)) {
+        const val = tokens[idx + 1];
+        if (NODE_PATH_FLAGS.has(tok) && val) refs.push(val);
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) { idx++; continue; }
+      entryScript = tok;
+      refs.push(tok);
+      idx++;
+      break;
+    }
+    for (; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      if (tok && !tok.startsWith('-')) refs.push(tok);
+    }
+    return { isNode: true, bin, hasEval, entryScript, refs };
+  }
+  // For ccdx / codex-copilot-dx / npm / npx wrappers, collect non-flag path tokens.
+  for (let i = idx; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok || tok.startsWith('-')) continue;
+    refs.push(tok);
+  }
+  return { isNode: false, bin, hasEval, entryScript: tokens[idx] || null, refs };
+}
+
 function processCommandsUseDirectory(commands, directory, platform = process.platform) {
-  const candidates = [path.resolve(directory)];
+  const rawRoots = [path.resolve(directory)];
   try {
     const real = fs.realpathSync(directory);
-    if (real && !candidates.includes(real)) candidates.push(real);
+    if (real && !rawRoots.includes(real)) rawRoots.push(real);
   } catch { /* Keep resolved path when realpath is unavailable. */ }
   const fold = platform === 'darwin' || platform === 'win32';
-  const needles = fold ? candidates.map(value => value.toLowerCase()) : candidates;
-  return commands.some(command => {
-    if (typeof command !== 'string' || !command) return false;
+  const needles = fold ? rawRoots.map(value => value.toLowerCase()) : rawRoots;
+  const roots = rawRoots.map(value => normalizePathForCompare(value, platform));
+
+  return commands.some(item => {
+    const entry = typeof item === 'string'
+      ? { pid: null, command: item, cwd: null }
+      : (item && typeof item === 'object' ? item : null);
+    if (!entry || typeof entry.command !== 'string' || !entry.command) return false;
+    const command = entry.command;
+    const cwd = typeof entry.cwd === 'string' && entry.cwd
+      ? entry.cwd
+      : (entry.pid === process.pid ? (() => { try { return process.cwd(); } catch { return null; } })() : null);
+
+    // 1. Direct absolute path substring match (handles any path formatting).
     const haystack = fold ? command.toLowerCase() : command;
-    return needles.some(needle => haystack.includes(needle));
+    if (needles.some(needle => haystack.includes(needle))) return true;
+
+    // 2. Process working directory inside the candidate snapshot directory.
+    if (cwd && pathWithinRoots(cwd, roots, platform)) return true;
+
+    // 3. Tokenize argv and resolve absolute/relative references against cwd.
+    const tokens = tokenizeCommand(command, platform);
+    if (!tokens.length) return false;
+    const relevant = isRelevantRuntimeCommand(command, platform);
+    const { isNode, hasEval, entryScript, refs } = extractNodeScriptRefs(tokens, platform);
+
+    for (const tok of [tokens[0], ...refs]) {
+      if (!tok) continue;
+      if (isAbsolutePathForPlatform(tok, platform)) {
+        if (pathWithinRoots(tok, roots, platform)) return true;
+      } else if (cwd && (tok.includes('/') || tok.includes('\\') || tok === '.' || tok === '..' || tok === entryScript)) {
+        if (pathWithinRoots(path.resolve(cwd, tok), roots, platform)) return true;
+      }
+    }
+
+    // 4. Fail closed for relevant Node/CCDX processes whose references cannot be resolved.
+    if (relevant && entry.pid !== process.pid) {
+      if (isNode) {
+        const entryIsAbsolute = isAbsolutePathForPlatform(entryScript, platform);
+        const hasUnresolvedRelativeRef = refs.some(ref => !isAbsolutePathForPlatform(ref, platform)
+          && (ref === entryScript || ref.includes('/') || ref.includes('\\') || /\.[cm]?[jt]s$/i.test(ref)));
+        if (!cwd && (hasEval || !entryIsAbsolute || hasUnresolvedRelativeRef)) return true;
+      } else if (!cwd) {
+        // Non-node relevant command (e.g. `ccdx` / `npx` / wrapper) without a resolvable cwd.
+        const firstAbs = isAbsolutePathForPlatform(tokens[0], platform);
+        if (!firstAbs) return true;
+      }
+    }
+
+    return false;
   });
 }
 
@@ -269,7 +513,7 @@ export async function inspectNightlyRuntimes(root, { now = Date.now, minAgeMs = 
 
 export async function pruneNightlyRuntimes(root, {
   now = Date.now, minAgeMs = 300_000, legacyMinAgeMs = LEGACY_UNOWNED_MIN_AGE_MS,
-  reclaimLegacyUnowned = false, adapterRunning = false, bootTimeMs,
+  reclaimLegacyUnowned = false, adapterRunning = false, bootTimeMs, uptime = os.uptime,
   platform = process.platform, listProcessCommands = listActiveProcessCommands,
   exclude = [], kill = process.kill, readProcessStartTime: readStartTime = readProcessStartTime,
 } = {}) {
@@ -277,9 +521,19 @@ export async function pruneNightlyRuntimes(root, {
   let entries;
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); }
   catch (error) { if (error?.code === 'ENOENT') return { removed: 0, kept: 0, skippedRunningLegacy: 0 };throw error; }
-  const effectiveBootTimeMs = Number.isFinite(bootTimeMs)
-    ? bootTimeMs
-    : (typeof os.uptime === 'function' ? now() - os.uptime() * 1000 : Number.NaN);
+  let cachedBootTimeMs;
+  const resolveBootTimeMs = () => {
+    if (cachedBootTimeMs !== undefined) return cachedBootTimeMs;
+    if (Number.isFinite(bootTimeMs)) return (cachedBootTimeMs = bootTimeMs);
+    if (typeof uptime !== 'function') return (cachedBootTimeMs = Number.NaN);
+    try {
+      const seconds = Number(uptime());
+      cachedBootTimeMs = Number.isFinite(seconds) && seconds >= 0 ? now() - seconds * 1000 : Number.NaN;
+    } catch {
+      cachedBootTimeMs = Number.NaN;
+    }
+    return cachedBootTimeMs;
+  };
   let removed = 0, kept = 0, skippedRunningLegacy = 0;
   let cachedProcessCommands;
   const activeProcessCommands = async () => {
@@ -309,7 +563,7 @@ export async function pruneNightlyRuntimes(root, {
         if (!payloadPath && age >= minAgeMs) {
           await removeRuntimeDirectory(directory);removed++;
         } else if (reclaimLegacyUnowned && payloadPath && age >= Math.max(minAgeMs, legacyMinAgeMs)) {
-          const preBoot = await isStrictlyPreBoot(dirStat, payloadPath, effectiveBootTimeMs);
+          const preBoot = await isStrictlyPreBoot(dirStat, payloadPath, resolveBootTimeMs());
           if (adapterRunning && !preBoot) {
             skippedRunningLegacy++;
             kept++;

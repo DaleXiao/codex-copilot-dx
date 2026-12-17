@@ -47,10 +47,13 @@ test("company PAC preserves direct/proxy/backup decisions and routes only the tw
 
 test("persistent worker streams uploads and replies, preserves cookies, and closes owned process", async t => {
   const f = fixture(t);
-  const env = Object.freeze({ SystemRoot: "C:\\Windows", CODEX_HOME: "unchanged" });
+  const env = Object.freeze({ SYSTEMROOT: "D:\\Windows", PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom", CODEX_HOME: "unchanged" });
   const network = await startWindowsPredictionNetwork({ settings: { autoDetect: true }, spawnImpl: f.spawnImpl, env });
   assert.equal(network.healthy(), true);
   t.after(() => network.close());
+  assert.equal(f.call.command, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(f.call.options.env.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + env.PSMODULEPATH);
+  assert.deepEqual(Object.keys(f.call.options.env).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
   assert.equal(f.call.options.shell, false);assert.equal(f.call.options.windowsHide, true);
   assert.equal(f.call.args.includes("-ExecutionPolicy"), false);
   assert.equal(env.CODEX_HOME, "unchanged");

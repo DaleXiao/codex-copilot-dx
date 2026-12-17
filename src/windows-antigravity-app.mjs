@@ -1,7 +1,7 @@
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { windowsPowerShellEnvironment } from "./windows-command.mjs";
+import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./windows-command.mjs";
 import { createWindowsAntigravityManifest } from "./windows-antigravity-compat.mjs";
 
 const execute = promisify(execFile);
@@ -89,7 +89,7 @@ export const windowsAntigravityPath = value => typeof value === "string" && /^[a
 
 export async function inspectWindowsAntigravity({ env = process.env, home, exec = execute, app, readBundles = publishedBundles } = {}) {
   if (app !== undefined && !windowsAntigravityPath(app)) throw new Error("Unrecognized Antigravity App location");
-  const command = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = windowsPowerShellExecutable(env);
   const childEnv = windowsPowerShellEnvironment({ ...env, CCDX_AGY_INSPECT_APP: app || "" });
   const { stdout } = await exec(command, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", inventory],
     { env: childEnv, encoding: "utf8", timeout: app ? 15000 : 3000, maxBuffer: 64 * 1024, windowsHide: true });

@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
 import https from "node:https";
 import { assertWindowsCodexClosed, installedWindowsPredictionApp, inspectWindowsCodexVersion, windowsPredictionProfile,
-  windowsProxyText, windowsSystemProxy, windowsPrivatePredictionPath, windowsPowerShellEnvironment, windowsPredictionAppProcesses } from "../src/native-prediction-windows.mjs";
+  windowsProxyText, windowsSystemProxy, windowsPrivatePredictionPath, windowsPowerShellEnvironment, windowsPowerShellExecutable, windowsPredictionAppProcesses } from "../src/native-prediction-windows.mjs";
 import { windowsPredictionCertificate } from "../src/windows-prediction-certificate.mjs";
 import { resolveNetworkRoute, networkProxyFor } from "../src/network-route.mjs";
 import { openCodex } from "../src/launcher.mjs";
@@ -34,14 +34,88 @@ test("Windows PowerShell environment normalizes PSModulePath and SystemRoot casi
     PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom",
     CODEX_HOME: "existing",
   });
+  assert.equal(windowsPowerShellExecutable(upperEnv), "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
   const upperChild = windowsPowerShellEnvironment(upperEnv);
   assert.equal(upperChild.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + upperEnv.PSMODULEPATH);
   assert.deepEqual(Object.keys(upperChild).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+  assert.deepEqual(Object.keys(upperChild).filter(key => key.toLowerCase() === "systemroot"), ["SystemRoot"]);
+  assert.equal(upperChild.SystemRoot, "D:\\Windows");
   assert.equal(upperChild.CODEX_HOME, "existing");
+
+  // Idempotent when called repeatedly on an already-normalized environment.
+  assert.deepEqual(windowsPowerShellEnvironment(upperChild), upperChild);
 
   const lowerChild = windowsPowerShellEnvironment(Object.freeze({ psmodulepath: "C:\\user\\Modules" }));
   assert.equal(lowerChild.PSModulePath, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;C:\\user\\Modules");
   assert.deepEqual(Object.keys(lowerChild).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+  assert.equal("SystemRoot" in lowerChild, false);
+
+  // SystemRoot takes precedence over WINDIR regardless of key order.
+  for (const env of [
+    Object.freeze({ WINDIR: "E:\\Windows", SYSTEMROOT: "D:\\Windows" }),
+    Object.freeze({ SYSTEMROOT: "D:\\Windows", WINDIR: "E:\\Windows" }),
+  ]) {
+    assert.equal(windowsPowerShellExecutable(env), "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    assert.equal(windowsPowerShellEnvironment(env).PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules");
+  }
+
+  // Conflicting SystemRoot keys resolve consistently for executable and child env.
+  const conflicting = Object.freeze({ SystemRoot: "D:\\Windows", SYSTEMROOT: "E:\\Windows" });
+  const conflictingChild = windowsPowerShellEnvironment(conflicting);
+  assert.equal(windowsPowerShellExecutable(conflicting), "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(conflictingChild.SystemRoot, "D:\\Windows");
+  assert.deepEqual(Object.keys(conflictingChild).filter(key => key.toLowerCase() === "systemroot"), ["SystemRoot"]);
+  assert.equal(conflictingChild.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules");
+
+  // Conflicting windir/WINDIR keys resolve consistently in both insertion orders.
+  for (const [env, expectedRoot] of [
+    [Object.freeze({ windir: "D:\\Windows", WINDIR: "E:\\Windows" }), "D:\\Windows"],
+    [Object.freeze({ WINDIR: "E:\\Windows", windir: "D:\\Windows" }), "E:\\Windows"],
+  ]) {
+    const child = windowsPowerShellEnvironment(env);
+    assert.equal(windowsPowerShellExecutable(env), `${expectedRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`);
+    assert.equal(child.WINDIR, expectedRoot);
+    assert.deepEqual(Object.keys(child).filter(key => key.toLowerCase() === "windir"), ["WINDIR"]);
+    assert.equal(child.PSModulePath, `${expectedRoot}\\System32\\WindowsPowerShell\\v1.0\\Modules`);
+  }
+
+  // Whitespace-only SYSTEMROOT falls back to WINDIR or C:\Windows.
+  const whitespaceOnly = Object.freeze({ SYSTEMROOT: "   ", PSMODULEPATH: "C:\\custom" });
+  assert.equal(windowsPowerShellExecutable(whitespaceOnly), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(windowsPowerShellEnvironment(whitespaceOnly).PSModulePath, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;C:\\custom");
+});
+
+test("Windows prediction entry points resolve non-C SYSTEMROOT consistently for executable and PSModulePath", async t => {
+  t.mock.method(fs, "existsSync", file => file === archive);
+  const env = Object.freeze({
+    SYSTEMROOT: "D:\\Windows",
+    PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom",
+  });
+  let syncCall;
+  const app = installedWindowsPredictionApp({
+    env,
+    exec(command, args, options) {
+      syncCall = { command, args, options };
+      return JSON.stringify(registration);
+    },
+  });
+  assert.deepEqual(app, { app: executable, family: registration.family });
+  assert.equal(syncCall.command, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(syncCall.options.env.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + env.PSMODULEPATH);
+  assert.deepEqual(Object.keys(syncCall.options.env).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+
+  let asyncCall;
+  const version = await inspectWindowsCodexVersion({
+    env,
+    async exec(command, args, options) {
+      asyncCall = { command, args, options };
+      return { stdout: "1.2.3.4\n" };
+    },
+  });
+  assert.equal(version, "1.2.3.4");
+  assert.equal(asyncCall.command, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(asyncCall.options.env.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + env.PSMODULEPATH);
+  assert.deepEqual(Object.keys(asyncCall.options.env).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
 });
 
 test("Windows discovery uses registered Store metadata, not guessed executables or a shell", t => {

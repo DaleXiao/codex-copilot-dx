@@ -2,15 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { windowsPowerShellEnvironment } from "./windows-command.mjs";
-export { windowsPowerShellEnvironment } from "./windows-command.mjs";
+import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./windows-command.mjs";
+export { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./windows-command.mjs";
 
 const WINDOWS_PUBLISHER = "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B";
 const WINDOWS_PACKAGE_FAMILY = "OpenAI.Codex_2p2nqsd0c76g0";
 const execFileAsync = promisify(execFile);
 
 function powershellCommand(script, env) {
-  return [path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  return [windowsPowerShellExecutable(env),
     ["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);" + script]];
 }
 

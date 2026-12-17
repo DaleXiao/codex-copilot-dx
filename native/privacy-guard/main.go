@@ -20,6 +20,7 @@ import (
 
 const (
 	defaultSoftMemoryLimit = 256 << 20 // 256 MiB
+	defaultGCPercent       = 200       // pairs with GOMEMLIMIT so post-mmap ~23 MiB live heap avoids premature GC during bursts
 	ipcReaderBufBytes      = 64 * 1024
 	maxIPCRequestBytes     = 32 * 1024 * 1024
 )
@@ -133,6 +134,9 @@ func main() {
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(defaultSoftMemoryLimit)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(defaultGCPercent)
 	}
 	var outputMu, activeMu, shutdownMu sync.Mutex
 	active := map[int]context.CancelFunc{}

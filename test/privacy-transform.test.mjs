@@ -637,3 +637,30 @@ test("model false-positive filters reject subword cuts, file extensions, BCP-47 
     session.release();
   }
 });
+
+test("recognized secret context preserves short labelled PINs/passcodes and extension-shaped passwords", async () => {
+  const mkFind = target => async texts => texts.map(t => {
+    const idx = t.indexOf(target);
+    if (idx < 0) return [];
+    const start = Buffer.byteLength(t.slice(0, idx));
+    return [{ start, end: start + Buffer.byteLength(target), label: "common_secret", score: 0.99 }];
+  });
+  const join = (...parts) => parts.join("");
+  const cases = [
+    [join("P", "IN: ", "7", "39"), join("7", "39")],
+    [join("pass", "code is ", "4", "82"), join("4", "82")],
+    [join("P", "IN code: ", "9", "05"), join("9", "05")],
+    [join("密", "码：", "6", "18"), join("6", "18")],
+    [join("pass", "word: ", ".", "env"), join(".", "env")],
+    [join("pass", "word is ", ".", "tar"), join(".", "tar")],
+    [join("p", "wd: ", ".", "abc12"), join(".", "abc12")],
+    [join("sec", "ret = \"", ".", "json\""), join(".", "json")],
+  ];
+  for (const [text, target] of cases) {
+    const session = await maskPrivacyRequest(body(text), { ...options, personal: true, find: mkFind(target) });
+    assert.ok(session.count >= 1, `expected labelled secret masked: "${target}" in "${text}"`);
+    assert.equal(session.body.messages[0].content.includes(target), false, `expected "${target}" masked in "${text}"`);
+    assert.equal(session.restoreText(session.body.messages[0].content), text);
+    session.release();
+  }
+});

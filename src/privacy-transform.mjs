@@ -385,7 +385,7 @@ export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 20
 }
 const asciiWordChar = /[A-Za-z0-9]/;
 const asciiIdentChar = /[A-Za-z0-9_]/;
-const secretKeywordPrefix = /(?:\b(?:api[-_ ]?key|apikey|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|secret[-_ ]?key|auth[-_ ]?token|db[-_ ]?password|password|passwd|passcode|secret|token|pin|bearer)|密钥|密码|令牌|口令)["'`]?[\s:=：]*(?:(?:is|was|是|为|為)\s*)?["'`]?$/i;
+const secretKeywordPrefix = /(?:\b(?:api[-_ ]?key|apikey|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|secret[-_ ]?key|auth[-_ ]?token|db[-_ ]?password|password|passwd|passcode|pwd|secret|token|pin(?:[-_ ]?code)?|bearer)|密钥|密码|令牌|口令)["'`]?[\s:=：]*(?:(?:is|was|是|为|為)[\s:=：]*)?["'`]?$/i;
 const fileExtensionSpan = /^\.[a-z][a-z0-9]{1,7}$/i;
 const bareExtensionWord = /^[a-z][a-z0-9]{1,7}$/i;
 const bcp47LocaleSpan = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?-(?:[A-Z]{2}|\d{3})$|^[a-z]{2,3}-[A-Z][a-z]{3}$/;
@@ -406,13 +406,16 @@ function modelSpanFits(text, start, end, label) {
   if (asciiWordChar.test(value[0]) && start > 0 && asciiIdentChar.test(text[start - 1])) return false;
   if (asciiWordChar.test(value[value.length - 1]) && end < text.length && asciiIdentChar.test(text[end])) return false;
   if (label === "common_secret") {
+    // Preserve recognized secret context before applying false-positive filters so
+    // short labelled PINs/passcodes and extension-shaped passwords stay masked.
+    if (hasSecretKeywordPrefix(text, start)) return true;
     if (value.length < 4) return false;
     if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
-    if (/^\d+$/.test(value)) return hasSecretKeywordPrefix(text, start);
+    if (/^\d+$/.test(value)) return false;
     if (fileExtensionSpan.test(value)) return false;
-    if (start > 0 && text[start - 1] === "." && bareExtensionWord.test(value) && !hasSecretKeywordPrefix(text, start)) return false;
-    if (bcp47LocaleSpan.test(value) && !hasSecretKeywordPrefix(text, start)) return false;
-    if (uuidSpan.test(value) && !hasSecretKeywordPrefix(text, start)) return false;
+    if (start > 0 && text[start - 1] === "." && bareExtensionWord.test(value)) return false;
+    if (bcp47LocaleSpan.test(value)) return false;
+    if (uuidSpan.test(value)) return false;
     return true;
   }
   if (label === "private_person") {

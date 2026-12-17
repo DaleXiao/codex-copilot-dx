@@ -17,11 +17,18 @@ import (
 // pinned by its hash, so its weights' names and shapes are known.
 
 // tensor is an initializer: its shape, its element type (onnx.proto's
-// TensorProto.DataType) and its bytes, little-endian.
+// TensorProto.DataType), its bytes (little-endian), and whether raw points
+// directly into a read-only external file mapping.
 type tensor struct {
-	dims  []int64
-	dtype int
-	raw   []byte
+	dims   []int64
+	dtype  int
+	raw    []byte
+	mapped bool
+}
+
+type extFile struct {
+	data   []byte
+	mapped bool
 }
 
 const (
@@ -54,7 +61,7 @@ func readONNX(path string) (map[string]*tensor, func(), error) {
 		return nil, nil, errors.New("no graph")
 	}
 	out := map[string]*tensor{}
-	ext := map[string][]byte{}
+	ext := map[string]extFile{}
 	var cleanups []func()
 	var releaseOnce sync.Once
 	release := func() {
@@ -83,7 +90,7 @@ func readONNX(path string) (map[string]*tensor, func(), error) {
 	return out, release, nil
 }
 
-func readTensor(b []byte, dir string, ext map[string][]byte, cleanups *[]func()) (string, *tensor, error) {
+func readTensor(b []byte, dir string, ext map[string]extFile, cleanups *[]func()) (string, *tensor, error) {
 	t := &tensor{}
 	var name, location string
 	var offset, length int64 = 0, -1
@@ -155,23 +162,24 @@ func readTensor(b []byte, dir string, ext map[string][]byte, cleanups *[]func())
 		if location != filepath.Base(location) {
 			return name, nil, fmt.Errorf("external data at %q", location)
 		}
-		data, ok := ext[location]
+		ef, ok := ext[location]
 		if !ok {
 			var unmap func()
-			data, unmap, err = mapFileReadOnly(filepath.Join(dir, location))
+			ef.data, ef.mapped, unmap, err = mapFileReadOnly(filepath.Join(dir, location))
 			if err != nil {
 				return name, nil, err
 			}
-			ext[location] = data
+			ext[location] = ef
 			*cleanups = append(*cleanups, unmap)
 		}
 		if length < 0 {
 			length = n * size
 		}
-		if offset < 0 || offset+length > int64(len(data)) {
+		if offset < 0 || offset+length > int64(len(ef.data)) {
 			return name, nil, errors.New("external data out of range")
 		}
-		t.raw = data[offset : offset+length]
+		t.raw = ef.data[offset : offset+length]
+		t.mapped = ef.mapped
 	case t.raw != nil:
 	case floats != nil:
 		t.raw = make([]byte, 4*len(floats))

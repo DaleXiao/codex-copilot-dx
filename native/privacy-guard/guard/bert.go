@@ -3,8 +3,11 @@ package guard
 import (
 	"fmt"
 	"math"
+	"os"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // The network: a 12-layer BERT (Multilingual-MiniLM, 384 wide, 12
@@ -69,7 +72,12 @@ func loadNet(path string) (*net, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	keepMapping := false
+	defer func() {
+		if !keepMapping {
+			release()
+		}
+	}()
 	var missing error
 	get := func(name string, dtype int, dims ...int64) *tensor {
 		t := ts[name]
@@ -99,22 +107,21 @@ func loadNet(path string) (*net, error) {
 		}
 		return t.floats()
 	}
-	embQ := func(name string, rows int64) ([]uint8, []float32, []int32) {
+	embQ := func(name string, rows int64) ([]uint8, []float32, []int32, bool) {
 		q := get(name+".weight_quantized", tUint8, rows, hidden)
 		s := get(name+".weight_scale", tFloat, hidden)
 		z := get(name+".weight_zero_point", tUint8, hidden)
 		if missing != nil {
-			return nil, nil, nil
+			return nil, nil, nil, false
 		}
 		zp := make([]int32, hidden)
 		for c := range zp {
 			zp[c] = int32(z.raw[c])
 		}
-		// a copy: raw is a slice of the whole data file, which is let go
-		return slices.Clone(q.raw), s.floats(), zp
+		return q.raw, s.floats(), zp, q.mapped
 	}
 	emb := func(name string, rows int64) []float32 {
-		q, sc, zp := embQ(name, rows)
+		q, sc, zp, _ := embQ(name, rows)
 		if q == nil {
 			return nil
 		}
@@ -142,11 +149,22 @@ func loadNet(path string) (*net, error) {
 		if missing != nil {
 			return
 		}
-		*dst = qmat{k: int(k), n: int(n), w: make([]int8, k*n), scale: s.floats(), zp: make([]int32, n), sum: make([]int32, n)}
+		*dst = qmat{k: int(k), n: int(n), scale: s.floats()}
 		jobs = append(jobs, matJob{dst: dst, raw: q.raw, z: z.raw})
 	}
 	nt := &net{}
-	nt.word, nt.wordScale, nt.wordZP = embQ("inner.bert.embeddings.word_embeddings", vocabSize)
+	wordRaw, wordScale, wordZP, wordMapped := embQ("inner.bert.embeddings.word_embeddings", vocabSize)
+	nt.wordScale, nt.wordZP = wordScale, wordZP
+	if wordRaw != nil {
+		if wordMapped {
+			// Keep the read-only mmap backing word embeddings directly (0 dirty
+			// Go heap, 0 memcpy). Released via runtime.AddCleanup when nt is GC'd.
+			nt.word = wordRaw
+		} else {
+			// Copy out of the heap-backed external file buffer so it can be GC'd.
+			nt.word = slices.Clone(wordRaw)
+		}
+	}
 	nt.pos = emb("inner.bert.embeddings.position_embeddings", maxPos)
 	nt.typ = emb("inner.bert.embeddings.token_type_embeddings", 2)
 	if t := get("onnx::Slice_206", tInt64, 1, maxPos); t != nil {
@@ -180,12 +198,63 @@ func loadNet(path string) (*net, error) {
 	if missing != nil {
 		return nil, missing
 	}
+	// Allocate all column-major int8 weights in one 64-byte-aligned slab and
+	// per-column zero-point / weight-sum metadata in one int32 slab to cut
+	// startup allocator churn, eliminate false sharing during parallel
+	// transpose, and keep every weight matrix cache-line aligned.
+	totalW, totalCols := 0, 0
+	for _, job := range jobs {
+		totalW += (job.dst.k*job.dst.n + 63) &^ 63
+		totalCols += ((job.dst.n + 15) &^ 15) * 2
+	}
+	weightSlab := make([]int8, totalW)
+	colSlab := make([]int32, totalCols)
+	wOff, cOff := 0, 0
+	for _, job := range jobs {
+		sz := job.dst.k * job.dst.n
+		job.dst.w = weightSlab[wOff : wOff+sz : wOff+sz]
+		wOff += (sz + 63) &^ 63
+		n := job.dst.n
+		alignedN := (n + 15) &^ 15
+		job.dst.zp = colSlab[cOff : cOff+n : cOff+n]
+		cOff += alignedN
+		job.dst.sum = colSlab[cOff : cOff+n : cOff+n]
+		cOff += alignedN
+	}
 	parallel(Cores(), len(jobs), func(a, b int) {
 		for _, job := range jobs[a:b] {
 			transposeQMat(job.dst, job.raw, job.z)
 		}
 	})
+	if wordMapped {
+		// Pre-fault read-only PTEs for the mmap-backed word embedding table so
+		// single-field appends never incur first-touch minor page faults while
+		// still keeping 0 dirty Go heap bytes.
+		prefaultSink.Store(uint32(prefaultReadOnly(nt.word)))
+		keepMapping = true
+		runtime.AddCleanup(nt, func(fn func()) { fn() }, release)
+	}
 	return nt, nil
+}
+
+var prefaultSink atomic.Uint32
+
+func prefaultReadOnly(b []byte) byte {
+	if len(b) == 0 {
+		return 0
+	}
+	step := os.Getpagesize()
+	if step <= 0 {
+		step = 4096
+	}
+	var acc byte
+	for i := 0; i < len(b); i += step {
+		acc ^= b[i]
+	}
+	if (len(b)-1)%step != 0 {
+		acc ^= b[len(b)-1]
+	}
+	return acc
 }
 
 // transposeQMat transposes raw [k, n] into column-major m.w [n, k] in cache
@@ -225,6 +294,10 @@ func quant(x []float32) (q []uint8, scale float32, zp int32) {
 // uint8 sum into xsum, and when needS is true also stores q-128 into s (int8).
 // Arithmetic is identical to quant(x).
 func quantInto(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool) (scale float32, zp int32) {
+	return quantIntoWork(x, rows, k, procs, q, s, xsum, needS)
+}
+
+func quantIntoWork(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool) (scale float32, zp int32) {
 	lo, hi := float32(0), float32(0)
 	if procs > 1 && len(x) >= 32768 {
 		parts := min(procs, rows)
@@ -362,7 +435,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 	}
 	needS := kern != nil && !kern.u8s8
 	q, s, xsum := ws.quantBufs(rows, m.k, needS)
-	xs, xz := quantInto(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS)
+	xs, xz := quantIntoWork(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS)
 
 	k := m.k
 	n := m.n
@@ -375,10 +448,15 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 		offsetBias = -xz
 	}
 
-	// Avoid goroutine fan-out overhead on very small matmuls (e.g. short cls).
+	// Avoid goroutine fan-out overhead on short sequences where a single core
+	// finishes faster and with lower variance than multi-goroutine barriers.
 	groups := (n + 3) / 4
 	procs := t
-	if procs > 1 && rows*n*k < 256*1024 {
+	minParallelOps := 256 * 1024
+	if kern != nil && kern.blockU8 != nil {
+		minParallelOps = 5 * 1024 * 1024
+	}
+	if procs > 1 && rows*n*k < minParallelOps {
 		procs = 1
 	}
 
@@ -395,7 +473,15 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 
 		for rBlock := 0; rBlock < rows; rBlock += rowBlock {
 			rBlockEnd := min(rows, rBlock+rowBlock)
-			for c0 := cStart; c0 < cEnd; {
+			c0 := cStart
+			if kern != nil && kern.blockU8 != nil {
+				c4End := cStart + ((cEnd - cStart) &^ 3)
+				if c4End > cStart {
+					kern.blockU8(q, w, k, n, rBlock, rBlockEnd, cStart, c4End, xsum, m.zp, m.sum, m.scale, bias, out, xs, xz, offsetBias)
+					c0 = c4End
+				}
+			}
+			for ; c0 < cEnd; {
 				// 4-column micro-tile or dot4 strip.
 				if c0+4 <= cEnd {
 					for j := 0; j < 4; j++ {
@@ -578,6 +664,7 @@ func (nt *net) embedInto(ids []int, x []float32) []float32 {
 			row[i] = (float32(int32(w[i])-nt.wordZP[i])*nt.wordScale[i] + nt.typ[i]) + p[i]
 		}
 	}
+	runtime.KeepAlive(nt)
 	layerNorm(x, n, nt.embLNw, nt.embLNb)
 	return x[:n*hidden]
 }

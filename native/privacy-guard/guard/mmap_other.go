@@ -4,10 +4,10 @@ package guard
 
 import "os"
 
-func mapFileReadOnly(path string) ([]byte, func(), error) {
+func mapFileReadOnly(path string) ([]byte, bool, func(), error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
-	return b, func() {}, nil
+	return b, false, func() {}, nil
 }

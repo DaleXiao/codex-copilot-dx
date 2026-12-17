@@ -5,6 +5,8 @@ package coreml
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -44,4 +46,42 @@ func TestCloseContextRespectsDeadlineWhilePredictionHoldsLock(t *testing.T) {
 	}
 	// Repeated Close calls remain idempotent.
 	m.Close()
+}
+
+func TestComputePlanDiskCache(t *testing.T) {
+	dir := t.TempDir()
+	milPath := filepath.Join(dir, "model.mil")
+	if err := os.WriteFile(milPath, []byte("program(1.3) {}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := loadCachedPlanDevice(dir, false); ok || got != "" {
+		t.Fatalf("expected cache miss before store, got (%q, %v)", got, ok)
+	}
+
+	// Empty or unknown device names must never be persisted.
+	storeCachedPlanDevice(dir, false, "")
+	storeCachedPlanDevice(dir, false, "DSP")
+	if got, ok := loadCachedPlanDevice(dir, false); ok || got != "" {
+		t.Fatalf("expected invalid devices to stay uncached, got (%q, %v)", got, ok)
+	}
+
+	storeCachedPlanDevice(dir, false, "Neural Engine")
+	got, ok := loadCachedPlanDevice(dir, false)
+	if !ok || got != "Neural Engine" {
+		t.Fatalf("loadCachedPlanDevice(false) = (%q, %v), want (\"Neural Engine\", true)", got, ok)
+	}
+
+	// Mismatched preferNE flag must invalidate the cache hit.
+	if got, ok := loadCachedPlanDevice(dir, true); ok || got != "" {
+		t.Fatalf("expected preferNE mismatch to miss, got (%q, %v)", got, ok)
+	}
+
+	// Recompiling model.mil (size/mtime change) must invalidate the cached plan.
+	if err := os.WriteFile(milPath, []byte("program(1.3) { /* recompiled */ }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := loadCachedPlanDevice(dir, false); ok || got != "" {
+		t.Fatalf("expected recompiled model.mil to invalidate cache, got (%q, %v)", got, ok)
+	}
 }

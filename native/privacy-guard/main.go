@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -14,6 +17,95 @@ import (
 	"ccdx.local/privacy/guard"
 	"ccdx.local/privacy/imgmask"
 )
+
+const (
+	defaultSoftMemoryLimit = 256 << 20 // 256 MiB
+	defaultGCPercent       = 200       // pairs with GOMEMLIMIT so post-mmap ~23 MiB live heap avoids premature GC during bursts
+	ipcReaderBufBytes      = 64 * 1024
+	maxIPCRequestBytes     = 32 * 1024 * 1024
+)
+
+var errIPCFrameTooLarge = errors.New("IPC request exceeds maximum frame size")
+
+// readIPCMessage reads one newline-delimited JSON frame from r without
+// permanently pinning a 32 MiB buffer after a single large image request.
+// Short frames (<= 64 KiB) slice directly out of the reader buffer; larger
+// frames assemble into a transient slice that GC reclaims once parsed.
+// Frames exceeding maxBytes are drained to the next newline and return
+// errIPCFrameTooLarge.
+func readIPCMessage(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	part, err := r.ReadSlice('\n')
+	if err == nil {
+		line := bytes.TrimSuffix(part, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) > maxBytes {
+			return nil, errIPCFrameTooLarge
+		}
+		return line, nil
+	}
+	if err == io.EOF {
+		line := bytes.TrimSuffix(part, []byte{'\r'})
+		if len(line) == 0 {
+			return nil, io.EOF
+		}
+		if len(line) > maxBytes {
+			return nil, errIPCFrameTooLarge
+		}
+		return line, nil
+	}
+	if err != bufio.ErrBufferFull {
+		return nil, err
+	}
+	// Large frame (> 64 KiB): allow maxBytes+1 bytes while scanning so a
+	// trailing CR split right before LF at the exact maxBytes boundary is
+	// accepted after trimming.
+	oversized := len(part) > maxBytes+1
+	var buf []byte
+	if !oversized {
+		initCap := max(len(part)*2, ipcReaderBufBytes*2)
+		if initCap > maxBytes+1 {
+			initCap = maxBytes + 1
+		}
+		buf = make([]byte, 0, initCap)
+		buf = append(buf, part...)
+	}
+	for {
+		chunk, cerr := r.ReadSlice('\n')
+		if cerr == nil || cerr == io.EOF {
+			if !oversized {
+				trimmed := chunk
+				if cerr == nil {
+					trimmed = bytes.TrimSuffix(trimmed, []byte{'\n'})
+				}
+				if len(buf)+len(trimmed) > maxBytes+1 {
+					oversized = true
+					buf = nil
+				} else {
+					buf = append(buf, trimmed...)
+				}
+			}
+			if oversized {
+				return nil, errIPCFrameTooLarge
+			}
+			line := bytes.TrimSuffix(buf, []byte{'\r'})
+			if len(line) > maxBytes {
+				return nil, errIPCFrameTooLarge
+			}
+			return line, nil
+		}
+		if cerr != bufio.ErrBufferFull {
+			return nil, cerr
+		}
+		if !oversized {
+			if len(buf)+len(chunk) > maxBytes+1 {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+	}
+}
 
 type request struct {
 	ID           int            `json:"id"`
@@ -39,6 +131,12 @@ type span struct {
 func main() {
 	if len(os.Args) != 2 {
 		os.Exit(2)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultSoftMemoryLimit)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(defaultGCPercent)
 	}
 	var outputMu, activeMu, shutdownMu sync.Mutex
 	active := map[int]context.CancelFunc{}
@@ -134,11 +232,18 @@ func main() {
 		outputMu.Unlock()
 	}
 	sem := make(chan struct{}, guard.Cores())
-	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 65536), 32*1024*1024)
-	for in.Scan() {
+	in := bufio.NewReaderSize(os.Stdin, ipcReaderBufBytes)
+	var readErr error
+	for {
+		line, err := readIPCMessage(in, maxIPCRequestBytes)
+		if err != nil {
+			if err != io.EOF {
+				readErr = err
+			}
+			break
+		}
 		var r request
-		if json.Unmarshal(in.Bytes(), &r) != nil {
+		if json.Unmarshal(line, &r) != nil {
 			os.Exit(4)
 		}
 		if r.CancelID > 0 {
@@ -160,13 +265,25 @@ func main() {
 			continue
 		case "ocr_image", "redact_image":
 			activeMu.Lock()
-			if len(activeImg) >= 4 || active[r.ID] != nil {
+			if active[r.ID] != nil {
 				activeMu.Unlock()
 				os.Exit(4)
 			}
 			if _, exists := activeImg[r.ID]; exists {
 				activeMu.Unlock()
 				os.Exit(4)
+			}
+			if len(activeImg) >= 4 {
+				activeMu.Unlock()
+				emit(map[string]any{
+					"id":               r.ID,
+					"unread":           true,
+					"reason":           "busy",
+					"error":            "too many concurrent image requests",
+					"elapsed_ms":       int64(0),
+					"ocr_model_loaded": imgmask.OCRModelLoaded(),
+				})
+				continue
 			}
 			activeImg[r.ID] = struct{}{}
 			activeMu.Unlock()
@@ -251,14 +368,27 @@ func main() {
 		case "":
 			// Default text detection request.
 		default:
-			os.Exit(4)
+			emit(map[string]any{
+				"id":         r.ID,
+				"complete":   false,
+				"elapsed_ms": int64(0),
+				"error":      "unsupported_op",
+			})
+			continue
 		}
 		if len(r.Texts) > 8192 {
-			os.Exit(4)
+			emit(map[string]any{
+				"id":         r.ID,
+				"found":      nil,
+				"complete":   false,
+				"elapsed_ms": int64(0),
+				"error":      "too_many_texts",
+			})
+			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		activeMu.Lock()
-		if len(active) >= 8 || active[r.ID] != nil {
+		if active[r.ID] != nil {
 			activeMu.Unlock()
 			cancel()
 			os.Exit(4)
@@ -267,6 +397,18 @@ func main() {
 			activeMu.Unlock()
 			cancel()
 			os.Exit(4)
+		}
+		if len(active) >= 8 {
+			activeMu.Unlock()
+			cancel()
+			emit(map[string]any{
+				"id":         r.ID,
+				"found":      nil,
+				"complete":   false,
+				"elapsed_ms": int64(0),
+				"error":      "busy",
+			})
+			continue
 		}
 		active[r.ID] = cancel
 		activeMu.Unlock()
@@ -332,7 +474,7 @@ func main() {
 	close(done)
 	jobs.Wait()
 	drainModel(m)
-	if in.Err() != nil {
+	if readErr != nil {
 		os.Exit(5)
 	}
 }

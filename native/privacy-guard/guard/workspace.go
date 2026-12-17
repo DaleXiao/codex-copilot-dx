@@ -25,7 +25,7 @@ type inferWorkspace struct {
 	usedF32 [8]int
 	usedQ   int
 	usedS   int
-	usedXS  int
+	usedXS int
 }
 
 var workspacePool = sync.Pool{

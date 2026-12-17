@@ -15,6 +15,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"unicode"
@@ -80,6 +81,9 @@ type RedactResult struct {
 // MaxPixels caps decoded image size (64 MP) before allocating pixel memory.
 const MaxPixels = 64 << 20
 
+// ErrOCRModelMissing indicates the optional PP-OCRv6 files are not installed.
+var ErrOCRModelMissing = errors.New("optional PP-OCR model is not installed")
+
 var (
 	systemOnce = sync.OnceValue(platform)
 	systemHook func() Engine
@@ -100,30 +104,35 @@ func System() string {
 	return ""
 }
 
-// Engines returns all OCR engines supported by this binary ("vision"/"winocr" and "ppocr").
+// Engines returns all OCR engines supported by this binary ("vision" on macOS,
+// "winocr" and "ppocr" on Windows).
 func Engines() []string {
 	out := make([]string, 0, 2)
 	if name := System(); name != "" {
 		out = append(out, name)
 	}
-	out = append(out, "ppocr")
+	if ppSupported {
+		out = append(out, "ppocr")
+	}
 	return out
 }
 
 // OCRModelLoaded reports whether optional PP-OCR weights are currently resident in memory.
 func OCRModelLoaded() bool { return ppLoaded() }
 
-// Unload releases optional PP-OCR weights and clears in-memory image caches.
+// Unload releases optional PP-OCR weights, clears in-memory image caches, and
+// returns freed heap pages to the OS.
 func Unload() {
 	ppUnload()
 	purge()
+	debug.FreeOSMemory()
 }
 
 func resolveEngine(mode, ocrDir string) (Engine, error) {
 	switch mode {
 	case "", "auto":
-		if ppFilesExist(ocrDir) {
-			return ppEngine{dir: ocrDir}, nil
+		if ppSupported && ppFilesExist(ocrDir) {
+			return ppEngineFor(ocrDir), nil
 		}
 		if e := systemEngine(); e != nil {
 			return e, nil
@@ -135,10 +144,18 @@ func resolveEngine(mode, ocrDir string) (Engine, error) {
 		}
 		return nil, &UnreadError{Reason: "no_reader", Err: errors.New("system OCR is not available on this platform")}
 	case "ppocr":
+		if !ppSupported {
+			// On macOS, Apple Vision handles OCR natively; map any legacy
+			// "ppocr" preference to the system engine instead of failing.
+			if e := systemEngine(); e != nil {
+				return e, nil
+			}
+			return nil, &UnreadError{Reason: "no_reader", Err: errors.New("PP-OCR is only bundled on Windows and no system OCR engine is available")}
+		}
 		if !ppFilesExist(ocrDir) {
 			return nil, &UnreadError{Reason: "ocr_model_missing", Err: ErrOCRModelMissing}
 		}
-		return ppEngine{dir: ocrDir}, nil
+		return ppEngineFor(ocrDir), nil
 	default:
 		return nil, &UnreadError{Reason: "invalid_engine", Err: fmt.Errorf("unknown OCR engine %q", mode)}
 	}

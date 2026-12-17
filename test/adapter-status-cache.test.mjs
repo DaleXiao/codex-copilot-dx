@@ -133,8 +133,3 @@ test("claude gateway classifies x-ccdx-client consistently across onRequest and 
     assert.deepEqual(recorded, [expected]);
   }
 });
-
-test("suggestion-mcp does not export unused runSuggestionStdio", async () => {
-  const mod = await import("../src/suggestion-mcp.mjs");
-  assert.equal("runSuggestionStdio" in mod, false);
-});

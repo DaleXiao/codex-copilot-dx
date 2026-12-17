@@ -7,7 +7,16 @@ import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
 import { retireLegacyImages, legacyImageProviderPath } from "../src/image-retirement.mjs";
 import { clientStateFingerprint } from "../src/service-worker.mjs";
+import { switchServiceVersion } from "../src/service-supervisor.mjs";
 import { computeImageMcpCodexConfig } from "../src/config.mjs";
+import { codexPaths } from "../src/codex-paths.mjs";
+import { claudeClientPaths } from "../src/claude-client-config.mjs";
+import { accessSettingsPath } from "../src/access-settings.mjs";
+import { userSettingsPath } from "../src/user-settings.mjs";
+import { readBoundedFileSync } from "../src/bounded-file.mjs";
+import { authProfilePaths, readAuthProfileCredentials } from "../src/auth-profile.mjs";
+import { m365Paths } from "../src/m365-settings.mjs";
+import { readPredictionSettings } from "../src/native-prediction-profile.mjs";
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-image-retirement-"));t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -67,4 +76,78 @@ test("warm-worker fingerprint keeps legacy image state observable until retireme
   retireLegacyImages(f);
   const retired = clientStateFingerprint(f);
   assert.equal(clientStateFingerprint(f), retired);
+});
+
+test("cross-version handoff keeps v1.7.3 clientStateFingerprint identical when legacy image-provider.json is absent or present", async t => {
+  // Exact v1.7.3 fingerprint contract (including legacy image-provider.json path even when absent).
+  function v173Fingerprint(options) {
+    const codex = codexPaths(options), connections = accessSettingsPath(options);
+    const github = authProfilePaths("codex", options);
+    const legacyProvider = path.join(path.dirname(connections), "image-provider.json");
+    const files = [
+      codex.config, path.join(codex.directory, "auth.json"), connections, userSettingsPath(options),
+      github.tokenPath, legacyProvider, m365Paths(options).settings, m365Paths(options).gateway,
+      path.join(path.dirname(connections), "client-gateway-keys.json"),
+      path.join(path.dirname(connections), "codex-gateway-owner.json"),
+      ...Object.values(claudeClientPaths(options)),
+    ];
+    const hash = createHash("sha256");
+    const credentials = readAuthProfileCredentials("codex", options);
+    hash.update(JSON.stringify([credentials.valid, credentials.identity?.id ?? null, credentials.identity?.login ?? null]));
+    for (const file of files) {
+      hash.update(file);
+      try { hash.update(readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024 })); }
+      catch (error) { if (error.code !== "ENOENT") throw error; hash.update("missing"); }
+    }
+    const prediction = readPredictionSettings(options);
+    hash.update(JSON.stringify([
+      prediction.enabled, prediction.store ?? null, prediction.certificateHash ?? null,
+      prediction.credentialsDirectory ?? null, prediction.app?.app ?? null, prediction.app?.profile ?? null,
+    ]));
+    return hash.digest("hex");
+  }
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-fp-cross-version-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const profile = { home, env: { XDG_CONFIG_HOME: path.join(home, ".config") } };
+
+  // 1. Legacy image-provider.json ABSENT -> v1.7.3 worker and current worker produce identical fingerprints.
+  const provider = legacyImageProviderPath(profile);
+  assert.equal(fs.existsSync(provider), false);
+  const oldAbsent = v173Fingerprint(profile);
+  const newAbsent = clientStateFingerprint(profile);
+  assert.equal(newAbsent, oldAbsent);
+
+  // Simulate supervisor handoff from v1.7.3 worker to current worker on the absent-file profile.
+  const business = [{ id: "codex", enabled: true, source: "github", default_model: "gpt-5.4", scopes: [], models: [["github", "gpt-5.4"]], default_unavailable: false }];
+  const baseline = { fingerprint: oldAbsent, business, activity: { active: 0, total: 1 }, health: {} };
+  const oldWorker = {
+    async call(action) {
+      if (action === "inspect") return { busy: false, fingerprint: oldAbsent, business, activity: { active: 0, total: 1 }, health: {} };
+      if (action === "quiesce") return { fingerprint: oldAbsent, business, activity: { active: 0, total: 1 }, state: { ok: true } };
+      return {};
+    },
+    async stop() {},
+  };
+  const switched = await switchServiceVersion({
+    worker: oldWorker,
+    current: { cleanup() {} },
+    candidate: { target: "next", version: "1.7.4", async install() { return { commit() {}, rollback() {} }; } },
+    baseline,
+    launch: () => ({
+      ready: Promise.resolve({ version: "1.7.4", fingerprint: clientStateFingerprint(profile), business, health: {} }),
+      async call(action) {
+        if (action === "promote") return { fingerprint: clientStateFingerprint(profile), business, health: {} };
+        return {};
+      },
+      async stop() {},
+    }),
+  });
+  assert.equal(switched.version, "1.7.4");
+
+  // 2. Legacy image-provider.json PRESENT -> still matches v1.7.3 worker byte-for-byte.
+  fs.mkdirSync(path.dirname(provider), { recursive: true });
+  fs.writeFileSync(provider, '{"legacy":true}');
+  assert.equal(clientStateFingerprint(profile), v173Fingerprint(profile));
+  assert.notEqual(clientStateFingerprint(profile), oldAbsent);
 });

@@ -17,9 +17,15 @@ const PREFIX_CACHE_MAX_ENTRIES = 16;
 const PREFIX_CACHE_MAX_STRIDES = 256;
 const DIGEST_TAPE = Symbol("antigravityDigestTape");
 const prefixTapeCache = new Map();
+const rawPrefixTapeCache = new Map();
 
 export function clearHistoryDigestPrefixCache() {
   prefixTapeCache.clear();
+  rawPrefixTapeCache.clear();
+}
+
+function prefixCacheFor(cacheGroup) {
+  return cacheGroup === "raw" ? rawPrefixTapeCache : prefixTapeCache;
 }
 
 function strideRawDigest(contents, from, to) {
@@ -32,21 +38,23 @@ function strideRawDigest(contents, from, to) {
   }
 }
 
-function getCachedPrefixStrides(cacheKey) {
+function getCachedPrefixStrides(cacheKey, cacheGroup) {
   if (typeof cacheKey !== "string" || !cacheKey) return null;
-  const hit = prefixTapeCache.get(cacheKey);
+  const cache = prefixCacheFor(cacheGroup);
+  const hit = cache.get(cacheKey);
   if (!hit) return null;
-  prefixTapeCache.delete(cacheKey);
-  prefixTapeCache.set(cacheKey, hit);
+  cache.delete(cacheKey);
+  cache.set(cacheKey, hit);
   return hit;
 }
 
-function setCachedPrefixStrides(cacheKey, strides) {
+function setCachedPrefixStrides(cacheKey, strides, cacheGroup) {
   if (typeof cacheKey !== "string" || !cacheKey || !strides.length) return;
-  prefixTapeCache.delete(cacheKey);
-  prefixTapeCache.set(cacheKey, strides);
-  while (prefixTapeCache.size > PREFIX_CACHE_MAX_ENTRIES) {
-    prefixTapeCache.delete(prefixTapeCache.keys().next().value);
+  const cache = prefixCacheFor(cacheGroup);
+  cache.delete(cacheKey);
+  cache.set(cacheKey, strides);
+  while (cache.size > PREFIX_CACHE_MAX_ENTRIES) {
+    cache.delete(cache.keys().next().value);
   }
 }
 
@@ -110,10 +118,10 @@ export function appendHistoryDigest(digest, item) {
 // stride checkpoint reuse. Memoizes per-item canonical JSON and periodic
 // SHA-256 Hash checkpoints so repeated prefix queries within and across
 // append-only continuation turns run without re-canonicalizing unchanged prefixes.
-export function createHistoryDigestTape(contents, { cacheKey } = {}) {
+export function createHistoryDigestTape(contents, { cacheKey, cacheGroup = "canonical" } = {}) {
   const serialized = new Array(contents.length);
   const checkpoints = [createHash("sha256")]; // checkpoints[k] is SHA-256 after k * TAPE_STRIDE items
-  const cachedStrides = getCachedPrefixStrides(cacheKey);
+  const cachedStrides = getCachedPrefixStrides(cacheKey, cacheGroup);
   const nextStrides = [];
   let prefixMatched = Boolean(cachedStrides?.length);
   let reusedStrides = 0;
@@ -171,7 +179,7 @@ export function createHistoryDigestTape(contents, { cacheKey } = {}) {
       }
     }
     if (cacheKey && nextStrides.length && (!prefixMatched || nextStrides.length > (cachedStrides?.length || 0))) {
-      setCachedPrefixStrides(cacheKey, nextStrides);
+      setCachedPrefixStrides(cacheKey, nextStrides, cacheGroup);
     }
   }
 

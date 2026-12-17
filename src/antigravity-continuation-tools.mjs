@@ -309,12 +309,17 @@ export function createToolProofSession({
 
   function attachReasoning(chat) {
     if (!reasoning.size && !sourceIds.size) return chat;
+    let changed = false;
     const messages = reasoning.size ? chat.messages.map(message => {
       if (message.role !== "assistant" || !message.tool_calls?.length || message.reasoning_opaque) return message;
       const value = reasoning.get(JSON.stringify(message.tool_calls.map(call => call.id).sort()));
-      return value ? { ...message, reasoning_opaque: value } : message;
+      if (!value) return message;
+      changed = true;
+      return { ...message, reasoning_opaque: value };
     }) : chat.messages;
-    return { ...chat, messages: restoreAntigravityToolIds(messages, sourceIds) };
+    const restored = restoreAntigravityToolIds(messages, sourceIds);
+    if (!changed && restored === chat.messages) return chat;
+    return { ...chat, messages: restored };
   }
 
   function resumeCheckpoint(chat) {

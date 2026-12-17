@@ -1,6 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { continuationError } from "./antigravity-continuation-store.mjs";
 
 export const CONTINUATION_BLOCKERS = ["sent", "unknown", "recovery", "tool_wait"];
+export const CONTINUATION_WORKER_INSTANCE = randomBytes(16).toString("hex");
+const STALE_FOREIGN_DISPATCH_MS = 60 * 60 * 1000;
 
 const rejectionStatuses = new Set([400, 401, 403, 404, 409, 413, 422, 429]);
 
@@ -110,10 +113,16 @@ export function sourceRejection(row, source, dispatchIdentity) {
   );
 }
 
-export function dispatchIsAlive(record) {
+export function dispatchIsAlive(record, { now = Date.now } = {}) {
   const pid = record?.value?.workerPid;
   if (record?.state !== "sent" || !Number.isSafeInteger(pid) || pid <= 0) return null;
-  if (pid === process.pid) return true;
+  const instance = record?.value?.workerInstance;
+  if (pid === process.pid) {
+    return typeof instance === "string" && instance ? instance === CONTINUATION_WORKER_INSTANCE : true;
+  }
+  if (typeof record.value.at === "number" && Number.isFinite(record.value.at) && now() - record.value.at > STALE_FOREIGN_DISPATCH_MS) {
+    return false;
+  }
   try {
     process.kill(pid, 0);
     return true;

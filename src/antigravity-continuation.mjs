@@ -9,6 +9,7 @@ import { legacyHistoryAttempts, compactedDispatchStatus } from "./antigravity-le
 import { ANTIGRAVITY_MODEL_PREFIX } from "./antigravity-models.mjs";
 import {
   CONTINUATION_BLOCKERS,
+  CONTINUATION_WORKER_INSTANCE,
   dispatchIsAlive,
   headerBusy,
   headerTimeout,
@@ -450,7 +451,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     const legacyId = ticket(scope, digest);
     const rawDiffers = raw.length !== contents.length || raw.some((item, i) => item?.role !== contents[i]?.role);
     let rawTape;
-    const rawDigestTape = () => rawTape ??= createHistoryDigestTape(raw);
+    const rawDigestTape = () => rawTape ??= createHistoryDigestTape(raw, { cacheKey: scope, cacheGroup: "raw" });
     const rawLegacy = rawDiffers ? ticket(scope, rawDigestTape().digestAt(raw.length)) : null;
     const attemptKeys = rawLegacy ? [id, legacyId, rawLegacy] : [id, legacyId];
 
@@ -750,6 +751,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
             tail,
             at: Date.now(),
             workerPid: process.pid,
+            workerInstance: CONTINUATION_WORKER_INSTANCE,
             ...(priorZeroDeliveryRetries > 0 ? { zeroDeliveryRetries: priorZeroDeliveryRetries } : {}),
             ...(recovering?.normalTools ? { recoveryToolsLive: true } : {}),
             ...(legacy?.migration || continuingLegacy && recovering ? {

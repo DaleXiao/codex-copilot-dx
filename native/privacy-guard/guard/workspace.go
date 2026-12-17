@@ -26,6 +26,18 @@ type inferWorkspace struct {
 	usedQ   int
 	usedS   int
 	usedXS  int
+
+	// Scoped worker team attached only for the duration of an active encode()
+	// call and always cleared before returning ws to workspacePool.
+	team *encodeTeam
+}
+
+func (ws *inferWorkspace) parallel(t, n int, f func(a, b int)) {
+	if ws != nil && ws.team != nil {
+		ws.team.run(t, n, f)
+		return
+	}
+	parallel(t, n, f)
 }
 
 var workspacePool = sync.Pool{
@@ -50,6 +62,7 @@ func releaseWorkspace(ws *inferWorkspace) {
 	clearPrefix(ws.xsum, ws.usedXS)
 	ws.usedF32 = [8]int{}
 	ws.usedQ, ws.usedS, ws.usedXS = 0, 0, 0
+	ws.team = nil
 	workspacePool.Put(ws)
 }
 

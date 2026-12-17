@@ -3,9 +3,11 @@ package guard
 import (
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // The network: a 12-layer BERT (Multilingual-MiniLM, 384 wide, 12
@@ -225,10 +227,34 @@ func loadNet(path string) (*net, error) {
 		}
 	})
 	if wordMapped {
+		// Pre-fault read-only PTEs for the mmap-backed word embedding table so
+		// single-field appends never incur first-touch minor page faults while
+		// still keeping 0 dirty Go heap bytes.
+		prefaultSink.Store(uint32(prefaultReadOnly(nt.word)))
 		keepMapping = true
 		runtime.AddCleanup(nt, func(fn func()) { fn() }, release)
 	}
 	return nt, nil
+}
+
+var prefaultSink atomic.Uint32
+
+func prefaultReadOnly(b []byte) byte {
+	if len(b) == 0 {
+		return 0
+	}
+	step := os.Getpagesize()
+	if step <= 0 {
+		step = 4096
+	}
+	var acc byte
+	for i := 0; i < len(b); i += step {
+		acc ^= b[i]
+	}
+	if (len(b)-1)%step != 0 {
+		acc ^= b[len(b)-1]
+	}
+	return acc
 }
 
 // transposeQMat transposes raw [k, n] into column-major m.w [n, k] in cache
@@ -268,6 +294,10 @@ func quant(x []float32) (q []uint8, scale float32, zp int32) {
 // uint8 sum into xsum, and when needS is true also stores q-128 into s (int8).
 // Arithmetic is identical to quant(x).
 func quantInto(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool) (scale float32, zp int32) {
+	return quantIntoWork(x, rows, k, procs, q, s, xsum, needS, nil)
+}
+
+func quantIntoWork(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int32, needS bool, ws *inferWorkspace) (scale float32, zp int32) {
 	lo, hi := float32(0), float32(0)
 	if procs > 1 && len(x) >= 32768 {
 		parts := min(procs, rows)
@@ -334,7 +364,7 @@ func quantInto(x []float32, rows, k, procs int, q []uint8, s []int8, xsum []int3
 	if procs > 1 && len(x) >= 16384 {
 		qProcs = procs
 	}
-	parallel(qProcs, rows, func(r0, r1 int) {
+	ws.parallel(qProcs, rows, func(r0, r1 int) {
 		for r := r0; r < r1; r++ {
 			off := r * k
 			xr := x[off : off+k]
@@ -405,7 +435,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 	}
 	needS := kern != nil && !kern.u8s8
 	q, s, xsum := ws.quantBufs(rows, m.k, needS)
-	xs, xz := quantInto(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS)
+	xs, xz := quantIntoWork(x[:rows*m.k], rows, m.k, t, q, s, xsum, needS, ws)
 
 	k := m.k
 	n := m.n
@@ -426,7 +456,7 @@ func (m *qmat) matmulWork(x []float32, rows, t int, out, bias []float32, ws *inf
 	}
 
 	const rowBlock = 64
-	parallel(procs, groups, func(g0, g1 int) {
+	ws.parallel(procs, groups, func(g0, g1 int) {
 		cStart := g0 * 4
 		cEnd := min(n, g1*4)
 		var acc16 [16]int32
@@ -631,6 +661,14 @@ func (nt *net) embedInto(ids []int, x []float32) []float32 {
 func (nt *net) encode(x []float32, n, procs int) []float32 {
 	ws := acquireWorkspace()
 	defer releaseWorkspace(ws)
+	if procs > 1 {
+		team := startEncodeTeam(procs)
+		ws.team = team
+		defer func() {
+			ws.team = nil
+			team.close()
+		}()
+	}
 
 	qkvBuffer := ws.f32(0, &ws.qkv, n*3*hidden)
 	contextBuffer := ws.f32(1, &ws.ctx, n*hidden)
@@ -647,16 +685,16 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 		qkv := l.qkv.matmulWork(x, n, procs, qkvBuffer, l.qkvBias, ws)
 		ctx := attentionWork(qkv, n, procs, contextBuffer, ws)
 		a := l.attnOut.matmulWork(ctx, n, procs, attentionBuffer, nil, ws)
-		skipNorm(a, x, n, procs, l.attnBias, l.ln1w, l.ln1b)
+		skipNorm(a, x, n, procs, l.attnBias, l.ln1w, l.ln1b, ws)
 		x = a
 		h := l.up.matmulWork(x, n, procs, hiddenBuffer, nil, ws)
-		parallel(geluProcs, n, func(t0, t1 int) {
+		ws.parallel(geluProcs, n, func(t0, t1 int) {
 			for t := t0; t < t1; t++ {
 				geluSmoothRow(h[t*inter:t*inter+inter], l.upBias, l.smooth)
 			}
 		})
 		o := l.down.matmulWork(h, n, procs, outputBuffer, nil, ws)
-		skipNorm(o, x, n, procs, l.downBias, l.ln2w, l.ln2b)
+		skipNorm(o, x, n, procs, l.downBias, l.ln2w, l.ln2b, ws)
 		x = o
 	}
 	out := make([]float32, n*nt.labels)
@@ -664,12 +702,12 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 }
 
 // skipNorm is SkipLayerNormalization: out = norm(out + skip + bias).
-func skipNorm(out, skip []float32, rows, procs int, bias, w, b []float32) {
+func skipNorm(out, skip []float32, rows, procs int, bias, w, b []float32, ws *inferWorkspace) {
 	normProcs := procs
 	if rows < 32 {
 		normProcs = 1
 	}
-	parallel(normProcs, rows, func(r0, r1 int) {
+	ws.parallel(normProcs, rows, func(r0, r1 int) {
 		for r := r0; r < r1; r++ {
 			o := out[r*hidden : r*hidden+hidden]
 			s := skip[r*hidden : r*hidden+hidden]
@@ -718,7 +756,7 @@ func attentionWork(qkv []float32, n, procs int, ctx []float32, ws *inferWorkspac
 	if n < 32 {
 		transProcs = 1
 	}
-	parallel(transProcs, heads, func(h0, h1 int) {
+	ws.parallel(transProcs, heads, func(h0, h1 int) {
 		for h := h0; h < h1; h++ {
 			qHead := q[h*n*d : (h+1)*n*d]
 			vHead := v[h*n*d : (h+1)*n*d]
@@ -745,7 +783,7 @@ func attentionWork(qkv []float32, n, procs int, ctx []float32, ws *inferWorkspac
 	if heads*n < 128 {
 		attnProcs = 1
 	}
-	parallel(attnProcs, heads*n, func(a, b int) {
+	ws.parallel(attnProcs, heads*n, func(a, b int) {
 		var pBuf [4 * maxPos]float32
 		var p4 []float32
 		if 4*np <= len(pBuf) {

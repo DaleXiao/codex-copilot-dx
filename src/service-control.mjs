@@ -1,6 +1,6 @@
 import { controlImage, createImageHostState } from "./image-control.mjs";
 import { controlCodexLaunch } from "./codex-launch-control.mjs";
-import { serviceSettingsSnapshot, servicePreferences, writeServicePreference,
+import { readUserSettings, serviceSettingsSnapshot, servicePreferences, writeServicePreference,
   writeTerminalAnimationTheme, writeTerminalColorTheme, responseHistoryLimitPreference, writeResponseHistoryLimitMib,
   nightlyUpdatePreference, writeNightlyUpdatePreference, decodedBodyLimitPreference, writeDecodedBodyLimitMib,
   inflightBodyLimitPreference, writeInflightBodyLimitMib, INFLIGHT_BODY_LIMIT_MIN_MIB, INFLIGHT_BODY_LIMIT_MAX_MIB,
@@ -22,6 +22,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
   adapterPort = 2026, adapterHost = "127.0.0.1", bark,
   readImages = () => imageSetupSummary({ env, home }).configured, readPrediction = () => readPredictionSettings({ env, home }) } = {}) {
   const options = { env, home, platform };
+  let codexVisualizeEnabled = readUserSettings(options).codex_visualize_enabled ?? (env.CCDX_CODEX_VISUALIZE === "1");
   const notifications = bark ?? createBarkNotifications(options);
   const imageHostState = createImageHostState();
   const applicationControl = applicationControlFactory({ ...options, providerRuntime, clientIntegration, imageHostState, port: adapterPort, host: adapterHost,
@@ -60,6 +61,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
           state: terminal?.enabled === true ? "immediate" : "terminal_unavailable", locked: /^(0|false|no|off)$/i.test(env.CCDX_TERMINAL_ANIMATION || "") },
         open_webui: { value: saved.open_webui, state: "next_start" },
         codex_auto_launch: { value: env.CCDX_AUTO_LAUNCH ? autoLaunchEnabled(env, options) : saved.codex_auto_launch, state: "next_start", locked: Boolean(env.CCDX_AUTO_LAUNCH) },
+        codex_visualize_enabled: { value: codexVisualizeEnabled, state: "next_request" },
         image_enabled: { value: saved.image_enabled && imageConfigured && image.selected_available === true, state: !imageConfigured ? "needs_github_access" : image.selected_available ? "next_call" : "image_model_unavailable", configured: imageConfigured },
         prediction_enabled: { value: prediction?.active === true, state: !predictionConfigured ? "needs_setup"
           : prediction?.environment?.status === "needs_app_relaunch" ? "needs_app_relaunch" : prediction?.bridge !== "running" ? "needs_service_restart" : "next_config_request", configured: predictionConfigured },
@@ -133,7 +135,10 @@ export function createServiceControl({ env = process.env, home, platform = proce
     } else if (input.action === "preference") {
       if (input.key === "codex_auto_launch" && env.CCDX_AUTO_LAUNCH) throw new Error("Automatic Codex launch is controlled by CCDX_AUTO_LAUNCH");
       if (input.key === "prediction_enabled") await predictionControl(input.value ? "enable" : "disable", { ...options, integration: clientIntegration });
-      else writeServicePreference(input.key, input.value, options);
+      else {
+        writeServicePreference(input.key, input.value, options);
+        if (input.key === "codex_visualize_enabled") codexVisualizeEnabled = input.value;
+      }
       terminal?.apply?.({ ...servicePreferences(options) });
     } else if (input.action === "color_theme") {
       writeTerminalColorTheme(input.theme, options);terminal?.apply?.({ color_theme: input.theme });
@@ -159,7 +164,8 @@ export function createServiceControl({ env = process.env, home, platform = proce
     }
     return snapshot();
   }
-  return { snapshot, applicationControl, closeNotifications: () => notifications.close(), busy: () => pending > 0 || applicationControl.busy?.() === true,
+  return { snapshot, applicationControl, codexVisualizeEnabled: () => codexVisualizeEnabled,
+    closeNotifications: () => notifications.close(), busy: () => pending > 0 || applicationControl.busy?.() === true,
     async inspectApplication(id, fresh = false) { await applicationControl.check(id, fresh);return snapshot(); },
     action(input) {
     if (input?.action === "client_versions") {

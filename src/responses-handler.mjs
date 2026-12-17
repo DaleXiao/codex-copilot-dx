@@ -688,7 +688,7 @@ export function createResponsesHandler(options) {
       }
       provider.applyRequestPolicies(prepared.body);
       const upstreamResponses = active.responsesFn;
-      const useVisualize = options.codexVisualize && routePlan.protocol === "openai-responses"
+      const useVisualize = options.codexVisualizeEnabled?.() && routePlan.protocol === "openai-responses"
         && !inlineCompacting && requestedModel !== CODEX_AUTO_REVIEW_MODEL
         && currentRequestContext()?.purpose === "conversation" && requestApplication(req.headers) === "codex_app";
       const { primaryFn: responsesFn, chatFn: chatCompletionsFn } = wrapCompactionAndPrivacy(options, res, lifecycle, active, prepared, compactionContext, {

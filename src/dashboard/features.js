@@ -123,6 +123,10 @@
       }
       el("effect-prediction_enabled").hidden = !pending;
       if (pending) localize(el("effect-prediction_enabled"), "feature_pending");
+      const visualize = data.effective?.codex_visualize_enabled;
+      el("setting-codex_visualize_enabled").checked = visualize?.value === true;
+      el("setting-codex_visualize_enabled").disabled = !visualize;
+      if (notes) localize(el("effect-codex_visualize_enabled"), !visualize ? "feature_unavailable" : visualize.value ? "codex_visualize_on" : "codex_visualize_off");
       renderImageApp();
       const image = data.features?.image, signature = JSON.stringify(image ? { ...image, runtime: undefined } : null);
       if (signature !== imageSignature) {

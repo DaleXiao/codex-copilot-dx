@@ -976,7 +976,7 @@ The old external image provider, Qwen-specific generation/editing, `/mcp/image`,
 | `CCDX_IMG_CACHE_MAX_BYTES` | `67108864` | Process-local byte ceiling for cached image transforms; set to `0` to disable the cache |
 | `CCDX_DISABLE_IMG_OPT` | unset | Set to `1` to disable image optimization |
 | `CCDX_AUTO_LAUNCH` | saved preference, off | Explicitly override automatic Codex opening; `1` enables, `0`, `false`, `no`, or `off` disables |
-| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` on a new service to encourage inline Visualize controls in Codex Desktop conversations that advertise the skill and use native Responses. For a macOS LaunchAgent, set it when running `ccdx service install`. |
+| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` to enable inline Visualize guidance when the WebUI preference has never been saved. The saved **Codex → Interactive answers** switch takes precedence and applies to subsequent requests without a restart. For a macOS LaunchAgent, set the environment default when running `ccdx service install`. |
 | `CCDX_GITHUB_TOKEN` | unset | Explicit GitHub Copilot OAuth token to validate and import before Device Flow |
 | `CCDX_GITHUB_TOKEN_PATH` | unset | Explicit file containing a GitHub Copilot OAuth token |
 | `CCDX_GITHUB_TOKEN_PATHS` | unset | Multiple token files separated by the platform path delimiter (`:` on macOS, `;` on Windows) |

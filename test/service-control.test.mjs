@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { createServiceControl } from "../src/service-control.mjs";
 import { readUserSettings, writeServicePreference } from "../src/user-settings.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
-import { invokeAdapter } from "../test-support/adapter.mjs";
+import { invokeAdapter, invokeAdapterRequest } from "../test-support/adapter.mjs";
 import { controlPrediction } from "../src/prediction-control.mjs";
 import { handlePredictionOperation } from "../src/prediction-operations.mjs";
 
@@ -96,6 +97,49 @@ test("settings browser API requires loopback, a same-origin write, bounded JSON 
   }
   const invalid = await invokeAdapter(options, { url: "/_ccdx/ui/settings", headers, body: { ...body, value: "false" } });assert.equal(invalid.status, 400);
 });
+
+test("the Codex Visualize switch persists and takes effect on the running gateway", async t => {
+  const { home, env, control } = fixture(t);
+  const rule = /默认直接交付可操作的内联控件/;
+  const input = [
+    { type: "message", role: "developer", content: "- visualize: Interactive visuals (/skills/visualize/SKILL.md)" },
+    { type: "message", role: "user", content: "Try a few guest counts." },
+  ];
+  const received = [];
+  const handler = createAdapterHandler({
+    env, dashboardOptions: { home, serviceControl: control },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async body => {
+      received.push(body.input[0].content);
+      return Response.json({ id: `resp_visualize_preference_${received.length}`, status: "completed", output: [] });
+    },
+  });
+  t.after(() => handler.cleanup());
+  const host = "127.0.0.1:2026";
+  async function post(url, body, headers = {}) {
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { url, method: "POST", headers: { host, "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });
+    const response = await invokeAdapterRequest({}, req, handler);
+    assert.equal(response.status, 200, response.text);
+    return JSON.parse(response.text);
+  }
+  const generate = () => post("/v1/responses", { model: "gpt-6.2-sol", input }, { originator: "codex_desktop" });
+  const set = value => post("/_ccdx/ui/settings", { action: "preference", key: "codex_visualize_enabled", value },
+    { origin: `http://${host}`, "x-ccdx-dashboard": "1" });
+  assert.equal(control.snapshot().effective.codex_visualize_enabled.value, false);
+  await generate();
+  assert.doesNotMatch(received.at(-1), rule);
+  assert.equal((await set(true)).effective.codex_visualize_enabled.value, true);
+  await generate();
+  assert.match(received.at(-1), rule);
+  assert.equal(readUserSettings({ home, env }).codex_visualize_enabled, true);
+  assert.equal((await set(false)).effective.codex_visualize_enabled.value, false);
+  await generate();
+  assert.doesNotMatch(received.at(-1), rule);
+  const restarted = createServiceControl({ home, env: { ...env, CCDX_CODEX_VISUALIZE: "1" } });
+  assert.equal(restarted.codexVisualizeEnabled(), false, "Saved off wins over the launch default");
+});
+
 test("settings diagnostics expose process-local state and preserve the same-origin boundary", async t => {
   const f = fixture(t), calls = [];let state = { state: "off" };
   const control = createServiceControl({ home: f.home, env: {}, providerRuntime: { snapshot: () => ({}), errorCaptureSnapshot: () => state,

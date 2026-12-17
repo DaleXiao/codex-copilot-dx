@@ -30,7 +30,7 @@ export const INFLIGHT_BODY_LIMIT_MAX_MIB = 128;
 export const UPSTREAM_BODY_LIMIT_MIN_MIB = 8;
 export const UPSTREAM_BODY_LIMIT_DEFAULT_MIB = 30;
 export const UPSTREAM_BODY_LIMIT_MAX_MIB = 64;
-const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch"];
+const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch", "codex_visualize_enabled"];
 const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 const DECODED_BODY_LIMIT_MAX_MIB = 512;
 export const PRIVACY_MODES = Object.freeze(["balanced", "strict"]);
@@ -164,7 +164,8 @@ export function writeNightlyUpdatePreference(enabled, options = {}) {
     return enabled;
   });
 }
-const serviceFlags = settings => Object.fromEntries(SERVICE_FLAGS.map(key => [key, key === "codex_auto_launch" ? settings[key] === true : settings[key] !== false]));
+const serviceFlags = settings => Object.fromEntries(SERVICE_FLAGS.map(key => [key,
+  key === "codex_auto_launch" || key === "codex_visualize_enabled" ? settings[key] === true : settings[key] !== false]));
 
 // One strict read gives each status update a coherent view; no stale cache.
 export function serviceSettingsSnapshot(options = {}) {

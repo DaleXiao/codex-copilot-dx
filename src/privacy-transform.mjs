@@ -383,15 +383,60 @@ export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 20
     stats: () => ({ entries: entries.size, bytes, hits, scans, max_bytes: maxBytes }),
   };
 }
+const asciiWordChar = /[A-Za-z0-9]/;
+const asciiIdentChar = /[A-Za-z0-9_]/;
+const secretKeywordPrefix = /(?:\b(?:api[-_ ]?key|apikey|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|secret[-_ ]?key|auth[-_ ]?token|db[-_ ]?password|password|passwd|passcode|pwd|secret|token|pin(?:[-_ ]?code)?|bearer)|密钥|密码|令牌|口令)["'`]?[\s:=：]*(?:(?:is|was|是|为|為)[\s:=：]*)?["'`]?$/i;
+const fileExtensionSpan = /^\.[a-z][a-z0-9]{1,7}$/i;
+const bareExtensionWord = /^[a-z][a-z0-9]{1,7}$/i;
+const bcp47LocaleSpan = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?-(?:[A-Z]{2}|\d{3})$|^[a-z]{2,3}-[A-Z][a-z]{3}$/;
+const uuidSpan = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const validModelEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const ipv4Span = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const isoDateSpan = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
+const semverSpan = /^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i;
+
+function hasSecretKeywordPrefix(text, start) {
+  return secretKeywordPrefix.test(text.slice(Math.max(0, start - 96), start));
+}
+
 function modelSpanFits(text, start, end, label) {
   const value = text.slice(start, end);
-  if (label === "common_secret" && text[end] === "("
-    && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
-  if (label === "common_secret" && /^\d+$/.test(value)) {
-    return /(?:\b(?:api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|password|passwd|passcode|secret|token|pin)|密钥|密码|令牌|口令)["'`]?[\s:=：]*(?:(?:is|was|是|为|為)\s*)?["'`]?$/i.test(text.slice(Math.max(0, start - 96), start));
+  if (!value || !value.trim()) return false;
+  // Reject subword cuts that start or end inside an ASCII word/identifier.
+  if (asciiWordChar.test(value[0]) && start > 0 && asciiIdentChar.test(text[start - 1])) return false;
+  if (asciiWordChar.test(value[value.length - 1]) && end < text.length && asciiIdentChar.test(text[end])) return false;
+  if (label === "common_secret") {
+    if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
+    // Preserve recognized secret context before applying false-positive filters so
+    // short labelled PINs/passcodes and extension-shaped passwords stay masked.
+    if (hasSecretKeywordPrefix(text, start)) return true;
+    if (value.length < 4) return false;
+    if (/^\d+$/.test(value)) return false;
+    if (fileExtensionSpan.test(value)) return false;
+    if (start > 0 && text[start - 1] === "." && bareExtensionWord.test(value)) return false;
+    if (bcp47LocaleSpan.test(value)) return false;
+    if (uuidSpan.test(value)) return false;
+    return true;
   }
-  if (label === "private_person" && /^[A-Za-z_$][\w$]*$/.test(value)
-    && /\b(?:function|class|const|let|var)\s+$/.test(text.slice(Math.max(0, start - 32), start))) return false;
+  if (label === "private_person") {
+    if (value.length === 1 && asciiWordChar.test(value)) return false;
+    if (value.includes("/") || value.includes("\\") || value.includes("://")) return false;
+    if (/^[A-Za-z_$][\w$]*$/.test(value) && /\b(?:function|class|const|let|var)\s+$/.test(text.slice(Math.max(0, start - 32), start))) return false;
+    return true;
+  }
+  if (label === "email") {
+    return validModelEmail.test(value) && !exampleEmailPattern.test(value);
+  }
+  if (label === "phone") {
+    if (ipv4Span.test(value) || isoDateSpan.test(value) || semverSpan.test(value)) return false;
+    const digits = value.match(/\d/g);
+    return Boolean(digits && digits.length >= 7);
+  }
+  if (label === "payment_card") {
+    if (!/^[\d -]+$/.test(value)) return false;
+    const digits = value.match(/\d/g);
+    return Boolean(digits && digits.length >= 13 && digits.length <= 19);
+  }
   return true;
 }
 // Convert UTF-8 byte offsets from a JS-encoded UTF-8 buffer into UTF-16 code unit

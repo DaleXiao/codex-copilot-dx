@@ -359,3 +359,42 @@ test("streaming restores split OCR lookalike placeholders across text, JSON tool
   assert.deepEqual(JSON.parse(argsFor(argOut, 0)), { k: secretVal, n: 7 });
   realSession.release();
 });
+
+test("streamed JSON tool arguments restore unicode-escaped \\u007b/\\u007d placeholders across arbitrary chunk splits", async () => {
+  const realSession = await restorePrivacyMappings([[placeholder, restored]]);
+  const escapedVariants = [
+    `{"token":"\\u007b${placeholder.slice(1)}","keep":"\\u007b\\"plain\\":1}","lit":"\\\\u007b"}`,
+    `{"token":"\\u007b\\u007b${placeholder.slice(2, -2)}\\u007d\\u007d","cjk":"\\u4e2d"}`,
+    `{"token":"\\uff5b\\uff5b${placeholder.slice(2, -2)}\\uff5d\\uff5d"}`,
+  ];
+  try {
+    for (const encoded of escapedVariants) {
+      for (const step of [1, 2, 5, encoded.length]) {
+        const stream = createPrivacyStream(realSession);
+        let output = "";
+        for (let i = 0; i < encoded.length; i += step) {
+          output += stream.push(wire({
+            type: "response.function_call_arguments.delta",
+            output_index: 0,
+            item_id: "esc",
+            delta: encoded.slice(i, i + step),
+          }));
+        }
+        output += stream.push(wire({
+          type: "response.function_call_arguments.done",
+          output_index: 0,
+          item_id: "esc",
+          arguments: encoded,
+        }));
+        assert.equal(stream.finish(), "");
+        const parsed = JSON.parse(argsFor(output, 0));
+        assert.equal(parsed.token, restored, `failed for step=${step} encoded=${encoded}`);
+        if ("keep" in parsed) assert.equal(parsed.keep, '{"plain":1}');
+        if ("lit" in parsed) assert.equal(parsed.lit, "\\u007b");
+        if ("cjk" in parsed) assert.equal(parsed.cjk, "中");
+      }
+    }
+  } finally {
+    realSession.release();
+  }
+});

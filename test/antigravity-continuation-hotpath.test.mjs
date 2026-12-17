@@ -12,6 +12,9 @@ import {
   migrateAntigravityContinuationStorage,
 } from "../src/antigravity-continuation-store.mjs";
 import { createAntigravityContinuation } from "../src/antigravity-continuation.mjs";
+import { CONTINUATION_WORKER_INSTANCE, dispatchIsAlive } from "../src/antigravity-continuation-errors.mjs";
+import { durableToolTurn, matchDurableToolTurn } from "../src/antigravity-opaque-reasoning.mjs";
+import { sealContextCompaction, openContextCompaction } from "../src/context-compaction-seal.mjs";
 import {
   antigravityHistoryDigests,
   clearHistoryDigestPrefixCache,
@@ -256,6 +259,216 @@ test("continuation store periodic maintenance runs PRAGMA shrink_memory across d
     store.change("scope-b", "owner", db => db.put("tools", "t3", "settled", { ok: true }));
     assert.equal(store.view("scope-a", "owner", db => db.get("tools", "t1")), undefined);
     assert.equal(store.view("scope-b", "owner", db => db.get("tools", "t3")).value.ok, true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("continuation store trims reasoning_opaque blobs from oldest inactive scopes under pressure while preserving proofs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-opaque-trim-"));
+  const hour = 60 * 60 * 1000;
+  let clock = 100 * hour;
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const store = createAntigravityContinuationStore(options, { now: () => clock, maxBytes: 40_000 });
+  const owner = "owner";
+  const makeProof = (id, opaqueLen) => durableToolTurn(
+    [{ id, name: "read_file", args: { path: `/tmp/${id}.txt` } }],
+    { value: "O".repeat(opaqueLen), ids: [id], model: "gemini-4-neon" },
+  );
+  try {
+    // Oldest inactive scope (>24h older than current) holds a large reasoning_opaque blob.
+    store.change("old-scope", owner, db => {
+      db.put("tools", "t-old", "verified", makeProof("call_old", 14_000));
+    });
+    clock += 30 * hour;
+    // Recent inactive scope (<24h older than current) also holds a large reasoning_opaque blob.
+    store.change("recent-scope", owner, db => {
+      db.put("tools", "t-recent", "verified", makeProof("call_recent", 14_000));
+    });
+    clock += hour;
+    // Current scope write pushes total past maxBytes -> trims old-scope's opaque value first, avoids 503.
+    store.change("current-scope", owner, db => {
+      db.put("tools", "t-cur", "verified", makeProof("call_cur", 14_000));
+    });
+
+    const oldProof = store.view("old-scope", owner, db => db.get("tools", "t-old"));
+    assert.equal(oldProof?.state, "verified");
+    assert.equal(oldProof?.value.value, null);
+    assert.equal(oldProof?.value.model, "gemini-4-neon");
+    assert.equal(matchDurableToolTurn(oldProof.value, [{ id: "call_old", name: "read_file", args: { path: "/tmp/call_old.txt" } }]), true);
+
+    const recentProof = store.view("recent-scope", owner, db => db.get("tools", "t-recent"));
+    assert.equal(recentProof?.value.value?.length, 14_000);
+
+    const curProof = store.view("current-scope", owner, db => db.get("tools", "t-cur"));
+    assert.equal(curProof?.value.value?.length, 14_000);
+
+    // WAL mode uses synchronous = NORMAL (1) instead of FULL (2).
+    const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+    const checkDb = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(checkDb.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    } finally {
+      checkDb.close();
+    }
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("continuation store active-scope pressure trims oldest tool turns while keeping the latest 32 opaque values", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-self-trim-"));
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  // Each proof with 2,500-char opaque is ~4,100 bytes; 40 proofs = ~164 KB > 155 KB maxBytes.
+  const store = createAntigravityContinuationStore(options, { maxBytes: 155_000 });
+  const owner = "owner", scope = "long-scope";
+  try {
+    for (let i = 0; i < 40; i++) {
+      const id = `call_${i}`;
+      const proof = durableToolTurn(
+        [{ id, name: "read_file", args: { idx: i } }],
+        { value: "R".repeat(2_500), ids: [id], model: "gemini-4-neon" },
+      );
+      store.change(scope, owner, db => db.put("tools", `k_${i}`, "verified", proof));
+    }
+    // Earliest turns were trimmed to null while remaining verified; newest 32 turns retain full reasoning_opaque.
+    const oldest = store.view(scope, owner, db => db.get("tools", "k_0"));
+    assert.equal(oldest?.state, "verified");
+    assert.equal(oldest?.value.value, null);
+    assert.equal(matchDurableToolTurn(oldest.value, [{ id: "call_0", name: "read_file", args: { idx: 0 } }]), true);
+
+    for (let i = 8; i < 40; i++) {
+      const kept = store.view(scope, owner, db => db.get("tools", `k_${i}`));
+      assert.equal(kept?.value.value?.length, 2_500, `expected recent turn k_${i} to keep reasoning_opaque`);
+    }
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dispatchIsAlive defends against OS PID reuse via workerInstance and stale foreign dispatch ceiling", () => {
+  const now = 2_000_000_000_000;
+  assert.equal(dispatchIsAlive({ state: "sent", value: { workerPid: process.pid, workerInstance: CONTINUATION_WORKER_INSTANCE, at: now } }, { now: () => now }), true);
+  assert.equal(dispatchIsAlive({ state: "sent", value: { workerPid: process.pid, workerInstance: "previous-worker-instance", at: now } }, { now: () => now }), false);
+  // Legacy record without workerInstance on current PID retains backward compatibility.
+  assert.equal(dispatchIsAlive({ state: "sent", value: { workerPid: process.pid } }, { now: () => now }), true);
+  // Foreign PID (e.g. parent PID that is alive) older than 1h is treated as stale/reused rather than permanently blocking.
+  assert.equal(dispatchIsAlive({ state: "sent", value: { workerPid: process.ppid, at: now - 2 * 60 * 60 * 1000 } }, { now: () => now }), false);
+  assert.equal(dispatchIsAlive({ state: "sent", value: { workerPid: process.ppid, at: now - 5 * 60 * 1000 } }, { now: () => now }), true);
+});
+
+test("context-compaction-seal canonical base64url check rejects non-canonical trailing bits and bad lengths", () => {
+  const key = "k".repeat(64), scope = "test:seal:canonical";
+  for (const text of ["a", "ab", "abc", "abcd", "x".repeat(4097)]) {
+    const sealed = sealContextCompaction(text, { key, scope });
+    assert.equal(openContextCompaction(sealed, { key, scope }), text);
+    // Append invalid single char (length % 4 === 1) or corrupt trailing unused bits if any.
+    assert.throws(() => openContextCompaction(sealed + "A", { key, scope }), { code: "ccdx_compaction_state_invalid" });
+  }
+  // Construct a payload whose length % 4 === 2 and last char has non-zero low 4 bits ("B" = 1).
+  const sealed = sealContextCompaction("canonical-check", { key, scope });
+  const prefix = "ccdx-compaction-v1:";
+  const body = sealed.slice(prefix.length);
+  const badLen2 = prefix + (body.length % 4 === 2 ? body.slice(0, -1) + "B" : body.slice(0, body.length - (body.length % 4) + 1) + "B");
+  assert.throws(() => openContextCompaction(badLen2, { key, scope }), { code: "ccdx_compaction_state_invalid" });
+});
+
+test("history digest raw cache group reuses strides without evicting canonical prefix entries", () => {
+  clearHistoryDigestPrefixCache();
+  const makeItems = count => Array.from({ length: count }, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "model",
+    parts: [{ text: `item-${i}` }],
+  }));
+  const items = makeItems(36);
+  const canonical1 = createHistoryDigestTape(items, { cacheKey: "shared-scope", cacheGroup: "canonical" });
+  assert.equal(canonical1.digestAt(36).length, 64);
+  // Populate 20 distinct raw cache entries -> must NOT evict canonical-group entry.
+  for (let i = 0; i < 20; i++) {
+    createHistoryDigestTape(makeItems(20), { cacheKey: `raw-scope-${i}`, cacheGroup: "raw" }).digestAt(20);
+  }
+  const canonical2 = createHistoryDigestTape(JSON.parse(JSON.stringify(items)), { cacheKey: "shared-scope", cacheGroup: "canonical" });
+  assert.equal(canonical2.digestAt(36), canonical1.digestAt(36));
+  assert.equal(canonical2.reusedStrides, 2);
+  clearHistoryDigestPrefixCache();
+});
+
+test("capacity reclamation never strips reasoning_opaque from unsettled attempts or pending batches", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-protect-unsettled-"));
+  const hour = 60 * 60 * 1000;
+  let clock = 200 * hour;
+  const options = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const store = createAntigravityContinuationStore(options, { now: () => clock, maxBytes: 58_000 });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const owner = "owner";
+  const opaque = "Q".repeat(30_000);
+  try {
+    // Scope A: real tool turn left in tool_wait with 30,000 bytes of opaque reasoning.
+    const contentsA = [{ role: "user", parts: [{ text: "run tool" }] }];
+    const turn1 = cont.prepare("scope-a", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat1 = antigravityToChat(turn1.request, { model: "gemini-4-neon", verifyTools: turn1.verifyTools });
+    turn1.begin(chat1.chat);
+    turn1.finish([{ id: "call_wait", name: "read_file", args: { path: "/tmp/wait.txt" } }], { value: opaque, ids: ["call_wait"], model: "gemini-4-neon" });
+    turn1.end();
+
+    // Advance past the 24h proactive grace window so both grace & pressure passes evaluate scope-a.
+    clock += 30 * hour;
+
+    // Cross-scope write under 58,000-byte budget must NOT strip scope-a's tool_wait opaque reasoning;
+    // since no settled scope can be reclaimed, capacity fails closed with 503 and preserves scope-a.
+    const proofB = durableToolTurn(
+      [{ id: "call_b", name: "read_file", args: { path: "/tmp/b.txt" } }],
+      { value: "B".repeat(25_000), ids: ["call_b"], model: "gemini-4-neon" },
+    );
+    assert.throws(() => {
+      store.change("scope-b", owner, db => db.put("tools", "t-b", "verified", proofB));
+    }, error => error?.statusCode === 503);
+
+    // Submitting the pending tool result for scope-a still reattaches the exact 30,000-byte reasoning_opaque.
+    contentsA.push(
+      { role: "model", parts: [{ functionCall: { id: "call_wait", name: "read_file", args: { path: "/tmp/wait.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_wait", name: "read_file", response: { content: "ok" } } }] },
+    );
+    const turn2 = cont.prepare("scope-a", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat2 = antigravityToChat(turn2.request, { model: "gemini-4-neon", verifyTools: turn2.verifyTools });
+    const withReasoning = turn2.attachReasoning(chat2.chat);
+    assert.equal(withReasoning.messages.find(m => m.role === "assistant")?.reasoning_opaque, opaque);
+
+    // Same-scope & cross-scope protection for pending batches.
+    const batchDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-protect-batch-"));
+    const batchStore = createAntigravityContinuationStore({ env: { XDG_CONFIG_HOME: batchDir }, home: batchDir }, { now: () => clock, maxBytes: 155_000 });
+    try {
+      batchStore.change("batch-scope", owner, db => {
+        db.put("batch", "b1", "pending", { pending: true });
+      });
+      for (let i = 0; i < 34; i++) {
+        const id = `call_batch_${i}`;
+        const proof = durableToolTurn(
+          [{ id, name: "read_file", args: { idx: i } }],
+          { value: "P".repeat(2_500), ids: [id], model: "gemini-4-neon" },
+        );
+        batchStore.change("batch-scope", owner, db => db.put("tools", `bk_${i}`, "verified", proof));
+      }
+      // Next write overflows 155 KB: because batch-scope has a pending batch, same-scope trimming must NOT strip bk_0.
+      const overflow = durableToolTurn(
+        [{ id: "call_overflow", name: "read_file", args: { idx: 99 } }],
+        { value: "P".repeat(25_000), ids: ["call_overflow"], model: "gemini-4-neon" },
+      );
+      assert.throws(() => {
+        batchStore.change("batch-scope", owner, db => db.put("tools", "bk_overflow", "verified", overflow));
+      }, error => error?.statusCode === 503);
+      assert.equal(batchStore.view("batch-scope", owner, db => db.get("tools", "bk_0"))?.value.value?.length, 2_500);
+      // Cross-scope write also cannot strip batch-scope while batch is pending.
+      assert.throws(() => {
+        batchStore.change("other-scope", owner, db => db.put("tools", "ok_overflow", "verified", overflow));
+      }, error => error?.statusCode === 503);
+      assert.equal(batchStore.view("batch-scope", owner, db => db.get("tools", "bk_0"))?.value.value?.length, 2_500);
+    } finally {
+      batchStore.close();
+      fs.rmSync(batchDir, { recursive: true, force: true });
+    }
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

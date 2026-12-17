@@ -2,12 +2,28 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 
 export const CCDX_COMPACTION_PREFIX = "ccdx-compaction-v1:";
 export const CCDX_NATIVE_COMPACTION_PREFIX = "ccdx-native-compaction-v1:";
-const MAX_TEXT_BYTES = 512 * 1024, MAX_MAPPING_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES = 512 * 1024, MAX_MAPPING_BYTES = 8 * 1024 * 1024, MAX_KEY_CACHE = 8;
 const fail = () => Object.assign(new Error("The CCDX compression state is invalid or belongs to another connection; the original conversation was kept."), { code: "ccdx_compaction_state_invalid", statusCode: 409 });
+const keyCache = new Map();
 const keyFor = key => {
   if (typeof key !== "string" || key.length < 32) throw fail();
-  return createHash("sha256").update("ccdx-context-compaction-v1\0").update(key).digest();
+  let derived = keyCache.get(key);
+  if (!derived) {
+    derived = createHash("sha256").update("ccdx-context-compaction-v1\0").update(key).digest();
+    if (keyCache.size >= MAX_KEY_CACHE) keyCache.delete(keyCache.keys().next().value);
+    keyCache.set(key, derived);
+  }
+  return derived;
 };
+const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+function isCanonicalBase64Url(payload) {
+  const rem = payload.length & 3;
+  if (rem === 1) return false;
+  if (!/^[\w-]+$/.test(payload)) return false;
+  if (rem === 0) return true;
+  const lastVal = BASE64URL_ALPHABET.indexOf(payload[payload.length - 1]);
+  return lastVal >= 0 && (lastVal & (rem === 2 ? 0x0f : 0x03)) === 0;
+}
 
 export function sealContextCompaction(text, { key, scope, maxBytes = MAX_TEXT_BYTES } = {}) {
   if (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > Math.min(maxBytes, MAX_MAPPING_BYTES) || typeof scope !== "string" || !scope) throw fail();
@@ -21,8 +37,8 @@ export function openContextCompaction(value, { key, scope, maxBytes = MAX_TEXT_B
     if (typeof value !== "string" || !value.startsWith(CCDX_COMPACTION_PREFIX) || value.length > (Math.min(maxBytes, MAX_MAPPING_BYTES) + 28) * 4 / 3 + CCDX_COMPACTION_PREFIX.length + 4
       || typeof scope !== "string" || !scope) throw fail();
     const payload = value.slice(CCDX_COMPACTION_PREFIX.length);
-    if (!/^[\w-]+$/.test(payload)) throw fail();
-    const encoded = Buffer.from(payload, "base64url");if (encoded.length <= 28 || encoded.toString("base64url") !== payload) throw fail();
+    if (!isCanonicalBase64Url(payload)) throw fail();
+    const encoded = Buffer.from(payload, "base64url");if (encoded.length <= 28) throw fail();
     const decipher = createDecipheriv("aes-256-gcm", keyFor(key), encoded.subarray(0, 12));decipher.setAAD(Buffer.from(scope));decipher.setAuthTag(encoded.subarray(-16));
     const text = Buffer.concat([decipher.update(encoded.subarray(12, -16)), decipher.final()]).toString("utf8");if (!text.trim()) throw fail();return text;
   } catch { throw fail(); }

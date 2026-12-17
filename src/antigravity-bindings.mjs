@@ -24,13 +24,13 @@ export function createAntigravityBindings(options,guard){
         item.startedAt!==undefined&&!Number.isFinite(item.startedAt)))throw httpError("Invalid Antigravity conversation routing data",409);
     return value;
   };
+  const ensureCompactionSalt=()=>compactionSalt||=readClientGatewayKeys({...options,create:false}).codex;
   const conversationKey=body=>{
     const id=antigravityCascadeId(body?.request?.labels);
     if(!id)return null;
-    compactionSalt||=readClientGatewayKeys({...options,create:false}).codex;
-    return createHmac("sha256",compactionSalt).update("antigravity-compression\0"+id).digest("hex");
+    return createHmac("sha256",ensureCompactionSalt()).update("antigravity-compression\0"+id).digest("hex");
   };
-  const hashProfile=profile=>createHmac("sha256",compactionSalt).update(profile).digest("hex");
+  const hashProfile=profile=>createHmac("sha256",ensureCompactionSalt()).update(profile).digest("hex");
   const store=(routes,key,entry)=>{
     delete routes[key];routes[key]=entry;
     const keys=Object.keys(routes);

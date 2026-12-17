@@ -239,7 +239,17 @@ function createTurnContext(runtime, req, res, gateway) {
       markRequestObservation({ reconnect_request_id: predecessor.requestId });
       const superseded = predecessor.retireDetached(identity, prev => appendsAntigravityUserMessage(value, prev));
       if (!superseded) throw antigravityReconnectBusy(predecessor.requestId);
-      await superseded;
+      abort.signal.throwIfAborted();
+      let onAbort;
+      const abortWait = new Promise((_, reject) => {
+        onAbort = () => reject(abort.signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        abort.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        await Promise.race([superseded, abortWait]);
+      } finally {
+        abort.signal.removeEventListener("abort", onAbort);
+      }
       abort.signal.throwIfAborted();
     }
     return false;

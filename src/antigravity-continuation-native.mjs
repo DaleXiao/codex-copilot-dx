@@ -1,4 +1,5 @@
 import {
+  CONTINUATION_WORKER_INSTANCE,
   dispatchIsAlive,
   headerBusy,
   headerTimeout,
@@ -85,6 +86,7 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
             dispatchIdentity,
             at: Date.now(),
             workerPid: process.pid,
+            workerInstance: CONTINUATION_WORKER_INSTANCE,
             awaitingHeaders: true,
           });
           db.bindAliases(aliases);

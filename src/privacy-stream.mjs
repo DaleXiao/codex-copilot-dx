@@ -74,6 +74,71 @@ function isLookalikePayloadCode(c) {
     || c === 113; // q
 }
 
+function isHexCode(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+function hexValue(c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 70) return c - 55;
+  return c - 87;
+}
+
+function isEscapedOpenBracePrefix(value, offset) {
+  const suffix = value.slice(offset).toLowerCase();
+  return "\\u007b".startsWith(suffix) || "\\uff5b".startsWith(suffix);
+}
+
+function isPartialUnicodeEscape(value, offset) {
+  const rem = value.length - offset;
+  if (rem <= 0 || rem >= 6 || value.charCodeAt(offset) !== 92 /* \ */) return false;
+  if (rem === 1) return true;
+  if (value.charCodeAt(offset + 1) !== 117 /* u */) return false;
+  for (let i = offset + 2; i < value.length; i++) {
+    if (!isHexCode(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function decodeJsonPlaceholderAt(value, offset) {
+  const len = value.length;
+  let pos = offset;
+  let logical = "";
+  const rawEnds = [];
+  let incompleteEscape = false;
+  while (pos < len && logical.length < MAX_LOOKALIKE_TOKEN_LENGTH) {
+    const c = value.charCodeAt(pos);
+    if (c === 34 /* " */ || c < 32) break;
+    if (c === 92 /* \ */) {
+      if (pos + 6 > len) {
+        if (logical.length === 0 ? isEscapedOpenBracePrefix(value, pos) : isPartialUnicodeEscape(value, pos)) {
+          incompleteEscape = true;
+        }
+        break;
+      }
+      if (value.charCodeAt(pos + 1) !== 117 /* u */) break;
+      const h0 = value.charCodeAt(pos + 2), h1 = value.charCodeAt(pos + 3);
+      const h2 = value.charCodeAt(pos + 4), h3 = value.charCodeAt(pos + 5);
+      if (!isHexCode(h0) || !isHexCode(h1) || !isHexCode(h2) || !isHexCode(h3)) break;
+      const cp = (hexValue(h0) << 12) | (hexValue(h1) << 8) | (hexValue(h2) << 4) | hexValue(h3);
+      if (logical.length === 0 && !isOpenBrace(cp)) return null;
+      logical += String.fromCharCode(cp);
+      pos += 6;
+      rawEnds.push(pos - offset);
+      continue;
+    }
+    if (logical.length === 0 && !isOpenBrace(c)) return null;
+    logical += value[pos];
+    pos++;
+    rawEnds.push(pos - offset);
+  }
+  if (!logical.length) return incompleteEscape ? { incomplete: true } : null;
+  const matched = matchPlaceholderAt(logical, 0);
+  if (matched) return { matched, rawLength: rawEnds[matched.length - 1] };
+  if ((pos === len || incompleteEscape) && possibleTail(logical, 0)) return { incomplete: true };
+  return null;
+}
+
 function matchPlaceholderAt(value, offset) {
   TOKEN_STICKY.lastIndex = offset;
   const canonical = TOKEN_STICKY.exec(value);
@@ -286,17 +351,39 @@ function fragments(session, json, onRetained) {
       let lastEmit = 0, out = "";
       for (let at = 0; at < len;) {
         const code = value.charCodeAt(at);
-        if (isOpenBrace(code) && parser.valueString()) {
-          const matched = matchPlaceholderAt(value, at);
-          if (matched) {
-            if (at > lastEmit) out += value.slice(lastEmit, at);
-            const restored = restoreText ? restoreText(matched) : matched;
-            out += JSON.stringify(restored).slice(1, -1);
-            at += matched.length;
-            lastEmit = at;
-            continue;
+        const maybeEscapedBrace = code === 92 && (at + 1 === len || value.charCodeAt(at + 1) === 117);
+        if ((isOpenBrace(code) || maybeEscapedBrace) && parser.valueString()) {
+          if (!maybeEscapedBrace) {
+            const matched = matchPlaceholderAt(value, at);
+            if (matched) {
+              if (at > lastEmit) out += value.slice(lastEmit, at);
+              const restored = restoreText ? restoreText(matched) : matched;
+              out += JSON.stringify(restored).slice(1, -1);
+              at += matched.length;
+              lastEmit = at;
+              continue;
+            }
           }
-          if (possibleTail(value, at)) {
+          const slashIdx = maybeEscapedBrace ? at : value.indexOf("\\", at);
+          if (slashIdx !== -1 && slashIdx < at + MAX_LOOKALIKE_TOKEN_LENGTH * 6) {
+            const decoded = decodeJsonPlaceholderAt(value, at);
+            if (decoded?.matched) {
+              if (at > lastEmit) out += value.slice(lastEmit, at);
+              const restored = restoreText ? restoreText(decoded.matched) : decoded.matched;
+              out += restored !== decoded.matched
+                ? JSON.stringify(restored).slice(1, -1)
+                : value.slice(at, at + decoded.rawLength);
+              at += decoded.rawLength;
+              lastEmit = at;
+              continue;
+            }
+            if (decoded?.incomplete) {
+              if (at > lastEmit) out += value.slice(lastEmit, at);
+              tail = value.slice(at);
+              lastEmit = len;
+              break;
+            }
+          } else if (possibleTail(value, at)) {
             if (at > lastEmit) out += value.slice(lastEmit, at);
             tail = value.slice(at);
             lastEmit = len;
@@ -837,7 +924,7 @@ export function createPrivacyStream(session, { maxBufferedBytes = 32 * 1024 * 10
       }
       if (hasPossiblePlaceholder(data) || data.includes("\\u")) {
         const restored = session.restoreValue(event);
-        if (restored !== event && JSON.stringify(restored) !== JSON.stringify(event)) { event = restored; changed = true; }
+        if (restored !== event) { event = restored; changed = true; }
       }
     }
     return before + emit(wire, event, changed);

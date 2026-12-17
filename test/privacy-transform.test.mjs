@@ -585,3 +585,55 @@ test("restoreText and restoreArguments recover OCR-corrupted lookalike placehold
   assert.equal(tieSession.restoreText(ambiguous), ambiguous);
   tieSession.release();
 });
+
+test("model false-positive filters reject subword cuts, file extensions, BCP-47 locales, bare UUIDs, and malformed PII while retaining genuine secrets", async () => {
+  const mkFind = (target, label) => async texts => texts.map(t => {
+    const idx = t.indexOf(target);
+    if (idx < 0) return [];
+    const start = Buffer.byteLength(t.slice(0, idx));
+    return [{ start, end: start + Buffer.byteLength(target), label, score: 0.99 }];
+  });
+
+  // False positives that MUST be rejected:
+  const rejected = [
+    ["ccdx-privacy-guard", "d", "common_secret"],
+    ["ccdx-privacy-guard", "priv", "common_secret"],
+    ["foo_bar_baz", "bar", "common_secret"],
+    ["Load font asset.woff2 now", ".woff2", "common_secret"],
+    ["Load font asset.woff2 now", "woff2", "common_secret"],
+    ['languages = @[@"zh-Hant", @"en-US"]', "zh-Hant", "common_secret"],
+    ['languages = @[@"zh-Hant", @"en-US"]', "en-US", "common_secret"],
+    ["conversation 2b3ecbd5-56e8-45fe-8267-87deef8c6a4d started", "2b3ecbd5-56e8-45fe-8267-87deef8c6a4d", "common_secret"],
+    ["short abc token", "abc", "common_secret"],
+    ["path src/privacy-transform.mjs", "src/privacy-transform.mjs", "private_person"],
+    ["single letter A here", "A", "private_person"],
+    ["not-an-email-handle", "not-an-email-handle", "email"],
+    ["host 127.0.0.1 listening", "127.0.0.1", "phone"],
+    ["date 2026-12-17 logged", "2026-12-17", "phone"],
+    ["version 1.7.3 released", "1.7.3", "phone"],
+    ["card 123456 short", "123456", "payment_card"],
+  ];
+  for (const [text, target, label] of rejected) {
+    const session = await maskPrivacyRequest(body(text), { ...options, personal: true, find: mkFind(target, label) });
+    assert.equal(session.count, 0, `expected false positive rejected: ${label} "${target}" in "${text}"`);
+    session.release();
+  }
+
+  // Genuine secrets & PII that MUST still be masked and restored:
+  const accepted = [
+    ["client_secret: 2b3ecbd5-56e8-45fe-8267-87deef8c6a4d", "2b3ecbd5-56e8-45fe-8267-87deef8c6a4d", "common_secret"],
+    ["api-key: 2b3ecbd5-56e8-45fe-8267-87deef8c6a4d", "2b3ecbd5-56e8-45fe-8267-87deef8c6a4d", "common_secret"],
+    ["PIN: 4829", "4829", "common_secret"],
+    ["Contact alice@acme.org today", "alice@acme.org", "email"],
+    ["Call +1 (415) 555-0199 now", "+1 (415) 555-0199", "phone"],
+    ["Card 4111-1111-1111-1111 used", "4111-1111-1111-1111", "payment_card"],
+    ["Hello 张三 today", "张三", "private_person"],
+  ];
+  for (const [text, target, label] of accepted) {
+    const session = await maskPrivacyRequest(body(text), { ...options, personal: true, find: mkFind(target, label) });
+    assert.ok(session.count >= 1, `expected genuine span masked: ${label} "${target}" in "${text}"`);
+    assert.equal(session.body.messages[0].content.includes(target), false, `expected "${target}" masked in "${text}"`);
+    assert.equal(session.restoreText(session.body.messages[0].content), text);
+    session.release();
+  }
+});

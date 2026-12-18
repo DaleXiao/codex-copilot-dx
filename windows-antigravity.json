@@ -2,6 +2,19 @@
   "schema": 1,
   "releases": [
     {
+      "version": "2.42.0",
+      "x64": [
+        "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db",
+        "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+        "2d697d329d0653b2cc0252898e2bf59e877d977aa9e53e554c89f8a6dc91073c"
+      ],
+      "arm64": [
+        "337a5de43157944cb40b3e1954b74ca757885b4d0bef347817178f1a79e32cb1",
+        "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+        "fc1ad029e0bb07c6aa5799114608e669a4b6f4d89fab465f7aa64e3157f7846c"
+      ]
+    },
+    {
       "version": "2.41.3",
       "arm64": [
         "3101473c2319e06b25cac29908bb0f06ed898056a773aa219f544a05c344085a",
@@ -143,19 +156,6 @@
         "593d9477adad560159ea3f17d94572ec5b6e8d9d9848d633d2ff0b51dd184d61"
       ],
       "version": "2.35.0"
-    },
-    {
-      "x64": [
-        "fdf8a0a6af474d54301740bdf0144d95a30be3105d96a2cb39bb8086278513ac",
-        "9f0aad7274795d7fbde04931d96b348dcfc5f3d81d7373e6b70aeb09307442df",
-        "73ce9a2405b455a93d1f13db2ae555da50406110217a349b6dd85c377fbdb9d1"
-      ],
-      "version": "2.35.1",
-      "arm64": [
-        "ec43b6ade67822195c8529c99468bddc10baa5de1aaeccaa8e55f9d79fd03ff7",
-        "9f0aad7274795d7fbde04931d96b348dcfc5f3d81d7373e6b70aeb09307442df",
-        "3ab260e0e1bed6e2c86eab13f385200f62e26c33f27174f485ddae21933c4f74"
-      ]
     }
   ]
 }

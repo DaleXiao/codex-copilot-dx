@@ -89,9 +89,12 @@ test("Claude App can opt in to Copilot Chat models and continue a streamed tool 
   assert.equal(calls.length, 2);
 });
 
-test("Claude App uses native Copilot Responses for MAI, replays a parallel image result, and refuses broken batches", async t => {
+test("Claude App uses native Copilot Responses for MAI, replays a parallel image result, and refuses broken batches", t => verifyClaudeMaiResponses(t, "mai-code-2-flash"));
+test("Claude App lists avocet and continues its parallel tool calls through Copilot Responses", t => verifyClaudeMaiResponses(t, "avocet"));
+
+async function verifyClaudeMaiResponses(t, id) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-mai-claude-")), env = { CCDX_M365: "0" };
-  const calls = [], id = "mai-code-2-flash", frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  const calls = [], frame = value => "data: " + JSON.stringify(value) + "\n\n";
   const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } };
   const nativeImage = { type: "input_image", image_url: "data:image/png;base64,aGVsbG8=", detail: "auto" };
   const first = { type: "function_call", id: "fc_a", call_id: "call_a", name: "lookup", arguments: '{"key":"a"}' };
@@ -99,7 +102,7 @@ test("Claude App uses native Copilot Responses for MAI, replays a parallel image
   const modelReply = { type: "message", id: "out", role: "assistant", content: [{ type: "output_text", text: "done" }] };
   let terminal = "completed", completed = true;
   const runtime = createProviderRuntime({ home, env, githubRegistry: { models: { data: [
-    { id, supported_endpoints: ["/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true } } },
+    { id, supported_endpoints: ["/responses", "ws:/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true } } },
     { id: "gpt-responses", supported_endpoints: ["/responses"] },
   ] } }, githubClient: {
     chatCompletions: () => assert.fail("MAI must not fall back to Chat Completions"),
@@ -188,7 +191,7 @@ test("Claude App uses native Copilot Responses for MAI, replays a parallel image
   const truncated = await readEvents(await post(followup));
   assert.equal(truncated.at(-1).type, "error");
   assert.ok(truncated.every(event => event.type !== "message_stop"));
-});
+}
 
 test("cancelling a Claude MAI stream aborts the Responses request before any incomplete tool can run", async () => {
   const payload = (event) => Buffer.from("data: " + JSON.stringify(event) + "\n\n");

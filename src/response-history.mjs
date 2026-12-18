@@ -162,19 +162,35 @@ function adjustTreeLogicalBytes(rootId, delta) {
   else treeLogicalBytes.set(rootId, next);
 }
 
-function computeMaxItemBytes(inputItems, outputItems) {
-  let largest = 0;
-  for (const item of inputItems) {
-    const size = jsonByteLength(item);
-    if (size > largest) largest = size;
+function measureItemArrayBytes(items, seen) {
+  if (!Array.isArray(items)) {
+    const bytes = items === undefined || typeof items === "function" || typeof items === "symbol"
+      ? 4
+      : jsonByteLength(items, seen);
+    return { bytes, maxItemBytes: bytes };
   }
-  if (Array.isArray(outputItems)) {
-    for (const item of outputItems) {
-      const size = jsonByteLength(item);
-      if (size > largest) largest = size;
-    }
+  if (seen.has(items)) throw new TypeError("Circular response history value");
+  seen.add(items);
+  let bytes = 2 + Math.max(0, items.length - 1);
+  let maxItemBytes = 0;
+  for (const item of items) {
+    const itemBytes = item === undefined || typeof item === "function" || typeof item === "symbol"
+      ? 4
+      : jsonByteLength(item, seen);
+    bytes += itemBytes;
+    if (itemBytes > maxItemBytes) maxItemBytes = itemBytes;
   }
-  return largest;
+  seen.delete(items);
+  return { bytes, maxItemBytes };
+}
+
+function measureHistoryEntryBytes(inputItems, outputItems, routeAffinity, hasOpaque) {
+  const seen = new Set();
+  const input = measureItemArrayBytes(inputItems, seen);
+  const output = measureItemArrayBytes(outputItems, seen);
+  let bytes = (routeAffinity ? 4 : 3) + input.bytes + output.bytes;
+  if (routeAffinity) bytes += jsonByteLength({ routeAffinity, hasOpaque: hasOpaque === true }, seen);
+  return { bytes, maxItemBytes: Math.max(input.maxItemBytes, output.maxItemBytes) };
 }
 
 function isHotCompressible(entry) {
@@ -961,26 +977,18 @@ export function rememberResponseHistoryNode({
   }
   clearResponsesToolOutputPartsCache(inputItems);
   clearResponsesToolOutputPartsCache(outputItems);
-  const historyValue = routeAffinity
-    ? [inputItems, outputItems, { routeAffinity, hasOpaque: hasOpaque === true }]
-    : [inputItems, outputItems];
-  const bytes = jsonByteLength(historyValue);
+  const { bytes, maxItemBytes } = measureHistoryEntryBytes(inputItems, outputItems, routeAffinity, hasOpaque);
   if (bytes > maxBytes) {
     if (!existing) rememberEvictedId(id);
     else if (!treeIsPinned(existing.rootId)) removeSubtree(id);
     return false;
   }
   const rootId = parentEntry?.rootId || id;
-  const ownedInputItems = takeOwnership ? inputItems : cloneJson(inputItems);
-  const ownedOutputItems = takeOwnership ? outputItems : cloneJson(outputItems);
-  const maxItemBytes = bytes > COMPRESS_MAX_ENTRY_BYTES && bytes <= COMPRESS_MAX_CHUNKED_ENTRY_BYTES
-    ? computeMaxItemBytes(ownedInputItems, ownedOutputItems)
-    : bytes;
   const entry = {
     parentId: parentId || null,
     rootId,
-    inputItems: ownedInputItems,
-    outputItems: ownedOutputItems,
+    inputItems: takeOwnership ? inputItems : cloneJson(inputItems),
+    outputItems: takeOwnership ? outputItems : cloneJson(outputItems),
     hasOpaque: hasOpaque === true,
     routeAffinity: routeAffinity ? cloneJson(routeAffinity) : null,
     bytes,
@@ -1083,11 +1091,10 @@ export function importResponseHistory(state) {
       compressedPayload: null,
       incompressible: false,
     };
-    owned.bytes = jsonByteLength(owned.routeAffinity ? [owned.inputItems, owned.outputItems, { routeAffinity: owned.routeAffinity, hasOpaque: owned.hasOpaque }] : [owned.inputItems, owned.outputItems]);
+    const measured = measureHistoryEntryBytes(owned.inputItems, owned.outputItems, owned.routeAffinity, owned.hasOpaque);
+    owned.bytes = measured.bytes;
     owned.storedBytes = owned.bytes;
-    owned.maxItemBytes = owned.bytes > COMPRESS_MAX_ENTRY_BYTES && owned.bytes <= COMPRESS_MAX_CHUNKED_ENTRY_BYTES
-      ? computeMaxItemBytes(owned.inputItems, owned.outputItems)
-      : owned.bytes;
+    owned.maxItemBytes = measured.maxItemBytes;
     bytes += owned.bytes;if (bytes > maxBytes) throw new Error('Response-history handoff exceeds this version\'s limit');
     restored.set(id, owned);
   }

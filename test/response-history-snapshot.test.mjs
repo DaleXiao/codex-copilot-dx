@@ -639,3 +639,47 @@ test("clearing history mid-chunked serialization cancels cleanly without opening
   assert.equal(responseHistoryStats().compressed_entries, 1);
   assert.deepEqual(materializeResponseHistory("resp_after_cancel"), fresh);
 });
+
+test("multi-item entries above 2 MiB measure bytes and maxItemBytes in one pass with exact accounting", async () => {
+  let now = 1_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const payload = `{"tool":"search","status":"ok","snippet":"repeatable-content"}\n`.repeat(800);
+  let getterReads = 0;
+  const inputItems = Array.from({ length: 70 }, (_, index) => {
+    const part = { type: "input_text" };
+    Object.defineProperty(part, "text", {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        return `turn-${index}:${payload}`;
+      },
+    });
+    return { type: "message", role: index % 2 === 0 ? "user" : "assistant", content: [part] };
+  });
+  const outputItems = [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }];
+  const routeAffinity = { model: "gpt-6-astra" };
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_single_pass",
+    inputItems,
+    outputItems,
+    hasOpaque: true,
+    routeAffinity,
+    takeOwnership: true,
+  }), true);
+  // Every item must be traversed exactly once on foreground append (no secondary maxItemBytes walk).
+  assert.equal(getterReads, 70);
+  const before = responseHistoryStats();
+  assert.ok(before.bytes > 3 * 1024 * 1024);
+  const plainInput = Array.from({ length: 70 }, (_, index) => ({
+    type: "message",
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: [{ type: "input_text", text: `turn-${index}:${payload}` }],
+  }));
+  const expectedBytes = Buffer.byteLength(JSON.stringify([plainInput, outputItems, { routeAffinity, hasOpaque: true }]), "utf8");
+  assert.equal(before.bytes, expectedBytes);
+
+  now += 40_000;
+  const result = await flushResponseHistoryCompressionForTests();
+  assert.equal(result.compressed, 1);
+  assert.deepEqual(materializeResponseHistory("resp_single_pass"), [...plainInput, ...outputItems]);
+});

@@ -1129,7 +1129,7 @@
     "gateway": ["LOCAL ACCESS", "本机接入"],
     "last_request": ["LAST REQUEST", "最近请求"],
     "client_connections": ["APP SETUP", "应用接入"],
-    "model_catalog": ["MODEL CATALOG", "模型目录"],
+    "model_catalog": ["Model catalog", "模型目录"],
     "reasoning": ["THINKING LEVEL", "思考强度"],
     "model_providers": ["Model providers", "模型来源"],
     "reading_provider_catalog": ["Loading model list…", "读取模型中…"],

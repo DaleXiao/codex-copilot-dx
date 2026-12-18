@@ -74,6 +74,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         assert.equal(await page.locator("#model-provider-github svg.source-icon").count(), 1);
         assert.equal(billingReads, 0, "Opening model sources does not query Copilot billing");
         await page.locator("#model-provider-github").click();
+        assert.equal(await page.locator("#source-models-tab").innerText(), language === "zh" ? "模型目录" : "Model catalog");
         await page.locator("#source-models-tab").focus();
         await page.keyboard.press("ArrowRight");
         await page.locator("#copilot-billing-meter").waitFor({ state: "visible" });

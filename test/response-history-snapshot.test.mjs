@@ -570,3 +570,72 @@ test("clearing history invalidates an in-flight compression without opening a se
   assert.equal(responseHistoryStats().compressed_entries, 1);
   assert.deepEqual(materializeResponseHistory("fresh"), fresh);
 });
+
+test("multi-item entries above 2 MiB compress in bounded event-loop slices and rehydrate losslessly", async () => {
+  let now = 1_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const itemText = `const record = { kind: "tool_output", status: "ok", detail: "repeatable payload" };\n`.repeat(600);
+  // ~4.5 MiB total across 90 normal-sized items (~50 KiB each), plus lone surrogate & route metadata.
+  const inputItems = Array.from({ length: 90 }, (_, index) => ({
+    type: "message",
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: [{ type: "input_text", text: `turn-${index}:${itemText}${index === 0 ? "\ud800😀" : ""}` }],
+  }));
+  const outputItems = [{ type: "reasoning", id: "rs_big", encrypted_content: "opaque:\udfff", summary: [] }];
+  assert.equal(rememberResponseHistoryNode({
+    id: "resp_multi_large",
+    inputItems,
+    outputItems,
+    hasOpaque: true,
+    routeAffinity: { model: "gpt-6-astra" },
+  }), true);
+  const before = responseHistoryStats();
+  assert.ok(before.bytes > 3 * 1024 * 1024, `expected >3 MiB multi-item entry, got ${before.bytes}`);
+  assert.equal(before.hot_trees, 1);
+
+  now += 40_000;
+  const result = await flushResponseHistoryCompressionForTests();
+  assert.equal(result.compressed, 1);
+  const after = responseHistoryStats();
+  assert.equal(after.compressed_entries, 1);
+  assert.equal(after.hot_trees, 0);
+  assert.ok(after.stored_bytes < after.bytes * 0.25, `expected strong compression: ${after.stored_bytes} / ${after.bytes}`);
+
+  const routeMetadata = [];
+  const restored = materializeResponseHistory("resp_multi_large", { routeMetadata });
+  assert.deepEqual(restored, [...inputItems, ...outputItems]);
+  assert.deepEqual(routeMetadata, [{ affinity: { model: "gpt-6-astra" }, hasOpaque: true }]);
+
+  // Export -> import preserves multi-item large entry compressibility.
+  const handoff = structuredClone(exportResponseHistory());
+  clearResponseHistoryForTests();
+  now = 100_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  importResponseHistory(handoff);
+  now += 40_000;
+  const recompressed = await flushResponseHistoryCompressionForTests();
+  assert.equal(recompressed.compressed, 1);
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+});
+
+test("clearing history mid-chunked serialization cancels cleanly without opening a second lane", async () => {
+  let now = 1_000;
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const chunk = "compressible-segment-".repeat(2500);
+  const inputItems = Array.from({ length: 70 }, (_, i) => ({ type: "message", role: "user", content: `${i}:${chunk}` }));
+  assert.equal(rememberResponseHistoryNode({ id: "resp_chunk_cancel", inputItems, outputItems: [] }), true);
+  now += 40_000;
+  const inFlight = runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  clearResponseHistoryForTests();
+  configureResponseHistoryForTests({ coldIdleMs: 30_000, now: () => now });
+  const fresh = [{ type: "message", role: "user", content: "fresh-".repeat(400) }];
+  assert.equal(rememberResponseHistoryNode({ id: "resp_after_cancel", inputItems: fresh, outputItems: [] }), true);
+  now += 40_000;
+  const sameLane = runResponseHistoryCompressionBatchForTests({ scheduleNext: false });
+  assert.equal(sameLane, inFlight);
+  await inFlight;
+  assert.equal(responseHistoryStats().compressed_entries, 0);
+  await flushResponseHistoryCompressionForTests();
+  assert.equal(responseHistoryStats().compressed_entries, 1);
+  assert.deepEqual(materializeResponseHistory("resp_after_cancel"), fresh);
+});

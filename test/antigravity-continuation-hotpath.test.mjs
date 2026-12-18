@@ -394,7 +394,7 @@ test("large continuation journals reclaim in committed batches without blocking 
     const deadline = performance.now() + 5000;
     while (bytes() > target && performance.now() < deadline) await delay(25);
     assert.ok(bytes() <= target, "maintenance eventually reaches the target");
-    const stored = scope => store.view(scope, owner, db => db.get("tools", "proof").value);
+    const stored = s => store.view(s, owner, db => db.get("tools", "proof").value);
     assert.deepEqual(stored(stale), { ...proof, value: null });
     assert.deepEqual(stored(working), proof);
     assert.deepEqual(stored(recent), proof);
@@ -402,6 +402,102 @@ test("large continuation journals reclaim in committed batches without blocking 
   } finally {
     store.close();
     fixture?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("enforceCapacity reclaims past a single 64-row batch across scopes sharing the same accessed timestamp", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-multibatch-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let time = 10 * day;
+  let store = createAntigravityContinuationStore(config, { now: () => time });
+  const proof = { fingerprint: "kept", issued: [{ id: "r" }], value: "v".repeat(1600) };
+  try {
+    // Seed 90 trimmable rows across 3 scopes sharing the exact same accessed timestamp.
+    for (let s = 0; s < 3; s++) {
+      store.change(`tied-${s}`, owner, db => {
+        for (let i = 0; i < 30; i++) db.put("tools", `t-${i}`, "verified", proof);
+      });
+    }
+    const folder = path.dirname(accessSettingsPath(config));
+    const file = path.join(folder, "antigravity-continuation.sqlite");
+    store.close();
+    const check = new DatabaseSync(file, { readOnly: true });
+    const seededBytes = check.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes;
+    check.close();
+    // Choose maxBytes small enough that reclaiming 64 rows is NOT sufficient, requiring >= 2 batches.
+    // 90 proofs * ~2.5 KB ~= 225 KB; trimming 64 frees ~140 KB; adding a 160 KB write needs >64 trimmed.
+    time += 2 * day;
+    store = createAntigravityContinuationStore(config, { now: () => time, maxBytes: seededBytes + 10_000 });
+    store.change("burst", owner, db => {
+      db.put("tools", "big", "verified", { fingerprint: "burst", issued: [{ id: "b" }], value: "B".repeat(150_000) });
+    });
+    // All 3 tied scopes had rows trimmed in order (including the 3rd scope past row 64) without throwing 503.
+    assert.equal(store.view("tied-0", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("tied-1", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("tied-2", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("burst", owner, db => db.get("tools", "big").value.value.length), 150_000);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("proactive reclaim runs again within 24h after succeeding and backs off when exhausted", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-repeat-reclaim-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", hour = 3_600_000, day = 24 * hour;
+  let time = 10 * day;
+  // Each proof is ~16.5 KB sealed; maxBytes = 250 KB -> 80% trigger = 200 KB, 65% target = 162.5 KB.
+  const store = createAntigravityContinuationStore(config, { now: () => time, maxBytes: 250_000 });
+  const proof = { fingerprint: "kept", issued: [{ id: "r" }], value: "p".repeat(12_000) };
+  try {
+    // Seed old-a (oldest) and old-b (slightly newer) totaling ~165 KB (< 200 KB trigger).
+    store.change("old-a", owner, db => {
+      for (let i = 0; i < 5; i++) db.put("tools", `a-${i}`, "verified", proof);
+    });
+    time += 2 * hour;
+    store.change("old-b", owner, db => {
+      for (let i = 0; i < 5; i++) db.put("tools", `b-${i}`, "verified", proof);
+    });
+    // Advance past 24h grace and cross 80% (~215 KB) -> first proactive pass trims old-a to reach <= 65% while keeping old-b intact.
+    time += 2 * day;
+    store.change("active-1", owner, db => {
+      for (let i = 0; i < 3; i++) db.put("tools", `t1-${i}`, "verified", proof);
+    });
+    const deadline1 = performance.now() + 3000;
+    while (store.view("old-a", owner, db => db.get("tools", "a-0").value.value) !== null && performance.now() < deadline1) {
+      await delay(20);
+    }
+    assert.equal(store.view("old-a", owner, db => db.get("tools", "a-0").value.value), null);
+    // Allow vacuum step to settle so reclaimTimer finishes cleanly.
+    await delay(120);
+    assert.equal(store.view("old-b", owner, db => db.get("tools", "b-4").value.value.length), 12_000);
+
+    // Only 2 hours later (well within 24h of the first pass!), push over 80% again on the SAME store instance.
+    time += 2 * hour;
+    store.change("active-2", owner, db => {
+      for (let i = 0; i < 4; i++) db.put("tools", `t2-${i}`, "verified", proof);
+    });
+    const deadline2 = performance.now() + 3000;
+    while (store.view("old-b", owner, db => db.get("tools", "b-0").value.value) !== null && performance.now() < deadline2) {
+      await delay(20);
+    }
+    assert.equal(store.view("old-b", owner, db => db.get("tools", "b-0").value.value), null,
+      "proactive reclaim must trigger again within 24h on the same store instance after a successful pass");
+
+    // When only recent scopes remain above 80%, proactive reclaim exhausts cleanly, preserves them, and backs off.
+    await delay(120);
+    time += 2 * hour;
+    store.change("recent-only", owner, db => {
+      for (let i = 0; i < 6; i++) db.put("tools", `r-${i}`, "verified", proof);
+    });
+    await delay(120);
+    assert.equal(store.view("recent-only", owner, db => db.get("tools", "r-0").value.value.length), 12_000,
+      "recent scopes inside the 24h grace window must stay untouched when exhausted");
+  } finally {
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -527,6 +623,94 @@ test("capacity reclamation never strips reasoning_opaque from unsettled attempts
       fs.rmSync(batchDir, { recursive: true, force: true });
     }
   } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("held WAL reader does not block foreground writes or background maintenance and preserves protected proofs", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-wal-reader-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let clock = 100 * day;
+  const store = createAntigravityContinuationStore(config, { now: () => clock, maxBytes: 240_000 });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const opaque = "R".repeat(12_000);
+  const staleProof = { fingerprint: "kept", issued: [{ id: "old" }], value: "s".repeat(6_000) };
+  let reader;
+  try {
+    // Scope A: protected unsettled tool_wait proof.
+    const contentsA = [{ role: "user", parts: [{ text: "run protected tool" }] }];
+    const turn1 = cont.prepare("protected", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat1 = antigravityToChat(turn1.request, { model: "gemini-4-neon", verifyTools: turn1.verifyTools });
+    turn1.begin(chat1.chat);
+    turn1.finish([{ id: "call_wal", name: "read_file", args: { path: "/tmp/wal.txt" } }], { value: opaque, ids: ["call_wal"], model: "gemini-4-neon" });
+    turn1.end();
+
+    // Keep total below the 80% trigger (192 KB) while seeding "expired" (t=100d) and "stale" (t=105d)
+    // so the timed foreground write at t=192d BOTH prunes "expired" (triggering foreground maintainStorage)
+    // AND crosses 80% (triggering background scheduleOpaqueReclaim -> maintainStorage({ truncateWal: true })).
+    store.change("expired", owner, db => {
+      for (let i = 0; i < 2; i++) db.put("tools", `exp-${i}`, "verified", staleProof);
+    });
+    clock += 5 * day;
+    store.change("stale", owner, db => {
+      for (let i = 0; i < 18; i++) db.put("tools", `st-${i}`, "verified", staleProof);
+    });
+
+    // Pin the WAL with a second SQLite connection holding a read transaction.
+    const file = path.join(path.dirname(accessSettingsPath(config)), "antigravity-continuation.sqlite");
+    reader = new DatabaseSync(file);
+    reader.exec("BEGIN; SELECT count(*) FROM records;");
+
+    // Advance to t=192d so "expired" (92d > 91d) is pruned in this exact store.change(), triggering maintainStorage(),
+    // AND storage > 80% triggers background scheduleOpaqueReclaim -> maintainStorage({ truncateWal: true }).
+    clock += 87 * day;
+    const writeStart = performance.now();
+    store.change("foreground", owner, db => {
+      for (let i = 0; i < 6; i++) db.put("tools", `fg-${i}`, "verified", staleProof);
+    });
+    const writeElapsed = performance.now() - writeStart;
+    assert.equal(store.view("expired", owner, db => db.get("tools", "exp-0")), undefined,
+      "expired scope must have been pruned during the timed foreground write so maintainStorage() definitely ran");
+    assert.ok(writeElapsed < 350, `foreground write must not block on held WAL reader (took ${writeElapsed.toFixed(1)} ms)`);
+
+    // Background reclaim + vacuum maintenance must also complete without hitting the 500 ms busy_timeout.
+    let maxTickGap = 0;
+    let lastTick = performance.now();
+    const probe = setInterval(() => {
+      const nowTick = performance.now();
+      maxTickGap = Math.max(maxTickGap, nowTick - lastTick);
+      lastTick = nowTick;
+    }, 20);
+    try {
+      const deadline = performance.now() + 3000;
+      while (store.view("stale", owner, db => db.get("tools", "st-0")?.value?.value) !== null && performance.now() < deadline) {
+        await delay(20);
+      }
+      await delay(140);
+    } finally {
+      clearInterval(probe);
+    }
+    assert.equal(store.view("stale", owner, db => db.get("tools", "st-0")?.value?.value), null);
+    assert.ok(maxTickGap < 350, `background WAL maintenance must not stall event loop on held reader (max gap ${maxTickGap.toFixed(1)} ms)`);
+
+    reader.exec("COMMIT;");
+    reader.close();
+    reader = undefined;
+
+    // Verify protected continuation proof is intact and still reattaches exact reasoning_opaque.
+    contentsA.push(
+      { role: "model", parts: [{ functionCall: { id: "call_wal", name: "read_file", args: { path: "/tmp/wal.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_wal", name: "read_file", response: { content: "ok" } } }] },
+    );
+    const turn2 = cont.prepare("protected", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat2 = antigravityToChat(turn2.request, { model: "gemini-4-neon", verifyTools: turn2.verifyTools });
+    const withReasoning = turn2.attachReasoning(chat2.chat);
+    assert.equal(withReasoning.messages.find(m => m.role === "assistant")?.reasoning_opaque, opaque);
+  } finally {
+    try { reader?.exec("ROLLBACK;"); } catch {}
+    reader?.close();
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -14,6 +14,7 @@ import { PassThrough } from "node:stream";
 import { parse } from "smol-toml";
 import { createProfileModelRuntime } from "../src/profile-model-runtime.mjs";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
+import { createSourceAdmission } from "../src/source-admission.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
 test("Claude App can opt in to Copilot Chat models and continue a streamed tool call", async t => {
@@ -212,6 +213,153 @@ test("cancelling a Claude MAI stream aborts the Responses request before any inc
   assert.equal(delivered, true);
   await reader.cancel();
   assert.equal(upstreamSignal.aborted && aborted, true);
+});
+
+test("aborting a Claude MAI stream via request signal rejects cleanly without emitting a synthetic error event", async () => {
+  const payload = (event) => Buffer.from("data: " + JSON.stringify(event) + "\n\n");
+  const controller = new AbortController();
+  const response = await copilotResponsesMessages({ async responses(_request, { signal }) {
+    return new Response(new ReadableStream({
+      start(streamController) {
+        streamController.enqueue(payload({ type: "response.output_text.delta", item_id: "out", output_index: 0, content_index: 0, delta: "hi" }));
+        signal.addEventListener("abort", () => streamController.close(), { once: true });
+      },
+    }));
+  } }, { model: "mai-code-2-flash", messages: [{ role: "user", content: "hello" }], stream: true }, { signal: controller.signal });
+  const reader = response.body.getReader();
+  const chunks = [];
+  for (let i = 0; i < 3; i++) {
+    const next = await reader.read();
+    assert.equal(next.done, false);
+    chunks.push(Buffer.from(next.value).toString());
+  }
+  assert.ok(chunks.join("").includes("hi"));
+  controller.abort(Object.assign(new Error("client disconnected"), { name: "AbortError" }));
+  await assert.rejects(() => reader.read(), { name: "AbortError" });
+  assert.doesNotMatch(chunks.join(""), /event: error/);
+});
+
+test("Claude MAI propagates sanitized upstream failures and notifies source admission in streaming and JSON modes", async () => {
+  const frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  const admission = createSourceAdmission({ now: () => 1_000_000 });
+  const rawClient = {
+    async responses(request) {
+      const syntheticToken = ["ghu", "secret1234567890"].join("_");
+      if (request.stream) {
+        return new Response(frame({
+          type: "response.failed",
+          response: { status: "failed", error: { code: "rate_limit_exceeded", message: `Rate limit hit with Bearer ${syntheticToken}` } },
+        }), { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "15" } });
+      }
+      if (request.input[0]?.content?.[0]?.text === "malformed") {
+        return new Response("{not valid json", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const syntheticKey = ["sk", "secret1234567890"].join("-");
+      return Response.json(
+        { id: "resp_fail", status: "failed", error: { code: "rate_limit_exceeded", message: `Model busy for ${syntheticKey}` } },
+        { status: 200, headers: { "retry-after": "20" } },
+      );
+    },
+  };
+  const admittedClient = admission.wrap(rawClient, () => ({ source: "github", account: "acct-mai" }));
+  const streamRes = await copilotResponsesMessages(admittedClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "stream fail" }], stream: true,
+  }, { sourceBodyManaged: true });
+  const streamText = await streamRes.text();
+  const events = streamText.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "error");
+  assert.equal(events[0].error.type, "rate_limit_error");
+  assert.equal(events[0].error.code, "rate_limit_exceeded");
+  assert.doesNotMatch(events[0].error.message, /ghu_secret/);
+  assert.match(events[0].error.message, /Rate limit hit/);
+  const snapshot = admission.snapshot()[0];
+  assert.equal(snapshot.model_limits[0].model, "mai-code-2-flash");
+  assert.equal(snapshot.model_limits[0].reason, "rate");
+  assert.ok(snapshot.model_limits[0].retry_after_ms >= 10_000);
+
+  const jsonRes = await copilotResponsesMessages(rawClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "json fail" }], stream: false,
+  }, {});
+  assert.equal(jsonRes.status, 429);
+  assert.equal(jsonRes.headers.get("retry-after"), "20");
+  const jsonBody = await jsonRes.json();
+  assert.equal(jsonBody.type, "error");
+  assert.equal(jsonBody.error.type, "rate_limit_error");
+  assert.equal(jsonBody.error.code, "rate_limit_exceeded");
+  assert.doesNotMatch(jsonBody.error.message, /sk-secret/);
+
+  await assert.rejects(
+    () => copilotResponsesMessages(rawClient, {
+      model: "mai-code-2-flash", messages: [{ role: "user", content: "malformed" }], stream: false,
+    }, {}),
+    error => error.statusCode === 502,
+  );
+  admission.close();
+});
+
+test("Claude MAI emits ping keepalives during long buffered tool calls and handles omitted content_index", async () => {
+  const frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  let clock = 1000;
+  const toolDef = { name: "write_file", input_schema: { type: "object", properties: { body: { type: "string" } } } };
+  const toolRes = await copilotResponsesMessages({
+    async responses() {
+      let step = 0;
+      const chunks = [
+        { advance: 0, event: { type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"body":"' } },
+        { advance: 6000, event: { type: "response.function_call_arguments.delta", item_id: "fc_1", delta: "part1" } },
+        { advance: 6000, event: { type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '"}' } },
+        { advance: 1000, event: { type: "response.completed", response: {
+          id: "resp_tool", status: "completed",
+          output: [{ type: "function_call", id: "fc_1", call_id: "call_1", name: "write_file", arguments: "" }],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        } } },
+      ];
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (step >= chunks.length) { controller.close(); return; }
+          const next = chunks[step++];
+          clock += next.advance;
+          controller.enqueue(Buffer.from(frame(next.event)));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  }, { model: "mai-code-2-flash", messages: [{ role: "user", content: "write" }], tools: [toolDef], stream: true }, {
+    now: () => clock, keepaliveMs: 5000,
+  });
+  const toolEvents = (await toolRes.text()).split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+  assert.equal(toolEvents[0].type, "message_start");
+  assert.equal(toolEvents.filter(e => e.type === "message_start").length, 1);
+  assert.equal(toolEvents.filter(e => e.type === "ping").length, 2);
+  const firstPingIdx = toolEvents.findIndex(e => e.type === "ping");
+  const firstToolIdx = toolEvents.findIndex(e => e.type === "content_block_start" && e.content_block.type === "tool_use");
+  assert.ok(firstPingIdx > 0 && firstPingIdx < firstToolIdx, "pings arrive before buffered tool_use");
+  assert.equal(toolEvents.find(e => e.type === "content_block_delta").delta.partial_json, '{"body":"part1"}');
+  assert.equal(toolEvents.at(-1).type, "message_stop");
+
+  const textRes = await copilotResponsesMessages({
+    async responses() {
+      return new Response([
+        { type: "response.output_text.delta", output_index: 1, delta: "hello " },
+        { type: "response.output_text.delta", output_index: 1, delta: "world" },
+        { type: "response.completed", response: {
+          id: "resp_text", status: "completed",
+          output: [
+            { type: "reasoning", id: "rs_0" },
+            { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "hello world" }] },
+          ],
+          usage: { input_tokens: 5, output_tokens: 2 },
+        } },
+      ].map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  }, { model: "mai-code-2-flash", messages: [{ role: "user", content: "say hi" }], stream: true }, {});
+  const textEvents = (await textRes.text()).split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+  assert.equal(textEvents.filter(e => e.type === "content_block_start").length, 1);
+  assert.equal(textEvents.filter(e => e.type === "content_block_delta").map(e => e.delta.text).join(""), "hello world");
+  assert.equal(textEvents.at(-1).type, "message_stop");
 });
 
 test("HTTP 200 model errors remain byte-preserved and become actionable diagnostics without retry", async t => {

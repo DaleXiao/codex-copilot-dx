@@ -1,10 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
+import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_BYTES = 1024 * 1024;
+const DEFAULT_KEEPALIVE_MS = 5000;
+const SAFE_ERROR_CODE = /^[a-z0-9_.:-]{1,64}$/i;
+const SAFE_RETRY_AFTER = /^[\d\w,: +-]{1,64}$/;
+const abortError = signal => signal?.reason instanceof Error
+  ? signal.reason
+  : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
 const invalidReply = () => httpError("Copilot returned an invalid Responses reply for Claude App.", 502);
 const unsupported = () => httpError("This Copilot Responses model supports text, inline images and client tools through Claude App.", 400);
 const invalidTools = () => Object.assign(httpError("Claude App must submit one result for each tool call before continuing.", 400),
@@ -109,6 +117,33 @@ function usageFor(value) {
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
 
+function mapAnthropicErrorType(code, type) {
+  const value = String(code || type || "").toLowerCase();
+  if (/rate_limit|ramp_limit|quota|concurrency|too_many_concurrent|credit_balance|spend_limit/.test(value)) {
+    return { type: "rate_limit_error", status: 429 };
+  }
+  if (/overloaded|capacity|server_overloaded|service_unavailable/.test(value)) {
+    return { type: "overloaded_error", status: 529 };
+  }
+  if (/invalid_request|context_length|max_tokens|content_filter|bad_request/.test(value)) {
+    return { type: "invalid_request_error", status: 400 };
+  }
+  return { type: "api_error", status: 502 };
+}
+
+function sanitizeUpstreamError(rawError) {
+  const error = object(rawError) ? rawError : {};
+  const rawCode = typeof error.code === "string" ? error.code.trim() : "";
+  const rawType = typeof error.type === "string" ? error.type.trim() : "";
+  const code = SAFE_ERROR_CODE.test(rawCode) ? rawCode : undefined;
+  const { type, status } = mapAnthropicErrorType(code, rawType);
+  const rawMessage = typeof error.message === "string" && error.message.trim()
+    ? boundedDiagnosticText(error.message, { maxChars: 240, fallback: "" })
+    : "";
+  const message = rawMessage || "Copilot failed to complete the Responses request for Claude App.";
+  return { status, error: { type, ...(code ? { code } : {}), message } };
+}
+
 function responseResult(response, declaredTools, previousCalls, fragments = new Map()) {
   const incomplete = response?.status === "incomplete";
   const reason = response?.incomplete_details?.reason;
@@ -125,7 +160,11 @@ function responseResult(response, declaredTools, previousCalls, fragments = new 
         if (part?.type === "refusal") refusal = true;
         const text = part?.type === "output_text" ? part.text : part?.type === "refusal" ? part.refusal : undefined;
         if (typeof text !== "string") throw invalidReply();
-        result.push({ key: responseContentKey(item.id ?? index, partIndex), block: { type: "text", text } });
+        result.push({
+          key: responseContentKey(item.id ?? index, partIndex),
+          fallbackKey: responseContentKey(index, partIndex),
+          block: { type: "text", text },
+        });
       }
     } else if (item?.type === "function_call") {
       // An incomplete request cannot deliver a runnable tool invocation.
@@ -145,11 +184,15 @@ function responseResult(response, declaredTools, previousCalls, fragments = new 
   return { result, stop, usage: usageFor(response.usage) };
 }
 
-async function* translateEvents(upstream, model, declaredTools, previousCalls) {
+async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS } = {}) {
   const encoder = new TextEncoder();
-  const emit = (type, fields = {}) => encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+  let lastEmitAt = now();
+  const emit = (type, fields = {}) => {
+    lastEmitAt = now();
+    return encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+  };
   const message = messageHead(model, "msg_" + randomUUID());
-  const fragments = new Map(), streamed = new Map();
+  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set();
   let index = 0, active, final, started = false, bytes = 0;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
   try {
@@ -162,13 +205,20 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls) {
       if (type === "response.completed" || type === "response.incomplete") {
         final = responseResult(event.response, declaredTools, previousCalls, fragments);
         for (const [key, parts] of streamed) {
-          const expected = final.result.find(item => item.key === key)?.block.text;
-          if (expected !== parts.join("")) throw invalidReply();
+          const match = final.result.find(item => item.key === key || item.fallbackKey === key);
+          if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
+          matchedKeys.add(match.key);
         }
         sourceResponseAccepted(upstream);
         break;
       }
-      if (type === "response.failed" || type === "error") throw invalidReply();
+      if (type === "response.failed" || type === "error") {
+        const upstreamError = event.response?.error ?? event.error ?? null;
+        observeSourceStreamFailure(upstream, upstreamError || event);
+        const mapped = sanitizeUpstreamError(upstreamError);
+        yield emit("error", { error: mapped.error });
+        return;
+      }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
         if (!hasId(event.item_id)) throw invalidReply();
         const args = fragments.get(event.item_id) || { parts: [], done: "" };
@@ -176,10 +226,16 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls) {
         if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
         fragments.set(event.item_id, args);
       }
-      if (type !== "response.output_text.delta") continue;
+      if (type !== "response.output_text.delta") {
+        if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
+          if (!started) { yield start(); started = true; }
+          yield emit("ping");
+        }
+        continue;
+      }
       if (typeof event.delta !== "string") throw invalidReply();
-      if (!started) { yield start();started = true; }
-      const key = responseContentKey(event.item_id ?? event.output_index, event.content_index);
+      if (!started) { yield start(); started = true; }
+      const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
       if (active?.key !== key) {
         if (streamed.has(key)) throw invalidReply();
         if (active) yield emit("content_block_stop", { index: index++ });
@@ -190,11 +246,12 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls) {
       active.parts.push(event.delta);
       yield emit("content_block_delta", { index, delta: { type: "text_delta", text: event.delta } });
     }
+    if (signal?.aborted) throw abortError(signal);
     if (!final) throw invalidReply();
     if (!started) yield start();
     if (active) yield emit("content_block_stop", { index: index++ });
     for (const { key, block } of final.result) {
-      if (streamed.has(key)) continue;
+      if (matchedKeys.has(key)) continue;
       const tool = block.type === "tool_use";
       yield emit("content_block_start", { index, content_block: tool ? { ...block, input: {} } : { ...block, text: "" } });
       yield emit("content_block_delta", { index, delta: tool
@@ -204,26 +261,31 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls) {
     yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: null }, usage: final.usage });
     yield emit("message_stop");
   } catch (error) {
+    if (signal?.aborted) throw error;
     sourceResponseFailed(upstream);
     const reason = error.code === "ccdx_copilot_messages_reasoning_state" ? opaqueState() : invalidReply();
     yield emit("error", { error: { type: "api_error", ...(reason.code ? { code: reason.code } : {}), message: reason.message } });
   } finally { await cancelSourceResponse(upstream); }
 }
 
-export async function copilotResponsesMessages(client, body, options) {
+export async function copilotResponsesMessages(client, body, options = {}) {
   const cancellation = body.stream ? new AbortController() : null;
   const signal = cancellation && options.signal
     ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation?.signal ?? options.signal;
   const native = responsesBody(body);
-  // Claude App's one-token discovery probe is identified by the Messages gateway.
+  // Claude App's discovery probe is identified by the Messages gateway.
   // Copilot Responses requires at least 16, even for this diagnostic request.
-  if (options.onClaudeHealthProbe && native.max_output_tokens === 1) native.max_output_tokens = 16;
+  if (options.onClaudeHealthProbe && typeof native.max_output_tokens === "number" && native.max_output_tokens < 16) native.max_output_tokens = 16;
   const declaredTools = new Set(native.tools?.map(tool => tool.name));
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
   if (!upstream.ok) return upstream;
   if (body.stream) {
-    const events = translateEvents(upstream, body.model, declaredTools, previousCalls);
+    const events = translateEvents(upstream, body.model, declaredTools, previousCalls, {
+      signal,
+      now: typeof options.now === "function" ? options.now : Date.now,
+      keepaliveMs: Number.isFinite(options.keepaliveMs) ? options.keepaliveMs : DEFAULT_KEEPALIVE_MS,
+    });
     return new Response(new ReadableStream({
       async pull(controller) {
         const next = await events.next();
@@ -237,10 +299,33 @@ export async function copilotResponsesMessages(client, body, options) {
     }), { headers: { "Content-Type": "text/event-stream" } });
   }
   try {
-    const response = JSON.parse(await readBoundedResponseText(upstream, {
-      maxBytes: MAX_REPLY_BYTES, signal: options.signal, label: "Copilot Responses reply",
-    }));
-    const reply = responseResult(response, declaredTools, previousCalls);
+    let response;
+    try {
+      response = JSON.parse(await readBoundedResponseText(upstream, {
+        maxBytes: MAX_REPLY_BYTES, signal: options.signal, label: "Copilot Responses reply",
+      }));
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      sourceResponseFailed(upstream);
+      throw invalidReply();
+    }
+    if (response?.status === "failed" || response?.type === "error") {
+      const upstreamError = response.error ?? null;
+      observeSourceStreamFailure(upstream, upstreamError || response);
+      const mapped = sanitizeUpstreamError(upstreamError);
+      const headers = {};
+      const retryAfter = upstream.headers?.get?.("retry-after");
+      if (retryAfter && SAFE_RETRY_AFTER.test(retryAfter)) headers["Retry-After"] = retryAfter;
+      return Response.json({ type: "error", error: mapped.error }, { status: mapped.status, headers });
+    }
+    let reply;
+    try {
+      reply = responseResult(response, declaredTools, previousCalls);
+    } catch (error) {
+      sourceResponseFailed(upstream);
+      throw error;
+    }
+    sourceResponseAccepted(upstream);
     return Response.json({ ...messageHead(body.model, response.id || "msg_" + randomUUID()),
       content: reply.result.map(item => item.block), usage: reply.usage, stop_reason: reply.stop });
   } finally { await cancelSourceResponse(upstream); }

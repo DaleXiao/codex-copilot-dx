@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
-import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
+import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
@@ -131,9 +131,29 @@ function mapAnthropicErrorType(code, type) {
   return { type: "api_error", status: 502 };
 }
 
+function extractUpstreamError(payload) {
+  if (!object(payload)) return null;
+  if (object(payload.response?.error)) return payload.response.error;
+  if (object(payload.error)) return payload.error;
+  if (payload.type === "error" || payload.status === "failed") {
+    return {
+      ...(typeof payload.code === "string" ? { code: payload.code } : {}),
+      ...(typeof payload.error_type === "string" ? { type: payload.error_type }
+        : typeof payload.type === "string" && payload.type !== "error" ? { type: payload.type } : {}),
+      ...(typeof payload.message === "string" ? { message: payload.message } : {}),
+      ...(typeof payload.param === "string" ? { param: payload.param } : {}),
+      ...(Number.isSafeInteger(payload.limit) ? { limit: payload.limit } : {}),
+      ...(object(payload.details) ? { details: payload.details } : {}),
+      ...(typeof payload.upstream_code === "string" ? { upstream_code: payload.upstream_code } : {}),
+    };
+  }
+  return null;
+}
+
 function sanitizeUpstreamError(rawError) {
   const error = object(rawError) ? rawError : {};
-  const rawCode = typeof error.code === "string" ? error.code.trim() : "";
+  const rawCode = [error.code, error.details?.error_code, error.upstream_code]
+    .find(value => typeof value === "string" && value.trim())?.trim() || "";
   const rawType = typeof error.type === "string" ? error.type.trim() : "";
   const code = SAFE_ERROR_CODE.test(rawCode) ? rawCode : undefined;
   const { type, status } = mapAnthropicErrorType(code, rawType);
@@ -193,7 +213,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   };
   const message = messageHead(model, "msg_" + randomUUID());
   const fragments = new Map(), streamed = new Map(), matchedKeys = new Set();
-  let index = 0, active, final, started = false, bytes = 0;
+  let index = 0, active, final, started = false, accepted = false, bytes = 0;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
   try {
     for await (const data of webSseData(upstream)) {
@@ -209,12 +229,15 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
           if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
           matchedKeys.add(match.key);
         }
+        accepted = true;
         sourceResponseAccepted(upstream);
+        settleSourceResponse(upstream, true);
         break;
       }
       if (type === "response.failed" || type === "error") {
-        const upstreamError = event.response?.error ?? event.error ?? null;
-        observeSourceStreamFailure(upstream, upstreamError || event);
+        const upstreamError = extractUpstreamError(event);
+        observeSourceStreamFailure(upstream, upstreamError);
+        settleSourceResponse(upstream, false);
         const mapped = sanitizeUpstreamError(upstreamError);
         yield emit("error", { error: mapped.error });
         return;
@@ -263,9 +286,13 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   } catch (error) {
     if (signal?.aborted) throw error;
     sourceResponseFailed(upstream);
+    settleSourceResponse(upstream, false);
     const reason = error.code === "ccdx_copilot_messages_reasoning_state" ? opaqueState() : invalidReply();
     yield emit("error", { error: { type: "api_error", ...(reason.code ? { code: reason.code } : {}), message: reason.message } });
-  } finally { await cancelSourceResponse(upstream); }
+  } finally {
+    settleSourceResponse(upstream, accepted);
+    await cancelSourceResponse(upstream);
+  }
 }
 
 export async function copilotResponsesMessages(client, body, options = {}) {
@@ -280,6 +307,7 @@ export async function copilotResponsesMessages(client, body, options = {}) {
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
   if (!upstream.ok) return upstream;
+  holdSourceResponse(upstream);
   if (body.stream) {
     const events = translateEvents(upstream, body.model, declaredTools, previousCalls, {
       signal,
@@ -295,9 +323,11 @@ export async function copilotResponsesMessages(client, body, options = {}) {
         cancellation.abort(reason);
         await cancelSourceResponse(upstream, reason);
         await events.return();
+        settleSourceResponse(upstream, false);
       },
     }), { headers: { "Content-Type": "text/event-stream" } });
   }
+  let accepted = false;
   try {
     let response;
     try {
@@ -310,8 +340,8 @@ export async function copilotResponsesMessages(client, body, options = {}) {
       throw invalidReply();
     }
     if (response?.status === "failed" || response?.type === "error") {
-      const upstreamError = response.error ?? null;
-      observeSourceStreamFailure(upstream, upstreamError || response);
+      const upstreamError = extractUpstreamError(response);
+      observeSourceStreamFailure(upstream, upstreamError);
       const mapped = sanitizeUpstreamError(upstreamError);
       const headers = {};
       const retryAfter = upstream.headers?.get?.("retry-after");
@@ -325,8 +355,12 @@ export async function copilotResponsesMessages(client, body, options = {}) {
       sourceResponseFailed(upstream);
       throw error;
     }
+    accepted = true;
     sourceResponseAccepted(upstream);
     return Response.json({ ...messageHead(body.model, response.id || "msg_" + randomUUID()),
       content: reply.result.map(item => item.block), usage: reply.usage, stop_reason: reply.stop });
-  } finally { await cancelSourceResponse(upstream); }
+  } finally {
+    settleSourceResponse(upstream, accepted);
+    await cancelSourceResponse(upstream);
+  }
 }

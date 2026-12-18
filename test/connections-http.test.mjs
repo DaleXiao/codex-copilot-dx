@@ -240,21 +240,33 @@ test("aborting a Claude MAI stream via request signal rejects cleanly without em
 });
 
 test("Claude MAI propagates sanitized upstream failures and notifies source admission in streaming and JSON modes", async () => {
-  const frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  const frame = (eventName, value) => `${eventName ? `event: ${eventName}\n` : ""}data: ${JSON.stringify(value)}\n\n`;
   const admission = createSourceAdmission({ now: () => 1_000_000 });
   const rawClient = {
     async responses(request) {
+      const prompt = request.input[0]?.content?.[0]?.text;
       const syntheticToken = ["ghu", "secret1234567890"].join("_");
+      if (request.stream && prompt === "flat error") {
+        return new Response(frame("error", {
+          type: "error", code: "rate_limit_exceeded", message: `Rate limit hit with Bearer ${syntheticToken}`,
+        }), { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "15" } });
+      }
       if (request.stream) {
-        return new Response(frame({
+        return new Response(frame("response.failed", {
           type: "response.failed",
           response: { status: "failed", error: { code: "rate_limit_exceeded", message: `Rate limit hit with Bearer ${syntheticToken}` } },
         }), { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "15" } });
       }
-      if (request.input[0]?.content?.[0]?.text === "malformed") {
+      if (prompt === "malformed") {
         return new Response("{not valid json", { status: 200, headers: { "content-type": "application/json" } });
       }
       const syntheticKey = ["sk", "secret1234567890"].join("-");
+      if (prompt === "flat json fail") {
+        return Response.json(
+          { type: "error", code: "rate_limit_exceeded", message: `Model busy for ${syntheticKey}` },
+          { status: 200, headers: { "retry-after": "12" } },
+        );
+      }
       return Response.json(
         { id: "resp_fail", status: "failed", error: { code: "rate_limit_exceeded", message: `Model busy for ${syntheticKey}` } },
         { status: 200, headers: { "retry-after": "20" } },
@@ -279,6 +291,26 @@ test("Claude MAI propagates sanitized upstream failures and notifies source admi
   assert.equal(snapshot.model_limits[0].reason, "rate");
   assert.ok(snapshot.model_limits[0].retry_after_ms >= 10_000);
 
+  const flatAdmission = createSourceAdmission({ now: () => 1_000_000 });
+  const flatClient = flatAdmission.wrap(rawClient, () => ({ source: "github", account: "acct-mai-flat" }));
+  const flatRes = await copilotResponsesMessages(flatClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "flat error" }], stream: true,
+  }, { sourceBodyManaged: true });
+  const flatText = await flatRes.text();
+  const flatEvents = flatText.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+  assert.equal(flatEvents.length, 1);
+  assert.equal(flatEvents[0].type, "error");
+  assert.equal(flatEvents[0].error.type, "rate_limit_error");
+  assert.equal(flatEvents[0].error.code, "rate_limit_exceeded");
+  assert.doesNotMatch(flatEvents[0].error.message, /ghu_secret/);
+  assert.match(flatEvents[0].error.message, /Rate limit hit/);
+  const flatSnapshot = flatAdmission.snapshot()[0];
+  assert.equal(flatSnapshot.model_limits[0].model, "mai-code-2-flash");
+  assert.equal(flatSnapshot.model_limits[0].reason, "rate");
+  assert.ok(flatSnapshot.model_limits[0].retry_after_ms >= 10_000);
+  flatAdmission.close();
+
   const jsonRes = await copilotResponsesMessages(rawClient, {
     model: "mai-code-2-flash", messages: [{ role: "user", content: "json fail" }], stream: false,
   }, {});
@@ -290,6 +322,17 @@ test("Claude MAI propagates sanitized upstream failures and notifies source admi
   assert.equal(jsonBody.error.code, "rate_limit_exceeded");
   assert.doesNotMatch(jsonBody.error.message, /sk-secret/);
 
+  const flatJsonRes = await copilotResponsesMessages(rawClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "flat json fail" }], stream: false,
+  }, {});
+  assert.equal(flatJsonRes.status, 429);
+  assert.equal(flatJsonRes.headers.get("retry-after"), "12");
+  const flatJsonBody = await flatJsonRes.json();
+  assert.equal(flatJsonBody.type, "error");
+  assert.equal(flatJsonBody.error.type, "rate_limit_error");
+  assert.equal(flatJsonBody.error.code, "rate_limit_exceeded");
+  assert.doesNotMatch(flatJsonBody.error.message, /sk-secret/);
+
   await assert.rejects(
     () => copilotResponsesMessages(rawClient, {
       model: "mai-code-2-flash", messages: [{ role: "user", content: "malformed" }], stream: false,
@@ -297,6 +340,61 @@ test("Claude MAI propagates sanitized upstream failures and notifies source admi
     error => error.statusCode === 502,
   );
   admission.close();
+});
+
+test("Claude MAI non-streaming HTTP 200 failure applies source cooldown before releasing the slot to a queued request", async () => {
+  let upstreamCalls = 0, firstController;
+  const admission = createSourceAdmission({ initialLimit: 1, now: () => 1_000_000 });
+  const rawClient = {
+    async responses() {
+      upstreamCalls++;
+      if (upstreamCalls === 1) {
+        return new Response(new ReadableStream({
+          start(controller) { firstController = controller; },
+        }), { status: 200, headers: { "content-type": "application/json", "retry-after": "15" } });
+      }
+      return Response.json({
+        id: "resp_should_not_run", status: "completed",
+        output: [{ type: "message", id: "out", role: "assistant", content: [{ type: "output_text", text: "unexpected" }] }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    },
+  };
+  const admittedClient = admission.wrap(rawClient, () => ({ source: "github", account: "acct-mai-single-slot" }));
+  const firstPromise = copilotResponsesMessages(admittedClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "first" }], stream: false,
+  }, { sourceBodyManaged: true });
+  while (!firstController) await new Promise(resolve => setImmediate(resolve));
+  const secondPromise = copilotResponsesMessages(admittedClient, {
+    model: "mai-code-2-flash", messages: [{ role: "user", content: "second" }], stream: false,
+  }, { sourceBodyManaged: true });
+  while (admission.snapshot()[0].queued !== 1) await new Promise(resolve => setImmediate(resolve));
+
+  firstController.enqueue(Buffer.from(JSON.stringify({
+    status: "failed",
+    error: { code: "rate_limit_exceeded", message: "Rate limit exceeded" },
+  })));
+  firstController.close();
+
+  const firstRes = await firstPromise;
+  assert.equal(firstRes.status, 429);
+  assert.equal(firstRes.headers.get("retry-after"), "15");
+  const firstBody = await firstRes.json();
+  assert.equal(firstBody.error.type, "rate_limit_error");
+  assert.equal(firstBody.error.code, "rate_limit_exceeded");
+
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const snapshot = admission.snapshot()[0];
+  assert.equal(upstreamCalls, 1, "Queued second request must never reach upstream after HTTP 200 rate_limit_exceeded failure");
+  assert.equal(snapshot.active, 0);
+  assert.equal(snapshot.queued, 1);
+  assert.equal(snapshot.model_limits[0].model, "mai-code-2-flash");
+  assert.equal(snapshot.model_limits[0].reason, "rate");
+  assert.ok(snapshot.model_limits[0].retry_after_ms >= 10_000);
+
+  admission.close();
+  await assert.rejects(secondPromise, { code: "ccdx_source_closed" });
+  assert.equal(upstreamCalls, 1);
 });
 
 test("Claude MAI emits ping keepalives during long buffered tool calls and handles omitted content_index", async () => {

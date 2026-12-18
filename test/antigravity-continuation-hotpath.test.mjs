@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 import {
@@ -345,6 +346,62 @@ test("continuation store active-scope pressure trims oldest tool turns while kee
     }
   } finally {
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("large continuation journals reclaim in committed batches without blocking other requests", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-large-trim-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", stale = "stale", working = "working", recent = "recent";
+  const day = 86_400_000;
+  let time = 10 * day, store = createAntigravityContinuationStore(config, { now: () => time });
+  let fixture;
+  const proof = { fingerprint: "kept", issued: [{ id: "receipt" }], value: "x".repeat(4096) };
+  try {
+    for (const scope of [stale, working, recent]) {
+      store.change(scope, owner, db => db.put("tools", "proof", "verified", proof));
+    }
+    store.change(working, owner, db => db.put("batch", "pending", "pending", {}));
+    const scope = store.fingerprint("scope", stale);
+    const freshScope = store.fingerprint("scope", recent);
+    const folder = path.dirname(accessSettingsPath(config));
+    const key = fs.readFileSync(path.join(folder, "antigravity-continuation.key"), "utf8");
+    store.close();
+    fixture = new DatabaseSync(path.join(folder, "antigravity-continuation.sqlite"));
+    fixture.exec("BEGIN");
+    const insert = fixture.prepare("INSERT INTO records VALUES (?,?,?,?,?)");
+    for (let i = 0; i < 32_000; i++) insert.run(scope, "attempt", String(i), "complete", "fixture");
+    for (let i = 0; i < 2400; i++) {
+      const id = "tool-" + i;
+      const binding = JSON.stringify(["antigravity-continuation", scope, "tools", id, "verified"]);
+      insert.run(scope, "tools", id, "verified", sealContextCompaction(JSON.stringify(proof), { key, scope: binding }));
+    }
+    fixture.prepare("UPDATE scopes SET accessed = ? WHERE id = ?").run(time + 2 * day, freshScope);
+    fixture.exec("COMMIT");
+    const bytes = () => fixture.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes;
+    const original = bytes(), maxBytes = Math.ceil(original / 0.81);
+    const target = Math.floor(maxBytes * 0.65);
+    time += 2 * day;
+    store = createAntigravityContinuationStore(config, { now: () => time, maxBytes });
+    const started = performance.now();
+    store.change("current", owner, db => db.put("attempt", "live", "complete", {}));
+    assert.ok(performance.now() - started < 2000, "first write must return without reclaiming the journal");
+    assert.ok(bytes() >= original, "the request transaction does not trim historical proofs");
+
+    await delay(55);
+    assert.ok(bytes() > target, "maintenance cannot complete the entire cleanup in one event-loop turn");
+    const deadline = performance.now() + 5000;
+    while (bytes() > target && performance.now() < deadline) await delay(25);
+    assert.ok(bytes() <= target, "maintenance eventually reaches the target");
+    const stored = scope => store.view(scope, owner, db => db.get("tools", "proof").value);
+    assert.deepEqual(stored(stale), { ...proof, value: null });
+    assert.deepEqual(stored(working), proof);
+    assert.deepEqual(stored(recent), proof);
+    assert.equal(store.view("current", owner, db => db.get("attempt", "live").state), "complete");
+  } finally {
+    store.close();
+    fixture?.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

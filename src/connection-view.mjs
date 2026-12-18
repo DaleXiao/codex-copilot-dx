@@ -115,7 +115,7 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
           name: "GitHub Copilot",
           enabled: config.providers.github,
           builtin: true,
-          protocols: ["responses"],
+          protocols: ["responses", "messages"],
         },
         {
           id: "m365",

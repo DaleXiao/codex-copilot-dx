@@ -82,7 +82,7 @@ export function prepareSourceAccess(input, next) {
   if (
     input.allowed.some(
       id =>
-        (input.id === "github" && id !== "codex") ||
+        (input.id === "github" && id === "claude_code") ||
         (api && !supportsClientProtocols(Object.keys(api.endpoints), id))
     )
   )
@@ -148,7 +148,8 @@ export function checkedAccessSettings(value) {
       || client.history_isolation !== undefined && typeof client.history_isolation !== "boolean"
       || client.auto_review_effort !== undefined && client.auto_review_effort !== null && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(client.auto_review_effort)) throw accessError("ccdx_connections_invalid");
     for (const source of client.allowed) {
-      const apis = source === "github" ? ["responses"] : source === "m365" ? ["messages", "responses"] : Object.keys(value.apis.find(api => api.id === source).endpoints);
+      const apis = source === "github" ? id === "claude_code" ? [] : ["responses", "messages"]
+        : source === "m365" ? ["messages", "responses"] : Object.keys(value.apis.find(api => api.id === source).endpoints);
       if (!supportsClientProtocols(apis, id)) throw accessError("ccdx_api_protocol_required");
     }
   }

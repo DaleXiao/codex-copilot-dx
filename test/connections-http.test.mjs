@@ -15,6 +15,78 @@ import { parse } from "smol-toml";
 import { createProfileModelRuntime } from "../src/profile-model-runtime.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
+test("Claude App can opt in to Copilot Chat models and continue a streamed tool call", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-copilot-")), env = { CCDX_M365: "0" };
+  const calls = [], model = "gemini-chat", tool = { name: "lookup", input_schema: { type: "object" } };
+  const frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  const runtime = createProviderRuntime({ home, env, githubRegistry: { models: { data: [
+    { id: model, supported_endpoints: ["/chat/completions"], capabilities: { supports: { tools: true, reasoning: true } } },
+    { id: "gpt-responses", supported_endpoints: ["/responses"] },
+  ] } }, githubClient: {
+    async chatCompletions(body) {
+      calls.push(body);
+      if (!body.stream) return Response.json({ id: "chat-done", choices: [{ finish_reason: "stop", message: { content: "done" } }] });
+      return new Response([
+        frame({ id: "chat-tool", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "lookup", arguments: '{"key":' } }] } }] }),
+        frame({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"value"}' } }] }, finish_reason: "tool_calls" }] }),
+        frame({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 10 } }),
+        "data: [DONE]\n\n",
+      ].join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  }, inspectDesktop: async () => false, configureClaude: () => ({ app: "configured" }), restoreClaude: () => ({ preserved: 0 }) });
+  const handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { handler.cleanup?.();server.closeAllConnections();await new Promise(resolve => server.close(resolve));await runtime.close();fs.rmSync(home, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const manage = async body => {
+    const response = await fetch(base + "/_ccdx/ui/connections", { method: "POST",
+      headers: { "X-CCDX-Dashboard": "1", "Content-Type": "application/json", Origin: base }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const access = allowed => manage({ operation: "source_access", id: "github", allowed });
+  assert.equal((await access(["codex", "claude_code"])).status, 400);
+  const grant = await access(["codex", "claude_app"]);
+  assert.equal(grant.status, 200);
+  const app = grant.body.clients.find(value => value.id === "claude_app");
+  assert.equal(app.allowed.includes("github"), true);
+  assert.notEqual(app.source, "github");
+  const configured = await manage({ operation: "client", id: "claude_app", source: "github", allowed: app.allowed, enabled: true,
+    deployments: [{ source: "github", model }], default_model: null });
+  assert.equal(configured.status, 200, JSON.stringify(configured.body));
+  const keys = readClientGatewayKeys({ home, env });
+  const headers = client => ({ "x-api-key": keys[client], "Content-Type": "application/json" });
+  const listing = await fetch(base + "/anthropic/v1/models", { headers: headers("claude_app") });
+  assert.equal(listing.status, 200);
+  const catalog = await listing.json();
+  assert.equal(catalog.data.length, 1);
+  const publicId = catalog.data[0].id;
+  const post = (body, client = "claude_app") => fetch(base + "/anthropic/v1/messages", {
+    method: "POST", headers: headers(client), body: JSON.stringify({ model: publicId, max_tokens: 32, tools: [tool], ...body }),
+  });
+  const first = { role: "user", content: "Look up a value." };
+  const stream = await post({ messages: [first], stream: true });
+  assert.equal(stream.status, 200);
+  const events = (await stream.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  assert.equal(events.at(-1).type, "message_stop");
+  assert.deepEqual(events.find(event => event.type === "content_block_start").content_block,
+    { type: "tool_use", id: "call_1", name: "lookup", input: {} });
+  assert.equal(events.find(event => event.delta?.type === "input_json_delta").delta.partial_json, '{"key":"value"}');
+  assert.equal(events.find(event => event.type === "message_delta").usage.output_tokens, 10);
+  const reply = await post({ messages: [first,
+    { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "lookup", input: { key: "value" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "found" }] },
+  ] });
+  assert.equal(reply.status, 200);
+  assert.deepEqual((await reply.json()).content, [{ type: "text", text: "done" }]);
+  assert.equal(calls[1].model, model);
+  assert.deepEqual(calls[1].messages.at(-1), { role: "tool", tool_call_id: "call_1", content: "found" });
+  assert.equal((await post({ messages: [first] }, "claude_code")).status, 503);
+  assert.equal((await access(["codex"])).status, 200);
+  assert.equal((await post({ messages: [first] })).status, 503);
+  assert.equal(calls.length, 2);
+});
+
 test("HTTP 200 model errors remain byte-preserved and become actionable diagnostics without retry", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-errors-")), env = { CCDX_M365: "0" };let handler, calls = 0;
   const payload = { type: "error", error: { type: "rate_limit_error", message: "Synthetic refusal" } }, raw = JSON.stringify(payload);

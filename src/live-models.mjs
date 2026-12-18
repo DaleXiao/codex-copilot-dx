@@ -67,10 +67,11 @@ export function selectableCopilotModels(payload) {
 export function publicCopilotModelCatalog(payload) {
   const data=uniqueModelEntries(Array.isArray(payload)?payload:payload.data);
   const codex=new Set(sourceModels({id:"github",registry:{models:{data}}},"codex").map(model=>model.id));
+  const claude=new Set(sourceModels({id:"github",registry:{models:{data}}},"claude_app").map(model=>model.id));
   const antigravity=new Set(antigravityCopilotModels({data}).map(model=>model.model));
   return publicModelCatalog(data,{
-    selectable:model=>codex.has(model.id)||antigravity.has(model.id)||imageModelCatalog([model]).length>0,
-    clients:model=>[...(codex.has(model.id)||isImageModel(model)?["codex"]:[]),...(antigravity.has(model.id)?["antigravity"]:[])],
+    selectable:model=>codex.has(model.id)||claude.has(model.id)||antigravity.has(model.id)||imageModelCatalog([model]).length>0,
+    clients:model=>[...(codex.has(model.id)||isImageModel(model)?["codex"]:[]),...(claude.has(model.id)?["claude_app"]:[]),...(antigravity.has(model.id)?["antigravity"]:[])],
   });
 }
 

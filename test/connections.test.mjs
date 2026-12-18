@@ -375,7 +375,7 @@ test("source authorization is source-scoped, revision-checked and cannot grant i
   assert.equal(after.clients.find(client => client.id === "claude_app").allowed.includes(api), true);
   assert.equal(after.clients.find(client => client.id === "claude_app").source, null);
   await assert.rejects(s.runtime.manageConnections({ operation: "source_access", id: api, allowed: [], impact_revision: before.source_impacts[api].revision }), { code: "ccdx_connections_conflict" });
-  await assert.rejects(s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["claude_app"] }), { code: "ccdx_api_protocol_required" });
+  await assert.rejects(s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["claude_code"] }), { code: "ccdx_api_protocol_required" });
 });
 
 test("revoking a shared M365 grant preserves the retained Claude client's sync choice", async t => {

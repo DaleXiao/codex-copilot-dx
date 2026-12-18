@@ -279,6 +279,12 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       githubCredentialFingerprint: () => profileRuntime.codexCredentialFingerprint,
       log: (kind, message) => console.log(startupComplete ? status(kind, message) : startupCheck(kind, "M365", message)) });
     const codexEnabled = providerRuntime.connections().clients.find(client => client.id === "codex").enabled;
+    const githubCatalogClients = () => {
+      const clients = providerRuntime.selection().codex === "github" ? ["codex"] : [];
+      const claude = providerRuntime.connections().clients.find(client => client.id === "claude_app");
+      if (claude.enabled && (claude.source === "github" || claude.deployments?.some(model => model.source === "github"))) clients.push("claude_app");
+      return clients;
+    };
     if (!codexEnabled && !serviceWorker?.warming && !serviceWorker?.preserving) earlyIntegration.retireImages();
     const predictionSetup = codexEnabled && !serviceWorker?.warming ? runInBackground(() => earlyIntegration.start({ autoSetup: !serviceWorker?.preserving })) : Promise.resolve(null);
     const m365Setup = runInBackground(() => providerRuntime.start());
@@ -295,14 +301,18 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
 
     // Refresh the VS Code version in the background; fallback is non-blocking.
     void refreshVSCodeVersion();
-    if (providerRuntime.selection().codex === "github" || serviceWorker?.needsGithub) {
+    const catalogClients = githubCatalogClients();
+    if (catalogClients.length || serviceWorker?.needsGithub) {
       await profileModels.initialize();
       if (serviceWorker?.warming) await profileModels.refreshAll();
       // Provider setup can run before GitHub's directory exists. Reconcile again
       // before opening the App, then join any existing stale-cache refresh.
       const refreshing = profileModels.codexRegistry.refreshInFlight ? profileModels.refreshAll() : null;
-      await providerRuntime.syncClients(["codex"]);
-      void refreshing?.then(() => providerRuntime.selection().codex === "github" && providerRuntime.syncClients(["codex"])).catch(() => {});
+      if (catalogClients.length) await providerRuntime.syncClients(catalogClients);
+      void refreshing?.then(() => {
+        const clients = githubCatalogClients();
+        if (clients.length) return providerRuntime.syncClients(clients);
+      }).catch(() => {});
     }
     if (profileModels.codexRegistry.source !== "live") {
       console.log(startupCheck("info", "Models", `${profileModels.codexRegistry.source} list loaded${profileModels.codexRegistry.refreshInFlight ? "; refreshing" : ""}`));
@@ -373,7 +383,10 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     const refreshIntervalMs = RUNTIME.modelRefreshIntervalMs;
     if (Number.isFinite(refreshIntervalMs) && refreshIntervalMs > 0) {
       modelRefreshTimer = setInterval(() => {
-        if (providerRuntime.selection().codex === "github") profileModels.refreshAll().then(() => providerRuntime.selection().codex === "github" && providerRuntime.syncClients(["codex"])).catch(() => {});
+        if (githubCatalogClients().length) profileModels.refreshAll().then(() => {
+          const clients = githubCatalogClients();
+          if (clients.length) return providerRuntime.syncClients(clients);
+        }).catch(() => {});
         providerRuntime.refresh().catch(() => {});
         void clientVersions.refresh().catch(() => {});
       }, refreshIntervalMs);

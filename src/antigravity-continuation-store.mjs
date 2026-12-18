@@ -28,6 +28,8 @@ const OPAQUE_TRIM_PROACTIVE_TARGET_RATIO = 0.65;
 const OPAQUE_TRIM_PROACTIVE_GRACE_MS = 24 * HOUR;
 const OPAQUE_TRIM_ACTIVE_KEEP_RECENT = 32;
 const OPAQUE_TRIM_BATCH_SIZE = 64;
+const OPAQUE_TRIM_BATCH_BYTES = 8 * 1024 * 1024;
+const OPAQUE_TRIM_DELAY_MS = 50;
 const VACUUM_STEP_PAGES = 4096;
 const VACUUM_IDLE_THRESHOLD_PAGES = 256;
 
@@ -37,6 +39,11 @@ export function continuationError(reason, message, status = 409) {
 
 const unavailable = () => continuationError("storage", "Antigravity continuation records could not be accessed.", 503);
 const isContinuationError = error => error?.code?.startsWith("ccdx_antigravity_continuation_");
+const ACTIVE_SCOPES_SQL = `
+  SELECT scope FROM records WHERE kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+  UNION
+  SELECT scope FROM records WHERE kind='batch' AND state='pending'
+`;
 
 export function createAntigravityContinuationStore(options, { now = Date.now, maxBytes = MAX_BYTES } = {}) {
   const directory = path.dirname(accessSettingsPath(options));
@@ -48,6 +55,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
   let pruneOldScopesStmt, dataVersionStmt, freelistCountStmt, opaqueCandidatesOtherStmt, opaqueCandidatesSelfStmt;
+  let reclaimTimer, reclaimStartedAt = null;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
@@ -190,11 +198,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       findArmAttemptStmt = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
         WHERE owner=? AND records.id=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')`);
       updateRecordStateBodyStmt = handle.prepare("UPDATE records SET state=?, body=? WHERE scope=? AND kind=? AND id=?");
-      pruneOldScopesStmt = handle.prepare(`DELETE FROM scopes WHERE accessed < ? AND id <> ? AND NOT EXISTS (
-        SELECT 1 FROM records WHERE scope=scopes.id AND (
-          (kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')) OR (kind='batch' AND state='pending')
-        ))`);
-      opaqueCandidatesOtherStmt = handle.prepare(`SELECT records.rowid, scopes.accessed, records.scope, records.kind, records.id, records.state, records.body
+      pruneOldScopesStmt = handle.prepare(`DELETE FROM scopes WHERE accessed < ? AND id <> ?
+        AND id NOT IN (${ACTIVE_SCOPES_SQL})`);
+      opaqueCandidatesOtherStmt = handle.prepare(`SELECT records.rowid, scopes.accessed, records.scope, records.id
         FROM records
         JOIN scopes ON scopes.id = records.scope
         WHERE records.kind = 'tools' AND records.state = 'verified'
@@ -202,24 +208,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           AND records.scope <> ?
           AND scopes.accessed <= ?
           AND (scopes.accessed > ? OR (scopes.accessed = ? AND records.rowid > ?))
-          AND NOT EXISTS (
-            SELECT 1 FROM records active WHERE active.scope = records.scope AND (
-              (active.kind = 'attempt' AND active.state IN ('sent','unknown','recovery','tool_wait'))
-              OR (active.kind = 'batch' AND active.state = 'pending')
-            )
-          )
+          AND records.scope NOT IN (${ACTIVE_SCOPES_SQL})
         ORDER BY scopes.accessed ASC, records.rowid ASC
         LIMIT ?`);
-      opaqueCandidatesSelfStmt = handle.prepare(`SELECT rowid, scope, kind, id, state, body
+      opaqueCandidatesSelfStmt = handle.prepare(`SELECT scope, id
         FROM records
-        WHERE scope = ? AND kind = 'tools' AND state = 'verified'
-          AND NOT EXISTS (
-            SELECT 1 FROM records active WHERE active.scope = records.scope AND (
-              (active.kind = 'attempt' AND active.state IN ('sent','unknown','recovery','tool_wait'))
-              OR (active.kind = 'batch' AND active.state = 'pending')
-            )
-          )
-        ORDER BY rowid ASC`);
+        WHERE scope = ?1 AND kind = 'tools' AND state = 'verified' AND length(body) > ?2
+          AND scope NOT IN (${ACTIVE_SCOPES_SQL})
+          AND rowid < (SELECT rowid FROM records
+            WHERE scope = ?1 AND kind = 'tools' AND state = 'verified'
+            ORDER BY rowid DESC LIMIT 1 OFFSET ?3)
+        ORDER BY rowid ASC LIMIT ?4`);
       freelistCountStmt = handle.prepare("PRAGMA freelist_count");
       dataVersionStmt = handle.prepare("PRAGMA data_version");
     } catch (error) { handle.close();throw error; }
@@ -345,45 +344,45 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     evictCachedProof(row.scope, row.kind, row.id, row.state);
     return true;
   }
-  // Preserves every scope and durable tool verification proof (fingerprint + issued)
-  // while reclaiming oversized reasoning_opaque blobs from oldest inactive scopes first.
-  function reclaimOpaqueReasoning(currentScopeId, targetBytes, { maxAccessed = Number.MAX_SAFE_INTEGER, includeSelf = false } = {}) {
-    let reclaimed = false;
-    let cursorAccessed = Number.MIN_SAFE_INTEGER;
-    let cursorRowid = 0;
-    while (storageBytesStmt.get().bytes > targetBytes) {
-      const batch = opaqueCandidatesOtherStmt.all(
-        OPAQUE_TRIM_MIN_BODY_BYTES,
-        currentScopeId,
-        maxAccessed,
-        cursorAccessed,
-        cursorAccessed,
-        cursorRowid,
-        OPAQUE_TRIM_BATCH_SIZE,
-      );
-      if (!batch.length) break;
-      for (const row of batch) {
-        cursorAccessed = row.accessed;
-        cursorRowid = row.rowid;
-        if (trimOpaqueToolProofRow(row)) {
-          reclaimed = true;
-          if (storageBytesStmt.get().bytes <= targetBytes) break;
-        }
-      }
-      if (batch.length < OPAQUE_TRIM_BATCH_SIZE) break;
+  function trimOpaqueBatch(rows, targetBytes) {
+    let reclaimed = false, processed = 0, bytes = 0;
+    for (const candidate of rows) {
+      if (storageBytesStmt.get().bytes <= targetBytes || bytes >= OPAQUE_TRIM_BATCH_BYTES) break;
+      const row = findRecord.get(candidate.scope, "tools", candidate.id);
+      processed++;
+      bytes += row.body.length;
+      if (trimOpaqueToolProofRow(row)) reclaimed = true;
     }
-    if (includeSelf && storageBytesStmt.get().bytes > targetBytes) {
-      const ownRows = opaqueCandidatesSelfStmt.all(currentScopeId);
-      const trimmable = ownRows.slice(0, Math.max(0, ownRows.length - OPAQUE_TRIM_ACTIVE_KEEP_RECENT));
-      for (const row of trimmable) {
-        if (row.body.length <= OPAQUE_TRIM_MIN_BODY_BYTES) continue;
-        if (trimOpaqueToolProofRow(row)) {
-          reclaimed = true;
-          if (storageBytesStmt.get().bytes <= targetBytes) break;
-        }
-      }
+    return { reclaimed, processed };
+  }
+  function oldestOpaqueOther(scope, maxAccessed, { accessed, rowid } = { accessed: Number.MIN_SAFE_INTEGER, rowid: 0 }) {
+    return opaqueCandidatesOtherStmt.all(OPAQUE_TRIM_MIN_BODY_BYTES, scope, maxAccessed, accessed, accessed, rowid, OPAQUE_TRIM_BATCH_SIZE);
+  }
+  // Commit and yield between batches so other clients can use the same event loop.
+  function scheduleOpaqueReclaim(scope, time) {
+    if (reclaimTimer || (reclaimStartedAt !== null && time - reclaimStartedAt < DAY)) return;
+    if (storageBytesStmt.get().bytes <= Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO)) return;
+    reclaimStartedAt = time;
+    const target = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TARGET_RATIO);
+    let cursor, reclaimed = false;
+    const schedule = () => { reclaimTimer = setTimeout(step, OPAQUE_TRIM_DELAY_MS).unref(); };
+    function step() {
+      reclaimTimer = undefined;
+      try {
+        const more = transaction(() => {
+          if (storageBytesStmt.get().bytes <= target) return false;
+          const batch = oldestOpaqueOther(scope, time - OPAQUE_TRIM_PROACTIVE_GRACE_MS, cursor);
+          const result = trimOpaqueBatch(batch, target);
+          if (result.reclaimed) { clearReadCaches();reclaimed = true; }
+          if (result.processed) cursor = batch[result.processed - 1];
+          return storageBytesStmt.get().bytes > target
+            && (result.processed < batch.length || batch.length === OPAQUE_TRIM_BATCH_SIZE);
+        });
+        if (more) schedule();
+        else if (reclaimed) maintainStorage();
+      } catch { /* Continue serving requests if best-effort maintenance fails. */ }
     }
-    return reclaimed;
+    schedule();
   }
   function enforceCapacity(scope, onReclaimed) {
     if (storageBytesStmt.get().bytes <= maxBytes) return;
@@ -392,13 +391,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     if (pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, scope).changes > 0) reclaimed = true;
     if (storageBytesStmt.get().bytes > maxBytes) {
       const targetBytes = Math.floor(maxBytes * OPAQUE_TRIM_PRESSURE_TARGET_RATIO);
-      if (reclaimOpaqueReasoning(scope, targetBytes, { maxAccessed: time - OPAQUE_TRIM_PROACTIVE_GRACE_MS, includeSelf: false })) {
+      if (trimOpaqueBatch(oldestOpaqueOther(scope, time - OPAQUE_TRIM_PROACTIVE_GRACE_MS), targetBytes).reclaimed) {
         reclaimed = true;
       }
       if (storageBytesStmt.get().bytes > maxBytes) {
-        if (reclaimOpaqueReasoning(scope, targetBytes, { maxAccessed: Number.MAX_SAFE_INTEGER, includeSelf: true })) {
-          reclaimed = true;
-        }
+        if (trimOpaqueBatch(oldestOpaqueOther(scope, Number.MAX_SAFE_INTEGER), targetBytes).reclaimed) reclaimed = true;
+        if (storageBytesStmt.get().bytes > targetBytes &&
+          trimOpaqueBatch(opaqueCandidatesSelfStmt.all(scope, OPAQUE_TRIM_MIN_BODY_BYTES, OPAQUE_TRIM_ACTIVE_KEEP_RECENT - 1, OPAQUE_TRIM_BATCH_SIZE), targetBytes).reclaimed) reclaimed = true;
       }
     }
     if (reclaimed) {
@@ -626,22 +625,22 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         const time = now(), pruneDue = prunedAt === null || time - prunedAt >= DAY;
         const currentScopeId = scopeId(scope);
         let reclaimed = false;
-        const value = transaction(() => {
-          if (pruneDue) {
-            if (pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, currentScopeId).changes > 0) {
-              reclaimed = true;
+        let value;
+        try {
+          value = transaction(() => {
+            if (pruneDue && pruneOldScopesStmt.run(time - SCOPE_RETENTION_MS, currentScopeId).changes > 0) {
+              reclaimed = true;clearReadCaches();
             }
-            if (storageBytesStmt.get().bytes > Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO)) {
-              const targetBytes = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TARGET_RATIO);
-              if (reclaimOpaqueReasoning(currentScopeId, targetBytes, { maxAccessed: time - OPAQUE_TRIM_PROACTIVE_GRACE_MS, includeSelf: false })) {
-                reclaimed = true;
-              }
-            }
-            if (reclaimed) clearReadCaches();
-          }
-          return fn(scoped(scope, owner, () => { reclaimed = true; }));
-        });
-        if (pruneDue) prunedAt = time;
+            return fn(scoped(scope, owner, () => { reclaimed = true; }));
+          });
+        } catch (error) {
+          if (error.code === "ccdx_antigravity_continuation_capacity") scheduleOpaqueReclaim(currentScopeId, time);
+          throw error;
+        }
+        if (pruneDue) {
+          prunedAt = time;
+          scheduleOpaqueReclaim(currentScopeId, time);
+        }
         if (reclaimed || (pruneDue && freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES)) maintainStorage();
         else if (pruneDue) shrinkMemory();
         return value;
@@ -675,6 +674,8 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     },
     close() {
       closed = true;
+      clearTimeout(reclaimTimer);
+      reclaimTimer = undefined;
       db?.close();
       db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = undefined;
       hasHistoryStmt = listKindStmt = listBoundedStmt = upsertScopeStmt = insertScopeIgnoreStmt = undefined;

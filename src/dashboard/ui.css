@@ -622,7 +622,7 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .checks-table td { vertical-align:top; white-space:normal; }
 .checks-table th:first-child { width:23%; }
 .checks-table th:nth-child(2) { width:21%; }
-.checks-table details p { margin:8px 0; }
+.checks-table .request-detail-cell p { margin:8px 0; }
 @media(max-width:640px) { .account-fields { grid-template-columns:100px minmax(0,1fr); gap:10px; } }
 
 .account-summary { margin: 20px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 20px; }

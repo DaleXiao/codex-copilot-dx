@@ -150,7 +150,7 @@
   });
   el("source-access-cancel").addEventListener("click",()=>{accessDrafts.delete(selectedProvider);accessResults.delete(selectedProvider);renderAccess()});
   const supportsClient = (protocols, id) => id === "codex" ? protocols.includes("responses") || protocols.includes("chat") : protocols.includes("messages");
-  const compatible = (provider, id) => supportsClient(provider.protocols, id);
+  const compatible = (provider, id) => (provider.id !== "github" || id !== "claude_code") && supportsClient(provider.protocols, id);
   const selectableSource = (provider, id) => compatible(provider, id)
     && (provider.builtin || provider.models?.some(model => supportsClient(model.protocols, id)));
   const message = (key, values) => words(el("connection-note"), key, values);

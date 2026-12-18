@@ -298,7 +298,7 @@ export async function runManagementCommand(command, options = {}) {
   }
   if (action === "access") {
     const integration=id==="github"?await request({path:"gemini?scope=summary"}):null;
-    const candidates=[...graph.clients.filter(client=>id!=="github"||client.id==="codex"),...(integration?[{id:"antigravity",name:"Antigravity"}]:[])];
+    const candidates=[...graph.clients.filter(client=>id!=="github"||client.id!=="claude_code"),...(integration?[{id:"antigravity",name:"Antigravity"}]:[])];
     const current=[...graph.clients.filter(client=>client.allowed.includes(id)).map(client=>client.id),...(integration?.enabled?["antigravity"]:[])];
     if (!flags.edit) return print({ source: id, authorized_clients: current.map(value => value==="antigravity"?value:Object.keys(CLI_CLIENTS).find(key => CLI_CLIENTS[key] === value)), consuming_clients: graph.source_impacts?.[id]?.clients || [] });
     const allowed = flags.apps !== undefined ? flags.apps === "none" ? [] : flags.apps.split(",").map(app => { const client=app==="antigravity"?app:CLI_CLIENTS[app];if (!candidates.some(item=>item.id===client)) throw new Error("Use listed client IDs, or none.");return client; })

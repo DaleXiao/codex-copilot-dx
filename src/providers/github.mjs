@@ -4,6 +4,7 @@ import { hasCopilotResponseRetryPolicy, openCopilotResponse, selectCopilotRespon
 import { CODEX_AUTO_REVIEW_MODEL, isGeminiModelId, modelIsResponsesOnly, modelSupportsChatCompletions, resolveCopilotPriorityTierModel } from "../models.mjs";
 import { responsesBodyHasInputAudio, responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
+import { copilotMessages } from "../copilot-messages.mjs";
 
 const RESPONSES_ONLY_FALLBACK = new Set([
   "gpt-6.3-astra",
@@ -44,7 +45,7 @@ export function createGithubProvider({ client = defaultCopilotClient, profileId 
   const profile = typeof profileId === "function" ? profileId : () => profileId;
   return Object.freeze({
     id: "github",
-    client,
+    client: { ...client, ...(typeof client.chatCompletions === "function" ? { messages: (body, options = {}) => copilotMessages(client, body, options) } : {}) },
     profileId: profile,
     selectModel(body, { requestedModel, upstreamModel }, models) {
       const priorityTierModel = requestedModel === upstreamModel

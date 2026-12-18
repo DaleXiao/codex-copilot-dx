@@ -141,14 +141,28 @@
     const groups = new Map();
     for (const check of data.checks || []) { if (!groups.has(check.id)) groups.set(check.id, []);groups.get(check.id).push(check); }
     el("checks-results").hidden = !groups.size;
+    let index = 0;
     for (const [id, checks] of groups) {
       const row = document.createElement("tr"), name = document.createElement("td"), result = document.createElement("td"), details = document.createElement("td");
       const kind = checks.some(check => check.kind === "err") ? "failed" : checks.some(check => check.kind === "warn") ? "warning" : checks.some(check => check.kind === "ok") ? "ok" : "unknown";
       label(name, ({ "github-auth": "tools_github_signin", "codex-config": "tools_codex_settings", "windows-command": "tools_windows_command", provider: "source" })[id] || "tools_environment");
       globalThis.ccdxIcons.set(result, kind === "failed" ? "tools_check_failed" : kind === "warning" ? "tools_needs_attention" : kind === "ok" ? "tools_verified" : "tools_observed", kind);
-      const disclosure = document.createElement("details"), summary = document.createElement("summary");label(summary, "tools_details");disclosure.append(summary);
-      for (const check of checks) { const p = document.createElement("p");p.className = "hint";p.textContent = check.message;disclosure.append(p); }
-      details.append(disclosure);row.append(name, result, details);body.append(row);
+      const toggle = document.createElement("button"), detailRow = document.createElement("tr"), cell = document.createElement("td");
+      name.id = "local-check-name-" + index;
+      toggle.id = "local-check-toggle-" + index;
+      detailRow.id = "local-check-detail-" + index++;
+      toggle.type = "button";toggle.className = "failure-toggle";label(toggle, "tools_details");
+      toggle.setAttribute("aria-controls", detailRow.id);
+      toggle.setAttribute("aria-labelledby", toggle.id + " " + name.id);
+      toggle.setAttribute("aria-expanded", "false");
+      detailRow.className = "check-detail-row";detailRow.hidden = true;
+      cell.className = "request-detail-cell";cell.colSpan = 3;
+      for (const check of checks) { const p = document.createElement("p");p.className = "hint";p.textContent = check.message;cell.append(p); }
+      toggle.addEventListener("click", () => {
+        detailRow.hidden = !detailRow.hidden;
+        toggle.setAttribute("aria-expanded", String(!detailRow.hidden));
+      });
+      detailRow.append(cell);details.append(toggle);row.append(name, result, details);body.append(row, detailRow);
     }
     if (!groups.size) text("checks-note", "tools_checks_empty");
     else text("checks-note", "tools_checks_completed", { time: time(data.checked_at) });

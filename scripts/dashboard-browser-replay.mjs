@@ -716,6 +716,15 @@ try {
         assert.equal(await page.locator("#checks-body .state-warning .state-icon").count(), 1);
         assert.equal(await page.locator("#checks-body .state-failed .state-icon").count(), 1);
         assert.equal(await page.locator("#checks-body .state-failed > span").innerText(), language === "zh" ? "检查失败" : "Check failed");
+        const checkToggle = page.locator("#checks-body .failure-toggle").first();
+        await checkToggle.focus();await page.keyboard.press("Enter");
+        const checkDetails = page.locator("#" + await checkToggle.getAttribute("aria-controls"));
+        await checkDetails.waitFor();
+        assert.equal(await checkDetails.locator("td").evaluate(cell => cell.colSpan), 3);
+        assert.ok(await checkDetails.locator("td").evaluate(cell => cell.getBoundingClientRect().width >= cell.closest("table").getBoundingClientRect().width - 2));
+        assert.equal(await checkToggle.getAttribute("aria-expanded"), "true");
+        await page.keyboard.press("Space");
+        assert.equal(await checkDetails.isVisible(), false);
         assert.equal(await page.locator("#checks-body .state-icon").evaluateAll(icons => icons.every(icon => {
           const bounds = icon.getBoundingClientRect();
           return bounds.width === 16 && bounds.height === 16 && icon.querySelectorAll("circle").length === 1;

@@ -246,6 +246,7 @@
           <button id="source-connection-tab" type="button" role="tab" aria-selected="true" aria-controls="source-connection-view" data-source-view="connection" data-i18n="source_connection">Account &amp; connection</button>
           <button id="source-access-tab" type="button" role="tab" aria-selected="false" aria-controls="source-access-view" tabindex="-1" data-source-view="access" data-i18n="source_access_tab">App access</button>
           <button id="source-models-tab" type="button" role="tab" aria-selected="false" aria-controls="source-models-view" tabindex="-1" data-source-view="models" data-i18n="model_catalog">Model list</button>
+          <button id="source-billing-tab" type="button" role="tab" aria-selected="false" aria-controls="source-billing-view" tabindex="-1" data-source-view="billing" data-i18n="copilot_billing" hidden>Billing</button>
         </div>
         <div id="source-connection-view" class="source-detail-view" role="tabpanel" aria-labelledby="source-connection-tab">
           <p id="source-status-note" class="hint" role="status"></p>
@@ -319,6 +320,21 @@
           <div class="table-wrap"><table class="column-table"><thead><tr><th scope="col" data-i18n="model">MODEL</th><th data-width="balanced" scope="col" data-i18n="catalog_supported_apps">Supported apps</th><th data-width="compact" scope="col" data-i18n="tools_details">Details</th></tr></thead><tbody id="live-models-body"><tr><td colspan="3" data-i18n="loading">Loading…</td></tr></tbody></table></div>
           <p class="hint" data-i18n="catalog_listing_does_not_guarantee_inference_access">Inference access unverified.</p>
         </section>
+        </div>
+        <div id="source-billing-view" class="source-detail-view" role="tabpanel" aria-labelledby="source-billing-tab" hidden>
+          <section class="source-detail-section">
+            <div class="panel-heading"><h2 data-i18n="copilot_billing_monthly">Monthly AI Credits</h2><button id="refresh-copilot-billing" type="button" data-i18n="refresh">Refresh</button></div>
+            <p id="copilot-billing-note" class="hint" role="status" aria-live="polite"></p>
+            <div id="copilot-billing-summary" hidden>
+              <p id="copilot-billing-used" class="account-name"></p>
+              <div id="copilot-billing-progress" hidden>
+                <progress id="copilot-billing-meter" class="meter" max="100" aria-label="Monthly allowance used" data-i18n-label="copilot_billing_percent"></progress>
+                <p id="copilot-billing-percent" class="hint"></p>
+              </div>
+              <dl class="account-summary"><div id="copilot-billing-limit-row" hidden><dt data-i18n="copilot_billing_allowance">Monthly allowance</dt><dd id="copilot-billing-limit"></dd></div><div id="copilot-billing-reset-row" hidden><dt data-i18n="copilot_billing_reset">Resets</dt><dd id="copilot-billing-reset"></dd></div></dl>
+            </div>
+            <div class="section-actions"><a class="section-link" href="https://github.com/settings/billing" target="_blank" rel="noopener noreferrer" data-i18n="copilot_billing_open">View billing on GitHub</a></div>
+          </section>
         </div>
       </div>
     </div>

@@ -13,9 +13,63 @@
   const source = id => data.providers.find(item => item.id === id), client = id => data.clients.find(item => item.id === id);
   const accessDrafts = new Map(), accessResults = new Map();
   const sourceLimitDrafts = new Map();
-  const sourceViews = ["connection", "access", "models"];
+  const sourceViews = ["connection", "access", "models", "billing"];
   const sourceTabs = sourceViews.map(view => el(`source-${view}-tab`));
+  const billingIndex = sourceViews.indexOf("billing"), billingTab = sourceTabs[billingIndex];
+  let billingRequest = null, billingSnapshot = null;
+  function renderBilling() {
+    const data = billingSnapshot;
+    const available = data?.status === "available";
+    const limit = available && Number.isFinite(data.allowance);
+    const progress = limit && Number.isFinite(data.percent_used);
+    const reset = available && data.reset_at ? new Date(data.reset_at) : null;
+    const locale = document.documentElement.lang || undefined;
+    const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+    const note = el("copilot-billing-note");
+    const refresh = el("refresh-copilot-billing");
+    refresh.disabled = Boolean(billingRequest);
+    el("copilot-billing-summary").hidden = !available;
+    el("copilot-billing-limit-row").hidden = !limit;
+    el("copilot-billing-progress").hidden = !progress;
+    el("copilot-billing-reset-row").hidden = !reset || !Number.isFinite(reset.getTime());
+    if (available) {
+      note.removeAttribute("data-i18n");note.textContent = "";
+      words(el("copilot-billing-used"), "copilot_billing_used", { credits: number.format(data.used) });
+      if (limit) el("copilot-billing-limit").textContent = number.format(data.allowance);
+      if (progress) {
+        el("copilot-billing-meter").value = data.percent_used;
+        el("copilot-billing-percent").textContent = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }).format(data.percent_used / 100);
+      }
+      if (!el("copilot-billing-reset-row").hidden) el("copilot-billing-reset").textContent = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(reset);
+    } else {
+      words(note, billingRequest ? "reading" : data?.status === "signed_out" ? "copilot_billing_sign_in" : "copilot_billing_unavailable");
+    }
+  }
+  function stopBilling() {
+    billingRequest?.abort();
+    billingRequest = null;
+    billingSnapshot = null;
+  }
+  async function refreshBilling() {
+    if (billingTab.hidden || el("source-billing-view").hidden || billingRequest) return;
+    const request = new AbortController();
+    billingRequest = request;
+    billingSnapshot = null;
+    renderBilling();
+    try {
+      const response = await fetch("/_ccdx/ui/copilot/billing", { headers: { "X-CCDX-Dashboard": "1" },
+        cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]) });
+      if (!response.ok) throw new Error();
+      const snapshot = await response.json();
+      if (billingRequest === request) billingSnapshot = snapshot;
+    } catch { /* Show the unavailable state when this request is still current. */ }
+    finally {
+      if (billingRequest === request) { billingRequest = null;renderBilling(); }
+    }
+  }
+  el("refresh-copilot-billing").addEventListener("click", () => void refreshBilling());
   function selectSourceView(index, focus = false) {
+    if (sourceTabs[index].hidden) return;
     for (const [i, tab] of sourceTabs.entries()) {
       const active = i === index;
       tab.setAttribute("aria-selected", String(active));
@@ -24,15 +78,18 @@
     }
     if (focus) sourceTabs[index].focus();
     if (sourceViews[index] === "models" && providerEnabled(selectedProvider)) void refreshCatalog();
+    if (index === billingIndex) void refreshBilling();
+    else stopBilling();
   }
   sourceTabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectSourceView(index));
     tab.addEventListener("keydown", event => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      const next = event.key === "Home" ? 0 : event.key === "End" ? sourceTabs.length - 1
-        : (index + (event.key === "ArrowRight" ? 1 : -1) + sourceTabs.length) % sourceTabs.length;
-      selectSourceView(next, true);
+      const visible = sourceTabs.filter(value => !value.hidden), position = visible.indexOf(tab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? visible.length - 1
+        : (position + (event.key === "ArrowRight" ? 1 : -1) + visible.length) % visible.length;
+      selectSourceView(sourceTabs.indexOf(visible[next]), true);
     });
   });
   const accessForm = el("source-access-form");
@@ -155,7 +212,10 @@
       row.dataset.source = provider.id;
       row.append(info, actions);header.replaceChildren(row);
     }
-    el("github-account").hidden = provider.id !== "github" || !provider.enabled;
+    const showGithub = provider.id === "github" && provider.enabled;
+    el("github-account").hidden = !showGithub;
+    billingTab.hidden = !showGithub;
+    if (!showGithub && billingTab.getAttribute("aria-selected") === "true") selectSourceView(0);
     el("m365-source-access").hidden = provider.id !== "m365" || !provider.enabled;
     el("account-authorization").hidden = !provider.enabled;
     const disabledNote = el("source-disabled-note");
@@ -694,7 +754,9 @@
   });
   for (const id of ["connection-cancel", "connection-disable-cancel"]) el(id).addEventListener("click", () => { panels();(editorOrigin?.isConnected ? editorOrigin : el(`model-provider-${selectedProvider}`) || el("connection-add")).focus(); });
   el("refresh").addEventListener("click", () => { if (["#models", "#codex", "#claude"].includes(location.hash)) void load(); });
-  window.addEventListener("hashchange", () => { apiForm.elements.key.value = "";mountClient();if (["#models", "#claude", "#codex"].includes(location.hash)) void load(); });
+  window.addEventListener("hashchange", () => { apiForm.elements.key.value = "";mountClient();if (["#models", "#claude", "#codex"].includes(location.hash)) void load();
+    if (location.hash === "#models") void refreshBilling();else stopBilling();
+  });
   window.addEventListener("ccdx:choose-source", event => { if (typeof event.detail?.id === "string" && sourceDirectory().some(p => p.id === event.detail.id)) chooseProvider(event.detail.id); });
   window.addEventListener("ccdx-gemini-state", () => { if (data) list(); });
   window.addEventListener("ccdx:source-view", () => {
@@ -704,7 +766,7 @@
     if (data) list();
   });
   window.addEventListener("ccdx:providers", () => { if (desiredSource && providerEntries.some(p => p.id === desiredSource)) { const id = desiredSource;desiredSource = null;chooseProvider(id); }if (data) list(); });
-  new MutationObserver(() => { if (data) list(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+  new MutationObserver(() => { if (data) list();if (!el("source-billing-view").hidden) renderBilling(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   globalThis.ccdxConnections = { load, ready: load(), providers: () => data?.providers,
     updateMemory(snapshot) { const c = snapshot?.clients?.find(c => c.id === "codex");if (data && c?.memory_model) { client("codex").memory_model = c.memory_model;memoryRender(); } }, editClient: id => { if (data && client(id)) { editClient(client(id)); } } };
   for (const button of document.querySelectorAll("[data-client-access]")) button.addEventListener("click", () => globalThis.ccdxConnections.editClient(button.dataset.clientAccess));

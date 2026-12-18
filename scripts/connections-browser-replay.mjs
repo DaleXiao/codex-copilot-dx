@@ -60,12 +60,35 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
             exec: async (command, args) => { const id = Object.keys(appPaths).find(id => args.includes(appPaths[id]));appCalls.push([id, "open"]);if(id){appStates[id]="running";appGenerations[id]++;appStarts[id]=new Date().toISOString()}return {stdout:""}; },
             openCodexApp: async () => { appCalls.push(["codex", "open"]);appStates.codex = "running";return { status: "opened" }; }, wait: async () => {},
           }) });
+        let billingReads = 0;
         handler = createAdapterHandler({ env, antigravityOptions:{inspect:async()=>({status:"stopped",version:"synthetic",pids:[],app:"/Applications/Gemini.app"})}, providerRuntime: runtime, dashboardOptions: { home: root, env, serviceControl,
           authStatusFn: () => ({ profiles: { codex: { configured: false, valid: false } } }),
+          copilotBillingFn: async () => {
+            billingReads++;
+            return { status: "available", used: 386, allowance: billingReads === 1 ? 1000 : null,
+              percent_used: billingReads === 1 ? 38.6 : null, reset_at: "2027-01-01T00:00:00.000Z" };
+          },
           liveModelsFn: async () => ({ models: publicCopilotModelCatalog(githubRegistry.models), advertised: githubRegistry.models.data.length, upstreamHost: "synthetic" }),
           updateStatusFn: async () => ({ source: "release_status", status: "unavailable", current: { version: "synthetic" } }) } });
         await page.goto(base + "/#models");await page.locator("#connection-source-list .connection-row").waitFor();assert.equal(await page.locator("html").getAttribute("data-palette"), palette);
         assert.equal(await page.locator("#model-provider-github svg.source-icon").count(), 1);
+        assert.equal(billingReads, 0, "Opening model sources does not query Copilot billing");
+        await page.locator("#model-provider-github").click();
+        await page.locator("#source-models-tab").focus();
+        await page.keyboard.press("ArrowRight");
+        await page.locator("#copilot-billing-meter").waitFor({ state: "visible" });
+        assert.equal(await page.locator("#source-billing-tab").innerText(), language === "zh" ? "账单" : "Billing");
+        assert.equal(await page.locator("#copilot-billing-meter").evaluate(node => node.value), 38.6);
+        assert.match(await page.locator("#copilot-billing-used").innerText(), /386/);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Billing fits on the page");
+        await page.locator("#refresh-copilot-billing").click();
+        await page.locator("#copilot-billing-used").waitFor({ state: "visible" });
+        assert.equal(await page.locator("#copilot-billing-meter").isVisible(), false, "Usage without a known allowance has no progress bar");
+        await page.locator("#model-provider-m365").click();
+        assert.equal(await page.locator("#source-billing-tab").isVisible(), false);
+        await page.locator("#source-models-tab").focus();
+        await page.keyboard.press("ArrowRight");
+        assert.equal(await page.locator("#source-connection-tab").getAttribute("aria-selected"), "true");
         const beforeImport = JSON.stringify(runtime.connections());
         await page.locator("#connection-import-file").setInputFiles({ name: "provider.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ name: "Imported relay", settingsConfig: { env: { ANTHROPIC_BASE_URL: "https://relay.example.test", ANTHROPIC_AUTH_TOKEN: "fixture-private-key" } } })) });
         await page.locator("#connection-import-preview").waitFor({ state: "visible" });

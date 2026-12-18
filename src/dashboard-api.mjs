@@ -151,6 +151,7 @@ export async function handleDashboardApi(req, res, pathname, {
   liveModelsFn = options => fetchLiveCopilotModels({ home, ...options }),
   usageSummaryFn,
   authStatusFn = () => authStatus({ home }),
+  copilotBillingFn,
   providerCatalogFn,
   providerStateFn,
   providerAccountsFn,
@@ -206,6 +207,24 @@ export async function handleDashboardApi(req, res, pathname, {
   }
   if (["/_ccdx/ui/account", "/_ccdx/ui/checks"].includes(pathname)) {
     return tools.handle(req, res, pathname, sendJson, sameOrigin);
+  }
+
+  if (pathname === "/_ccdx/ui/copilot/billing") {
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Use GET" });return; }
+    if (req.headers.origin && !sameOrigin(req)) { sendJson(res, 403, { error: "Billing requires the same-origin dashboard" });return; }
+    const abort = createRequestAbort(req, res);
+    try {
+      const { readAccessSettings } = await import("./access-settings.mjs");
+      if (!readAccessSettings({ home, env }).providers.github) {
+        sendJson(res, 200, { status: "unavailable" });return;
+      }
+      const readBilling = copilotBillingFn || (await import("./copilot-billing.mjs")).readCopilotBilling;
+      const snapshot = await readBilling({ home, signal: abort.signal });
+      if (!abort.signal.aborted) sendJson(res, 200, snapshot);
+    } catch {
+      if (!abort.signal.aborted) sendJson(res, 502, { status: "unavailable" });
+    } finally { abort.cleanup(); }
+    return;
   }
 
   if (pathname === "/_ccdx/ui/connections") {

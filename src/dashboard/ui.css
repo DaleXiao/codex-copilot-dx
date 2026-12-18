@@ -1149,6 +1149,7 @@ table:has(> #provider-requests) { min-width: 425px; }
 .source-detail-tabs button:hover { color:var(--heading); background:transparent; }
 .source-detail-tabs button[aria-selected="true"] { color:var(--heading); border-color:var(--accent); }
 .source-detail-view { padding-top:12px; min-width:0; }
+#copilot-billing-meter { margin-top:8px; }
 .source-detail-section { min-width:0; }
 .source-detail-view p:empty, #connection-note:empty { display:none; }
 .source-detail-view #source-app-access .panel-heading { display:block; }

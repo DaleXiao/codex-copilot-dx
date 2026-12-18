@@ -9,6 +9,8 @@ import { createAdapterHandler } from "../src/adapter.mjs";
 import { TERMINAL_ANIMATION_THEMES } from "../src/terminal-animation.mjs";
 import { userSettingsPath } from "../src/user-settings.mjs";
 import { summarizeUsage } from "../src/usage.mjs";
+import { readCopilotBilling } from "../src/copilot-billing.mjs";
+import { updateAccessSettings } from "../src/access-settings.mjs";
 
 test("usage source, model and calendar filters agree across summary and analytics",async()=>{
   const today=new Date().toISOString().slice(0,10),yesterday=new Date(Date.now()-86400000).toISOString().slice(0,10);
@@ -109,6 +111,54 @@ async function invoke(handler, {
   const text = Buffer.concat(chunks).toString("utf8");
   return { status: res.statusCode, headers: res.headers, body: JSON.parse(text) };
 }
+
+test("Copilot billing reads only the current saved account and returns only AI Credit quota fields", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-copilot-billing-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tokenPath = githubTokenPath(home), url = "/_ccdx/ui/copilot/billing";
+  fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+  let upstream = 0, replaceLogin = false, responseStatus = 200;
+  const fixture = { token_based_billing: true, quota_reset_date_utc: "2027-01-01T00:00:00.000Z",
+    raw_private_field: "must not appear", quota_snapshots: { premium_interactions: {
+      entitlement: 1000, quota_remaining: 614, percent_remaining: 61.4, credits_used: 380,
+    } } };
+  const handler = createAdapterHandler({ dashboardOptions: { home, env: {}, copilotBillingFn: options => readCopilotBilling({
+    ...options,
+    fetchImpl: async (target, init) => {
+      upstream++;
+      assert.equal(target, "https://api.github.com/copilot_internal/user");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.headers.Authorization, "token billing-test-login");
+      assert.equal(init.signal.aborted, false);
+      if (replaceLogin) fs.writeFileSync(tokenPath, "different-login");
+      return Response.json(fixture, { status: responseStatus });
+    },
+  }) } });
+  t.after(() => handler.cleanup());
+  for (const [options, expected] of [[{ dashboardHeader: "" }, 403], [{ origin: "https://example.test" }, 403],
+    [{ method: "POST" }, 405], [{ remoteAddress: "192.0.2.1" }, 403]]) {
+    assert.equal((await invoke(handler, { url, ...options })).status, expected);
+  }
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "signed_out" });
+  assert.equal(upstream, 0);
+  fs.writeFileSync(tokenPath, "billing-test-login");
+  const current = await invoke(handler, { url });
+  assert.equal(current.headers["Cache-Control"], "no-store");
+  assert.deepEqual(current.body, { status: "available", used: 386, allowance: 1000, percent_used: 38.6, reset_at: fixture.quota_reset_date_utc });
+  fixture.quota_snapshots.premium_interactions = { unlimited: true, credits_used: 41.5 };
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "available", used: 41.5, allowance: null, percent_used: null, reset_at: fixture.quota_reset_date_utc });
+  fixture.token_based_billing = false;
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "unavailable" });
+  fixture.token_based_billing = true;responseStatus = 403;
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "unavailable" });
+  responseStatus = 200;replaceLogin = true;
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "unavailable" });
+  updateAccessSettings(value => { value.providers.github = false;return value; }, { home, env: {} });
+  const before = upstream;
+  assert.deepEqual((await invoke(handler, { url })).body, { status: "unavailable" });
+  assert.equal(upstream, before);
+});
 
 test("account and repair tools reject cross-origin, unknown fields and invalid methods before actions", async () => {
   let reads = 0, starts = 0;

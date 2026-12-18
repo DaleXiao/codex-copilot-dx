@@ -9,12 +9,14 @@ class SourceResponse {
     this.lease = lease;this.signal = signal;this.bodyObserved = bodyObserved;this.captureLimit = captureLimit;
     this.externalObserver = externalObserver;
     this.waitTimeoutMs = waitTimeoutMs;
-    this.reader = null;this.cancelled = false;this.done = false;this.failed = false;this.accepted = false;
+    this.reader = null;this.cancelled = false;this.done = false;this.failed = false;this.accepted = false;this.deferred = false;
     this.branches = null;this.waiter = null;this.fragments = null;this.bytes = 0;
     if (signal) { this.abort = () => { void cancelBranches(this, this.branches ? [...this.branches] : [this]).catch(() => {}); };signal.addEventListener("abort", this.abort, { once: true }); }
   }
-  finish(success) {
-    if (this.done) return;this.done = true;this.signal?.removeEventListener("abort", this.abort);
+  finish(success, { force = false } = {}) {
+    if (this.done) return;
+    if (this.deferred && !force && !this.signal?.aborted) return;
+    this.done = true;this.deferred = false;this.signal?.removeEventListener("abort", this.abort);
     this.body = null;this.reader = null;this.fragments = null;
     if (this.branches) for (const branch of this.branches) { branch.body = null;branch.reader = null;branch.fragments = null; }
     this.branches = null;this.lease.release(success && !this.failed && !this.signal?.aborted);this.waiter?.resolve();
@@ -60,7 +62,7 @@ export function observeSourceRead(reader, value) {
 
 export function failSourceRead(reader) {
   const branch = readers.get(reader);
-  if (branch?.reader === reader && !branch.cancelled) branch.owner.finish(false);
+  if (branch?.reader === reader && !branch.cancelled) branch.owner.finish(false, { force: true });
 }
 
 export function releaseSourceReader(reader) {
@@ -90,6 +92,13 @@ export function cloneSourceResponse(response) {
 export function sourceResponseAccepted(response) { const state = responses.get(response)?.owner;if (state) state.accepted = true; }
 export function sourceResponseStreamLimit(response, error) { const state = responses.get(response)?.owner;state?.lease.streamFailure(error, state.headers); }
 export function sourceResponseFailed(response) { const state = responses.get(response)?.owner;if (state) state.failed = true; }
+export function holdSourceResponse(response) { const state = responses.get(response)?.owner;if (state && !state.done) state.deferred = true; }
+export function settleSourceResponse(response, success) {
+  const state = responses.get(response)?.owner;
+  if (!state) return;
+  state.deferred = false;
+  state.finish(Boolean(success), { force: true });
+}
 export function sourceResponseFeedback(response, value) {
   const state = responses.get(response)?.owner;
   if (state && !state.bodyObserved) { state.bodyObserved = true;state.lease.observe(state.status, state.headers, value); }

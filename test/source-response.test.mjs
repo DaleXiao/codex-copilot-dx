@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSourceAdmission } from "../src/source-admission.mjs";
-import { sourceResponseReader, releaseSourceReader, cloneSourceResponse, cancelSourceResponse, whenSourceReleased } from "../src/source-response.mjs";
+import { sourceResponseReader, releaseSourceReader, cloneSourceResponse, cancelSourceResponse, whenSourceReleased, holdSourceResponse, settleSourceResponse, sourceResponseStreamLimit } from "../src/source-response.mjs";
 import { readBoundedResponseText, readResponseChunk } from "../src/upstream-body.mjs";
 
 const source = { source: "github", account: "synthetic" }, options = { sourceBodyManaged: true }, tick = () => new Promise(resolve => setImmediate(resolve));
@@ -45,4 +45,26 @@ test("managed original-body feedback remains available after bounded clone class
     const response = await scheduler.run(source, async () => new Response(new ReadableStream({ start(controller) { timer = setTimeout(() => { controller.enqueue(Buffer.from('{"error":{"code":"concurrency_limit","limit":1}}'));controller.close(); }, 240); } }), { status: 429 }), options);
     assert.equal(scheduler.snapshot()[0].limit, 128);await readBoundedResponseText(response, { maxBytes: 1024 });assert.equal(scheduler.snapshot()[0].limit, 1);assert.equal(scheduler.snapshot()[0].active, 0);
   } finally { clearTimeout(timer);scheduler.close(); }
+});
+
+test("held managed responses keep the source slot across EOF until semantic classification settles", async () => {
+  const scheduler = createSourceAdmission({ initialLimit: 1, now: () => 1_000_000 });
+  let dispatched = 0;
+  const response = await scheduler.run(source, async () => {
+    dispatched++;
+    return new Response('{"status":"failed"}', { status: 200, headers: { "retry-after": "15" } });
+  }, { ...options, model: "mai-code-2-flash" });
+  holdSourceResponse(response);
+  const queued = scheduler.run(source, async () => { dispatched++; return new Response("ok"); }, { ...options, model: "mai-code-2-flash" });
+  assert.equal(await readBoundedResponseText(response, { maxBytes: 1024 }), '{"status":"failed"}');
+  assert.equal(scheduler.snapshot()[0].active, 1);
+  assert.equal(dispatched, 1);
+  sourceResponseStreamLimit(response, { code: "rate_limit_exceeded" });
+  settleSourceResponse(response, false);
+  await tick();
+  assert.equal(scheduler.snapshot()[0].active, 0);
+  assert.equal(scheduler.snapshot()[0].queued, 1);
+  assert.equal(dispatched, 1);
+  scheduler.close();
+  await assert.rejects(queued, { code: "ccdx_source_closed" });
 });

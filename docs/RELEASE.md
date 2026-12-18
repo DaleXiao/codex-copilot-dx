@@ -1,9 +1,6 @@
-# CCDX 1.7.5
+# CCDX 1.7.6
 
-- Keep Codex and the WebUI responsive while Antigravity reclaims space for conversation continuations.
-- Allow Claude App to use authorized GitHub Copilot models that support Chat Completions.
-- Expand local check details across the full width of the table.
-- Show the model, source, and error code when CCDX rejects a Carbon Search request.
-- Reduce memory used by large inactive response histories without slowing down history updates.
+- Use GitHub Copilot's MAI Code models in Claude App. The new route supports inline images, image tool results, and parallel tool calls.
+- Keep Claude App's MAI model checks working and let reopened conversations resume from their tool history without running old tools again.
 
-Unverified: Claude App desktop adoption and Windows desktop hardware.
+Unverified: Claude App adoption on Windows hardware.

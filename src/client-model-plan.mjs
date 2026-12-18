@@ -4,10 +4,11 @@ import { claudeModelEntries } from "./claude-models.mjs";
 import { claudeDeploymentId, claudeRouteAliases } from "./clients/claude-models.mjs";
 import { modelDisplayName } from "./model-display.mjs";
 import { supportsClientProtocols } from "./access-settings.mjs";
+import { copilotClaudeProtocol } from "./models.mjs";
 
 const endpoints = { codex: ["/responses", "/v1/responses"], claude_app: ["/v1/messages"], claude_code: ["/v1/messages"] };
 const chatEndpoints = ["/chat/completions", "/v1/chat/completions"];
-function copilotClaudeCapability(model) {
+function copilotClaudeCapability(model, protocol) {
   const { limits, supports } = model.capabilities || {};
   return resolveModelCapabilities({
     context_window: model.context_window,
@@ -17,7 +18,7 @@ function copilotClaudeCapability(model) {
     capabilities: { limits, reasoning: false, web_search: false,
       supports: { vision: supports?.vision, tools: supports?.tools ?? supports?.tool_calls, parallel_tool_calls: supports?.parallel_tool_calls,
         streaming: supports?.streaming, mid_conversation_system: false } },
-  }, { builtin: true, protocol: "chat" });
+  }, { builtin: true, protocol });
 }
 export function clientModelExclusion({ client, binding, sourceId, sourceEnabled, model, selected }) {
   if (!binding.enabled) return "app_disabled";
@@ -27,7 +28,7 @@ export function clientModelExclusion({ client, binding, sourceId, sourceEnabled,
   if (["restricted", "hidden"].includes(model.state)) return "source_restricted";
   if (model.kind === "image") return client === "codex" && sourceId === "github" && model.endpoints.includes("images") ? selected ? null : "model_not_selected" : "protocol_unsupported";
   const compatible = sourceId === "github" && client !== "codex"
-    ? client === "claude_app" && model.endpoints.includes("chat") : supportsClientProtocols(model.endpoints, client);
+    ? client === "claude_app" && copilotClaudeProtocol(model.id, model.endpoints) !== null : supportsClientProtocols(model.endpoints, client);
   if (!compatible || client === "codex" && sourceId === "m365" && !model.endpoints.includes("responses")) return "protocol_unsupported";
   return selected ? null : "model_not_selected";
 }
@@ -38,10 +39,10 @@ export function sourceModels(source, client) {
   const copilotClaude = source.id === "github" && client === "claude_app";
   return models.filter(model => Array.isArray(model?.supported_endpoints) && !isImageModel(model)
     && model.model_picker_enabled !== false && (!model.policy?.state || model.policy.state === "enabled")
-    && model.supported_endpoints.some(endpoint => copilotClaude ? chatEndpoints.includes(endpoint) :
+    && (copilotClaude ? copilotClaudeProtocol(model.id, model.supported_endpoints) !== null : model.supported_endpoints.some(endpoint =>
       endpoints[client].includes(endpoint)
-      || client === "codex" && (source.id === "github" || source.configuredModels === true) && chatEndpoints.includes(endpoint)))
-    .map(model => copilotClaude ? { ...model, capability: copilotClaudeCapability(model) }
+      || client === "codex" && (source.id === "github" || source.configuredModels === true) && chatEndpoints.includes(endpoint))))
+    .map(model => copilotClaude ? { ...model, capability: copilotClaudeCapability(model, copilotClaudeProtocol(model.id, model.supported_endpoints)) }
       : model.protocol_capabilities ? { ...model, capability: client === "codex"
         ? model.protocol_capabilities.responses || model.protocol_capabilities.chat : model.protocol_capabilities.messages } : model);
 }

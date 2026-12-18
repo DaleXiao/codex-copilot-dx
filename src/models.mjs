@@ -44,6 +44,16 @@ export function modelIsResponsesOnly(model) {
   return hasResponses && !(endpoints.includes("/chat/completions") || endpoints.includes("/v1/chat/completions"));
 }
 
+// These MAI models have been verified to replay tools without server-side state.
+const CLAUDE_MAI_RESPONSES_MODELS = new Set(["mai-code-1.1-flash", "mai-code-2", "mai-code-2-flash"]);
+export function copilotClaudeProtocol(id, endpoints) {
+  if (!Array.isArray(endpoints)) return null;
+  const model = { supported_endpoints: endpoints };
+  if (endpoints.includes("chat") || modelSupportsChatCompletions(model)) return "chat";
+  if (CLAUDE_MAI_RESPONSES_MODELS.has(id) && (endpoints.includes("responses") || modelIsResponsesOnly(model))) return "responses";
+  return null;
+}
+
 export function resolveCopilotPriorityTierModel(model, serviceTier, models, effort) {
   const baseModel = String(model || "").trim();
   if (!baseModel.startsWith("gpt-") || serviceTier !== "priority") return null;

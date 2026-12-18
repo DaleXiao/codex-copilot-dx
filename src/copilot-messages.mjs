@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
+import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 
 const unsupported = () => httpError("This Copilot model supports text, images and client tools through Claude App.", 400);
 const invalidReply = () => httpError("Copilot returned an incomplete or invalid Messages response.", 502);
@@ -127,9 +128,10 @@ async function* messageEvents(upstream, model) {
   } finally { await cancelSourceResponse(upstream); }
 }
 
-export async function copilotMessages(client, body, options) {
+export async function copilotMessages(client, body, options, protocol = "chat") {
   if (options.countTokens) return Response.json({ type: "error", error: { type: "not_found_error",
     message: "This Copilot route does not provide Anthropic token counting." } }, { status: 404 });
+  if (protocol === "responses") return copilotResponsesMessages(client, body, options);
   const upstream = await client.chatCompletions(chatBody(body), options);
   if (!upstream.ok) return upstream;
   if (body.stream) {

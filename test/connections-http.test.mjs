@@ -13,6 +13,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { parse } from "smol-toml";
 import { createProfileModelRuntime } from "../src/profile-model-runtime.mjs";
+import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
 test("Claude App can opt in to Copilot Chat models and continue a streamed tool call", async t => {
@@ -85,6 +86,132 @@ test("Claude App can opt in to Copilot Chat models and continue a streamed tool 
   assert.equal((await access(["codex"])).status, 200);
   assert.equal((await post({ messages: [first] })).status, 503);
   assert.equal(calls.length, 2);
+});
+
+test("Claude App uses native Copilot Responses for MAI, replays a parallel image result, and refuses broken batches", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-mai-claude-")), env = { CCDX_M365: "0" };
+  const calls = [], id = "mai-code-2-flash", frame = value => "data: " + JSON.stringify(value) + "\n\n";
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } };
+  const nativeImage = { type: "input_image", image_url: "data:image/png;base64,aGVsbG8=", detail: "auto" };
+  const first = { type: "function_call", id: "fc_a", call_id: "call_a", name: "lookup", arguments: '{"key":"a"}' };
+  const second = { type: "function_call", id: "fc_b", call_id: "call_b", name: "lookup", arguments: '{"key":"b"}' };
+  const modelReply = { type: "message", id: "out", role: "assistant", content: [{ type: "output_text", text: "done" }] };
+  let terminal = "completed", completed = true;
+  const runtime = createProviderRuntime({ home, env, githubRegistry: { models: { data: [
+    { id, supported_endpoints: ["/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true } } },
+    { id: "gpt-responses", supported_endpoints: ["/responses"] },
+  ] } }, githubClient: {
+    chatCompletions: () => assert.fail("MAI must not fall back to Chat Completions"),
+    responses: async body => {
+      calls.push(body);
+      if (body.input[0]?.content?.[0]?.text === ".") {
+        return Response.json({ id: "resp_probe", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 0 } });
+      }
+      const tools = !body.input.some(item => item.type === "function_call_output");
+      const final = { id: "resp_test", status: terminal, output: tools ? [first, { ...second, arguments: "" }] : [modelReply],
+        ...(terminal === "incomplete" ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+        usage: { input_tokens: 40, output_tokens: 7, input_tokens_details: { cached_tokens: 6 } } };
+      if (!body.stream) return Response.json(final);
+      const frames = tools ? [
+        { type: "response.output_item.added", output_index: 0, item: first },
+        { type: "response.function_call_arguments.done", item_id: second.id, arguments: "" },
+        { type: "response.function_call_arguments.delta", item_id: second.id, delta: '{"key":"b"}' },
+      ] : [
+        { type: "response.output_text.delta", item_id: modelReply.id, output_index: 0, content_index: 0, delta: "done" },
+      ];
+      if (completed) frames.push({ type: "response." + terminal, response: final });
+      return new Response(frames.map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  }, inspectDesktop: async () => false, configureClaude: () => ({ app: "configured" }), restoreClaude: () => ({ preserved: 0 }) });
+  const handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { handler.cleanup?.();server.closeAllConnections();await new Promise(resolve => server.close(resolve));await runtime.close();fs.rmSync(home, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}/anthropic`;
+  const grant = await runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  const app = grant.clients.find(client => client.id === "claude_app");
+  await runtime.manageConnections({ operation: "client", id: "claude_app", source: "github", enabled: true, allowed: app.allowed,
+    deployments: [{ source: "github", model: id }] });
+  const credentials = readClientGatewayKeys({ home, env });
+  const headers = { "x-api-key": credentials.claude_app, "Content-Type": "application/json" };
+  const catalog = await (await fetch(base + "/v1/models", { headers })).json();
+  assert.equal(catalog.data.length, 1);
+  const health = await fetch(base + "/v1/messages", { method: "POST", headers, body: JSON.stringify({
+    model: catalog.data[0].id, max_tokens: 1, messages: [{ role: "user", content: "." }],
+  }) });
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).stop_reason, "end_turn");
+  assert.equal(calls.shift().max_output_tokens, 16);
+  const post = (body, suffix = "") => fetch(base + "/v1/messages" + suffix, { method: "POST", headers,
+    body: JSON.stringify({ model: catalog.data[0].id, max_tokens: 40, stream: true,
+      tools: [{ name: "lookup", input_schema: { type: "object" } }], ...body }),
+  });
+  const readEvents = async response => (await response.text()).split("\n").filter(value => value.startsWith("data: ")).map(value => JSON.parse(value.slice(6)));
+  const user = { role: "user", content: [{ type: "text", text: "look up both" }, image] };
+  const announced = await readEvents(await post({ messages: [user], tool_choice: { type: "any" },
+    thinking: { type: "adaptive" }, output_config: { effort: "high" } }));
+  assert.deepEqual(announced.filter(event => event.type === "content_block_start").map(event => event.content_block.id), ["call_a", "call_b"]);
+  assert.equal(announced.find(event => event.index === 1 && event.type === "content_block_delta").delta.partial_json, '{"key":"b"}');
+  assert.equal(announced.at(-1).type, "message_stop");
+  assert.equal(calls[0].model, id);
+  assert.equal(calls[0].max_output_tokens, 40);
+  assert.equal(calls[0].store, false);
+  assert.equal(calls[0].parallel_tool_calls, true);
+  assert.equal(calls[0].reasoning, undefined, "The desktop's adaptive default does not request unsupported reasoning state");
+  assert.deepEqual(calls[0].input[0].content[1], nativeImage);
+  const assistant = { role: "assistant", content: [first, second].map((call, index) => ({ type: "tool_use", id: call.call_id,
+    name: call.name, input: { key: index ? "b" : "a" } })) };
+  const resultB = { type: "tool_result", tool_use_id: "call_b", content: [image] };
+  const resultA = { type: "tool_result", tool_use_id: "call_a", content: "not found", is_error: true };
+  for (const bad of [[resultB], [resultB, resultB], [{ ...resultA, tool_use_id: "unknown" }, resultB]]) {
+    assert.equal((await post({ messages: [user, assistant, { role: "user", content: bad }] })).status, 400);
+  }
+  assert.equal(calls.length, 1, "Invalid batches are rejected before reaching Copilot");
+  assert.equal((await post({ messages: [user], stream: false }, "/count_tokens")).status, 404);
+  assert.equal(calls.length, 1, "Unsupported exact token counting must not send inference");
+  const followup = { messages: [user, assistant, { role: "user", content: [resultB, resultA] }] };
+  const reply = await post({ ...followup, stream: false }).then(response => response.json());
+  assert.deepEqual(reply.content, [{ type: "text", text: "done" }]);
+  assert.deepEqual(reply.usage, { input_tokens: 34, output_tokens: 7, cache_read_input_tokens: 6 });
+  assert.deepEqual(calls[1].input.slice(-4), [
+    { type: "function_call", call_id: "call_a", name: "lookup", arguments: '{"key":"a"}' },
+    { type: "function_call", call_id: "call_b", name: "lookup", arguments: '{"key":"b"}' },
+    { type: "function_call_output", call_id: "call_b", output: [nativeImage] },
+    { type: "function_call_output", call_id: "call_a", output: [{ type: "input_text", text: "Tool reported an error." }, { type: "input_text", text: "not found" }] },
+  ]);
+  terminal = "incomplete";
+  const incomplete = await readEvents(await post({ messages: [user] }));
+  assert.equal(incomplete.find(event => event.type === "message_delta").delta.stop_reason, "max_tokens");
+  assert.ok(incomplete.every(event => event.content_block?.type !== "tool_use"));
+  completed = false;
+  const truncated = await readEvents(await post(followup));
+  assert.equal(truncated.at(-1).type, "error");
+  assert.ok(truncated.every(event => event.type !== "message_stop"));
+});
+
+test("cancelling a Claude MAI stream aborts the Responses request before any incomplete tool can run", async () => {
+  const payload = (event) => Buffer.from("data: " + JSON.stringify(event) + "\n\n");
+  let upstreamSignal, aborted = false, delivered = false;
+  const response = await copilotResponsesMessages({ async responses(_request, { signal }) {
+    upstreamSignal = signal;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(payload({ type: "response.output_text.delta", item_id: "out", output_index: 0, content_index: 0, delta: "working" }));
+        controller.enqueue(payload({ type: "response.function_call_arguments.delta", item_id: "fc_a", delta: '{"unfinished":' }));
+        signal.addEventListener("abort", () => { aborted = true;controller.error(signal.reason); }, { once: true });
+      },
+    }));
+  } }, { model: "mai-code-2-flash", messages: [{ role: "user", content: "Use a synthetic tool" }], stream: true }, {});
+  const reader = response.body.getReader();
+  for (let count = 0; count < 3; count++) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    delivered ||= Buffer.from(chunk.value).toString().includes("working");
+    assert.doesNotMatch(Buffer.from(chunk.value).toString(), /tool_use|message_stop/);
+  }
+  assert.equal(delivered, true);
+  await reader.cancel();
+  assert.equal(upstreamSignal.aborted && aborted, true);
 });
 
 test("HTTP 200 model errors remain byte-preserved and become actionable diagnostics without retry", async t => {

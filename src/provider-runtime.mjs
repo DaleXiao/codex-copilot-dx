@@ -86,7 +86,7 @@ export function createProviderRuntime(options = {}) {
 function createBuiltinProviderRuntime({ githubClient, githubRegistry, refreshGithubCatalog, githubCredentialFingerprint = "", githubClientConfigured = true, home, env = process.env, platform = process.platform,
   corePort = Number(env.ADAPTER_PORT || 2026), log = () => {}, createM365, startGateway, configureClients, restoreClients,
   discoverM365 = requestM365Accounts, managedClaude, onClaudeReady, preserveClientConfiguration, privacy, compaction, sourceAdmission, applicationEvidence } = {}) {
-  const options = { home, env, platform }, github = admittedSource({ ...createGithubProvider({ client: githubClient,
+  const options = { home, env, platform }, github = admittedSource({ ...createGithubProvider({ client: githubClient, registry: githubRegistry,
     profileId: () => { const value = typeof githubCredentialFingerprint === "function" ? githubCredentialFingerprint() : githubCredentialFingerprint;
       return value ? `codex:${value}` : "codex"; } }), registry: githubRegistry }, sourceAdmission);
   let selection = readProviderSettings(options), m365 = null, gateway = null, pending = null, closed = false, serial = null;

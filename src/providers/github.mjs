@@ -1,9 +1,10 @@
 import { defaultCopilotClient } from "../copilot.mjs";
 import { applyCopilotResponsesRequestPolicies, stripUnsupportedGpt6ServiceTier } from "../copilot-responses-policy.mjs";
 import { hasCopilotResponseRetryPolicy, openCopilotResponse, selectCopilotResponseRetryWithHistory } from "../copilot-responses-compat.mjs";
-import { CODEX_AUTO_REVIEW_MODEL, isGeminiModelId, modelIsResponsesOnly, modelSupportsChatCompletions, resolveCopilotPriorityTierModel } from "../models.mjs";
+import { CODEX_AUTO_REVIEW_MODEL, copilotClaudeProtocol, isGeminiModelId, modelIsResponsesOnly, modelSupportsChatCompletions, resolveCopilotPriorityTierModel } from "../models.mjs";
 import { responsesBodyHasInputAudio, responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
+import { accessError } from "../access-settings.mjs";
 import { copilotMessages } from "../copilot-messages.mjs";
 
 const RESPONSES_ONLY_FALLBACK = new Set([
@@ -41,11 +42,20 @@ function isResponsesOnly(model, endpoints) {
   return RESPONSES_ONLY_FALLBACK.has(model);
 }
 
-export function createGithubProvider({ client = defaultCopilotClient, profileId = "codex" } = {}) {
+export function createGithubProvider({ client = defaultCopilotClient, profileId = "codex", registry } = {}) {
   const profile = typeof profileId === "function" ? profileId : () => profileId;
   return Object.freeze({
     id: "github",
-    client: { ...client, ...(typeof client.chatCompletions === "function" ? { messages: (body, options = {}) => copilotMessages(client, body, options) } : {}) },
+    client: { ...client, ...(typeof client.chatCompletions === "function" || typeof client.responses === "function" ? {
+      messages(body, options = {}) {
+        const catalog = registry?.models, models = Array.isArray(catalog) ? catalog : catalog?.data;
+        const model = models?.find(entry => entry.id === body.model);
+        const protocol = copilotClaudeProtocol(body.model, model?.supported_endpoints ?? client.getCachedModelEndpoints?.(body.model));
+        if (protocol === "responses" && typeof client.responses === "function" ||
+          protocol === "chat" && typeof client.chatCompletions === "function") return copilotMessages(client, body, options, protocol);
+        throw accessError("ccdx_api_model_unavailable", 503);
+      },
+    } : {}) },
     profileId: profile,
     selectModel(body, { requestedModel, upstreamModel }, models) {
       const priorityTierModel = requestedModel === upstreamModel

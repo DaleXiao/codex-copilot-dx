@@ -397,6 +397,194 @@ test("Claude MAI non-streaming HTTP 200 failure applies source cooldown before r
   assert.equal(upstreamCalls, 1);
 });
 
+test("Claude MAI streaming cancels an open upstream body before settling the source slot and dispatching a queued request", async () => {
+  const frame = (eventName, value) => Buffer.from(`${eventName ? `event: ${eventName}\n` : ""}data: ${JSON.stringify(value)}\n\n`);
+  for (const sourceBodyManaged of [true, false]) {
+    for (const terminal of ["completed", "failed"]) {
+      const order = [];
+      let upstreamCalls = 0, firstController;
+      const admission = createSourceAdmission({ initialLimit: 1, now: () => 1_000_000 });
+      const rawClient = {
+        async responses() {
+          upstreamCalls++;
+          if (upstreamCalls === 1) {
+            return new Response(new ReadableStream({
+              start(controller) { firstController = controller; },
+              cancel() { order.push("upstream cancel"); },
+            }), { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
+          order.push("next dispatch");
+          return new Response(frame("response.completed", {
+            type: "response.completed",
+            response: {
+              id: "resp_second", status: "completed",
+              output: [{ type: "message", id: "out_2", role: "assistant", content: [{ type: "output_text", text: "second" }] }],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          }), { status: 200, headers: { "content-type": "text/event-stream" } });
+        },
+      };
+      const admittedClient = admission.wrap(rawClient, () => ({ source: "github", account: `acct-mai-order-${sourceBodyManaged}-${terminal}` }));
+      const firstRes = await copilotResponsesMessages(admittedClient, {
+        model: "mai-code-2-flash", messages: [{ role: "user", content: "first" }], stream: true,
+      }, { sourceBodyManaged });
+      while (!firstController) await new Promise(resolve => setImmediate(resolve));
+      const secondPromise = copilotResponsesMessages(admittedClient, {
+        model: "mai-code-2-flash", messages: [{ role: "user", content: "second" }], stream: true,
+      }, { sourceBodyManaged });
+      while (admission.snapshot()[0].queued !== 1) await new Promise(resolve => setImmediate(resolve));
+
+      if (terminal === "completed") {
+        firstController.enqueue(frame("response.completed", {
+          type: "response.completed",
+          response: {
+            id: "resp_first", status: "completed",
+            output: [{ type: "message", id: "out_1", role: "assistant", content: [{ type: "output_text", text: "first" }] }],
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }));
+      } else {
+        firstController.enqueue(frame("response.failed", {
+          type: "response.failed",
+          response: { status: "failed", error: { code: "server_error", message: "Upstream worker stopped" } },
+        }));
+      }
+      // Deliberately leave firstController open so termination must cancel upstream before releasing the slot.
+      const firstText = await firstRes.text();
+      if (terminal === "completed") assert.match(firstText, /"type":"message_stop"/);
+      else assert.match(firstText, /"code":"server_error"/);
+
+      const secondRes = await secondPromise;
+      const secondText = await secondRes.text();
+      assert.match(secondText, /"text":"second"/);
+      assert.deepEqual(
+        order,
+        ["upstream cancel", "next dispatch"],
+        `Expected upstream cancel before next dispatch (sourceBodyManaged=${sourceBodyManaged}, terminal=${terminal})`,
+      );
+      assert.equal(admission.snapshot()[0].active, 0);
+      admission.close();
+    }
+  }
+});
+
+test("Claude MAI redacts token-shaped error codes and fallback fields while preserving safe codes and admission feedback", async () => {
+  const frame = (eventName, value) => `${eventName ? `event: ${eventName}\n` : ""}data: ${JSON.stringify(value)}\n\n`;
+  const ghToken = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+  const finePat = ["github_pat", "11AAAAAA0123456789abcdef"].join("_");
+  const scenarios = {
+    unaryDirect: {
+      stream: false,
+      response: () => Response.json(
+        { id: "resp_tok_1", status: "failed", error: { code: ghToken, message: `Rejected token ${ghToken}` } },
+        { status: 200 },
+      ),
+    },
+    sseNested: {
+      stream: true,
+      response: () => new Response(frame("response.failed", {
+        type: "response.failed",
+        response: { status: "failed", error: { code: ghToken, message: `Rejected token ${ghToken}` } },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+    },
+    sseFlat: {
+      stream: true,
+      response: () => new Response(frame("error", {
+        type: "error", code: ghToken, message: `Rejected token ${ghToken}`,
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+    },
+    unaryFallbackTokens: {
+      stream: false,
+      response: () => Response.json(
+        {
+          id: "resp_tok_2",
+          status: "failed",
+          error: { details: { error_code: ghToken }, upstream_code: finePat, message: `Leak ${finePat}` },
+        },
+        { status: 200 },
+      ),
+    },
+    sseFallbackTokens: {
+      stream: true,
+      response: () => new Response(frame("response.failed", {
+        type: "response.failed",
+        response: {
+          status: "failed",
+          error: { details: { error_code: ghToken }, upstream_code: finePat, message: `Leak ${finePat}` },
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+    },
+    unaryTokenWithSafeRateLimit: {
+      stream: false,
+      response: () => Response.json(
+        {
+          id: "resp_tok_3",
+          status: "failed",
+          error: { code: ghToken, details: { error_code: "rate_limit_exceeded" }, message: `Rate limited ${ghToken}` },
+        },
+        { status: 200, headers: { "retry-after": "15" } },
+      ),
+    },
+    sseTokenWithSafeRateLimit: {
+      stream: true,
+      response: () => new Response(frame("response.failed", {
+        type: "response.failed",
+        response: {
+          status: "failed",
+          error: { code: ghToken, details: { error_code: "rate_limit_exceeded" }, message: `Rate limited ${ghToken}` },
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "15" } }),
+    },
+  };
+
+  const client = {
+    async responses(request) {
+      const key = request.input[0]?.content?.[0]?.text;
+      return scenarios[key].response();
+    },
+  };
+
+  for (const key of ["unaryDirect", "sseNested", "sseFlat", "unaryFallbackTokens", "sseFallbackTokens"]) {
+    const { stream } = scenarios[key];
+    const res = await copilotResponsesMessages(client, {
+      model: "mai-code-2-flash", messages: [{ role: "user", content: key }], stream,
+    }, {});
+    const raw = await res.text();
+    assert.equal(raw.includes(ghToken), false, `${key} must not leak ghp token`);
+    assert.equal(raw.includes(finePat), false, `${key} must not leak github_pat token`);
+    const payload = stream
+      ? JSON.parse(raw.split("\n\n").filter(Boolean)[0].split("\n").find(line => line.startsWith("data: ")).slice(6))
+      : JSON.parse(raw);
+    assert.equal(payload.type, "error");
+    assert.equal(payload.error.code, undefined, `${key} must omit token-shaped error.code`);
+    assert.match(payload.error.message, /\[redacted\]/);
+  }
+
+  for (const key of ["unaryTokenWithSafeRateLimit", "sseTokenWithSafeRateLimit"]) {
+    const { stream } = scenarios[key];
+    const admission = createSourceAdmission({ now: () => 1_000_000 });
+    const admittedClient = admission.wrap(client, () => ({ source: "github", account: `acct-mai-redact-${key}` }));
+    const res = await copilotResponsesMessages(admittedClient, {
+      model: "mai-code-2-flash", messages: [{ role: "user", content: key }], stream,
+    }, { sourceBodyManaged: true });
+    if (!stream) assert.equal(res.status, 429);
+    const raw = await res.text();
+    assert.equal(raw.includes(ghToken), false, `${key} must not leak ghp token`);
+    const payload = stream
+      ? JSON.parse(raw.split("\n\n").filter(Boolean)[0].split("\n").find(line => line.startsWith("data: ")).slice(6))
+      : JSON.parse(raw);
+    assert.equal(payload.type, "error");
+    assert.equal(payload.error.type, "rate_limit_error");
+    assert.equal(payload.error.code, "rate_limit_exceeded");
+    assert.match(payload.error.message, /\[redacted\]/);
+    const snapshot = admission.snapshot()[0];
+    assert.equal(snapshot.model_limits[0].model, "mai-code-2-flash");
+    assert.equal(snapshot.model_limits[0].reason, "rate");
+    assert.ok(snapshot.model_limits[0].retry_after_ms >= 10_000);
+    admission.close();
+  }
+});
+
 test("Claude MAI emits ping keepalives during long buffered tool calls and handles omitted content_index", async () => {
   const frame = value => "data: " + JSON.stringify(value) + "\n\n";
   let clock = 1000;

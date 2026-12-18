@@ -118,3 +118,55 @@ test("Carbon search releases request-body admission before reading response byte
   } }, { url: "/v1/alpha/search", body: { ...request, settings: { ...request.settings, fixture: "a".repeat(1024) } }, headers });
   assert.equal(result.status, 200);assert.deepEqual(releaseOnRead, [0]);
 });
+
+test("Carbon search local rejections record model, provider, and structured error code in http_errors", async t => {
+  const runtime = {
+    resolveCodex(body) {
+      if (body.model === "github/other") {
+        body.model = "gpt-other";
+        return { id: "github" };
+      }
+      return { id: "github" };
+    },
+    current: () => ({ id: "github" }),
+    snapshot: () => ({}),
+  };
+  const server = await startAdapter(0, "127.0.0.1", {
+    privacy: { wrap: callback => callback, close() {} },
+    providerRuntime: runtime,
+    carbonSearchFn: async () => Response.json({ output: "ok" }),
+  });
+  t.after(() => new Promise(resolve => { server.closeAllConnections();server.close(resolve); }));
+  const base = "http://127.0.0.1:" + server.address().port;
+  const postHeaders = {
+    authorization: headers.authorization,
+    "chatgpt-account-id": headers["chatgpt-account-id"],
+    "content-type": "application/json",
+  };
+
+  const wrongModel = await fetch(base + "/v1/alpha/search", {
+    method: "POST",
+    headers: postHeaders,
+    body: JSON.stringify({ ...request, model: "github/other" }),
+  });
+  assert.equal(wrongModel.status, 400);
+
+  const invalidBody = await fetch(base + "/v1/alpha/search", {
+    method: "POST",
+    headers: postHeaders,
+    body: "[]",
+  });
+  assert.equal(invalidBody.status, 400);
+
+  const status = await (await fetch(base + "/_ccdx/status")).json();
+  const recent = status.http_errors.recent;
+  const modelErr = recent.find(item => item.code === "ccdx_copilot_search_unsupported_model");
+  assert.ok(modelErr, "expected structured unsupported-model error in http_errors");
+  assert.equal(modelErr.model, "gpt-other");
+  assert.equal(modelErr.provider, "github");
+  assert.equal(modelErr.route, "search");
+
+  const invalidErr = recent.find(item => item.code === "ccdx_copilot_search_invalid");
+  assert.ok(invalidErr, "expected structured invalid-request error in http_errors");
+  assert.equal(invalidErr.route, "search");
+});

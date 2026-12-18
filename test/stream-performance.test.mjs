@@ -661,3 +661,51 @@ test("stream performance backfills context.output_tokens, fixes buffered gateway
   assert.equal(replayRecord.context.gateway_tool_batch_replay, 1);
   assert.equal(replayRecord.upstream_attempts, 0);
 });
+
+test("client cancellations count as neutral rather than stream errors before or after first output", () => {
+  let time = 0;
+  const metrics = createStreamPerformanceMetrics({ now: () => time });
+
+  const zeroOutputCancel = metrics.begin("responses", { requestId: "cancel-before-output" });
+  zeroOutputCancel.upstreamStarted();
+  time = 25;
+  zeroOutputCancel.terminal("cancelled", { model: "gpt-5.4", origin: "client_disconnect" });
+  zeroOutputCancel.finish({ aborted: true, statusCode: 499 });
+
+  const partialCancel = metrics.begin("responses", { requestId: "cancel-after-output" });
+  partialCancel.upstreamStarted();
+  time = 50;
+  partialCancel.firstOutput();
+  time = 150;
+  partialCancel.setOutputTokens(11);
+  partialCancel.terminal("cancelled", { model: "gpt-5.4", origin: "client_disconnect" });
+  partialCancel.finish({ aborted: true, statusCode: 200 });
+
+  const abortedWithoutTerminal = metrics.begin("responses", { requestId: "aborted-after-output" });
+  abortedWithoutTerminal.upstreamStarted();
+  time = 200;
+  abortedWithoutTerminal.firstOutput();
+  time = 300;
+  abortedWithoutTerminal.setOutputTokens(11);
+  abortedWithoutTerminal.finish({ aborted: true, statusCode: 200 });
+
+  const serverErrorWhileAborted = metrics.begin("responses", { requestId: "error-500-aborted" });
+  serverErrorWhileAborted.upstreamStarted();
+  serverErrorWhileAborted.terminal("failed", { origin: "upstream_http" });
+  serverErrorWhileAborted.finish({ failed: true, aborted: true, statusCode: 500 });
+
+  const snapshot = metrics.snapshot();
+  const route = snapshot.by_route.responses;
+  assert.equal(route.neutral, 3);
+  assert.equal(route.zero_output_errors, 1);
+  assert.equal(route.errors_with_output, 0);
+  assert.equal(route.success_with_output, 0);
+  assert.equal(route.output_tokens_per_second.samples, 0);
+  assert.equal(route.terminal_outcomes.totals.cancelled, 3);
+  for (const id of ["cancel-before-output", "cancel-after-output", "aborted-after-output"]) {
+    const rec = snapshot.recent_requests.find(row => row.request_id === id);
+    assert.equal(rec.outcome, "cancelled");
+    assert.equal(rec.failed, false);
+  }
+  assert.equal(snapshot.recent_requests.find(row => row.request_id === "error-500-aborted").failed, true);
+});

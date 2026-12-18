@@ -626,8 +626,8 @@ export function createClaudeGatewayHandler({
             reason: turn.stopReason === "max_tokens" ? "max_output_tokens" : undefined,
           });
           tracker?.finish({
-            failed: turn.outcome === "failed" || turn.outcome === "cancelled" || turn.deliveryCancelled,
-            aborted: turn.deliveryCancelled,
+            failed: turn.outcome === "failed",
+            aborted: turn.deliveryCancelled || turn.outcome === "cancelled",
             statusCode: turn.failureStatus || res.statusCode,
             rejectionReason: turn.rejectionReason,
           });

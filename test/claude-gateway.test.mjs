@@ -556,6 +556,9 @@ test("Claude timeout and count_tokens preserve status facts; cancellation is an 
   assert.equal(logs.at(-1)[0], "info");
   const recent = cancelled.server.snapshot().performance.recent_requests.at(-1);
   assert.equal(recent.http_status, 499);assert.equal(recent.origin, "client_disconnect");
+  assert.equal(recent.outcome, "cancelled");assert.equal(recent.failed, false);
+  assert.equal(cancelled.server.snapshot().performance.by_route.messages.zero_output_errors, 0);
+  assert.equal(cancelled.server.snapshot().performance.by_route.messages.errors_with_output, 0);
 });
 
 test('capability waiting does not restart a count caller\'s upstream timeout budget',async t=>{

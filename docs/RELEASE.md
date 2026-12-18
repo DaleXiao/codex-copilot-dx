@@ -4,5 +4,6 @@
 - Keep Claude App's MAI model checks working and let reopened conversations resume from their tool history without running old tools again.
 - Use consistent capitalization for the **Model catalog** tab in the WebUI.
 - Show MAI model names in the request log and keep the request flow balanced across different numbers of apps and models.
+- Keep requests stopped by the user out of stream error counts.
 
 Unverified: Claude App adoption on Windows hardware.

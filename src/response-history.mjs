@@ -15,8 +15,12 @@ const DEFAULT_BATCH_MAX_ENTRIES = 4;
 const DEFAULT_BATCH_MAX_BYTES = 512 * 1024;
 const DEFAULT_BATCH_INTERVAL_MS = 50;
 const COMPRESS_MIN_BYTES = 1024;
-// The JSON input is prepared synchronously before the worker-pool operation.
+// Single items larger than 2 MiB are never serialized synchronously on the event loop.
 const COMPRESS_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+const COMPRESS_MAX_ITEM_BYTES = COMPRESS_MAX_ENTRY_BYTES;
+// Multi-item entries above 2 MiB are serialized item-by-item in bounded event-loop slices.
+const COMPRESS_MAX_CHUNKED_ENTRY_BYTES = 16 * 1024 * 1024;
+const COMPRESS_SERIALIZE_SLICE_BYTES = 512 * 1024;
 const COMPRESS_MAX_RATIO = 0.70;
 const COMPRESS_LEVEL = 1;
 
@@ -158,13 +162,45 @@ function adjustTreeLogicalBytes(rootId, delta) {
   else treeLogicalBytes.set(rootId, next);
 }
 
+function measureItemArrayBytes(items, seen) {
+  if (!Array.isArray(items)) {
+    const bytes = items === undefined || typeof items === "function" || typeof items === "symbol"
+      ? 4
+      : jsonByteLength(items, seen);
+    return { bytes, maxItemBytes: bytes };
+  }
+  if (seen.has(items)) throw new TypeError("Circular response history value");
+  seen.add(items);
+  let bytes = 2 + Math.max(0, items.length - 1);
+  let maxItemBytes = 0;
+  for (const item of items) {
+    const itemBytes = item === undefined || typeof item === "function" || typeof item === "symbol"
+      ? 4
+      : jsonByteLength(item, seen);
+    bytes += itemBytes;
+    if (itemBytes > maxItemBytes) maxItemBytes = itemBytes;
+  }
+  seen.delete(items);
+  return { bytes, maxItemBytes };
+}
+
+function measureHistoryEntryBytes(inputItems, outputItems, routeAffinity, hasOpaque) {
+  const seen = new Set();
+  const input = measureItemArrayBytes(inputItems, seen);
+  const output = measureItemArrayBytes(outputItems, seen);
+  let bytes = (routeAffinity ? 4 : 3) + input.bytes + output.bytes;
+  if (routeAffinity) bytes += jsonByteLength({ routeAffinity, hasOpaque: hasOpaque === true }, seen);
+  return { bytes, maxItemBytes: Math.max(input.maxItemBytes, output.maxItemBytes) };
+}
+
 function isHotCompressible(entry) {
   return Boolean(
     entry
     && !entry.compressedPayload
     && !entry.incompressible
     && entry.bytes >= COMPRESS_MIN_BYTES
-    && entry.bytes <= COMPRESS_MAX_ENTRY_BYTES
+    && entry.bytes <= COMPRESS_MAX_CHUNKED_ENTRY_BYTES
+    && (entry.bytes <= COMPRESS_MAX_ENTRY_BYTES || (entry.maxItemBytes || 0) <= COMPRESS_MAX_ITEM_BYTES)
     && Array.isArray(entry.inputItems)
     && Array.isArray(entry.outputItems),
   );
@@ -350,6 +386,59 @@ function collectBatchCandidates(eligibleRoots) {
   return candidates;
 }
 
+function serializeEntryForCompression(entry, id, generation, onDone) {
+  if (entry.bytes <= COMPRESS_MAX_ENTRY_BYTES) {
+    try {
+      const raw = Buffer.from(JSON.stringify([entry.inputItems, entry.outputItems]), "utf8");
+      onDone({ raw });
+    } catch {
+      onDone({ incompressible: true });
+    }
+    return;
+  }
+  const inputItems = entry.inputItems;
+  const outputItems = entry.outputItems;
+  const chunks = [Buffer.from("[[", "utf8")];
+  let phase = 0;
+  let cursor = 0;
+  const pump = () => {
+    if (generation !== compressionGeneration) {
+      onDone({ cancelled: true });
+      return;
+    }
+    if (histories.get(id) !== entry || !isHotCompressible(entry) || treeIsPinned(entry.rootId)) {
+      onDone({ skipped: true });
+      return;
+    }
+    let sliceBytes = 0;
+    try {
+      while (phase < 2) {
+        const items = phase === 0 ? inputItems : outputItems;
+        while (cursor < items.length) {
+          const serialized = JSON.stringify(items[cursor]);
+          const piece = (cursor > 0 ? "," : "") + (serialized === undefined ? "null" : serialized);
+          const buf = Buffer.from(piece, "utf8");
+          chunks.push(buf);
+          sliceBytes += buf.length;
+          cursor += 1;
+          if (sliceBytes >= COMPRESS_SERIALIZE_SLICE_BYTES) {
+            setImmediate(pump);
+            return;
+          }
+        }
+        if (phase === 0) chunks.push(Buffer.from("],[", "utf8"));
+        phase += 1;
+        cursor = 0;
+      }
+      chunks.push(Buffer.from("]]", "utf8"));
+      onDone({ raw: Buffer.concat(chunks) });
+    } catch {
+      onDone({ incompressible: true });
+    }
+  };
+  pump();
+}
+
 function runCompressionBatch({ scheduleNext = true } = {}) {
   if (compressionInFlight) return inFlightBatchPromise;
   cancelCompressionSweep();
@@ -406,54 +495,59 @@ function runCompressionBatch({ scheduleNext = true } = {}) {
         const { id, entry } = candidates[index];
         index += 1;
         if (histories.get(id) !== entry || !isHotCompressible(entry) || treeIsPinned(entry.rootId)) continue;
-        let raw;
-        try {
-          raw = Buffer.from(JSON.stringify([entry.inputItems, entry.outputItems]), "utf8");
-        } catch {
-          removeHotEntryAccounting(entry);
-          entry.incompressible = true;
-          summary.processed += 1;
-          summary.incompressible += 1;
-          continue;
-        }
-        const rawLength = raw.length;
-        if (rawLength < COMPRESS_MIN_BYTES) {
-          removeHotEntryAccounting(entry);
-          entry.incompressible = true;
-          summary.processed += 1;
-          summary.incompressible += 1;
-          continue;
-        }
-        deflateRaw(raw, { level: COMPRESS_LEVEL }, (error, compressed) => {
-          if (generation !== compressionGeneration) {
+        const nextIndex = index;
+        serializeEntryForCompression(entry, id, generation, (serialized) => {
+          if (serialized.cancelled || generation !== compressionGeneration) {
             finish();
             return;
           }
-          if (histories.get(id) === entry && isHotCompressible(entry) && !treeIsPinned(entry.rootId)) {
-            if (error || !compressed || compressed.length > Math.floor(rawLength * COMPRESS_MAX_RATIO)) {
+          if (serialized.skipped) {
+            step(nextIndex);
+            return;
+          }
+          if (serialized.incompressible || !serialized.raw || serialized.raw.length < COMPRESS_MIN_BYTES) {
+            if (histories.get(id) === entry && isHotCompressible(entry) && !treeIsPinned(entry.rootId)) {
               removeHotEntryAccounting(entry);
               entry.incompressible = true;
               summary.processed += 1;
               summary.incompressible += 1;
-            } else {
-              const { eligibleRoots: currentEligible } = classifyHotTrees(nowMs());
-              if (currentEligible.includes(entry.rootId)) {
-                const stored = compactCompressedBuffer(compressed);
+            }
+            step(nextIndex);
+            return;
+          }
+          let raw = serialized.raw;
+          const rawLength = raw.length;
+          deflateRaw(raw, { level: COMPRESS_LEVEL }, (error, compressed) => {
+            if (generation !== compressionGeneration) {
+              finish();
+              return;
+            }
+            if (histories.get(id) === entry && isHotCompressible(entry) && !treeIsPinned(entry.rootId)) {
+              if (error || !compressed || compressed.length > Math.floor(rawLength * COMPRESS_MAX_RATIO)) {
                 removeHotEntryAccounting(entry);
-                totalStoredBytes += stored.length - entry.storedBytes;
-                entry.compressedPayload = stored;
-                entry.storedBytes = stored.length;
-                entry.inputItems = null;
-                entry.outputItems = null;
-                compressedEntriesCount += 1;
+                entry.incompressible = true;
                 summary.processed += 1;
-                summary.compressed += 1;
+                summary.incompressible += 1;
+              } else {
+                const { eligibleRoots: currentEligible } = classifyHotTrees(nowMs());
+                if (currentEligible.includes(entry.rootId)) {
+                  const stored = compactCompressedBuffer(compressed);
+                  removeHotEntryAccounting(entry);
+                  totalStoredBytes += stored.length - entry.storedBytes;
+                  entry.compressedPayload = stored;
+                  entry.storedBytes = stored.length;
+                  entry.inputItems = null;
+                  entry.outputItems = null;
+                  compressedEntriesCount += 1;
+                  summary.processed += 1;
+                  summary.compressed += 1;
+                }
               }
             }
-          }
-          step(index);
+            step(nextIndex);
+          });
+          raw = null;
         });
-        raw = null;
         return;
       }
       finish();
@@ -883,10 +977,7 @@ export function rememberResponseHistoryNode({
   }
   clearResponsesToolOutputPartsCache(inputItems);
   clearResponsesToolOutputPartsCache(outputItems);
-  const historyValue = routeAffinity
-    ? [inputItems, outputItems, { routeAffinity, hasOpaque: hasOpaque === true }]
-    : [inputItems, outputItems];
-  const bytes = jsonByteLength(historyValue);
+  const { bytes, maxItemBytes } = measureHistoryEntryBytes(inputItems, outputItems, routeAffinity, hasOpaque);
   if (bytes > maxBytes) {
     if (!existing) rememberEvictedId(id);
     else if (!treeIsPinned(existing.rootId)) removeSubtree(id);
@@ -902,6 +993,7 @@ export function rememberResponseHistoryNode({
     routeAffinity: routeAffinity ? cloneJson(routeAffinity) : null,
     bytes,
     storedBytes: bytes,
+    maxItemBytes,
     compressedPayload: null,
     incompressible: false,
   };
@@ -999,8 +1091,10 @@ export function importResponseHistory(state) {
       compressedPayload: null,
       incompressible: false,
     };
-    owned.bytes = jsonByteLength(owned.routeAffinity ? [owned.inputItems, owned.outputItems, { routeAffinity: owned.routeAffinity, hasOpaque: owned.hasOpaque }] : [owned.inputItems, owned.outputItems]);
+    const measured = measureHistoryEntryBytes(owned.inputItems, owned.outputItems, owned.routeAffinity, owned.hasOpaque);
+    owned.bytes = measured.bytes;
     owned.storedBytes = owned.bytes;
+    owned.maxItemBytes = measured.maxItemBytes;
     bytes += owned.bytes;if (bytes > maxBytes) throw new Error('Response-history handoff exceeds this version\'s limit');
     restored.set(id, owned);
   }

@@ -250,7 +250,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           if (TERMINAL_ORIGINS.has(origin)) terminalOrigin = origin;
           if (outcome === "incomplete") incompleteReason = INCOMPLETE_REASONS.has(reason) ? reason : "other";
           if (STOP_REASON_VALUES.has(stopped)) stopReason = stopped;
-          if (outcome !== "completed") failed = true;
+          if (outcome !== "completed" && outcome !== "cancelled") failed = true;
         },
         fail() {
           failed = true;
@@ -314,7 +314,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             ...(stopReason ? { stop_reason: stopReason } : {}),
             ...(provider ? { provider } : {}),
             empty_stream_completion: emptyStreamCompletion,
-            failed: failed || aborted || (terminalOutcome !== null && terminalOutcome !== "completed"),
+            failed: failed || (terminalOutcome !== null && terminalOutcome !== "completed" && terminalOutcome !== "cancelled"),
             http_status: Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 ? statusCode : null,
             upstream_attempts: attempts,
             attempts: attemptTimings.map(attempt => ({ ...attempt })),
@@ -329,7 +329,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             },
           };
           recentRequests.push(record);
-          if (progress && (failed || aborted || statusCode >= 400 || elapsed(firstOutputAt) >= 60_000
+          if (progress && (failed || aborted || outcome === "cancelled" || statusCode >= 400 || elapsed(firstOutputAt) >= 60_000
             || progress.downstream_first_content >= 60_000)) {
             antigravityIncidents.push(record);
             if (antigravityIncidents.length > MAX_ANTIGRAVITY_INCIDENTS) antigravityIncidents.shift();
@@ -347,19 +347,21 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
             return;
           }
           observeHistogram(route.ttft, Math.max(0, firstOutputAt - upstreamStartedAt));
+          const cancelled = !failed && (aborted || outcome === "cancelled");
           if (outputTokens !== null && outputTokens >= 2) {
             const bufferedToolTail = upstreamFirstContentAt !== null && lastActivityAt !== null && firstOutputAt >= lastActivityAt;
             const milliseconds = bufferedToolTail ? lastActivityAt - upstreamFirstContentAt : finishedAt - firstOutputAt;
             if (!bufferedToolTail || milliseconds > 0) {
               observeHistogram(route.tpot, Math.max(0, (milliseconds * 1_000) / (outputTokens - 1)));
             }
-            if (!failed && !aborted && statusCode < 400 && Number.isSafeInteger(outputTokens) && milliseconds > 0) {
+            if (!failed && !cancelled && statusCode < 400 && Number.isSafeInteger(outputTokens) && milliseconds > 0) {
               route.outputRate.intervals += outputTokens - 1;
               route.outputRate.milliseconds += milliseconds;
               route.outputRate.samples += 1;
             }
           }
           if (failed) route.errors_with_output += 1;
+          else if (cancelled) route.neutral += 1;
           else route.success_with_output += 1;
         },
       };

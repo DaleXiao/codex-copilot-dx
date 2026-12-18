@@ -296,7 +296,7 @@ function createRequestLifecycle(req, res, pathname, requestId, options, { reques
     try { complete({ statusCode, aborted, modelError }); } catch {}
     try {
       streamPerformance?.finish({
-        failed: aborted || statusCode >= 400 || modelError, aborted, statusCode,
+        failed: (statusCode >= 400 && statusCode !== 499) || modelError, aborted, statusCode,
         rejectionReason: httpEvidence.reason || (httpEvidence.code === "ccdx_client_source_disabled" ? httpEvidence.code : undefined),
       });
     } catch {}

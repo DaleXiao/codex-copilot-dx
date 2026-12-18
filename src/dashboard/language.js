@@ -123,7 +123,7 @@
     codex_interactive_answers: ["INTERACTIVE ANSWERS", "交互式回答"],
     codex_visualize_enable: ["Automatically generate interactive controls", "自动生成交互控件"],
     codex_visualize_note: ["For Codex Desktop conversations that support Visualize.", "适用于支持 Visualize 的 Codex 桌面会话。"],
-    codex_visualize_on: ["On · Applies to subsequent requests", "已开启 · 对后续请求生效"],
+    codex_visualize_on: ["Applies to subsequent requests", "对后续请求生效"],
     codex_visualize_off: ["Off", "已关闭"],
     feature_continue: ["Continue setup", "继续配置"],
     prediction_open: ["Open Codex", "打开 Codex"],

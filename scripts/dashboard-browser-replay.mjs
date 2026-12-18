@@ -1221,7 +1221,19 @@ try {
           assert.equal(serviceControl.snapshot().bark.include_session_name, minutes !== 30);
         }
         await barkTitle.press("Enter");
-        await page.locator("#preferences-auto").uncheck();await settlePreferences();
+        await page.locator("#bark-settings").waitFor({ state: "hidden" });
+        const autoSave = page.locator("#preferences-auto");
+        assert.equal(await autoSave.isChecked(), true);
+        const savedAutoMode = page.waitForResponse(response => {
+          const request = response.request();
+          if (!response.url().endsWith("/_ccdx/ui/settings") || request.method() !== "POST") return false;
+          const body = request.postDataJSON();
+          return body?.action === "preferences" && body.values?.auto_save_settings === false;
+        });
+        await autoSave.click();
+        assert.equal((await savedAutoMode).ok(), true);
+        await settlePreferences();
+        assert.equal(await autoSave.isChecked(), false);
         assert.equal(serviceControl.snapshot().preferences.values.auto_save_settings, false);
         await page.locator("#terminal-color-theme").selectOption("pink");
         await page.locator("#setting-open_webui").setChecked(!previousPreferences.open_webui);

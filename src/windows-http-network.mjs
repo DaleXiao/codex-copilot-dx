@@ -1,8 +1,7 @@
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
-import { windowsPowerShellEnvironment } from "./windows-command.mjs";
+import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./windows-command.mjs";
 import { M365_API_HOST } from "./providers/m365-endpoint.mjs";
 
 function failure(code) {
@@ -19,7 +18,7 @@ export async function startWindowsHttpNetwork({ settings = {}, target = "predict
   }))) throw failure("proxy_target_invalid");
   if (geminiModelsUrl && (target !== "api" || !apiTargets.includes(geminiModelsUrl))) throw failure("proxy_target_invalid");
   const allowedHosts = target === "api" ? apiTargets.map(raw => new URL(raw).hostname) : target === "m365" ? [M365_API_HOST] : ["chatgpt.com", "ab.chatgpt.com"];
-  const command = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = windowsPowerShellExecutable(env);
   const source = fileURLToPath(new URL("./windows-prediction-network.cs", import.meta.url));
   const child = spawnImpl(command, ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference='Stop';Add-Type -Path $env:CCDX_PREDICTION_NETWORK_SOURCE -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll;[CCDXPredictionNetwork]::Run()"],

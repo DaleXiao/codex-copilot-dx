@@ -1,8 +1,7 @@
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { windowsPowerShellEnvironment } from "./native-prediction-windows.mjs";
+import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./native-prediction-windows.mjs";
 
 // Explicit Windows setup only. Private keys use stdin, never command arguments,
 // environment variables, compiler source, or the Windows certificate store.
@@ -10,7 +9,7 @@ export function windowsPredictionCertificate({ env = process.env, exec = execFil
   const ca = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const leaf = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const input = JSON.stringify({ ca: ca.privateKey.export({ format: "jwk" }), leaf: leaf.privateKey.export({ format: "jwk" }) });
-  const command = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = windowsPowerShellExecutable(env);
   const source = fileURLToPath(new URL("./windows-prediction-certificate.cs", import.meta.url));
   let certificates;
   try {

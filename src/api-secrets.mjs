@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { accessSettingsPath, accessError } from "./access-settings.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
-import { windowsPowerShellEnvironment } from "./windows-command.mjs";
+import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "./windows-command.mjs";
 import { privateHelperEnvironment } from "./private-helper-environment.mjs";
 
 const SERVICE = "codex-copilot-dx.manual-api";
@@ -28,7 +28,7 @@ export function createApiSecretStore({ platform = process.platform, env = proces
   const cache = new Map(), reads = new Map(), folder = path.join(path.dirname(accessSettingsPath({ ...options, env })), "api-secrets");
   const forget = id => { cache.delete(id);reads.delete(id); };
   const ref = id => { if (!/^[a-f0-9]{32}$/.test(id)) throw accessError("ccdx_api_key_invalid");return id; };
-  const powershell = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const powershell = windowsPowerShellExecutable(env);
   const ps = async (script, input) => run(powershell, ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference='Stop';" + script], input + "\n", windowsPowerShellEnvironment(env));
   return {

@@ -88,9 +88,59 @@ export function inspectWindowsCommand({ platform = process.platform,
   changed: results.some(item => item.changed), commands: results };
 }
 
+function windowsRoot(env = process.env) {
+  let systemRoot = "";
+  let windir = "";
+  for (const [key, value] of Object.entries(env || {})) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const lower = key.toLowerCase();
+    if (lower === "systemroot" && !systemRoot) systemRoot = trimmed;
+    else if (lower === "windir" && !windir) windir = trimmed;
+  }
+  return systemRoot || windir || "C:\\Windows";
+}
+
+export function windowsPowerShellExecutable(env = process.env) {
+  return path.win32.join(windowsRoot(env), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
 export function windowsPowerShellEnvironment(env = process.env) {
-  // PowerShell 7 can export a Core-only PSModulePath. Prefer the bundled
-  // Windows PowerShell modules for this child, retaining user module paths.
-  const modules = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules");
-  return { ...env, PSModulePath: [modules, env.PSModulePath].filter(Boolean).join(";") };
+  // PowerShell 7 can export a Core-only PSModulePath (often under PSMODULEPATH).
+  // Normalize casing on plain env objects so Windows PowerShell does not receive
+  // duplicate PSModulePath, SystemRoot, or WINDIR entries.
+  const root = windowsRoot(env);
+  const next = {};
+  const existingPaths = [];
+  let hasSystemRoot = false;
+  let hasWindir = false;
+  let resolvedWindir = "";
+  for (const [key, value] of Object.entries(env || {})) {
+    const lower = key.toLowerCase();
+    if (lower === "psmodulepath") {
+      if (typeof value === "string" && value.trim()) existingPaths.push(value);
+      continue;
+    }
+    if (lower === "systemroot") {
+      hasSystemRoot = true;
+      continue;
+    }
+    if (lower === "windir") {
+      hasWindir = true;
+      if (!resolvedWindir && typeof value === "string" && value.trim()) resolvedWindir = value.trim();
+      continue;
+    }
+    next[key] = value;
+  }
+  if (hasSystemRoot) next.SystemRoot = root;
+  if (hasWindir && resolvedWindir) next.WINDIR = resolvedWindir;
+  const modules = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  const existing = existingPaths.join(";");
+  const firstSegment = existing.split(";")[0];
+  const sameLeading = firstSegment
+    && path.win32.normalize(firstSegment).replace(/\\+$/, "").toLowerCase()
+      === path.win32.normalize(modules).replace(/\\+$/, "").toLowerCase();
+  next.PSModulePath = !existing ? modules : sameLeading ? existing : `${modules};${existing}`;
+  return next;
 }

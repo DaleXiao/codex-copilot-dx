@@ -75,3 +75,26 @@ test("the official Windows 2.35.2 builds and metadata-only discovery work offlin
     assert.equal((await inspectWindowsAntigravity({ exec, app, readBundles })).status, "stopped");
   }
 });
+
+test("Windows Antigravity inspection uses consistent non-C SYSTEMROOT for executable and PSModulePath", async () => {
+  const env = Object.freeze({
+    SYSTEMROOT: "D:\\Windows",
+    PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom",
+  });
+  let call;
+  const result = await inspectWindowsAntigravity({
+    env,
+    readBundles: () => assert.fail("inventory must not fetch metadata"),
+    exec: async (command, args, options) => {
+      call = { command, args, options };
+      return { stdout: JSON.stringify([{ app, version: "2.35.2.0" }]) };
+    },
+  });
+  assert.equal(result.version, "2.35.2.0");
+  assert.equal(call.command, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(call.options.env.PSModulePath, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules;" + env.PSMODULEPATH);
+  assert.deepEqual(Object.keys(call.options.env).filter(key => key.toLowerCase() === "psmodulepath"), ["PSModulePath"]);
+  assert.deepEqual(Object.keys(call.options.env).filter(key => key.toLowerCase() === "systemroot"), ["SystemRoot"]);
+  assert.equal(call.options.env.SystemRoot, "D:\\Windows");
+  assert.equal(env.PSMODULEPATH, "C:\\Program Files\\PowerShell\\7\\Modules;C:\\custom");
+});

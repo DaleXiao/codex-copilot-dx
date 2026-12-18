@@ -6,5 +6,6 @@
 - Reduce false positives in local privacy masking and restore escaped placeholders in streaming tool arguments.
 - Speed up local privacy checks on Apple Silicon. macOS uses the built-in Vision OCR engine, and Windows continues to offer optional PP-OCR.
 - See current-month GitHub Copilot AI Credits and available quota in Model sources.
+- Fix Windows PowerShell startup for Prediction, Antigravity, and credential checks when the environment comes from PowerShell 7 or Windows is installed on another drive.
 
 Unverified: live Windows desktop behavior, model sources other than GitHub Copilot, and live Antigravity continuation under storage pressure.

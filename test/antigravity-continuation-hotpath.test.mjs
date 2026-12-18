@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { accessSettingsPath } from "../src/access-settings.mjs";
 import { parseAntigravityJSON, antigravityToChat } from "../src/antigravity-chat-bridge.mjs";
 import {
@@ -343,6 +344,158 @@ test("continuation store active-scope pressure trims oldest tool turns while kee
       const kept = store.view(scope, owner, db => db.get("tools", `k_${i}`));
       assert.equal(kept?.value.value?.length, 2_500, `expected recent turn k_${i} to keep reasoning_opaque`);
     }
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("large continuation journals reclaim in committed batches without blocking other requests", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-large-trim-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", stale = "stale", working = "working", recent = "recent";
+  const day = 86_400_000;
+  let time = 10 * day, store = createAntigravityContinuationStore(config, { now: () => time });
+  let fixture;
+  const proof = { fingerprint: "kept", issued: [{ id: "receipt" }], value: "x".repeat(4096) };
+  try {
+    for (const scope of [stale, working, recent]) {
+      store.change(scope, owner, db => db.put("tools", "proof", "verified", proof));
+    }
+    store.change(working, owner, db => db.put("batch", "pending", "pending", {}));
+    const scope = store.fingerprint("scope", stale);
+    const freshScope = store.fingerprint("scope", recent);
+    const folder = path.dirname(accessSettingsPath(config));
+    const key = fs.readFileSync(path.join(folder, "antigravity-continuation.key"), "utf8");
+    store.close();
+    fixture = new DatabaseSync(path.join(folder, "antigravity-continuation.sqlite"));
+    fixture.exec("BEGIN");
+    const insert = fixture.prepare("INSERT INTO records VALUES (?,?,?,?,?)");
+    for (let i = 0; i < 32_000; i++) insert.run(scope, "attempt", String(i), "complete", "fixture");
+    for (let i = 0; i < 2400; i++) {
+      const id = "tool-" + i;
+      const binding = JSON.stringify(["antigravity-continuation", scope, "tools", id, "verified"]);
+      insert.run(scope, "tools", id, "verified", sealContextCompaction(JSON.stringify(proof), { key, scope: binding }));
+    }
+    fixture.prepare("UPDATE scopes SET accessed = ? WHERE id = ?").run(time + 2 * day, freshScope);
+    fixture.exec("COMMIT");
+    const bytes = () => fixture.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes;
+    const original = bytes(), maxBytes = Math.ceil(original / 0.81);
+    const target = Math.floor(maxBytes * 0.65);
+    time += 2 * day;
+    store = createAntigravityContinuationStore(config, { now: () => time, maxBytes });
+    const started = performance.now();
+    store.change("current", owner, db => db.put("attempt", "live", "complete", {}));
+    assert.ok(performance.now() - started < 2000, "first write must return without reclaiming the journal");
+    assert.ok(bytes() >= original, "the request transaction does not trim historical proofs");
+
+    await delay(55);
+    assert.ok(bytes() > target, "maintenance cannot complete the entire cleanup in one event-loop turn");
+    const deadline = performance.now() + 5000;
+    while (bytes() > target && performance.now() < deadline) await delay(25);
+    assert.ok(bytes() <= target, "maintenance eventually reaches the target");
+    const stored = s => store.view(s, owner, db => db.get("tools", "proof").value);
+    assert.deepEqual(stored(stale), { ...proof, value: null });
+    assert.deepEqual(stored(working), proof);
+    assert.deepEqual(stored(recent), proof);
+    assert.equal(store.view("current", owner, db => db.get("attempt", "live").state), "complete");
+  } finally {
+    store.close();
+    fixture?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("enforceCapacity reclaims past a single 64-row batch across scopes sharing the same accessed timestamp", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-multibatch-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let time = 10 * day;
+  let store = createAntigravityContinuationStore(config, { now: () => time });
+  const proof = { fingerprint: "kept", issued: [{ id: "r" }], value: "v".repeat(1600) };
+  try {
+    // Seed 90 trimmable rows across 3 scopes sharing the exact same accessed timestamp.
+    for (let s = 0; s < 3; s++) {
+      store.change(`tied-${s}`, owner, db => {
+        for (let i = 0; i < 30; i++) db.put("tools", `t-${i}`, "verified", proof);
+      });
+    }
+    const folder = path.dirname(accessSettingsPath(config));
+    const file = path.join(folder, "antigravity-continuation.sqlite");
+    store.close();
+    const check = new DatabaseSync(file, { readOnly: true });
+    const seededBytes = check.prepare("SELECT bytes FROM storage WHERE id=1").get().bytes;
+    check.close();
+    // Choose maxBytes small enough that reclaiming 64 rows is NOT sufficient, requiring >= 2 batches.
+    // 90 proofs * ~2.5 KB ~= 225 KB; trimming 64 frees ~140 KB; adding a 160 KB write needs >64 trimmed.
+    time += 2 * day;
+    store = createAntigravityContinuationStore(config, { now: () => time, maxBytes: seededBytes + 10_000 });
+    store.change("burst", owner, db => {
+      db.put("tools", "big", "verified", { fingerprint: "burst", issued: [{ id: "b" }], value: "B".repeat(150_000) });
+    });
+    // All 3 tied scopes had rows trimmed in order (including the 3rd scope past row 64) without throwing 503.
+    assert.equal(store.view("tied-0", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("tied-1", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("tied-2", owner, db => db.get("tools", "t-0").value.value), null);
+    assert.equal(store.view("burst", owner, db => db.get("tools", "big").value.value.length), 150_000);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("proactive reclaim runs again within 24h after succeeding and backs off when exhausted", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-repeat-reclaim-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", hour = 3_600_000, day = 24 * hour;
+  let time = 10 * day;
+  // Each proof is ~16.5 KB sealed; maxBytes = 250 KB -> 80% trigger = 200 KB, 65% target = 162.5 KB.
+  const store = createAntigravityContinuationStore(config, { now: () => time, maxBytes: 250_000 });
+  const proof = { fingerprint: "kept", issued: [{ id: "r" }], value: "p".repeat(12_000) };
+  try {
+    // Seed old-a (oldest) and old-b (slightly newer) totaling ~165 KB (< 200 KB trigger).
+    store.change("old-a", owner, db => {
+      for (let i = 0; i < 5; i++) db.put("tools", `a-${i}`, "verified", proof);
+    });
+    time += 2 * hour;
+    store.change("old-b", owner, db => {
+      for (let i = 0; i < 5; i++) db.put("tools", `b-${i}`, "verified", proof);
+    });
+    // Advance past 24h grace and cross 80% (~215 KB) -> first proactive pass trims old-a to reach <= 65% while keeping old-b intact.
+    time += 2 * day;
+    store.change("active-1", owner, db => {
+      for (let i = 0; i < 3; i++) db.put("tools", `t1-${i}`, "verified", proof);
+    });
+    const deadline1 = performance.now() + 3000;
+    while (store.view("old-a", owner, db => db.get("tools", "a-0").value.value) !== null && performance.now() < deadline1) {
+      await delay(20);
+    }
+    assert.equal(store.view("old-a", owner, db => db.get("tools", "a-0").value.value), null);
+    // Allow vacuum step to settle so reclaimTimer finishes cleanly.
+    await delay(120);
+    assert.equal(store.view("old-b", owner, db => db.get("tools", "b-4").value.value.length), 12_000);
+
+    // Only 2 hours later (well within 24h of the first pass!), push over 80% again on the SAME store instance.
+    time += 2 * hour;
+    store.change("active-2", owner, db => {
+      for (let i = 0; i < 4; i++) db.put("tools", `t2-${i}`, "verified", proof);
+    });
+    const deadline2 = performance.now() + 3000;
+    while (store.view("old-b", owner, db => db.get("tools", "b-0").value.value) !== null && performance.now() < deadline2) {
+      await delay(20);
+    }
+    assert.equal(store.view("old-b", owner, db => db.get("tools", "b-0").value.value), null,
+      "proactive reclaim must trigger again within 24h on the same store instance after a successful pass");
+
+    // When only recent scopes remain above 80%, proactive reclaim exhausts cleanly, preserves them, and backs off.
+    await delay(120);
+    time += 2 * hour;
+    store.change("recent-only", owner, db => {
+      for (let i = 0; i < 6; i++) db.put("tools", `r-${i}`, "verified", proof);
+    });
+    await delay(120);
+    assert.equal(store.view("recent-only", owner, db => db.get("tools", "r-0").value.value.length), 12_000,
+      "recent scopes inside the 24h grace window must stay untouched when exhausted");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

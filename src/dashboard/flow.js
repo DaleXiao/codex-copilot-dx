@@ -149,9 +149,11 @@
     project("models", expanded ? models : models.slice(0, 12));
     draw();
   }
-  function rounded(x0, y0, x1, y1) {
+  function rounded(x0, y0, x1, y1, left) {
     if (Math.abs(y1 - y0) < 2) return `M${x0} ${y0}H${x1}`;
-    const middle = (x0 + x1) / 2, radius = Math.min(14, (x1 - x0) / 4, Math.abs(y1 - y0) / 2), sign = Math.sign(y1 - y0);
+    const radius = Math.min(14, (x1 - x0) / 4, Math.abs(y1 - y0) / 2), sign = Math.sign(y1 - y0);
+    // Keep the hub-side tangent fixed even if the two branches use different radii.
+    const middle = (x0 + x1) / 2 + (left ? -radius : radius);
     return `M${x0} ${y0}H${middle - radius}Q${middle} ${y0} ${middle} ${y0 + sign * radius}V${y1 - sign * radius}Q${middle} ${y1} ${middle + radius} ${y1}H${x1}`;
   }
   function draw() {
@@ -166,7 +168,7 @@
         const x0 = (left ? box.right : hub.right) - rect.left + inset, y0 = (left ? button.top + button.height / 2 : hub.top + hub.height / 2) - rect.top;
         const x1 = (left ? hub.left : box.left) - rect.left - inset, y1 = (left ? hub.top + hub.height / 2 : button.top + button.height / 2) - rect.top;
         if (x1 <= x0) continue;
-        edges.push({ id, type, node, d: rounded(x0, y0, x1, y1), x: left ? x0 : x1, y: left ? y0 : y1, left });
+        edges.push({ id, type, node, d: rounded(x0, y0, x1, y1, left), left });
       }
       positions = { width: rect.width, height: rect.height, edges };
     }

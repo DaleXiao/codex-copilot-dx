@@ -13,6 +13,7 @@ import { createResponsesImagePressureController } from "../src/responses-image-p
 import { RUNTIME_DEFAULTS } from "../src/runtime-config.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
 import { invokeAdapterRequest, invokeAdapter } from "../test-support/adapter.mjs";
+import { createAdapterHandler } from "../src/adapter.mjs";
 
 function responsesSse(...events) {
   return new Response(events.map((event) => (
@@ -22,6 +23,27 @@ function responsesSse(...events) {
     headers: { "Content-Type": "text/event-stream", "X-Request-Id": "upstream-stream-request" },
   });
 }
+
+test("the WebUI request snapshot retains the actual Copilot MAI model on completion", async () => {
+  const model = "mai-code-2-flash";
+  const handler = createAdapterHandler({
+    privacy: { wrap: callback => callback, restoreResponse: (_response, value) => value, close() {} },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => Response.json({ id: "resp_mai_display", model, status: "completed", output: [] }),
+  });
+  const invoke = async (method, url, body) => {
+    const request = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []);
+    Object.assign(request, { method, url, headers: { host: "127.0.0.1:2026", "content-type": "application/json" },
+      socket: { remoteAddress: "127.0.0.1" } });
+    return invokeAdapterRequest({}, request, handler);
+  };
+  try {
+    assert.equal((await invoke("POST", "/v1/responses", { model, input: "Synthetic request" })).status, 200);
+    const result = await invoke("GET", "/_ccdx/status");
+    const recent = JSON.parse(result.text).stream_performance.recent_requests;
+    assert.ok(recent.some(request => request.model === model && request.outcome === "completed"), JSON.stringify(recent));
+  } finally { handler.cleanup?.(); }
+});
 
 test("Responses adds Visualize guidance only to eligible Codex Desktop developer messages", async () => {
   const skill = { type: "input_text", text: "### Available skills\n- visualize: Create interactive visuals. (file: /skills/visualize/SKILL.md)" };

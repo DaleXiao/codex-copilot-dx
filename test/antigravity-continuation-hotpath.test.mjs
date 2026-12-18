@@ -627,3 +627,91 @@ test("capacity reclamation never strips reasoning_opaque from unsettled attempts
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("held WAL reader does not block foreground writes or background maintenance and preserves protected proofs", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-wal-reader-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let clock = 100 * day;
+  const store = createAntigravityContinuationStore(config, { now: () => clock, maxBytes: 240_000 });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const opaque = "R".repeat(12_000);
+  const staleProof = { fingerprint: "kept", issued: [{ id: "old" }], value: "s".repeat(6_000) };
+  let reader;
+  try {
+    // Scope A: protected unsettled tool_wait proof.
+    const contentsA = [{ role: "user", parts: [{ text: "run protected tool" }] }];
+    const turn1 = cont.prepare("protected", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat1 = antigravityToChat(turn1.request, { model: "gemini-4-neon", verifyTools: turn1.verifyTools });
+    turn1.begin(chat1.chat);
+    turn1.finish([{ id: "call_wal", name: "read_file", args: { path: "/tmp/wal.txt" } }], { value: opaque, ids: ["call_wal"], model: "gemini-4-neon" });
+    turn1.end();
+
+    // Keep total below the 80% trigger (192 KB) while seeding "expired" (t=100d) and "stale" (t=105d)
+    // so the timed foreground write at t=192d BOTH prunes "expired" (triggering foreground maintainStorage)
+    // AND crosses 80% (triggering background scheduleOpaqueReclaim -> maintainStorage({ truncateWal: true })).
+    store.change("expired", owner, db => {
+      for (let i = 0; i < 2; i++) db.put("tools", `exp-${i}`, "verified", staleProof);
+    });
+    clock += 5 * day;
+    store.change("stale", owner, db => {
+      for (let i = 0; i < 18; i++) db.put("tools", `st-${i}`, "verified", staleProof);
+    });
+
+    // Pin the WAL with a second SQLite connection holding a read transaction.
+    const file = path.join(path.dirname(accessSettingsPath(config)), "antigravity-continuation.sqlite");
+    reader = new DatabaseSync(file);
+    reader.exec("BEGIN; SELECT count(*) FROM records;");
+
+    // Advance to t=192d so "expired" (92d > 91d) is pruned in this exact store.change(), triggering maintainStorage(),
+    // AND storage > 80% triggers background scheduleOpaqueReclaim -> maintainStorage({ truncateWal: true }).
+    clock += 87 * day;
+    const writeStart = performance.now();
+    store.change("foreground", owner, db => {
+      for (let i = 0; i < 6; i++) db.put("tools", `fg-${i}`, "verified", staleProof);
+    });
+    const writeElapsed = performance.now() - writeStart;
+    assert.equal(store.view("expired", owner, db => db.get("tools", "exp-0")), undefined,
+      "expired scope must have been pruned during the timed foreground write so maintainStorage() definitely ran");
+    assert.ok(writeElapsed < 350, `foreground write must not block on held WAL reader (took ${writeElapsed.toFixed(1)} ms)`);
+
+    // Background reclaim + vacuum maintenance must also complete without hitting the 500 ms busy_timeout.
+    let maxTickGap = 0;
+    let lastTick = performance.now();
+    const probe = setInterval(() => {
+      const nowTick = performance.now();
+      maxTickGap = Math.max(maxTickGap, nowTick - lastTick);
+      lastTick = nowTick;
+    }, 20);
+    try {
+      const deadline = performance.now() + 3000;
+      while (store.view("stale", owner, db => db.get("tools", "st-0")?.value?.value) !== null && performance.now() < deadline) {
+        await delay(20);
+      }
+      await delay(140);
+    } finally {
+      clearInterval(probe);
+    }
+    assert.equal(store.view("stale", owner, db => db.get("tools", "st-0")?.value?.value), null);
+    assert.ok(maxTickGap < 350, `background WAL maintenance must not stall event loop on held reader (max gap ${maxTickGap.toFixed(1)} ms)`);
+
+    reader.exec("COMMIT;");
+    reader.close();
+    reader = undefined;
+
+    // Verify protected continuation proof is intact and still reattaches exact reasoning_opaque.
+    contentsA.push(
+      { role: "model", parts: [{ functionCall: { id: "call_wal", name: "read_file", args: { path: "/tmp/wal.txt" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_wal", name: "read_file", response: { content: "ok" } } }] },
+    );
+    const turn2 = cont.prepare("protected", owner, { contents: contentsA }, [], false, undefined, { model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon" });
+    const chat2 = antigravityToChat(turn2.request, { model: "gemini-4-neon", verifyTools: turn2.verifyTools });
+    const withReasoning = turn2.attachReasoning(chat2.chat);
+    assert.equal(withReasoning.messages.find(m => m.role === "assistant")?.reasoning_opaque, opaque);
+  } finally {
+    try { reader?.exec("ROLLBACK;"); } catch {}
+    reader?.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

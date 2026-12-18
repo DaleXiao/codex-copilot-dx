@@ -35,6 +35,7 @@ const OPAQUE_TRIM_DELAY_MS = 50;
 const OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS = HOUR;
 const VACUUM_STEP_PAGES = 4096;
 const VACUUM_IDLE_THRESHOLD_PAGES = 256;
+const BUSY_TIMEOUT_MS = 500;
 
 export function continuationError(reason, message, status = 409) {
   return Object.assign(httpError(message, status), { code: "ccdx_antigravity_continuation_" + reason });
@@ -92,7 +93,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const handle = new DatabaseSync(file);
     try {
       if (process.platform !== "win32") fs.chmodSync(file, 0o600);
-      handle.exec("PRAGMA busy_timeout = 500");
+      handle.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
       if (handle.prepare("SELECT COUNT(*) AS count FROM sqlite_master").get().count === 0) {
         handle.exec("PRAGMA auto_vacuum = INCREMENTAL");
       }
@@ -219,15 +220,15 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         LIMIT ?`);
       opaqueCandidatesSelfStmt = handle.prepare(`SELECT rowid, scope, id
         FROM records
-        WHERE kind = 'tools' AND state = 'verified' AND scope = ?1
-          AND rowid > ?2
-          AND length(body) > ?3
+        WHERE kind = 'tools' AND state = 'verified' AND scope = ?
+          AND rowid > ?
+          AND length(body) > ?
           AND scope NOT IN (${ACTIVE_SCOPES_SQL})
           AND rowid < (SELECT rowid FROM records
-            WHERE kind = 'tools' AND state = 'verified' AND scope = ?1
-            ORDER BY rowid DESC LIMIT 1 OFFSET ?4)
+            WHERE kind = 'tools' AND state = 'verified' AND scope = ?
+            ORDER BY rowid DESC LIMIT 1 OFFSET ?)
         ORDER BY rowid ASC
-        LIMIT ?5`);
+        LIMIT ?`);
       freelistCountStmt = handle.prepare("PRAGMA freelist_count");
       walCheckpointPassiveStmt = handle.prepare("PRAGMA wal_checkpoint(PASSIVE)");
       dataVersionStmt = handle.prepare("PRAGMA data_version");
@@ -316,13 +317,15 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     try { return Number(freelistCountStmt.get()?.freelist_count ?? 0); }
     catch { return 0; }
   }
-  function maintainStorage() {
+  function maintainStorage({ truncateWal = false } = {}) {
     try {
       const freelist = freelistPages();
       if (freelist > 0) db.exec(`PRAGMA incremental_vacuum(${Math.min(freelist, VACUUM_STEP_PAGES)});`);
       const passive = walCheckpointPassiveStmt?.get();
-      if (passive && passive.busy === 0 && passive.log > 0 && passive.checkpointed === passive.log) {
-        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      if (truncateWal && passive && passive.busy === 0 && passive.log > 0 && passive.checkpointed === passive.log) {
+        db.exec("PRAGMA busy_timeout = 0;");
+        try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); }
+        finally { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`); }
       }
     } catch { /* Best-effort post-commit reclamation; data is already durable. */ }
     shrinkMemory();
@@ -427,7 +430,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           vacuuming = true;
         }
         const before = freelistPages();
-        maintainStorage();
+        maintainStorage({ truncateWal: true });
         const after = freelistPages();
         if (after >= VACUUM_IDLE_THRESHOLD_PAGES && after < before) schedule();
       } catch { /* Continue serving requests if best-effort maintenance fails. */ }
@@ -470,6 +473,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
             scope,
             selfAfterRowid,
             OPAQUE_TRIM_MIN_BODY_BYTES,
+            scope,
             OPAQUE_TRIM_ACTIVE_KEEP_RECENT - 1,
             batchLimit,
           );

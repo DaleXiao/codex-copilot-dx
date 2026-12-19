@@ -1,5 +1,5 @@
 import { isImageModel } from "./image-models.mjs";
-import { deploymentModelId, resolveModelCapabilities } from "./model-capabilities.mjs";
+import { copilotClaudeReasoningEfforts, deploymentModelId, resolveModelCapabilities } from "./model-capabilities.mjs";
 import { claudeModelEntries } from "./claude-models.mjs";
 import { claudeDeploymentId, claudeRouteAliases } from "./clients/claude-models.mjs";
 import { modelDisplayName } from "./model-display.mjs";
@@ -10,12 +10,14 @@ const endpoints = { codex: ["/responses", "/v1/responses"], claude_app: ["/v1/me
 const chatEndpoints = ["/chat/completions", "/v1/chat/completions"];
 function copilotClaudeCapability(model, protocol) {
   const { limits, supports } = model.capabilities || {};
+  const efforts = protocol === "responses" ? copilotClaudeReasoningEfforts(model) : [];
   return resolveModelCapabilities({
     context_window: model.context_window,
     max_input_tokens: model.max_input_tokens,
     max_output_tokens: model.max_output_tokens,
     max_tool_definitions: model.max_tool_definitions,
-    capabilities: { limits, reasoning: false, web_search: false,
+    ...(efforts.length ? { reasoning_efforts: efforts } : {}),
+    capabilities: { limits, reasoning: efforts.length > 0, web_search: false,
       supports: { vision: supports?.vision, tools: supports?.tools ?? supports?.tool_calls, parallel_tool_calls: supports?.parallel_tool_calls,
         streaming: supports?.streaming, mid_conversation_system: false } },
   }, { builtin: true, protocol });

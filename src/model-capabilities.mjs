@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 const MODEL_PROTOCOLS = Object.freeze(["messages", "responses", "chat", "gemini"]);
 const REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]);
+const CLAUDE_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 const limits = ["context_window", "max_input_tokens", "max_output_tokens", "reasoning_budget_min", "reasoning_budget_max", "max_tool_definitions"];
 const MODEL_PARAMETERS = Object.freeze(["max_tokens", "max_output_tokens", "max_completion_tokens", "temperature", "top_p", "tools", "tool_choice", "parallel_tool_calls", "thinking", "output_config", "reasoning", "reasoning_effort", "response_format", "text", "stop", "stop_sequences", "stream", "stream_options"]);
 const flags = ["reasoning", "reasoning_required", "reasoning_adaptive", "tools", "parallel_tools", "streaming", "structured_output", "mid_conversation_system"];
@@ -108,16 +109,23 @@ export function resolveModelCapabilities(model, { revision, checkedAt = null, bu
     ...(metadata?.state ? { catalog_state: metadata.state } : {}) };
 }
 
+export function copilotClaudeReasoningEfforts(model) {
+  const { reasoning, supports } = model?.capabilities || {};
+  const levels = supports?.reasoning_effort;
+  return reasoning === false || supports?.reasoning === false || !Array.isArray(levels)
+    ? [] : CLAUDE_EFFORTS.filter(level => levels.includes(level));
+}
+
 export function claudeEffortsExpressible(values = {}) {
   const levels = values.reasoning === false ? [] : values.reasoning_efforts || [];
-  const native = ["low", "medium", "high", "xhigh", "max"];
+  const native = CLAUDE_EFFORTS;
   const base = Math.min(2, Math.max(...levels.map(value => native.indexOf(value))));
   return levels.length > 0 && levels.every(value => native.includes(value)) && native.slice(0, base + 1).every(value => levels.includes(value));
 }
 
 export function claudeEffortPrefix(values = {}) {
   const levels = values.reasoning === false ? [] : values.reasoning_efforts || [];
-  const native = ["low", "medium", "high", "xhigh", "max"];
+  const native = CLAUDE_EFFORTS;
   if (!Array.isArray(levels) || !levels.length || new Set(levels).size !== levels.length || levels.some(value => !native.includes(value))) return [];
   const missing = native.findIndex(value => !levels.includes(value));
   const prefix = native.slice(0, missing < 0 ? native.length : missing);

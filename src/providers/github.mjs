@@ -6,6 +6,7 @@ import { responsesBodyHasInputAudio, responsesBodyUsesCustomTools } from "../res
 import { createRoutePlan } from "../route-plan.mjs";
 import { accessError } from "../access-settings.mjs";
 import { copilotMessages } from "../copilot-messages.mjs";
+import { copilotClaudeReasoningEfforts } from "../model-capabilities.mjs";
 
 const RESPONSES_ONLY_FALLBACK = new Set([
   "gpt-6.3-astra",
@@ -51,8 +52,9 @@ export function createGithubProvider({ client = defaultCopilotClient, profileId 
         const catalog = registry?.models, models = Array.isArray(catalog) ? catalog : catalog?.data;
         const model = models?.find(entry => entry.id === body.model);
         const protocol = copilotClaudeProtocol(body.model, model?.supported_endpoints ?? client.getCachedModelEndpoints?.(body.model));
-        if (protocol === "responses" && typeof client.responses === "function" ||
-          protocol === "chat" && typeof client.chatCompletions === "function") return copilotMessages(client, body, options, protocol);
+        if (protocol === "responses" && typeof client.responses === "function")
+          return copilotMessages(client, body, { ...options, reasoningEfforts: copilotClaudeReasoningEfforts(model) }, protocol);
+        if (protocol === "chat" && typeof client.chatCompletions === "function") return copilotMessages(client, body, options, protocol);
         throw accessError("ccdx_api_model_unavailable", 503);
       },
     } : {}) },

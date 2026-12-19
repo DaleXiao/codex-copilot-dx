@@ -15,6 +15,7 @@ import { parse } from "smol-toml";
 import { createProfileModelRuntime } from "../src/profile-model-runtime.mjs";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
+import { claudeClientPaths } from "../src/claude-client-config.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
 test("Claude App can opt in to Copilot Chat models and continue a streamed tool call", async t => {
@@ -90,9 +91,11 @@ test("Claude App can opt in to Copilot Chat models and continue a streamed tool 
 });
 
 test("Claude App uses native Copilot Responses for MAI, replays a parallel image result, and refuses broken batches", t => verifyClaudeMaiResponses(t, "mai-code-2-flash"));
-test("Claude App lists avocet and continues its parallel tool calls through Copilot Responses", t => verifyClaudeMaiResponses(t, "avocet"));
+const maiEfforts = ["low", "medium", "high", "xhigh", "max"];
+test("Claude App lists avocet reasoning levels and continues its parallel tool calls", t => verifyClaudeMaiResponses(t, "avocet", maiEfforts));
+test("Claude App uses the advertised MAI Code 2.1 Early Access reasoning levels", t => verifyClaudeMaiResponses(t, "mai-code-2.1", maiEfforts));
 
-async function verifyClaudeMaiResponses(t, id) {
+async function verifyClaudeMaiResponses(t, id, efforts = []) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-mai-claude-")), env = { CCDX_M365: "0" };
   const calls = [], frame = value => "data: " + JSON.stringify(value) + "\n\n";
   const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } };
@@ -101,8 +104,10 @@ async function verifyClaudeMaiResponses(t, id) {
   const second = { type: "function_call", id: "fc_b", call_id: "call_b", name: "lookup", arguments: '{"key":"b"}' };
   const modelReply = { type: "message", id: "out", role: "assistant", content: [{ type: "output_text", text: "done" }] };
   let terminal = "completed", completed = true;
-  const runtime = createProviderRuntime({ home, env, githubRegistry: { models: { data: [
-    { id, supported_endpoints: ["/responses", "ws:/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true } } },
+  const nativeProfile = "claude-opus-4-7";
+  const runtime = createProviderRuntime({ home, env, inspectAppContract: async () => ({ status: "verified", app_version: "19.39161.4",
+    fields: {}, profiles: [{ model: nativeProfile, efforts: maiEfforts }], fingerprint: "fixture" }), githubRegistry: { models: { data: [
+    { id, supported_endpoints: ["/responses", "ws:/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true, reasoning_effort: efforts } } },
     { id: "gpt-responses", supported_endpoints: ["/responses"] },
   ] } }, githubClient: {
     chatCompletions: () => assert.fail("MAI must not fall back to Chat Completions"),
@@ -126,7 +131,7 @@ async function verifyClaudeMaiResponses(t, id) {
       if (completed) frames.push({ type: "response." + terminal, response: final });
       return new Response(frames.map(frame).join(""), { headers: { "content-type": "text/event-stream" } });
     },
-  }, inspectDesktop: async () => false, configureClaude: () => ({ app: "configured" }), restoreClaude: () => ({ preserved: 0 }) });
+  }, inspectDesktop: async () => false });
   const handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
   const server = http.createServer(handler);
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -136,16 +141,25 @@ async function verifyClaudeMaiResponses(t, id) {
   const app = grant.clients.find(client => client.id === "claude_app");
   await runtime.manageConnections({ operation: "client", id: "claude_app", source: "github", enabled: true, allowed: app.allowed,
     deployments: [{ source: "github", model: id }] });
+  await runtime.prepareApplication("claude_app");
   const credentials = readClientGatewayKeys({ home, env });
   const headers = { "x-api-key": credentials.claude_app, "Content-Type": "application/json" };
   const catalog = await (await fetch(base + "/v1/models", { headers })).json();
   assert.equal(catalog.data.length, 1);
+  assert.equal(catalog.data[0].behaves_as, efforts.length ? nativeProfile : undefined);
+  assert.equal(catalog.data[0].max_effort_level, efforts.at(-1));
+  const profile = JSON.parse(fs.readFileSync(claudeClientPaths({ home, env }).profile, "utf8"));
+  const [desktop] = JSON.parse(profile.inferenceModels);
+  assert.equal(desktop.behavesAs, catalog.data[0].behaves_as);
+  assert.equal(desktop.maxEffort, catalog.data[0].max_effort_level);
   const health = await fetch(base + "/v1/messages", { method: "POST", headers, body: JSON.stringify({
     model: catalog.data[0].id, max_tokens: 1, messages: [{ role: "user", content: "." }],
   }) });
   assert.equal(health.status, 200);
   assert.equal((await health.json()).stop_reason, "end_turn");
-  assert.equal(calls.shift().max_output_tokens, 16);
+  const healthRequest = calls.shift();
+  assert.equal(healthRequest.max_output_tokens, 16);
+  assert.equal(healthRequest.reasoning, undefined);
   const post = (body, suffix = "") => fetch(base + "/v1/messages" + suffix, { method: "POST", headers,
     body: JSON.stringify({ model: catalog.data[0].id, max_tokens: 40, stream: true,
       tools: [{ name: "lookup", input_schema: { type: "object" } }], ...body }),
@@ -161,8 +175,13 @@ async function verifyClaudeMaiResponses(t, id) {
   assert.equal(calls[0].max_output_tokens, 40);
   assert.equal(calls[0].store, false);
   assert.equal(calls[0].parallel_tool_calls, true);
-  assert.equal(calls[0].reasoning, undefined, "The desktop's adaptive default does not request unsupported reasoning state");
+  assert.deepEqual(calls[0].reasoning, efforts.length ? { effort: "high" } : undefined);
   assert.deepEqual(calls[0].input[0].content[1], nativeImage);
+  if (efforts.length) {
+    const invalid = await post({ messages: [user], output_config: { effort: "minimal" } });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error.code, "ccdx_api_effort_unavailable");
+  }
   const assistant = { role: "assistant", content: [first, second].map((call, index) => ({ type: "tool_use", id: call.call_id,
     name: call.name, input: { key: index ? "b" : "a" } })) };
   const resultB = { type: "tool_result", tool_use_id: "call_b", content: [image] };
@@ -177,6 +196,7 @@ async function verifyClaudeMaiResponses(t, id) {
   const reply = await post({ ...followup, stream: false }).then(response => response.json());
   assert.deepEqual(reply.content, [{ type: "text", text: "done" }]);
   assert.deepEqual(reply.usage, { input_tokens: 34, output_tokens: 7, cache_read_input_tokens: 6 });
+  assert.equal(calls[1].reasoning, undefined, "An omitted effort keeps the upstream default");
   assert.deepEqual(calls[1].input.slice(-4), [
     { type: "function_call", call_id: "call_a", name: "lookup", arguments: '{"key":"a"}' },
     { type: "function_call", call_id: "call_b", name: "lookup", arguments: '{"key":"b"}' },

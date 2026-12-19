@@ -45,7 +45,7 @@ export function modelIsResponsesOnly(model) {
 }
 
 // These MAI models have been verified to replay tools without server-side state.
-const CLAUDE_MAI_RESPONSES_MODELS = new Set(["mai-code-1.1-flash", "mai-code-2", "mai-code-2-flash", "avocet"]);
+const CLAUDE_MAI_RESPONSES_MODELS = new Set(["mai-code-1.1-flash", "mai-code-2", "mai-code-2-flash", "avocet", "mai-code-2.1"]);
 export function copilotClaudeProtocol(id, endpoints) {
   if (!Array.isArray(endpoints)) return null;
   const model = { supported_endpoints: endpoints };

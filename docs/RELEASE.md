@@ -1,5 +1,5 @@
-# CCDX 1.7.7
+# CCDX 1.7.8
 
-- Use GitHub Copilot's MAI Code 2.1 in Claude App when your Copilot account offers it.
+- Choose Copilot MAI reasoning levels in Claude App, including for MAI Code 2.1 Early Access when your Copilot account offers it.
 
-Unverified: Claude App adoption on Windows hardware.
+Unverified: Selecting a reasoning level in the Claude App desktop UI.

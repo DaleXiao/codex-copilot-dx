@@ -82,12 +82,14 @@ function responsesInput(messages) {
   return input;
 }
 
-function responsesBody(body) {
-  // Claude App sends adaptive thinking by default even when the gateway does not
-  // advertise reasoning controls. Leave reasoning at the MAI model's default.
+function responsesBody(body, reasoningEfforts) {
   const thinking = body.thinking?.type;
   if ((thinking && !["adaptive", "disabled"].includes(thinking)) || body.output_config?.format || body.stop_sequences?.length
     || body.top_k !== undefined || (body.tools !== undefined && !Array.isArray(body.tools))) throw unsupported();
+  // Adaptive thinking alone leaves the upstream default in place.
+  const effort = reasoningEfforts.length ? body.output_config?.effort : undefined;
+  if (effort !== undefined && !reasoningEfforts.includes(effort))
+    throw Object.assign(httpError("This model does not declare the selected reasoning level. Choose a supported level.", 400), { code: "ccdx_api_effort_unavailable" });
   const system = blocks(body.system);
   if (system.some(part => part?.type !== "text" || typeof part.text !== "string")) throw unsupported();
   const tools = body.tools?.map(tool => {
@@ -99,6 +101,7 @@ function responsesBody(body) {
   if (choice && !(choice.type === "tool" ? tools?.some(tool => tool.name === choice.name) : Object.hasOwn(toolChoices, choice.type))) throw unsupported();
   return { model: body.model, input: responsesInput(body.messages), store: false, stream: body.stream === true,
     include: ["reasoning.encrypted_content"],
+    ...(effort === undefined ? {} : { reasoning: { effort } }),
     ...(system.length ? { instructions: system.map(part => part.text).join("\n\n") } : {}),
     ...(body.max_tokens === undefined ? {} : { max_output_tokens: body.max_tokens }),
     ...(body.temperature === undefined ? {} : { temperature: body.temperature }),
@@ -308,11 +311,11 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   }
 }
 
-export async function copilotResponsesMessages(client, body, options = {}) {
+export async function copilotResponsesMessages(client, body, { reasoningEfforts = [], ...options } = {}) {
   const cancellation = body.stream ? new AbortController() : null;
   const signal = cancellation && options.signal
     ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation?.signal ?? options.signal;
-  const native = responsesBody(body);
+  const native = responsesBody(body, reasoningEfforts);
   // Claude App's discovery probe is identified by the Messages gateway.
   // Copilot Responses requires at least 16, even for this diagnostic request.
   if (options.onClaudeHealthProbe && typeof native.max_output_tokens === "number" && native.max_output_tokens < 16) native.max_output_tokens = 16;

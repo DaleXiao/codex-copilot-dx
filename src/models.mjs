@@ -1,3 +1,5 @@
+import { isImageModel } from "./image-models.mjs";
+
 export const CODEX_AUTO_REVIEW_MODEL = "codex-auto-review";
 export const DEFAULT_CODEX_AUTO_REVIEW_MODEL = "gpt-6.1-sol";
 export const CODEX_GPT6_MODEL = "gpt-6-astra";
@@ -44,13 +46,15 @@ export function modelIsResponsesOnly(model) {
   return hasResponses && !(endpoints.includes("/chat/completions") || endpoints.includes("/v1/chat/completions"));
 }
 
-// These MAI models have been verified to replay tools without server-side state.
-const CLAUDE_MAI_RESPONSES_MODELS = new Set(["mai-code-1.1-flash", "mai-code-2", "mai-code-2-flash", "avocet", "mai-code-2.1"]);
-export function copilotClaudeProtocol(id, endpoints) {
-  if (!Array.isArray(endpoints)) return null;
-  const model = { supported_endpoints: endpoints };
-  if (endpoints.includes("chat") || modelSupportsChatCompletions(model)) return "chat";
-  if (CLAUDE_MAI_RESPONSES_MODELS.has(id) && (endpoints.includes("responses") || modelIsResponsesOnly(model))) return "responses";
+const MAI_FAMILY = /^mai(?:[\s._-]|$)/i;
+export function copilotClaudeProtocol(model) {
+  if (typeof model?.id !== "string" || !model.id.trim() || isImageModel(model) || model.model_picker_enabled === false
+    || model.policy?.state && model.policy.state !== "enabled") return null;
+  if (modelSupportsChatCompletions(model)) return "chat";
+  if (!modelIsResponsesOnly(model)) return null;
+  // Avocet was cataloged before all accounts advertised a MAI family or label.
+  if (model.id === "avocet" || [model.id, model.capabilities?.family, model.name, model.display_name]
+    .some(value => typeof value === "string" && MAI_FAMILY.test(value.trim()))) return "responses";
   return null;
 }
 

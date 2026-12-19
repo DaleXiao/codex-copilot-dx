@@ -167,6 +167,42 @@ test("Claude App can select the new MAI 2.1 after Copilot removes the old ID", a
   assert.equal(old.status, 400);
 });
 
+test("Claude App discovers new Copilot MAI models while retaining saved choices and policy restrictions", async t => {
+  const record = (id, fields = {}) => ({ id, supported_endpoints: ["/responses"], ...fields });
+  const current = record("mai-code-2.1");
+  const githubRegistry = { models: { data: [current] } };
+  const s = runtime(t, { githubRegistry });
+  await s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  const binding = { operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github" };
+  await s.runtime.manageConnections({ ...binding, deployments: [{ source: "github", model: current.id }],
+    default_model: deploymentModelId("github", current.id) });
+  const app = () => s.runtime.connections().clients.find(client => client.id === "claude_app");
+  const oldDefault = app().model_plan.default_model;
+  const future = [record("mai-code-next-preview"), record("new-family-build", { capabilities: { family: "mai-next" } }),
+    record("new-labeled-build", { name: "MAI Code Next" })];
+  const unavailable = [record("mai-disabled", { policy: { state: "disabled" } }),
+    record("mai-hidden", { model_picker_enabled: false }), record("mai-ws-only", { supported_endpoints: ["ws:/responses"] }),
+    record("mai-image", { capabilities: { type: "image" } }), record("router", { name: "Main Route" }), record("other-responses")];
+  githubRegistry.models = { data: [...future, ...unavailable, current, null] };
+  assert.deepEqual(app().model_plan.available.map(model => model.id), [...future, current].map(model => model.id));
+  assert.deepEqual(app().model_plan.models.map(model => model.id), [current.id]);
+  assert.equal(app().model_plan.default_model, oldDefault);
+  const catalog = await s.runtime.manageConnections({ operation: "source_catalog", id: "github" });
+  const reason = id => catalog.models.find(model => model.id === id).client_visibility.find(row => row.client === "claude_app").reason;
+  for (const model of future) assert.equal(reason(model.id), "model_not_selected");
+  for (const model of unavailable) assert.ok(["source_restricted", "protocol_unsupported"].includes(reason(model.id)));
+  assert.equal(reason(current.id), null);
+  const deployments = [current, ...future].map(model => ({ source: "github", model: model.id }));
+  await s.runtime.manageConnections({ ...binding, deployments, default_model: deploymentModelId("github", current.id) });
+  const key = readClientGatewayKeys({ home: s.home }).claude_app;
+  const modelsEndpoint = () => invoke(s.runtime.handleClaude, { method: "GET", url: "/v1/models", headers: { "x-api-key": key } });
+  assert.deepEqual(JSON.parse((await modelsEndpoint()).body).data.map(model => model.id), app().model_plan.models.map(model => model.public_id));
+  githubRegistry.models = { data: [...githubRegistry.models.data, record("mai-next-later")] };
+  assert.equal(app().model_plan.available.at(-1).id, "mai-next-later");
+  assert.deepEqual(app().model_plan.models.map(model => model.id), [current, ...future].map(model => model.id));
+  assert.equal(app().model_plan.default_model, oldDefault);
+});
+
 test("Claude App contract refreshes when all saved deployments are missing and on manual sync", async t => {
   const efforts = ["low", "medium", "high", "xhigh", "max"];
   let contract = { status: "unverified", fingerprint: "old", installation: "build-a", app_version: "19.0.0", fields: {}, profiles: [] };

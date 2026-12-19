@@ -76,7 +76,7 @@ async function prepareMaiStartup(home, env) {
     settings.claude_private_keys = true;
     settings.clients.codex.source = "github";
     Object.assign(settings.clients.claude_app, { enabled: true, source: "github", allowed: ["github"],
-      deployments: [{ source: "github", model: "mai-code-2.1" }] });
+      deployments: [{ source: "github", model: "new-catalog-build" }] });
     return settings;
   }, { home, env });
 }
@@ -141,7 +141,7 @@ try {
         const key = readClientGatewayKeys({ home, env, create: false }).claude_app;
         const response = await fetch(`${origin}/anthropic/v1/models`, { headers: { "x-api-key": key }, signal: AbortSignal.timeout(3000) });
         const [model] = (await response.json()).data;
-        assert.equal(model.display_name, "MAI Code 2.1 (Early Access)");
+        assert.equal(model.display_name, "MAI Code Catalog Fixture");
         assert.equal(model.behaves_as, "claude-opus-4-7");
         assert.equal(model.max_effort_level, "max");
         const profile = JSON.parse(await fs.readFile(claudeClientPaths({ home, env }).profile, "utf8"));

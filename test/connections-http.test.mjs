@@ -94,8 +94,9 @@ test("Claude App uses native Copilot Responses for MAI, replays a parallel image
 const maiEfforts = ["low", "medium", "high", "xhigh", "max"];
 test("Claude App lists avocet reasoning levels and continues its parallel tool calls", t => verifyClaudeMaiResponses(t, "avocet", maiEfforts));
 test("Claude App uses the advertised MAI Code 2.1 Early Access reasoning levels", t => verifyClaudeMaiResponses(t, "mai-code-2.1", maiEfforts));
+test("Claude App automatically bridges a new Copilot MAI family under an unfamiliar model ID", t => verifyClaudeMaiResponses(t, "unfamiliar-build", maiEfforts, "mai-code-next"));
 
-async function verifyClaudeMaiResponses(t, id, efforts = []) {
+async function verifyClaudeMaiResponses(t, id, efforts = [], family) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-mai-claude-")), env = { CCDX_M365: "0" };
   const paths = claudeClientPaths({ home, env });
   fs.mkdirSync(path.dirname(paths.normal), { recursive: true });
@@ -109,7 +110,7 @@ async function verifyClaudeMaiResponses(t, id, efforts = []) {
   const nativeProfile = "claude-opus-4-7";
   const runtime = createProviderRuntime({ home, env, inspectAppContract: async () => ({ status: "verified", app_version: "19.39161.4",
     fields: {}, profiles: [{ model: nativeProfile, efforts: maiEfforts }], fingerprint: "fixture" }), githubRegistry: { models: { data: [
-    { id, supported_endpoints: ["/responses", "ws:/responses"], capabilities: { supports: { vision: true, tools: true, parallel_tool_calls: true, reasoning_effort: efforts } } },
+    { id, supported_endpoints: ["/responses", "ws:/responses"], capabilities: { family, supports: { vision: true, tools: true, parallel_tool_calls: true, reasoning_effort: efforts } } },
     { id: "gpt-responses", supported_endpoints: ["/responses"] },
   ] } }, githubClient: {
     chatCompletions: () => assert.fail("MAI must not fall back to Chat Completions"),

@@ -135,7 +135,7 @@ globalThis.fetch = async (input, init) => {
   }
   if (url.href === "https://startup-replay.example/models") {
     const data = [{ id: "gpt-5.5", supported_endpoints: ["/responses", "/chat/completions"] }];
-    if (process.env.CCDX_TEST_MAI_STARTUP === "1") data.push({ id: "mai-code-2.1", name: "MAI Code 2.1 (Early Access)",
+    if (process.env.CCDX_TEST_MAI_STARTUP === "1") data.push({ id: "new-catalog-build", name: "MAI Code Catalog Fixture",
       supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] } } });
     return Response.json({ data });
   }

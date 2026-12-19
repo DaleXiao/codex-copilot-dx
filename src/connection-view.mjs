@@ -5,6 +5,7 @@ import { publicModelCatalog } from "./provider-metadata.mjs";
 import { sourceModels, clientModelExclusion } from "./client-model-plan.mjs";
 import { deploymentModelId, resolveModelCapabilities, deploymentRevision } from "./model-capabilities.mjs";
 import { claudeEffortControl } from "./client-effort.mjs";
+import { copilotModelData } from "./models.mjs";
 
 export function createConnectionView({ legacy, env, binding, plan, getSource, enabled, editable, modelDisplay, discoveries,
   setup, credentialStates, lastClients, memoryModel, capabilitySupport, sharedSync, isManaged, getSettings, corePort, permitted, sourceAdmission }) {
@@ -85,19 +86,29 @@ export function createConnectionView({ legacy, env, binding, plan, getSource, en
       },
     };
   }
-  function modelExclusion(id, sourceId, modelId, model, selected = false) {
+  function modelExclusion(id, sourceId, modelId, model, selected = false, copilotModel) {
     if (!model) {
-      const source = getSource(sourceId), raw = source?.catalog?.() || source?.registry?.models?.data || [];
-      model = publicModelCatalog(raw.filter(value => value.id === modelId))[0];
+      const source = getSource(sourceId);
+      const raw = copilotModelData(source?.catalog?.() ?? source?.registry?.models).find(value => value?.id === modelId);
+      model = raw && publicModelCatalog([raw])[0];
+      if (sourceId === "github") copilotModel = raw;
     }
-    return clientModelExclusion({ client: id, binding: binding(id), sourceId, sourceEnabled: enabled(sourceId), model, selected });
+    return clientModelExclusion({ client: id, binding: binding(id), sourceId, sourceEnabled: enabled(sourceId), model, copilotModel, selected });
   }
   function catalogVisibility(catalog, sourceId) {
     if (!catalog || !Array.isArray(catalog.models)) return catalog;
+    const copilot = sourceId === "github" ? new Map(copilotModelData(getSource(sourceId)?.registry?.models)
+      .filter(model => typeof model?.id === "string").map(model => [model.id, model])) : null;
     const selected = new Map(CLIENT_IDS.map(id => [id, new Set(plan(id).models.filter(model => model.source_id === sourceId).map(model => model.id))]));
-    return { ...catalog, models: catalog.models.map(model => ({ ...model,
-      client_visibility: CLIENT_IDS.map(id => ({ client: id,
-        reason: modelExclusion(id, sourceId, model.id, model, selected.get(id).has(model.id) || id === "codex" && sourceId === "github" && model.kind === "image" && imageModels().selected_model === model.id) })) })) };
+    return { ...catalog, models: catalog.models.map(model => {
+      const copilotModel = copilot?.get(model.id);
+      const client_visibility = CLIENT_IDS.map(id => ({ client: id,
+        reason: modelExclusion(id, sourceId, model.id, model,
+          selected.get(id).has(model.id) || id === "codex" && sourceId === "github" && model.kind === "image" && imageModels().selected_model === model.id,
+          copilotModel),
+      }));
+      return { ...model, client_visibility };
+    }) };
   }
   function snapshot(compact = false) {
     const state = legacy.snapshot(),

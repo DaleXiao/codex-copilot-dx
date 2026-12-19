@@ -50,8 +50,9 @@ export function createGithubProvider({ client = defaultCopilotClient, profileId 
     client: { ...client, ...(typeof client.chatCompletions === "function" || typeof client.responses === "function" ? {
       messages(body, options = {}) {
         const catalog = registry?.models, models = Array.isArray(catalog) ? catalog : catalog?.data;
-        const model = models?.find(entry => entry.id === body.model);
-        const protocol = copilotClaudeProtocol(body.model, model?.supported_endpoints ?? client.getCachedModelEndpoints?.(body.model));
+        const model = Array.isArray(models) ? models.find(entry => entry?.id === body.model)
+          : { id: body.model, supported_endpoints: client.getCachedModelEndpoints?.(body.model) };
+        const protocol = copilotClaudeProtocol(model);
         if (protocol === "responses" && typeof client.responses === "function")
           return copilotMessages(client, body, { ...options, reasoningEfforts: copilotClaudeReasoningEfforts(model) }, protocol);
         if (protocol === "chat" && typeof client.chatCompletions === "function") return copilotMessages(client, body, options, protocol);

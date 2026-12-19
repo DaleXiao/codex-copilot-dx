@@ -204,7 +204,8 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
         if (!["github", "m365", ...getSettings().apis.map(api => api.id)].includes(input.id))
           throw accessError("ccdx_connections_action_invalid");
         const source = getSource(input.id),
-          raw = source?.catalog?.() || source?.registry?.models?.data;
+          registry = source?.catalog?.() ?? source?.registry?.models,
+          raw = Array.isArray(registry) ? registry : registry?.data;
         return catalogVisibility({
           source: input.id,
           loaded: Array.isArray(raw),

@@ -234,7 +234,7 @@ test("Claude MAI replays encrypted reasoning before its tool call through Messag
     ].join(""));
     return new Response([
       frame({ type: "response.output_item.added", output_index: 0, item: { ...reasoning, encrypted_content: undefined } }),
-      frame({ type: "response.output_item.done", output_index: 0, item: reasoning }),
+      frame({ type: "response.output_item.done", output_index: 0, item: { ...reasoning, encrypted_content: "synthetic-intermediate-state" } }),
       frame({ type: "response.completed", response: { status: "completed", output: [reasoning, tool] } }),
     ].join(""));
   } };
@@ -266,6 +266,46 @@ test("Claude MAI replays encrypted reasoning before its tool call through Messag
   await assert.rejects(post({ model: "mai-code-2", messages: followup }), { statusCode: 400 });
   await assert.rejects(post({ messages: [user, { role: "assistant", content: [{ type: "redacted_thinking", data: "foreign-state" }] }] }), { statusCode: 400 });
   assert.equal(calls.length, 4);
+});
+
+test("Claude MAI streams text before the terminal event after a reasoning item with no encrypted state", async () => {
+  const reason = { type: "reasoning", id: "rs_plain", summary: [] };
+  const message = { type: "message", id: "msg_plain", role: "assistant", content: [{ type: "output_text", text: "first text" }] };
+  const encoder = new TextEncoder();
+  const frame = event => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let upstream, closed = false;
+  const client = { async responses() {
+    return new Response(new ReadableStream({ start(controller) {
+      upstream = controller;
+      controller.enqueue(frame({ type: "response.output_item.added", output_index: 0, item: reason }));
+      controller.enqueue(frame({ type: "response.output_item.done", output_index: 0, item: reason }));
+      controller.enqueue(frame({ type: "response.output_text.delta", output_index: 1, item_id: message.id, content_index: 0, delta: "first text" }));
+    } }));
+  } };
+  const abort = new AbortController();
+  const response = await copilotResponsesMessages(client, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "synthetic" }] }, { signal: abort.signal });
+  const reader = response.body.getReader(), chunks = [];
+  let timer;
+  try {
+    const first = (async () => {
+      while (!chunks.some(chunk => chunk.includes("first text"))) {
+        const next = await reader.read();assert.equal(next.done, false);
+        chunks.push(Buffer.from(next.value).toString());
+      }
+    })();
+    await Promise.race([first, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Text was held for the terminal event")), 1000); })]);
+    upstream.enqueue(frame({ type: "response.completed", response: { status: "completed", output: [reason, message] } }));
+    upstream.close();
+    closed = true;
+    for (let next; !(next = await reader.read()).done;) chunks.push(Buffer.from(next.value).toString());
+    assert.match(chunks.join(""), /event: message_stop/);
+    assert.doesNotMatch(chunks.join(""), /event: error/);
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+    if (!closed) upstream.close();
+    await reader.cancel().catch(() => {});
+  }
 });
 
 test("cancelling a Claude MAI stream aborts the Responses request before any incomplete tool can run", async () => {

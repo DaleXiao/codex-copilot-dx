@@ -45,6 +45,20 @@ test("signed blocks and unfinished tools are not separated or summarized", () =>
   assert.doesNotMatch(plan.chunks.join(""), /signed result|opaque|pending/);
 });
 
+test("Messages compression keeps fragmented redacted reasoning with its complete tool turn", () => {
+  const reason = { role: "assistant", content: [{ type: "redacted_thinking", data: "opaque-reasoning" }] };
+  const text = { role: "assistant", content: [{ type: "text", text: "retrieving the result" }] };
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "redacted-call", name: "lookup", input: {} }] };
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "redacted-call", content: "output for the tool" }] };
+  const body = { messages: [{ role: "user", content: "initial" }, { role: "assistant", content: "compressible" },
+    { role: "user", content: "fetch one result" }, reason, text, call, result, { role: "user", content: "continue" }] };
+  const plan = planContextCompaction(body, { protocol: "messages", ...limits });
+  const rebuilt = plan.rewrite("compressible").messages;
+  assert.equal(plan.selected_items, 1);
+  assert.doesNotMatch(plan.chunks.join(""), /opaque-reasoning|redacted-call|output for the tool/);
+  assert.deepEqual(rebuilt.slice(rebuilt.indexOf(reason), rebuilt.indexOf(reason) + 4), [reason, text, call, result]);
+});
+
 test("unknown windows, oversized workloads and protected-only histories fail without mutation", () => {
   const body = { messages: [{ role: "user", content: "keep" }, { role: "assistant", content: "x".repeat(100000) }, { role: "user", content: "keep" }] }, before = structuredClone(body);
   assert.throws(() => planContextCompaction(body, { protocol: "messages" }), { code: "ccdx_compaction_limit_unknown" });

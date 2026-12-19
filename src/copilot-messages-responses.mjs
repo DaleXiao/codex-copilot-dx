@@ -4,6 +4,7 @@ import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
+import { markRequestObservation } from "./stream-performance.mjs";
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_BYTES = 1024 * 1024;
@@ -14,7 +15,8 @@ const SAFE_RETRY_AFTER = /^[\d\w,: +-]{1,64}$/;
 const abortError = signal => signal?.reason instanceof Error
   ? signal.reason
   : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
-const invalidReply = () => httpError("Copilot returned an invalid Responses reply for Claude App.", 502);
+const invalidReply = () => Object.assign(httpError("Copilot returned an invalid Responses reply for Claude App.", 502),
+  { code: "ccdx_copilot_messages_reply_invalid" });
 const unsupported = () => httpError("This Copilot Responses model supports text, inline images and client tools through Claude App.", 400);
 const invalidTools = () => Object.assign(httpError("Claude App must submit one result for each tool call before continuing.", 400),
   { code: "ccdx_copilot_messages_tool_results" });
@@ -253,7 +255,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     return encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   };
   const message = messageHead(model, "msg_" + randomUUID());
-  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set(), pendingReasoning = new Set(), relayedReasoning = new Map();
+  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
   let index = 0, active, final, failedEvent, started = false, accepted = false, bytes = 0, deferText = false;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
   try {
@@ -270,10 +272,6 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
           if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
           matchedKeys.add(match.key);
         }
-        for (const [key, state] of relayedReasoning) {
-          if (final.result.find(item => item.key === key)?.block.data !== state) throw invalidReply();
-          matchedKeys.add(key);
-        }
         accepted = true;
         sourceResponseAccepted(upstream);
         break;
@@ -284,18 +282,12 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         failedEvent = sanitizeUpstreamError(upstreamError);
         break;
       }
-      if (type === "response.output_item.added" && event.item?.type === "reasoning" && hasId(event.item.id)) pendingReasoning.add(event.item.id);
-      if (type === "response.output_item.done" && event.item?.type === "reasoning" && event.item.encrypted_content) {
-        const block = redactedThinking(model, event.item), key = reasoningKey(event.item.id);
-        pendingReasoning.delete(event.item.id);
-        if (!deferText) {
-          if (relayedReasoning.has(key)) throw invalidReply();
-          relayedReasoning.set(key, block.data);
-          if (!started) { yield start(); started = true; }
-          if (active) { yield emit("content_block_stop", { index: index++ }); active = null; }
-          yield emit("content_block_start", { index, content_block: block });
-          yield emit("content_block_stop", { index: index++ });
-        }
+      if ((type === "response.output_item.added" || type === "response.output_item.done") && event.item?.type === "reasoning") {
+        const key = event.item.id ?? event.output_index;
+        if (type === "response.output_item.added") pendingReasoning.add(key);
+        else pendingReasoning.delete(key);
+        // Intermediate ciphertext can differ from the final replayable state.
+        if (event.item.encrypted_content) deferText = true;
       }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
         if (!hasId(event.item_id)) throw invalidReply();
@@ -357,7 +349,8 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, false);
-    yield emit("error", { error: { type: "api_error", message: invalidReply().message } });
+    const invalid = invalidReply();
+    yield emit("error", { error: { type: "api_error", code: invalid.code, message: invalid.message } });
   } finally {
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, accepted);
@@ -375,6 +368,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   const declaredTools = new Set(native.tools?.map(tool => tool.name));
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
+  if (native.reasoning) markRequestObservation({ reasoning_effort_sent: native.reasoning.effort });
   if (!upstream.ok) return upstream;
   holdSourceResponse(upstream);
   if (body.stream) {

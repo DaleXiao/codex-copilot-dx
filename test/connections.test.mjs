@@ -167,6 +167,40 @@ test("Claude App can select the new MAI 2.1 after Copilot removes the old ID", a
   assert.equal(old.status, 400);
 });
 
+test("Claude App contract refreshes when all saved deployments are missing and on manual sync", async t => {
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  let contract = { status: "unverified", fingerprint: "old", installation: "build-a", app_version: "19.0.0", fields: {}, profiles: [] };
+  const githubRegistry = { models: { data: [{ id: "avocet", supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: efforts } } }] } };
+  const s = runtime(t, { githubRegistry, inspectAppContract: async () => structuredClone(contract) });
+  await s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  await s.runtime.manageConnections({ operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: [{ source: "github", model: "avocet" }], default_model: deploymentModelId("github", "avocet") });
+
+  githubRegistry.models = { data: [{ id: "mai-code-2.1", supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: efforts } } }] };
+  contract = { status: "verified", fingerprint: "new", installation: "build-b", app_version: "19.1.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true }, profiles: [{ model: "claude-opus-4-7", efforts }] };
+  await s.runtime.refreshClientCapabilities({ sync: false });
+  const migrated = s.runtime.connections().clients.find(c => c.id === "claude_app");
+  assert.equal(migrated.model_plan.models.length, 0);
+  assert.equal(migrated.model_plan.available.find(item => item.id === "mai-code-2.1")?.effort_control, "native");
+
+  const updated = await s.runtime.manageConnections({ operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: [{ source: "github", model: "avocet" }, { source: "github", model: "mai-code-2.1" }],
+    default_model: deploymentModelId("github", "mai-code-2.1") });
+  const keys = readClientGatewayKeys({ home: s.home });
+  const modelsBefore = await invoke(s.runtime.handleClaude, { method: "GET", url: "/v1/models", headers: { "x-api-key": keys.claude_app } });
+  assert.equal(modelsBefore.status, 200);
+  assert.equal(JSON.parse(modelsBefore.body).data[0].behaves_as, "claude-opus-4-7");
+
+  contract = { ...contract, fingerprint: "upgrade", installation: "build-c", profiles: [{ model: "claude-opus-4-8", efforts }] };
+  const revision = updated.clients.find(c => c.id === "claude_app").revision;
+  await s.runtime.manageConnections({ operation: "sync_client", id: "claude_app", client_revision: revision });
+  assert.equal(s.configured.at(-1).appContract.profiles[0].model, "claude-opus-4-8");
+  const modelsAfter = await invoke(s.runtime.handleClaude, { method: "GET", url: "/v1/models", headers: { "x-api-key": keys.claude_app } });
+  assert.equal(modelsAfter.status, 200);
+  assert.equal(JSON.parse(modelsAfter.body).data[0].behaves_as, "claude-opus-4-8");
+});
+
 async function save(r, options = {}) {
   const { id, enabled, secret_ref, ...config } = structuredClone(apiConfig);
   const state = await r.manageConnections({ operation: "save_api", config, allowed: ["codex", "claude_app", "claude_code"], key: "synthetic-key-only", ...options });
@@ -481,9 +515,9 @@ test("removing Microsoft 365 clears only its saved profile after disabling", asy
   assert.equal(removed.providers.find(provider => provider.id === "github").enabled, true);
 });
 
-function invoke(handler, { url = "/v1/messages", headers = {}, body = { model: "any-message-model", messages: [{ role: "user", content: "synthetic" }], max_tokens: 4 } } = {}) {
+function invoke(handler, { url = "/v1/messages", method = "POST", headers = {}, body = { model: "any-message-model", messages: [{ role: "user", content: "synthetic" }], max_tokens: 4 } } = {}) {
   return new Promise((resolve, reject) => {
-    const req = Readable.from([Buffer.from(JSON.stringify(body))]);Object.assign(req, { url, method: "POST", headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });
+    const req = Readable.from(method === "GET" ? [] : [Buffer.from(JSON.stringify(body))]);Object.assign(req, { url, method, headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });
     const res = new EventEmitter();res.headersSent = false;res.writableEnded = false;res.destroyed = false;res.statusCode = 200;let value = "";
     res.setHeader = () => {};res.writeHead = status => { res.statusCode = status;res.headersSent = true; };res.write = chunk => { value += chunk;return true; };res.end = chunk => { value += chunk || "";res.writableEnded = true;res.emit("finish");resolve({ status: res.statusCode, body: value }); };res.destroy = reject;
     Promise.resolve(handler(req, res)).catch(reject);

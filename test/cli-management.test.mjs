@@ -10,6 +10,7 @@ import { runManagementCommand, formatManagement } from "../src/cli-management.mj
 import { projectTerminalState, retainedRequests } from "../src/terminal-state.mjs";
 import { userSettingsPath, readUserSettings } from "../src/user-settings.mjs";
 import { settingsPreferencesSnapshot, settingsBackupPath } from "../src/settings-preferences.mjs";
+import { deploymentModelId } from "../src/model-capabilities.mjs";
 
 test("usage command exposes source, model and date filters and rejects combining them with run totals",async()=>{
   const flags=parseCliArgs(["usage","--provider","google","--model","gemini-test","--days","7","--time-zone","Asia/Shanghai","--format","json"]).flags;
@@ -131,6 +132,32 @@ test("Claude App model editing preserves or selects source-declared fallback rea
     const write=f.calls.find(call=>call.body?.operation==="client");
     assert.equal(write.body.deployments[0].reasoning_effort,expected);assert.equal(answers.length,0);
   }
+});
+test("Claude App interactive model editing excludes missing defaults and preserves unavailable reasoning settings", async () => {
+  const f = fixture(), client = f.state.clients.find(item => item.id === "claude_app");
+  client.allowed = ["github"];
+  client.source = "github";
+  client.deployments = [{ source: "github", model: "avocet", reasoning_effort: "high" }];
+  client.default_model = deploymentModelId("github", "avocet");
+  client.model_plan = {
+    models: [],
+    default_model: deploymentModelId("github", "avocet"),
+    available: [{ source: "github", id: "mai-code-2.1", effort_control: "native", capability: { values: { reasoning_efforts: ["low", "medium", "high", "xhigh", "max"] } } }],
+    unavailable: [{ source: "github", id: "avocet", route_id: deploymentModelId("github", "avocet"), reason: "model_missing" }],
+  };
+  const prompts = [];
+  const answers = ["1,2", ""];
+  f.options.prompt = async question => { prompts.push(question); return answers.shift() ?? ""; };
+  await f.run(["app", "claude-app", "models", "--edit", "--yes"]);
+  const write = f.calls.find(call => call.body?.operation === "client");
+  assert.deepEqual(write.body.deployments, [
+    { source: "github", model: "mai-code-2.1" },
+    { source: "github", model: "avocet", reasoning_effort: "high" },
+  ]);
+  assert.equal(write.body.default_model, deploymentModelId("github", "mai-code-2.1"));
+  assert.equal(answers.length, 0);
+  assert.ok(prompts.some(q => q.includes("Default model number [1]")));
+  assert.ok(!prompts.some(q => q.includes("omits effort")));
 });
 test("compression commands share the running preference without sending model requests", async () => {
   const f = fixture();let enabled = true;f.options.request = async input => { f.calls.push(input);if (input.body) enabled = input.body.value;return { compaction: { enabled, active_recoveries: 0 } }; };

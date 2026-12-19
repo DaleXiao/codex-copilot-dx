@@ -10,6 +10,9 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { parse } from "smol-toml";
 import { localPackageVersion } from "../src/version.mjs";
+import { updateAccessSettings } from "../src/access-settings.mjs";
+import { claudeClientPaths } from "../src/claude-client-config.mjs";
+import { readClientGatewayKeys } from "../src/client-gateway-keys.mjs";
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-config-startup-"));
 const cli = fileURLToPath(new URL("../bin/cli.mjs", import.meta.url));
@@ -57,8 +60,29 @@ async function checkCore(origin) {
   assert.match(body, /startup fixture response/);
 }
 
+async function prepareMaiStartup(home, env) {
+  const contents = path.join(home, "Applications", "Claude.app", "Contents");
+  await fs.mkdir(path.join(contents, "Resources"), { recursive: true });
+  await fs.writeFile(path.join(contents, "Info.plist"), "<key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string><key>CFBundleShortVersionString</key><string>19.0.0</string>");
+  const source = Buffer.from('flatKey:"inferenceModels",readers:["desktop","m365","code"];list.find((entry=>entry.behavesAs))?.behavesAs;settings.maxEffortLevel;row.effort_options;row.maxEffort;"claude-opus-4-7":{effortLevels:["low","medium","high","xhigh","max"]}'.padEnd(500001));
+  const entry = { files: { "index.pre.js": { size: source.length, offset: "0" } } };
+  const header = Buffer.from(JSON.stringify({ files: { ".vite": { files: { build: entry } } } }));
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(header.length + 8, 4);
+  prefix.writeUInt32LE(header.length, 12);
+  await fs.writeFile(path.join(contents, "Resources", "app.asar"), Buffer.concat([prefix, header, source]));
+  await fs.mkdir(path.dirname(claudeClientPaths({ home, env }).normal), { recursive: true });
+  updateAccessSettings(settings => {
+    settings.claude_private_keys = true;
+    settings.clients.codex.source = "github";
+    Object.assign(settings.clients.claude_app, { enabled: true, source: "github", allowed: ["github"],
+      deployments: [{ source: "github", model: "mai-code-2.1" }] });
+    return settings;
+  }, { home, env });
+}
+
 try {
-  for (const mode of ["markerless", "conflict", "image-write-failure", "skill-conflict", "provider-invalid", "runtime-image-failure", "disabled", "disabled-dirty", "invalid", ...(process.platform === "darwin" ? ["version-scan-blocked"] : [])]) {
+  for (const mode of ["markerless", "conflict", "image-write-failure", "skill-conflict", "provider-invalid", "runtime-image-failure", "disabled", "disabled-dirty", "invalid", ...(process.platform === "darwin" ? ["version-scan-blocked", "mai-startup"] : [])]) {
     const home = path.join(root, mode);
     const port = await reservePort();
     const origin = `http://127.0.0.1:${port}`;
@@ -94,6 +118,10 @@ try {
     if (mode === "image-write-failure") env.CCDX_TEST_IMAGE_WRITE_FAILURE = "1";
     if (mode === "runtime-image-failure") env.CCDX_TEST_PENDING_IMAGE = "1";
     if (mode === "version-scan-blocked") env.CCDX_TEST_VERSION_SCAN_BLOCKED = "1";
+    if (mode === "mai-startup") {
+      env.CCDX_TEST_MAI_STARTUP = "1";
+      await prepareMaiStartup(home, env);
+    }
     const cold = start(env);
     let reused;
     try {
@@ -109,6 +137,18 @@ try {
       }
       await ready(cold);
       await checkCore(origin);
+      if (mode === "mai-startup") {
+        const key = readClientGatewayKeys({ home, env, create: false }).claude_app;
+        const response = await fetch(`${origin}/anthropic/v1/models`, { headers: { "x-api-key": key }, signal: AbortSignal.timeout(3000) });
+        const [model] = (await response.json()).data;
+        assert.equal(model.display_name, "MAI Code 2.1 (Early Access)");
+        assert.equal(model.behaves_as, "claude-opus-4-7");
+        assert.equal(model.max_effort_level, "max");
+        const profile = JSON.parse(await fs.readFile(claudeClientPaths({ home, env }).profile, "utf8"));
+        const [saved] = JSON.parse(profile.inferenceModels);
+        assert.equal(saved.behavesAs, model.behaves_as);
+        assert.equal(saved.maxEffort, model.max_effort_level);
+      }
       if (mode === "version-scan-blocked") await bounded((async () => {
         while (!cold.output().slice(cold.output().indexOf("Ready       Local service ready")).includes("App version fixture blocked")) await new Promise(resolve => setTimeout(resolve, 20));
       })(), "background App version check");

@@ -285,6 +285,10 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       if (claude.enabled && (claude.source === "github" || claude.deployments?.some(model => model.source === "github"))) clients.push("claude_app");
       return clients;
     };
+    const syncGithubCatalogClients = async (clients = githubCatalogClients()) => {
+      if (clients.includes("claude_app")) await providerRuntime.refreshClientCapabilities({ sync: false });
+      if (clients.length) await providerRuntime.syncClients(clients);
+    };
     if (!codexEnabled && !serviceWorker?.warming && !serviceWorker?.preserving) earlyIntegration.retireImages();
     const predictionSetup = codexEnabled && !serviceWorker?.warming ? runInBackground(() => earlyIntegration.start({ autoSetup: !serviceWorker?.preserving })) : Promise.resolve(null);
     const m365Setup = runInBackground(() => providerRuntime.start());
@@ -308,11 +312,8 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       // Provider setup can run before GitHub's directory exists. Reconcile again
       // before opening the App, then join any existing stale-cache refresh.
       const refreshing = profileModels.codexRegistry.refreshInFlight ? profileModels.refreshAll() : null;
-      if (catalogClients.length) await providerRuntime.syncClients(catalogClients);
-      void refreshing?.then(() => {
-        const clients = githubCatalogClients();
-        if (clients.length) return providerRuntime.syncClients(clients);
-      }).catch(() => {});
+      await syncGithubCatalogClients(catalogClients);
+      void refreshing?.then(() => syncGithubCatalogClients()).catch(() => {});
     }
     if (profileModels.codexRegistry.source !== "live") {
       console.log(startupCheck("info", "Models", `${profileModels.codexRegistry.source} list loaded${profileModels.codexRegistry.refreshInFlight ? "; refreshing" : ""}`));
@@ -383,10 +384,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
     const refreshIntervalMs = RUNTIME.modelRefreshIntervalMs;
     if (Number.isFinite(refreshIntervalMs) && refreshIntervalMs > 0) {
       modelRefreshTimer = setInterval(() => {
-        if (githubCatalogClients().length) profileModels.refreshAll().then(() => {
-          const clients = githubCatalogClients();
-          if (clients.length) return providerRuntime.syncClients(clients);
-        }).catch(() => {});
+        if (githubCatalogClients().length) profileModels.refreshAll().then(() => syncGithubCatalogClients()).catch(() => {});
         providerRuntime.refresh().catch(() => {});
         void clientVersions.refresh().catch(() => {});
       }, refreshIntervalMs);

@@ -172,7 +172,8 @@ export async function runAppCommand({ path, ids, flags, output, request, readSta
       if (answer && (!/^\d+$/.test(answer) || Number(answer) < 1 || Number(answer) > images.length)) throw new Error("Choose a listed image model number.");
       body.image_model = images[answer ? Number(answer) - 1 : Math.max(0, current)].id;
     }
-    if (body.deployments?.some(item => modelPlan?.unavailable.some(row => row.source === item.source && row.id === item.model))) throw new Error("Unavailable selections were kept. Wait for the catalog or explicitly deselect them before saving a changed plan.");
+    if (body.deployments?.some(item => modelPlan?.unavailable.some(row => row.source === item.source && row.id === item.model
+      && !(id === "claude_app" && row.source === "github" && row.reason === "model_missing")))) throw new Error("Unavailable selections were kept. Wait for the catalog or explicitly deselect them before saving a changed plan.");
   } else throw new Error("Unsupported client action.");
   const memory = id === "codex" ? client.memory_model?.model : null;
   const memoryModels = [...(modelPlan?.models || []), ...(modelPlan?.available || []), ...(modelPlan?.unavailable || [])].filter(row => [row.id, row.route_id, row.public_id].includes(memory));

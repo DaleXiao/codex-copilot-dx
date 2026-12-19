@@ -166,11 +166,16 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
     if (Array.isArray(input.deployments)) {
       checkedAccessSettings(next);
       for (const item of c.deployments || []) {
-        if (
-          !enabled(item.source) ||
-          !sourceModels(getSource(item.source), input.id).some(model => model.id === item.model)
-        )
-          throw accessError("ccdx_api_model_unavailable");
+        const provider = getSource(item.source);
+        if (!enabled(item.source)) throw accessError("ccdx_api_model_unavailable");
+        if (sourceModels(provider, input.id).some(model => model.id === item.model)) continue;
+        const registry = provider?.registry?.models;
+        const catalog = Array.isArray(registry) ? registry : registry?.data;
+        // A missing model can remain in the saved App plan without creating a route.
+        if (input.id === "claude_app" && item.source === "github" && c.allowed.includes(item.source)
+          && Array.isArray(catalog) && catalog.length && !catalog.some(model => model?.id === item.model)
+          && old.deployments?.some(saved => saved.source === item.source && saved.model === item.model && saved.reasoning_effort === item.reasoning_effort)) continue;
+        throw accessError("ccdx_api_model_unavailable");
       }
       const names = Object.fromEntries(next.apis.map(api => [api.id, api.name]));
       const compiled = compileClientModels({

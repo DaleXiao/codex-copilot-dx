@@ -141,6 +141,32 @@ test("Codex offers only available models and shows a retired saved model as unav
   assert.deepEqual(fresh.available.map(model => model.id), [current.id]);
   assert.deepEqual(fresh.unavailable, []);
 });
+
+test("Claude App can select the new MAI 2.1 after Copilot removes the old ID", async t => {
+  const saved = ["avocet", "mai-code-1.1-flash"];
+  const current = "mai-code-2.1";
+  const record = id => ({ id, supported_endpoints: ["/responses"] });
+  const githubRegistry = { models: { data: saved.map(record) } };
+  const s = runtime(t, { githubRegistry });
+  await s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  const select = (ids, defaultModel) => s.runtime.manageConnections({ operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: ids.map(model => ({ source: "github", model })), default_model: deploymentModelId("github", defaultModel) });
+  const before = (await select(saved, saved[0])).clients.find(c => c.id === "claude_app");
+  const oldPublicId = before.model_plan.default_model;
+  githubRegistry.models = { data: [record(current)] };
+
+  await assert.rejects(select([...saved, current], saved[0]), { code: "ccdx_api_model_unavailable" });
+  await assert.rejects(select([...saved, current, "uncatalogued-model"], current), { code: "ccdx_api_model_unavailable" });
+  const app = (await select([...saved, current], current)).clients.find(c => c.id === "claude_app");
+  assert.deepEqual(app.deployments.map(item => item.model), [...saved, current]);
+  assert.deepEqual(app.model_plan.models.map(item => item.id), [current]);
+  assert.deepEqual(app.model_plan.unavailable.map(({ id, reason }) => [id, reason]), saved.map(id => [id, "model_missing"]));
+  assert.notEqual(app.model_plan.default_model, oldPublicId);
+  const keys = readClientGatewayKeys({ home: s.home });
+  const old = await invoke(s.runtime.handleClaude, { headers: { authorization: `Bearer ${keys.claude_app}` }, body: { model: oldPublicId, messages: [{ role: "user", content: "synthetic" }] } });
+  assert.equal(old.status, 400);
+});
+
 async function save(r, options = {}) {
   const { id, enabled, secret_ref, ...config } = structuredClone(apiConfig);
   const state = await r.manageConnections({ operation: "save_api", config, allowed: ["codex", "claude_app", "claude_code"], key: "synthetic-key-only", ...options });

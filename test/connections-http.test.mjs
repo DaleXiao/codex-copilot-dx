@@ -97,6 +97,8 @@ test("Claude App uses the advertised MAI Code 2.1 Early Access reasoning levels"
 
 async function verifyClaudeMaiResponses(t, id, efforts = []) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-mai-claude-")), env = { CCDX_M365: "0" };
+  const paths = claudeClientPaths({ home, env });
+  fs.mkdirSync(path.dirname(paths.normal), { recursive: true });
   const calls = [], frame = value => "data: " + JSON.stringify(value) + "\n\n";
   const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } };
   const nativeImage = { type: "input_image", image_url: "data:image/png;base64,aGVsbG8=", detail: "auto" };
@@ -148,7 +150,7 @@ async function verifyClaudeMaiResponses(t, id, efforts = []) {
   assert.equal(catalog.data.length, 1);
   assert.equal(catalog.data[0].behaves_as, efforts.length ? nativeProfile : undefined);
   assert.equal(catalog.data[0].max_effort_level, efforts.at(-1));
-  const profile = JSON.parse(fs.readFileSync(claudeClientPaths({ home, env }).profile, "utf8"));
+  const profile = JSON.parse(fs.readFileSync(paths.profile, "utf8"));
   const [desktop] = JSON.parse(profile.inferenceModels);
   assert.equal(desktop.behavesAs, catalog.data[0].behaves_as);
   assert.equal(desktop.maxEffort, catalog.data[0].max_effort_level);

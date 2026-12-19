@@ -141,9 +141,10 @@ async function verifyClaudeMaiResponses(t, id, efforts = []) {
   const base = `http://127.0.0.1:${server.address().port}/anthropic`;
   const grant = await runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
   const app = grant.clients.find(client => client.id === "claude_app");
+  assert.equal(app.model_plan.support.app, true);
+  assert.equal(app.model_plan.available.find(model => model.id === id)?.effort_control, efforts.length ? "native" : "unsupported");
   await runtime.manageConnections({ operation: "client", id: "claude_app", source: "github", enabled: true, allowed: app.allowed,
     deployments: [{ source: "github", model: id }] });
-  await runtime.prepareApplication("claude_app");
   const credentials = readClientGatewayKeys({ home, env });
   const headers = { "x-api-key": credentials.claude_app, "Content-Type": "application/json" };
   const catalog = await (await fetch(base + "/v1/models", { headers })).json();

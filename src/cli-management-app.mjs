@@ -149,16 +149,17 @@ export async function runAppCommand({ path, ids, flags, output, request, readSta
       const indexes = await choose(available.map(row => `${row.source} / ${row.id}${row.unavailable ? " (unavailable; selection retained)" : ""}`), available.flatMap((row, index) => selected.some(item => item.source === row.source && item.model === row.id) ? [index] : []));
       body.deployments = indexes.map(index => ({ ...selected.find(item => item.source === available[index].source && item.model === available[index].id), source: available[index].source, model: available[index].id }));
       body.default_model = client.default_model || modelPlan?.default_model || null;
-      if (body.deployments.length) {
-        const defaults = body.deployments.map(item => deploymentModelId(item.source, item.model));
-        output.write(body.deployments.map((item, index) => `${index + 1} ${item.source} / ${item.model}`).join("\n") + "\n");
+      const selectable = body.deployments.filter(item => !available.find(row => row.source === item.source && row.id === item.model)?.unavailable);
+      if (selectable.length) {
+        const defaults = selectable.map(item => deploymentModelId(item.source, item.model));
+        output.write(selectable.map((item, index) => `${index + 1} ${item.source} / ${item.model}`).join("\n") + "\n");
         const value = (await ask(`Default model number [${Math.max(1, defaults.indexOf(body.default_model) + 1)}]: `)).trim();
         if (value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > defaults.length)) throw new Error("Choose a listed default model number.");
         body.default_model = defaults[value ? Number(value) - 1 : Math.max(0, defaults.indexOf(body.default_model))];
-      } else body.default_model = null;
+      } else if (!body.deployments.length) body.default_model = null;
       if (id === "claude_app") for (const item of body.deployments) {
         const entry = available.find(row => row.source === item.source && row.id === item.model), levels = entry?.capability?.values.reasoning_efforts || [];
-        if (entry?.effort_control !== "gateway" && item.reasoning_effort === undefined) continue;
+        if (entry?.unavailable || entry?.effort_control !== "gateway" && item.reasoning_effort === undefined) continue;
         output.write(`Reasoning for ${item.source} / ${item.model}: follow-app${levels.length ? ", " + levels.join(", ") : ""}\n`);
         const answer = (await ask(`Default when the app omits effort [${item.reasoning_effort || "follow-app"}]: `)).trim();
         if (answer === "follow-app") delete item.reasoning_effort;

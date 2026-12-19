@@ -272,8 +272,9 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       // A request resolves once after its bounded body read. Its source and
       // capability snapshot stay pinned while catalogs/configuration change.
       const catalog = { id: "connections", configuredModels: true, models: () => compiled.models };
+      const appContract = id === "claude_app" ? capabilitySupport?.app_contract : undefined;
       let cached = handlers.get(id);
-      if (cached?.compiled !== compiled) {
+      if (cached?.compiled !== compiled || cached?.appContract !== appContract) {
         const handler = createClaudeGatewayHandler({
           provider: catalog,
           acquireRequest: acquireClaudeRequest,
@@ -285,7 +286,7 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
           log,
           performance: legacy.claudePerformance,
           desktopAliases: id === "claude_app",
-          appContract: id === "claude_app" ? capabilitySupport?.app_contract : undefined,
+          appContract,
           messagesSystemMode: id === "claude_app" ? "legacy" : "passthrough",
           resolveRequest(body) {
             const record = resolveDeployment(id, body.model),
@@ -304,7 +305,7 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
             if (id === "claude_app") applicationEvidence?.accept(req, id, "inference");
           },
         });
-        cached = { compiled, handler };
+        cached = { compiled, appContract, handler };
         handlers.set(id, cached);
       }
       const headers = req.headers;

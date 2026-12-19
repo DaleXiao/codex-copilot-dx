@@ -217,6 +217,57 @@ async function verifyClaudeMaiResponses(t, id, efforts = [], family) {
   assert.ok(truncated.every(event => event.type !== "message_stop"));
 }
 
+test("Claude MAI replays encrypted reasoning before its tool call through Messages", async () => {
+  const model = "mai-code-2.1", calls = [];
+  const reasoning = { type: "reasoning", id: "rs_tool", summary: [], encrypted_content: "synthetic-provider-ciphertext" };
+  const nextReasoning = { ...reasoning, id: "rs_reply" };
+  const tool = { type: "function_call", id: "fc_tool", call_id: "call_tool", name: "lookup", arguments: '{"query":"fixture"}' };
+  const message = { type: "message", id: "msg_reply", role: "assistant", content: [{ type: "output_text", text: "done" }] };
+  const frame = event => `data: ${JSON.stringify(event)}\n\n`;
+  const client = { async responses(body) {
+    calls.push(body);
+    if (!body.stream) return Response.json({ status: "completed", output: [nextReasoning, message] });
+    if (body.input.some(item => item.type === "function_call_output")) return new Response([
+      frame({ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: nextReasoning.id } }),
+      frame({ type: "response.output_text.delta", output_index: 1, item_id: message.id, content_index: 0, delta: "done" }),
+      frame({ type: "response.completed", response: { status: "completed", output: [nextReasoning, message] } }),
+    ].join(""));
+    return new Response([
+      frame({ type: "response.output_item.added", output_index: 0, item: { ...reasoning, encrypted_content: undefined } }),
+      frame({ type: "response.output_item.done", output_index: 0, item: reasoning }),
+      frame({ type: "response.completed", response: { status: "completed", output: [reasoning, tool] } }),
+    ].join(""));
+  } };
+  const user = { role: "user", content: "synthetic request" };
+  const request = { model, max_tokens: 80, thinking: { type: "adaptive" }, output_config: { effort: "max" },
+    tools: [{ name: "lookup", input_schema: { type: "object" } }] };
+  const post = (body, options = {}) => copilotResponsesMessages(client, { ...request, ...body }, { reasoningEfforts: ["max"], ...options });
+  const first = await post({ messages: [user], stream: true });
+  const events = (await first.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  const starts = events.filter(event => event.type === "content_block_start").map(event => event.content_block);
+  assert.deepEqual(starts.map(block => block.type), ["redacted_thinking", "tool_use"]);
+  assert.ok(starts[0].data);
+  assert.equal(events.at(-1).type, "message_stop");
+  const followup = [user,
+    { role: "assistant", content: [starts[0], { ...starts[1], input: { query: "fixture" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_tool", content: "synthetic result" }] }];
+  const reply = await (await post({ messages: followup })).json();
+  assert.deepEqual(reply.content.map(block => block.type), ["redacted_thinking", "text"]);
+  assert.deepEqual(calls[1].input.slice(-3), [reasoning,
+    { type: "function_call", call_id: "call_tool", name: "lookup", arguments: tool.arguments },
+    { type: "function_call_output", call_id: "call_tool", output: [{ type: "input_text", text: "synthetic result" }] }]);
+  await post({ messages: [...followup, { role: "assistant", content: reply.content }, { role: "user", content: "another turn" }] });
+  assert.deepEqual(calls[2].input.at(-3), nextReasoning);
+  const delayed = await post({ messages: followup, stream: true });
+  const delayedEvents = (await delayed.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  assert.deepEqual(delayedEvents.filter(event => event.type === "content_block_start").map(event => event.content_block.type), ["redacted_thinking", "text"]);
+  assert.equal(delayedEvents.find(event => event.delta?.type === "text_delta")?.delta.text, "done");
+  assert.deepEqual(calls.map(body => body.reasoning.effort), ["max", "max", "max", "max"]);
+  await assert.rejects(post({ model: "mai-code-2", messages: followup }), { statusCode: 400 });
+  await assert.rejects(post({ messages: [user, { role: "assistant", content: [{ type: "redacted_thinking", data: "foreign-state" }] }] }), { statusCode: 400 });
+  assert.equal(calls.length, 4);
+});
+
 test("cancelling a Claude MAI stream aborts the Responses request before any incomplete tool can run", async () => {
   const payload = (event) => Buffer.from("data: " + JSON.stringify(event) + "\n\n");
   let upstreamSignal, aborted = false, delivered = false;

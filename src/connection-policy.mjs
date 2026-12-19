@@ -126,7 +126,7 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
     checkedAccessSettings(next);
     return { input, freshRef, previousRef };
   }
-  function applyClientSelection(input, next) {
+  function applyClientSelection(input, next, support = capabilitySupport) {
     if (
       !CLIENT_IDS.includes(input.id) ||
       typeof input.enabled !== "boolean" ||
@@ -184,7 +184,7 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
         source: getSource,
         enabled,
         names,
-        desktopEffortAliases: capabilitySupport.app && capabilitySupport.app_aliases !== false,
+        desktopEffortAliases: support.app && support.app_aliases !== false,
       });
       for (const item of c.deployments || []) if (item.reasoning_effort !== undefined) {
         const previous = old.deployments?.find(value => value.source === item.source && value.model === item.model);
@@ -246,7 +246,7 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
         binding: c,
         source: getSource,
         enabled,
-        desktopEffortAliases: capabilitySupport.app && capabilitySupport.app_aliases !== false,
+        desktopEffortAliases: support.app && support.app_aliases !== false,
       });
       const shared =
         input.id === "codex"
@@ -254,7 +254,7 @@ export function createConnectionPolicy({ validObject, binding, catalogRefresh, s
           : claudeSharedCapabilityPlan({
               app: input.id === "claude_app" ? proposed.models : plan("claude_app").models,
               code: input.id === "claude_code" ? proposed.models : plan("claude_code").models,
-              support: capabilitySupportForSync(),
+              support: capabilitySupportForSync(support),
             });
       return {
         ...snapshot(),

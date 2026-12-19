@@ -9,7 +9,7 @@ const validObject = (value, keys) =>
   !Array.isArray(value) &&
   Object.keys(value).every(key => keys.includes(key));
 export function createConnectionManagement({ binding, catalogRefresh, save, discoveries, getSettings, env,
-  imageModels, enabled, getSource, legacy, capabilitySupport, capabilitySupportForSync, ensureClientCapabilities, plan, snapshot, options, permitted, sourceImpact,
+  imageModels, enabled, getSource, legacy, capabilitySupport, capabilitySupportForSync, ensureClientCapabilities, inspectPreviewCapabilities, plan, snapshot, options, permitted, sourceImpact,
   isManaged, isClosed, clientRevision, editable, syncClients, clientAccessChanged, setup, secrets, lifecycle, retire, memoryModel, enqueue, catalogVisibility, sourceAdmission }) {
   const { removeApi, prepareApiSave, applyClientSelection, applyProviderEnabled } = createConnectionPolicy({
     validObject, binding, catalogRefresh, save, discoveries, getSettings, env, imageModels, enabled, getSource, legacy,
@@ -139,7 +139,9 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
         throw error;
       }
     } else if (["client", "preview_client"].includes(input.operation)) {
-      const preview = applyClientSelection(input, next);
+      const previewSupport = shouldPreviewClaudeApp(input) ? await inspectPreviewCapabilities?.() : undefined;
+      if (isClosed()) throw accessError("ccdx_connections_closed", 503);
+      const preview = applyClientSelection(input, next, previewSupport);
       if (input.operation === "preview_client") return preview;
     } else if (input.operation === "provider") {
       applyProviderEnabled(input, next);
@@ -159,9 +161,13 @@ export function createConnectionManagement({ binding, catalogRefresh, save, disc
     }
     return snapshot();
   }
+  function shouldPreviewClaudeApp(input) {
+    return input?.operation === "preview_client" && input.id === "claude_app" && input.enabled !== false
+      && (Array.isArray(input.deployments) ? input.deployments.length > 0 : Boolean(input.source));
+  }
   function shouldInspectClaudeApp(input) {
     if (!input || typeof input !== "object" || Array.isArray(input)) return false;
-    if (["client", "preview_client"].includes(input.operation)) {
+    if (input.operation === "client") {
       return input.id === "claude_app" && input.enabled !== false
         && (Array.isArray(input.deployments) ? input.deployments.length > 0 : Boolean(input.source));
     }

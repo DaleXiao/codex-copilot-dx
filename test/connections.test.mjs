@@ -201,6 +201,94 @@ test("Claude App contract refreshes when all saved deployments are missing and o
   assert.equal(JSON.parse(modelsAfter.body).data[0].behaves_as, "claude-opus-4-8");
 });
 
+test("abandoned Claude App preview does not prevent automatic refresh from syncing a newer build", async t => {
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const buildA = { status: "verified", fingerprint: "fp-a", installation: "build-a", app_version: "19.0.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true, context: true, output: false },
+    profiles: [{ model: "claude-opus-4-7", efforts }] };
+  const buildB = { status: "verified", fingerprint: "fp-b", installation: "build-b", app_version: "19.1.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true, context: true, output: true },
+    profiles: [{ model: "claude-opus-4-8", efforts }] };
+  let contract = buildA;
+  const githubRegistry = { models: { data: [{ id: "mai-code-2.1", supported_endpoints: ["/responses"],
+    capabilities: { limits: { max_context_window_tokens: 200000, max_output_tokens: 16384 }, supports: { reasoning_effort: efforts } } }] } };
+  const s = runtime(t, { githubRegistry, inspectAppContract: async () => structuredClone(contract) });
+  await s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  await s.runtime.manageConnections({ operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: [{ source: "github", model: "mai-code-2.1" }], default_model: deploymentModelId("github", "mai-code-2.1") });
+  assert.equal(s.configured.at(-1).appContract.installation, "build-a");
+
+  contract = buildB;
+  const writesBeforePreview = s.configured.length;
+  const preview = await s.runtime.manageConnections({ operation: "preview_client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: [{ source: "github", model: "mai-code-2.1" }], default_model: deploymentModelId("github", "mai-code-2.1") });
+  assert.equal(preview.preview.saved, false);
+  assert.equal(preview.preview.shared.output_tokens, 16384);
+  assert.equal(s.configured.length, writesBeforePreview);
+  assert.equal(s.configured.at(-1).appContract.installation, "build-a");
+  assert.equal(s.runtime.connections().clients.find(c => c.id === "claude_app").model_plan.support.app_contract.installation, "build-a");
+
+  await s.runtime.refreshClientCapabilities();
+  assert.equal(s.runtime.connections().clients.find(c => c.id === "claude_app").model_plan.support.app_contract.installation, "build-b");
+  assert.equal(s.configured.at(-1).appContract.installation, "build-b");
+  assert.equal(s.configured.at(-1).appContract.profiles[0].model, "claude-opus-4-8");
+});
+
+test("queued background capability refresh cannot roll back a newer manual sync", async t => {
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const buildA = { status: "verified", fingerprint: "fp-a", installation: "build-a", app_version: "19.0.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true }, profiles: [{ model: "claude-opus-4-7", efforts }] };
+  const buildB = { status: "verified", fingerprint: "fp-b", installation: "build-b", app_version: "19.1.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true }, profiles: [{ model: "claude-opus-4-8", efforts }] };
+  let contract = buildA, holdDesktop = false, releaseDesktop, desktopEntered, onInspect = null;
+  const desktopGate = new Promise(resolve => { releaseDesktop = resolve; });
+  const enteredDesktop = new Promise(resolve => { desktopEntered = resolve; });
+  const githubRegistry = { models: { data: [{ id: "mai-code-2.1", supported_endpoints: ["/responses"], capabilities: { supports: { reasoning_effort: efforts } } }] } };
+  const s = runtime(t, {
+    githubRegistry,
+    inspectAppContract: async () => {
+      const value = structuredClone(contract);
+      onInspect?.(value);
+      return value;
+    },
+    inspectDesktop: async () => {
+      if (holdDesktop) {
+        holdDesktop = false;
+        desktopEntered();
+        await desktopGate;
+      }
+      return false;
+    },
+  });
+  await s.runtime.manageConnections({ operation: "source_access", id: "github", allowed: ["codex", "claude_app"] });
+  const saved = await s.runtime.manageConnections({ operation: "client", id: "claude_app", enabled: true, allowed: ["github"], source: "github",
+    deployments: [{ source: "github", model: "mai-code-2.1" }], default_model: deploymentModelId("github", "mai-code-2.1") });
+  const revision = saved.clients.find(c => c.id === "claude_app").revision;
+  assert.equal(s.configured.at(-1).appContract.installation, "build-a");
+
+  holdDesktop = true;
+  const firstSync = s.runtime.manageConnections({ operation: "sync_client", id: "claude_app", client_revision: revision });
+  await enteredDesktop;
+  const secondManualSync = s.runtime.manageConnections({ operation: "sync_client", id: "claude_app", client_revision: revision });
+  const backgroundInspected = new Promise(resolve => { onInspect = value => { onInspect = null; resolve(value); }; });
+  const backgroundRefresh = s.runtime.refreshClientCapabilities();
+  assert.equal((await backgroundInspected).installation, "build-a");
+  await new Promise(resolve => setImmediate(resolve));
+
+  contract = buildB;
+  releaseDesktop();
+  await Promise.all([firstSync, secondManualSync, backgroundRefresh]);
+
+  const app = s.runtime.connections().clients.find(c => c.id === "claude_app");
+  assert.equal(app.model_plan.support.app_contract.installation, "build-b");
+  assert.equal(s.configured.at(-1).appContract.installation, "build-b");
+  assert.equal(s.configured.at(-1).appContract.profiles[0].model, "claude-opus-4-8");
+  const keys = readClientGatewayKeys({ home: s.home });
+  const models = await invoke(s.runtime.handleClaude, { method: "GET", url: "/v1/models", headers: { "x-api-key": keys.claude_app } });
+  assert.equal(models.status, 200);
+  assert.equal(JSON.parse(models.body).data[0].behaves_as, "claude-opus-4-8");
+});
+
 async function save(r, options = {}) {
   const { id, enabled, secret_ref, ...config } = structuredClone(apiConfig);
   const state = await r.manageConnections({ operation: "save_api", config, allowed: ["codex", "claude_app", "claude_code"], key: "synthetic-key-only", ...options });

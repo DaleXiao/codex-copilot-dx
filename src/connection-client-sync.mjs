@@ -2,15 +2,15 @@ import { CLIENT_IDS } from "./access-settings.mjs";
 import { claudeSharedCapabilityPlan, claudeSupportForSync, syncClaudeCapabilities } from "./claude-capability-config.mjs";
 
 export function createConnectionClientSync({ options, corePort, configureCodex, configureClaude, restoreClaude, inspectDesktop,
-  binding, plan, permitted, getSource, identities, codexAccessMode, capabilitySupport, clientVersionsSnapshot, setup, credentialStates,
+  binding, plan, permitted, getSource, identities, codexAccessMode, capabilitySupport, capabilityVersion, onClaudeAppSynced, clientVersionsSnapshot, setup, credentialStates,
   isManaged, isClosed, getSettings }) {
   let sharedSync = null, syncFlight = null, syncAgain = false;
   const syncTargets = new Set(), manualTargets = new Set();
-  function capabilitySupportForSync() {
+  function capabilitySupportForSync(support = capabilitySupport) {
     try {
-      return claudeSupportForSync(capabilitySupport, clientVersionsSnapshot?.());
+      return claudeSupportForSync(support, clientVersionsSnapshot?.());
     } catch { /* Optional observations cannot change routing or interrupt synchronization. */ }
-    return capabilitySupport;
+    return support;
   }
   async function syncClients(ids = CLIENT_IDS, { manual = false } = {}) {
     if (!ids.length) return;
@@ -168,6 +168,7 @@ export function createConnectionClientSync({ options, corePort, configureCodex, 
       mode = codexAccessMode();
     if (targets.has("codex")) syncCodexClient(codex, compiledCodex, requested, mode);
     if (!getSettings().claude_private_keys || !["claude_app", "claude_code"].some(id => targets.has(id))) return;
+    const claudeAppVersion = targets.has("claude_app") ? capabilityVersion?.() ?? null : null;
     let desktopManaged;
     for (const id of ["claude_app", "claude_code"]) {
       if (!targets.has(id)) continue;
@@ -181,6 +182,9 @@ export function createConnectionClientSync({ options, corePort, configureCodex, 
       }
     }
     syncSharedClaudeCapabilities(targets);
+    if (claudeAppVersion !== null && !["configuration_unavailable", "default_unavailable"].includes(setup.claude_app)) {
+      onClaudeAppSynced?.(claudeAppVersion);
+    }
   }
   return { syncClients, capabilitySupportForSync, shared: () => sharedSync, busy: () => Boolean(syncFlight), pending: () => syncFlight };
 }

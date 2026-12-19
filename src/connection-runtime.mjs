@@ -99,17 +99,23 @@ export function createConnectionRuntime({
   });
   const capabilitySupport = inspectClaudeCapabilitySupport(options);
   let inspectFlight = null, capabilityFlight = null, capabilityWatch = null;
+  let inspectEpoch = 0, appliedInspectEpoch = 0, capabilityVersion = 0, pendingCapabilitySync = false;
   const claudeAppConfigured = () => {
     const app = binding("claude_app");
     return Boolean(app.enabled && (plan("claude_app").models.length || app.deployments?.length || app.source));
   };
   const inspectCapabilities = () => {
     if (inspectFlight) return inspectFlight;
-    inspectFlight = inspectAppContract(options).finally(() => { inspectFlight = null; });
+    const epoch = ++inspectEpoch;
+    inspectFlight = Promise.resolve()
+      .then(() => inspectAppContract(options))
+      .then(contract => ({ epoch, contract }))
+      .finally(() => { inspectFlight = null; });
     return inspectFlight;
   };
-  const applyCapabilities = contract => {
-    if (closed || !contract) return false;
+  const applyCapabilities = ({ epoch = 0, contract } = {}) => {
+    if (closed || !contract || epoch < appliedInspectEpoch) return false;
+    appliedInspectEpoch = epoch;
     const next = inspectClaudeCapabilitySupport({ ...options, appContract: contract });
     const changed = capabilitySupport.app_contract?.status !== contract.status
       || capabilitySupport.app_contract?.fingerprint !== contract.fingerprint
@@ -117,34 +123,34 @@ export function createConnectionRuntime({
       || capabilitySupport.app_version !== next.app_version
       || capabilitySupport.app !== next.app;
     Object.assign(capabilitySupport, next);
-    if (changed) { plans.delete("claude_app"); plans.delete("claude_code"); }
+    if (changed) {
+      capabilityVersion++;
+      pendingCapabilitySync = true;
+      plans.delete("claude_app");
+      plans.delete("claude_code");
+    }
     return changed;
   };
   const ensureClientCapabilities = async () => {
     if (closed) return false;
     return applyCapabilities(await inspectCapabilities());
   };
+  const inspectPreviewCapabilities = async () => {
+    if (closed) return capabilitySupport;
+    const { contract } = await inspectCapabilities();
+    return contract ? inspectClaudeCapabilitySupport({ ...options, appContract: contract }) : capabilitySupport;
+  };
   const refreshClientCapabilities = ({ sync = true, force = false } = {}) => {
     if (closed || (!force && (!managed || !claudeAppConfigured())))
       return Promise.resolve(structuredClone(capabilitySupport));
     if (capabilityFlight) return capabilityFlight;
-    const before = {
-      status: capabilitySupport.app_contract?.status,
-      fingerprint: capabilitySupport.app_contract?.fingerprint,
-      installation: capabilitySupport.app_contract?.installation,
-      app_version: capabilitySupport.app_version,
-      app: capabilitySupport.app,
-    };
-    capabilityFlight = inspectCapabilities().then(async contract => {
+    capabilityFlight = inspectCapabilities().then(async inspected => {
       if (closed) return;
-      const changed = await enqueue(() => applyCapabilities(contract));
-      const updated = changed
-        || before.status !== capabilitySupport.app_contract?.status
-        || before.fingerprint !== capabilitySupport.app_contract?.fingerprint
-        || before.installation !== capabilitySupport.app_contract?.installation
-        || before.app_version !== capabilitySupport.app_version
-        || before.app !== capabilitySupport.app;
-      if (updated && sync && managed) await clientSync.syncClients(["claude_app", "claude_code"]);
+      const shouldSync = await enqueue(() => {
+        applyCapabilities(inspected);
+        return pendingCapabilitySync;
+      });
+      if (shouldSync && sync && managed) await clientSync.syncClients(["claude_app", "claude_code"]);
       return structuredClone(capabilitySupport);
     }).finally(() => { capabilityFlight = null; });
     return capabilityFlight;
@@ -326,7 +332,8 @@ export function createConnectionRuntime({
   }
 
   const clientSync = createConnectionClientSync({ options, corePort, configureCodex, configureClaude, restoreClaude, inspectDesktop,
-    binding, plan, permitted, getSource, identities, codexAccessMode, capabilitySupport, clientVersionsSnapshot, setup, credentialStates,
+    binding, plan, permitted, getSource, identities, codexAccessMode, capabilitySupport, capabilityVersion: () => capabilityVersion,
+    onClaudeAppSynced: version => { if (capabilityVersion === version) pendingCapabilitySync = false; }, clientVersionsSnapshot, setup, credentialStates,
     isManaged: () => managed, isClosed: () => closed, getSettings: () => settings });
   const { syncClients, capabilitySupportForSync } = clientSync;
   const view = createConnectionView({ legacy, env, binding, plan, getSource, enabled, editable, modelDisplay, discoveries,
@@ -335,7 +342,7 @@ export function createConnectionRuntime({
   const { imageModels, snapshot, sourceImpact, clientRevision, catalogVisibility } = view;
   const management = createConnectionManagement({
     binding, catalogRefresh, save, discoveries, getSettings: () => settings, env, imageModels, enabled, getSource, legacy,
-    capabilitySupport, capabilitySupportForSync, ensureClientCapabilities, plan, snapshot, options, permitted, sourceImpact, isManaged: () => managed, isClosed: () => closed,
+    capabilitySupport, capabilitySupportForSync, ensureClientCapabilities, inspectPreviewCapabilities, plan, snapshot, options, permitted, sourceImpact, isManaged: () => managed, isClosed: () => closed,
     clientRevision, editable, syncClients, clientAccessChanged, setup, secrets, lifecycle, retire, memoryModel, enqueue, catalogVisibility, sourceAdmission });
   const { requireSource, methods: routing } = createConnectionRouting({ legacy, legacyClaudeAccess, isManaged: () => managed,
     isClosed: () => closed, now, syncClients,

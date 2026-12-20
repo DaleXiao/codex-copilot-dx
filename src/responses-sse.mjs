@@ -320,112 +320,117 @@ export function createResponseSseTransformer(state) {
         return output;
       };
       let segmentStart = 0;
-      if (!bareCR) {
-        if (previous1 === 0x0d && value.length && value[0] !== 0x0a) bareCR = true;
-        for (let at = value.indexOf(0x0d); !bareCR && at >= 0; at = value.indexOf(0x0d, at + 1)) {
-          if (at + 1 < value.length && value[at + 1] !== 0x0a) bareCR = true;
-        }
-      }
-      if (!bareCR) {
-        // The common LF/CRLF path searches newline bytes in native code;
-        // the three-byte carry keeps delimiters split across reads intact.
-        for (let index = value.indexOf(0x0a); index >= 0; index = value.indexOf(0x0a, index + 1)) {
-          const available = index - segmentStart;
-          const p1 = available >= 1 ? value[index - 1] : segmentStart === 0 ? previous1 : -1;
-          const p2 = available >= 2 ? value[index - 2] : segmentStart === 0 ? available === 1 ? previous1 : previous2 : -1;
-          const p3 = available >= 3 ? value[index - 3] : segmentStart === 0 ? available === 2 ? previous1 : available === 1 ? previous2 : previous3 : -1;
-          let delimiterLength = 0;
-          if (p1 === 0x0a) {
-            delimiterLength = p2 === 0x0d ? 3 : 2;
-          } else if (p1 === 0x0d && p2 === 0x0a) {
-            delimiterLength = p3 === 0x0d ? 4 : 3;
+      try {
+        if (!bareCR) {
+          if (previous1 === 0x0d && value.length && value[0] !== 0x0a) bareCR = true;
+          for (let at = value.indexOf(0x0d); !bareCR && at >= 0; at = value.indexOf(0x0d, at + 1)) {
+            if (at + 1 < value.length && value[at + 1] !== 0x0a) bareCR = true;
           }
-          if (delimiterLength) {
-            let frame = value.subarray(segmentStart, index + 1);
-            if (eventLength > 0) {
-              append(frame);
-              if (eventLength > SSE_WRITE_BATCH_BYTES) {
-                frame = eventBuffer.subarray(0, eventLength);
-                eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
-              } else frame = Buffer.from(eventBuffer.subarray(0, eventLength));
+        }
+        if (!bareCR) {
+          // The common LF/CRLF path searches newline bytes in native code;
+          // the three-byte carry keeps delimiters split across reads intact.
+          for (let index = value.indexOf(0x0a); index >= 0; index = value.indexOf(0x0a, index + 1)) {
+            const available = index - segmentStart;
+            const p1 = available >= 1 ? value[index - 1] : segmentStart === 0 ? previous1 : -1;
+            const p2 = available >= 2 ? value[index - 2] : segmentStart === 0 ? available === 1 ? previous1 : previous2 : -1;
+            const p3 = available >= 3 ? value[index - 3] : segmentStart === 0 ? available === 2 ? previous1 : available === 1 ? previous2 : previous3 : -1;
+            let delimiterLength = 0;
+            if (p1 === 0x0a) {
+              delimiterLength = p2 === 0x0d ? 3 : 2;
+            } else if (p1 === 0x0d && p2 === 0x0a) {
+              delimiterLength = p3 === 0x0d ? 4 : 3;
             }
-            eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = index + 1;
-            const forwarded = inspectEvent(frame, delimiterLength);
-            if (!forwarded) continue;
-            const last = pending.at(-1);
-            if (last && last.buffer === forwarded.buffer && last.byteOffset + last.byteLength === forwarded.byteOffset)
-              pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
-            else pending.push(forwarded);
-            pendingBytes += forwarded.byteLength;
+            if (delimiterLength) {
+              let frame = value.subarray(segmentStart, index + 1);
+              if (eventLength > 0) {
+                append(frame);
+                if (eventLength > SSE_WRITE_BATCH_BYTES) {
+                  frame = eventBuffer.subarray(0, eventLength);
+                  eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
+                } else frame = Buffer.from(eventBuffer.subarray(0, eventLength));
+              }
+              eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = index + 1;
+              const forwarded = inspectEvent(frame, delimiterLength);
+              if (!forwarded) continue;
+              const last = pending.at(-1);
+              if (last && last.buffer === forwarded.buffer && last.byteOffset + last.byteLength === forwarded.byteOffset)
+                pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
+              else pending.push(forwarded);
+              pendingBytes += forwarded.byteLength;
+              if (state.sawTerminal) return flush();
+            }
+          }
+          for (let index = Math.max(segmentStart, value.byteLength - 3); index < value.byteLength; index++) {
+            previous3 = previous2;previous2 = previous1;previous1 = value[index];
+          }
+          append(value.subarray(segmentStart));
+          if (eventLength > MAX_SSE_BUFFER_BYTES + 3) throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
+          return pendingBytes > 0 ? flush() : null;
+        }
+        const forward = (end, delimiterLength) => {
+          let frame = value.subarray(segmentStart, end);
+          if (eventLength > 0) {
+            append(frame);
+            // Writes may retain a Buffer after returning; never expose the reusable buffer.
+            if (eventLength > SSE_WRITE_BATCH_BYTES) {
+              frame = eventBuffer.subarray(0, eventLength);
+              eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
+            } else {
+              frame = Buffer.from(eventBuffer.subarray(0, eventLength));
+            }
+          }
+          eventLength = 0;
+          previous1 = -1;
+          previous2 = -1;
+          previous3 = -1;
+          segmentStart = end;
+          const forwarded = inspectEvent(frame, delimiterLength);
+          if (!forwarded) return;
+          const last = pending.at(-1);
+          if (last && last.buffer === forwarded.buffer
+            && last.byteOffset + last.byteLength === forwarded.byteOffset) {
+            pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
+          } else {
+            pending.push(forwarded);
+          }
+          pendingBytes += forwarded.byteLength;
+        };
+        for (let index = 0; index < value.byteLength; index += 1) {
+          const byte = value[index];
+          // A CR after an LF may be the last byte of a blank line. Wait for
+          // the next byte so split CRLF frames retain their original bytes.
+          if (previous1 === 0x0d && previous2 === 0x0a && byte !== 0x0a) {
+            forward(index, previous3 === 0x0d ? 3 : 2);
             if (state.sawTerminal) return flush();
           }
-        }
-        for (let index = Math.max(segmentStart, value.byteLength - 3); index < value.byteLength; index++) {
-          previous3 = previous2;previous2 = previous1;previous1 = value[index];
+          let delimiterLength = 0;
+          if (byte === 0x0a && previous1 === 0x0a) {
+            delimiterLength = previous2 === 0x0d ? 3 : 2;
+          } else if (byte === 0x0a && previous1 === 0x0d && previous2 === 0x0a) {
+            delimiterLength = previous3 === 0x0d ? 4 : 3;
+          } else if (byte === 0x0d && previous1 === 0x0d) {
+            delimiterLength = 2;
+            if (value[index + 1] === 0x0a) { index += 1;delimiterLength += 1; }
+          }
+          if (delimiterLength) {
+            forward(index + 1, delimiterLength);
+            if (state.sawTerminal) return flush();
+            continue;
+          }
+          previous3 = previous2;
+          previous2 = previous1;
+          previous1 = byte;
         }
         append(value.subarray(segmentStart));
-        if (eventLength > MAX_SSE_BUFFER_BYTES + 3) throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
+        if (eventLength > MAX_SSE_BUFFER_BYTES + 3) {
+          throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
+        }
         return pendingBytes > 0 ? flush() : null;
+      } catch (error) {
+        if (pendingBytes > 0 && error && typeof error === "object") error.partialFrame = flush();
+        throw error;
       }
-      const forward = (end, delimiterLength) => {
-        let frame = value.subarray(segmentStart, end);
-        if (eventLength > 0) {
-          append(frame);
-          // Writes may retain a Buffer after returning; never expose the reusable buffer.
-          if (eventLength > SSE_WRITE_BATCH_BYTES) {
-            frame = eventBuffer.subarray(0, eventLength);
-            eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
-          } else {
-            frame = Buffer.from(eventBuffer.subarray(0, eventLength));
-          }
-        }
-        eventLength = 0;
-        previous1 = -1;
-        previous2 = -1;
-        previous3 = -1;
-        segmentStart = end;
-        const forwarded = inspectEvent(frame, delimiterLength);
-        if (!forwarded) return;
-        const last = pending.at(-1);
-        if (last && last.buffer === forwarded.buffer
-          && last.byteOffset + last.byteLength === forwarded.byteOffset) {
-          pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
-        } else {
-          pending.push(forwarded);
-        }
-        pendingBytes += forwarded.byteLength;
-      };
-      for (let index = 0; index < value.byteLength; index += 1) {
-        const byte = value[index];
-        // A CR after an LF may be the last byte of a blank line. Wait for
-        // the next byte so split CRLF frames retain their original bytes.
-        if (previous1 === 0x0d && previous2 === 0x0a && byte !== 0x0a) {
-          forward(index, previous3 === 0x0d ? 3 : 2);
-          if (state.sawTerminal) return flush();
-        }
-        let delimiterLength = 0;
-        if (byte === 0x0a && previous1 === 0x0a) {
-          delimiterLength = previous2 === 0x0d ? 3 : 2;
-        } else if (byte === 0x0a && previous1 === 0x0d && previous2 === 0x0a) {
-          delimiterLength = previous3 === 0x0d ? 4 : 3;
-        } else if (byte === 0x0d && previous1 === 0x0d) {
-          delimiterLength = 2;
-          if (value[index + 1] === 0x0a) { index += 1;delimiterLength += 1; }
-        }
-        if (delimiterLength) {
-          forward(index + 1, delimiterLength);
-          if (state.sawTerminal) return flush();
-          continue;
-        }
-        previous3 = previous2;
-        previous2 = previous1;
-        previous1 = byte;
-      }
-      append(value.subarray(segmentStart));
-      if (eventLength > MAX_SSE_BUFFER_BYTES + 3) {
-        throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
-      }
-      return pendingBytes > 0 ? flush() : null;
     },
     finish() {
       if (previous1 !== 0x0d || previous2 !== 0x0a || !eventLength) return null;

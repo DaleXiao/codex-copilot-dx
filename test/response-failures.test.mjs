@@ -221,3 +221,33 @@ test("model catalog availability failures use explicit local messages distinct f
   });
   assert.equal(singleModel.message, "The selected model is not currently available in its source catalog.");
 });
+
+test("failure history requeues pending writes after a transient I/O error and bounds flush on permanently unwritable paths", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-retry-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const blockingPath = path.join(dir, "blocker");
+  await fs.writeFile(blockingPath, "occupied");
+  const file = path.join(blockingPath, "history.json");
+  let at = Date.parse("2026-11-20T05:00:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+
+  // 1. Write fails while parent is a regular file; flush() must resolve promptly without spinning and keep batch queued.
+  history.record({
+    application: "claude_app",
+    model: "mai-code-2.1",
+    origin: "upstream_event",
+    http_status: 200,
+    upstream_attempts: 1,
+  });
+  await history.flush();
+  assert.equal(history.snapshot().total, 1);
+
+  // 2. Once the path becomes writable again, a subsequent flush persists the requeued batch without data loss.
+  await fs.rm(blockingPath, { force: true });
+  await fs.mkdir(blockingPath, { recursive: true });
+  await history.flush();
+  const reloaded = createFailureHistory({ file, now: () => at }).snapshot();
+  assert.equal(reloaded.total, 1);
+  assert.equal(reloaded.groups[0].application, "claude_app");
+  assert.equal(reloaded.groups[0].phase, "stream");
+});

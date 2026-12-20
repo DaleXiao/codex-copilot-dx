@@ -273,7 +273,15 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         markUpstreamActivity();
         options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
         for (let offset = 0; offset < value.byteLength; offset += SSE_WRITE_BATCH_BYTES) {
-          const frame = transformer.push(value.subarray(offset, offset + SSE_WRITE_BATCH_BYTES));
+          let frame;
+          try {
+            frame = transformer.push(value.subarray(offset, offset + SSE_WRITE_BATCH_BYTES));
+          } catch (error) {
+            if (error?.partialFrame) {
+              if (!await forwardFrame(error.partialFrame)) return { successful: false, compacted: false };
+            }
+            throw error;
+          }
           if (!await forwardFrame(frame)) return { successful: false, compacted: false };
           if (streamState.sawTerminal) break;
         }
@@ -365,6 +373,10 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         if (terminalWritten) {
           if (!res.destroyed && !res.writableEnded) res.end();
         } else {
+          if (holdPrelude) {
+            holdPrelude = false;
+            await flushPrelude().catch(() => {});
+          }
           await endStreamWithError(res, error, options.abort, {
             response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
           });

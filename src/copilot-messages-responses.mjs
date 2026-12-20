@@ -6,6 +6,7 @@ import { webSseData } from "./stream.mjs";
 import { markRequestObservation, markUpstreamHeaders } from "./stream-performance.mjs";
 import {
   abortError,
+  admissionStreamError,
   bridgeResponseHeaders,
   classifyBridgeBodyError,
   classifyBridgeStreamError,
@@ -280,7 +281,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       }
       if (type === "response.failed" || type === "error" || (!type && event.error)) {
         const upstreamError = extractUpstreamError(event);
-        observeSourceStreamFailure(upstream, upstreamError);
+        observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
         failedEvent = sanitizeUpstreamError(upstreamError, { fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE });
         break;
       }
@@ -431,7 +432,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     }
     if (response?.status === "failed" || response?.type === "error" || (object(response) && response.error)) {
       const upstreamError = extractUpstreamError(response);
-      observeSourceStreamFailure(upstream, upstreamError);
+      observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
       const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE });
       return tagBridgedUpstreamResponse(
         Response.json({ type: "error", error: mapped.error }, {

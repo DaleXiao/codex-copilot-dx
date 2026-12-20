@@ -7,6 +7,7 @@ import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 import {
   abortError,
+  admissionStreamError,
   bridgeResponseHeaders,
   classifyBridgeBodyError,
   classifyBridgeStreamError,
@@ -120,7 +121,7 @@ async function* messageEvents(upstream, model, { signal } = {}) {
       if (!object(chunk)) throw invalidReply();
       if (chunk.error) {
         const upstreamError = extractUpstreamError(chunk);
-        observeSourceStreamFailure(upstream, upstreamError);
+        observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
         failedEvent = sanitizeUpstreamError(upstreamError, { fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE });
         break;
       }
@@ -238,7 +239,7 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
     }
     if (value?.error) {
       const upstreamError = extractUpstreamError(value);
-      observeSourceStreamFailure(upstream, upstreamError);
+      observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
       const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE });
       return tagBridgedUpstreamResponse(
         Response.json({ type: "error", error: mapped.error }, {

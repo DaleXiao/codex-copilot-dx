@@ -24,6 +24,19 @@ const SAFE_RATE_LIMIT_HEADERS = new Set([
   "traceparent",
 ]);
 const SAFE_RATE_LIMIT_PREFIXES = ["x-ratelimit-", "x-ms-ratelimit-"];
+const ADMISSION_STREAM_LIMIT_CODES = new Set([
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "ramp_limit_exceeded",
+  "concurrency_limit",
+  "concurrency_limit_exceeded",
+  "too_many_concurrent_requests",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "quota_exceeded",
+  "model_quota_exceeded",
+  "enforced_spend_limit_reached",
+]);
 
 const isObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
 
@@ -53,21 +66,36 @@ export function safeErrorCode(value) {
 export function extractUpstreamError(payload) {
   if (!isObject(payload)) return null;
   if (isObject(payload.response?.error)) return payload.response.error;
+  if (typeof payload.response?.error === "string" && payload.response.error.trim()) {
+    return extractUpstreamError(payload.response);
+  }
   if (isObject(payload.error)) return payload.error;
   if (typeof payload.error === "string" && payload.error.trim()) {
-    const code = safeErrorCode(payload.error);
+    const bareCode = safeErrorCode(payload.error);
     const description = typeof payload.error_description === "string" && payload.error_description.trim()
       ? payload.error_description
       : typeof payload.message === "string" && payload.message.trim()
         ? payload.message
         : payload.error;
     const explicitPayloadCode = typeof payload.code === "string" && payload.code.trim() ? payload.code : undefined;
-    const explicitPayloadType = typeof payload.type === "string" && payload.type.trim() && payload.type !== "error"
-      ? payload.type
+    const explicitPayloadType = typeof payload.error_type === "string" && payload.error_type.trim()
+      ? payload.error_type
+      : typeof payload.type === "string" && payload.type.trim() && payload.type !== "error"
+        ? payload.type
+        : undefined;
+    const explicitUpstreamCode = typeof payload.upstream_code === "string" && payload.upstream_code.trim()
+      ? payload.upstream_code
       : undefined;
+    const code = explicitPayloadCode || bareCode;
+    const type = explicitPayloadType || (bareCode && bareCode !== code ? bareCode : undefined);
+    const upstreamCode = explicitUpstreamCode || (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined);
     return {
-      ...(explicitPayloadCode ? { code: explicitPayloadCode } : code ? { code } : {}),
-      ...(explicitPayloadType ? { type: explicitPayloadType } : {}),
+      ...(code ? { code } : {}),
+      ...(type ? { type } : {}),
+      ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
+      ...(typeof payload.param === "string" ? { param: payload.param } : {}),
+      ...(Number.isSafeInteger(payload.limit) ? { limit: payload.limit } : {}),
+      ...(isObject(payload.details) ? { details: payload.details } : {}),
       message: description,
     };
   }
@@ -96,7 +124,7 @@ export function extractUpstreamError(payload) {
 function classifyAnthropicSemanticError(raw, httpStatus) {
   const value = String(raw || "").toLowerCase();
   if (!value) return null;
-  if (/rate_limit|ramp_limit|quota|concurrency|too_many_concurrent|credit_balance|spend_limit/.test(value)) {
+  if (/rate_limit|ramp_limit|quota|concurrency|too_many_concurrent|parallel_requests|credit_balance|spend_limit/.test(value)) {
     return { type: "rate_limit_error", status: httpStatus || 429 };
   }
   if (/overloaded|capacity|server_overloaded|service_unavailable/.test(value)) {
@@ -126,17 +154,66 @@ export function mapAnthropicErrorType(code, type, httpStatus) {
   return { type: "api_error", status: httpStatus || 502 };
 }
 
+function normalizeAdmissionLimitCode(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return "";
+  if (ADMISSION_STREAM_LIMIT_CODES.has(raw)) return raw;
+  const lower = raw.toLowerCase();
+  if (ADMISSION_STREAM_LIMIT_CODES.has(lower)) return lower;
+  if (/insufficient_quota|credit_balance|spend_limit|quota/.test(lower)) return "quota_exceeded";
+  if (/concurr|too_many_concurrent|parallel_requests/.test(lower)) return "concurrency_limit_exceeded";
+  if (/rate_limit|ramp_limit/.test(lower)) return "rate_limit_error";
+  return "";
+}
+
+export function admissionStreamError(rawError) {
+  const base = isObject(rawError) ? rawError : null;
+  if (!base) return rawError;
+  const candidates = [
+    base.details?.error_code,
+    base.upstream_code,
+    base.code,
+    base.type,
+  ];
+  let limitCode = "";
+  for (const candidate of candidates) {
+    const raw = typeof candidate === "string" ? candidate.trim() : "";
+    if (raw && ADMISSION_STREAM_LIMIT_CODES.has(raw)) {
+      limitCode = raw;
+      break;
+    }
+  }
+  if (!limitCode) {
+    for (const candidate of candidates) {
+      const normalized = normalizeAdmissionLimitCode(candidate);
+      if (normalized) {
+        limitCode = normalized;
+        break;
+      }
+    }
+  }
+  if (!limitCode) return rawError;
+  const firstSlot = base.details?.error_code || base.upstream_code || base.code || base.type;
+  if (firstSlot === limitCode) return rawError;
+  if (isObject(base.details)) {
+    return { ...base, details: { ...base.details, error_code: limitCode } };
+  }
+  return { ...base, upstream_code: limitCode };
+}
+
 export function sanitizeUpstreamError(rawError, {
   status: httpStatus,
   rawText = "",
   fallbackMessage = "Copilot failed to complete the request for Claude App.",
 } = {}) {
   const error = isObject(rawError) ? rawError : {};
-  const explicitCode = [error.code, error.details?.error_code, error.upstream_code]
+  const candidateCodes = [error.code, error.details?.error_code, error.upstream_code]
     .map(safeErrorCode)
-    .find(Boolean);
+    .filter(Boolean);
+  const explicitCode = candidateCodes[0];
+  const semanticCode = candidateCodes.find(candidate => classifyAnthropicSemanticError(candidate, httpStatus));
   const rawType = safeErrorCode(error.type) || "";
-  const { type, status } = mapAnthropicErrorType(explicitCode, rawType, httpStatus);
+  const { type, status } = mapAnthropicErrorType(semanticCode || explicitCode, rawType, httpStatus);
   const code = explicitCode || (rawType && rawType !== type ? rawType : undefined);
   const textMessage = typeof error.message === "string" && error.message.trim()
     ? boundedDiagnosticText(error.message, { maxChars: 240, fallback: "" })
@@ -253,7 +330,8 @@ export async function translateUpstreamErrorResponse(upstream, {
   let parsed = null;
   try { parsed = raw ? JSON.parse(raw) : null; } catch {}
   const extracted = extractUpstreamError(parsed);
-  if (parsed !== null) sourceResponseFeedback(upstream, parsed);
+  if (extracted) sourceResponseFeedback(upstream, { error: admissionStreamError(extracted) });
+  else if (parsed !== null) sourceResponseFeedback(upstream, parsed);
   else if (raw.trim()) sourceResponseFeedback(upstream, { error: { message: raw.slice(0, 512) } });
   await cancelSourceResponse(upstream).catch(() => {});
   settleSourceResponse(upstream, false);

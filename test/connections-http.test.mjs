@@ -1888,3 +1888,114 @@ test("Copilot Messages bridges preserve unary body read diagnostics and bare/typ
   assert.equal(typedBody.error.type, "rate_limit_error");
   assert.equal(typedBody.error.code, "vendor_busy_42");
 });
+
+test("Copilot Messages bridge aligns stream rate-limit classification with admission cooldown when generic codes are present", async () => {
+  const parseSse = raw => raw.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+
+  const cases = [
+    {
+      label: "responses-object-type",
+      bridge: "responses",
+      model: "mai-code-2.1",
+      payload: { type: "error", error: { type: "rate_limit_error", code: "upstream_error", message: "synthetic limit" } },
+    },
+    {
+      label: "responses-bare-string",
+      bridge: "responses",
+      model: "mai-code-2.1",
+      payload: { type: "error", error: "rate_limit_exceeded", code: "upstream_error", message: "synthetic limit" },
+    },
+    {
+      label: "chat-bare-string",
+      bridge: "chat",
+      model: "gpt-4o",
+      payload: { type: "error", error: "rate_limit_exceeded", code: "upstream_error", message: "synthetic limit" },
+    },
+  ];
+
+  for (const scenario of cases) {
+    let clock = 10_000_000;
+    let upstreamCalls = 0;
+    const admission = createSourceAdmission({ now: () => clock, waitTimeoutMs: 30_000 });
+    const okReply = () => scenario.bridge === "responses"
+      ? new Response([
+        `data: ${JSON.stringify({
+          type: "response.completed",
+          response: {
+            id: "resp_after_cooldown", status: "completed",
+            output: [{ type: "message", id: "msg_after", role: "assistant", content: [{ type: "output_text", text: "recovered" }] }],
+            usage: { input_tokens: 5, output_tokens: 3 },
+          },
+        })}\n\n`,
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } })
+      : new Response([
+        `data: ${JSON.stringify({ id: "chat_after", choices: [{ delta: { content: "recovered" }, finish_reason: "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    const rawClient = {
+      async responses() {
+        upstreamCalls++;
+        if (upstreamCalls === 1) {
+          return new Response(`data: ${JSON.stringify(scenario.payload)}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "retry-after": "90" },
+          });
+        }
+        return okReply();
+      },
+      async chatCompletions() {
+        upstreamCalls++;
+        if (upstreamCalls === 1) {
+          return new Response(`data: ${JSON.stringify(scenario.payload)}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "retry-after": "90" },
+          });
+        }
+        return okReply();
+      },
+    };
+    const wrapped = admission.wrap(rawClient, () => ({ source: "github", account: `acct-${scenario.label}` }));
+    const invoke = () => scenario.bridge === "responses"
+      ? copilotResponsesMessages(wrapped, {
+        model: scenario.model, stream: true, messages: [{ role: "user", content: scenario.label }],
+      }, { sourceBodyManaged: true })
+      : copilotMessages(wrapped, {
+        model: scenario.model, stream: true, messages: [{ role: "user", content: scenario.label }],
+      }, { sourceBodyManaged: true }, "chat");
+
+    const first = await invoke();
+    assert.equal(first.status, 200, scenario.label);
+    assert.equal(first.headers.get("retry-after"), "90", scenario.label);
+    const events = parseSse(await first.text());
+    assert.equal(events.length, 1, scenario.label);
+    assert.equal(events[0].type, "error", scenario.label);
+    assert.equal(events[0].error.type, "rate_limit_error", scenario.label);
+    assert.equal(events[0].error.code, "upstream_error", scenario.label);
+    assert.equal(events[0].error.message, "synthetic limit", scenario.label);
+    assert.equal(upstreamCalls, 1, scenario.label);
+
+    const [groupSnapshot] = admission.snapshot();
+    assert.equal(groupSnapshot.model_limits.length, 1, scenario.label);
+    assert.equal(groupSnapshot.model_limits[0].reason, "rate", scenario.label);
+    assert.equal(groupSnapshot.model_limits[0].retry_after_ms, 90_000, scenario.label);
+
+    // Second request during advised cooldown stays local and does not hit upstream.
+    clock += 10_000;
+    await assert.rejects(
+      invoke(),
+      error => error.statusCode === 429 && error.code === "ccdx_source_limited" && error.retryAfterMs === 80_000,
+      scenario.label,
+    );
+    assert.equal(upstreamCalls, 1, scenario.label);
+
+    // After the cooldown expires, requests resume reaching upstream.
+    clock += 80_000;
+    const third = await invoke();
+    assert.equal(third.status, 200, scenario.label);
+    const recoveredEvents = parseSse(await third.text());
+    assert.equal(recoveredEvents.at(-1).type, "message_stop", scenario.label);
+    assert.equal(upstreamCalls, 2, scenario.label);
+    admission.close();
+  }
+});

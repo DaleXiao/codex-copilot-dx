@@ -997,6 +997,11 @@ try {
         assert.equal(await page.locator("#usage-tokens-pane").isVisible(), true);
         await page.locator("#usage-analytics > summary").click();
         await page.waitForFunction(() => document.querySelectorAll(".calendar-day").length === 365);
+        const calendarCell = await page.locator(".calendar-day").first().evaluate(element => {
+          const style = getComputedStyle(element);
+          return [style.width, style.height, style.borderRadius];
+        });
+        assert.deepEqual(calendarCell, ["12px", "12px", "2px"], "Use compact rounded squares for the usage calendar");
         await page.waitForFunction(() => !document.getElementById("refresh-usage").disabled);
         await page.locator("#usage-provider").selectOption("m365");
         await page.waitForFunction(() => !document.getElementById("refresh-usage").disabled && !document.getElementById("usage-body").textContent.includes("gpt-6.1-sol"));
@@ -1046,6 +1051,13 @@ try {
         const [from, to] = rangeDays.slice(-2);
         assert.ok(from < to);
         await page.locator("#usage-range-form").evaluate(form => { form.closest("details").open = true; });
+        const dateControls = await page.locator('#usage-range-form input[type="date"]').evaluateAll(inputs => inputs.map(input => {
+          const date = getComputedStyle(input), select = getComputedStyle(document.getElementById("analytics-range"));
+          return date.borderTopStyle === "solid" && date.borderTopWidth === "1px"
+            && date.borderTopColor === date.borderBottomColor && date.borderTopColor === select.borderTopColor
+            && date.backgroundColor === select.backgroundColor && date.color === select.color && date.height === select.height;
+        }));
+        assert.deepEqual(dateControls, [true, true], "Native date fields share the dashboard's themed control surface and border");
         await page.locator("#usage-range-from").fill(from);
         await page.locator("#usage-range-to").fill(to);
         const rangeRoute = "**/_ccdx/ui/usage*";

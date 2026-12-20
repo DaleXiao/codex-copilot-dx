@@ -1,34 +1,42 @@
 import { randomUUID } from "node:crypto";
-import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.mjs";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
+import { markRequestObservation, markUpstreamHeaders } from "./stream-performance.mjs";
+import {
+  abortError,
+  bridgeResponseHeaders,
+  classifyBridgeStreamError,
+  extractUpstreamError,
+  incompleteStreamError,
+  sanitizeUpstreamError,
+  tagBridgedUpstreamResponse,
+  translateUpstreamErrorResponse,
+  unsupportedRequest,
+} from "./copilot-messages-errors.mjs";
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_BYTES = 1024 * 1024;
+const REASONING_STATE_FORMAT = "ccdx-copilot-reasoning-v1";
 const DEFAULT_KEEPALIVE_MS = 5000;
-const SAFE_ERROR_CODE = /^[a-z0-9_.:-]{1,64}$/i;
-const SAFE_RETRY_AFTER = /^[\d\w,: +-]{1,64}$/;
-const abortError = signal => signal?.reason instanceof Error
-  ? signal.reason
-  : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
-const invalidReply = () => httpError("Copilot returned an invalid Responses reply for Claude App.", 502);
-const unsupported = () => httpError("This Copilot Responses model supports text, inline images and client tools through Claude App.", 400);
+const RESPONSES_UPSTREAM_FAILED_MESSAGE = "Copilot failed to complete the Responses request for Claude App.";
+const invalidReply = () => Object.assign(httpError("Copilot returned an invalid Responses reply for Claude App.", 502),
+  { code: "ccdx_copilot_messages_reply_invalid" });
 const invalidTools = () => Object.assign(httpError("Claude App must submit one result for each tool call before continuing.", 400),
-  { code: "ccdx_copilot_messages_tool_results" });
-const opaqueState = () => Object.assign(httpError("This Copilot reply requires reasoning state that Claude App cannot replay.", 502),
-  { code: "ccdx_copilot_messages_reasoning_state" });
+  { code: "ccdx_copilot_messages_tool_results", errorType: "invalid_request_error", param: "messages" });
+const invalidReasoningState = () => Object.assign(httpError("This Claude conversation contains invalid reasoning state for the selected Copilot model.", 400),
+  { code: "ccdx_copilot_messages_reasoning_state_invalid", errorType: "invalid_request_error", param: "messages" });
 const object = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const hasId = value => typeof value === "string" && value.trim().length > 0;
 const toolChoices = { auto: "auto", any: "required", none: "none" };
 const textPart = text => ({ type: "input_text", text });
 
-function blocks(value) {
+function blocks(value, param = "messages") {
   if (typeof value === "string") return [{ type: "text", text: value }];
   if (Array.isArray(value)) return value;
   if (value == null) return [];
-  throw unsupported();
+  throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Message content must be text or an array of content blocks.", param);
 }
 
 function inputPart(part) {
@@ -38,23 +46,46 @@ function inputPart(part) {
     && /^image\/(png|jpeg|gif|webp)$/.test(source.media_type)) {
     return { type: "input_image", image_url: `data:${source.media_type};base64,${source.data}`, detail: "auto" };
   }
-  throw unsupported();
+  if (part?.type === "image") {
+    throw unsupportedRequest("ccdx_copilot_messages_image_unsupported", "Only inline base64 PNG, JPEG, GIF and WebP images are supported on this Copilot Responses route.", "messages");
+  }
+  throw unsupportedRequest("ccdx_copilot_messages_content_unsupported", "Unsupported content block type for this Copilot Responses model; only text, inline images and client tools are supported.", "messages");
 }
 
-function responsesInput(messages) {
-  const input = [], seen = new Set(), pending = new Set();
+function redactedThinking(model, item) {
+  if (!hasId(item.id) || !hasId(item.encrypted_content)) throw invalidReply();
+  const wrapped = Buffer.from(JSON.stringify([REASONING_STATE_FORMAT, model, item.id, item.encrypted_content]));
+  if (wrapped.length > MAX_REPLY_BYTES) throw invalidReply();
+  return { type: "redacted_thinking", data: wrapped.toString("base64") };
+}
+
+function copilotReasoning(model, data) {
+  if (typeof data !== "string" || data.length > 4 * Math.ceil(MAX_REPLY_BYTES / 3)) throw invalidReasoningState();
+  const wrapped = Buffer.from(data, "base64");
+  if (wrapped.length > MAX_REPLY_BYTES || wrapped.toString("base64") !== data) throw invalidReasoningState();
+  let state;
+  try { state = JSON.parse(wrapped.toString("utf8")); } catch { throw invalidReasoningState(); }
+  if (!Array.isArray(state) || state.length !== 4 || state[0] !== REASONING_STATE_FORMAT || state[1] !== model
+    || !hasId(state[2]) || !hasId(state[3])) throw invalidReasoningState();
+  return { type: "reasoning", id: state[2], summary: [], encrypted_content: state[3] };
+}
+
+function responsesInput(messages, model) {
+  const input = [], seen = new Set(), pending = new Set(), reasoning = new Set();
   for (const message of messages) {
-    if (!["user", "assistant", "system"].includes(message?.role)) throw unsupported();
+    if (!["user", "assistant", "system"].includes(message?.role)) {
+      throw unsupportedRequest("ccdx_copilot_messages_role_unsupported", "Message role must be user, assistant or system.", "messages");
+    }
     const role = message.role;
     let content = [];
     const flush = () => {
       if (content.length) input.push({ role, content });
       content = [];
     };
-    for (const part of blocks(message.content)) {
+    for (const part of blocks(message.content, "messages")) {
       if (part?.type === "tool_result" && role === "user") {
         if (!pending.delete(part.tool_use_id) || content.length) throw invalidTools();
-        const output = blocks(part.content).map(inputPart);
+        const output = blocks(part.content, "messages").map(inputPart);
         if (part.is_error) output.unshift(textPart("Tool reported an error."));
         input.push({ type: "function_call_output", call_id: part.tool_use_id, output: output.length ? output : "" });
       } else if (role === "assistant" && part?.type === "tool_use") {
@@ -62,10 +93,19 @@ function responsesInput(messages) {
         seen.add(part.id);
         flush();
         input.push({ type: "function_call", call_id: part.id, name: part.name, arguments: JSON.stringify(part.input) });
+      } else if (role === "assistant" && part?.type === "redacted_thinking") {
+        if (pending.size) throw invalidTools();
+        const item = copilotReasoning(model, part.data);
+        if (reasoning.has(item.id)) throw invalidReasoningState();
+        reasoning.add(item.id);
+        flush();
+        input.push(item);
       } else {
         if (pending.size) throw invalidTools();
         if (role === "assistant") {
-          if (part?.type !== "text" || typeof part.text !== "string") throw unsupported();
+          if (part?.type !== "text" || typeof part.text !== "string") {
+            throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Responses route support text, tool_use and redacted_thinking blocks.", "messages");
+          }
           content.push({ type: "output_text", text: part.text, annotations: [] });
         } else {
           content.push(inputPart(part));
@@ -75,7 +115,7 @@ function responsesInput(messages) {
     flush();
     if (role === "assistant") {
       if (pending.size) throw invalidTools();
-      for (const part of blocks(message.content)) if (part?.type === "tool_use") pending.add(part.id);
+      for (const part of blocks(message.content, "messages")) if (part?.type === "tool_use") pending.add(part.id);
     }
   }
   if (pending.size) throw invalidTools();
@@ -84,22 +124,41 @@ function responsesInput(messages) {
 
 function responsesBody(body, reasoningEfforts) {
   const thinking = body.thinking?.type;
-  if ((thinking && !["adaptive", "disabled"].includes(thinking)) || body.output_config?.format || body.stop_sequences?.length
-    || body.top_k !== undefined || (body.tools !== undefined && !Array.isArray(body.tools))) throw unsupported();
+  if (thinking && !["adaptive", "disabled"].includes(thinking)) {
+    throw unsupportedRequest("ccdx_copilot_messages_thinking_unsupported", "This Copilot Responses model only supports adaptive or disabled thinking configuration.", "thinking");
+  }
+  if (body.output_config?.format) {
+    throw unsupportedRequest("ccdx_copilot_messages_output_format_unsupported", "Structured output_config.format is not supported on this Copilot Responses route.", "output_config.format");
+  }
+  if (body.stop_sequences?.length) {
+    throw unsupportedRequest("ccdx_copilot_messages_stop_sequences_unsupported", "stop_sequences is not supported on this Copilot Responses route.", "stop_sequences");
+  }
+  if (body.top_k !== undefined) {
+    throw unsupportedRequest("ccdx_copilot_messages_top_k_unsupported", "top_k is not supported on this Copilot Responses route.", "top_k");
+  }
+  if (body.tools !== undefined && !Array.isArray(body.tools)) {
+    throw unsupportedRequest("ccdx_copilot_messages_tools_invalid", "tools must be an array of custom tool definitions.", "tools");
+  }
   // Adaptive thinking alone leaves the upstream default in place.
   const effort = reasoningEfforts.length ? body.output_config?.effort : undefined;
   if (effort !== undefined && !reasoningEfforts.includes(effort))
-    throw Object.assign(httpError("This model does not declare the selected reasoning level. Choose a supported level.", 400), { code: "ccdx_api_effort_unavailable" });
-  const system = blocks(body.system);
-  if (system.some(part => part?.type !== "text" || typeof part.text !== "string")) throw unsupported();
+    throw Object.assign(httpError("This model does not declare the selected reasoning level. Choose a supported level.", 400), { code: "ccdx_api_effort_unavailable", errorType: "invalid_request_error", param: "output_config.effort" });
+  const system = blocks(body.system, "system");
+  if (system.some(part => part?.type !== "text" || typeof part.text !== "string")) {
+    throw unsupportedRequest("ccdx_copilot_messages_system_unsupported", "System prompts on this Copilot Responses route must contain only text blocks.", "system");
+  }
   const tools = body.tools?.map(tool => {
-    if ((tool?.type && tool.type !== "custom") || !hasId(tool?.name) || !object(tool.input_schema)) throw unsupported();
+    if ((tool?.type && tool.type !== "custom") || !hasId(tool?.name) || !object(tool.input_schema)) {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Only custom client tools with a name and object input_schema are supported on this Copilot Responses route.", "tools");
+    }
     return { type: "function", name: tool.name, parameters: tool.input_schema, strict: tool.strict === true,
       ...(typeof tool.description === "string" ? { description: tool.description } : {}) };
   });
   const choice = body.tool_choice;
-  if (choice && !(choice.type === "tool" ? tools?.some(tool => tool.name === choice.name) : Object.hasOwn(toolChoices, choice.type))) throw unsupported();
-  return { model: body.model, input: responsesInput(body.messages), store: false, stream: body.stream === true,
+  if (choice && !(choice.type === "tool" ? tools?.some(tool => tool.name === choice.name) : Object.hasOwn(toolChoices, choice.type))) {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_choice_unsupported", "Unsupported tool_choice for this Copilot Responses route.", "tool_choice");
+  }
+  return { model: body.model, input: responsesInput(body.messages, body.model), store: false, stream: body.stream === true,
     include: ["reasoning.encrypted_content"],
     ...(effort === undefined ? {} : { reasoning: { effort } }),
     ...(system.length ? { instructions: system.map(part => part.text).join("\n\n") } : {}),
@@ -119,71 +178,22 @@ function usageFor(value) {
 }
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
+const reasoningKey = id => "reasoning:" + id;
 
-function mapAnthropicErrorType(code, type) {
-  const value = String(code || type || "").toLowerCase();
-  if (/rate_limit|ramp_limit|quota|concurrency|too_many_concurrent|credit_balance|spend_limit/.test(value)) {
-    return { type: "rate_limit_error", status: 429 };
-  }
-  if (/overloaded|capacity|server_overloaded|service_unavailable/.test(value)) {
-    return { type: "overloaded_error", status: 529 };
-  }
-  if (/invalid_request|context_length|max_tokens|content_filter|bad_request/.test(value)) {
-    return { type: "invalid_request_error", status: 400 };
-  }
-  return { type: "api_error", status: 502 };
-}
-
-function extractUpstreamError(payload) {
-  if (!object(payload)) return null;
-  if (object(payload.response?.error)) return payload.response.error;
-  if (object(payload.error)) return payload.error;
-  if (payload.type === "error" || payload.status === "failed") {
-    return {
-      ...(typeof payload.code === "string" ? { code: payload.code } : {}),
-      ...(typeof payload.error_type === "string" ? { type: payload.error_type }
-        : typeof payload.type === "string" && payload.type !== "error" ? { type: payload.type } : {}),
-      ...(typeof payload.message === "string" ? { message: payload.message } : {}),
-      ...(typeof payload.param === "string" ? { param: payload.param } : {}),
-      ...(Number.isSafeInteger(payload.limit) ? { limit: payload.limit } : {}),
-      ...(object(payload.details) ? { details: payload.details } : {}),
-      ...(typeof payload.upstream_code === "string" ? { upstream_code: payload.upstream_code } : {}),
-    };
-  }
-  return null;
-}
-
-function safeErrorCode(value) {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed || !SAFE_ERROR_CODE.test(trimmed)) return undefined;
-  return redactDiagnosticText(trimmed) === trimmed ? trimmed : undefined;
-}
-
-function sanitizeUpstreamError(rawError) {
-  const error = object(rawError) ? rawError : {};
-  const code = [error.code, error.details?.error_code, error.upstream_code]
-    .map(safeErrorCode)
-    .find(Boolean);
-  const rawType = safeErrorCode(error.type) || "";
-  const { type, status } = mapAnthropicErrorType(code, rawType);
-  const rawMessage = typeof error.message === "string" && error.message.trim()
-    ? boundedDiagnosticText(error.message, { maxChars: 240, fallback: "" })
-    : "";
-  const message = rawMessage || "Copilot failed to complete the Responses request for Claude App.";
-  return { status, error: { type, ...(code ? { code } : {}), message } };
-}
-
-function responseResult(response, declaredTools, previousCalls, fragments = new Map()) {
+function responseResult(response, model, declaredTools, previousCalls, fragments = new Map()) {
   const incomplete = response?.status === "incomplete";
   const reason = response?.incomplete_details?.reason;
   if (!Array.isArray(response?.output) || (response.status !== "completed" &&
     !(incomplete && ["max_output_tokens", "content_filter"].includes(reason)))) throw invalidReply();
-  const result = [], calls = new Set();
+  const result = [], calls = new Set(), reasoning = new Set();
   let refusal = false;
   for (const [index, item] of response.output.entries()) {
     if (item?.type === "reasoning") {
-      if (item.encrypted_content) throw opaqueState();
+      if (item.encrypted_content) {
+        if (reasoning.has(item.id)) throw invalidReply();
+        reasoning.add(item.id);
+        result.push({ key: reasoningKey(item.id), block: redactedThinking(model, item) });
+      }
     } else if (item?.type === "message") {
       if (item.role !== "assistant" || !Array.isArray(item.content)) throw invalidReply();
       for (const [partIndex, part] of item.content.entries()) {
@@ -222,8 +232,8 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     return encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   };
   const message = messageHead(model, "msg_" + randomUUID());
-  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set();
-  let index = 0, active, final, failedEvent, started = false, accepted = false, bytes = 0;
+  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
+  let index = 0, active, final, failedEvent, started = false, accepted = false, bytes = 0, deferText = false;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
   try {
     for await (const data of webSseData(upstream)) {
@@ -231,9 +241,10 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       bytes += Buffer.byteLength(data);
       if (bytes > MAX_REPLY_BYTES) throw invalidReply();
       const event = JSON.parse(data);
+      if (!object(event)) throw invalidReply();
       const type = event.type;
       if (type === "response.completed" || type === "response.incomplete") {
-        final = responseResult(event.response, declaredTools, previousCalls, fragments);
+        final = responseResult(event.response, model, declaredTools, previousCalls, fragments);
         for (const [key, parts] of streamed) {
           const match = final.result.find(item => item.key === key || item.fallbackKey === key);
           if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
@@ -243,11 +254,18 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         sourceResponseAccepted(upstream);
         break;
       }
-      if (type === "response.failed" || type === "error") {
+      if (type === "response.failed" || type === "error" || (!type && event.error)) {
         const upstreamError = extractUpstreamError(event);
         observeSourceStreamFailure(upstream, upstreamError);
-        failedEvent = sanitizeUpstreamError(upstreamError);
+        failedEvent = sanitizeUpstreamError(upstreamError, { fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE });
         break;
+      }
+      if ((type === "response.output_item.added" || type === "response.output_item.done") && event.item?.type === "reasoning") {
+        const key = event.item.id ?? event.output_index;
+        if (type === "response.output_item.added") pendingReasoning.add(key);
+        else pendingReasoning.delete(key);
+        // Intermediate ciphertext can differ from the final replayable state.
+        if (event.item.encrypted_content) deferText = true;
       }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
         if (!hasId(event.item_id)) throw invalidReply();
@@ -256,7 +274,8 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
         fragments.set(event.item_id, args);
       }
-      if (type !== "response.output_text.delta") {
+      if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
+      if (type !== "response.output_text.delta" || deferText) {
         if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
           if (!started) { yield start(); started = true; }
           yield emit("ping");
@@ -283,13 +302,18 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       yield emit("error", { error: failedEvent.error });
       return;
     }
-    if (!final) throw invalidReply();
+    if (!final) throw incompleteStreamError();
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, true);
     if (!started) yield start();
     if (active) yield emit("content_block_stop", { index: index++ });
     for (const { key, block } of final.result) {
       if (matchedKeys.has(key)) continue;
+      if (block.type === "redacted_thinking") {
+        yield emit("content_block_start", { index, content_block: block });
+        yield emit("content_block_stop", { index: index++ });
+        continue;
+      }
       const tool = block.type === "tool_use";
       yield emit("content_block_start", { index, content_block: tool ? { ...block, input: {} } : { ...block, text: "" } });
       yield emit("content_block_delta", { index, delta: tool
@@ -303,8 +327,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, false);
-    const reason = error.code === "ccdx_copilot_messages_reasoning_state" ? opaqueState() : invalidReply();
-    yield emit("error", { error: { type: "api_error", ...(reason.code ? { code: reason.code } : {}), message: reason.message } });
+    yield emit("error", { error: classifyBridgeStreamError(error, invalidReply()) });
   } finally {
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, accepted);
@@ -322,7 +345,15 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   const declaredTools = new Set(native.tools?.map(tool => tool.name));
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
-  if (!upstream.ok) return upstream;
+  markUpstreamHeaders(upstream.status);
+  if (native.reasoning) markRequestObservation({ reasoning_effort_sent: native.reasoning.effort });
+  if (!upstream.ok) {
+    return translateUpstreamErrorResponse(upstream, {
+      signal: options.signal,
+      label: "Copilot Responses error reply",
+      fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE,
+    });
+  }
   holdSourceResponse(upstream);
   if (body.stream) {
     const events = translateEvents(upstream, body.model, declaredTools, previousCalls, {
@@ -341,7 +372,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
         await events.return();
         settleSourceResponse(upstream, false);
       },
-    }), { headers: { "Content-Type": "text/event-stream" } });
+    }), { headers: bridgeResponseHeaders(upstream.headers, "text/event-stream") });
   }
   let accepted = false;
   try {
@@ -353,20 +384,30 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     } catch (error) {
       if (options.signal?.aborted) throw error;
       sourceResponseFailed(upstream);
-      throw invalidReply();
+      if (error instanceof SyntaxError) throw invalidReply();
+      if (error?.code && Number.isInteger(error?.statusCode)) throw error;
+      const classified = classifyBridgeStreamError(error, invalidReply());
+      throw Object.assign(httpError(classified.message, 502), {
+        code: classified.code,
+        ...(classified.diagnostic ? { transport: classified.diagnostic } : {}),
+        cause: error,
+      });
     }
-    if (response?.status === "failed" || response?.type === "error") {
+    if (response?.status === "failed" || response?.type === "error" || (object(response) && response.error)) {
       const upstreamError = extractUpstreamError(response);
       observeSourceStreamFailure(upstream, upstreamError);
-      const mapped = sanitizeUpstreamError(upstreamError);
-      const headers = {};
-      const retryAfter = upstream.headers?.get?.("retry-after");
-      if (retryAfter && SAFE_RETRY_AFTER.test(retryAfter)) headers["Retry-After"] = retryAfter;
-      return Response.json({ type: "error", error: mapped.error }, { status: mapped.status, headers });
+      const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE });
+      return tagBridgedUpstreamResponse(
+        Response.json({ type: "error", error: mapped.error }, {
+          status: mapped.status,
+          headers: bridgeResponseHeaders(upstream.headers, "application/json"),
+        }),
+        { upstreamStatus: upstream.status, origin: "upstream_response" },
+      );
     }
     let reply;
     try {
-      reply = responseResult(response, declaredTools, previousCalls);
+      reply = responseResult(response, body.model, declaredTools, previousCalls);
     } catch (error) {
       sourceResponseFailed(upstream);
       throw error;
@@ -374,7 +415,8 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     accepted = true;
     sourceResponseAccepted(upstream);
     return Response.json({ ...messageHead(body.model, response.id || "msg_" + randomUUID()),
-      content: reply.result.map(item => item.block), usage: reply.usage, stop_reason: reply.stop });
+      content: reply.result.map(item => item.block), usage: reply.usage, stop_reason: reply.stop },
+      { headers: bridgeResponseHeaders(upstream.headers, "application/json") });
   } finally {
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, accepted);

@@ -168,12 +168,22 @@ function rewriteMessageStartWire(wireText, value, clientModel) {
 export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clientModel = null, options = null) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const canSkipDelta = typeof options?.canSkipDelta === "function" ? options.canSkipDelta : null;
+  const shouldStop = typeof options?.shouldStop === "function" ? options.shouldStop : null;
   let pendingUtf8 = false;
+  let stopped = false;
   let lineChunks = [], lineBytes = 0;
   let data = [], frameBytes = 0;
   let wireChunks = [], wireBytes = 0;
   let output = [];
   let pendingCR = false, bareCR = false, optionalLF = false;
+
+  const validateUtf8 = slice => {
+    if (!slice.length) return;
+    if (pendingUtf8 || !isAscii(slice)) {
+      decoder.decode(slice, { stream: true });
+      pendingUtf8 = slice[slice.length - 1] >= 0x80;
+    }
+  };
 
   const checkBareJsonError = text => {
     let error;
@@ -199,6 +209,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
       } else {
         output.push(frameSlice);
       }
+      if (shouldStop?.()) stopped = true;
       return;
     }
     if (dataParts !== null) {
@@ -211,6 +222,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
       } else {
         output.push(frameSlice);
       }
+      if (shouldStop?.()) stopped = true;
       return;
     }
     output.push(frameSlice);
@@ -240,6 +252,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
     }
     data.length = 0;
     frameBytes = 0;
+    if (!skipped && value !== undefined && shouldStop?.()) stopped = true;
   };
 
   const pushBufferedLine = (lineBuf, endingBuf) => {
@@ -275,7 +288,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
     pushBufferedLine(joined, endingBuf);
   };
 
-  function consume(buf) {
+  function consume(buf, chunkAscii) {
     if (!buf.length) return;
     let start = 0;
     if (!bareCR) {
@@ -287,6 +300,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
         else lineChunks[lineChunks.length - 1] = last.subarray(0, -1);
         lineBytes--;
         completeBufferedLine(CR_BUF);
+        if (stopped) return;
       }
     }
     if (!bareCR) {
@@ -298,7 +312,7 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
           if (cr + 1 < buf.length && buf[cr + 1] !== 0x0a) { chunkHasBareCR = true; break; }
         }
         if (!chunkHasBareCR) {
-          let frameStart = 0;
+          let frameStart = 0, validated = 0;
           let localWireBytes = 0, localFrameBytes = 0;
           let dataStart = -1, dataEnd = -1, dataParts = null;
           let pos = 0;
@@ -311,6 +325,10 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
             localWireBytes += lineLen + 1;
             if (localWireBytes > maxBytes) throw new Error("Claude stream event exceeds its limit");
             if (contentLen === 0) {
+              if (!chunkAscii) {
+                validateUtf8(buf.subarray(validated, nl + 1));
+                validated = nl + 1;
+              }
               const slice = buf.subarray(frameStart, nl + 1);
               emitContiguousFrame(slice, dataStart >= 0 ? dataStart - frameStart : -1, dataEnd >= 0 ? dataEnd - frameStart : -1, dataParts);
               frameStart = nl + 1;
@@ -319,7 +337,12 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
               dataStart = -1;
               dataEnd = -1;
               dataParts = null;
+              if (stopped) return;
             } else if (buf[pos] === 0x7b /* { */) {
+              if (!chunkAscii) {
+                validateUtf8(buf.subarray(validated, nl + 1));
+                validated = nl + 1;
+              }
               checkBareJsonError(buf.toString("utf8", pos, contentEnd));
             } else if (hasDataPrefix(buf, pos, contentEnd)) {
               const valStart = pos + (contentLen > 5 && buf[pos + 5] === 0x20 ? 6 : 5);
@@ -337,6 +360,9 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
               }
             }
             pos = nl + 1;
+          }
+          if (!chunkAscii && validated < buf.length) {
+            validateUtf8(buf.subarray(validated, buf.length));
           }
           if (frameStart < pos) {
             wireChunks.push(buf.subarray(frameStart, pos));
@@ -362,16 +388,20 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
         const partLen = end - start;
         if (lineChunks.length === 0 && newline >= 0) {
           if (partLen > maxBytes || wireBytes + partLen > maxBytes) throw new Error("Claude stream line exceeds its limit");
+          if (!chunkAscii) validateUtf8(buf.subarray(start, newline + 1));
           pushBufferedLine(buf.subarray(start, end), LF_BUF);
+          if (stopped) return;
           start = newline + 1;
           if (nextCR >= 0 && nextCR === end - 1) nextCR = buf.indexOf(0x0d, start);
           continue;
         }
         lineBytes += partLen;
         if (lineBytes > maxBytes || wireBytes + lineBytes > maxBytes) throw new Error("Claude stream line exceeds its limit");
+        if (!chunkAscii) validateUtf8(buf.subarray(start, newline < 0 ? end : newline + 1));
         if (partLen) lineChunks.push(buf.subarray(start, end));
         if (newline < 0) break;
         completeBufferedLine(LF_BUF);
+        if (stopped) return;
         start = newline + 1;
         if (nextCR >= 0 && nextCR === end - 1) nextCR = buf.indexOf(0x0d, start);
       }
@@ -380,12 +410,24 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
 
     if (optionalLF) {
       optionalLF = false;
-      if (buf[start] === 0x0a) { output.push(LF_BUF); start++; }
+      if (buf[start] === 0x0a) {
+        if (!chunkAscii) validateUtf8(buf.subarray(start, start + 1));
+        output.push(LF_BUF);
+        start++;
+      }
     }
     if (pendingCR && start < buf.length) {
       pendingCR = false;
-      if (buf[start] === 0x0a) { completeBufferedLine(CRLF_BUF); start++; }
-      else { bareCR = true; completeBufferedLine(CR_BUF); }
+      if (buf[start] === 0x0a) {
+        if (!chunkAscii) validateUtf8(buf.subarray(start, start + 1));
+        completeBufferedLine(CRLF_BUF);
+        if (stopped) return;
+        start++;
+      } else {
+        bareCR = true;
+        completeBufferedLine(CR_BUF);
+        if (stopped) return;
+      }
     }
     while (start < buf.length) {
       const lf = buf.indexOf(0x0a, start), cr = buf.indexOf(0x0d, start);
@@ -393,78 +435,156 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
       const partLen = end - start;
       lineBytes += partLen;
       if (lineBytes > maxBytes || wireBytes + lineBytes > maxBytes) throw new Error("Claude stream line exceeds its limit");
-      if (partLen) lineChunks.push(buf.subarray(start, end));
+      if (partLen) {
+        if (!chunkAscii) validateUtf8(buf.subarray(start, end));
+        lineChunks.push(buf.subarray(start, end));
+      }
       if (end === buf.length) break;
-      if (buf[end] === 0x0a) { completeBufferedLine(LF_BUF); start = end + 1; continue; }
+      if (buf[end] === 0x0a) {
+        if (!chunkAscii) validateUtf8(buf.subarray(end, end + 1));
+        completeBufferedLine(LF_BUF);
+        if (stopped) return;
+        start = end + 1;
+        continue;
+      }
       if (end + 1 === buf.length) {
-        if (bareCR && lineBytes === 0) { completeBufferedLine(CR_BUF); optionalLF = true; }
-        else pendingCR = true;
+        if (!chunkAscii) validateUtf8(buf.subarray(end, end + 1));
+        if (bareCR && lineBytes === 0) {
+          completeBufferedLine(CR_BUF);
+          if (stopped) return;
+          optionalLF = true;
+        } else {
+          pendingCR = true;
+        }
         break;
       }
-      if (buf[end + 1] === 0x0a) { completeBufferedLine(CRLF_BUF); start = end + 2; }
-      else { bareCR = true; completeBufferedLine(CR_BUF); start = end + 1; }
+      if (buf[end + 1] === 0x0a) {
+        if (!chunkAscii) validateUtf8(buf.subarray(end, end + 2));
+        completeBufferedLine(CRLF_BUF);
+        if (stopped) return;
+        start = end + 2;
+      } else {
+        if (!chunkAscii) validateUtf8(buf.subarray(end, end + 1));
+        bareCR = true;
+        completeBufferedLine(CR_BUF);
+        if (stopped) return;
+        start = end + 1;
+      }
     }
   }
 
   return {
     write(chunk) {
       output = [];
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      if (!buf.length) return output;
-      if (pendingUtf8 || !isAscii(buf)) {
-        decoder.decode(buf, { stream: true });
-        pendingUtf8 = buf[buf.length - 1] >= 0x80;
+      if (stopped || shouldStop?.()) {
+        stopped = true;
+        return output;
       }
-      consume(buf);
-      return output;
+      try {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (!buf.length) return output;
+        const chunkAscii = !pendingUtf8 && isAscii(buf);
+        consume(buf, chunkAscii);
+        return output;
+      } catch (error) {
+        if (output.length && error && typeof error === "object") error.partialFrames = output;
+        throw error;
+      }
     },
     finish() {
       output = [];
-      if (pendingUtf8) {
-        pendingUtf8 = false;
-        decoder.decode();
+      if (stopped || shouldStop?.()) {
+        stopped = true;
+        return output;
       }
-      if (pendingCR) { pendingCR = false; completeBufferedLine(CR_BUF); }
-      if (!bareCR && lineChunks.length > 0 && lineChunks[lineChunks.length - 1][lineChunks[lineChunks.length - 1].length - 1] === 0x0d) {
-        const last = lineChunks[lineChunks.length - 1];
-        if (last.length === 1) lineChunks.pop();
-        else lineChunks[lineChunks.length - 1] = last.subarray(0, -1);
-        lineBytes--;
-        completeBufferedLine(CR_BUF);
+      try {
+        if (pendingUtf8) {
+          pendingUtf8 = false;
+          decoder.decode();
+        }
+        if (pendingCR) { pendingCR = false; completeBufferedLine(CR_BUF); if (stopped) return output; }
+        if (!bareCR && lineChunks.length > 0 && lineChunks[lineChunks.length - 1][lineChunks[lineChunks.length - 1].length - 1] === 0x0d) {
+          const last = lineChunks[lineChunks.length - 1];
+          if (last.length === 1) lineChunks.pop();
+          else lineChunks[lineChunks.length - 1] = last.subarray(0, -1);
+          lineBytes--;
+          completeBufferedLine(CR_BUF);
+          if (stopped) return output;
+        }
+        if (lineChunks.length) { completeBufferedLine(null); if (stopped) return output; }
+        if (wireChunks.length) {
+          const tail = Buffer.from("\n\n");
+          wireChunks.push(tail);
+          wireBytes += 2;
+        }
+        flushBufferedFrame();
+        return output;
+      } catch (error) {
+        if (output.length && error && typeof error === "object") error.partialFrames = output;
+        throw error;
       }
-      if (lineChunks.length) completeBufferedLine(null);
-      if (wireChunks.length) {
-        const tail = Buffer.from("\n\n");
-        wireChunks.push(tail);
-        wireBytes += 2;
-      }
-      flushBufferedFrame();
-      return output;
     },
   };
 }
 
 // Only schema-recovery responses need this extra frame pass. Keep the ordinary
 // Messages parser unchanged so normal streams do not pay for tool validation.
-export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, guard, restore) {
-  const pending = [], observer = createMessagesObserver(event => pending.push(event), maxBytes, clientModel);
+export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, guard, restore, options = null) {
+  const shouldStop = typeof options?.shouldStop === "function" ? options.shouldStop : null;
+  let stopped = false;
+  const pending = [], observer = createMessagesObserver(
+    event => pending.push(event),
+    maxBytes,
+    clientModel,
+    shouldStop ? {
+      shouldStop: () => {
+        if (stopped || shouldStop()) return true;
+        const last = pending.at(-1);
+        return last?.type === "message_stop" || last?.type === "error";
+      },
+    } : null,
+  );
   const filter = frames => {
     const output = [];
-    for (const chunk of frames) {
-      const parts = chunk.toString("utf8").split(/\r\n|\r|\n/).filter(line => line.startsWith("data:"))
-        .map(line => line.slice(5).replace(/^ /, ""));
-      if (parts.length && !pending.length) throw new Error("Missing Claude stream event");
-      const event = parts.length ? pending.shift() : undefined;
-      for (const result of guard.frame(event, chunk, parts.join("\n"), restore)) {
-        if (result.event !== undefined) onEvent(result.event);
-        output.push(result.chunk);
+    try {
+      for (const chunk of frames) {
+        const parts = chunk.toString("utf8").split(/\r\n|\r|\n/).filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).replace(/^ /, ""));
+        if (parts.length && !pending.length) throw new Error("Missing Claude stream event");
+        const event = parts.length ? pending.shift() : undefined;
+        for (const result of guard.frame(event, chunk, parts.join("\n"), restore)) {
+          if (result.event !== undefined) onEvent(result.event);
+          output.push(result.chunk);
+          if (shouldStop?.()) {
+            stopped = true;
+            pending.length = 0;
+            return output;
+          }
+        }
       }
+      if (pending.length) throw new Error("Missing Claude stream frame");
+      return output;
+    } catch (error) {
+      if (output.length && error && typeof error === "object") error.partialFrames = output;
+      throw error;
     }
-    if (pending.length) throw new Error("Missing Claude stream frame");
-    return output;
   };
   const run = (method, chunk) => {
-    try { return filter(method === "write" ? observer.write(chunk) : observer.finish()); }
+    if (stopped || shouldStop?.()) {
+      stopped = true;
+      return [];
+    }
+    let raw;
+    try {
+      raw = method === "write" ? observer.write(chunk) : observer.finish();
+    } catch (error) {
+      if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
+        try { error.partialFrames = filter(error.partialFrames); } catch { delete error.partialFrames; }
+      }
+      for (const event of pending.splice(0)) if (event?.type === "error") onEvent(event);
+      throw error;
+    }
+    try { return filter(raw); }
     catch (error) {
       for (const event of pending.splice(0)) if (event?.type === "error") onEvent(event);
       throw error;

@@ -9,9 +9,12 @@ import { splitGeminiToolCallContent, withChatStreamUsage } from "./stream-contra
 import { markRequestObservation, markUpstreamHeaders, measureRequestStage } from "./stream-performance.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { requestOptionsEvidence } from "./response-failures.mjs";
-import { sourceTransport } from "./source-transport.mjs";
+import { proveUpstreamNotSent, sourceTransport, upstreamProvenNotSent } from "./source-transport.mjs";
+import { transportErrorDetails } from "./operation-error.mjs";
 import { SOURCE_HTTP_CLIENT } from "./source-response.mjs";
 import { abortError, waitForSingleflight } from "./async-signal.mjs";
+
+const TOKEN_REFRESH_ERROR = Symbol("copilot token refresh error");
 
 export function createCopilotClientRuntime({
   profile = "codex",
@@ -61,6 +64,16 @@ export function createCopilotClientRuntime({
     endpointAvailability = null;
   }
 
+  function prepareFreshAuthorization(headers, args, endpointPath, signal) {
+    return () => tokenSession.getToken({ signal }).then(freshToken => {
+      headers.Authorization = `Bearer ${freshToken}`;
+      args[0] = `${tokenSession.getApiBase()}${endpointPath}`;
+    }, error => {
+      if (error && typeof error === "object") error[TOKEN_REFRESH_ERROR] = true;
+      throw error;
+    });
+  }
+
   async function chatCompletions(chatReq, {
     signal,
     fetchImpl,
@@ -88,13 +101,14 @@ export function createCopilotClientRuntime({
     });
     const bodyBytes = Buffer.byteLength(serializedBody);
     headers["Content-Length"] = String(bodyBytes);
-    return sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: upstreamReq.model, bodyBytes, stream: upstreamReq.stream === true, observe: true,
-      evidence: { payload_bytes: bodyBytes }, args: [`${tokenSession.getApiBase()}/chat/completions`, {
+    const args = [`${tokenSession.getApiBase()}/chat/completions`, {
       method: "POST",
       headers,
       body: serializedBody,
       signal,
-    }, { fetchImpl, ...retryOptions, observeBodyWrite, onBodySent, observeStream: upstreamReq.stream === true }] });
+    }, { fetchImpl, ...retryOptions, observeBodyWrite, onBodySent, observeStream: upstreamReq.stream === true }];
+    return sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: upstreamReq.model, bodyBytes, stream: upstreamReq.stream === true, observe: true,
+      evidence: { payload_bytes: bodyBytes }, prepare: prepareFreshAuthorization(headers, args, "/chat/completions", signal), args });
   }
 
   async function fetchModels({ signal, fetchImpl, retryOptions }) {
@@ -187,19 +201,26 @@ export function createCopilotClientRuntime({
     try {
       const context = currentRequestContext();
       if (context) context.requestOptions = requestOptionsEvidence(reqBody);
-      return await sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: reqBody.model, bodyText, stream: reqBody.stream === true, observe: true,
-        args: [`${tokenSession.getApiBase()}${responsesEndpointPath()}`, {
+      const endpointPath = responsesEndpointPath();
+      const args = [`${tokenSession.getApiBase()}${endpointPath}`, {
         method: "POST",
         headers,
         body: bodyText,
         signal,
-      }, { fetchImpl, ...retryOptions, observeStream: reqBody.stream === true }] });
+      }, { fetchImpl, ...retryOptions, observeBodyWrite: true, observeStream: reqBody.stream === true }];
+      return await sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: reqBody.model, bodyText, stream: reqBody.stream === true, observe: true,
+        prepare: prepareFreshAuthorization(headers, args, endpointPath, signal), args });
     } catch (error) {
-      if (error.sourceQueue || error.origin === "source_admission") throw error;
+      if (error.sourceQueue || error.origin === "source_admission" || error[TOKEN_REFRESH_ERROR]) throw error;
       if (signal?.aborted) throw abortError(signal);
       const cause = error?.cause;
       const causeText = cause ? ` (${[cause.code, cause.message].filter(Boolean).join(": ")})` : "";
-      throw new Error(`Copilot responses fetch failed: ${error.message}${causeText}`);
+      const wrapped = new Error(`Copilot responses fetch failed: ${error.message}${causeText}`, { cause: error });
+      wrapped.code = typeof error?.code === "string" && error.code ? error.code : "ccdx_api_network_unavailable";
+      wrapped.statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
+      wrapped.transport = error?.transport || transportErrorDetails(error);
+      if (upstreamProvenNotSent(error)) proveUpstreamNotSent(wrapped);
+      throw wrapped;
     }
   }
 
@@ -209,10 +230,12 @@ export function createCopilotClientRuntime({
     const headers = buildHeaders({ token, version: getVSCodeVersion(), initiator: "user", vision: operation === "edits" });
     const bodyText = JSON.stringify(body);
     markRequestObservation({ payload_bytes: Buffer.byteLength(bodyText), images: body.images?.length || 0 });
-    const response = await sourceTransport({ ...sourceOptions, signal }, { send: fetchCopilotUpstream, model: body.model, bodyText, stream: false, observe: true,
-      args: [`${tokenSession.getApiBase()}/v1/images/${operation}`, {
+    const endpointPath = `/v1/images/${operation}`;
+    const args = [`${tokenSession.getApiBase()}${endpointPath}`, {
       method: "POST", headers, body: bodyText, signal, redirect: "error",
-    }, { fetchImpl, retries: 0 }] });
+    }, { fetchImpl, retries: 0 }];
+    const response = await sourceTransport({ ...sourceOptions, signal }, { send: fetchCopilotUpstream, model: body.model, bodyText, stream: false, observe: true,
+      prepare: prepareFreshAuthorization(headers, args, endpointPath, signal), args });
     markUpstreamHeaders(response.status);
     return response;
   }

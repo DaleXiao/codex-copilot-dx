@@ -187,7 +187,7 @@ export function isDiscoveryRequest(method, pathname) {
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp/image"].includes(pathname);
 }
 
-export function buildHttpFailureDetails({ statusCode, route, requestId, model, code, origin, headers, model_error,
+export function buildHttpFailureDetails({ statusCode, upstream_http_status, route, requestId, model, code, origin, headers, model_error,
   error_body, error_type, upstream_code, parameter, diagnostic_message, method, target, request_options, upstream_attempts, attempt_timings, requested_model, provider,
   application, verified_application, reason, capability_cached, shared_upstream, transport, reconnect_request_id }) {
   if (!reason && code === "ccdx_client_source_disabled" && upstream_attempts === 0 && origin !== "upstream_http") {
@@ -218,8 +218,11 @@ export function buildHttpFailureDetails({ statusCode, route, requestId, model, c
     message: streamError ? safeReason?.message || "The source reported an error while streaming."
       : model_error ? "The model source reported an error; the original HTTP response was preserved." : message } }, model_error ? "model.error" : "http.error", { headers, provider });
   const retryAfter = (origin === "upstream_http" && [429, 503].includes(statusCode)
-    || streamError && safeReason && safeUpstreamReason(safeReason.code, 429)) ? upstreamRetryAfter(headers) : null;
+    || (streamError || model_error === true) && safeReason && safeUpstreamReason(safeReason.code, 429)) ? upstreamRetryAfter(headers) : null;
+  const upstreamStatus = Number.isInteger(upstream_http_status) && upstream_http_status >= 100 && upstream_http_status <= 599 && upstream_http_status !== statusCode
+    ? upstream_http_status : null;
   return { ...details, request_id: requestId, http_status: statusCode, route,
+    ...(upstreamStatus === null ? {} : { upstream_http_status: upstreamStatus }),
     ...(retryAfter === null ? {} : { retry_after: retryAfter }),
     origin: origin || (route === "not_found" ? "route" : "unclassified"), local_message: true,
     ...(error_body ? { error_body } : {}), ...(error_type ? { error_type } : {}),

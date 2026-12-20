@@ -85,3 +85,92 @@ test("credential invalidation keeps account binding when a different imported ac
   assert.equal(f.client.runtimeStatus().account_bound, true);assert.equal(f.client.runtimeStatus().token_cached, false);
   await assert.rejects(f.client.getCopilotToken(), /Refusing to switch/);
 });
+
+test("runtime auto-discovery on 401 does not overwrite saved disk token with a different account when metadata is absent", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-discovery-preserve-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const accountA = { login: "account-a", id: "101" };
+  const accountB = { login: "account-b", id: "202" };
+  writeToken("ghu_account_a", home, accountA);
+  const opencodePath = path.join(home, ".local", "share", "opencode", "auth.json");
+  fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
+  fs.writeFileSync(opencodePath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "ghu_account_b" } }));
+  let rejectA = false;
+  const fetchImpl = async (url, init = {}) => {
+    const auth = init.headers?.Authorization || "";
+    if (url === "https://api.github.com/user") {
+      if (auth === "token ghu_account_a") return Response.json(accountA);
+      if (auth === "token ghu_account_b") return Response.json(accountB);
+      return new Response("unauthorized", { status: 401 });
+    }
+    if (url === "https://api.github.com/copilot_internal/v2/token") {
+      if (auth === "token ghu_account_a") {
+        if (rejectA) return new Response("unauthorized", { status: 401 });
+        return Response.json(tokenData("service-a"));
+      }
+      if (auth === "token ghu_account_b") return Response.json(tokenData("service-b"));
+      return new Response("unauthorized", { status: 401 });
+    }
+    throw Error(`Unexpected external request: ${url}`);
+  };
+  const client = createCopilotClient({ home, env: {}, allowTokenDiscovery: true, tokenFetchImpl: fetchImpl });
+  t.after(() => client.resetForTests());
+  assert.equal(await client.getCopilotToken(), "service-a");
+  // Simulate missing metadata file on disk while runtime is already bound to Account A.
+  fs.rmSync(githubTokenPath(home) + ".meta.json", { force: true });
+  rejectA = true;
+  client.invalidateCredentials();
+  await assert.rejects(client.getCopilotToken(), /reauthenticate|401|GitHub token/i);
+  assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
+});
+
+test("an unverified initial /user lookup prevents silent account switching and blocks non-explicit discovery", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-unverified-bind-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const accountA = { login: "account-a", id: "301" };
+  const accountB = { login: "account-b", id: "402" };
+  writeToken("ghu_account_a", home);
+  const opencodePath = path.join(home, ".local", "share", "opencode", "auth.json");
+  fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
+  fs.writeFileSync(opencodePath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "ghu_account_b" } }));
+  let userAvailable = false, rejectA = false;
+  const fetchImpl = async (url, init = {}) => {
+    const auth = init.headers?.Authorization || "";
+    if (url === "https://api.github.com/user") {
+      if (!userAvailable) return new Response("unavailable", { status: 503 });
+      if (auth === "token ghu_account_a") return Response.json(accountA);
+      if (auth === "token ghu_account_b") return Response.json(accountB);
+      return new Response("unauthorized", { status: 401 });
+    }
+    if (url === "https://api.github.com/copilot_internal/v2/token") {
+      if (auth === "token ghu_account_a") {
+        if (rejectA) return new Response("unauthorized", { status: 401 });
+        return Response.json(tokenData("service-a"));
+      }
+      if (auth === "token ghu_account_b") return Response.json(tokenData("service-b"));
+      return new Response("unauthorized", { status: 401 });
+    }
+    throw Error(`Unexpected external request: ${url}`);
+  };
+  const client = createCopilotClient({ home, env: {}, allowTokenDiscovery: true, tokenFetchImpl: fetchImpl });
+  t.after(() => client.resetForTests());
+  assert.equal(await client.getCopilotToken(), "service-a");
+  // Token swap to Account B before Account A's identity is verified must be rejected.
+  writeToken("ghu_account_b", home, accountB);
+  userAvailable = true;
+  client.invalidateCredentials();
+  assert.equal(await client.reuseVerifiedAuth(imported(tokenData("service-b"), "ghu_account_b", accountB)), false);
+  await assert.rejects(client.getCopilotToken(), /changed before the running adapter verified its bound account/);
+  // Non-explicit discovery on 401 while unverified must not switch to Account B or overwrite Account A on disk.
+  userAvailable = false;
+  writeToken("ghu_account_a", home);
+  fs.rmSync(githubTokenPath(home) + ".meta.json", { force: true });
+  rejectA = true;
+  await assert.rejects(client.getCopilotToken(), /401|GitHub token|reauthenticate/i);
+  assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
+  // Once Account A recovers and /user is available, same-token refresh succeeds and binds Account A.
+  rejectA = false;
+  userAvailable = true;
+  assert.equal(await client.getCopilotToken(), "service-a");
+  assert.equal(client.runtimeStatus().account_bound, true);
+});

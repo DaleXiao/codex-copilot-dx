@@ -46,7 +46,7 @@ const prune = (buckets, now) => { for (const key of buckets.keys()) if (!keep(no
 function phase(details) {
   const attempt = details.attempt_timings?.at(-1);
   if (details.origin === "upstream_http") return "upstream";
-  if (details.origin === "upstream_event" || attempt?.headers_ms != null) return "stream";
+  if (details.origin === "upstream_event" || details.origin === "upstream_response" || attempt?.headers_ms != null) return "stream";
   if (attempt?.body_sent_ms != null) return "headers";
   return details.upstream_attempts > 0 ? "send" : "local";
 }
@@ -54,10 +54,16 @@ function phase(details) {
 export function createFailureHistory({ file, now = Date.now } = {}) {
   let buckets = new Map(), pending = new Map(), saving, cached, clock;
   if (file) try { buckets = parse(readBoundedFileSync(file, options), now()); } catch { /* Optional local history is not required for startup. */ }
+  function requeue(batch) {
+    const current = now();
+    for (const row of values(batch)) if (keep(current, row.hour)) put(pending, row);
+    prune(pending, current);
+  }
   function flush() {
     if (!file || saving || !pending.size) return saving;
     const batch = pending;
     pending = new Map();
+    let failed = false;
     saving = withFileLock(file + ".lock", async () => {
       const current = now();
       let disk = new Map();
@@ -65,8 +71,16 @@ export function createFailureHistory({ file, now = Date.now } = {}) {
       catch { /* Start a fresh bounded projection on unreadable history. */ }
       for (const row of values(batch)) if (keep(current, row.hour)) put(disk, row);
       await atomicWriteFile(file, JSON.stringify({ rows: values(disk) }), { mode: 0o600, preserveMode: false });
-    }, { timeoutMs: 1000 }).catch(() => { /* An I/O error cannot delay or fail inference. */ })
-      .finally(() => { saving = undefined;flush(); });
+      return true;
+    }, { timeoutMs: 1000 }).catch(() => {
+      failed = true;
+      requeue(batch);
+      return false;
+      /* An I/O error cannot delay or fail inference. */
+    }).finally(() => {
+      saving = undefined;
+      if (!failed && pending.size) flush();
+    });
     return saving;
   }
   return {
@@ -92,6 +106,22 @@ export function createFailureHistory({ file, now = Date.now } = {}) {
       return cached = { from: new Date(clock - (HOURS - 1) * HOUR).toISOString(),
         total: all.reduce((sum, group) => sum + group.count, 0), groups: all.slice(0, 40), omitted: Math.max(0, all.length - 40) };
     },
-    async flush() { while (flush()) await saving; },
+    async flush() {
+      let retried = false;
+      while (saving || pending.size) {
+        if (saving) {
+          const ok = await saving;
+          if (!ok) {
+            if (retried) break;
+            retried = true;
+          }
+          continue;
+        }
+        const run = flush();
+        if (!run) break;
+        const ok = await run;
+        if (!ok) break;
+      }
+    },
   };
 }

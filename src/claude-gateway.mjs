@@ -25,6 +25,8 @@ import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { messagesWithEffortDefault } from "./client-effort.mjs";
 import { isClaudeHealthProbe } from "./providers/claude-health-probes.mjs";
 import { createMessagesObserver, createGuardedMessagesObserver } from "./claude-messages-observer.mjs";
+import { bridgedUpstreamResponseInfo } from "./copilot-messages-errors.mjs";
+import { createSseKeepalive } from "./sse-keepalive.mjs";
 import {
   sourceResponseReader,
   observeSourceRead,
@@ -135,7 +137,10 @@ function send(res, code, value) {
   res.end(JSON.stringify(value));
 }
 
-const apiError = (code, message) => ({ type: "error", error: { type: "api_error", code, message } });
+const apiError = (code, message, { type = "api_error", param } = {}) => ({
+  type: "error",
+  error: { type, code, ...(param ? { param } : {}), message },
+});
 const MAX_TERMINAL_DRAIN_BYTES = 64 * 1024;
 const TERMINAL_DRAIN_TIMEOUT_MS = 1000;
 const CLAUDE_SSE_WRITE_BATCH_BYTES = 64 * 1024;
@@ -244,7 +249,7 @@ function validateMessagesRequest(req, res, body, turn) {
   return true;
 }
 
-async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn }) {
+async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false }) {
   const raw = await readBoundedResponseText(upstream, {
     maxBytes: upstream.ok ? config.maxUpstreamResponsesResponseBytes : MAX_UPSTREAM_ERROR_BODY_BYTES,
     label: "Claude gateway response",
@@ -262,11 +267,24 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_response", headers: upstream.headers });
   }
   if (!upstream.ok) {
-    context.onHttpError?.({
-      ...upstreamErrorEvidence(raw, { status: upstream.status }),
-      origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
-      headers: upstream.headers,
-    });
+    if (translatedSuccessError) {
+      const evidence = upstreamErrorEvidence(raw, { status: upstream.status });
+      context.onHttpError?.({
+        ...evidence,
+        code: evidence.code || evidence.error_type || "upstream_error",
+        model_error: true,
+        origin: "upstream_response",
+        upstream_http_status: providerStatus,
+        headers: upstream.headers,
+      });
+    } else {
+      context.onHttpError?.({
+        ...upstreamErrorEvidence(raw, { status: upstream.status }),
+        origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
+        ...(providerStatus !== upstream.status ? { upstream_http_status: providerStatus } : {}),
+        headers: upstream.headers,
+      });
+    }
   }
   if (!countTokens && upstream.ok && value?.type === "message" && Array.isArray(value.content)) {
     markToolActivity(value, "messages");
@@ -284,14 +302,30 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
   return turn.clientModel && !countTokens && upstream.ok && value?.type === "message" ? JSON.stringify({ ...value, model: turn.clientModel }) : raw;
 }
 
-async function pumpClaudeStreamResponse(res, upstream, headers, { config, context, tracker, abort, toolGuard, restoreToolInput, turn }) {
+async function pumpClaudeStreamResponse(res, upstream, headers, { config, context, tracker, abort, toolGuard, restoreToolInput, turn, keepaliveIntervalMs }) {
   if (!/^text\/event-stream(?:\s*;|$)/i.test(upstream.headers.get("content-type") || "")) {
     await cancelSourceResponse(upstream).catch(() => {});
     throw new Error("Expected a Claude event stream");
   }
   abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
   res.writeHead(upstream.status, { ...headers, "Cache-Control": "no-cache" });
-  let commitState = null, conversationCommitted = false, firstOutputRecorded = false;
+  let commitState = null, conversationCommitted = false, firstOutputRecorded = false, writingFrames = false;
+  const keepalive = createSseKeepalive({
+    res,
+    signal: abort.signal,
+    intervalMs: keepaliveIntervalMs,
+    canWrite: () => !writingFrames && !turn.sawStop && !turn.failedEvent,
+  });
+  const writeFrames = async frames => {
+    if (!frames.length) return true;
+    keepalive.activity();
+    writingFrames = true;
+    try {
+      return await writeFrameBatches(res, frames, abort.signal);
+    } finally {
+      writingFrames = false;
+    }
+  };
   const commitOutput = async () => {
     if (commitState && !conversationCommitted && turn.conversation?.commit) {
       conversationCommitted = await turn.conversation.commit(commitState) === true;
@@ -300,6 +334,7 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
     commitState = null;
   };
   const observe = event => {
+    if (turn.sawStop || turn.failedEvent) return;
     if (event.type === "error") {
       observeSourceStreamFailure(upstream, event.error);
       turn.failedEvent = true;
@@ -308,7 +343,6 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
       context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_event", headers: upstream.headers });
       return;
     }
-    if (turn.sawStop || turn.failedEvent) return;
     if (event.type === "content_block_start") markToolActivity(event, "messages");
     if (event.type === "content_block_start" && hasMessageState(event.content_block)
       || event.type === "content_block_delta" && (isMessagesOutputDelta(event.delta) || event.delta?.type === "signature_delta" && event.delta.signature)) {
@@ -323,9 +357,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
     if (event.type === "message_stop") { turn.sawStop = true; sourceResponseAccepted(upstream); turn.outcome = turn.stopReason === "max_tokens" ? "incomplete" : "completed"; }
   };
   const observer = toolGuard
-    ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, toolGuard, restoreToolInput)
+    ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, toolGuard, restoreToolInput, {
+      shouldStop: () => turn.sawStop || turn.failedEvent,
+    })
     : createMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, {
       canSkipDelta: () => firstOutputRecorded && (conversationCommitted || !turn.conversation?.commit),
+      shouldStop: () => turn.sawStop || turn.failedEvent,
     });
   const reader = sourceResponseReader(upstream);
   let handedOff = false, downstreamClosed = false;
@@ -338,15 +375,33 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
       if (done) { abort.signal.throwIfAborted(); break; }
       tracker?.upstreamActivity();
       abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
-      const frames = observer.write(value);
+      let frames;
+      try {
+        frames = observer.write(value);
+      } catch (error) {
+        if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
+          if (commitState) await commitOutput();
+          await writeFrames(error.partialFrames).catch(() => {});
+        }
+        throw error;
+      }
       if (commitState) await commitOutput();
-      if (!await writeFrameBatches(res, frames, abort.signal)) { downstreamClosed = true; break; }
+      if (!await writeFrames(frames)) { downstreamClosed = true; break; }
       if (turn.sawStop || turn.failedEvent) break;
     }
     if (!downstreamClosed && !turn.sawStop && !turn.failedEvent) {
-      const tail = observer.finish();
+      let tail;
+      try {
+        tail = observer.finish();
+      } catch (error) {
+        if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
+          if (commitState) await commitOutput();
+          await writeFrames(error.partialFrames).catch(() => {});
+        }
+        throw error;
+      }
       if (commitState) await commitOutput();
-      if (!await writeFrameBatches(res, tail, abort.signal)) downstreamClosed = true;
+      if (!await writeFrames(tail)) downstreamClosed = true;
     }
     if (downstreamClosed) {
       if (!turn.sawStop && !turn.failedEvent) {
@@ -364,6 +419,7 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
     }
     return { reader: null, drain: false };
   } finally {
+    keepalive.stop();
     if (!handedOff) { await cancelSourceReader(reader).catch(() => {}); releaseSourceReader(reader); }
   }
 }
@@ -383,12 +439,15 @@ function handleClaudeGatewayError(res, error, { apiKey, requestId, abort, contex
       : statusCode < 500 && statusCode !== 429 ? "client_validation" : "transport";
   context.errorOrigin = turn.terminalOrigin;
   const message = redactDiagnosticText(error.message).split(apiKey).join("[redacted]").slice(0, 240);
-  const diagnostic = error.code === "ccdx_api_network_unavailable" ? transportErrorDetails(error) : null;
+  const diagnostic = error.code === "ccdx_api_network_unavailable" || error.transport ? transportErrorDetails(error) : null;
+  const errorCode = abort.reason || error.code || (error.transport ? "ccdx_api_network_unavailable" : "ccdx_gateway_error");
+  const safeParam = typeof error.param === "string" && /^[a-z0-9_.\[\]-]{1,80}$/i.test(error.param) ? error.param : undefined;
   log(turn.outcome === "cancelled" ? "info" : "warn", `Claude request ${requestId}: ${detail.code}${diagnostic ? ` (${diagnostic.code}, ${diagnostic.phase})` : ""}`);
   tracker?.setErrorOrigin(turn.terminalOrigin);
   context.onHttpError?.({
-    code: detail.code,
+    code: detail.code !== "unknown" ? detail.code : errorCode,
     origin: turn.terminalOrigin,
+    ...(safeParam ? { parameter: safeParam } : {}),
     ...(turn.rejectionReason ? { reason: turn.rejectionReason } : {}),
     ...(diagnostic ? { transport: diagnostic } : {}),
   });
@@ -397,19 +456,21 @@ function handleClaudeGatewayError(res, error, { apiKey, requestId, abort, contex
     if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) res.setHeader("Retry-After", String(Math.ceil(error.retryAfterMs / 1000)));
     if (typeof error.code === "string" && error.code.startsWith("ccdx_compaction_")) res.setHeader("x-should-retry", "false");
     if (error.origin === "privacy" && Number.isInteger(error.retryAfter) && error.retryAfter > 0) res.setHeader("Retry-After", String(error.retryAfter));
-    const value = apiError(abort.reason || error.code || "ccdx_gateway_error", message);
+    const value = apiError(errorCode, message, { type: error.errorType || "api_error", param: safeParam });
     if (turn.rejectionReason) value.error.reason = turn.rejectionReason;
     if (diagnostic) value.error.diagnostic = diagnostic;
     send(res, statusCode, value);
   } else if (!res.destroyed && !res.writableEnded) {
-    res.end(`event: error\ndata: ${JSON.stringify(apiError("ccdx_gateway_error", message))}\n\n`);
+    const value = apiError(errorCode, message);
+    if (diagnostic) value.error.diagnostic = diagnostic;
+    res.end(`event: error\ndata: ${JSON.stringify(value)}\n\n`);
   }
 }
 
 export function createClaudeGatewayHandler({
   provider, apiKey, desktopAliases = false, appContract, messagesSystemMode = "passthrough",
   log = () => {}, onRequest = () => {}, env = process.env, performance: sharedPerformance, validateConversation,
-  resolveRequest, privacy, compaction, privacyClient = "claude", record = recordUsage,
+  resolveRequest, privacy, compaction, privacyClient = "claude", record = recordUsage, keepaliveIntervalMs,
   acquireRequest = createRequestAdmission({ maxBytes: 16 * 1024 * 1024, maxQueued: 8 }),
 } = {}) {
   if (!provider || !isProviderId(provider.id) || typeof apiKey !== "string" || apiKey.length < 32) {
@@ -582,18 +643,25 @@ export function createClaudeGatewayHandler({
           ? value => (privacy.restoreToolValue ? privacy.restoreToolValue(res, value) : privacy.restoreResponse(res, value))
           : null;
         body = null;
-        turn.terminalOrigin = upstream.ok ? "upstream_response" : "upstream_http";
-        if (!upstreamHeadersObserved) tracker?.upstreamHeaders(upstream.status);
+        const bridged = bridgedUpstreamResponseInfo(upstream);
+        const trackedAttemptStatus = tracker?.attemptTimings?.().at(-1)?.http_status ?? null;
+        const providerStatus = bridged?.upstreamStatus ?? trackedAttemptStatus ?? upstream.status;
+        const translatedSuccessError = !upstream.ok
+          && (bridged?.origin === "upstream_response" || (providerStatus >= 200 && providerStatus < 300));
+        turn.terminalOrigin = upstream.ok || translatedSuccessError ? "upstream_response" : "upstream_http";
+        if (!upstreamHeadersObserved && trackedAttemptStatus === null) tracker?.upstreamHeaders(providerStatus);
         release();
         release = () => {};
         try { onRequest({ client: claudeClientLabel(req.headers) }, req); } catch {}
         const headers = safeUpstreamResponseHeaders(upstream.headers);
         for (const [name, value] of upstream.headers) if (/^anthropic-ratelimit-[a-z0-9-]+$/.test(name)) headers[name] = value;
         if (!upstream.ok || !turn.streamed) {
-          const outgoing = await prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn });
+          const outgoing = await prepareClaudeJsonResponse(upstream, {
+            config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus, translatedSuccessError,
+          });
           if (!res.destroyed && !res.writableEnded) { res.writeHead(upstream.status, headers); res.end(outgoing); }
         } else {
-          const streamResult = await pumpClaudeStreamResponse(res, upstream, headers, { config, context, tracker, abort, toolGuard, restoreToolInput, turn });
+          const streamResult = await pumpClaudeStreamResponse(res, upstream, headers, { config, context, tracker, abort, toolGuard, restoreToolInput, turn, keepaliveIntervalMs });
           if (streamResult) {
             if (!res.writableEnded) res.end();
             if (streamResult.drain && streamResult.reader) void drainAfterMessageStop(streamResult.reader);

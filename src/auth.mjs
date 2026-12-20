@@ -167,6 +167,7 @@ export async function discoverGithubToken({
   excludeIdentities = [],
   expectedIdentity,
   strictExpectedIdentity = false,
+  explicitOnly = false,
   timeoutMs = 12000,
   maxCandidates = 24,
   sources = githubTokenSources({ home, env }),
@@ -183,6 +184,8 @@ export async function discoverGithubToken({
     if (boundedSignal.aborted || seen.size - excluded.size >= maxCandidates) {
       return { ok: false, incomplete: true, transient: true, failures };
     }
+    const explicitSource = source.type === "env" || source.type === "token-file";
+    if (explicitOnly && !explicitSource) continue;
     let token = "";
     try {
       token = readSource(source, { env }).trim();
@@ -249,6 +252,9 @@ export async function importDiscoveredGithubToken({
   fetchImpl = fetch,
   signal,
   excludeTokens = [],
+  expectedIdentity: requestedExpectedIdentity,
+  strictExpectedIdentity: requestedStrictExpectedIdentity = false,
+  requireExplicitWithoutExpectedIdentity = false,
   log = console.log,
   lock = true,
   validateSavedToken = false,
@@ -256,15 +262,19 @@ export async function importDiscoveredGithubToken({
   const run = async () => {
     const excluded = new Set(excludeTokens);
     const savedToken = readSavedGithubToken(home);
-    const expectedIdentity = expectedGithubIdentity(home, env, savedToken);
-    const strictExpectedIdentity = Boolean(String(env.CCDX_GITHUB_LOGIN || "").trim());
+    const configuredLogin = String(env.CCDX_GITHUB_LOGIN || "").trim();
+    const expectedIdentity = configuredLogin
+      ? { login: configuredLogin }
+      : normalizeGithubIdentity(requestedExpectedIdentity) || expectedGithubIdentity(home, env, savedToken);
+    const strictExpectedIdentity = Boolean(configuredLogin || requestedStrictExpectedIdentity);
+    const explicitOnly = Boolean(requireExplicitWithoutExpectedIdentity && !expectedIdentity);
     if (savedToken && !excluded.has(savedToken)) {
       if (!validateSavedToken) {
         return { ok: true, token: savedToken, source: { type: "saved-token" }, imported: false };
       }
       const validation = await validateGithubToken(savedToken, { fetchImpl, signal });
       if (validation.transient) throw new Error("GitHub access could not be checked. The saved credential was preserved; check your network and retry.");
-      if (validation.ok && githubIdentityMatchesExpected(validation, expectedIdentity)) {
+      if (validation.ok && !explicitOnly && githubIdentityMatchesExpected(validation, expectedIdentity)) {
         writeGithubTokenMetadata(validation, home, savedToken);
         return { ok: true, token: savedToken, source: { type: "saved-token" }, validation, imported: false };
       }
@@ -278,6 +288,7 @@ export async function importDiscoveredGithubToken({
       excludeTokens,
       expectedIdentity,
       strictExpectedIdentity,
+      explicitOnly,
     });
     if (discovered.ambiguous) {
       const logins = [...new Set(discovered.candidates.map((candidate) => candidate.login || candidate.id || "unknown"))];
@@ -286,6 +297,11 @@ export async function importDiscoveredGithubToken({
     if (discovered.accessDenied) throw new Error("GitHub or Copilot denied access to an existing credential. Check account access and network policy; credentials were preserved and no new login was started.");
     if (discovered.transient) throw new Error("Local GitHub credentials could not be fully checked. Check network access and retry; no new login was started.");
     if (!discovered.ok) return null;
+    const explicitSource = discovered.source?.type === "env" || discovered.source?.type === "token-file";
+    if (expectedIdentity && (strictExpectedIdentity || !explicitSource) && !githubIdentityMatchesExpected(discovered.validation, expectedIdentity)) {
+      return null;
+    }
+    if (explicitOnly && !explicitSource) return null;
     writeToken(discovered.token, home, discovered.validation);
     const login = discovered.validation.login ? ` for ${discovered.validation.login}` : "";
     log(status("ok", `Imported GitHub token from ${sourceDescription(discovered.source)}${login}`));

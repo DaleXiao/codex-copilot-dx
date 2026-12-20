@@ -95,6 +95,26 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
     const linked = [...calls, ...results];for (const index of linked.slice(1)) join(linked[0], index);
     if (calls.length !== 1 || results.length !== 1) for (const index of linked) protectedItems.add(index);
   }
+  const redactedTurnContinuations = new Set();
+  if (protocol === "messages") {
+    const hasRedactedThinking = index => facts[index].opaque && Array.isArray(items[index].content)
+      && items[index].content.some(part => part?.type === "redacted_thinking");
+    let index = 0;
+    while (index < items.length) {
+      const start = index++;
+      if (items[start]?.role !== "assistant") continue;
+      let redacted = hasRedactedThinking(start);
+      while (items[index]?.role === "assistant") {
+        redacted ||= hasRedactedThinking(index);
+        index++;
+      }
+      // Consecutive assistant fragments share the same turn and tool receipts.
+      if (redacted) for (let next = start + 1; next < index; next++) {
+        join(start, next);
+        redactedTurnContinuations.add(next);
+      }
+    }
+  }
   const protectedRoots = new Set([...protectedItems].map(root)), selected = new Set();
   facts.forEach((_fact, index) => { if (!protectedRoots.has(root(index))) selected.add(index); });
   if (!selected.size) throw fail("ccdx_compaction_protected_history", "No completed history can be compressed while preserving user content, signed state and unfinished tools.");
@@ -111,13 +131,13 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
     fingerprint: createHash("sha256").update(bytes).digest("hex"), sizing: "utf8_bytes_not_token_count",
     rewriteItem(summaryItem) {
       const output = [];let inserted = false;
-      const append = item => {
+      const append = (item, sameAssistantTurn = false) => {
         const previous = output.at(-1);
         if (protocol === "gemini" && previous?.role && item?.role && previous.role === item.role) {
           output.push(previous.role === "user"
             ? { role: "model", parts: [{ text: "[Earlier assistant response compressed in the summary above.]" }] }
             : { role: "user", parts: [{ text: "[Conversation continued]" }] });
-        } else if (protocol === "messages" && previous?.role && item?.role && previous.role === item.role
+        } else if (protocol === "messages" && !sameAssistantTurn && previous?.role && item?.role && previous.role === item.role
           && (previous.role === "user" || previous.role === "assistant")) {
           output.push(previous.role === "user"
             ? { role: "assistant", content: "[Earlier assistant response compressed in the summary above.]" }
@@ -127,7 +147,7 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
       };
       for (const [index, item] of items.entries()) {
         if (selected.has(index)) { if (!inserted) { append(summaryItem);inserted = true; } }
-        else if (item?.type !== "compaction_trigger") append(item);
+        else if (item?.type !== "compaction_trigger") append(item, redactedTurnContinuations.has(index));
       }
       return replaceCompactionItems(body, protocol, output);
     },

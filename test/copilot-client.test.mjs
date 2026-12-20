@@ -14,8 +14,11 @@ import {
   resetCopilotTokenForTests,
 } from "../src/copilot.mjs";
 import { MAX_UPSTREAM_MODEL_CATALOG_BYTES } from "../src/http-transport.mjs";
+import { createCopilotClientRuntime } from "../src/copilot-client.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
+import { SOURCE_HTTP_CONTEXT } from "../src/source-response.mjs";
+import { proveUpstreamNotSent, upstreamProvenNotSent } from "../src/source-transport.mjs";
 
 function writeToken(home, name, token) {
   const filePath = path.join(home, name, "github_token");
@@ -397,4 +400,139 @@ test("resetCopilotTokenForTests preserves legacy model-flight cancellation seman
   resetCopilotTokenForTests();
   assert.equal(copilotRuntimeStatus().model_list_flights, 0);
   await assert.rejects(pending, (error) => error?.name === "AbortError");
+});
+
+test("createCopilotClient: queued chatCompletions and responses refresh expired token and apiBase after admission", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-client-queue-token-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tokenPath = writeToken(home, "codex", "github_queue");
+  let clock = 1_700_000_000_000;
+  let tokenVersion = 0;
+  let failTokenRefresh = false;
+  const seen = [];
+  let gate = Promise.withResolvers();
+  let paused = false;
+  const sourceContext = {
+    descriptor: () => ({ id: "github" }),
+    scheduler: {
+      run: async (_descriptor, work, meta) => {
+        if (!paused) {
+          paused = true;
+          await gate.promise;
+        }
+        return work(meta.args);
+      },
+    },
+  };
+  const client = createCopilotClient({
+    profile: "codex",
+    tokenPath,
+    now: () => clock,
+    allowTokenDiscovery: false,
+    readGithubIdentity: () => ({ login: "queue-user", id: 7 }),
+    tokenFetchImpl: async () => {
+      if (failTokenRefresh) return new Response("unauthorized", { status: 401 });
+      tokenVersion++;
+      return Response.json({
+        token: `service_v${tokenVersion}`,
+        expires_at: Math.floor(clock / 1000) + 600,
+        endpoints: { api: `https://v${tokenVersion}.copilot.example` },
+      });
+    },
+  });
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), auth: authHeader(init) });
+    return Response.json({ id: "resp_ok", status: "completed", output: [], choices: [] });
+  };
+  // Prime v1 token.
+  assert.equal(await client.getCopilotToken(), "service_v1");
+  // Enqueue a responses call while v1 is active; advance clock past v1 expiry before admission completes.
+  const queuedResponses = client.responses({ model: "mai-model", stream: false, input: "hello" }, { fetchImpl, [SOURCE_HTTP_CONTEXT]: sourceContext });
+  await Promise.resolve();
+  clock += 700_000;
+  gate.resolve();
+  await queuedResponses;
+  assert.deepEqual(seen.at(-1), { url: "https://v2.copilot.example/responses", auth: "Bearer service_v2" });
+
+  // Also verify chatCompletions refreshes stale tokens post-admission.
+  paused = false;
+  gate = Promise.withResolvers();
+  const queuedChat = client.chatCompletions({ model: "gpt-4o", stream: false, messages: [{ role: "user", content: "hi" }] }, { fetchImpl, [SOURCE_HTTP_CONTEXT]: sourceContext });
+  await Promise.resolve();
+  clock += 700_000;
+  gate.resolve();
+  await queuedChat;
+  assert.deepEqual(seen.at(-1), { url: "https://v3.copilot.example/chat/completions", auth: "Bearer service_v3" });
+
+  // A 401 token refresh failure inside post-admission responses() must preserve its 401 (never wrapped as 502).
+  clock += 700_000;
+  failTokenRefresh = true;
+  await assert.rejects(
+    client.responses({ model: "mai-model", stream: false, input: "fail" }, { fetchImpl, [SOURCE_HTTP_CONTEXT]: sourceContext }),
+    error => error.statusCode === 401,
+  );
+});
+
+test("createCopilotClient.responses preserves transport cause, code, proven-unsent mark, and observes body writes", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-responses-transport-meta-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const tokenPath = writeToken(home, "codex", "github_meta");
+  const client = createCopilotClient({
+    profile: "codex",
+    tokenPath,
+    allowTokenDiscovery: false,
+    readGithubIdentity: () => ({ login: "meta-user", id: 9 }),
+    tokenFetchImpl: async () => Response.json({
+      token: "service_meta",
+      expires_at: Math.floor(Date.now() / 1000) + 1800,
+      endpoints: { api: "https://meta.copilot.example" },
+    }),
+  });
+  const rootCause = Object.assign(new Error("socket reset during TLS"), { code: "ECONNRESET", syscall: "read" });
+  const networkErr = proveUpstreamNotSent(Object.assign(new TypeError("fetch failed"), { cause: rootCause }));
+  await assert.rejects(
+    client.responses({ model: "mai-model", stream: true, input: "hi" }, {
+      retries: 0,
+      fetchImpl: async () => { throw networkErr; },
+    }),
+    error => error.statusCode === 502
+      && error.code === "ccdx_api_network_unavailable"
+      && error.cause === networkErr
+      && error.transport?.code === "ECONNRESET"
+      && upstreamProvenNotSent(error) === true,
+  );
+
+  // Verify observeBodyWrite: true is forwarded to fetchCopilotUpstream on responses().
+  let capturedFetchOptions = null;
+  const runtime = createCopilotClientRuntime({
+    profile: "codex",
+    tokenPath,
+    defaultApiBase: "https://meta.copilot.example",
+    parseApiBase: data => data.endpoints?.api || "https://meta.copilot.example",
+    buildHeaders: () => ({}),
+    getVSCodeVersion: () => "1.0.0",
+    computeInitiator: () => "user",
+    computeVision: () => false,
+    responsesEndpointPath: () => "/responses",
+    allowTokenDiscovery: false,
+    readGithubIdentity: () => ({ login: "meta-user", id: 9 }),
+    tokenFetchImpl: async () => Response.json({
+      token: "service_meta",
+      expires_at: Math.floor(Date.now() / 1000) + 1800,
+      endpoints: { api: "https://meta.copilot.example" },
+    }),
+    fetchCopilotUpstream: async (url, _init, opts) => {
+      if (String(url).includes("/copilot_internal/v2/token")) {
+        return Response.json({
+          token: "service_meta",
+          expires_at: Math.floor(Date.now() / 1000) + 1800,
+          endpoints: { api: "https://meta.copilot.example" },
+        });
+      }
+      capturedFetchOptions = opts;
+      return Response.json({ id: "resp_ok", status: "completed", output: [] });
+    },
+  });
+  await runtime.responses({ model: "mai-model", stream: true, input: "check-body-sent" });
+  assert.equal(capturedFetchOptions?.observeBodyWrite, true);
 });

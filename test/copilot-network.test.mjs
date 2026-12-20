@@ -117,3 +117,49 @@ test("Copilot network honours caller abort while waiting for transport initializ
   await assert.rejects(pending, { name: "AbortError" });
   held.resolve({ healthy: () => true, fetch: async () => Response.json({ ok: true }), retire() {}, close() {} });
 });
+
+test("proven-unsent TLS handshake resets retry POST while cert errors and unproven resets do not", async () => {
+  const init = { method: "POST", body: "synthetic input" };
+
+  // 1. Proven-unsent ECONNRESET during TLS read (syscall !== "connect") IS retried.
+  let calls = 0;
+  const response = await fetchCopilotUpstream("https://example.test/responses", init, {
+    requireUnsent: true,
+    retryDelayMs: 1,
+    fetchImpl: async () => {
+      if (++calls === 1) {
+        const cause = Object.assign(new Error("TLS socket reset"), { code: "ECONNRESET", syscall: "read" });
+        throw proveUpstreamNotSent(Object.assign(new TypeError("fetch failed"), { cause }));
+      }
+      return Response.json({ accepted: true });
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2);
+
+  // 2. Permanent TLS cert failure is NOT retried even when proven unsent.
+  calls = 0;
+  await assert.rejects(() => fetchCopilotUpstream("https://example.test/responses", init, {
+    requireUnsent: true,
+    retryDelayMs: 1,
+    fetchImpl: async () => {
+      calls++;
+      const cause = Object.assign(new Error("certificate expired"), { code: "CERT_HAS_EXPIRED" });
+      throw proveUpstreamNotSent(Object.assign(new TypeError("fetch failed"), { cause }));
+    },
+  }));
+  assert.equal(calls, 1);
+
+  // 3. Unproven ECONNRESET during read is NOT retried on POST.
+  calls = 0;
+  await assert.rejects(() => fetchCopilotUpstream("https://example.test/responses", init, {
+    requireUnsent: true,
+    retryDelayMs: 1,
+    fetchImpl: async () => {
+      calls++;
+      const cause = Object.assign(new Error("socket reset"), { code: "ECONNRESET", syscall: "read" });
+      throw Object.assign(new TypeError("fetch failed"), { cause });
+    },
+  }));
+  assert.equal(calls, 1);
+});

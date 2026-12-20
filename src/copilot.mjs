@@ -82,6 +82,16 @@ const RETRYABLE_POST_CONNECT_ERROR_CODES = new Set([
   "EAI_AGAIN",
   "ENOTFOUND",
 ]);
+const RETRYABLE_PROVEN_UNSENT_ERROR_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+]);
 const RETRYABLE_UPSTREAM_STATUSES = new Set([408, 502, 503, 504]);
 
 function upstreamTarget(url) {
@@ -105,6 +115,7 @@ function isRetryableUpstreamError(err, { signal, method = "GET" } = {}) {
   if (isAbortError(err, signal)) return false;
   const code = upstreamErrorCode(err);
   if (!["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase())) {
+    if (upstreamProvenNotSent(err)) return RETRYABLE_PROVEN_UNSENT_ERROR_CODES.has(code);
     const syscall = err?.cause?.syscall || err?.syscall || "";
     return RETRYABLE_POST_CONNECT_ERROR_CODES.has(code)
       || (syscall === "connect" && ["ETIMEDOUT", "ECONNRESET"].includes(code));

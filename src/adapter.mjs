@@ -280,12 +280,13 @@ function createRequestLifecycle(req, res, pathname, requestId, options, { reques
     detachTrackedResponse();
     if (trackRequest && !context?.suppressHttpErrorRecord && (statusCode >= 400 || httpEvidence.model_error === true)) {
       try {
+        const requestPerformance = context?.streamPerformance || streamPerformance;
         httpErrors.record(buildHttpFailureDetails({
           ...httpEvidence, statusCode, route: routeName, requestId, model: context?.model || context?.requestedModel,
           method: KNOWN_HTTP_METHODS.has(req.method) ? req.method : "OTHER",
           target: routeName === "antigravity" || KNOWN_FAILURE_TARGETS.has(pathname) ? pathname : "unrecognized_path",
-          request_options: context?.requestOptions, upstream_attempts: streamPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
-          attempt_timings: streamPerformance?.attemptTimings?.(),
+          request_options: context?.requestOptions, upstream_attempts: requestPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
+          attempt_timings: requestPerformance?.attemptTimings?.(),
           requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || requestApplication(req.headers),
           verified_application: context?.verifiedApplication,
           capability_cached: context?.countObservation?.cached, shared_upstream: context?.countObservation?.shared || context?.claudeHealthProbe?.reused,
@@ -705,6 +706,7 @@ export function createAdapterHandler(options = {}) {
   handler.resumeGateway = async () => { await antigravity?.resumeGateway?.(); };
   handler.promoteGateway = async () => { await antigravity?.promoteGateway?.(); };
   handler.commitGateway = () => { antigravity?.commitGateway?.(); };
+  handler.flushFailureHistory = () => failureHistory.flush();
   handler.cleanup = () => {
     disposed = true;
     activityEvents.close();
@@ -743,6 +745,7 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   server.ccdxResumeGateway = handler.resumeGateway;
   server.ccdxPromoteGateway = handler.promoteGateway;
   server.ccdxCommitGateway = handler.commitGateway;
+  server.ccdxFlushFailureHistory = handler.flushFailureHistory;
   if (handoffState) await handler.importState(handoffState);
   const cleanupTerminalActivity = () => {
     if (ownsTerminalActivity) terminalActivity?.cleanup?.();

@@ -402,6 +402,16 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
     }
 
+    const flushFailureHistoryBounded = async () => {
+      let timer;
+      try {
+        await Promise.race([
+          activeServer?.ccdxFlushFailureHistory?.(),
+          new Promise(resolve => { timer = setTimeout(resolve, 1500); timer.unref?.(); }),
+        ]);
+      } catch {}
+      finally { clearTimeout(timer); }
+    };
     const shutdown = async (signal) => {
       if (shuttingDown) return;
       shuttingDown = true;
@@ -416,6 +426,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         await clientIntegration?.close();
         await providerRuntime?.close();
         await flushUsageWrites();
+        await flushFailureHistoryBounded();
       } catch (e) {
         exitCode = 1;
         console.error(status("err", `Could not stop: ${e.message}`));
@@ -441,7 +452,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
         importState: async state => { await activeServer.ccdxImportState(state);providerRuntime.importPrivateState(state.providers); },
         release: async () => {
           await activeServer.ccdxReleaseGateway?.();
-          terminalConsole.pause();await flushUsageWrites();await LOGGING.cleanup();
+          terminalConsole.pause();await flushUsageWrites();await flushFailureHistoryBounded();await LOGGING.cleanup();
           LOGGING = configureLogging({ env: { ...process.env, CCDX_LOG_PATH: "" } });LOGGING.setTerminalSink(() => {});
           await closeHttpServer(activeServer, { timeoutMs: RUNTIME.shutdownTimeoutMs, rebind: true });await earlyIntegration.pauseForUpdate();
         },

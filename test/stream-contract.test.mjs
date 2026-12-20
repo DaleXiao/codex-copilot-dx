@@ -642,3 +642,49 @@ test("native Responses stream trips on pure-space runaway in function and custom
     assert.match(result.text, /upstream_tool_arguments_stalled/);
   }
 });
+
+test("native Responses flushes preceding valid frames when a malformed frame arrives in the same chunk", async () => {
+  const created = { type: "response.created", sequence_number: 0, response: {
+    id: "resp_partial_flush", object: "response", created_at: 1700000000, model: "gpt-5.6-sol", status: "in_progress", output: [],
+  } };
+  const delta = { type: "response.output_text.delta", sequence_number: 1, output_index: 0, delta: "saved-before-corrupt" };
+  const singleChunk = Buffer.from(
+    `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
+    + `event: ${delta.type}\ndata: ${JSON.stringify(delta)}\n\n`
+    + `event: response.output_text.delta\ndata: {corrupt-json\n\n`,
+  );
+  // 1. Direct streaming (holdPrelude = false).
+  const direct = await invokeAdapter({
+    responsesFn: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(singleChunk); controller.close(); },
+    }), { headers: { "Content-Type": "text/event-stream" } }),
+  }, { body: { model: "gpt-5.6-sol", stream: true, input: "hello" } });
+  assert.equal(direct.status, 200);
+  assert.match(direct.text, /saved-before-corrupt/);
+  assert.match(direct.text, /event: response\.failed/);
+  assert.match(direct.text, /upstream_stream_json_invalid/);
+
+  // 2. Encrypted reasoning retry prelude (holdPrelude = true) also flushes buffered valid frames before response.failed.
+  const preludeOnly = Buffer.from(
+    `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
+    + `event: response.output_text.delta\ndata: {corrupt-json\n\n`,
+  );
+  const held = await invokeAdapter({
+    responsesFn: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(preludeOnly); controller.close(); },
+    }), { headers: { "Content-Type": "text/event-stream" } }),
+  }, {
+    body: {
+      model: "gpt-5.6-sol",
+      stream: true,
+      input: [
+        { type: "reasoning", id: "rs_1", encrypted_content: "opaque-state", summary: [] },
+        { role: "user", content: "continue" },
+      ],
+    },
+  });
+  assert.equal(held.status, 200);
+  assert.match(held.text, /resp_partial_flush/);
+  assert.match(held.text, /event: response\.failed/);
+  assert.match(held.text, /upstream_stream_json_invalid/);
+});

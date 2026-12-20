@@ -66,3 +66,30 @@ test("atomicWriteFileSync: beforeCommit returning false aborts commit and cleans
   assert.equal(fs.readFileSync(filePath, "utf8"), "original");
   assert.deepEqual(fs.readdirSync(dir), ["cache.json"]);
 });
+
+test("atomicWriteFile applies mode before rename and marks post-rename syncDirectory errors as committed", async (t) => {
+  const { atomicWriteFile } = await import("../src/atomic-file.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-atomic-committed-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, "history.json");
+
+  await assert.rejects(
+    atomicWriteFile(filePath, JSON.stringify({ ok: true }), {
+      mode: 0o600,
+      preserveMode: false,
+      syncDirectory: async () => {
+        const error = new Error("simulated directory sync failure");
+        error.code = "EIO";
+        throw error;
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, "EIO");
+      assert.equal(error.committed, true);
+      return true;
+    },
+  );
+  assert.equal(fs.readFileSync(filePath, "utf8"), JSON.stringify({ ok: true }));
+  if (process.platform !== "win32") assert.equal(fs.statSync(filePath).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(dir), ["history.json"]);
+});

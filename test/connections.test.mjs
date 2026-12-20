@@ -1243,3 +1243,85 @@ test("connection management serializes account actions through enqueue alongside
   await Promise.all([first, second]);
   assert.deepEqual(events, ["start:account", "end:account", "start:switch", "end:switch"]);
 });
+
+test("unchanged Claude App contract refresh preserves cached gateway handler and token-count 404 cache", async t => {
+  const efforts = ["low", "medium", "high", "max"];
+  let contract = {
+    status: "verified",
+    fingerprint: "fp-stable-count-cache",
+    installation: "build-stable",
+    app_version: "19.0.0",
+    fields: { models: true, discovery: true, behaves_as: true, effort_cap: true },
+    profiles: [{ model: "claude-opus-4-7", efforts }],
+  };
+  let countUpstreamCalls = 0;
+  const s = runtime(t, {
+    inspectAppContract: async () => structuredClone(contract),
+    createApi: options => {
+      const provider = createApiProvider({
+        ...options,
+        networkFactory: async () => ({
+          close() {},
+          async fetch(url, init) {
+            if (!init.body) return Response.json({ data: [{ id: "any-message-model" }] });
+            if (String(url).includes("/count_tokens")) {
+              countUpstreamCalls++;
+              return Response.json({ error: { type: "not_found_error", message: "not supported" } }, { status: 404 });
+            }
+            return Response.json({ id: "msg_1", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }] });
+          },
+        }),
+      });
+      provider.coordinateMessagesCounts = true;
+      const originalMessages = provider.client.messages;
+      provider.client.messages = (body, callOptions = {}) => {
+        if (callOptions.countTokens) {
+          countUpstreamCalls++;
+          return Promise.resolve(Response.json({ error: { type: "not_found_error", message: "not supported" } }, { status: 404 }));
+        }
+        return originalMessages(body, callOptions);
+      };
+      return provider;
+    },
+  });
+  const id = await save(s.runtime);
+  await s.runtime.manageConnections({
+    operation: "client",
+    id: "claude_app",
+    enabled: true,
+    allowed: [id],
+    deployments: [{ source: id, model: "any-message-model" }],
+    auto_sync: false,
+  });
+  const keys = readClientGatewayKeys({ home: s.home, env: s.env });
+  const countRequest = () => invoke(s.runtime.handleClaude, {
+    method: "POST",
+    url: "/v1/messages/count_tokens",
+    headers: { "x-api-key": keys.claude_app, "content-type": "application/json" },
+    body: { model: "any-message-model", messages: [{ role: "user", content: "hello" }] },
+  });
+
+  const first = await countRequest();
+  assert.equal(first.status, 404);
+  assert.equal(countUpstreamCalls, 1);
+
+  // Periodic desktop inspection returns a freshly cloned object with identical contract content.
+  await s.runtime.refreshClientCapabilities({ force: true });
+
+  // Cached handler and its 60s count_tokens unsupported cache must remain intact (no second upstream probe).
+  const second = await countRequest();
+  assert.equal(second.status, 404);
+  assert.equal(countUpstreamCalls, 1);
+
+  // A real contract change must still rebuild the cached handler.
+  contract = {
+    ...contract,
+    fingerprint: "fp-next-count-cache",
+    installation: "build-next",
+    profiles: [{ model: "claude-opus-4-8", efforts }],
+  };
+  await s.runtime.refreshClientCapabilities({ force: true });
+  const third = await countRequest();
+  assert.equal(third.status, 404);
+  assert.equal(countUpstreamCalls, 2);
+});

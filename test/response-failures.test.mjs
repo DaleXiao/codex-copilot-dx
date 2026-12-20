@@ -251,3 +251,74 @@ test("failure history requeues pending writes after a transient I/O error and bo
   assert.equal(reloaded.groups[0].application, "claude_app");
   assert.equal(reloaded.groups[0].phase, "stream");
 });
+
+test("failure history never double-counts batches when atomicWriteFile fails after rename", async t => {
+  const { atomicWriteFile } = await import("../src/atomic-file.mjs");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-idempotent-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  let at = Date.parse("2026-11-20T06:00:00Z");
+
+  // Case 1: post-rename directory sync EIO carries error.committed === true.
+  const fileCommitted = path.join(dir, "committed-history.json");
+  let failSyncOnce = true;
+  const h1 = createFailureHistory({
+    file: fileCommitted,
+    now: () => at,
+    writeFile: (target, data, opts) => atomicWriteFile(target, data, {
+      ...opts,
+      syncDirectory: async () => {
+        if (failSyncOnce) {
+          failSyncOnce = false;
+          const error = new Error("simulated post-rename dir sync EIO");
+          error.code = "EIO";
+          throw error;
+        }
+      },
+    }),
+  });
+  h1.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
+  assert.equal(await h1.flush(), true);
+  assert.equal(createFailureHistory({ file: fileCommitted, now: () => at }).snapshot().total, 1);
+  // Recording a second failure brings disk total to 2, never 3.
+  h1.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
+  assert.equal(await h1.flush(), true);
+  assert.equal(createFailureHistory({ file: fileCommitted, now: () => at }).snapshot().total, 2);
+
+  // Case 2: post-rename failure WITHOUT error.committed still deduplicates via committed_batches ID.
+  const fileIdempotent = path.join(dir, "idempotent-history.json");
+  let throwUnmarkedPostRenameOnce = true;
+  const h2 = createFailureHistory({
+    file: fileIdempotent,
+    now: () => at,
+    writeFile: async (target, data, opts) => {
+      await atomicWriteFile(target, data, opts);
+      if (throwUnmarkedPostRenameOnce) {
+        throwUnmarkedPostRenameOnce = false;
+        const error = new Error("simulated unmarked post-rename dir close EIO");
+        error.code = "EIO";
+        throw error;
+      }
+    },
+  });
+  h2.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
+  assert.equal(await h2.flush(), true);
+  assert.equal(createFailureHistory({ file: fileIdempotent, now: () => at }).snapshot().total, 1);
+  h2.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
+  assert.equal(await h2.flush(), true);
+  assert.equal(createFailureHistory({ file: fileIdempotent, now: () => at }).snapshot().total, 2);
+});
+
+test("failure history flush reports false when lock contention exceeds retry budget and true once persisted", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-lock-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  const lockPath = file + ".lock";
+  let at = Date.parse("2026-11-20T07:00:00Z");
+  await fs.writeFile(lockPath, JSON.stringify({ pid: process.pid, owner: "held-by-test", created_at: new Date().toISOString() }));
+  const history = createFailureHistory({ file, now: () => at, lockTimeoutMs: 40 });
+  history.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
+  assert.equal(await history.flush({ lockTimeoutMs: 40 }), false);
+  await fs.rm(lockPath, { force: true });
+  assert.equal(await history.flush({ lockTimeoutMs: 200 }), true);
+  assert.equal(createFailureHistory({ file, now: () => at }).snapshot().total, 1);
+});

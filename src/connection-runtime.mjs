@@ -30,7 +30,7 @@ import { createMessagesHistoryTransfer } from "./messages-history-transfer.mjs";
 import { compileClientModels } from "./client-model-plan.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { inspectClaudeCapabilitySupport } from "./claude-capability-config.mjs";
-import { inspectClaudeAppContract, watchClaudeAppContract } from "./claude-app-contract.mjs";
+import { claudeAppContractKey, inspectClaudeAppContract, watchClaudeAppContract } from "./claude-app-contract.mjs";
 import { deploymentModelId, deploymentRevision } from "./model-capabilities.mjs";
 import { m365Paths } from "./m365-settings.mjs";
 import { createUpstreamErrorCapture } from "./upstream-error-capture.mjs";
@@ -117,19 +117,19 @@ export function createConnectionRuntime({
     if (closed || !contract || epoch < appliedInspectEpoch) return false;
     appliedInspectEpoch = epoch;
     const next = inspectClaudeCapabilitySupport({ ...options, appContract: contract });
-    const changed = capabilitySupport.app_contract?.status !== contract.status
-      || capabilitySupport.app_contract?.fingerprint !== contract.fingerprint
-      || capabilitySupport.app_contract?.installation !== contract.installation
+    const changed = claudeAppContractKey(capabilitySupport.app_contract) !== claudeAppContractKey(contract)
       || capabilitySupport.app_version !== next.app_version
-      || capabilitySupport.app !== next.app;
+      || capabilitySupport.app !== next.app
+      || capabilitySupport.app_aliases !== next.app_aliases
+      || capabilitySupport.code_version !== next.code_version
+      || capabilitySupport.code !== next.code;
+    if (!changed) return false;
     Object.assign(capabilitySupport, next);
-    if (changed) {
-      capabilityVersion++;
-      pendingCapabilitySync = true;
-      plans.delete("claude_app");
-      plans.delete("claude_code");
-    }
-    return changed;
+    capabilityVersion++;
+    pendingCapabilitySync = true;
+    plans.delete("claude_app");
+    plans.delete("claude_code");
+    return true;
   };
   const ensureClientCapabilities = async () => {
     if (closed) return false;

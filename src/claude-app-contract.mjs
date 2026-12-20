@@ -104,6 +104,18 @@ export async function inspectClaudeAppContract({ platform = process.platform, ap
   finally { await handle?.close(); }
 }
 
+export function claudeAppContractKey(contract) {
+  if (!contract || typeof contract !== "object") return "";
+  return JSON.stringify({
+    status: contract.status ?? null,
+    fingerprint: contract.fingerprint ?? null,
+    installation: contract.installation ?? null,
+    app_version: contract.app_version ?? null,
+    fields: contract.fields ?? null,
+    profiles: contract.profiles ?? null,
+  });
+}
+
 export function claudeNativeModelHint(values = {}, contract) {
   if (contract?.status !== "verified" || values.reasoning === false) return null;
   const levels = values.reasoning_efforts || [], order = ["low", "medium", "high", "xhigh", "max"];

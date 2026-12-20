@@ -402,15 +402,22 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       LOGGING.setTerminalSink((method, args) => terminalConsole.log(method, args));
     }
 
+    const FLUSH_TIMEOUT = Symbol("timeout");
     const flushFailureHistoryBounded = async () => {
       let timer;
       try {
-        await Promise.race([
-          activeServer?.ccdxFlushFailureHistory?.(),
-          new Promise(resolve => { timer = setTimeout(resolve, 1500); timer.unref?.(); }),
+        const outcome = await Promise.race([
+          Promise.resolve(activeServer?.ccdxFlushFailureHistory?.({ lockTimeoutMs: 1000 })),
+          new Promise(resolve => { timer = setTimeout(() => resolve(FLUSH_TIMEOUT), 2500); timer.unref?.(); }),
         ]);
-      } catch {}
-      finally { clearTimeout(timer); }
+        if (outcome === FLUSH_TIMEOUT) {
+          console.warn(status("warn", "Timed out flushing failure history during shutdown; recent failure counts may be incomplete"));
+        } else if (outcome === false) {
+          console.warn(status("warn", "Could not flush all pending failure history during shutdown; recent failure counts may be incomplete"));
+        }
+      } catch {
+        console.warn(status("warn", "Could not flush failure history during shutdown; recent failure counts may be incomplete"));
+      } finally { clearTimeout(timer); }
     };
     const shutdown = async (signal) => {
       if (shuttingDown) return;

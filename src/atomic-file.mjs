@@ -47,9 +47,14 @@ export function atomicWriteFileSync(filePath, data, {
     fs.closeSync(fd);
     fd = undefined;
     if (typeof beforeCommit === "function" && !beforeCommit()) return false;
+    fs.chmodSync(tempPath, finalMode);
     fs.renameSync(tempPath, filePath);
-    fs.chmodSync(filePath, finalMode);
-    syncDirectory(directory);
+    try {
+      syncDirectory(directory);
+    } catch (error) {
+      if (error && typeof error === "object") error.committed = true;
+      throw error;
+    }
     return true;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
@@ -157,7 +162,7 @@ export async function syncDirectoryAsync(directory) {
   }
 }
 
-export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMode = true } = {}) {
+export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMode = true, syncDirectory = syncDirectoryAsync } = {}) {
   const io = fs.promises, directory = path.dirname(filePath);
   let finalMode = mode;
   if (preserveMode) { try { finalMode = (await io.stat(filePath)).mode & 0o777; } catch (error) { if (error.code !== "ENOENT") throw error; } }
@@ -166,8 +171,14 @@ export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMo
   let file;
   try {
     file = await io.open(tempPath, "wx", finalMode);await file.writeFile(data);await file.sync();await file.close();file = null;
-    await io.rename(tempPath, filePath);await io.chmod(filePath, finalMode);
-    await syncDirectoryAsync(directory);
+    await io.chmod(tempPath, finalMode);
+    await io.rename(tempPath, filePath);
+    try {
+      await syncDirectory(directory);
+    } catch (error) {
+      if (error && typeof error === "object") error.committed = true;
+      throw error;
+    }
   } finally {
     await file?.close();
     try { await io.unlink(tempPath); } catch (error) { if (error.code !== "ENOENT") throw error; }

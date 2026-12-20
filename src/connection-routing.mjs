@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { accessError } from "./access-settings.mjs";
 import { abortError } from "./async-signal.mjs";
 import { gatewayClient } from "./client-gateway-keys.mjs";
+import { claudeAppContractKey } from "./claude-app-contract.mjs";
 import { createClaudeGatewayHandler } from "./claude-gateway.mjs";
 import { codexClientCatalog, codexSourceCatalog } from "./clients/codex-models.mjs";
 import { currentRequestContext } from "./request-context.mjs";
@@ -273,8 +274,9 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       // capability snapshot stay pinned while catalogs/configuration change.
       const catalog = { id: "connections", configuredModels: true, models: () => compiled.models };
       const appContract = id === "claude_app" ? capabilitySupport?.app_contract : undefined;
+      const contractKey = claudeAppContractKey(appContract);
       let cached = handlers.get(id);
-      if (cached?.compiled !== compiled || cached?.appContract !== appContract) {
+      if (cached?.compiled !== compiled || cached?.contractKey !== contractKey) {
         const handler = createClaudeGatewayHandler({
           provider: catalog,
           acquireRequest: acquireClaudeRequest,
@@ -305,7 +307,7 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
             if (id === "claude_app") applicationEvidence?.accept(req, id, "inference");
           },
         });
-        cached = { compiled, appContract, handler };
+        cached = { compiled, contractKey, handler };
         handlers.set(id, cached);
       }
       const headers = req.headers;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureAuth, githubTokenPath, writeToken } from "../src/auth.mjs";
+import { ensureAuth, githubTokenPath, importDiscoveredGithubToken, readGithubTokenMetadata, writeToken } from "../src/auth.mjs";
 import { createCopilotClient } from "../src/copilot.mjs";
 
 const identity = { login: "fixture-account", id: "1" };
@@ -173,4 +173,63 @@ test("an unverified initial /user lookup prevents silent account switching and b
   userAvailable = true;
   assert.equal(await client.getCopilotToken(), "service-a");
   assert.equal(client.runtimeStatus().account_bound, true);
+});
+
+test("conflicting CCDX_GITHUB_LOGIN is refused before discovery or disk overwrite when runtime is bound to another account", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-login-conflict-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const accountA = { login: "account-a", id: "501" };
+  const accountB = { login: "account-b", id: "602" };
+  writeToken("ghu_account_a", home, accountA);
+  const opencodePath = path.join(home, ".local", "share", "opencode", "auth.json");
+  fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
+  fs.writeFileSync(opencodePath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "ghu_account_b" } }));
+
+  // Direct importDiscoveredGithubToken check: must refuse before calling fetchImpl or overwriting disk.
+  let directFetches = 0;
+  await assert.rejects(
+    importDiscoveredGithubToken({
+      home,
+      env: { CCDX_GITHUB_LOGIN: "account-b" },
+      expectedIdentity: accountA,
+      excludeTokens: ["ghu_account_a"],
+      validateSavedToken: true,
+      fetchImpl: async () => { directFetches++; throw Error("should not probe upstream on conflicting runtime binding"); },
+    }),
+    /Refusing to switch GitHub Copilot account from account-a to account-b/,
+  );
+  assert.equal(directFetches, 0);
+  assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
+  assert.equal(readGithubTokenMetadata(home, "ghu_account_a")?.login, "account-a");
+
+  // Full Copilot client 401 refresh check: runtime bound to A + CCDX_GITHUB_LOGIN=account-b must preserve A on disk.
+  let rejectA = false;
+  const fetchImpl = async (url, init = {}) => {
+    const auth = init.headers?.Authorization || "";
+    if (url === "https://api.github.com/user") {
+      if (auth === "token ghu_account_a") return Response.json(accountA);
+      if (auth === "token ghu_account_b") return Response.json(accountB);
+      return new Response("unauthorized", { status: 401 });
+    }
+    if (url === "https://api.github.com/copilot_internal/v2/token") {
+      if (auth === "token ghu_account_a") {
+        if (rejectA) return new Response("unauthorized", { status: 401 });
+        return Response.json(tokenData("service-a"));
+      }
+      if (auth === "token ghu_account_b") return Response.json(tokenData("service-b"));
+      return new Response("unauthorized", { status: 401 });
+    }
+    throw Error(`Unexpected external request: ${url}`);
+  };
+  const client = createCopilotClient({ home, allowTokenDiscovery: true, tokenFetchImpl: fetchImpl });
+  t.after(() => client.resetForTests());
+  assert.equal(await client.getCopilotToken({ env: {} }), "service-a");
+  rejectA = true;
+  client.invalidateCredentials();
+  await assert.rejects(
+    client.getCopilotToken({ env: { CCDX_GITHUB_LOGIN: "account-b" } }),
+    /Refusing to switch GitHub Copilot account from account-a to account-b/,
+  );
+  assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
+  assert.equal(readGithubTokenMetadata(home, "ghu_account_a")?.login, "account-a");
 });

@@ -186,3 +186,24 @@ test("zero-byte queued requests are admitted instead of failing with queue full"
   await firstRes.text();
   assert.deepEqual(await (await queued).json(), { ok: true });
 });
+
+test("fractional and HTTP-date Retry-After headers align between header forwarding and source admission", async () => {
+  const { parseRetryAfterMs, safeUpstreamResponseHeaders, upstreamRetryAfter } = await import("../src/upstream-headers.mjs");
+  const fractional = new Headers({ "retry-after": "10.5" });
+  assert.equal(upstreamRetryAfter(fractional), "11");
+  assert.equal(safeUpstreamResponseHeaders(fractional)["Retry-After"], "11");
+  assert.equal(parseRetryAfterMs(fractional, 1000), 11000);
+  assert.equal(sourceLimitFeedback(429, fractional, { error: { code: "rate_limit_exceeded" } }, 1000).delay, 11000);
+
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const futureDate = new Headers({ "retry-after": new Date(now + 17_000).toUTCString() });
+  assert.equal(upstreamRetryAfter(futureDate), futureDate.get("retry-after"));
+  assert.equal(parseRetryAfterMs(futureDate, now), 17000);
+  assert.equal(sourceLimitFeedback(429, futureDate, { error: { code: "rate_limit_exceeded" } }, now).delay, 17000);
+
+  const invalid = new Headers({ "retry-after": "10.5.5" });
+  assert.equal(upstreamRetryAfter(invalid), null);
+  assert.equal(Object.hasOwn(safeUpstreamResponseHeaders(invalid), "Retry-After"), false);
+  assert.equal(parseRetryAfterMs(invalid, now), null);
+  assert.equal(sourceLimitFeedback(429, invalid, { error: { code: "rate_limit_exceeded" } }, now).delay, 1000);
+});

@@ -579,7 +579,12 @@ export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, gu
       raw = method === "write" ? observer.write(chunk) : observer.finish();
     } catch (error) {
       if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
-        try { error.partialFrames = filter(error.partialFrames); } catch { delete error.partialFrames; }
+        try {
+          error.partialFrames = filter(error.partialFrames);
+        } catch (filterError) {
+          pending.length = 0;
+          throw filterError;
+        }
       }
       for (const event of pending.splice(0)) if (event?.type === "error") onEvent(event);
       throw error;

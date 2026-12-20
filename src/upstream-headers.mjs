@@ -27,12 +27,25 @@ function headerValue(headers, name) {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+const RETRY_AFTER_SECONDS = /^\d{1,8}(?:\.\d{1,3})?$/;
+const RETRY_AFTER_HTTP_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+export function parseRetryAfterMs(headers, now = Date.now()) {
+  const value = headerValue(headers, "retry-after")?.trim();
+  if (!value) return null;
+  if (RETRY_AFTER_SECONDS.test(value)) return Math.ceil(Number(value)) * 1000;
+  if (!RETRY_AFTER_HTTP_DATE.test(value)) return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || new Date(parsed).toUTCString() !== value) return null;
+  return Math.max(0, parsed - now);
+}
+
 // Keep only a valid delay or an HTTP-date from an upstream rejection.
 export function upstreamRetryAfter(headers) {
   const value = headerValue(headers, "retry-after")?.trim();
   if (!value) return null;
-  if (/^\d{1,8}(?:\.\d{1,3})?$/.test(value)) return String(Math.ceil(Number(value)));
-  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return null;
+  if (RETRY_AFTER_SECONDS.test(value)) return String(Math.ceil(Number(value)));
+  if (!RETRY_AFTER_HTTP_DATE.test(value)) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && new Date(parsed).toUTCString() === value ? value : null;
 }
@@ -88,6 +101,11 @@ export function safeUpstreamResponseHeaders(headers, {
     for (const [rawName, value] of headers) {
       const name = String(rawName).toLowerCase();
       if (!isSafeMetadataHeader(name)) continue;
+      if (name === "retry-after") {
+        const normalized = upstreamRetryAfter(headers);
+        if (normalized !== null) out["Retry-After"] = normalized;
+        continue;
+      }
       out[canonicalHeaderName(name)] = value;
     }
   }

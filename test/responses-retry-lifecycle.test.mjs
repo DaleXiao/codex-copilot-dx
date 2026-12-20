@@ -297,8 +297,40 @@ test("the new retry preparation phase remains bounded and releases admission on 
     assert.equal(acquisitions, 2);
     assert.equal(calls, 1);
     assert.match(result.text, /responses_prepare_timeout/);
+    assert.equal((result.text.match(/event: response\.failed/g) || []).length, 1);
     assert.equal(gate.diagnostics().activeRequests, 0);
     assert.equal(gate.diagnostics().responseHistoriesActive, 0);
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});
+
+test("failed stream retry preparation emits only a single terminal response.failed event", async () => {
+  clearResponseHistoryForTests();
+  try {
+    rememberParent();
+    let acquisitions = 0;
+    const result = await invoke({
+      acquireRequest: async () => {
+        acquisitions += 1;
+        if (acquisitions === 2) {
+          const err = new Error("Retry preparation queue saturated");
+          err.statusCode = 503;
+          throw err;
+        }
+        const release = () => {};
+        release.reserveResponseHistory = async () => () => {};
+        return release;
+      },
+      responsesFn: async () => eventResponse(failureEvent()),
+    }, continuation());
+    assert.equal(acquisitions, 2);
+    assert.equal(result.status, 200);
+    assert.equal((result.text.match(/event: response\.failed/g) || []).length, 1);
+    const failedPayloads = [...result.text.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json));
+    assert.equal(failedPayloads.length, 1);
+    assert.equal(failedPayloads[0].type, "response.failed");
+    assert.equal(failedPayloads[0].sequence_number, 0);
   } finally {
     clearResponseHistoryForTests();
   }

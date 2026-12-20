@@ -3,6 +3,7 @@ import { isDisturbed } from "node:stream";
 import { currentRequestContext } from "./request-context.mjs";
 import { readSafeUpstreamReason } from "./safe-upstream-error.mjs";
 import { trackSourceResponse, sourceResponseFailed, sourceResponseStreamLimit, SOURCE_HTTP_CONTEXT, SOURCE_HTTP_CLIENT } from "./source-response.mjs";
+import { parseRetryAfterMs } from "./upstream-headers.mjs";
 
 const MAX_LIMIT = 128;
 const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
@@ -38,9 +39,7 @@ export function admittedSource(source, scheduler) {
 
 export function sourceLimitFeedback(status, headers, body, now = Date.now()) {
   if (status !== 429) return null;
-  const retry = headers?.get?.("retry-after");
-  let delay = /^\d{1,8}$/.test(retry || "") ? Number(retry) * 1000 : Math.max(0, Date.parse(retry) - now);
-  if (!Number.isFinite(delay)) delay = 0;
+  let delay = parseRetryAfterMs(headers, now) ?? 0;
   const error = body?.error;
   const code = String(error?.details?.error_code || error?.upstream_code || error?.code || error?.type || "");
   const message = typeof error?.message === "string" ? error.message.slice(0, MAX_ERROR_BYTES) : "";

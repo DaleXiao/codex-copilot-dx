@@ -871,3 +871,32 @@ test("Claude gateway surfaces transport diagnostics when provider errors carry t
   assert.equal(body.error.code, "ccdx_api_network_unavailable");
   assert.equal(body.error.diagnostic.code, "ECONNRESET");
 });
+
+test("guarded Claude messages observer preserves valid prefix and earlier guard error when followed by malformed JSON", async () => {
+  const { createGuardedMessagesObserver } = await import("../src/claude-messages-observer.mjs");
+  const startFrame = Buffer.from(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`);
+  const badToolFrame = Buffer.from(`event: content_block_start\ndata: ${JSON.stringify({
+    type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "broken", input: {} },
+  })}\n\n`);
+  const corruptFrame = Buffer.from("data: {malformed-json\n\n");
+  const seen = [];
+  const guardError = Object.assign(new Error("Rejected tool input"), { code: "ccdx_tool_guard_rejected" });
+  const guard = {
+    frame(event, chunk) {
+      if (event?.type === "content_block_start") throw guardError;
+      return [{ event, chunk }];
+    },
+  };
+  const observer = createGuardedMessagesObserver(event => seen.push(event), 1024 * 1024, "claude-opus-5.5", guard, null);
+  let caught;
+  try {
+    observer.write(Buffer.concat([startFrame, badToolFrame, corruptFrame]));
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(caught, guardError);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].type, "message_start");
+  assert.equal(caught.partialFrames?.length, 1);
+  assert.deepEqual(Buffer.concat(caught.partialFrames), startFrame);
+});

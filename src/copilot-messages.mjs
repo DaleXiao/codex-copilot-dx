@@ -8,6 +8,7 @@ import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 import {
   abortError,
   bridgeResponseHeaders,
+  classifyBridgeBodyError,
   classifyBridgeStreamError,
   extractUpstreamError,
   incompleteStreamError,
@@ -229,12 +230,7 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
       sourceResponseFailed(upstream);
       if (error instanceof SyntaxError) throw invalidReply();
       if (error?.code && Number.isInteger(error?.statusCode)) throw error;
-      const classified = classifyBridgeStreamError(error, invalidReply());
-      throw Object.assign(httpError(classified.message, 502), {
-        code: classified.code,
-        ...(classified.diagnostic ? { transport: classified.diagnostic } : {}),
-        cause: error,
-      });
+      throw classifyBridgeBodyError(error);
     }
     if (!object(value)) {
       sourceResponseFailed(upstream);

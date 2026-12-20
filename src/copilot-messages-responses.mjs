@@ -7,6 +7,7 @@ import { markRequestObservation, markUpstreamHeaders } from "./stream-performanc
 import {
   abortError,
   bridgeResponseHeaders,
+  classifyBridgeBodyError,
   classifyBridgeStreamError,
   extractUpstreamError,
   incompleteStreamError,
@@ -72,16 +73,24 @@ function copilotReasoning(model, data) {
 
 function responsesInput(messages, model) {
   const input = [], seen = new Set(), pending = new Set(), reasoning = new Set();
+  let inAssistantTurn = false;
   for (const message of messages) {
     if (!["user", "assistant", "system"].includes(message?.role)) {
       throw unsupportedRequest("ccdx_copilot_messages_role_unsupported", "Message role must be user, assistant or system.", "messages");
     }
     const role = message.role;
+    if (role === "assistant") {
+      if (!inAssistantTurn && pending.size) throw invalidTools();
+      inAssistantTurn = true;
+    } else {
+      inAssistantTurn = false;
+    }
     let content = [];
     const flush = () => {
       if (content.length) input.push({ role, content });
       content = [];
     };
+    const turnToolCalls = [];
     for (const part of blocks(message.content, "messages")) {
       if (part?.type === "tool_result" && role === "user") {
         if (!pending.delete(part.tool_use_id) || content.length) throw invalidTools();
@@ -91,17 +100,17 @@ function responsesInput(messages, model) {
       } else if (role === "assistant" && part?.type === "tool_use") {
         if (!hasId(part.id) || seen.has(part.id) || !hasId(part.name) || !object(part.input)) throw invalidTools();
         seen.add(part.id);
+        turnToolCalls.push(part.id);
         flush();
         input.push({ type: "function_call", call_id: part.id, name: part.name, arguments: JSON.stringify(part.input) });
       } else if (role === "assistant" && part?.type === "redacted_thinking") {
-        if (pending.size) throw invalidTools();
         const item = copilotReasoning(model, part.data);
         if (reasoning.has(item.id)) throw invalidReasoningState();
         reasoning.add(item.id);
         flush();
         input.push(item);
       } else {
-        if (pending.size) throw invalidTools();
+        if (role !== "assistant" && pending.size) throw invalidTools();
         if (role === "assistant") {
           if (part?.type !== "text" || typeof part.text !== "string") {
             throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Responses route support text, tool_use and redacted_thinking blocks.", "messages");
@@ -113,10 +122,7 @@ function responsesInput(messages, model) {
       }
     }
     flush();
-    if (role === "assistant") {
-      if (pending.size) throw invalidTools();
-      for (const part of blocks(message.content, "messages")) if (part?.type === "tool_use") pending.add(part.id);
-    }
+    for (const callId of turnToolCalls) pending.add(callId);
   }
   if (pending.size) throw invalidTools();
   return input;
@@ -232,9 +238,26 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     return encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   };
   const message = messageHead(model, "msg_" + randomUUID());
-  const fragments = new Map(), streamed = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
-  let index = 0, active, final, failedEvent, started = false, accepted = false, bytes = 0, deferText = false;
+  const fragments = new Map(), streamed = new Map(), deferred = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
+  let index = 0, active, lastDeferredKey, final, failedEvent, started = false, accepted = false, bytes = 0, deferText = false;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
+  function* flushDeferredText() {
+    const blocks = [];
+    for (const [key, parts] of deferred) {
+      const text = parts.join("");
+      if (text) blocks.push({ key, parts, text });
+    }
+    deferred.clear();
+    if (!blocks.length) return;
+    if (!started) { yield start(); started = true; }
+    if (active) { yield emit("content_block_stop", { index: index++ }); active = null; }
+    for (const { key, parts, text } of blocks) {
+      yield emit("content_block_start", { index, content_block: { type: "text", text: "" } });
+      yield emit("content_block_delta", { index, delta: { type: "text_delta", text } });
+      yield emit("content_block_stop", { index: index++ });
+      streamed.set(key, parts);
+    }
+  }
   try {
     for await (const data of webSseData(upstream)) {
       if (data === "[DONE]") break;
@@ -250,6 +273,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
           if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
           matchedKeys.add(match.key);
         }
+        deferred.clear();
         accepted = true;
         sourceResponseAccepted(upstream);
         break;
@@ -275,7 +299,22 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         fragments.set(event.item_id, args);
       }
       if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
-      if (type !== "response.output_text.delta" || deferText) {
+      if (type === "response.output_text.delta" && deferText) {
+        if (typeof event.delta !== "string") throw invalidReply();
+        const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
+        if (lastDeferredKey !== key) {
+          if (streamed.has(key) || deferred.has(key)) throw invalidReply();
+          deferred.set(key, []);
+          lastDeferredKey = key;
+        }
+        deferred.get(key).push(event.delta);
+        if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
+          if (!started) { yield start(); started = true; }
+          yield emit("ping");
+        }
+        continue;
+      }
+      if (type !== "response.output_text.delta") {
         if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
           if (!started) { yield start(); started = true; }
           yield emit("ping");
@@ -299,6 +338,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     if (failedEvent) {
       await cancelSourceResponse(upstream);
       settleSourceResponse(upstream, false);
+      yield* flushDeferredText();
       yield emit("error", { error: failedEvent.error });
       return;
     }
@@ -327,6 +367,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, false);
+    yield* flushDeferredText();
     yield emit("error", { error: classifyBridgeStreamError(error, invalidReply()) });
   } finally {
     await cancelSourceResponse(upstream);
@@ -386,12 +427,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
       sourceResponseFailed(upstream);
       if (error instanceof SyntaxError) throw invalidReply();
       if (error?.code && Number.isInteger(error?.statusCode)) throw error;
-      const classified = classifyBridgeStreamError(error, invalidReply());
-      throw Object.assign(httpError(classified.message, 502), {
-        code: classified.code,
-        ...(classified.diagnostic ? { transport: classified.diagnostic } : {}),
-        cause: error,
-      });
+      throw classifyBridgeBodyError(error);
     }
     if (response?.status === "failed" || response?.type === "error" || (object(response) && response.error)) {
       const upstreamError = extractUpstreamError(response);

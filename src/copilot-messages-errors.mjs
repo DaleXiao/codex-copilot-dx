@@ -61,8 +61,13 @@ export function extractUpstreamError(payload) {
       : typeof payload.message === "string" && payload.message.trim()
         ? payload.message
         : payload.error;
+    const explicitPayloadCode = typeof payload.code === "string" && payload.code.trim() ? payload.code : undefined;
+    const explicitPayloadType = typeof payload.type === "string" && payload.type.trim() && payload.type !== "error"
+      ? payload.type
+      : undefined;
     return {
-      ...(typeof payload.code === "string" ? { code: payload.code } : code && description !== payload.error ? { code } : {}),
+      ...(explicitPayloadCode ? { code: explicitPayloadCode } : code ? { code } : {}),
+      ...(explicitPayloadType ? { type: explicitPayloadType } : {}),
       message: description,
     };
   }
@@ -88,8 +93,9 @@ export function extractUpstreamError(payload) {
   return null;
 }
 
-export function mapAnthropicErrorType(code, type, httpStatus) {
-  const value = String(code || type || "").toLowerCase();
+function classifyAnthropicSemanticError(raw, httpStatus) {
+  const value = String(raw || "").toLowerCase();
+  if (!value) return null;
   if (/rate_limit|ramp_limit|quota|concurrency|too_many_concurrent|credit_balance|spend_limit/.test(value)) {
     return { type: "rate_limit_error", status: httpStatus || 429 };
   }
@@ -99,6 +105,17 @@ export function mapAnthropicErrorType(code, type, httpStatus) {
   if (/invalid_request|context_length|max_tokens|content_filter|bad_request/.test(value)) {
     return { type: "invalid_request_error", status: httpStatus || 400 };
   }
+  if (value === "authentication_error") return { type: "authentication_error", status: httpStatus || 401 };
+  if (value === "permission_error") return { type: "permission_error", status: httpStatus || 403 };
+  if (value === "not_found_error") return { type: "not_found_error", status: httpStatus || 404 };
+  if (value === "request_too_large") return { type: "request_too_large", status: httpStatus || 413 };
+  return null;
+}
+
+export function mapAnthropicErrorType(code, type, httpStatus) {
+  const semantic = classifyAnthropicSemanticError(code, httpStatus)
+    || classifyAnthropicSemanticError(type, httpStatus);
+  if (semantic) return semantic;
   if (httpStatus === 429) return { type: "rate_limit_error", status: 429 };
   if (httpStatus === 401) return { type: "authentication_error", status: 401 };
   if (httpStatus === 403) return { type: "permission_error", status: 403 };
@@ -174,6 +191,28 @@ export function classifyBridgeStreamError(error, invalidReplyError) {
     ...(hasKnownTransport ? { diagnostic } : {}),
     message,
   };
+}
+
+export function classifyBridgeBodyError(error) {
+  const raw = transportErrorDetails(error);
+  const diagnostic = {
+    ...raw,
+    phase: raw.phase !== "unknown" ? raw.phase : "response",
+  };
+  const statusCode = Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode <= 599
+    ? error.statusCode
+    : 502;
+  const directCode = safeErrorCode(error?.code);
+  const code = (directCode && /^[A-Za-z0-9_-]{1,64}$/.test(directCode) ? directCode : undefined)
+    || (diagnostic.code !== "unknown" ? diagnostic.code : "ccdx_upstream_response_read_error");
+  const message = diagnostic.code !== "unknown"
+    ? `Copilot response body failed during ${diagnostic.phase} (${diagnostic.code}).`
+    : "Copilot response body read was interrupted before completion.";
+  return Object.assign(httpError(message, statusCode), {
+    code,
+    transport: diagnostic,
+    cause: error,
+  });
 }
 
 export function tagBridgedUpstreamResponse(response, { upstreamStatus, origin } = {}) {

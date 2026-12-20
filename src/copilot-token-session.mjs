@@ -194,6 +194,12 @@ export function createCopilotTokenSession({
       error.transient = true;
       throw error;
     }
+    if (!allowAccountSwitch && !githubIdentity && tokenChanged) {
+      const profileLabel = profile === "codex" ? "" : `${profile} `;
+      const error = new Error(`The saved ${profileLabel}GitHub token changed before the running adapter verified its bound account. Keeping the running adapter bound to the original token; restart ccdx to switch accounts intentionally.`);
+      error.transient = true;
+      throw error;
+    }
     const issuedAt = nowFn();
     copilotToken = data.token;
     apiBase = nextApiBase;
@@ -239,6 +245,8 @@ export function createCopilotTokenSession({
           fetchImpl,
           signal,
           excludeTokens: [credentials.token],
+          expectedIdentity: githubIdentity,
+          requireExplicitWithoutExpectedIdentity: Boolean(githubFingerprint && !githubIdentity),
           validateSavedToken: true,
         });
         if (imported?.validation?.copilotTokenData?.token) {
@@ -402,7 +410,8 @@ export function createCopilotTokenSession({
       if (copilotToken || refreshFlight || data.expires_at * 1000 <= nowFn() + SYNC_REFRESH_LEAD_MS
         || credentials.token !== imported.token || !identity || !savedIdentity
         || !githubIdentitiesEqual(savedIdentity, identity)
-        || githubIdentity && !githubIdentitiesEqual(githubIdentity, identity)) return false;
+        || (githubIdentity && !githubIdentitiesEqual(githubIdentity, identity))
+        || (!githubIdentity && githubFingerprint && githubTokenFingerprint(credentials.token) !== githubFingerprint)) return false;
       cacheTokenData(data, { sourceKey: credentials.sourceKey, githubToken: credentials.token, identity });
       return true;
     } catch { return false; } // Normal refresh remains responsible for credential/transport errors.

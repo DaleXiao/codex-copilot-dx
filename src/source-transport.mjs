@@ -15,8 +15,12 @@ const dispatch = input => {
 };
 
 const send = input => {
-  const ready = input.onUpstreamStart?.();
-  return typeof ready?.then === "function" ? ready.then(() => dispatch(input)) : dispatch(input);
+  const run = () => {
+    const ready = input.onUpstreamStart?.();
+    return typeof ready?.then === "function" ? ready.then(() => dispatch(input)) : dispatch(input);
+  };
+  const prepared = input.prepare?.();
+  return typeof prepared?.then === "function" ? prepared.then(run) : run();
 };
 
 // Providers call this after final wire serialization. Queues count the exact

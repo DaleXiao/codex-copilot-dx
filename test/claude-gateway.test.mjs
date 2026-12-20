@@ -678,3 +678,98 @@ test("Messages observer fast-skips settled content_block_delta while preserving 
   utf8Eof.write(Buffer.from([0xe4, 0xb8]));
   assert.throws(() => utf8Eof.finish(), TypeError);
 });
+
+test("Claude gateway emits downstream SSE keepalives during silent reasoning without resetting stream_idle_timeout", async t => {
+  // 1. Silent upstream eventually responds after keepalive frames are sent.
+  let release;
+  const g1 = await gateway(t, async () => new Response(new ReadableStream({
+    start(controller) {
+      release = () => {
+        const wire = [
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "after-think" } })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        ].join("");
+        controller.enqueue(Buffer.from(wire));
+        controller.close();
+      };
+    },
+  }), { headers: { "Content-Type": "text/event-stream" } }), { keepaliveIntervalMs: 25, env: { CCDX_STREAM_IDLE_TIMEOUT_MS: "400" } });
+  const pending1 = g1.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "think" }], stream: true });
+  await new Promise(resolve => setTimeout(resolve, 90));
+  release();
+  const res1 = await pending1;
+  assert.equal(res1.status, 200);
+  const body1 = await res1.text();
+  assert.match(body1, /: ccdx keepalive\n\n/);
+  assert.match(body1, /after-think/);
+  assert.equal(g1.server.snapshot().completed, 1);
+
+  // 2. Permanently silent upstream still triggers stream_idle_timeout despite keepalive frames.
+  let aborted = false;
+  const g2 = await gateway(t, async (_body, options) => new Response(new ReadableStream({
+    start(controller) {
+      options.signal.addEventListener("abort", () => {
+        aborted = true;
+        controller.error(options.signal.reason || Object.assign(new Error("aborted"), { name: "AbortError" }));
+      }, { once: true });
+    },
+    cancel() { aborted = true; },
+  }), { headers: { "Content-Type": "text/event-stream" } }), { keepaliveIntervalMs: 20, env: { CCDX_STREAM_IDLE_TIMEOUT_MS: "80" } });
+  const res2 = await g2.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hang" }], stream: true });
+  assert.equal(res2.status, 200);
+  const body2 = await res2.text();
+  assert.match(body2, /: ccdx keepalive\n\n/);
+  assert.match(body2, /"code":"stream_idle_timeout"/);
+  assert.equal(aborted, true);
+  assert.equal(g2.server.snapshot().failed, 1);
+});
+
+test("Claude gateway ignores a late error event after message_stop in the same chunk", async t => {
+  const sameChunk = [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } })}\n\n`,
+    `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n`,
+    `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "late noise" } })}\n\n`,
+  ].join("");
+  const g = await gateway(t, async () => new Response(Buffer.from(sameChunk), { headers: { "Content-Type": "text/event-stream" } }));
+  const res = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /"type":"message_stop"/);
+  assert.equal(g.server.snapshot().completed, 1);
+  assert.equal(g.server.snapshot().failed, 0);
+});
+
+test("Claude gateway flushes preceding valid frames when a trailing malformed frame arrives in the same chunk", async t => {
+  const sameChunk = [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "preserved-before-error" } })}\n\n`,
+    `data: {not-valid-json\n\n`,
+  ].join("");
+  const g = await gateway(t, async () => new Response(Buffer.from(sameChunk), { headers: { "Content-Type": "text/event-stream" } }));
+  const res = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /preserved-before-error/);
+  assert.match(text, /event: error/);
+  assert.equal(g.server.snapshot().failed, 1);
+});
+
+test("Claude gateway surfaces transport diagnostics when provider errors carry transport details", async t => {
+  const g = await gateway(t, async () => {
+    const cause = Object.assign(new Error("socket reset"), { code: "ECONNRESET", syscall: "read" });
+    throw Object.assign(new Error("Copilot Responses request failed"), {
+      statusCode: 502,
+      transport: { code: "ECONNRESET", phase: "read" },
+      cause,
+    });
+  });
+  const res = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: false });
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.equal(body.error.code, "ccdx_api_network_unavailable");
+  assert.equal(body.error.diagnostic.code, "ECONNRESET");
+});

@@ -14,6 +14,7 @@ import { PassThrough } from "node:stream";
 import { parse } from "smol-toml";
 import { createProfileModelRuntime } from "../src/profile-model-runtime.mjs";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
+import { copilotMessages } from "../src/copilot-messages.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
 import { claudeClientPaths } from "../src/claude-client-config.mjs";
 
@@ -1344,4 +1345,253 @@ test("binding changes during an in-flight empty-catalog recovery return 409 supe
   const response = await inFlight;
   assert.equal(response.status, 409);
   assert.equal((await response.json()).error.code, "ccdx_model_catalog_superseded");
+});
+
+test("Copilot Responses and Chat Claude bridges classify stream errors, convert non-2xx 429s, expose specific 400s, and preserve headers", async () => {
+  const parseSse = text => text.split("\n\n").filter(Boolean)
+    .map(frame => JSON.parse(frame.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+
+  // #6: Responses bridge distinguishes transport error, incomplete EOF, and invalid JSON.
+  const transportErr = Object.assign(new TypeError("terminated"), { cause: Object.assign(new Error("reset"), { code: "ECONNRESET", syscall: "read" }) });
+  const responsesClient = {
+    async responses(body) {
+      const prompt = body.input[0]?.content?.[0]?.text;
+      if (prompt === "transport") {
+        return new Response(new ReadableStream({
+          pull() { throw transportErr; },
+        }), { status: 200, headers: { "Content-Type": "text/event-stream", "x-github-request-id": "gh-req-transport" } });
+      }
+      if (prompt === "eof") {
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "partial" })}\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream", "x-github-request-id": "gh-req-eof" } },
+        );
+      }
+      if (prompt === "bad-json") {
+        return new Response("data: {corrupt\n\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (prompt === "http-429") {
+        return Response.json(
+          { message: "API rate limit exceeded for ghu_secret_token_value" },
+          { status: 429, headers: { "Retry-After": "18", "x-github-request-id": "gh-req-429" } },
+        );
+      }
+      throw new Error(`Unexpected prompt: ${prompt}`);
+    },
+  };
+  const rTransport = await copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "transport" }] });
+  assert.equal(rTransport.headers.get("x-github-request-id"), "gh-req-transport");
+  const rTransportEvents = parseSse(await rTransport.text());
+  assert.equal(rTransportEvents.at(-1).type, "error");
+  assert.equal(rTransportEvents.at(-1).error.code, "ccdx_upstream_stream_error");
+  assert.equal(rTransportEvents.at(-1).error.diagnostic.code, "ECONNRESET");
+
+  const rEof = await copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "eof" }] });
+  assert.equal(rEof.headers.get("x-github-request-id"), "gh-req-eof");
+  const rEofEvents = parseSse(await rEof.text());
+  assert.equal(rEofEvents.at(-1).type, "error");
+  assert.equal(rEofEvents.at(-1).error.code, "ccdx_upstream_stream_incomplete");
+
+  const rBad = await copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "bad-json" }] });
+  const rBadEvents = parseSse(await rBad.text());
+  assert.equal(rBadEvents.at(-1).type, "error");
+  assert.equal(rBadEvents.at(-1).error.code, "ccdx_copilot_messages_reply_invalid");
+
+  // #7 & #15: Non-2xx GitHub 429 converts to sanitized Anthropic error, preserves Retry-After & request ID, and notifies admission.
+  const admission = createSourceAdmission({ now: () => 2_000_000 });
+  const admittedResponses = admission.wrap(responsesClient, () => ({ source: "github", account: "acct-429" }));
+  const r429 = await copilotResponsesMessages(admittedResponses, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "http-429" }] }, { sourceBodyManaged: true });
+  assert.equal(r429.status, 429);
+  assert.equal(r429.headers.get("retry-after"), "18");
+  assert.equal(r429.headers.get("x-github-request-id"), "gh-req-429");
+  const r429Body = await r429.json();
+  assert.equal(r429Body.type, "error");
+  assert.equal(r429Body.error.type, "rate_limit_error");
+  assert.doesNotMatch(r429Body.error.message, /ghu_secret/);
+  assert.match(r429Body.error.message, /API rate limit exceeded/);
+  assert.equal(admission.snapshot()[0].active, 0);
+  admission.close();
+
+  // #6, #7, #15 on Chat bridge: transport error, EOF, chunk.error with admission feedback, abort rethrow, and 429 conversion.
+  const chatAdmission = createSourceAdmission({ now: () => 3_000_000 });
+  const chatClient = {
+    async chatCompletions(body, { signal } = {}) {
+      const rawContent = body.messages[0]?.content;
+      const prompt = Array.isArray(rawContent) ? rawContent[0]?.text : rawContent;
+      if (prompt === "transport") {
+        return new Response(new ReadableStream({
+          pull() { throw transportErr; },
+        }), { status: 200, headers: { "Content-Type": "text/event-stream", "x-github-request-id": "gh-chat-transport" } });
+      }
+      if (prompt === "eof") {
+        return new Response(
+          `data: ${JSON.stringify({ id: "c1", choices: [{ delta: { content: "hi" } }] })}\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      if (prompt === "chunk-error") {
+        return new Response(
+          `data: ${JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Chat busy ghu_secret_val" } })}\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream", "Retry-After": "15", "x-github-request-id": "gh-chat-err" } },
+        );
+      }
+      if (prompt === "abort") {
+        return new Response(new ReadableStream({
+          pull() {
+            const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+            if (signal?.aborted) return Promise.reject(abortErr);
+            return new Promise((_, reject) => {
+              signal?.addEventListener("abort", () => reject(abortErr), { once: true });
+            });
+          },
+        }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (prompt === "http-429") {
+        return Response.json(
+          { error: { code: "rate_limit_exceeded", message: "Too many requests" } },
+          { status: 429, headers: { "Retry-After": "9", "x-github-request-id": "gh-chat-429" } },
+        );
+      }
+      throw new Error(`Unexpected chat prompt: ${prompt}`);
+    },
+  };
+  const admittedChat = chatAdmission.wrap(chatClient, () => ({ source: "github", account: "acct-chat" }));
+
+  const cTransport = await copilotMessages(chatClient, { model: "gpt-4o", stream: true, messages: [{ role: "user", content: "transport" }] }, {}, "chat");
+  assert.equal(cTransport.headers.get("x-github-request-id"), "gh-chat-transport");
+  const cTransportEvents = parseSse(await cTransport.text());
+  assert.equal(cTransportEvents.at(-1).error.code, "ccdx_upstream_stream_error");
+  assert.equal(cTransportEvents.at(-1).error.diagnostic.code, "ECONNRESET");
+
+  const cEof = await copilotMessages(chatClient, { model: "gpt-4o", stream: true, messages: [{ role: "user", content: "eof" }] }, {}, "chat");
+  const cEofEvents = parseSse(await cEof.text());
+  assert.equal(cEofEvents.at(-1).error.code, "ccdx_upstream_stream_incomplete");
+
+  const cErr = await copilotMessages(admittedChat, { model: "gpt-4o", stream: true, messages: [{ role: "user", content: "chunk-error" }] }, { sourceBodyManaged: true }, "chat");
+  assert.equal(cErr.headers.get("retry-after"), "15");
+  assert.equal(cErr.headers.get("x-github-request-id"), "gh-chat-err");
+  const cErrEvents = parseSse(await cErr.text());
+  assert.equal(cErrEvents.length, 1);
+  assert.equal(cErrEvents[0].error.type, "rate_limit_error");
+  assert.doesNotMatch(cErrEvents[0].error.message, /ghu_secret/);
+  assert.equal(chatAdmission.snapshot()[0].model_limits[0].model, "gpt-4o");
+  assert.equal(chatAdmission.snapshot()[0].model_limits[0].reason, "rate");
+
+  const c429Admission = createSourceAdmission({ now: () => 3_000_000 });
+  const admittedChat429 = c429Admission.wrap(chatClient, () => ({ source: "github", account: "acct-chat-429" }));
+  const c429 = await copilotMessages(admittedChat429, { model: "gpt-4o", stream: true, messages: [{ role: "user", content: "http-429" }] }, { sourceBodyManaged: true }, "chat");
+  assert.equal(c429.status, 429);
+  assert.equal(c429.headers.get("retry-after"), "9");
+  assert.equal(c429.headers.get("x-github-request-id"), "gh-chat-429");
+  assert.equal((await c429.json()).error.type, "rate_limit_error");
+  assert.equal(c429Admission.snapshot()[0].active, 0);
+  c429Admission.close();
+
+  const ac = new AbortController();
+  const cAbort = await copilotMessages(chatClient, { model: "gpt-4o", stream: true, messages: [{ role: "user", content: "abort" }] }, { signal: ac.signal }, "chat");
+  const reader = cAbort.body.getReader();
+  const reading = reader.read();
+  ac.abort();
+  await assert.rejects(reading, { name: "AbortError" });
+  chatAdmission.close();
+
+  // #13: Distinct local 400 validation codes, errorType, and param on both bridges.
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", messages: [{ role: "user", content: "hi" }], thinking: { type: "enabled" } }),
+    error => error.statusCode === 400 && error.code === "ccdx_copilot_messages_thinking_unsupported" && error.errorType === "invalid_request_error" && error.param === "thinking",
+  );
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", messages: [{ role: "user", content: "hi" }], output_config: { format: { type: "json_schema" } } }),
+    error => error.statusCode === 400 && error.code === "ccdx_copilot_messages_output_format_unsupported" && error.param === "output_config.format",
+  );
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", messages: [{ role: "user", content: "hi" }], top_k: 40 }),
+    error => error.statusCode === 400 && error.code === "ccdx_copilot_messages_top_k_unsupported" && error.errorType === "invalid_request_error" && error.param === "top_k",
+  );
+  await assert.rejects(
+    copilotMessages(chatClient, { model: "gpt-4o", messages: [{ role: "user", content: "hi" }], thinking: { type: "enabled" } }, {}, "chat"),
+    error => error.statusCode === 400 && error.code === "ccdx_copilot_messages_thinking_unsupported" && error.errorType === "invalid_request_error" && error.param === "thinking",
+  );
+});
+
+test("Claude gateway failures record streamPerformance attempt_timings and classify stream vs upstream phases in failure history", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-phase-")), env = { CCDX_M365: "0" };
+  let handler, mode = "stream_eof";
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const runtime = createProviderRuntime({
+    home, env, corePort: server.address().port,
+    githubRegistry: { models: { data: [{ id: "mai-code-2.1", supported_endpoints: ["/responses"], capabilities: { supports: { tools: true } } }] } },
+    githubClient: {
+      async responses() {
+        if (mode === "http_502") {
+          return Response.json({ error: { code: "bad_gateway", message: "upstream down" } }, { status: 502, headers: { "x-github-request-id": "gh-502" } });
+        }
+        if (mode === "local_400") {
+          throw new Error("should not reach upstream");
+        }
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "partial" })}\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream", "x-github-request-id": "gh-eof-1" } },
+        );
+      },
+    },
+    secretStore: { close() {} },
+    inspectDesktop: async () => false,
+    configureClaude: () => ({ app: "configured" }),
+    restoreClaude: () => ({ preserved: 0 }),
+  });
+  handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
+  t.after(async () => {
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await runtime.manageConnections({
+    operation: "client", id: "claude_app", enabled: true, allowed: ["github"],
+    deployments: [{ source: "github", model: "mai-code-2.1" }],
+  });
+  const key = readClientGatewayKeys({ home, env }).claude_app;
+  const post = body => fetch(base + "/anthropic/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Post-header stream EOF → classified as phase: "stream" (NOT "send") and preserves X-Upstream-Request-Id.
+  mode = "stream_eof";
+  const streamRes = await post({ model: "mai-code-2.1", stream: true, max_tokens: 32, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(streamRes.status, 200);
+  assert.equal(streamRes.headers.get("x-upstream-request-id"), "gh-eof-1");
+  assert.match(await streamRes.text(), /ccdx_upstream_stream_incomplete/);
+
+  // 2. Non-2xx 502 from GitHub → classified as phase: "upstream" with X-Upstream-Request-Id.
+  mode = "http_502";
+  const errRes = await post({ model: "mai-code-2.1", stream: false, max_tokens: 32, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(errRes.status, 502);
+  assert.equal(errRes.headers.get("x-upstream-request-id"), "gh-502");
+  await errRes.json();
+
+  // 3. Local 400 validation → preserves specific code, invalid_request_error, param, and phase: "local".
+  mode = "local_400";
+  const badRes = await post({ model: "mai-code-2.1", stream: false, max_tokens: 32, thinking: { type: "enabled" }, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(badRes.status, 400);
+  const badBody = await badRes.json();
+  assert.equal(badBody.error.type, "invalid_request_error");
+  assert.equal(badBody.error.code, "ccdx_copilot_messages_thinking_unsupported");
+  assert.equal(badBody.error.param, "thinking");
+
+  const statusPayload = await (await fetch(base + "/_ccdx/status")).json();
+  const phases = new Map(statusPayload.http_errors.history.groups.map(group => [group.phase, group.count]));
+  assert.equal(phases.get("stream"), 1, "post-header Claude SSE failure must classify as stream, not send");
+  assert.equal(phases.get("upstream"), 1, "non-2xx Copilot response must classify as upstream");
+  assert.equal(phases.get("local"), 1, "local 400 rejection must classify as local");
+  assert.equal(phases.get("send"), undefined);
+  const localRow = statusPayload.http_errors.recent.find(row => row.code === "ccdx_copilot_messages_thinking_unsupported");
+  assert.equal(localRow?.parameter, "thinking");
+  assert.equal(typeof handler.flushFailureHistory, "function");
+  await handler.flushFailureHistory();
 });

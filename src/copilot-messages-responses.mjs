@@ -3,7 +3,7 @@ import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
-import { markRequestObservation } from "./stream-performance.mjs";
+import { markRequestObservation, markUpstreamHeaders } from "./stream-performance.mjs";
 import {
   abortError,
   bridgeResponseHeaders,
@@ -11,6 +11,7 @@ import {
   extractUpstreamError,
   incompleteStreamError,
   sanitizeUpstreamError,
+  tagBridgedUpstreamResponse,
   translateUpstreamErrorResponse,
   unsupportedRequest,
 } from "./copilot-messages-errors.mjs";
@@ -344,6 +345,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   const declaredTools = new Set(native.tools?.map(tool => tool.name));
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
+  markUpstreamHeaders(upstream.status);
   if (native.reasoning) markRequestObservation({ reasoning_effort_sent: native.reasoning.effort });
   if (!upstream.ok) {
     return translateUpstreamErrorResponse(upstream, {
@@ -395,10 +397,13 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
       const upstreamError = extractUpstreamError(response);
       observeSourceStreamFailure(upstream, upstreamError);
       const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE });
-      return Response.json({ type: "error", error: mapped.error }, {
-        status: mapped.status,
-        headers: bridgeResponseHeaders(upstream.headers, "application/json"),
-      });
+      return tagBridgedUpstreamResponse(
+        Response.json({ type: "error", error: mapped.error }, {
+          status: mapped.status,
+          headers: bridgeResponseHeaders(upstream.headers, "application/json"),
+        }),
+        { upstreamStatus: upstream.status, origin: "upstream_response" },
+      );
     }
     let reply;
     try {

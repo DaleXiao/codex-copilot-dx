@@ -17,6 +17,7 @@ import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs"
 import { copilotMessages } from "../src/copilot-messages.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
 import { claudeClientPaths } from "../src/claude-client-config.mjs";
+import { markUpstreamHeaders, markUpstreamStarted } from "../src/stream-performance.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
 test("Claude App can opt in to Copilot Chat models and continue a streamed tool call", async t => {
@@ -1594,4 +1595,124 @@ test("Claude gateway failures record streamPerformance attempt_timings and class
   assert.equal(localRow?.parameter, "thinking");
   assert.equal(typeof handler.flushFailureHistory, "function");
   await handler.flushFailureHistory();
+});
+
+test("translated unary Responses failures preserve both original provider status and normalized Claude status", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-status-evidence-")), env = { CCDX_M365: "0" };
+  let handler, mode = "http_200_failed";
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const runtime = createProviderRuntime({
+    home, env, corePort: server.address().port,
+    githubRegistry: {
+      models: {
+        data: [
+          { id: "mai-code-2.1-body", supported_endpoints: ["/responses"], capabilities: { supports: { tools: true } } },
+          { id: "mai-code-2.1-http", supported_endpoints: ["/responses"], capabilities: { supports: { tools: true } } },
+        ],
+      },
+    },
+    githubClient: {
+      async responses() {
+        markUpstreamStarted(false);
+        if (mode === "http_200_failed") {
+          markUpstreamHeaders(200);
+          return Response.json(
+            {
+              id: "resp_failed_200",
+              status: "failed",
+              error: { code: "rate_limit_exceeded", message: "Upstream 200 body rate limit" },
+            },
+            { status: 200, headers: { "x-github-request-id": "gh-200-failed", "retry-after": "15" } },
+          );
+        }
+        markUpstreamHeaders(429);
+        return Response.json(
+          { error: { code: "rate_limit_exceeded", message: "Upstream HTTP 429 rate limit" } },
+          { status: 429, headers: { "x-github-request-id": "gh-429-http", "retry-after": "20" } },
+        );
+      },
+    },
+    secretStore: { close() {} },
+    inspectDesktop: async () => false,
+    configureClaude: () => ({ app: "configured" }),
+    restoreClaude: () => ({ preserved: 0 }),
+  });
+  handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
+  t.after(async () => {
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await runtime.manageConnections({
+    operation: "client", id: "claude_app", enabled: true, allowed: ["github"],
+    deployments: [
+      { source: "github", model: "mai-code-2.1-body" },
+      { source: "github", model: "mai-code-2.1-http" },
+    ],
+  });
+  const key = readClientGatewayKeys({ home, env }).claude_app;
+  const post = (model, prompt) => fetch(base + "/anthropic/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model, stream: false, max_tokens: 32, messages: [{ role: "user", content: prompt }] }),
+  });
+
+  // 1. Upstream HTTP 200 failed resource with rate_limit_exceeded -> client sees normalized 429.
+  mode = "http_200_failed";
+  const res200 = await post("mai-code-2.1-body", "body failure");
+  assert.equal(res200.status, 429);
+  const body200 = await res200.json();
+  assert.equal(body200.type, "error");
+  assert.equal(body200.error.type, "rate_limit_error");
+  assert.equal(body200.error.code, "rate_limit_exceeded");
+
+  // 2. Upstream HTTP 429 -> client also sees normalized 429.
+  mode = "http_429";
+  const res429 = await post("mai-code-2.1-http", "http failure");
+  assert.equal(res429.status, 429);
+  const body429 = await res429.json();
+  assert.equal(body429.type, "error");
+  assert.equal(body429.error.type, "rate_limit_error");
+  assert.equal(body429.error.code, "rate_limit_exceeded");
+
+  const statusPayload = await (await fetch(base + "/_ccdx/status")).json();
+  const row200 = statusPayload.http_errors.recent.find(row => row.upstream_request_id === "gh-200-failed");
+  const row429 = statusPayload.http_errors.recent.find(row => row.upstream_request_id === "gh-429-http");
+  assert.ok(row200, "diagnostic row for HTTP 200 failed resource must be recorded");
+  assert.ok(row429, "diagnostic row for HTTP 429 failure must be recorded");
+
+  // Client-facing status is 429 for both, while original provider status and origin clearly distinguish them.
+  assert.equal(row200.http_status, 429);
+  assert.equal(row200.upstream_http_status, 200);
+  assert.equal(row200.origin, "upstream_response");
+  assert.equal(row200.event_type, "model.error");
+  assert.equal(row200.attempt_timings?.at(-1)?.http_status, 200);
+  assert.equal(row200.retry_after, "15");
+
+  assert.equal(row429.http_status, 429);
+  assert.equal(row429.upstream_http_status, undefined);
+  assert.equal(row429.origin, "upstream_http");
+  assert.equal(row429.event_type, "http.error");
+  assert.equal(row429.attempt_timings?.at(-1)?.http_status, 429);
+  assert.equal(row429.retry_after, "20");
+
+  // Failure history separates post-200 response failure (stream) from HTTP 429 failure (upstream).
+  const phases = new Map(statusPayload.http_errors.history.groups.map(group => [group.phase, group.count]));
+  assert.equal(phases.get("stream"), 1);
+  assert.equal(phases.get("upstream"), 1);
+
+  // Claude stream performance recent_requests also preserves original attempt status vs client-facing status.
+  const claudeRecent = runtime.claudePerformance.snapshot().recent_requests || [];
+  const perf200 = claudeRecent.find(row => row.request_id === row200.request_id);
+  const perf429 = claudeRecent.find(row => row.request_id === row429.request_id);
+  assert.equal(perf200?.http_status, 429);
+  assert.equal(perf200?.origin, "upstream_response");
+  assert.equal(perf200?.attempts?.at(-1)?.http_status, 200);
+  assert.equal(perf429?.http_status, 429);
+  assert.equal(perf429?.origin, "upstream_http");
+  assert.equal(perf429?.attempts?.at(-1)?.http_status, 429);
 });

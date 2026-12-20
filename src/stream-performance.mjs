@@ -182,14 +182,23 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
         },
         upstreamHeaders(statusCode) {
           if (finished) return;
+          const attempt = attemptTimings.at(-1);
+          const validStatus = Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 ? statusCode : null;
+          if (attempt) {
+            if (attempt.headers_ms !== null) {
+              if (attempt.http_status === null && validStatus !== null) attempt.http_status = validStatus;
+              return;
+            }
+          } else if (headersAt !== null) {
+            return;
+          }
           headersAt = now();
           lastActivityAt = headersAt;
           phase = "upstream_response";
           changes.changed();
-          const attempt = attemptTimings.at(-1);
           if (attempt) {
             attempt.headers_ms = elapsed(headersAt);
-            attempt.http_status = Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 ? statusCode : null;
+            attempt.http_status = validStatus;
           }
         },
         upstreamActivity() {

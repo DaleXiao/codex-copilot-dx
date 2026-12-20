@@ -709,3 +709,24 @@ test("client cancellations count as neutral rather than stream errors before or 
   }
   assert.equal(snapshot.recent_requests.find(row => row.request_id === "error-500-aborted").failed, true);
 });
+
+test("upstreamHeaders preserves captured provider status on an attempt while recording fresh statuses on retries", () => {
+  let time = 0;
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["messages"], now: () => time });
+  const req = metrics.begin("messages", { requestId: "translated-status" });
+  time = 10; req.upstreamStarted(false);
+  time = 25; req.upstreamHeaders(200);
+  // A subsequent bridge-translated status must not overwrite the captured provider status or timing.
+  time = 40; req.upstreamHeaders(429);
+  // A new retry attempt gets its own header status and timing.
+  time = 50; req.upstreamStarted(false);
+  time = 65; req.upstreamHeaders(503);
+  time = 70; req.terminal("failed", { origin: "upstream_http" });
+  req.finish({ failed: true, statusCode: 503 });
+  const rec = metrics.snapshot().recent_requests[0];
+  assert.equal(rec.attempts.length, 2);
+  assert.equal(rec.attempts[0].http_status, 200);
+  assert.equal(rec.attempts[0].headers_ms, 25);
+  assert.equal(rec.attempts[1].http_status, 503);
+  assert.equal(rec.attempts[1].headers_ms, 65);
+});

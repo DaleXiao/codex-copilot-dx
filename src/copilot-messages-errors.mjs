@@ -5,6 +5,7 @@ import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceR
 import { upstreamRetryAfter } from "./upstream-headers.mjs";
 
 const SAFE_ERROR_CODE = /^[a-z0-9_.:-]{1,64}$/i;
+const BRIDGED_UPSTREAM_RESPONSE = Symbol("bridged upstream response");
 const SAFE_REQUEST_ID = /^[A-Za-z0-9._:/-]{1,160}$/;
 const REQUEST_ID_HEADERS = [
   "x-request-id",
@@ -175,6 +176,20 @@ export function classifyBridgeStreamError(error, invalidReplyError) {
   };
 }
 
+export function tagBridgedUpstreamResponse(response, { upstreamStatus, origin } = {}) {
+  if (response && typeof response === "object" && Number.isInteger(upstreamStatus) && upstreamStatus >= 100 && upstreamStatus <= 599) {
+    response[BRIDGED_UPSTREAM_RESPONSE] = {
+      upstreamStatus,
+      ...(origin ? { origin } : {}),
+    };
+  }
+  return response;
+}
+
+export function bridgedUpstreamResponseInfo(response) {
+  return response && typeof response === "object" ? response[BRIDGED_UPSTREAM_RESPONSE] || null : null;
+}
+
 export async function translateUpstreamErrorResponse(upstream, {
   signal,
   label = "Copilot error reply",
@@ -210,5 +225,8 @@ export async function translateUpstreamErrorResponse(upstream, {
     fallbackMessage,
   });
   const headers = bridgeResponseHeaders(upstream.headers, "application/json");
-  return Response.json({ type: "error", error: mapped.error }, { status: upstream.status, headers });
+  return tagBridgedUpstreamResponse(
+    Response.json({ type: "error", error: mapped.error }, { status: upstream.status, headers }),
+    { upstreamStatus: upstream.status, origin: "upstream_http" },
+  );
 }

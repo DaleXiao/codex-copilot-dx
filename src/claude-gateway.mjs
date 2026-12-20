@@ -25,6 +25,7 @@ import { compactionSummarizer } from "./context-compaction-wire.mjs";
 import { messagesWithEffortDefault } from "./client-effort.mjs";
 import { isClaudeHealthProbe } from "./providers/claude-health-probes.mjs";
 import { createMessagesObserver, createGuardedMessagesObserver } from "./claude-messages-observer.mjs";
+import { bridgedUpstreamResponseInfo } from "./copilot-messages-errors.mjs";
 import { createSseKeepalive } from "./sse-keepalive.mjs";
 import {
   sourceResponseReader,
@@ -248,7 +249,7 @@ function validateMessagesRequest(req, res, body, turn) {
   return true;
 }
 
-async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn }) {
+async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false }) {
   const raw = await readBoundedResponseText(upstream, {
     maxBytes: upstream.ok ? config.maxUpstreamResponsesResponseBytes : MAX_UPSTREAM_ERROR_BODY_BYTES,
     label: "Claude gateway response",
@@ -266,11 +267,24 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_response", headers: upstream.headers });
   }
   if (!upstream.ok) {
-    context.onHttpError?.({
-      ...upstreamErrorEvidence(raw, { status: upstream.status }),
-      origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
-      headers: upstream.headers,
-    });
+    if (translatedSuccessError) {
+      const evidence = upstreamErrorEvidence(raw, { status: upstream.status });
+      context.onHttpError?.({
+        ...evidence,
+        code: evidence.code || evidence.error_type || "upstream_error",
+        model_error: true,
+        origin: "upstream_response",
+        upstream_http_status: providerStatus,
+        headers: upstream.headers,
+      });
+    } else {
+      context.onHttpError?.({
+        ...upstreamErrorEvidence(raw, { status: upstream.status }),
+        origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
+        ...(providerStatus !== upstream.status ? { upstream_http_status: providerStatus } : {}),
+        headers: upstream.headers,
+      });
+    }
   }
   if (!countTokens && upstream.ok && value?.type === "message" && Array.isArray(value.content)) {
     markToolActivity(value, "messages");
@@ -343,9 +357,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
     if (event.type === "message_stop") { turn.sawStop = true; sourceResponseAccepted(upstream); turn.outcome = turn.stopReason === "max_tokens" ? "incomplete" : "completed"; }
   };
   const observer = toolGuard
-    ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, toolGuard, restoreToolInput)
+    ? createGuardedMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, toolGuard, restoreToolInput, {
+      shouldStop: () => turn.sawStop || turn.failedEvent,
+    })
     : createMessagesObserver(observe, config.maxSseBufferBytes, turn.clientModel, {
       canSkipDelta: () => firstOutputRecorded && (conversationCommitted || !turn.conversation?.commit),
+      shouldStop: () => turn.sawStop || turn.failedEvent,
     });
   const reader = sourceResponseReader(upstream);
   let handedOff = false, downstreamClosed = false;
@@ -626,15 +643,22 @@ export function createClaudeGatewayHandler({
           ? value => (privacy.restoreToolValue ? privacy.restoreToolValue(res, value) : privacy.restoreResponse(res, value))
           : null;
         body = null;
-        turn.terminalOrigin = upstream.ok ? "upstream_response" : "upstream_http";
-        if (!upstreamHeadersObserved) tracker?.upstreamHeaders(upstream.status);
+        const bridged = bridgedUpstreamResponseInfo(upstream);
+        const trackedAttemptStatus = tracker?.attemptTimings?.().at(-1)?.http_status ?? null;
+        const providerStatus = bridged?.upstreamStatus ?? trackedAttemptStatus ?? upstream.status;
+        const translatedSuccessError = !upstream.ok
+          && (bridged?.origin === "upstream_response" || (providerStatus >= 200 && providerStatus < 300));
+        turn.terminalOrigin = upstream.ok || translatedSuccessError ? "upstream_response" : "upstream_http";
+        if (!upstreamHeadersObserved && trackedAttemptStatus === null) tracker?.upstreamHeaders(providerStatus);
         release();
         release = () => {};
         try { onRequest({ client: claudeClientLabel(req.headers) }, req); } catch {}
         const headers = safeUpstreamResponseHeaders(upstream.headers);
         for (const [name, value] of upstream.headers) if (/^anthropic-ratelimit-[a-z0-9-]+$/.test(name)) headers[name] = value;
         if (!upstream.ok || !turn.streamed) {
-          const outgoing = await prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn });
+          const outgoing = await prepareClaudeJsonResponse(upstream, {
+            config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus, translatedSuccessError,
+          });
           if (!res.destroyed && !res.writableEnded) { res.writeHead(upstream.status, headers); res.end(outgoing); }
         } else {
           const streamResult = await pumpClaudeStreamResponse(res, upstream, headers, { config, context, tracker, abort, toolGuard, restoreToolInput, turn, keepaliveIntervalMs });

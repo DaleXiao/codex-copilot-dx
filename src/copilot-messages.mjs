@@ -3,6 +3,7 @@ import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
+import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 import {
   abortError,
@@ -11,6 +12,7 @@ import {
   extractUpstreamError,
   incompleteStreamError,
   sanitizeUpstreamError,
+  tagBridgedUpstreamResponse,
   translateUpstreamErrorResponse,
   unsupportedRequest,
 } from "./copilot-messages-errors.mjs";
@@ -191,6 +193,7 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
   const signal = cancellation && options.signal
     ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation?.signal ?? options.signal;
   const upstream = await client.chatCompletions(chatBody(body), { ...options, signal });
+  markUpstreamHeaders(upstream.status);
   if (!upstream.ok) {
     return translateUpstreamErrorResponse(upstream, {
       signal: options.signal,
@@ -241,10 +244,13 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
       const upstreamError = extractUpstreamError(value);
       observeSourceStreamFailure(upstream, upstreamError);
       const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE });
-      return Response.json({ type: "error", error: mapped.error }, {
-        status: mapped.status,
-        headers: bridgeResponseHeaders(upstream.headers, "application/json"),
-      });
+      return tagBridgedUpstreamResponse(
+        Response.json({ type: "error", error: mapped.error }, {
+          status: mapped.status,
+          headers: bridgeResponseHeaders(upstream.headers, "application/json"),
+        }),
+        { upstreamStatus: upstream.status, origin: "upstream_response" },
+      );
     }
     const choice = value.choices?.[0], message = choice?.message, reason = stopReason(choice?.finish_reason);
     if (!message || !reason) {

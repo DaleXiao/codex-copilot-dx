@@ -46,7 +46,7 @@ const prune = (buckets, now) => { for (const key of buckets.keys()) if (!keep(no
 function phase(details) {
   const attempt = details.attempt_timings?.at(-1);
   if (details.origin === "upstream_http") return "upstream";
-  if (details.origin === "upstream_event" || attempt?.headers_ms != null) return "stream";
+  if (details.origin === "upstream_event" || details.origin === "upstream_response" || attempt?.headers_ms != null) return "stream";
   if (attempt?.body_sent_ms != null) return "headers";
   return details.upstream_attempts > 0 ? "send" : "local";
 }

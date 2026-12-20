@@ -429,14 +429,14 @@ test("HTTP 200 without a Claude terminal is failed, and truncation remains incom
 });
 
 test("a Claude error event cannot become a completed reply after message_stop", async t => {
-  const bytes = Buffer.from([
+  const prefix = Buffer.from([
     { type: "message_start", message },
     { type: "error", error: { type: "overloaded_error", message: "Synthetic upstream failure" } },
-    { type: "message_stop" },
   ].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  const bytes = Buffer.concat([prefix, Buffer.from(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`)]);
   const g = await gateway(t, async () => new Response(bytes, { headers: { "Content-Type": "text/event-stream" } }));
   const response = await g.request({ model: "claude-opus-5.5", messages: [], stream: true });
-  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), prefix);
   assert.equal(g.server.snapshot().completed, 0);assert.equal(g.server.snapshot().failed, 1);
   assert.equal(g.server.snapshot().performance.by_route.messages.terminal_outcomes.by_origin.upstream_event.failed, 1);
 });
@@ -726,21 +726,119 @@ test("Claude gateway emits downstream SSE keepalives during silent reasoning wit
   assert.equal(g2.server.snapshot().failed, 1);
 });
 
-test("Claude gateway ignores a late error event after message_stop in the same chunk", async t => {
-  const sameChunk = [
+test("Claude gateway cuts off the downstream wire after message_stop for valid errors, malformed JSON, and invalid UTF-8 across one-read and split-read", async t => {
+  const validPrefix = Buffer.from([
     `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
     `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } })}\n\n`,
+    `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
     `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n`,
     `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
-    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "late noise" } })}\n\n`,
-  ].join("");
-  const g = await gateway(t, async () => new Response(Buffer.from(sameChunk), { headers: { "Content-Type": "text/event-stream" } }));
-  const res = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: true });
-  assert.equal(res.status, 200);
-  const text = await res.text();
-  assert.match(text, /"type":"message_stop"/);
-  assert.equal(g.server.snapshot().completed, 1);
-  assert.equal(g.server.snapshot().failed, 0);
+  ].join(""));
+  const suffixes = [
+    ["valid_error", Buffer.from(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "late noise" } })}\n\n`)],
+    ["malformed_json", Buffer.from("data: {malformed-after-stop\n\n")],
+    ["invalid_utf8", Buffer.from([0xff, 0xfe, 0x0a, 0x0a])],
+  ];
+  for (const [label, suffix] of suffixes) {
+    for (const split of [false, true]) {
+      const g = await gateway(t, async () => {
+        if (!split) {
+          return new Response(Buffer.concat([validPrefix, suffix]), { headers: { "Content-Type": "text/event-stream" } });
+        }
+        const chunks = [validPrefix, suffix];
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (!chunks.length) { controller.close(); return; }
+            controller.enqueue(chunks.shift());
+          },
+        }), { headers: { "Content-Type": "text/event-stream" } });
+      });
+      // Drain full stream to EOF with the real Anthropic SDK consumer.
+      const sdk = new Anthropic({ baseURL: `http://127.0.0.1:${g.server.port}`, ["api" + "Key"]: key, maxRetries: 0 });
+      const rawStream = await sdk.messages.create({
+        model: "claude-opus-5.5",
+        max_tokens: 32,
+        messages: [{ role: "user", content: `${label}-${split}` }],
+        stream: true,
+      });
+      const events = [];
+      for await (const event of rawStream) events.push(event);
+      assert.equal(events.at(-1)?.type, "message_stop", `${label} (split=${split}) must end cleanly at message_stop`);
+      assert.equal(events.some(event => event.type === "error"), false, `${label} (split=${split}) must not forward error after message_stop`);
+      assert.equal(g.server.snapshot().completed, 1, `${label} (split=${split}) completed count`);
+      assert.equal(g.server.snapshot().failed, 0, `${label} (split=${split}) failed count`);
+
+      // Also verify SDK MessageStream.finalMessage() completes without throwing.
+      const finalMessage = await sdk.messages.stream({
+        model: "claude-opus-5.5",
+        max_tokens: 32,
+        messages: [{ role: "user", content: `${label}-final-${split}` }],
+      }).finalMessage();
+      assert.equal(finalMessage.content[0]?.text, "done");
+      assert.equal(g.server.snapshot().completed, 2);
+      assert.equal(g.server.snapshot().failed, 0);
+    }
+  }
+});
+
+test("Claude messages observer and gateway forward complete valid prefix frames before malformed UTF-8 in both one-read and split-read", async t => {
+  const startFrame = Buffer.from(
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`,
+  );
+  const deltaFrame = Buffer.from(
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "prefix-中文" } })}\n\n`,
+  );
+  const badUtf8 = Buffer.from([0xff]);
+
+  // 1. Direct observer test: single read attaches valid prefix frames to error.partialFrames.
+  const singleSeen = [];
+  const singleObserver = createMessagesObserver(event => singleSeen.push(event.type));
+  let singleErr = null;
+  try {
+    singleObserver.write(Buffer.concat([startFrame, deltaFrame, badUtf8]));
+  } catch (error) {
+    singleErr = error;
+  }
+  assert.ok(singleErr instanceof TypeError, "invalid UTF-8 must throw fatal TypeError");
+  assert.deepEqual(singleSeen, ["message_start", "content_block_delta"]);
+  assert.equal(singleErr.partialFrames?.length, 2);
+  assert.deepEqual(Buffer.concat(singleErr.partialFrames), Buffer.concat([startFrame, deltaFrame]));
+
+  // 2. Direct observer test: split read returns prefix frames first, then throws TypeError on bad UTF-8.
+  const splitSeen = [];
+  const splitObserver = createMessagesObserver(event => splitSeen.push(event.type));
+  const splitFrames = splitObserver.write(Buffer.concat([startFrame, deltaFrame]));
+  assert.equal(splitFrames.length, 2);
+  assert.deepEqual(Buffer.concat(splitFrames), Buffer.concat([startFrame, deltaFrame]));
+  assert.throws(() => splitObserver.write(badUtf8), TypeError);
+  assert.deepEqual(splitSeen, ["message_start", "content_block_delta"]);
+
+  // 3. Full gateway HTTP response: both one-read and split-read deliver all valid prefix frames before error.
+  for (const split of [false, true]) {
+    const g = await gateway(t, async () => {
+      if (!split) {
+        return new Response(Buffer.concat([startFrame, deltaFrame, badUtf8]), { headers: { "Content-Type": "text/event-stream" } });
+      }
+      const chunks = [Buffer.concat([startFrame, deltaFrame]), badUtf8];
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (!chunks.length) { controller.close(); return; }
+          controller.enqueue(chunks.shift());
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    });
+    const res = await g.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], stream: true });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    const startIdx = text.indexOf('"type":"message_start"');
+    const deltaIdx = text.indexOf("prefix-中文");
+    const errIdx = text.indexOf("event: error");
+    assert.ok(startIdx >= 0, `split=${split}: message_start must reach client`);
+    assert.ok(deltaIdx > startIdx, `split=${split}: valid prefix delta must reach client`);
+    assert.ok(errIdx > deltaIdx, `split=${split}: error event must follow valid prefix frames`);
+    assert.equal(g.server.snapshot().failed, 1);
+  }
 });
 
 test("Claude gateway flushes preceding valid frames when a trailing malformed frame arrives in the same chunk", async t => {

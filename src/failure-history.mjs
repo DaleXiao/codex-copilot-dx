@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { atomicWriteFile } from "./atomic-file.mjs";
+import { atomicWriteFile, syncDirectoryAsync } from "./atomic-file.mjs";
 import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { withFileLock } from "./lock.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 
-const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, MAX_COMMITTED_BATCHES = 64, DEFAULT_LOCK_TIMEOUT_MS = 1000;
+const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, DEFAULT_LOCK_TIMEOUT_MS = 1000;
 const APPS = new Set(["codex_app", "codex_cli", "codex", "claude_app", "claude_code", "claude", "gemini_app", "api"]);
 const PHASES = new Set(["local", "send", "headers", "stream", "upstream", "unknown"]);
 export const failureHistoryPath = (home = os.homedir()) => path.join(home, ".local", "share", "codex-copilot-dx", "failure-history.json");
 const requestId = value => typeof value === "string" && /^[\da-f-]{36}$/i.test(value) ? value : null;
 const modelName = value => typeof value === "string" && /^[\w][\w./:@+-]{0,119}$/.test(value) && redactDiagnosticText(value) === value ? value : "unknown";
 const groupKey = value => JSON.stringify([value.application, value.model, value.phase]);
+const rowKey = value => `${value.hour}\0${groupKey(value)}`;
 const hour = now => Math.floor(now / HOUR) * HOUR;
 const keep = (now, value) => Number.isSafeInteger(value) && value >= hour(now) - (HOURS - 1) * HOUR && value <= hour(now) && value % HOUR === 0;
 
@@ -29,6 +30,18 @@ function put(buckets, row) {
     last: !previous || row.last.at >= previous.last.at ? row.last : previous.last });
 }
 
+function cloneBuckets(source) {
+  const copy = new Map();
+  for (const [bucketHour, groups] of source.entries()) {
+    const clonedGroups = new Map();
+    for (const [key, row] of groups.entries()) {
+      clonedGroups.set(key, { ...row, last: { ...row.last } });
+    }
+    copy.set(bucketHour, clonedGroups);
+  }
+  return copy;
+}
+
 function parseState(text, now) {
   const parsed = JSON.parse(text);
   const buckets = new Map();
@@ -39,21 +52,51 @@ function parseState(text, now) {
       last: { at: row.last.at, status: Number.isInteger(row.last.status) && row.last.status >= 400 && row.last.status <= 599 ? row.last.status : null,
         request_id: requestId(row.last.request_id), client_request_id: requestId(row.last.client_request_id) } });
   }
-  const committed = new Map();
-  for (const entry of parsed?.committed_batches || []) {
+  const writers = new Map();
+  for (const entry of parsed?.writers || []) {
     const id = requestId(entry?.id);
-    if (!id || !Number.isSafeInteger(entry?.at) || !keep(now, hour(entry.at))) continue;
-    committed.set(id, entry.at);
+    if (!id || !Number.isSafeInteger(entry?.at) || !keep(now, hour(entry.at)) || !Array.isArray(entry?.rows)) continue;
+    const counts = new Map();
+    for (const item of entry.rows) {
+      if (!Array.isArray(item) || item.length !== 5) continue;
+      const [rowHour, application, rawModel, rowPhase, count] = item;
+      if (!keep(now, rowHour) || !APPS.has(application) || !PHASES.has(rowPhase) || !Number.isSafeInteger(count) || count < 1) continue;
+      const row = { hour: rowHour, application, model: modelName(rawModel), phase: rowPhase, count };
+      counts.set(rowKey(row), row);
+    }
+    if (counts.size) writers.set(id, { at: entry.at, counts });
   }
-  return { buckets, committed };
+  return { buckets, writers };
 }
 
-function serializeCommitted(committed, now) {
-  return [...committed.entries()]
-    .filter(([, at]) => Number.isSafeInteger(at) && keep(now, hour(at)))
-    .sort((a, b) => a[1] - b[1])
-    .slice(-MAX_COMMITTED_BATCHES)
-    .map(([id, at]) => ({ id, at }));
+function serializeWriters(writers, now, currentWriterId) {
+  const entries = [];
+  for (const [id, entry] of writers.entries()) {
+    if (!Number.isSafeInteger(entry?.at) || !keep(now, hour(entry.at))) continue;
+    const rows = [];
+    for (const row of entry.counts.values()) {
+      if (!keep(now, row.hour) || !Number.isSafeInteger(row.count) || row.count < 1) continue;
+      rows.push([row.hour, row.application, row.model, row.phase, row.count]);
+    }
+    if (!rows.length) continue;
+    const serialized = { id, at: entry.at, rows };
+    entries.push({ id, at: entry.at, serialized, bytes: Buffer.byteLength(JSON.stringify(serialized)) });
+  }
+  entries.sort((a, b) => {
+    if (a.id === currentWriterId) return 1;
+    if (b.id === currentWriterId) return -1;
+    return a.at - b.at;
+  });
+  const kept = [];
+  let totalBytes = 0;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (kept.length >= MAX_WRITERS) break;
+    if (kept.length > 0 && totalBytes + entry.bytes > MAX_WRITER_BYTES) continue;
+    kept.push(entry.serialized);
+    totalBytes += entry.bytes;
+  }
+  return kept.reverse();
 }
 
 const options = { encoding: "utf8", maxBytes: MAX_BYTES };
@@ -67,70 +110,92 @@ function phase(details) {
   return details.upstream_attempts > 0 ? "send" : "local";
 }
 
-export function createFailureHistory({ file, now = Date.now, writeFile = atomicWriteFile, lockTimeoutMs: defaultLockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {}) {
-  let buckets = new Map(), pendingBatches = [], saving, cached, clock;
+export function createFailureHistory({
+  file,
+  now = Date.now,
+  writeFile,
+  syncDirectory,
+  lockTimeoutMs: defaultLockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+} = {}) {
+  const writerId = randomUUID();
+  const hasCustomWriteFile = typeof writeFile === "function";
+  const hasCustomSyncDirectory = typeof syncDirectory === "function";
+  const syncDir = hasCustomSyncDirectory ? syncDirectory : syncDirectoryAsync;
+  const persistFile = hasCustomWriteFile
+    ? writeFile
+    : (target, data, opts) => atomicWriteFile(target, data, { ...opts, syncDirectory: syncDir });
+  let buckets = new Map(), saving, cached, clock, dirty = false, needsDirSync = false;
+  const emitted = new Map();
   if (file) try { buckets = parseState(readBoundedFileSync(file, options), now()).buckets; } catch { /* Optional local history is not required for startup. */ }
-  function appendPending(row, at) {
-    let tail = pendingBatches.at(-1);
-    if (!tail || tail.attempted) pendingBatches.push(tail = { id: randomUUID(), buckets: new Map(), attempted: false });
-    put(tail.buckets, row);
-    prune(tail.buckets, at);
-  }
-  function requeue(batches) {
-    const current = now();
-    const kept = [];
-    for (const batch of batches) {
-      prune(batch.buckets, current);
-      if (batch.buckets.size) kept.push(batch);
-    }
-    if (!kept.length) return;
-    pendingBatches = [...kept, ...pendingBatches];
-    while (pendingBatches.length > MAX_COMMITTED_BATCHES) {
-      const oldest = pendingBatches.shift();
-      const target = pendingBatches[0];
-      for (const row of values(oldest.buckets)) if (keep(current, row.hour)) put(target.buckets, row);
-    }
-  }
   function flush(lockTimeoutMs = defaultLockTimeoutMs) {
-    if (!file || saving || !pendingBatches.length) return saving;
-    const batches = pendingBatches;
-    pendingBatches = [];
-    for (const batch of batches) batch.attempted = true;
-    let failed = false;
+    if (!file || saving || (!dirty && !needsDirSync)) return saving;
+    let failed = false, clearedDirty = false, attemptedPersist = false;
     const timeoutMs = Number.isSafeInteger(lockTimeoutMs) && lockTimeoutMs > 0 ? lockTimeoutMs : defaultLockTimeoutMs;
     saving = withFileLock(file + ".lock", async () => {
+      if (!dirty && needsDirSync && (!hasCustomWriteFile || hasCustomSyncDirectory)) {
+        attemptedPersist = true;
+        await syncDir(path.dirname(file));
+        needsDirSync = false;
+        return true;
+      }
+      if (dirty) {
+        dirty = false;
+        clearedDirty = true;
+      }
       const current = now();
-      let state = { buckets: new Map(), committed: new Map() };
+      prune(emitted, current);
+      const snapshot = cloneBuckets(emitted);
+      let state = { buckets: new Map(), writers: new Map() };
       try { state = parseState(await readBoundedFile(file, options), current); }
       catch { /* Start a fresh bounded projection on unreadable history. */ }
+      const previous = state.writers.get(writerId)?.counts || new Map();
+      const nextCounts = new Map();
       let changed = false;
-      for (const batch of batches) {
-        if (state.committed.has(batch.id)) continue;
-        let batchApplied = false;
-        for (const row of values(batch.buckets)) {
-          if (!keep(current, row.hour)) continue;
-          put(state.buckets, row);
-          batchApplied = true;
-        }
-        if (batchApplied) {
-          state.committed.set(batch.id, current);
+      for (const row of values(snapshot)) {
+        if (!keep(current, row.hour)) continue;
+        const key = rowKey(row);
+        const prevCount = previous.get(key)?.count || 0;
+        const delta = row.count - prevCount;
+        if (delta > 0) {
+          put(state.buckets, { ...row, count: delta });
           changed = true;
         }
+        nextCounts.set(key, {
+          hour: row.hour,
+          application: row.application,
+          model: row.model,
+          phase: row.phase,
+          count: Math.max(prevCount, row.count),
+        });
       }
-      if (changed) {
-        const committed_batches = serializeCommitted(state.committed, current);
-        await writeFile(file, JSON.stringify({ rows: values(state.buckets), committed_batches }), { mode: 0o600, preserveMode: false });
+      if (changed || (needsDirSync && hasCustomWriteFile && !hasCustomSyncDirectory)) {
+        if (nextCounts.size) state.writers.set(writerId, { at: current, counts: nextCounts });
+        else state.writers.delete(writerId);
+        const writers = serializeWriters(state.writers, current, writerId);
+        attemptedPersist = true;
+        await persistFile(file, JSON.stringify({ rows: values(state.buckets), writers }), { mode: 0o600, preserveMode: false });
+        needsDirSync = false;
+        return true;
+      }
+      if (needsDirSync) {
+        attemptedPersist = true;
+        await syncDir(path.dirname(file));
+        needsDirSync = false;
       }
       return true;
     }, { timeoutMs }).catch((error) => {
-      if (error?.committed) return true;
       failed = true;
-      requeue(batches);
+      if (error?.committed) {
+        needsDirSync = true;
+      } else {
+        if (clearedDirty) dirty = true;
+        if (attemptedPersist) needsDirSync = true;
+      }
       return false;
       /* An I/O error cannot delay or fail inference. */
     }).finally(() => {
       saving = undefined;
-      if (!failed && pendingBatches.length) flush();
+      if (!failed && (dirty || needsDirSync)) flush();
     });
     return saving;
   }
@@ -141,7 +206,7 @@ export function createFailureHistory({ file, now = Date.now, writeFile = atomicW
         last: { at, status: Number.isInteger(details.http_status) && details.http_status >= 400 ? details.http_status : null,
           request_id: requestId(details.request_id), client_request_id: requestId(details.attempt_timings?.at(-1)?.client_request_id) } };
       put(buckets, row);prune(buckets, at);cached = null;
-      if (file) { appendPending(row, at);flush(); }
+      if (file) { put(emitted, row);prune(emitted, at);dirty = true;flush(); }
     },
     snapshot() {
       const at = now(), current = hour(at);
@@ -159,7 +224,7 @@ export function createFailureHistory({ file, now = Date.now, writeFile = atomicW
     },
     async flush({ lockTimeoutMs } = {}) {
       let retried = false;
-      while (saving || pendingBatches.length) {
+      while (saving || dirty || needsDirSync) {
         if (saving) {
           const ok = await saving;
           if (!ok) {
@@ -173,7 +238,7 @@ export function createFailureHistory({ file, now = Date.now, writeFile = atomicW
         const ok = await run;
         if (!ok) break;
       }
-      return !saving && pendingBatches.length === 0;
+      return !saving && !dirty && !needsDirSync;
     },
   };
 }

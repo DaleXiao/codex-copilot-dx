@@ -252,60 +252,147 @@ test("failure history requeues pending writes after a transient I/O error and bo
   assert.equal(reloaded.groups[0].phase, "stream");
 });
 
-test("failure history never double-counts batches when atomicWriteFile fails after rename", async t => {
+test("failure history never double-counts and requires confirmed directory sync durability", async t => {
   const { atomicWriteFile } = await import("../src/atomic-file.mjs");
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-idempotent-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   let at = Date.parse("2026-11-20T06:00:00Z");
+  const event = { application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 };
 
-  // Case 1: post-rename directory sync EIO carries error.committed === true.
-  const fileCommitted = path.join(dir, "committed-history.json");
-  let failSyncOnce = true;
-  const h1 = createFailureHistory({
-    file: fileCommitted,
+  // Case 1a: persistent post-rename directory sync EIO via syncDirectory option retries within budget and reports false.
+  const filePersistentSync = path.join(dir, "persistent-sync-history.json");
+  let syncAttempts = 0;
+  let allowSync = false;
+  const hPersistent = createFailureHistory({
+    file: filePersistentSync,
     now: () => at,
-    writeFile: (target, data, opts) => atomicWriteFile(target, data, {
-      ...opts,
-      syncDirectory: async () => {
-        if (failSyncOnce) {
-          failSyncOnce = false;
-          const error = new Error("simulated post-rename dir sync EIO");
-          error.code = "EIO";
-          throw error;
-        }
-      },
-    }),
-  });
-  h1.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
-  assert.equal(await h1.flush(), true);
-  assert.equal(createFailureHistory({ file: fileCommitted, now: () => at }).snapshot().total, 1);
-  // Recording a second failure brings disk total to 2, never 3.
-  h1.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
-  assert.equal(await h1.flush(), true);
-  assert.equal(createFailureHistory({ file: fileCommitted, now: () => at }).snapshot().total, 2);
-
-  // Case 2: post-rename failure WITHOUT error.committed still deduplicates via committed_batches ID.
-  const fileIdempotent = path.join(dir, "idempotent-history.json");
-  let throwUnmarkedPostRenameOnce = true;
-  const h2 = createFailureHistory({
-    file: fileIdempotent,
-    now: () => at,
-    writeFile: async (target, data, opts) => {
-      await atomicWriteFile(target, data, opts);
-      if (throwUnmarkedPostRenameOnce) {
-        throwUnmarkedPostRenameOnce = false;
-        const error = new Error("simulated unmarked post-rename dir close EIO");
+    syncDirectory: async () => {
+      syncAttempts++;
+      if (!allowSync) {
+        const error = new Error("simulated persistent post-rename dir sync EIO");
         error.code = "EIO";
         throw error;
       }
     },
   });
-  h2.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
-  assert.equal(await h2.flush(), true);
-  assert.equal(createFailureHistory({ file: fileIdempotent, now: () => at }).snapshot().total, 1);
-  h2.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_event", http_status: 200, upstream_attempts: 1 });
-  assert.equal(await h2.flush(), true);
-  assert.equal(createFailureHistory({ file: fileIdempotent, now: () => at }).snapshot().total, 2);
+  hPersistent.record(event);
+  assert.equal(await hPersistent.flush(), false);
+  assert.equal(syncAttempts, 2);
+  assert.equal(createFailureHistory({ file: filePersistentSync, now: () => at }).snapshot().total, 1);
+  // Once directory sync recovers, durability is confirmed without double-counting.
+  allowSync = true;
+  assert.equal(await hPersistent.flush(), true);
+  assert.equal(syncAttempts, 3);
+  assert.equal(createFailureHistory({ file: filePersistentSync, now: () => at }).snapshot().total, 1);
+
+  // Case 1b: persistent post-rename directory sync EIO injected through custom writeFile also reports false.
+  const filePersistentCustomWrite = path.join(dir, "persistent-custom-write-history.json");
+  let customWriteCalls = 0;
+  let failCustomSync = true;
+  const hCustomPersistent = createFailureHistory({
+    file: filePersistentCustomWrite,
+    now: () => at,
+    writeFile: (target, data, opts) => {
+      customWriteCalls++;
+      return atomicWriteFile(target, data, {
+        ...opts,
+        syncDirectory: async () => {
+          if (failCustomSync) {
+            const error = new Error("simulated persistent custom writeFile dir sync EIO");
+            error.code = "EIO";
+            throw error;
+          }
+        },
+      });
+    },
+  });
+  hCustomPersistent.record(event);
+  assert.equal(await hCustomPersistent.flush(), false);
+  assert.equal(customWriteCalls, 2);
+  assert.equal(createFailureHistory({ file: filePersistentCustomWrite, now: () => at }).snapshot().total, 1);
+  failCustomSync = false;
+  assert.equal(await hCustomPersistent.flush(), true);
+  assert.equal(createFailureHistory({ file: filePersistentCustomWrite, now: () => at }).snapshot().total, 1);
+
+  // Case 1c: transient post-rename directory sync EIO recovers on retry and reports true without double-counting.
+  const fileTransient = path.join(dir, "transient-sync-history.json");
+  let failSyncOnce = true;
+  const hTransient = createFailureHistory({
+    file: fileTransient,
+    now: () => at,
+    syncDirectory: async () => {
+      if (failSyncOnce) {
+        failSyncOnce = false;
+        const error = new Error("simulated transient post-rename dir sync EIO");
+        error.code = "EIO";
+        throw error;
+      }
+    },
+  });
+  hTransient.record(event);
+  assert.equal(await hTransient.flush(), true);
+  assert.equal(createFailureHistory({ file: fileTransient, now: () => at }).snapshot().total, 1);
+  hTransient.record(event);
+  assert.equal(await hTransient.flush(), true);
+  assert.equal(createFailureHistory({ file: fileTransient, now: () => at }).snapshot().total, 2);
+
+  // Case 2: unmarked post-rename EIO followed by 64 more failed attempted flushes while history file is
+  // temporarily unavailable recovers exact count (65, never 66) once the original history file is restored.
+  const fileBacklog = path.join(dir, "backlog-dedup-history.json");
+  const fileBacklogBackup = path.join(dir, "backlog-dedup-history.json.bak");
+  let mode = "commit_then_throw_unmarked";
+  let committedFirst = false;
+  const hBacklog = createFailureHistory({
+    file: fileBacklog,
+    now: () => at,
+    writeFile: async (target, data, opts) => {
+      if (mode === "commit_then_throw_unmarked") {
+        mode = "fail";
+        await atomicWriteFile(target, data, opts);
+        committedFirst = true;
+        const error = new Error("simulated unmarked post-rename EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      if (mode === "fail") {
+        const error = new Error("simulated unavailable disk EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  hBacklog.record(event);
+  // First write commits batch 1 to disk then throws unmarked EIO; retry fails because mode switched to "fail".
+  assert.equal(await hBacklog.flush(), false);
+  assert.equal(committedFirst, true);
+  assert.equal(createFailureHistory({ file: fileBacklog, now: () => at }).snapshot().total, 1);
+  // Make original committed history file temporarily unavailable while 64 more failures arrive as separate attempts.
+  await fs.rename(fileBacklog, fileBacklogBackup);
+  for (let i = 0; i < 64; i++) {
+    at += 1000;
+    hBacklog.record(event);
+    assert.equal(await hBacklog.flush(), false);
+  }
+  // Restore original committed history file and allow writes again.
+  await fs.rename(fileBacklogBackup, fileBacklog);
+  mode = "allow";
+  assert.equal(await hBacklog.flush(), true);
+  assert.equal(hBacklog.snapshot().total, 65);
+  assert.equal(createFailureHistory({ file: fileBacklog, now: () => at }).snapshot().total, 65);
+
+  // Case 3: independent writers sharing one history file accumulate without double-counting each other.
+  const fileShared = path.join(dir, "shared-writers-history.json");
+  const writerA = createFailureHistory({ file: fileShared, now: () => at });
+  const writerB = createFailureHistory({ file: fileShared, now: () => at });
+  writerA.record(event);
+  assert.equal(await writerA.flush(), true);
+  writerB.record(event);
+  writerB.record(event);
+  assert.equal(await writerB.flush(), true);
+  writerA.record(event);
+  assert.equal(await writerA.flush(), true);
+  assert.equal(createFailureHistory({ file: fileShared, now: () => at }).snapshot().total, 4);
 });
 
 test("failure history flush reports false when lock contention exceeds retry budget and true once persisted", async t => {

@@ -187,23 +187,59 @@ test("zero-byte queued requests are admitted instead of failing with queue full"
   assert.deepEqual(await (await queued).json(), { ok: true });
 });
 
-test("fractional and HTTP-date Retry-After headers align between header forwarding and source admission", async () => {
-  const { parseRetryAfterMs, safeUpstreamResponseHeaders, upstreamRetryAfter } = await import("../src/upstream-headers.mjs");
+test("fractional and all RFC 9110 HTTP-date Retry-After headers align between header forwarding and source admission", async () => {
+  const { parseRetryAfterMs, safeUpstreamResponseHeaders, upstreamRejectionHeaders, upstreamRetryAfter } = await import("../src/upstream-headers.mjs");
   const fractional = new Headers({ "retry-after": "10.5" });
   assert.equal(upstreamRetryAfter(fractional), "11");
   assert.equal(safeUpstreamResponseHeaders(fractional)["Retry-After"], "11");
+  assert.equal(upstreamRejectionHeaders(429, fractional).get("Retry-After"), "11");
   assert.equal(parseRetryAfterMs(fractional, 1000), 11000);
   assert.equal(sourceLimitFeedback(429, fractional, { error: { code: "rate_limit_exceeded" } }, 1000).delay, 11000);
 
-  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
-  const futureDate = new Headers({ "retry-after": new Date(now + 17_000).toUTCString() });
-  assert.equal(upstreamRetryAfter(futureDate), futureDate.get("retry-after"));
-  assert.equal(parseRetryAfterMs(futureDate, now), 17000);
-  assert.equal(sourceLimitFeedback(429, futureDate, { error: { code: "rate_limit_exceeded" } }, now).delay, 17000);
+  const now = Date.UTC(2026, 11, 20, 15, 0, 0);
+  const canonical = "Sun, 20 Dec 2026 15:10:00 GMT";
+  for (const [label, rawDate] of [
+    ["IMF-fixdate", "Sun, 20 Dec 2026 15:10:00 GMT"],
+    ["RFC 850", "Sunday, 20-Dec-26 15:10:00 GMT"],
+    ["asctime", "Sun Dec 20 15:10:00 2026"],
+  ]) {
+    const headers = new Headers({ "retry-after": rawDate });
+    assert.equal(upstreamRetryAfter(headers, now), canonical, label);
+    assert.equal(safeUpstreamResponseHeaders(headers, { now })["Retry-After"], canonical, label);
+    assert.equal(upstreamRejectionHeaders(429, headers, { now }).get("Retry-After"), canonical, label);
+    assert.equal(parseRetryAfterMs(headers, now), 600_000, label);
+    assert.equal(sourceLimitFeedback(429, headers, { error: { code: "rate_limit_exceeded" } }, now).delay, 600_000, label);
 
-  const invalid = new Headers({ "retry-after": "10.5.5" });
-  assert.equal(upstreamRetryAfter(invalid), null);
-  assert.equal(Object.hasOwn(safeUpstreamResponseHeaders(invalid), "Retry-After"), false);
-  assert.equal(parseRetryAfterMs(invalid, now), null);
-  assert.equal(sourceLimitFeedback(429, invalid, { error: { code: "rate_limit_exceeded" } }, now).delay, 1000);
+    const scheduler = createSourceAdmission({ now: () => now, waitTimeoutMs: 30_000 });
+    const response = await scheduler.run(
+      descriptor(`github-${label}`),
+      async () => Response.json({ error: { code: "rate_limit_exceeded" } }, { status: 429, headers: { "retry-after": rawDate } }),
+      { model: "mai-code-2.1" },
+    );
+    await response.text();
+    assert.equal(scheduler.snapshot()[0].model_limits[0].retry_after_ms, 600_000, label);
+    await assert.rejects(
+      scheduler.run(descriptor(`github-${label}`), async () => Response.json({ ok: true }), { model: "mai-code-2.1" }),
+      error => error.statusCode === 429 && error.code === "ccdx_source_limited" && error.retryAfterMs === 600_000,
+      label,
+    );
+    scheduler.close();
+  }
+
+  // Single-digit asctime day uses two spaces per RFC 9110 §5.6.7, and RFC 850 2-digit years >50y in the future resolve to the past.
+  const singleDigitNow = Date.UTC(2026, 11, 6, 15, 0, 0);
+  const singleDigitAsctime = new Headers({ "retry-after": "Sun Dec  6 15:10:00 2026" });
+  assert.equal(upstreamRetryAfter(singleDigitAsctime, singleDigitNow), "Sun, 06 Dec 2026 15:10:00 GMT");
+  assert.equal(parseRetryAfterMs(singleDigitAsctime, singleDigitNow), 600_000);
+  const rfc850Past = new Headers({ "retry-after": "Sunday, 06-Nov-94 08:49:37 GMT" });
+  assert.equal(upstreamRetryAfter(rfc850Past, now), "Sun, 06 Nov 1994 08:49:37 GMT");
+  assert.equal(parseRetryAfterMs(rfc850Past, now), 0);
+
+  for (const invalidValue of ["10.5.5", "Sun, 31 Feb 2026 15:10:00 GMT", "Monday, 20-Dec-26 15:10:00 GMT", "Sun Dec 20 25:10:00 2026", "not-a-date"]) {
+    const invalid = new Headers({ "retry-after": invalidValue });
+    assert.equal(upstreamRetryAfter(invalid, now), null, invalidValue);
+    assert.equal(Object.hasOwn(safeUpstreamResponseHeaders(invalid, { now }), "Retry-After"), false, invalidValue);
+    assert.equal(parseRetryAfterMs(invalid, now), null, invalidValue);
+    assert.equal(sourceLimitFeedback(429, invalid, { error: { code: "rate_limit_exceeded" } }, now).delay, 1000, invalidValue);
+  }
 });

@@ -15,6 +15,7 @@ import {
 } from "./stream-performance.mjs";
 import { safeUpstreamReason } from "./safe-upstream-error.mjs";
 import { sourceResponseFailed } from "./source-response.mjs";
+import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
 import {
   MAX_REPLY,
   carriesGeminiState,
@@ -225,15 +226,18 @@ export async function deliverCopilotStreamReply(runtime, turn, reply) {
       onFinish: value => { chatFinish = value; },
       onFrame: value => {
         chatId ||= typeof value.id === "string" ? value.id : undefined;
-        if (state.usageEvent && value.usage && value.choices?.length === 0) return;
-        const choice = value.choices?.[0];
+        const placeholderUsage = value.usage && isZeroTotalChatUsage(value.usage);
+        if (placeholderUsage && value.choices?.length === 0) return;
+        const frameValue = placeholderUsage ? (({ usage: _ignored, ...rest }) => rest)(value) : value;
+        if (state.usageEvent && frameValue.usage && frameValue.choices?.length === 0) return;
+        const choice = frameValue.choices?.[0];
         const delta = choice?.delta;
         const hasText = Boolean((typeof delta?.content === "string" ? delta.content : Array.isArray(delta?.content) && delta.content.length)
           || delta?.refusal || delta?.reasoning_content || delta?.reasoning_text || delta?.reasoning);
         if (delta?.tool_calls?.length && !hasText) return;
-        if (value.choices?.length === 0 && !value.usage) return;
-        if (choice && !hasText && !value.usage && !choice.finish_reason && !delta?.role) return;
-        if (hasText || value.usage || chatFrames.length < 16) chatFrames.push(value);
+        if (frameValue.choices?.length === 0 && !frameValue.usage) return;
+        if (choice && !hasText && !frameValue.usage && !choice.finish_reason && !delta?.role) return;
+        if (hasText || frameValue.usage || chatFrames.length < 16) chatFrames.push(frameValue);
       },
     } : {}),
     onContent: () => markAntigravityProgress("upstream_first_content"),

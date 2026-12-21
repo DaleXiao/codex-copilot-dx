@@ -17,6 +17,14 @@ export function normalizeResponsesUsage(raw) {
   return Object.keys(usage).length ? usage : undefined;
 }
 
+export function isZeroTotalChatUsage(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  const prompt = count(raw.prompt_tokens);
+  const completion = count(raw.completion_tokens);
+  const total = count(raw.total_tokens);
+  return prompt === 0 && completion === 0 && (total === 0 || total === undefined);
+}
+
 export function normalizeChatUsage(raw, { cacheIncluded = false } = {}) {
   if (!raw || typeof raw !== "object") return undefined;
   const prompt = count(raw.prompt_tokens), output = count(raw.completion_tokens);

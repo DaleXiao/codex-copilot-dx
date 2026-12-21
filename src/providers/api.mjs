@@ -35,7 +35,7 @@ import { createProviderCooldown, confirmedNetworkFailure } from "../provider-coo
 import { SOURCE_LIMIT_EVIDENCE, sourceLimitFeedback } from "../source-admission.mjs";
 import { upstreamRetryAfter } from "../upstream-headers.mjs";
 import { createClaudeHealthProbes } from "./claude-health-probes.mjs";
-import { omitOptionalHostedSearch, responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
+import { omitOptionalHostedSearch, omitToolChoiceWithoutTools, responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 import { compactionInputWithoutTrigger } from "../responses-compaction.mjs";
 
 const paths = { messages: "/v1/messages", responses: "/v1/responses", chat: "/v1/chat/completions", gemini: "/v1beta/models:generateContent" };
@@ -117,6 +117,10 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       }
       const constrained = api === "gemini" ? { body, applied: [] } : constrainModelRequest(body, capability, api);
       if (constrained.body !== body) { body = constrained.body;options = { ...options, bodyText: undefined }; }
+      if (api === "responses" || api === "chat") {
+        const sanitized = omitToolChoiceWithoutTools(body, { dropNone: api === "chat" });
+        if (sanitized !== body) { body = sanitized;options = { ...options, bodyText: undefined }; }
+      }
       markRequestObservation({ capability_revision: capability?.revision, capability_constraints: constrained.applied.join(",") || "none" });
       markRequestObservation({ context_window_tokens: capability?.values.context_window });
     }

@@ -2,6 +2,7 @@
   "use strict";
   globalThis.ccdxToolSiegeTank = target => {
     const W = 360, H = 174;
+    const tankScale = .76;
     function surface() {
       const layer = document.createElement("canvas");
       layer.width = W;
@@ -59,7 +60,7 @@
     const clamp = t => Math.max(0, Math.min(1, t));
     const ease = t => { const x = clamp(t); return x*x*(3-2*x); };
     const duration = 5400, fireAt = 3050;
-    const originX = 160, originY = 113;
+    const originX = 160, originY = 105;
     const A = 2.37, B = 1.57, C = -.78, Dp = 1.03, E = 1.76;
     const inverse = 1 / (A * Dp - B * C);
     const projection = (x,y,z,offset = 0) => [originX + (x + offset)*A + y*B, originY + (x + offset)*C + y*Dp - z*E];
@@ -327,7 +328,6 @@
       if (tick !== lastTick) {
         const offset = -20 * (1 - ease(tick / 890));
         ctx.clearRect(0, 0, W, H);
-        ctx.drawImage(background, 0, 0);
         const shadow = [[-28,-16],[24,-20],[32,-10],[34,21],[14,26],[-25,21],[-31,12]]
           .map(([x,y]) => projection(x,y+3,0,offset));
         poly(ctx, shadow, "rgba(11,17,32,.4)");
@@ -340,10 +340,14 @@
       }
       const scale = Math.min(width * dpr / W, height * dpr / H);
       const targetWidth = Math.round(W * scale), targetHeight = Math.round(H * scale);
+      const x = Math.round((width*dpr-targetWidth)/2), y = Math.round((height*dpr-targetHeight)/2);
+      const tankX = x + Math.round(originX * (1 - tankScale) * scale);
+      const tankY = y + Math.round(originY * (1 - tankScale) * scale);
       target.save();
       target.setTransform(1, 0, 0, 1, 0, 0);
       target.imageSmoothingEnabled = false;
-      target.drawImage(scene, Math.round((width*dpr-targetWidth)/2), Math.round((height*dpr-targetHeight)/2), targetWidth, targetHeight);
+      target.drawImage(background, x, y, targetWidth, targetHeight);
+      target.drawImage(scene, tankX, tankY, Math.round(W * scale * tankScale), Math.round(H * scale * tankScale));
       target.restore();
     };
   };

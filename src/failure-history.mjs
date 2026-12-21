@@ -102,6 +102,7 @@ function serializeWriters(writers, now, currentWriterId) {
 const options = { encoding: "utf8", maxBytes: MAX_BYTES };
 const values = buckets => [...buckets.values()].flatMap(group => [...group.values()]);
 const prune = (buckets, now) => { for (const key of buckets.keys()) if (!keep(now, key)) buckets.delete(key); };
+const pruneConfirmed = (counts, now) => { for (const [key, entry] of counts.entries()) if (!keep(now, entry.hour)) counts.delete(key); };
 function phase(details) {
   const attempt = details.attempt_timings?.at(-1);
   if (details.origin === "upstream_http") return "upstream";
@@ -125,11 +126,19 @@ export function createFailureHistory({
     ? writeFile
     : (target, data, opts) => atomicWriteFile(target, data, { ...opts, syncDirectory: syncDir });
   let buckets = new Map(), saving, cached, clock, dirty = false, needsDirSync = false;
-  const emitted = new Map();
+  const emitted = new Map(), confirmed = new Map();
   if (file) try { buckets = parseState(readBoundedFileSync(file, options), now()).buckets; } catch { /* Optional local history is not required for startup. */ }
+  function markConfirmed(counts, current) {
+    pruneConfirmed(confirmed, current);
+    for (const [key, entry] of counts.entries()) {
+      if (!keep(current, entry.hour)) continue;
+      const prev = confirmed.get(key)?.count || 0;
+      if (entry.count > prev) confirmed.set(key, { hour: entry.hour, count: entry.count });
+    }
+  }
   function flush(lockTimeoutMs = defaultLockTimeoutMs) {
     if (!file || saving || (!dirty && !needsDirSync)) return saving;
-    let failed = false, clearedDirty = false, attemptedPersist = false;
+    let failed = false, clearedDirty = false, attemptedPersist = false, pendingConfirmed = null, pendingConfirmedAt = 0;
     const timeoutMs = Number.isSafeInteger(lockTimeoutMs) && lockTimeoutMs > 0 ? lockTimeoutMs : defaultLockTimeoutMs;
     saving = withFileLock(file + ".lock", async () => {
       if (!dirty && needsDirSync && (!hasCustomWriteFile || hasCustomSyncDirectory)) {
@@ -144,17 +153,19 @@ export function createFailureHistory({
       }
       const current = now();
       prune(emitted, current);
+      pruneConfirmed(confirmed, current);
       const snapshot = cloneBuckets(emitted);
       let state = { buckets: new Map(), writers: new Map() };
       try { state = parseState(await readBoundedFile(file, options), current); }
       catch { /* Start a fresh bounded projection on unreadable history. */ }
       const previous = state.writers.get(writerId)?.counts || new Map();
+      if (previous.size) markConfirmed(previous, current);
       const nextCounts = new Map();
       let changed = false;
       for (const row of values(snapshot)) {
         if (!keep(current, row.hour)) continue;
         const key = rowKey(row);
-        const prevCount = previous.get(key)?.count || 0;
+        const prevCount = Math.max(previous.get(key)?.count || 0, confirmed.get(key)?.count || 0);
         const delta = row.count - prevCount;
         if (delta > 0) {
           put(state.buckets, { ...row, count: delta });
@@ -173,7 +184,10 @@ export function createFailureHistory({
         else state.writers.delete(writerId);
         const writers = serializeWriters(state.writers, current, writerId);
         attemptedPersist = true;
+        pendingConfirmed = nextCounts;
+        pendingConfirmedAt = current;
         await persistFile(file, JSON.stringify({ rows: values(state.buckets), writers }), { mode: 0o600, preserveMode: false });
+        markConfirmed(nextCounts, current);
         needsDirSync = false;
         return true;
       }
@@ -186,6 +200,7 @@ export function createFailureHistory({
     }, { timeoutMs }).catch((error) => {
       failed = true;
       if (error?.committed) {
+        if (pendingConfirmed) markConfirmed(pendingConfirmed, pendingConfirmedAt);
         needsDirSync = true;
       } else {
         if (clearedDirty) dirty = true;

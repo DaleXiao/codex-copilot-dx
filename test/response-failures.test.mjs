@@ -393,6 +393,66 @@ test("failure history never double-counts and requires confirmed directory sync 
   writerA.record(event);
   assert.equal(await writerA.flush(), true);
   assert.equal(createFailureHistory({ file: fileShared, now: () => at }).snapshot().total, 4);
+
+  // Case 4: long-running writer resuming after >32 short-lived writers evict its disk receipt never replays confirmed counts.
+  const fileEviction = path.join(dir, "evicted-writer-receipt-history.json");
+  let evictionClock = Date.parse("2026-11-20T06:00:00Z");
+  const longLived = createFailureHistory({ file: fileEviction, now: () => evictionClock });
+  longLived.record(event);
+  assert.equal(await longLived.flush(), true);
+  for (let i = 0; i < 32; i++) {
+    evictionClock += 1000;
+    const shortLived = createFailureHistory({ file: fileEviction, now: () => evictionClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  assert.equal(createFailureHistory({ file: fileEviction, now: () => evictionClock }).snapshot().total, 33);
+  evictionClock += 1000;
+  longLived.record(event);
+  assert.equal(await longLived.flush(), true);
+  assert.equal(createFailureHistory({ file: fileEviction, now: () => evictionClock }).snapshot().total, 34);
+  // Recording a different model/group after another full receipt eviction also avoids replaying earlier confirmed groups.
+  for (let i = 0; i < 32; i++) {
+    evictionClock += 1000;
+    const shortLived = createFailureHistory({ file: fileEviction, now: () => evictionClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  evictionClock += 1000;
+  longLived.record({ ...event, model: "gpt-5.6-sol" });
+  assert.equal(await longLived.flush(), true);
+  assert.equal(createFailureHistory({ file: fileEviction, now: () => evictionClock }).snapshot().total, 67);
+
+  // Case 5: post-rename dir sync EIO (error.committed === true) followed by 32 other writers evicting the receipt
+  // still preserves the confirmed baseline and never replays the committed count on retry.
+  const fileCommittedEviction = path.join(dir, "committed-evicted-receipt-history.json");
+  let committedClock = Date.parse("2026-11-20T06:00:00Z");
+  let allowCommittedSync = false;
+  const longLivedSync = createFailureHistory({
+    file: fileCommittedEviction,
+    now: () => committedClock,
+    syncDirectory: async () => {
+      if (!allowCommittedSync) {
+        const error = new Error("simulated post-rename dir sync EIO before eviction");
+        error.code = "EIO";
+        throw error;
+      }
+    },
+  });
+  longLivedSync.record(event);
+  assert.equal(await longLivedSync.flush(), false);
+  for (let i = 0; i < 32; i++) {
+    committedClock += 1000;
+    const shortLived = createFailureHistory({ file: fileCommittedEviction, now: () => committedClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  assert.equal(createFailureHistory({ file: fileCommittedEviction, now: () => committedClock }).snapshot().total, 33);
+  allowCommittedSync = true;
+  committedClock += 1000;
+  longLivedSync.record(event);
+  assert.equal(await longLivedSync.flush(), true);
+  assert.equal(createFailureHistory({ file: fileCommittedEviction, now: () => committedClock }).snapshot().total, 34);
 });
 
 test("failure history flush reports false when lock contention exceeds retry budget and true once persisted", async t => {

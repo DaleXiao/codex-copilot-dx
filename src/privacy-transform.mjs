@@ -113,6 +113,157 @@ const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|re
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
 const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
+const CURSOR_TOKEN_QUALIFIERS = new Set(["page", "pagination", "next", "prev", "previous", "cursor", "continuation", "sync", "resume"]);
+const CREDENTIAL_QUALIFIERS = new Set([
+  "access", "refresh", "auth", "authentication", "authorization", "authorisation",
+  "api", "apikey", "session", "bearer", "secret", "private", "priv",
+  "oauth", "jwt", "csrf", "xsrf", "login", "signin", "signing",
+  "verify", "verification", "reset", "recovery", "invite",
+  "password", "passwd", "pass", "passphrase", "key", "cookie",
+  "credential", "credentials", "id",
+]);
+const CREDENTIAL_SUBSTRINGS = ["secret", "pass", "auth", "cookie", "cred", "key"];
+const CLAUDE_CODE_BILLING_PREFIX = "x-anthropic-billing-header:";
+const CLAUDE_CODE_ENTRYPOINTS = new Set([
+  "unknown", "local_projects", "cli", "mcp", "sdk-cli", "sdk-ts", "sdk-py", "bench",
+  "claude-vscode", "claude-code-github-action", "local-agent", "local_agent",
+  "claude-desktop", "claude-desktop-3p", "remote", "remote_baku", "remote_cowork",
+  "remote_trigger", "remote_cowork_trigger", "remote_desktop", "remote_mobile",
+  "remote_projects", "claude_in_slack", "claude-in-slack", "claude-in-teams",
+  "claude-security", "ssh-remote", "claude-coworker", "claude-coworker-terminal",
+]);
+const CLAUDE_CODE_TURN_ORIGINS = new Set([
+  "human", "sdk", "scheduled", "task_notification", "auto_continuation",
+  "peer", "host_synthetic", "system", "unknown",
+]);
+const CLAUDE_CODE_VERSION_RE = /^\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?$/;
+const CLAUDE_CODE_CCH_RE = /^[0-9a-f]{5}$/;
+const CLAUDE_CODE_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const CLAUDE_CODE_COUNTER_RE = /^\d{1,6}$/;
+
+function endsWithTokenInsensitive(text, end) {
+  if (end < 5) return false;
+  return (text.charCodeAt(end - 5) | 32) === 116 // t
+    && (text.charCodeAt(end - 4) | 32) === 111 // o
+    && (text.charCodeAt(end - 3) | 32) === 107 // k
+    && (text.charCodeAt(end - 2) | 32) === 101 // e
+    && (text.charCodeAt(end - 1) | 32) === 110; // n
+}
+
+function splitNameWords(name) {
+  const words = [];
+  let start = -1;
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    const isDigit = code >= 48 && code <= 57;
+    if (isUpper || isLower || isDigit) {
+      if (start === -1) {
+        start = i;
+      } else if (isUpper) {
+        const prev = name.charCodeAt(i - 1);
+        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+        const nextLower = i + 1 < name.length && name.charCodeAt(i + 1) >= 97 && name.charCodeAt(i + 1) <= 122;
+        if (prevLowerOrDigit || (prev >= 65 && prev <= 90 && nextLower)) {
+          words.push(name.slice(start, i).toLowerCase());
+          start = i;
+        }
+      }
+    } else if (start !== -1) {
+      words.push(name.slice(start, i).toLowerCase());
+      start = -1;
+    }
+  }
+  if (start !== -1) words.push(name.slice(start).toLowerCase());
+  return words;
+}
+
+function isCursorTokenWords(words) {
+  if (words.length < 2 || words[words.length - 1] !== "token") return false;
+  if (!CURSOR_TOKEN_QUALIFIERS.has(words[words.length - 2])) return false;
+  for (let i = 0; i < words.length - 1; i++) {
+    const word = words[i];
+    if (CREDENTIAL_QUALIFIERS.has(word)) return false;
+    for (let j = 0; j < CREDENTIAL_SUBSTRINGS.length; j++) {
+      if (word.includes(CREDENTIAL_SUBSTRINGS[j])) return false;
+    }
+  }
+  return true;
+}
+
+export function isCursorTokenField(name) {
+  if (typeof name !== "string" || name.length < 9 || !endsWithTokenInsensitive(name, name.length)) return false;
+  return isCursorTokenWords(splitNameWords(name));
+}
+
+function isCursorTokenAt(text, start) {
+  if (start < 10) return false;
+  let i = start - 1;
+  while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
+  if (i < 0) return false;
+  if (text[i] === ":" || text[i] === "=" || text[i] === "：") {
+    i--;
+    while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
+  }
+  const end = i + 1;
+  if (!endsWithTokenInsensitive(text, end)) return false;
+  let begin = end - 5;
+  let spaces = 0;
+  while (begin > 0) {
+    const ch = text[begin - 1];
+    const code = ch.charCodeAt(0);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || ch === "_" || ch === "-") {
+      begin--;
+    } else if (ch === " " && spaces < 2) {
+      spaces++;
+      begin--;
+    } else {
+      break;
+    }
+  }
+  if (end - begin < 9) return false;
+  return isCursorTokenWords(splitNameWords(text.slice(begin, end)));
+}
+
+export function isStrictClaudeCodeBillingHeader(text) {
+  if (typeof text !== "string" || text.length < CLAUDE_CODE_BILLING_PREFIX.length || text.length > 512) return false;
+  if (text.includes("\n") || text.includes("\r")) return false;
+  const trimmed = text.trim();
+  if (!trimmed.toLowerCase().startsWith(CLAUDE_CODE_BILLING_PREFIX)) return false;
+  const rest = trimmed.slice(CLAUDE_CODE_BILLING_PREFIX.length).trim();
+  if (!rest) return false;
+  const parts = rest.split(";");
+  const seen = new Set();
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (!part) {
+      if (i === parts.length - 1) continue;
+      return false;
+    }
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq === part.length - 1) return false;
+    const key = part.slice(0, eq);
+    const value = part.slice(eq + 1);
+    if (/\s/.test(key) || /\s/.test(value) || seen.has(key)) return false;
+    let valid = false;
+    switch (key) {
+      case "cc_version": valid = CLAUDE_CODE_VERSION_RE.test(value); break;
+      case "cc_entrypoint": valid = CLAUDE_CODE_ENTRYPOINTS.has(value); break;
+      case "cch": valid = CLAUDE_CODE_CCH_RE.test(value); break;
+      case "cc_is_subagent": valid = value === "true"; break;
+      case "cc_prompt_id": valid = CLAUDE_CODE_UUID_RE.test(value); break;
+      case "cc_turn_origin": valid = CLAUDE_CODE_TURN_ORIGINS.has(value); break;
+      case "cc_prompt_index":
+      case "cc_turn_index": valid = CLAUDE_CODE_COUNTER_RE.test(value); break;
+      case "cc_gateway": valid = value === "1" || value === "env"; break;
+      default: return false;
+    }
+    if (!valid) return false;
+    seen.add(key);
+  }
+  return seen.has("cc_version") && seen.has("cc_entrypoint");
+}
 function parseToolArguments(text) {
   return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
     ? JSON.rawJSON(context.source) : value);
@@ -141,7 +292,7 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const nextPath = nestedEntry ? null : step(valuePath, i);
-      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry);
+      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry, inArguments);
       else leaves(value[i], nextPath, add, inArguments, nestedEntry);
     }
     return;
@@ -153,15 +304,25 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
     if (!inArguments && kept.has(key)) continue;
     const item = value[key];
     const nextPath = nestedEntry ? null : step(valuePath, key);
-    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry);
+    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry, inArguments);
     else leaves(item, nextPath, add, inArguments, nestedEntry);
   }
 }
 function requestTexts(body, protocol) {
   const items = [], nested = [];
-  const add = (parent, key, text, fieldPath, nestedEntry = null) => {
-    if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
-      items.push({ parent, key, text, path: fieldPath, nestedEntry, secret: typeof key === "string" && secretKeyPattern.test(key) });
+  const add = (parent, key, text, fieldPath, nestedEntry = null, inArguments = false) => {
+    if (text && !(text.startsWith("data:") && embeddedMedia.test(text))) {
+      const secret = typeof key === "string" && secretKeyPattern.test(key);
+      items.push({
+        parent,
+        key,
+        text,
+        path: fieldPath,
+        nestedEntry,
+        secret,
+        cursorTokenField: inArguments && !secret && typeof key === "string" && key.length >= 9 && isCursorTokenField(key),
+      });
+    }
   };
   const text = (parent, key, fieldPath) => {
     const val = parent?.[key];
@@ -235,7 +396,26 @@ function requestTexts(body, protocol) {
       }
     }
   } else if (protocol === "messages" || protocol === "chat") {
-    text(body, "system", step(null, "system"));
+    if (protocol === "messages" && typeof body.system === "string") {
+      if (!isStrictClaudeCodeBillingHeader(body.system)) add(body, "system", body.system, step(null, "system"));
+    } else if (protocol === "messages" && Array.isArray(body.system)) {
+      const sp = step(null, "system");
+      const startIndex = body.system[0]?.type === "text" && isStrictClaudeCodeBillingHeader(body.system[0].text) ? 1 : 0;
+      for (let i = startIndex; i < body.system.length; i++) {
+        const block = body.system[i];
+        if (!block) continue;
+        const blockPath = step(sp, i);
+        if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
+        else if (block.type === "document") {
+          if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
+          if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
+          if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data, step(step(blockPath, "source"), "data"));
+          else if (block.source?.type === "content") text(block.source, "content", step(step(blockPath, "source"), "content"));
+        }
+      }
+    } else {
+      text(body, "system", step(null, "system"));
+    }
     const messages = body.messages;
     if (Array.isArray(messages)) {
       const mp = step(null, "messages");
@@ -396,6 +576,7 @@ const isoDateSpan = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
 const semverSpan = /^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i;
 
 function hasSecretKeywordPrefix(text, start) {
+  if (isCursorTokenAt(text, start)) return false;
   return secretKeywordPrefix.test(text.slice(Math.max(0, start - 96), start));
 }
 
@@ -406,6 +587,7 @@ function modelSpanFits(text, start, end, label) {
   if (asciiWordChar.test(value[0]) && start > 0 && asciiIdentChar.test(text[start - 1])) return false;
   if (asciiWordChar.test(value[value.length - 1]) && end < text.length && asciiIdentChar.test(text[end])) return false;
   if (label === "common_secret") {
+    if (isCursorTokenAt(text, start)) return false;
     if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
     // Preserve recognized secret context before applying false-positive filters so
     // short labelled PINs/passcodes and extension-shaped passwords stay masked.
@@ -534,7 +716,7 @@ function trimSpanToValue(text, origStart, origEnd, kind) {
   return end > start ? { start, end } : { start: origStart, end: origEnd };
 }
 
-export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false } = {}) {
+export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false, cursorTokenField = false } = {}) {
   const spans = rules(text, personal);
   if (forceSecret && text) spans.push({ start: 0, end: text.length, kind: "secret" });
   if (modelSpans && modelSpans.length) {
@@ -545,6 +727,7 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
         const kind = span.label === "common_secret" ? "secret" : span.label;
         let start = span.start, end = span.end;
         if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
+        if (cursorTokenField && span.label === "common_secret" && start === 0 && end === text.length) continue;
         if (!modelSpanFits(text, start, end, span.label)) continue;
         spans.push({ start, end, kind });
       }
@@ -566,6 +749,7 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
         }
         const kind = span.label === "common_secret" ? "secret" : span.label;
         if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
+        if (cursorTokenField && span.label === "common_secret" && start === 0 && end === text.length) continue;
         if (!modelSpanFits(text, start, end, span.label)) continue;
         spans.push({ start, end, kind });
       }
@@ -614,7 +798,12 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   };
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const merged = collectPrivacyTextSpans(item.text, found[i], { personal, rules, forceSecret: item.secret });
+    const merged = collectPrivacyTextSpans(item.text, found[i], {
+      personal,
+      rules,
+      forceSecret: item.secret,
+      cursorTokenField: item.cursorTokenField,
+    });
     if (!merged.length) continue;
     let end = 0, output = "";
     for (const span of merged) {

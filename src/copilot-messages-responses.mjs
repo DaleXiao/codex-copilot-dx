@@ -20,6 +20,8 @@ import {
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_BYTES = 1024 * 1024;
+const MAX_STOP_SEQUENCES = 256;
+const MAX_STOP_SEQUENCE_LENGTH = 4096;
 const REASONING_STATE_FORMAT = "ccdx-copilot-reasoning-v1";
 const DEFAULT_KEEPALIVE_MS = 5000;
 const RESPONSES_UPSTREAM_FAILED_MESSAGE = "Copilot failed to complete the Responses request for Claude App.";
@@ -129,6 +131,55 @@ function responsesInput(messages, model) {
   return input;
 }
 
+function normalizeStopSequences(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > MAX_STOP_SEQUENCES) {
+    throw unsupportedRequest("ccdx_copilot_messages_stop_sequences_invalid", "stop_sequences must be an array of non-empty strings.", "stop_sequences");
+  }
+  const seen = new Set(), sequences = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.length === 0 || item.length > MAX_STOP_SEQUENCE_LENGTH) {
+      throw unsupportedRequest("ccdx_copilot_messages_stop_sequences_invalid", "stop_sequences must be an array of non-empty strings.", "stop_sequences");
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      sequences.push(item);
+    }
+  }
+  return sequences;
+}
+
+function findStopSequence(text, stopSequences) {
+  if (!text || !stopSequences.length) return null;
+  let best = null;
+  for (const sequence of stopSequences) {
+    const start = text.indexOf(sequence);
+    if (start < 0) continue;
+    const end = start + sequence.length;
+    if (!best || end < best.end || (end === best.end && start < best.start)) {
+      best = { start, end, sequence };
+    }
+  }
+  return best;
+}
+
+function applyStopSequences(reply, stopSequences) {
+  if (!stopSequences.length) return { ...reply, stopSequence: null };
+  const result = [];
+  for (const item of reply.result) {
+    if (item.block.type === "text" && !item.refusal) {
+      const match = findStopSequence(item.block.text, stopSequences);
+      if (match) {
+        const text = item.block.text.slice(0, match.start);
+        if (text) result.push({ ...item, block: { ...item.block, text } });
+        return { result, stop: "stop_sequence", stopSequence: match.sequence, usage: reply.usage };
+      }
+    }
+    result.push(item);
+  }
+  return { ...reply, stopSequence: null };
+}
+
 function responsesBody(body, reasoningEfforts) {
   const thinking = body.thinking?.type;
   if (thinking && !["adaptive", "disabled"].includes(thinking)) {
@@ -137,9 +188,7 @@ function responsesBody(body, reasoningEfforts) {
   if (body.output_config?.format) {
     throw unsupportedRequest("ccdx_copilot_messages_output_format_unsupported", "Structured output_config.format is not supported on this Copilot Responses route.", "output_config.format");
   }
-  if (body.stop_sequences?.length) {
-    throw unsupportedRequest("ccdx_copilot_messages_stop_sequences_unsupported", "stop_sequences is not supported on this Copilot Responses route.", "stop_sequences");
-  }
+  const stopSequences = normalizeStopSequences(body.stop_sequences);
   if (body.top_k !== undefined) {
     throw unsupportedRequest("ccdx_copilot_messages_top_k_unsupported", "top_k is not supported on this Copilot Responses route.", "top_k");
   }
@@ -173,7 +222,7 @@ function responsesBody(body, reasoningEfforts) {
   if (promoteDeveloperInstructions) {
     input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: systemText }] });
   }
-  return { model: body.model, input, store: false, stream: body.stream === true,
+  const native = { model: body.model, input, store: false, stream: body.stream === true,
     include: ["reasoning.encrypted_content"],
     ...(effort === undefined ? {} : { reasoning: { effort } }),
     ...(systemText && !promoteDeveloperInstructions ? { instructions: systemText } : {}),
@@ -183,13 +232,21 @@ function responsesBody(body, reasoningEfforts) {
     ...(tools?.length ? { tools, parallel_tool_calls: !choice?.disable_parallel_tool_use,
       ...(choice ? { tool_choice: choice.type === "tool" ? { type: "function", name: choice.name } : toolChoices[choice.type] } : {}) } : {}),
   };
+  return { native, stopSequences };
 }
 
-const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 function usageFor(value) {
-  const input = tokenCount(value?.input_tokens), cached = Math.min(input, tokenCount(value?.input_tokens_details?.cached_tokens));
-  return { input_tokens: input - cached, output_tokens: tokenCount(value?.output_tokens),
-    ...(cached ? { cache_read_input_tokens: cached } : {}) };
+  if (!object(value)) return {};
+  const input = tokenCount(value.input_tokens);
+  const output = tokenCount(value.output_tokens);
+  const cachedRaw = tokenCount(value.input_tokens_details?.cached_tokens);
+  const cached = input !== undefined && cachedRaw !== undefined ? Math.min(input, cachedRaw) : undefined;
+  return {
+    ...(input !== undefined ? { input_tokens: input - (cached || 0) } : {}),
+    ...(output !== undefined ? { output_tokens: output } : {}),
+    ...(cached ? { cache_read_input_tokens: cached } : {}),
+  };
 }
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
@@ -218,6 +275,7 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
         result.push({
           key: responseContentKey(item.id ?? index, partIndex),
           fallbackKey: responseContentKey(index, partIndex),
+          ...(part?.type === "refusal" ? { refusal: true } : {}),
           block: { type: "text", text },
         });
       }
@@ -239,8 +297,9 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
   return { result, stop, usage: usageFor(response.usage) };
 }
 
-async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS } = {}) {
+async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS, stopSequences = [] } = {}) {
   const encoder = new TextEncoder();
+  const holdback = stopSequences.length ? Math.max(...stopSequences.map(seq => seq.length)) - 1 : 0;
   let lastEmitAt = now();
   const emit = (type, fields = {}) => {
     lastEmitAt = now();
@@ -248,23 +307,64 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   };
   const message = messageHead(model, "msg_" + randomUUID());
   const fragments = new Map(), streamed = new Map(), deferred = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
-  let index = 0, active, lastDeferredKey, final, failedEvent, started = false, accepted = false, bytes = 0, deferText = false;
-  const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
+  let index = 0, active, lastDeferredKey, final, failedEvent, matchedStopSequence = null, deferredStopSequence = null, observedUsage, started = false, accepted = false, bytes = 0, deferText = false;
+  const start = () => emit("message_start", { message: { ...message, usage: usageFor(observedUsage) } });
+  const appendWithStop = (state, delta) => {
+    if (!stopSequences.length) {
+      state.parts.push(delta);
+      return { emitText: delta, matched: null };
+    }
+    const candidate = state.pending + delta;
+    const match = findStopSequence(candidate, stopSequences);
+    if (match) {
+      const emitText = candidate.slice(0, match.start);
+      state.pending = "";
+      if (emitText) state.parts.push(emitText);
+      return { emitText, matched: match.sequence };
+    }
+    let safeLen = candidate.length - holdback;
+    if (safeLen > 0 && safeLen < candidate.length) {
+      const lastCode = candidate.charCodeAt(safeLen - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) safeLen -= 1;
+    }
+    if (safeLen > 0) {
+      const emitText = candidate.slice(0, safeLen);
+      state.pending = candidate.slice(safeLen);
+      state.parts.push(emitText);
+      return { emitText, matched: null };
+    }
+    state.pending = candidate;
+    return { emitText: "", matched: null };
+  };
+  function* flushActivePending() {
+    if (!active?.pending) return;
+    if (!started) { yield start(); started = true; }
+    if (!active.blockStarted) {
+      active.blockStarted = true;
+      yield emit("content_block_start", { index, content_block: { type: "text", text: "" } });
+    }
+    const tail = active.pending;
+    active.pending = "";
+    active.parts.push(tail);
+    yield emit("content_block_delta", { index, delta: { type: "text_delta", text: tail } });
+  }
   function* flushDeferredText() {
     const blocks = [];
-    for (const [key, parts] of deferred) {
-      const text = parts.join("");
-      if (text) blocks.push({ key, parts, text });
+    for (const [key, state] of deferred) {
+      const text = state.parts.join("") + state.pending;
+      state.pending = "";
+      if (text) blocks.push({ key, parts: [text], text });
     }
     deferred.clear();
     if (!blocks.length) return;
     if (!started) { yield start(); started = true; }
-    if (active) { yield emit("content_block_stop", { index: index++ }); active = null; }
+    if (active?.blockStarted) { yield emit("content_block_stop", { index: index++ }); active = null; }
+    else active = null;
     for (const { key, parts, text } of blocks) {
       yield emit("content_block_start", { index, content_block: { type: "text", text: "" } });
       yield emit("content_block_delta", { index, delta: { type: "text_delta", text } });
       yield emit("content_block_stop", { index: index++ });
-      streamed.set(key, parts);
+      streamed.set(key, { parts, pending: "" });
     }
   }
   try {
@@ -274,12 +374,14 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       if (bytes > MAX_REPLY_BYTES) throw invalidReply();
       const event = JSON.parse(data);
       if (!object(event)) throw invalidReply();
+      const eventUsage = event.response?.usage || event.usage;
+      if (object(eventUsage) && Object.keys(usageFor(eventUsage)).length) observedUsage = eventUsage;
       const type = event.type;
       if (type === "response.completed" || type === "response.incomplete") {
-        final = responseResult(event.response, model, declaredTools, previousCalls, fragments);
-        for (const [key, parts] of streamed) {
+        final = applyStopSequences(responseResult(event.response, model, declaredTools, previousCalls, fragments), stopSequences);
+        for (const [key, state] of streamed) {
           const match = final.result.find(item => item.key === key || item.fallbackKey === key);
-          if (!match || matchedKeys.has(match.key) || match.block.text !== parts.join("")) throw invalidReply();
+          if (!match || matchedKeys.has(match.key) || match.block.text !== state.parts.join("") + state.pending) throw invalidReply();
           matchedKeys.add(match.key);
         }
         deferred.clear();
@@ -300,23 +402,30 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         // Intermediate ciphertext can differ from the final replayable state.
         if (event.item.encrypted_content) deferText = true;
       }
+      if ((type === "response.output_item.added" || type === "response.output_item.done") && event.item?.type === "function_call") {
+        deferText = true;
+      }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
         if (!hasId(event.item_id)) throw invalidReply();
         const args = fragments.get(event.item_id) || { parts: [], done: "" };
         if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
         if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
         fragments.set(event.item_id, args);
+        deferText = true;
       }
       if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
       if (type === "response.output_text.delta" && deferText) {
         if (typeof event.delta !== "string") throw invalidReply();
-        const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
-        if (lastDeferredKey !== key) {
-          if (streamed.has(key) || deferred.has(key)) throw invalidReply();
-          deferred.set(key, []);
-          lastDeferredKey = key;
+        if (deferredStopSequence === null) {
+          const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
+          if (lastDeferredKey !== key) {
+            if (streamed.has(key) || deferred.has(key)) throw invalidReply();
+            deferred.set(key, { parts: [], pending: "" });
+            lastDeferredKey = key;
+          }
+          const { matched } = appendWithStop(deferred.get(key), event.delta);
+          if (matched !== null) deferredStopSequence = matched;
         }
-        deferred.get(key).push(event.delta);
         if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
           if (!started) { yield start(); started = true; }
           yield emit("ping");
@@ -331,31 +440,60 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         continue;
       }
       if (typeof event.delta !== "string") throw invalidReply();
-      if (!started) { yield start(); started = true; }
       const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
       if (active?.key !== key) {
         if (streamed.has(key)) throw invalidReply();
-        if (active) yield emit("content_block_stop", { index: index++ });
-        active = { key, parts: [] };
-        streamed.set(key, active.parts);
-        yield emit("content_block_start", { index, content_block: { type: "text", text: "" } });
+        yield* flushActivePending();
+        if (active?.blockStarted) yield emit("content_block_stop", { index: index++ });
+        active = { key, parts: [], pending: "", blockStarted: false };
+        streamed.set(key, active);
       }
-      active.parts.push(event.delta);
-      yield emit("content_block_delta", { index, delta: { type: "text_delta", text: event.delta } });
+      const { emitText, matched } = appendWithStop(active, event.delta);
+      if (!stopSequences.length || emitText) {
+        if (!started) { yield start(); started = true; }
+        if (!active.blockStarted) {
+          active.blockStarted = true;
+          yield emit("content_block_start", { index, content_block: { type: "text", text: "" } });
+        }
+        yield emit("content_block_delta", { index, delta: { type: "text_delta", text: emitText } });
+      } else if (matched === null && keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
+        if (!started) { yield start(); started = true; }
+        yield emit("ping");
+      }
+      if (matched !== null) {
+        matchedStopSequence = matched;
+        accepted = true;
+        sourceResponseAccepted(upstream);
+        break;
+      }
     }
     if (signal?.aborted) throw abortError(signal);
     if (failedEvent) {
       await cancelSourceResponse(upstream);
       settleSourceResponse(upstream, false);
+      yield* flushActivePending();
       yield* flushDeferredText();
       yield emit("error", { error: failedEvent.error });
+      return;
+    }
+    if (matchedStopSequence !== null) {
+      await cancelSourceResponse(upstream);
+      settleSourceResponse(upstream, true);
+      if (!started) { yield start(); started = true; }
+      yield* flushActivePending();
+      if (active?.blockStarted) { yield emit("content_block_stop", { index: index++ }); active = null; }
+      else active = null;
+      yield emit("message_delta", { delta: { stop_reason: "stop_sequence", stop_sequence: matchedStopSequence }, usage: usageFor(observedUsage) });
+      yield emit("message_stop");
       return;
     }
     if (!final) throw incompleteStreamError();
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, true);
-    if (!started) yield start();
-    if (active) yield emit("content_block_stop", { index: index++ });
+    if (!started) { yield start(); started = true; }
+    yield* flushActivePending();
+    if (active?.blockStarted) { yield emit("content_block_stop", { index: index++ }); active = null; }
+    else active = null;
     for (const { key, block } of final.result) {
       if (matchedKeys.has(key)) continue;
       if (block.type === "redacted_thinking") {
@@ -369,13 +507,15 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
       yield emit("content_block_stop", { index: index++ });
     }
-    yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: null }, usage: final.usage });
+    const finalUsage = Object.keys(final.usage).length ? final.usage : usageFor(observedUsage);
+    yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: final.stopSequence }, usage: finalUsage });
     yield emit("message_stop");
   } catch (error) {
     if (signal?.aborted) throw error;
     sourceResponseFailed(upstream);
     await cancelSourceResponse(upstream);
     settleSourceResponse(upstream, false);
+    yield* flushActivePending();
     yield* flushDeferredText();
     yield emit("error", { error: classifyBridgeStreamError(error, invalidReply()) });
   } finally {
@@ -388,7 +528,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   const cancellation = body.stream ? new AbortController() : null;
   const signal = cancellation && options.signal
     ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation?.signal ?? options.signal;
-  const native = responsesBody(body, reasoningEfforts);
+  const { native, stopSequences } = responsesBody(body, reasoningEfforts);
   // Claude App's discovery probe is identified by the Messages gateway.
   // Copilot Responses requires at least 16, even for this diagnostic request.
   if (options.onClaudeHealthProbe && typeof native.max_output_tokens === "number" && native.max_output_tokens < 16) native.max_output_tokens = 16;
@@ -410,6 +550,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
       signal,
       now: typeof options.now === "function" ? options.now : Date.now,
       keepaliveMs: Number.isFinite(options.keepaliveMs) ? options.keepaliveMs : DEFAULT_KEEPALIVE_MS,
+      stopSequences,
     });
     return new Response(new ReadableStream({
       async pull(controller) {
@@ -452,7 +593,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     }
     let reply;
     try {
-      reply = responseResult(response, body.model, declaredTools, previousCalls);
+      reply = applyStopSequences(responseResult(response, body.model, declaredTools, previousCalls), stopSequences);
     } catch (error) {
       sourceResponseFailed(upstream);
       throw error;
@@ -460,7 +601,8 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     accepted = true;
     sourceResponseAccepted(upstream);
     return Response.json({ ...messageHead(body.model, response.id || "msg_" + randomUUID()),
-      content: reply.result.map(item => item.block), usage: reply.usage, stop_reason: reply.stop },
+      content: reply.result.map(item => item.block), usage: reply.usage,
+      stop_reason: reply.stop, stop_sequence: reply.stopSequence },
       { headers: bridgeResponseHeaders(upstream.headers, "application/json") });
   } finally {
     await cancelSourceResponse(upstream);

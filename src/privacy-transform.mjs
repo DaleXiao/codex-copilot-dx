@@ -112,7 +112,193 @@ const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_u
 const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
-const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
+const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "continuationToken", "continuation_token", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
+const CURSOR_TOKEN_QUALIFIERS = new Set(["page", "pagination", "next", "prev", "previous", "cursor", "continuation", "sync", "resume"]);
+const CREDENTIAL_QUALIFIERS = new Set([
+  "access", "refresh", "auth", "authentication", "authorization", "authorisation",
+  "api", "apikey", "session", "bearer", "secret", "private", "priv",
+  "oauth", "jwt", "csrf", "xsrf", "login", "signin", "signing",
+  "verify", "verification", "reset", "recovery", "invite",
+  "password", "passwd", "pass", "passphrase", "key", "cookie",
+  "credential", "credentials", "id",
+]);
+const CREDENTIAL_SUBSTRINGS = ["secret", "pass", "auth", "cookie", "cred", "key"];
+const CLAUDE_CODE_BILLING_PREFIX = "x-anthropic-billing-header:";
+const CLAUDE_CODE_ENTRYPOINTS = new Set([
+  "unknown", "local_projects", "cli", "mcp", "sdk-cli", "sdk-ts", "sdk-py", "bench",
+  "claude-vscode", "claude-code-github-action", "local-agent", "local_agent",
+  "claude-desktop", "claude-desktop-3p", "remote", "remote_baku", "remote_cowork",
+  "remote_trigger", "remote_cowork_trigger", "remote_desktop", "remote_mobile",
+  "remote_projects", "claude_in_slack", "claude-in-slack", "claude-in-teams",
+  "claude-security", "ssh-remote", "claude-coworker", "claude-coworker-terminal",
+]);
+const CLAUDE_CODE_TURN_ORIGINS = new Set([
+  "human", "sdk", "scheduled", "task_notification", "auto_continuation",
+  "peer", "host_synthetic", "system", "unknown",
+]);
+const CLAUDE_CODE_VERSION_RE = /^\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?$/;
+const CLAUDE_CODE_CCH_RE = /^[0-9a-f]{5}$/;
+const CLAUDE_CODE_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const CLAUDE_CODE_COUNTER_RE = /^\d{1,6}$/;
+
+function endsWithTokenInsensitive(text, end) {
+  if (end < 5) return false;
+  return (text.charCodeAt(end - 5) | 32) === 116 // t
+    && (text.charCodeAt(end - 4) | 32) === 111 // o
+    && (text.charCodeAt(end - 3) | 32) === 107 // k
+    && (text.charCodeAt(end - 2) | 32) === 101 // e
+    && (text.charCodeAt(end - 1) | 32) === 110; // n
+}
+
+function splitNameWords(name) {
+  const words = [];
+  let start = -1;
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    const isDigit = code >= 48 && code <= 57;
+    if (isUpper || isLower || isDigit) {
+      if (start === -1) {
+        start = i;
+      } else if (isUpper) {
+        const prev = name.charCodeAt(i - 1);
+        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+        const nextLower = i + 1 < name.length && name.charCodeAt(i + 1) >= 97 && name.charCodeAt(i + 1) <= 122;
+        if (prevLowerOrDigit || (prev >= 65 && prev <= 90 && nextLower)) {
+          words.push(name.slice(start, i).toLowerCase());
+          start = i;
+        }
+      }
+    } else if (start !== -1) {
+      words.push(name.slice(start, i).toLowerCase());
+      start = -1;
+    }
+  }
+  if (start !== -1) words.push(name.slice(start).toLowerCase());
+  return words;
+}
+
+function isCursorTokenWords(words) {
+  if (words.length < 2 || words[words.length - 1] !== "token") return false;
+  if (!CURSOR_TOKEN_QUALIFIERS.has(words[words.length - 2])) return false;
+  for (let i = 0; i < words.length - 1; i++) {
+    const word = words[i];
+    if (CREDENTIAL_QUALIFIERS.has(word)) return false;
+    for (let j = 0; j < CREDENTIAL_SUBSTRINGS.length; j++) {
+      if (word.includes(CREDENTIAL_SUBSTRINGS[j])) return false;
+    }
+  }
+  return true;
+}
+
+export function isCursorTokenField(name) {
+  if (typeof name !== "string" || name.length < 9 || !endsWithTokenInsensitive(name, name.length)) return false;
+  return isCursorTokenWords(splitNameWords(name));
+}
+
+function isCursorTokenAt(text, start) {
+  if (start < 10) return false;
+  let i = start - 1;
+  while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
+  if (i < 0) return false;
+  if (text[i] === ":" || text[i] === "=" || text[i] === "：") {
+    i--;
+    while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
+  }
+  const end = i + 1;
+  if (!endsWithTokenInsensitive(text, end)) return false;
+  let begin = end - 5;
+  let spaces = 0;
+  while (begin > 0) {
+    const ch = text[begin - 1];
+    const code = ch.charCodeAt(0);
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || ch === "_" || ch === "-") {
+      begin--;
+    } else if (ch === " " && spaces < 2) {
+      spaces++;
+      begin--;
+    } else {
+      break;
+    }
+  }
+  if (end - begin < 9) return false;
+  return isCursorTokenWords(splitNameWords(text.slice(begin, end)));
+}
+
+export function isStrictClaudeCodeBillingHeader(text) {
+  if (typeof text !== "string" || text.length < CLAUDE_CODE_BILLING_PREFIX.length || text.length > 512) return false;
+  if (text.includes("\n") || text.includes("\r")) return false;
+  const trimmed = text.trim();
+  if (!trimmed.toLowerCase().startsWith(CLAUDE_CODE_BILLING_PREFIX)) return false;
+  const rest = trimmed.slice(CLAUDE_CODE_BILLING_PREFIX.length).trim();
+  if (!rest) return false;
+  const parts = rest.split(";");
+  const seen = new Set();
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (!part) {
+      if (i === parts.length - 1) continue;
+      return false;
+    }
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq === part.length - 1) return false;
+    const key = part.slice(0, eq);
+    const value = part.slice(eq + 1);
+    if (/\s/.test(key) || /\s/.test(value) || seen.has(key)) return false;
+    let valid = false;
+    switch (key) {
+      case "cc_version": valid = CLAUDE_CODE_VERSION_RE.test(value); break;
+      case "cc_entrypoint": valid = CLAUDE_CODE_ENTRYPOINTS.has(value); break;
+      case "cch": valid = CLAUDE_CODE_CCH_RE.test(value); break;
+      case "cc_is_subagent": valid = value === "true"; break;
+      case "cc_prompt_id": valid = CLAUDE_CODE_UUID_RE.test(value); break;
+      case "cc_turn_origin": valid = CLAUDE_CODE_TURN_ORIGINS.has(value); break;
+      case "cc_prompt_index":
+      case "cc_turn_index": valid = CLAUDE_CODE_COUNTER_RE.test(value); break;
+      case "cc_gateway": valid = value === "1" || value === "env"; break;
+      default: return false;
+    }
+    if (!valid) return false;
+    seen.add(key);
+  }
+  return seen.has("cc_version") && seen.has("cc_entrypoint");
+}
+
+function isSignedAnthropicAssistantTurn(message) {
+  if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
+  const content = message.content;
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
+    if ((block?.type === "thinking" && typeof block.signature === "string" && block.signature.length > 0)
+      || (block?.type === "redacted_thinking" && typeof block.data === "string" && block.data.length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSignedGeminiModelTurn(entry) {
+  if (entry?.role !== "model" || !Array.isArray(entry.parts)) return false;
+  const parts = entry.parts;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if ((typeof part?.thoughtSignature === "string" && part.thoughtSignature.length > 0)
+      || (typeof part?.thought_signature === "string" && part.thought_signature.length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSignedGeminiFunctionCallPart(part) {
+  if (!part || typeof part !== "object" || !part.functionCall?.args) return false;
+  for (const key in part) {
+    if (!Object.hasOwn(part, key)) continue;
+    if (key !== "functionCall" && key !== "thoughtSignature" && key !== "thought_signature") return false;
+  }
+  return true;
+}
 function parseToolArguments(text) {
   return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
     ? JSON.rawJSON(context.source) : value);
@@ -158,19 +344,31 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
   }
 }
 function requestTexts(body, protocol) {
-  const items = [], nested = [];
-  const add = (parent, key, text, fieldPath, nestedEntry = null) => {
-    if (text && !(text.startsWith("data:") && embeddedMedia.test(text)))
-      items.push({ parent, key, text, path: fieldPath, nestedEntry, secret: typeof key === "string" && secretKeyPattern.test(key) });
+  const items = [], signedItems = [], nested = [];
+  const pushItem = (target, parent, key, text, fieldPath, nestedEntry = null) => {
+    if (text && !(text.startsWith("data:") && embeddedMedia.test(text))) {
+      const secret = typeof key === "string" && secretKeyPattern.test(key);
+      target.push({
+        parent,
+        key,
+        text,
+        path: fieldPath,
+        nestedEntry,
+        secret,
+        cursorTokenField: !secret && typeof key === "string" && key.length >= 9 && isCursorTokenField(key),
+      });
+    }
   };
-  const text = (parent, key, fieldPath) => {
+  const add = (parent, key, text, fieldPath, nestedEntry = null) => pushItem(items, parent, key, text, fieldPath, nestedEntry);
+  const addSigned = (parent, key, text, fieldPath, nestedEntry = null) => pushItem(signedItems, parent, key, text, fieldPath, nestedEntry);
+  const text = (parent, key, fieldPath, sink = add) => {
     const val = parent?.[key];
-    if (typeof val === "string") add(parent, key, val, fieldPath);
+    if (typeof val === "string") sink(parent, key, val, fieldPath);
     else if (Array.isArray(val)) for (let i = 0; i < val.length; i++) {
       const block = val[i];
       if (!block) continue;
       const blockPath = step(fieldPath, i);
-      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
+      if (TEXT_BLOCK_TYPES.has(block.type)) sink(block, "text", block.text, step(blockPath, "text"));
       else if (block.type === "document") {
         if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
         if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
@@ -179,18 +377,18 @@ function requestTexts(body, protocol) {
       }
     }
   };
-  const args = (parent, key, fieldPath) => {
+  const args = (parent, key, fieldPath, sink = add) => {
     if (typeof parent[key] === "string") {
       try {
         const original = parent[key];
         const parsed = JSON.parse(original);
         const box = { value: parsed };
         const entry = { path: fieldPath, original, box, dirty: false };
-        if (typeof parsed === "string") add(box, "value", parsed, null, entry);
-        else leaves(parsed, null, add, true, entry);
+        if (typeof parsed === "string") sink(box, "value", parsed, null, entry);
+        else leaves(parsed, null, sink, true, entry);
         nested.push(entry);
       } catch { throw privacyFailure("arguments_invalid"); }
-    } else leaves(parent[key], fieldPath, add, true);
+    } else leaves(parent[key], fieldPath, sink, true);
   };
   const descriptions = (value, valuePath) => {
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
@@ -223,19 +421,42 @@ function requestTexts(body, protocol) {
       for (let c = 0; c < contents.length; c++) {
         const parts = contents[c]?.parts;
         if (!Array.isArray(parts)) continue;
+        const signedTurn = isSignedGeminiModelTurn(contents[c]);
         const pp = step(step(cp, c), "parts");
         for (let p = 0; p < parts.length; p++) {
           const part = parts[p];
           if (part?.thought) continue;
           const itemPath = step(pp, p);
-          if (typeof part?.text === "string") add(part, "text", part.text, step(itemPath, "text"));
-          if (part?.functionCall?.args) leaves(part.functionCall.args, step(step(itemPath, "functionCall"), "args"), add, true);
+          if (typeof part?.text === "string") (signedTurn ? addSigned : add)(part, "text", part.text, step(itemPath, "text"));
+          if (part?.functionCall?.args) {
+            const callSink = signedTurn && isSignedGeminiFunctionCallPart(part) ? addSigned : add;
+            leaves(part.functionCall.args, step(step(itemPath, "functionCall"), "args"), callSink, true);
+          }
           if (part?.functionResponse?.response) leaves(part.functionResponse.response, step(step(itemPath, "functionResponse"), "response"), add, true);
         }
       }
     }
   } else if (protocol === "messages" || protocol === "chat") {
-    text(body, "system", step(null, "system"));
+    if (protocol === "messages" && typeof body.system === "string") {
+      if (!isStrictClaudeCodeBillingHeader(body.system)) add(body, "system", body.system, step(null, "system"));
+    } else if (protocol === "messages" && Array.isArray(body.system)) {
+      const sp = step(null, "system");
+      const startIndex = body.system[0]?.type === "text" && isStrictClaudeCodeBillingHeader(body.system[0].text) ? 1 : 0;
+      for (let i = startIndex; i < body.system.length; i++) {
+        const block = body.system[i];
+        if (!block) continue;
+        const blockPath = step(sp, i);
+        if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
+        else if (block.type === "document") {
+          if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
+          if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
+          if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data, step(step(blockPath, "source"), "data"));
+          else if (block.source?.type === "content") text(block.source, "content", step(step(blockPath, "source"), "content"));
+        }
+      }
+    } else {
+      text(body, "system", step(null, "system"));
+    }
     const messages = body.messages;
     if (Array.isArray(messages)) {
       const mp = step(null, "messages");
@@ -243,7 +464,8 @@ function requestTexts(body, protocol) {
         const message = messages[m];
         if (!message || typeof message !== "object") continue;
         const msgPath = step(mp, m);
-        text(message, "content", step(msgPath, "content"));
+        const signedTurn = protocol === "messages" && isSignedAnthropicAssistantTurn(message);
+        text(message, "content", step(msgPath, "content"), signedTurn ? addSigned : add);
         const calls = message.tool_calls;
         if (Array.isArray(calls)) {
           const tcp = step(msgPath, "tool_calls");
@@ -255,7 +477,7 @@ function requestTexts(body, protocol) {
           const mcp = step(msgPath, "content");
           for (let b = 0; b < message.content.length; b++) {
             const block = message.content[b], bp = step(mcp, b);
-            if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"));
+            if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"), signedTurn ? addSigned : add);
             if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content", step(bp, "content"));
           }
         }
@@ -302,7 +524,7 @@ function requestTexts(body, protocol) {
     }
   }
   if (protocol === "search") leaves(body.commands, step(null, "commands"), add);
-  return { items, nested };
+  return { items, signedItems, nested };
 }
 function ruleSpans(text, personal) {
   const spans = [];
@@ -396,6 +618,7 @@ const isoDateSpan = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
 const semverSpan = /^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/i;
 
 function hasSecretKeywordPrefix(text, start) {
+  if (isCursorTokenAt(text, start)) return false;
   return secretKeywordPrefix.test(text.slice(Math.max(0, start - 96), start));
 }
 
@@ -406,6 +629,7 @@ function modelSpanFits(text, start, end, label) {
   if (asciiWordChar.test(value[0]) && start > 0 && asciiIdentChar.test(text[start - 1])) return false;
   if (asciiWordChar.test(value[value.length - 1]) && end < text.length && asciiIdentChar.test(text[end])) return false;
   if (label === "common_secret") {
+    if (isCursorTokenAt(text, start)) return false;
     if (text[end] === "(" && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(value)) return false;
     // Preserve recognized secret context before applying false-positive filters so
     // short labelled PINs/passcodes and extension-shaped passwords stay masked.
@@ -534,7 +758,7 @@ function trimSpanToValue(text, origStart, origEnd, kind) {
   return end > start ? { start, end } : { start: origStart, end: origEnd };
 }
 
-export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false } = {}) {
+export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false, cursorTokenField = false } = {}) {
   const spans = rules(text, personal);
   if (forceSecret && text) spans.push({ start: 0, end: text.length, kind: "secret" });
   if (modelSpans && modelSpans.length) {
@@ -545,6 +769,7 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
         const kind = span.label === "common_secret" ? "secret" : span.label;
         let start = span.start, end = span.end;
         if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
+        if (cursorTokenField && span.label === "common_secret" && start === 0 && end === text.length) continue;
         if (!modelSpanFits(text, start, end, span.label)) continue;
         spans.push({ start, end, kind });
       }
@@ -566,6 +791,7 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
         }
         const kind = span.label === "common_secret" ? "secret" : span.label;
         if (valueOnly) ({ start, end } = trimSpanToValue(text, start, end, kind));
+        if (cursorTokenField && span.label === "common_secret" && start === 0 && end === text.length) continue;
         if (!modelSpanFits(text, start, end, span.label)) continue;
         spans.push({ start, end, kind });
       }
@@ -584,12 +810,54 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
   return merged;
 }
 
+function replaceKnownValuesInSignedText(text, knownEntries) {
+  const placeholderRanges = [];
+  if (text.includes(TOKEN_START)) {
+    let at = 0;
+    while ((at = text.indexOf(TOKEN_START, at)) !== -1) {
+      if (wholeTokenPattern.test(text.slice(at, at + 33))) {
+        placeholderRanges.push([at, at + 33]);
+        at += 33;
+      } else {
+        at += TOKEN_START.length;
+      }
+    }
+  }
+  const insidePlaceholder = (start, end) => placeholderRanges.some(([ps, pe]) => start < pe && end > ps);
+  const matches = [];
+  for (let i = 0; i < knownEntries.length; i++) {
+    const { value, token, wordStart, wordEnd } = knownEntries[i];
+    let from = 0;
+    while ((from = text.indexOf(value, from)) !== -1) {
+      const end = from + value.length;
+      if (!insidePlaceholder(from, end)
+        && !(wordStart && from > 0 && asciiIdentChar.test(text[from - 1]))
+        && !(wordEnd && end < text.length && asciiIdentChar.test(text[end]))) {
+        matches.push({ start: from, end, token });
+      }
+      from += value.length;
+    }
+  }
+  if (!matches.length) return null;
+  matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  let cursor = 0, out = "", count = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    if (match.start < cursor) continue;
+    out += text.slice(cursor, match.start) + match.token;
+    cursor = match.end;
+    count++;
+  }
+  return count ? { text: out + text.slice(cursor), count } : null;
+}
+
 export async function maskPrivacyRequest(body, { protocol, client = "api", personal = false, secret, find, signal, onPlan, onTiming, rules = ruleSpans, seedMappings }) {
   const started=onTiming&&performance.now();
-  const { items, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
+  const { items, signedItems, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
   let copy = body, cloned = null;
-  const bytes=texts.reduce((n,text)=>n+Buffer.byteLength(text),0);
-  if (items.length > 8192 || bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
+  let bytes = texts.reduce((n, text) => n + Buffer.byteLength(text), 0);
+  if (signedItems.length) bytes += signedItems.reduce((n, item) => n + Buffer.byteLength(item.text), 0);
+  if (items.length + signedItems.length > 8192 || bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
   const measure=onTiming&&bytes>=512*1024;
   const scanEnd=measure&&performance.now();
   const found=texts.length?await find(texts,{signal,onPlan}):[];
@@ -614,7 +882,12 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
   };
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const merged = collectPrivacyTextSpans(item.text, found[i], { personal, rules, forceSecret: item.secret });
+    const merged = collectPrivacyTextSpans(item.text, found[i], {
+      personal,
+      rules,
+      forceSecret: item.secret,
+      cursorTokenField: item.cursorTokenField,
+    });
     if (!merged.length) continue;
     let end = 0, output = "";
     for (const span of merged) {
@@ -630,6 +903,34 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
         item.nestedEntry.dirty = true;
       } else {
         copy = cowSetPath(copy, cloned ??= new Set(), item.path, masked);
+      }
+    }
+  }
+  if (signedItems.length && values.size) {
+    const byValue = new Map();
+    for (const [token, value] of values) {
+      if (value && !wholeTokenPattern.test(value) && !byValue.has(value)) byValue.set(value, token);
+    }
+    const knownEntries = [...byValue.entries()]
+      .sort((a, b) => b[0].length - a[0].length)
+      .map(([value, token]) => ({
+        value,
+        token,
+        wordStart: asciiWordChar.test(value[0]),
+        wordEnd: asciiWordChar.test(value[value.length - 1]),
+      }));
+    if (knownEntries.length) {
+      for (let i = 0; i < signedItems.length; i++) {
+        const item = signedItems[i];
+        const replaced = replaceKnownValuesInSignedText(item.text, knownEntries);
+        if (!replaced) continue;
+        total.count += replaced.count;
+        if (item.nestedEntry) {
+          setField(item.parent, item.key, replaced.text);
+          item.nestedEntry.dirty = true;
+        } else {
+          copy = cowSetPath(copy, cloned ??= new Set(), item.path, replaced.text);
+        }
       }
     }
   }

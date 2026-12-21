@@ -10,7 +10,7 @@ import {
 } from "./copilot-responses-policy.mjs";
 import {
   MAX_UPSTREAM_ERROR_BODY_BYTES,
-  readBoundedResponseText,
+  readBoundedErrorBodyText,
 } from "./http-transport.mjs";
 import { httpError } from "./http-errors.mjs";
 import { responseFailureDetails } from "./response-failures.mjs";
@@ -161,7 +161,7 @@ export async function openCopilotResponse(reqContext, upstream = copilotResponse
         return { resp, reqContext, usedRetryPolicies: usedPolicies };
       }
 
-      const errorText = await readBoundedResponseText(resp, {
+      const errorText = await readBoundedErrorBodyText(resp, {
         maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
         label: "Copilot Responses error body",
         signal: options.signal,

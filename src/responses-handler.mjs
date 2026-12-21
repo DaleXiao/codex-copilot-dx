@@ -10,6 +10,7 @@ import {
   MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES,
   MAX_UPSTREAM_ERROR_BODY_BYTES,
   readJsonBody,
+  readBoundedErrorBodyText,
   readBoundedResponseText,
   sendJsonError,
   sendUpstreamError,
@@ -437,7 +438,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
       });
       if (upstream.status === 413 && canRetry413 && !abort.signal.aborted) {
         const rejectedBytes = payload.bodyBytes;
-        const rejectedErrorText = await readBoundedResponseText(upstream, {
+        const rejectedErrorText = await readBoundedErrorBodyText(upstream, {
           maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
           label: "Copilot Chat error body",
           signal: abort.signal,
@@ -554,9 +555,9 @@ async function handleResponsesChatRoute(res, options, ctx) {
   const { upstream } = opened;
   const toolChoice = opened.chatReq.tool_choice;
   releaseChatPayload();
-  const data = opened.errorText ?? await readBoundedResponseText(upstream, upstream.ok
-    ? { maxBytes: MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES, label: "Copilot Chat success body", signal: abort.signal }
-    : { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "Copilot Chat error body", signal: abort.signal });
+  const data = opened.errorText ?? (upstream.ok
+    ? await readBoundedResponseText(upstream, { maxBytes: MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES, label: "Copilot Chat success body", signal: abort.signal })
+    : await readBoundedErrorBodyText(upstream, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "Copilot Chat error body", signal: abort.signal }));
   if (!upstream.ok) {
     markResponseErrorOrigin("upstream_http");
     markAdaptiveHttpTimeout(upstream.status);

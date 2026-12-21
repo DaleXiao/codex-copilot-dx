@@ -50,7 +50,7 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
     try { void cancelSourceResponse(response).catch(() => {}); } catch {}
     throw Object.assign(new Error("The source rejected an internal compression request."), { code: "ccdx_compaction_upstream_error", statusCode: response.status });
   }
-  const incoming = safeResponse(response, signal), parts = new Map();let fragments = [], textBytes = 0, blockBytes = 0, complete = false, messageStopped = false, usage = {}, wireBytes = 0;
+  const incoming = safeResponse(response, signal), parts = new Map();let fragments = [], textBytes = 0, blockBytes = 0, complete = false, messageStopped = false, usage = {}, wireBytes = 0, compactionItem = null;
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   const observeUsage = value => {
     if (!value || protocol === "chat" && isZeroTotalChatUsage(value)) return;
@@ -66,17 +66,29 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
   const append = value => { if (typeof value !== "string") return;textBytes += Buffer.byteLength(value);if (textBytes > MAX_TEXT) throw fail("The compression summary exceeds its text budget.");fragments.push(value); };
   const reset = () => { fragments = [];textBytes = 0; };
   const accept = event => {
+    const isError = Boolean(event?.error || ["error", "response.failed", "response.incomplete"].includes(event?.type));
+    if (protocol === "responses" && complete && !isError) return;
     const observed = event?.response || event;
     observeUsage(protocol === "gemini" ? observed?.usageMetadata : event?.message?.usage || observed?.usage || event?.usage);
-    if (event?.error || ["error", "response.failed", "response.incomplete"].includes(event?.type)) throw fail("The source did not complete the compression response.");
+    if (isError) throw fail("The source did not complete the compression response.");
     if (protocol === "responses") {
       if (event.type === "response.output_text.delta") append(event.delta);
+      if (event.type === "response.output_item.done" && event.item?.type === "compaction"
+        && typeof event.item.encrypted_content === "string" && event.item.encrypted_content.length > 0) {
+        compactionItem = event.item;
+      }
       const final = event.type === "response.completed" ? event.response : event.object === "response" ? event : null;
       if (final) {
         if (final.status !== undefined && final.status !== "completed") throw fail("The source returned an incomplete compression summary.");
         if (final.output?.some(item => /(?:function|custom_tool)_call$/.test(item.type))) throw fail("A compression response attempted a tool call.");
         const output = final.output?.flatMap(item => item.type === "message" ? item.content || [] : []).filter(part => part.type === "output_text").map(part => part.text).join("");
         if (typeof output === "string" && output) { reset();append(output); }
+        const hasFinalOutput = Array.isArray(final.output) && final.output.length > 0;
+        if (hasFinalOutput) {
+          compactionItem = final.output.find(item => item?.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) || null;
+        } else if (fragments.join("").trim()) {
+          compactionItem = null;
+        }
         observeUsage(final.usage);complete = true;
       }
     } else if (protocol === "messages") {
@@ -134,6 +146,6 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
   }
   if (protocol === "messages" && parts.size) { reset();for (const [, part] of [...parts].sort(([a], [b]) => a - b)) for (const fragment of part.fragments) append(fragment); }
   const text = fragments.join("");
-  if (!complete || !text.trim()) throw fail("The source did not return a complete, nonempty compression summary.");
-  return { text, usage };
+  if (!complete || (!text.trim() && !compactionItem)) throw fail("The source did not return a complete, nonempty compression summary.");
+  return { text, ...(compactionItem ? { compactionItem } : {}), usage };
 }

@@ -173,17 +173,20 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           ? normalizeCallLessToolOutputs(body) : null;
         const schemaCandidate = api === "messages" && !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasRootToolSchema(body);
+        const adaptiveThinkingCandidate = api === "messages" && !options.countTokens && [400, 422].includes(result.status)
+          && !options.compatibilityRetried && body?.thinking?.type === "disabled";
         const budgetCandidate = api === "gemini" && !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasGeminiThinkingBudget(body);
         const typeListCandidate = !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasToolSchemaTypeArray(body);
-        const hasRetryCandidate = Boolean(adapted || schemaCandidate || budgetCandidate || typeListCandidate);
+        const hasRetryCandidate = Boolean(adapted || schemaCandidate || adaptiveThinkingCandidate || budgetCandidate || typeListCandidate);
         if (!hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
         const context = currentRequestContext();
         const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, requestModel, api, result.status, context?.requestId);
         let reason, sourceLimit;
         try {
           reason = await readSafeUpstreamReason(result, { signal: options.signal, missingCallId: Boolean(adapted), rootToolSchema: schemaCandidate,
+            adaptiveThinking: adaptiveThinkingCandidate,
             geminiThinkingBudget: budgetCandidate, geminiTypeList: typeListCandidate,
             onSourceLimit: value => { sourceLimit = sourceLimitFeedback(result.status, result.headers, value, now());sourceResponseFeedback(result, value); },
             ...(finishCapture ? { diagnosticRedact: text => text.replaceAll(key, "[redacted]") } : {}) });
@@ -199,6 +202,9 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           if (compatibility) {
             retryRequest = { body: compatibility.body, marker: MESSAGES_TOOL_GUARD, value: compatibility.guard };
           }
+        } else if (adaptiveThinkingCandidate && reason?.code === "ccdx_thinking_disabled_unsupported") {
+          const { thinking: _omitted, ...withoutThinking } = body;
+          retryRequest = { body: withoutThinking };
         } else if (budgetCandidate && reason?.code === "ccdx_gemini_thinking_budget_unsupported") {
           rememberBounded(budgetRefusedModels, requestModel);
           const efforts = catalog.find(model => model.id === requestModel)?.protocol_capabilities?.gemini?.values?.reasoning_efforts;
@@ -228,14 +234,16 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           }
           if (/^\d{1,8}$/.test(retry || "")) safeHeaders["Retry-After"] = retry;
           else if (retry && Number.isFinite(Date.parse(retry))) safeHeaders["Retry-After"] = new Date(retry).toUTCString();
-          if (result.headers.get("x-should-retry")?.trim().toLowerCase() === "false" || reason?.code === "content_policy_violation") {
+          if (result.headers.get("x-should-retry")?.trim().toLowerCase() === "false"
+            || reason?.code === "content_policy_violation"
+            || reason?.code === "thinking_binding_mismatch") {
             safeHeaders["X-Should-Retry"] = "false";
           }
           const requestId=currentRequestContext()?.requestId;
           const contextOverflow = api === "messages" && ["context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
           const message=(contextOverflow ? "prompt is too long. " : "")+(reason?.message||"The source rejected the request (HTTP "+result.status+"); no recognised technical reason was returned.")+" Source: "+redactDiagnosticText(config.name||config.id)+". Model: "+redactDiagnosticText(requestModel||"unknown")+". API: "+api+"."+(requestId?" Request: "+requestId+".":"");
           const errorType = messagesRateLimit ? "rate_limit_error"
-            : api === "messages" && (["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code)
+            : api === "messages" && (["input_length_invalid", "context_length_exceeded", "context_window_exceeded", "thinking_binding_mismatch"].includes(reason?.code)
               || (reason?.code === "content_policy_violation" && [400, 422].includes(result.status))) ? "invalid_request_error" : "api_error";
           const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,
             ...(reason ? { upstream_code: reason.code, ...(reason.parameter ? { param: reason.parameter } : {}), ...(reason.maximum ? { maximum: reason.maximum } : {}) } : {}) } }), { status: result.status, headers: safeHeaders });

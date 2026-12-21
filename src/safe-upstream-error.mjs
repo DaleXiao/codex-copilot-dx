@@ -22,6 +22,7 @@ const reasons = new Map([
   ["output_limit_invalid", { statuses: [400, 422], message: "The source rejected the output token limit." }],
   ["tool_limit_exceeded", { statuses: [400, 422], message: "The source rejected the number of tool definitions." }],
   ["reasoning_parameter_unsupported", { statuses: [400, 422], message: "The source does not support the requested reasoning parameter." }],
+  ["thinking_binding_mismatch", { statuses: [400, 422], message: "The source rejected thinking blocks bound to a different conversation." }],
   ["authentication_error", { statuses: [401], message: "The source rejected authentication." }],
   ["permission_denied", { statuses: [403], message: "The source denied access to this model or operation." }],
 ]);
@@ -38,13 +39,45 @@ function safeUpstreamParameter(value){
   return typeof value==="string"&&value.length<=160&&/^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|response_format|text|stream|stream_options|stop|stop_sequences)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(value)&&redactDiagnosticText(value)===value?value:undefined;
 }
 
+function extractUpstreamErrorMessage(text) {
+  if (typeof text !== "string" || !text) return "";
+  let message = text;
+  try {
+    const parsed = JSON.parse(text);
+    const err = parsed?.error ?? parsed;
+    if (typeof err === "string") message = err;
+    else if (typeof err?.message === "string") message = err.message;
+  } catch {}
+  return typeof message === "string" ? message : "";
+}
+
+export function isAnthropicThinkingBindingMismatchError(status, text) {
+  if (![400, 422].includes(status)) return false;
+  const message = extractUpstreamErrorMessage(text);
+  if (!message || message.length > 65536) return false;
+  return /bound to a different conversation/i.test(message)
+    || /invalid\s+[`'" ]?signature[`'" ]?\s+in\s+[`'" ]?thinking[`'" ]?\s+block/i.test(message);
+}
+
+export function isAnthropicAdaptiveThinkingRequiredError(status, text) {
+  if (![400, 422].includes(status) || isAnthropicThinkingBindingMismatchError(status, text)) return false;
+  const message = extractUpstreamErrorMessage(text);
+  if (!message || message.length > 65536 || /\btool_choice\b/i.test(message)) return false;
+  const lower = message.toLowerCase();
+  const requiresAdaptive = lower.includes("requires adaptive thinking");
+  return (requiresAdaptive && lower.includes("omit thinking or use"))
+    || (lower.includes("thinking") && lower.includes("disabled")
+      && (lower.includes("not allowed") || requiresAdaptive));
+}
+
 export function classifyUpstreamError(value,status){
   const error=value?.error??value,text=typeof error==="string"?error:typeof error?.message==="string"?error.message:"";
   if(text.length>65536)return null;
   const param=safeUpstreamParameter(error?.param||error?.parameter);
   const range = /^Range of input length should be\s*\[\s*1\s*,\s*(\d{1,9})\s*\]\.?\s*$/i.exec(text.trim());
   let code;
-  if([400,404,405,501].includes(status)&&(["unsupported_compaction","compaction_not_supported"].includes(error?.code)
+  if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
+  else if([400,404,405,501].includes(status)&&(["unsupported_compaction","compaction_not_supported"].includes(error?.code)
     || /^(?:unsupported|unknown|unrecognized) (?:input item(?: type)?|parameter|type)\s*[:=]?\s*["']?compaction_trigger["']?\.?$/i.test(text.trim())
     || param?.endsWith(".type")&&/compaction_trigger/i.test(text)&&/unsupported|not supported|supported values|unknown type/i.test(text)
     || /invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)))code="compaction_unavailable";
@@ -86,7 +119,7 @@ function readChunk(reader, signal) {
 
 // Failure responses only. A stalled body or a stalled cancellation cannot delay
 // the caller beyond the budget. The original request's cancellation wins.
-export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, geminiThinkingBudget = false, geminiTypeList = false, diagnosticRedact, onSourceLimit } = {}) {
+export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, geminiThinkingBudget = false, geminiTypeList = false, adaptiveThinking = false, diagnosticRedact, onSourceLimit } = {}) {
   if (signal?.aborted) {
     void cancelSourceResponse(response).catch(() => {});
     signal.throwIfAborted();
@@ -118,15 +151,19 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
     const text = Buffer.concat(chunks, bytes).toString("utf8");
     let value;try { value = JSON.parse(text); } catch { value=text; }
     if (response.status === 429) try { onSourceLimit?.(value); } catch { /* Optional classification never alters the public error. */ }
-    const reason = missingCallId && isMissingCallIdError(response.status, text)
-      ? { code: "ccdx_missing_call_id", message: "The source requires a tool call ID." }
-      : rootToolSchema && isRootToolSchemaError(response.status, text)
-        ? { code: "ccdx_tool_schema_root_unsupported", message: "The source rejected a tool's root schema." }
-        : geminiThinkingBudget && isGeminiThinkingBudgetError(response.status, text)
-          ? { code: "ccdx_gemini_thinking_budget_unsupported", message: "The source requires thinkingLevel instead of thinkingBudget." }
-          : geminiTypeList && isGeminiTypeListError(response.status, text)
-            ? { code: "ccdx_gemini_type_list_unsupported", message: "The source requires a single type per tool schema node." }
-            : classifyUpstreamError(value,response.status);
+    const reason = isAnthropicThinkingBindingMismatchError(response.status, text)
+      ? safeUpstreamReason("thinking_binding_mismatch", response.status)
+      : missingCallId && isMissingCallIdError(response.status, text)
+        ? { code: "ccdx_missing_call_id", message: "The source requires a tool call ID." }
+        : rootToolSchema && isRootToolSchemaError(response.status, text)
+          ? { code: "ccdx_tool_schema_root_unsupported", message: "The source rejected a tool's root schema." }
+          : adaptiveThinking && isAnthropicAdaptiveThinkingRequiredError(response.status, text)
+            ? { code: "ccdx_thinking_disabled_unsupported", message: "The source requires adaptive thinking rather than disabled thinking." }
+            : geminiThinkingBudget && isGeminiThinkingBudgetError(response.status, text)
+              ? { code: "ccdx_gemini_thinking_budget_unsupported", message: "The source requires thinkingLevel instead of thinkingBudget." }
+              : geminiTypeList && isGeminiTypeListError(response.status, text)
+                ? { code: "ccdx_gemini_type_list_unsupported", message: "The source requires a single type per tool schema node." }
+                : classifyUpstreamError(value,response.status);
     if (!diagnosticRedact) return reason;
     const error = value?.error ?? value, message = typeof error === "string" ? error : error?.message;
     if (typeof message !== "string") return reason;

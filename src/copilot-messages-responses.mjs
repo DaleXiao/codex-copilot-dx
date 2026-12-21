@@ -165,10 +165,18 @@ function responsesBody(body, reasoningEfforts) {
   if (choice && !(choice.type === "tool" ? tools?.some(tool => tool.name === choice.name) : Object.hasOwn(toolChoices, choice.type))) {
     throw unsupportedRequest("ccdx_copilot_messages_tool_choice_unsupported", "Unsupported tool_choice for this Copilot Responses route.", "tool_choice");
   }
-  return { model: body.model, input: responsesInput(body.messages, body.model), store: false, stream: body.stream === true,
+  const systemText = system.length ? system.map(part => part.text).join("\n\n") : "";
+  const promoteDeveloperInstructions = Boolean(systemText)
+    && typeof body.model === "string"
+    && /^gpt-6\.(?:2-(?:sol|astra)|3-astra)(?:$|-)/i.test(body.model);
+  const input = responsesInput(body.messages, body.model);
+  if (promoteDeveloperInstructions) {
+    input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: systemText }] });
+  }
+  return { model: body.model, input, store: false, stream: body.stream === true,
     include: ["reasoning.encrypted_content"],
     ...(effort === undefined ? {} : { reasoning: { effort } }),
-    ...(system.length ? { instructions: system.map(part => part.text).join("\n\n") } : {}),
+    ...(systemText && !promoteDeveloperInstructions ? { instructions: systemText } : {}),
     ...(body.max_tokens === undefined ? {} : { max_output_tokens: body.max_tokens }),
     ...(body.temperature === undefined ? {} : { temperature: body.temperature }),
     ...(body.top_p === undefined ? {} : { top_p: body.top_p }),

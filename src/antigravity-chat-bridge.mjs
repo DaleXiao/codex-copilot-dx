@@ -7,6 +7,7 @@ import { sourceResponseAccepted, sourceResponseFailed } from "./source-response.
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
 import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
+import { isGemini4OrLaterModelId } from "./models.mjs";
 
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const names = /^[A-Za-z0-9_-]{1,64}$/;
@@ -310,14 +311,13 @@ export function validateAntigravityChatHistory(request, { verifyTools, allowsUna
 
 const DEFAULT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS = 2048;
-const GEMINI4_MODEL = /^gemini-4(?:-|$)/i;
 
 // Gemini 4 models default to high thinking that counts against max_completion_tokens;
 // when a small output budget is requested without an explicit thinking level (or on a
 // background fallback turn), use "low" effort if supported so thinking does not consume
 // the entire output allowance and return an empty finish_reason="length" reply.
 export function gemini4SmallOutputEffort(model, maxTokens, { effort, explicitThinking = false, background = false, reasoningEfforts = DEFAULT_REASONING_EFFORTS } = {}) {
-  if (typeof model !== "string" || !GEMINI4_MODEL.test(model)) return effort;
+  if (typeof model !== "string" || !isGemini4OrLaterModelId(model)) return effort;
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > GEMINI4_SMALL_OUTPUT_BUDGET_TOKENS) return effort;
   if (explicitThinking || !Array.isArray(reasoningEfforts) || !reasoningEfforts.includes("low")) return effort;
   if (!effort || background) return "low";

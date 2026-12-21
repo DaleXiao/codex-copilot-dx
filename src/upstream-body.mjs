@@ -174,7 +174,6 @@ export async function readBoundedResponseBuffer(response, {
       }
       reject(timedOutError);
     }, boundedTimeoutMs);
-    timer.unref?.();
   });
   try {
     return await Promise.race([readPromise, timeoutPromise]);

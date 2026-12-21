@@ -13,7 +13,10 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     });
   });
   const baselineStyles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
-  const styles = [...baselineStyles, "loader", "robot", "pit-stop"];
+  const styles = [...baselineStyles, "loader", "robot", "pit-stop", "siege-tank"];
+  const tankScriptRequested = () => performance.getEntriesByType("resource")
+    .some(entry => new URL(entry.name).pathname === "/tool-activity-siege-tank.js");
+  assert.equal(await page.evaluate(tankScriptRequested), false, "The tank renderer is lazy-loaded");
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
   assert.equal(await page.locator("#tool-style").inputValue(), "production");
   assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
@@ -163,6 +166,46 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.waitForFunction(() => !window.__activityVideo.paused, undefined, { polling: 50 });
   }
+  await page.selectOption("#tool-style", "siege-tank");
+  await page.waitForFunction(() => typeof globalThis.ccdxToolSiegeTank === "function");
+  assert.equal(await page.evaluate(tankScriptRequested), true);
+  assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
+  const tankFrames = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 360;canvas.height = 174;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const draw = globalThis.ccdxToolSiegeTank(context);
+    const sample = (time, surface, reducedMotion = false) => {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      draw("siege-tank", { time, width:canvas.width, height:canvas.height, dpr:1, surface, reducedMotion });
+      return context.getImageData(0, 0, canvas.width, canvas.height).data;
+    };
+    const moving = sample(.4, "#111a13");
+    const deployed = sample(2.7, "#111a13");
+    const fired = sample(3.1, "#111a13");
+    const light = sample(2.7, "#ffffff");
+    const still = sample(3.1, "#111a13", true);
+    const count = (pixels, test) => {
+      let total = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i+3] > 240 && test(pixels[i], pixels[i+1], pixels[i+2])) total++;
+      }
+      return total;
+    };
+    const blue = (r,g,b) => b > 155 && b > r + 75 && b > g + 35;
+    const gold = (r,g,b) => r > 216 && g > 120 && g < 212 && b < 90;
+    const changed = (a,b) => a.some((value, index) => value !== b[index]);
+    return {
+      vividArmor: count(deployed, blue) > 400 && count(light, blue) > 400,
+      deployedBraces: count(deployed, gold) > count(moving, gold) + 60,
+      firingFrame: changed(deployed, fired),
+      reducedMotion: !changed(still, sample(.4, "#111a13", true)),
+      themedPlatform: changed(deployed, light),
+    };
+  });
+  assert.deepEqual(tankFrames, {
+    vividArmor: true, deployedBraces: true, firingFrame: true, reducedMotion: true, themedPlatform: true,
+  });
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
   await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);

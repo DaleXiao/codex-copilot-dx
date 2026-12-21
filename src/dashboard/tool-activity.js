@@ -50,7 +50,7 @@
   };
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
-  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot", "pit-stop"];
+  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank"];
   const videoStyles = ["robot", "pit-stop"];
   const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
   const randomIntervalMs = 1800;
@@ -63,7 +63,7 @@
   const renderers = new Map();
   let order = [], styleIndex = 0;
   const currentStyle = () => state.style === "random" ? order[styleIndex] : state.style;
-  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", "pit-stop": "ccdxToolPitStop", machines: "ccdxToolMachines" };
+  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", "pit-stop": "ccdxToolPitStop", "siege-tank": "ccdxToolSiegeTank", machines: "ccdxToolMachines" };
   const rendererName = () => { const style = currentStyle();return Object.hasOwn(rendererFactories, style) ? style : "machines"; };
   try { const saved = localStorage.getItem(storageKey);if (choices.has(saved)) state.style = saved; } catch {}
   function shuffleStyles() {
@@ -106,7 +106,7 @@
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w;canvas.height = h; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);ctx.clearRect(0, 0, w, h);
     if (animating() && !motion.matches) drawnTime = (now - start) / 1000;
-    drawMachine(currentStyle(), { time: motion.matches ? 0 : drawnTime ?? 0, width, height, dpr, ink: color, surface });
+    drawMachine(currentStyle(), { time: motion.matches ? 0 : drawnTime ?? 0, width, height, dpr, ink: color, surface, reducedMotion: motion.matches });
   }
 
   function animate(now) {
@@ -115,7 +115,8 @@
       if (videoStyles.includes(rendererName())) refreshAnimation();
       return;
     }
-    if (state.style === "random" && styleIndex < order.length - 1 && now - start >= randomIntervalMs) {
+    const interval = currentStyle() === "siege-tank" ? 5400 : randomIntervalMs;
+    if (state.style === "random" && styleIndex < order.length - 1 && now - start >= interval) {
       styleIndex++;start = now;drawnTime = null;
       projectStyle();loadMachine();refreshAnimation();
       return;

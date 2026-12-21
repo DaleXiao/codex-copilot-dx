@@ -273,6 +273,57 @@ function invoke(handler,value,{url="/antigravity/v1internal:streamGenerateConten
   const done=handler(req,res,gateway).then(()=>({status:res.statusCode,text:Buffer.concat(chunks).toString(),res}));return {done,req,res};
 }
 
+test("a Copilot fork starts its own journal and projects inherited tools to text only", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-fork-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "fork-owner";
+  const parent = store.conversation(owner, alias, ["cascade:parent"]);
+  store.change(parent.scope, owner, db => {
+    db.put("attempt", "parent-attempt", "complete", { checkpoint: 1 });
+    db.bindAliases(parent.aliases);
+  });
+  const sent = [];
+  const { handler } = fixture({ continuationStore: store, continuationOwner: () => owner,
+    sourceProfile: () => "profile", guardSource: () => "profile",
+    resolveCopilotConversationModel: () => sent.length ? alias : null,
+    client: { async chatCompletions(value, options) {
+      await options.onUpstreamStart();sent.push(value);return sse("continue");
+    } },
+  });
+  const run = (child, source, additional = []) => invoke(handler, {
+    model: alias, requestType: "agent", request: {
+      labels: { root_cascade_id: child, fork_source_cascade_id: source, fork_boundary_step_index: "20" },
+      tools: [{ functionDeclarations: [{ name: "read_file" }] }],
+      contents: [
+        { role: "user", parts: [{ text: "Find the source file" }] },
+        { role: "model", parts: [{ functionCall: { id: "parent-call", name: "read_file", args: {} } }] },
+        { role: "user", parts: [{ functionResponse: { id: "parent-call", name: "read_file", response: { value: "parent-only" } } }] },
+        { role: "user", parts: [{ text: "<USER_REQUEST>Continue</USER_REQUEST><ADDITIONAL_METADATA>Fork turn</ADDITIONAL_METADATA>" }] },
+        ...additional,
+      ],
+    },
+  }).done;
+  assert.equal((await run("foreign-child", "unknown-parent")).status, 400);
+  assert.equal(sent.length, 0);
+  const result = await run("child", "parent");
+  assert.equal(result.status, 200, result.text);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].messages.some(message => message.content === "Find the source file"));
+  assert.ok(sent[0].messages.every(message => message.role !== "tool" && !message.tool_calls));
+  assert.ok(!sent[0].tools?.length || sent[0].tool_choice === "none");
+  const child = store.conversation(owner, alias, ["cascade:child"], undefined, { channel: "github-copilot" });
+  assert.notEqual(child.scope, parent.scope);
+  assert.equal(store.view(parent.scope, owner, db => db.list("attempt").length), 1);
+  const next = await run("child", "parent", [
+    { role: "model", parts: [{ text: "continue" }] },
+    { role: "user", parts: [{ text: "Now inspect the current workspace" }] },
+  ]);
+  assert.equal(next.status, 200, next.text);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].tools?.length);
+});
+
 test("a completed privacy 503 keeps warm work while a disconnect during delivery cancels it", async () => {
   for (const disconnect of [false, true]) {
     let cancelled = false, result;

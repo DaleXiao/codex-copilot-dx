@@ -244,6 +244,91 @@ test("an interrupted turn resumes only from a new supported message and an exact
   assert.deepEqual(engine.recoveryRows(owner), []);
 });
 
+test("an undelivered reply resumes after reopening with regrouped settled receipts", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const prepare = (engine, contents) => engine.prepare(scope, owner, { contents }, [], true, undefined, { codeAssist: true });
+  const send = (attempt, requestId) => attempt.begin(antigravityToChat(attempt.restoreSettledHistory(attempt.request), {
+    model: "fixture-chat", verifyTools: parts => attempt.verifyTools(parts),
+  }).chat, undefined, { requestId });
+  const engine = createAntigravityContinuation(open());
+  const initial = user("find two files");
+  const first = prepare(engine, [initial]);
+  const calls = ["a", "b"].map(id => ({ id: "file-" + id, name: "read_file", args: { path: id } }));
+  const replies = calls.map(call => ({ id: call.id, name: call.name, response: { contents: call.args.path } }));
+  const message = (role, key, values) => ({ role, parts: values.map(value => ({ [key]: value })) });
+  send(first, "first");first.finish(calls);
+  const lost = prepare(engine, [initial, message("model", "functionCall", calls), message("user", "functionResponse", replies)]);
+  send(lost, "original");lost.deliveryLost();lost.end();
+  const reopened = createAntigravityContinuation(open());
+  reopened.arm(owner, lost.id);
+  const fresh = user("<USER_REQUEST>Continue</USER_REQUEST><ADDITIONAL_METADATA>New turn</ADDITIONAL_METADATA>");
+  const split = [initial, ...calls.flatMap((call, i) => [message("model", "functionCall", [call]),
+    message("user", "functionResponse", [replies[i]])]), fresh];
+  const edited = structuredClone(split);
+  edited[2].parts[0].functionResponse.response.contents = "changed";
+  assert.throws(() => prepare(reopened, edited), { code: "ccdx_antigravity_continuation_history_unverified" });
+  const withoutIds = values => values.map(({ id, ...value }) => value);
+  const idless = [initial, message("model", "functionCall", withoutIds(calls)),
+    message("user", "functionResponse", withoutIds(replies)), fresh];
+  assert.equal(prepare(reopened, idless).recovering.id, lost.id);
+  const resumed = prepare(reopened, split);
+  assert.equal(resumed.recovering.id, lost.id);
+  assert.equal(resumed.request.contents.at(-1), fresh);
+  send(resumed, "resumed");resumed.finish([]);
+  assert.throws(() => prepare(reopened, split), { code: "ccdx_antigravity_continuation_already_sent" });
+});
+
+test("explicit recovery uses the confirmed checkpoint before changed settled tool results", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope";
+  const store = open(), engine = createAntigravityContinuation(store);
+  const prepare = contents => engine.prepare(scope, owner, { contents, tools: [{ functionDeclarations: [{ name: "read_file" }] }] },
+    [], true, undefined, { codeAssist: true });
+  const convert = attempt => antigravityToChat(attempt.restoreSettledHistory(attempt.request), {
+    model: "fixture-chat", verifyTools: parts => attempt.verifyTools(parts),
+  }).chat;
+  const prefix = [user("confirmed context"), modelText("previous reply"), user("read files")];
+  const calls = ["a", "b"].map(id => ({ id: "file-" + id, name: "read_file", args: { path: id } }));
+  const toolTurn = { role: "model", parts: calls.map(functionCall => ({ functionCall })) };
+  const results = { role: "user", parts: calls.map(call => ({ functionResponse: {
+    id: call.id, name: call.name, response: { content: call.args.path },
+  } })) };
+  const first = prepare(prefix);
+  first.begin(convert(first));first.finish(calls);
+  const lost = prepare([...prefix, toolTurn, results]);
+  lost.begin(convert(lost), undefined, { requestId: "lost-request" });lost.deliveryLost();lost.end();
+  const committedReceipts = store.view(scope, owner, db => db.list("submitted"));
+  assert.equal(committedReceipts.length, 2);
+
+  const changedResults = structuredClone(results);
+  changedResults.parts[0].functionResponse.response.content = "changed on reopen";
+  const authored = text => user(`<USER_REQUEST>${text}</USER_REQUEST><ADDITIONAL_METADATA>App turn</ADDITIONAL_METADATA>`);
+  const fresh = authored("Continue from what is confirmed");
+  const reopened = [...prefix, toolTurn, changedResults, authored("Earlier retry"), fresh];
+  const unverified = { code: "ccdx_antigravity_continuation_history_unverified" };
+  assert.throws(() => prepare(reopened), unverified);
+  engine.arm(owner, lost.id);
+  const changedCall = structuredClone(reopened);
+  changedCall[3].parts[0].functionCall.args.path = "changed";
+  assert.throws(() => prepare(changedCall), unverified);
+
+  const resumed = prepare(reopened);
+  assert.deepEqual(resumed.request.contents, [...prefix, fresh]);
+  assert.equal(resumed.request.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.equal(resumed.recovering.toolMayHaveRun, true);
+  const chat = convert(resumed);
+  assert.ok(chat.messages.every(message => message.role !== "tool" && !message.tool_calls));
+  const [receipt] = committedReceipts;
+  store.change(scope, owner, db => db.put("submitted", receipt.id, "abandoned", receipt.value));
+  assert.throws(() => resumed.begin(chat), /conversation changed/);
+  store.change(scope, owner, db => db.put("submitted", receipt.id, receipt.state, receipt.value));
+  resumed.begin(chat);resumed.finish([]);
+  assert.deepEqual(store.view(scope, owner, db => db.list("submitted")), committedReceipts);
+  assert.throws(() => prepare(reopened), { code: "ccdx_antigravity_continuation_already_sent" });
+  const next = prepare([...reopened, modelText("recovered"), authored("Check current state")]);
+  assert.deepEqual(next.request.contents.slice(0, prefix.length + 1), [...prefix, fresh]);
+  assert.ok(next.request.tools.length);
+});
+
 test("1.5.7 submitted and interrupted attempts retain authority after signature repartition", t => {
   const { open } = fixture(t), owner = "fixture-owner", scope = "fixture-scope";
   const storage = open(), engine = createAntigravityContinuation(storage);

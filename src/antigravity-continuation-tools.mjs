@@ -22,6 +22,30 @@ import {
   isAntigravityUserInput,
 } from "./antigravity-continuation-digest.mjs";
 
+export function restoreVerifiedSettledToolHistory(request, { store, scope, owner, waiting, index, readToolProof }, boundaries) {
+  let proof;
+  const pending = new Set(waiting?.value.ids || []);
+  return restoreSettledToolGroups(request, id => {
+    if (pending.has(id)) return 0;
+    proof = store.view(scope, owner, db => {
+      const ref = db.get("issued", index("issued-call", id))?.value.ref;
+      return ref && readToolProof(db, ref);
+    });
+    return proof?.issued.length || 0;
+  }, pairs => {
+    if (pairs.some(pair => pending.has(pair.call.id))
+      || !matchDurableToolTurn(proof, pairs.map(pair => pair.call))) return false;
+    const ids = pairs.map(pair => index("submitted-call", pair.call.id));
+    return store.view(scope, owner, db => {
+      const receipts = db.getMany("submitted", ids);
+      return pairs.every(({ result }, n) => {
+        const receipt = receipts.get(ids[n]);
+        return receipt?.state === "sent" && receipt.value.digest === index("tool-result", canonical(result.response));
+      });
+    });
+  }, boundaries);
+}
+
 export function createToolProofSession({
   store,
   scope,
@@ -284,27 +308,7 @@ export function createToolProofSession({
   }
 
   function restoreSettledHistory(request) {
-    let proof;
-    const pending = new Set(waiting?.value.ids || []);
-    return restoreSettledToolGroups(request, id => {
-      if (pending.has(id)) return 0;
-      proof = store.view(scope, owner, db => {
-        const ref = db.get("issued", index("issued-call", id))?.value.ref;
-        return ref && readToolProof(db, ref);
-      });
-      return proof?.issued.length || 0;
-    }, pairs => {
-      if (pairs.some(pair => pending.has(pair.call.id))
-        || !matchDurableToolTurn(proof, pairs.map(pair => pair.call))) return false;
-      const ids = pairs.map(pair => index("submitted-call", pair.call.id));
-      return store.view(scope, owner, db => {
-        const receipts = db.getMany("submitted", ids);
-        return pairs.every(({ result }, n) => {
-          const receipt = receipts.get(ids[n]);
-          return receipt?.state === "sent" && receipt.value.digest === index("tool-result", canonical(result.response));
-        });
-      });
-    });
+    return restoreVerifiedSettledToolHistory(request, { store, scope, owner, waiting, index, readToolProof });
   }
 
   function attachReasoning(chat) {

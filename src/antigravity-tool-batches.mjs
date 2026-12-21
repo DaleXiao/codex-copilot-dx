@@ -67,6 +67,14 @@ export function antigravityCascadeId(labels) {
   return [labels?.cascade_id, labels?.root_cascade_id].find(validConversationId);
 }
 
+export function antigravityForkSourceId(labels) {
+  const source = labels?.fork_source_cascade_id, child = antigravityCascadeId(labels);
+  const boundary = labels?.fork_boundary_step_index;
+  if (!child || !validConversationId(source) || source === child
+    || !/^(?:0|[1-9]\d{0,8})$/.test(String(boundary))) return null;
+  return source;
+}
+
 export function gatewayConversationIds(request) {
   const labels = request?.labels;
   const cascade = antigravityCascadeId(labels);

@@ -48,7 +48,7 @@ import {
   verifiedReceiptTail,
 } from "./antigravity-continuation-digest.mjs";
 import { createNativeContinuationPreparer } from "./antigravity-continuation-native.mjs";
-import { createInspectOnlyContinuation, createToolProofSession } from "./antigravity-continuation-tools.mjs";
+import { createInspectOnlyContinuation, createToolProofSession, restoreVerifiedSettledToolHistory } from "./antigravity-continuation-tools.mjs";
 
 export {
   isAntigravitySourceRejection,
@@ -321,6 +321,65 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         : readToolProof(db, toolKey(waiting.value.ids)));
       boundary = compactedBoundary(contents, through, waiting.value, proof, tape);
     }
+    if (boundary === undefined && newUserInput && codeAssist && !legacy && noToolIssued && waiting.value.replyNotDelivered
+      && (manualRecovery || canRecover)) {
+      // Reopening can turn a settled parallel batch into alternating single pairs.
+      // Require the original checkpoint after regrouping or restoring verified receipts.
+      const indices = [0];
+      const grouped = restoreVerifiedSettledToolHistory({ contents }, { store, scope, owner, waiting, index, readToolProof }, indices).contents;
+      const groupedTape = grouped === contents ? tape : createHistoryDigestTape(grouped);
+      if (grouped !== contents) {
+        const tail = compactedBoundary(grouped, grouped.length - 1, waiting.value, null, groupedTape);
+        boundary = indices[tail];
+      }
+      const end = waiting.value.checkpoint;
+      const position = grouped === contents ? end : indices[end];
+      if (boundary === undefined && position !== undefined && end < grouped.length) {
+        let fingerprint = groupedTape.digestAt(end);
+        if (fingerprint !== waiting.value.fingerprint && grouped.slice(0, end).some(item => Array.isArray(item?.parts) && item.parts.some(part =>
+          part?.functionCall && !part.functionCall.id || part?.functionResponse && !part.functionResponse.id))) {
+          const proof = createToolProofSession({ store, scope, owner, contents: grouped, tape: groupedTape, waiting,
+            ticket, index, toolKey, readToolProof });
+          for (const item of grouped.slice(0, end)) if (item?.role === "model" && Array.isArray(item.parts)) proof.verifyTools(item.parts);
+          fingerprint = store.view(scope, owner, db => proof.restoredPrefix(db, end));
+        }
+        if (fingerprint === waiting.value.fingerprint) boundary = position;
+      }
+    }
+
+    let confirmedToolPrefix;
+    if (boundary === undefined && newUserInput && codeAssist && !legacy && noToolIssued && manualRecovery
+      && waiting.value.replyNotDelivered && !batch && recoveryInput?.position >= waiting.value.checkpoint) {
+      const start = waiting.value.checkpoint - 2;
+      const [issued, returned] = contents.slice(start, start + 2);
+      const calls = issued?.role === "model" && Array.isArray(issued.parts) && issued.parts.map(part => part?.functionCall);
+      const results = returned?.role === "user" && Array.isArray(returned.parts) && returned.parts.map(part => part?.functionResponse);
+      if (start > 0 && calls?.length && results?.length === calls.length
+        && calls.every(call => typeof call?.id === "string" && call.id)
+        && results.every(result => typeof result?.id === "string" && result.id)) {
+        const fingerprint = tape.digestAt(start);
+        const previousId = ticket(scope, "canonical\0" + fingerprint);
+        const returnedById = new Map(results.map(result => [result.id, result.name]));
+        if (returnedById.size === calls.length && calls.every(call => returnedById.get(call.id) === call.name)) {
+          const matches = db => {
+            const previous = db.get("attempt", previousId);
+            if (previous?.state !== "complete" || previous.value.canonical !== true || previous.value.checkpoint !== start
+              || previous.value.fingerprint !== fingerprint || !previous.value.ids?.length) return false;
+            const proof = readToolProof(db, toolKey(previous.value.ids));
+            if (!matchDurableToolTurn(proof, calls)) return false;
+            const ids = proof.issued.map(call => index("submitted-call", call.id));
+            const receipts = db.getMany("submitted", ids);
+            return ids.every(id => receipts.get(id)?.state === "sent");
+          };
+          // Explicit recovery can leave the last settled tool group out. Never
+          // adopt a changed result or resume tool execution from that group.
+          if (store.view(scope, owner, matches)) {
+            boundary = start;
+            confirmedToolPrefix = matches;
+          }
+        }
+      }
+    }
 
     const userInterrupted = boundary !== undefined && through >= boundary && newUserInput;
     const inputStart = userInterrupted ? recoveryInputStart(contents, boundary, through) : through;
@@ -390,7 +449,8 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         const normalTools = (waiting.value.generationFailed || legacyTextOnly || noToolIssued) && savedBoundary !== undefined
           && !waiting.value.ids?.length && !keep && !batch
           && (newRecoveryInput || noToolIssued && framedNewTurn || allowUnframedRecoveryTools && !previousRecoveryInput);
-        recovering = { id: waiting.id, cut, keep, normalTools, toolMayHaveRun: Boolean(waiting.value.ids?.length) };
+        recovering = { id: waiting.id, cut, keep, normalTools,
+          toolMayHaveRun: Boolean(confirmedToolPrefix || waiting.value.ids?.length), confirmedToolPrefix };
         value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
       }
     } else {
@@ -634,6 +694,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
             throw withPriorRequest(latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged(), latest || waiting);
           }
+          if (recovering?.confirmedToolPrefix && !recovering.confirmedToolPrefix(db)) throw turnChanged();
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
           const staged = latest?.state === "tool_wait" && db.get("checkpoint", latest.id)?.value;
           const pendingResults = new Map((staged?.messages || []).filter(message => message.role === "tool")

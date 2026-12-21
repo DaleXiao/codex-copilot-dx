@@ -191,7 +191,7 @@ export function restoreSubmittedToolIds(item, following, { calls, recovered }, r
 
 // This changes only the wire history. The caller must attest the full original
 // batch and every result, so pending calls never become historical evidence.
-export function restoreSettledToolGroups(request, findSize, verifies) {
+export function restoreSettledToolGroups(request, findSize, verifies, boundaries) {
   const { contents } = request;
   if (!Array.isArray(contents) || contents.length < 5) return request;
   let output, cursor = 0;
@@ -208,11 +208,20 @@ export function restoreSettledToolGroups(request, findSize, verifies) {
     }
     if (pairs.length !== size || !verifies(pairs)) continue;
     output ||= [];
-    for (; cursor < index; cursor++) output.push(contents[cursor]);
+    for (; cursor < index; cursor++) {
+      output.push(contents[cursor]);
+      if (boundaries) boundaries[output.length] = cursor + 1;
+    }
     output.push({ role: "model", parts: pairs.map(pair => pair.callPart) },
       { role: "user", parts: pairs.map(pair => pair.resultPart) });
     cursor = index + size * 2;
+    if (boundaries) boundaries[output.length] = cursor;
     index = cursor - 1;
   }
-  return output ? { ...request, contents: output.concat(contents.slice(cursor)) } : request;
+  if (!output) return request;
+  for (; cursor < contents.length; cursor++) {
+    output.push(contents[cursor]);
+    if (boundaries) boundaries[output.length] = cursor + 1;
+  }
+  return { ...request, contents: output };
 }

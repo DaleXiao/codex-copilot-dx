@@ -17,6 +17,7 @@ import {
 } from "./antigravity-chat-bridge.mjs";
 import { normalizeCarbonToolSchemas } from "./carbon-tool-schema.mjs";
 import {
+  antigravityForkSourceId,
   gatewayConversationIds,
   gatewayToolBatchAnchor,
 } from "./antigravity-tool-batches.mjs";
@@ -318,7 +319,11 @@ export async function executeCopilotGeneration(runtime, turn, {
     channel: COPILOT_CONTINUATION_CHANNEL,
     legacyModels,
   }));
-  if (!chatGateway && gateway && identity && !identity.existing) {
+  const forkSource = !chatGateway && agent && antigravityForkSourceId(turn.request.labels);
+  const forkParent = forkSource && identity && !identity.existing && continuationStore.conversation(owner, target.id,
+    ["cascade:" + forkSource], undefined, { channel: COPILOT_CONTINUATION_CHANNEL });
+  const forkHistory = Boolean(forkParent?.matched && forkParent.scope !== identity.scope);
+  if (!chatGateway && !forkSource && gateway && identity && !identity.existing) {
     const groups = turn.request.contents.flatMap(item => {
       const calls = item?.parts?.flatMap(part => part?.functionCall ? [part.functionCall] : []) ?? [];
       return calls.length && calls.every(call => typeof call.id === "string" && call.id) ? [calls] : [];
@@ -370,7 +375,9 @@ export async function executeCopilotGeneration(runtime, turn, {
     return;
   }
   const resolvedPreviousModel = previousModel ?? (identity && turn.preparedHistory ? await previousCopilotModel() : null);
-  const legacyRecovery = Boolean(identity && turn.preparedHistory && resolvedPreviousModel);
+  // The fork starts its own journal. Its copied tool calls cannot count as
+  // issued calls in the child, so resume from the projected text history.
+  const legacyRecovery = Boolean(identity && turn.preparedHistory && (resolvedPreviousModel || forkHistory));
   const { continued, inspection, toolHistory, batch: resumedBatch } = measureRequestStage("history", () => {
     const nextContinued = batchScope && continuation?.prepare(batchScope, owner, turn.request, identity?.aliases, allowInterruption, reconnectKey, {
       trackResponseHeaders: true,

@@ -185,8 +185,7 @@ test("cursor token fields and prefixes are not masked as SECRET while credential
   const smuggledSpans = collectPrivacyTextSpans(smuggled, []);
   assert.equal(smuggledSpans.length, 1);
 
-  // Protocol-level continuationToken / continuation_token stay untouched via kept set;
-  // tool-arg cursor fields reject whole-value NER common_secret false positives while still catching real tokens.
+  // Tool-arg cursor fields reject whole-value NER common_secret false positives while still catching real tokens.
   const req = {
     input: [
       {
@@ -210,6 +209,82 @@ test("cursor token fields and prefixes are not masked as SECRET while credential
   assert.equal(parsedArgs.nextPageToken, "Cg0IopaqueCursorToken9876");
   assert.notEqual(parsedArgs.page_access_token, "Cg0IrealCredentialToken123");
   assert.notEqual(parsedArgs.resumeToken, "ghp_12345678901234567890123456");
+});
+
+test("cursor-named fields in Responses shell-action env maps redact credentials while tool-arg continuation tokens stay intact", async () => {
+  const synthGithub = "ghp_" + "D".repeat(36);
+  const synthApiKey = "sk-ant-" + "E".repeat(24);
+  const synthNerSecret = "opaque_env_secret_" + "F".repeat(12);
+  const opaqueCursor = "Cg0IopaqueContinuationCursor9876";
+  const body = {
+    input: [
+      {
+        type: "shell_call",
+        call_id: "sh_1",
+        action: {
+          commands: ["env"],
+          env: {
+            continuation_token: synthGithub,
+            continuationToken: synthApiKey,
+            nextPageToken: synthNerSecret,
+          },
+        },
+      },
+      {
+        type: "local_shell_call",
+        call_id: "sh_2",
+        action: {
+          type: "exec",
+          command: ["env"],
+          env: {
+            continuation_token: synthApiKey,
+          },
+        },
+      },
+      {
+        type: "function_call",
+        call_id: "fn_1",
+        name: "list_pages",
+        arguments: JSON.stringify({
+          continuationToken: opaqueCursor,
+          continuation_token: opaqueCursor,
+        }),
+      },
+    ],
+  };
+
+  const session = await maskPrivacyRequest(body, {
+    protocol: "responses",
+    secret: SECRET,
+    find: async (texts) =>
+      texts.map((t) =>
+        t === synthNerSecret || t === opaqueCursor
+          ? [{ start: 0, end: Buffer.byteLength(t), label: "common_secret", score: 0.99 }]
+          : [],
+      ),
+  });
+
+  const env1 = session.body.input[0].action.env;
+  const env2 = session.body.input[1].action.env;
+  assert.notEqual(env1.continuation_token, synthGithub);
+  assert.notEqual(env1.continuationToken, synthApiKey);
+  assert.notEqual(env1.nextPageToken, synthNerSecret);
+  assert.notEqual(env2.continuation_token, synthApiKey);
+  assert.equal(env1.continuation_token.includes(synthGithub), false);
+  assert.equal(env1.continuationToken.includes(synthApiKey), false);
+  assert.equal(env2.continuation_token.includes(synthApiKey), false);
+
+  // Tool arguments still avoid whole-value NER false positives on opaque continuation cursors.
+  const fnArgs = JSON.parse(session.body.input[2].arguments);
+  assert.equal(fnArgs.continuationToken, opaqueCursor);
+  assert.equal(fnArgs.continuation_token, opaqueCursor);
+
+  // Masked credentials inside shell-action env maps restore symmetrically.
+  const restored = session.restoreValue(session.body);
+  assert.equal(restored.input[0].action.env.continuation_token, synthGithub);
+  assert.equal(restored.input[0].action.env.continuationToken, synthApiKey);
+  assert.equal(restored.input[0].action.env.nextPageToken, synthNerSecret);
+  assert.equal(restored.input[1].action.env.continuation_token, synthApiKey);
 });
 
 test("strict Claude Code billing header system block is skipped while spoofed or malformed ones are scanned", async () => {

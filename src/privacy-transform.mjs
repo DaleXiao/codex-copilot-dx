@@ -112,7 +112,7 @@ const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_u
 const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
-const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "continuationToken", "continuation_token", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
+const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
 const CURSOR_TOKEN_QUALIFIERS = new Set(["page", "pagination", "next", "prev", "previous", "cursor", "continuation", "sync", "resume"]);
 const CREDENTIAL_QUALIFIERS = new Set([
   "access", "refresh", "auth", "authentication", "authorization", "authorisation",
@@ -292,7 +292,7 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const nextPath = nestedEntry ? null : step(valuePath, i);
-      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry);
+      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry, inArguments);
       else leaves(value[i], nextPath, add, inArguments, nestedEntry);
     }
     return;
@@ -304,13 +304,13 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
     if (!inArguments && kept.has(key)) continue;
     const item = value[key];
     const nextPath = nestedEntry ? null : step(valuePath, key);
-    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry);
+    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry, inArguments);
     else leaves(item, nextPath, add, inArguments, nestedEntry);
   }
 }
 function requestTexts(body, protocol) {
   const items = [], nested = [];
-  const add = (parent, key, text, fieldPath, nestedEntry = null) => {
+  const add = (parent, key, text, fieldPath, nestedEntry = null, inArguments = false) => {
     if (text && !(text.startsWith("data:") && embeddedMedia.test(text))) {
       const secret = typeof key === "string" && secretKeyPattern.test(key);
       items.push({
@@ -320,7 +320,7 @@ function requestTexts(body, protocol) {
         path: fieldPath,
         nestedEntry,
         secret,
-        cursorTokenField: !secret && typeof key === "string" && key.length >= 9 && isCursorTokenField(key),
+        cursorTokenField: inArguments && !secret && typeof key === "string" && key.length >= 9 && isCursorTokenField(key),
       });
     }
   };

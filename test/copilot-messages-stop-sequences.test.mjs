@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import Anthropic from "@anthropic-ai/sdk";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
+import { buildMessagesUsageRecord } from "../src/usage-store.mjs";
 
 const encoder = new TextEncoder();
 
@@ -25,16 +27,27 @@ function collectStreamResult(events) {
   let current = null;
   let stopReason = null;
   let stopSequence = undefined;
+  let startUsage = null;
   let usage = null;
   for (const event of events) {
-    if (event.type === "content_block_start") {
+    if (event.type === "message_start") {
+      startUsage = event.message?.usage ?? null;
+    } else if (event.type === "content_block_start") {
       current = event.content_block.type === "text"
         ? { type: "text", text: event.content_block.text || "" }
-        : { ...event.content_block };
+        : event.content_block.type === "tool_use"
+          ? { ...event.content_block, inputJson: "" }
+          : { ...event.content_block };
       blocks.push(current);
     } else if (event.type === "content_block_delta" && current && event.delta?.type === "text_delta") {
       current.text += event.delta.text;
+    } else if (event.type === "content_block_delta" && current && event.delta?.type === "input_json_delta") {
+      current.inputJson += event.delta.partial_json;
     } else if (event.type === "content_block_stop") {
+      if (current?.type === "tool_use") {
+        current.input = JSON.parse(current.inputJson || "{}");
+        delete current.inputJson;
+      }
       current = null;
     } else if (event.type === "message_delta") {
       stopReason = event.delta?.stop_reason ?? null;
@@ -42,7 +55,7 @@ function collectStreamResult(events) {
       usage = event.usage ?? null;
     }
   }
-  return { blocks, stopReason, stopSequence, usage };
+  return { blocks, stopReason, stopSequence, startUsage, usage };
 }
 
 function streamResponse(chunks) {
@@ -320,6 +333,26 @@ test("copilotResponsesMessages streaming stops immediately on match, cancels ups
     assert.deepEqual(parsed.blocks, [{ type: "text", text: "hello world" }]);
     assert.equal(parsed.stopReason, "stop_sequence");
     assert.equal(parsed.stopSequence, "\n");
+    // Missing upstream usage must never be fabricated as measured 0/0.
+    assert.deepEqual(parsed.startUsage, {});
+    assert.deepEqual(parsed.usage, {});
+    assert.equal(buildMessagesUsageRecord({ model: "mai-code-2.1", usage: { ...parsed.startUsage, ...parsed.usage } }), null);
+    const sdkClient = new Anthropic({
+      ["api" + "Key"]: "synthetic-sdk-fixture",
+      maxRetries: 0,
+      fetch: async () => new Response(collected, { headers: { "content-type": "text/event-stream" } }),
+    });
+    const sdkMsg = await sdkClient.messages.stream({
+      model: "mai-code-2.1",
+      max_tokens: 64,
+      messages: [{ role: "user", content: "first" }],
+    }).finalMessage();
+    assert.deepEqual(sdkMsg.content, [{ type: "text", text: "hello world" }]);
+    assert.equal(sdkMsg.stop_reason, "stop_sequence");
+    assert.equal(sdkMsg.stop_sequence, "\n");
+    assert.equal(sdkMsg.usage.input_tokens, undefined);
+    assert.equal(sdkMsg.usage.output_tokens, undefined);
+    assert.equal(buildMessagesUsageRecord({ model: "mai-code-2.1", usage: sdkMsg.usage }), null);
 
     const secondRes = await secondPromise;
     const secondParsed = collectStreamResult(parseSseEvents(await secondRes.text()));
@@ -437,64 +470,143 @@ test("copilotResponsesMessages streaming handles split multi-char sequences, sur
   assert.equal(errorEvents.at(-1).type, "error");
 });
 
-test("copilotResponsesMessages streaming handles stop_sequences in deferred reasoning mode (early stop and completed)", async () => {
-  // 1. Early stop during deferred reasoning deltas cancels upstream and omits unverified intermediate redacted_thinking.
-  let cancelled = false;
-  const earlyRes = await copilotResponsesMessages({
+test("copilotResponsesMessages preserves reasoning order and terminal usage on stop_sequences across JSON and streaming", async () => {
+  const terminalResponse = {
+    id: "resp_mai_reasoning_stop",
+    status: "completed",
+    output: [
+      { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "final_verified_cipher" },
+      { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "answer is 42</done>ignored tail" }] },
+    ],
+    usage: { input_tokens: 30, output_tokens: 8 },
+  };
+
+  // Baseline non-streaming JSON response for the exact same completed MAI payload.
+  const jsonRes = await copilotResponsesMessages({
     async responses() {
-      return new Response(new ReadableStream({
-        start(controller) {
-          controller.enqueue(sseFrame("response.output_item.added", {
-            type: "response.output_item.added",
-            output_index: 0,
-            item: { type: "reasoning", id: "rs_1", encrypted_content: "intermediate_cipher" },
-          }));
-          controller.enqueue(sseFrame("response.output_text.delta", {
-            type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "answer ",
-          }));
-          controller.enqueue(sseFrame("response.output_text.delta", {
-            type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "is 42</do",
-          }));
-          controller.enqueue(sseFrame("response.output_text.delta", {
-            type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "ne>ignored",
-          }));
-        },
-        cancel() {
-          cancelled = true;
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      return Response.json(terminalResponse);
     },
   }, {
     model: "mai-code-2.1",
-    stream: true,
+    stream: false,
     messages: [{ role: "user", content: "reason" }],
     stop_sequences: ["</done>"],
   });
-  const earlyParsed = collectStreamResult(parseSseEvents(await earlyRes.text()));
-  assert.equal(cancelled, true);
-  assert.deepEqual(earlyParsed.blocks, [{ type: "text", text: "answer is 42" }]);
-  assert.equal(earlyParsed.stopReason, "stop_sequence");
-  assert.equal(earlyParsed.stopSequence, "</done>");
+  const jsonBody = await jsonRes.json();
+  assert.equal(jsonBody.stop_reason, "stop_sequence");
+  assert.equal(jsonBody.stop_sequence, "</done>");
+  assert.deepEqual(jsonBody.usage, { input_tokens: 30, output_tokens: 8 });
+  assert.equal(jsonBody.content.length, 2);
+  assert.equal(jsonBody.content[0].type, "redacted_thinking");
+  assert.deepEqual(jsonBody.content[1], { type: "text", text: "answer is 42" });
 
-  // 2. Completed event arriving without delta match preserves final verified redacted_thinking, usage, and truncates text.
-  const completedRes = await copilotResponsesMessages({
-    async responses() {
-      return streamResponse([
+  // Both pending-reasoning patterns: (a) reasoning added without intermediate ciphertext,
+  // and (b) reasoning added+done with intermediate ciphertext that differs from final state.
+  // Usage is supplied ONLY at the terminal response.completed event.
+  const streamPatterns = [
+    {
+      name: "pending reasoning without intermediate ciphertext",
+      chunks: [
         sseFrame("response.output_item.added", {
           type: "response.output_item.added",
           output_index: 0,
-          item: { type: "reasoning", id: "rs_1", encrypted_content: "intermediate_cipher" },
+          item: { type: "reasoning", id: "rs_1", summary: [] },
         }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "answer is 42</done>ignored",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: " tail",
+        }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ],
+    },
+    {
+      name: "intermediate ciphertext replaced by verified final reasoning at completion",
+      chunks: [
+        sseFrame("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "intermediate_cipher" },
+        }),
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "intermediate_cipher" },
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "answer ",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "is 42</do",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "ne>ignored",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: " tail",
+        }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ],
+    },
+  ];
+
+  for (const { name, chunks } of streamPatterns) {
+    const streamRes = await copilotResponsesMessages({ async responses() { return streamResponse(chunks); } }, {
+      model: "mai-code-2.1",
+      stream: true,
+      messages: [{ role: "user", content: "reason" }],
+      stop_sequences: ["</done>"],
+    });
+    const wire = await streamRes.text();
+    const parsed = collectStreamResult(parseSseEvents(wire));
+    assert.deepEqual(parsed.blocks, jsonBody.content, name);
+    assert.equal(parsed.stopReason, jsonBody.stop_reason, name);
+    assert.equal(parsed.stopSequence, jsonBody.stop_sequence, name);
+    assert.deepEqual(parsed.usage, { input_tokens: 30, output_tokens: 8 }, name);
+
+    const record = buildMessagesUsageRecord({ model: "mai-code-2.1", usage: { ...parsed.startUsage, ...parsed.usage } });
+    assert.equal(record.usage.input_tokens, 30, name);
+    assert.equal(record.usage.output_tokens, 8, name);
+
+    const sdkClient = new Anthropic({
+      ["api" + "Key"]: "synthetic-sdk-fixture",
+      maxRetries: 0,
+      fetch: async () => new Response(wire, { headers: { "content-type": "text/event-stream" } }),
+    });
+    const sdkMsg = await sdkClient.messages.stream({
+      model: "mai-code-2.1",
+      max_tokens: 64,
+      messages: [{ role: "user", content: "reason" }],
+    }).finalMessage();
+    assert.deepEqual(sdkMsg.content, jsonBody.content, name);
+    assert.equal(sdkMsg.stop_reason, "stop_sequence", name);
+    assert.equal(sdkMsg.stop_sequence, "</done>", name);
+    assert.deepEqual(sdkMsg.usage, { input_tokens: 30, output_tokens: 8 }, name);
+  }
+
+  // Earlier text + reasoning + deferred text stop preserves exact block order and terminal usage.
+  const orderedRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m0", content_index: 0, delta: "intro" }),
+        sseFrame("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: 1,
+          item: { type: "reasoning", id: "rs_mid", summary: [], encrypted_content: "intermediate_mid" },
+        }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "body</done>drop" }),
         sseFrame("response.completed", {
           type: "response.completed",
           response: {
-            id: "resp_reason_done",
+            id: "resp_ordered",
             status: "completed",
             output: [
-              { type: "reasoning", id: "rs_1", encrypted_content: "final_cipher" },
-              { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "kept</done>dropped" }] },
+              { type: "message", id: "m0", role: "assistant", content: [{ type: "output_text", text: "intro" }] },
+              { type: "reasoning", id: "rs_mid", summary: [], encrypted_content: "final_mid" },
+              { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "body</done>drop" }] },
             ],
-            usage: { input_tokens: 15, output_tokens: 9 },
+            usage: { input_tokens: 30, output_tokens: 8 },
           },
         }),
       ]);
@@ -502,16 +614,112 @@ test("copilotResponsesMessages streaming handles stop_sequences in deferred reas
   }, {
     model: "mai-code-2.1",
     stream: true,
-    messages: [{ role: "user", content: "reason completed" }],
+    messages: [{ role: "user", content: "ordered" }],
     stop_sequences: ["</done>"],
   });
-  const completedParsed = collectStreamResult(parseSseEvents(await completedRes.text()));
-  assert.equal(completedParsed.blocks.length, 2);
-  assert.equal(completedParsed.blocks[0].type, "redacted_thinking");
-  assert.deepEqual(completedParsed.blocks[1], { type: "text", text: "kept" });
-  assert.equal(completedParsed.stopReason, "stop_sequence");
-  assert.equal(completedParsed.stopSequence, "</done>");
-  assert.deepEqual(completedParsed.usage, { input_tokens: 15, output_tokens: 9 });
+  const orderedParsed = collectStreamResult(parseSseEvents(await orderedRes.text()));
+  assert.deepEqual(orderedParsed.blocks.map(block => block.type), ["text", "redacted_thinking", "text"]);
+  assert.equal(orderedParsed.blocks[0].text, "intro");
+  assert.equal(orderedParsed.blocks[2].text, "body");
+  assert.equal(orderedParsed.stopReason, "stop_sequence");
+  assert.equal(orderedParsed.stopSequence, "</done>");
+  assert.deepEqual(orderedParsed.usage, { input_tokens: 30, output_tokens: 8 });
+
+  // Earlier function_call followed by text matching stop_sequences preserves the tool_use block in order.
+  const toolBeforeTextRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup" },
+        }),
+        sseFrame("response.function_call_arguments.delta", {
+          type: "response.function_call_arguments.delta", item_id: "fc_1", delta: "{\"q\":\"ok\"}",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "done</done>extra",
+        }),
+        sseFrame("response.completed", {
+          type: "response.completed",
+          response: {
+            id: "resp_tool_before_text",
+            status: "completed",
+            output: [
+              { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: "{\"q\":\"ok\"}" },
+              { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "done</done>extra" }] },
+            ],
+            usage: { input_tokens: 18, output_tokens: 6 },
+          },
+        }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    messages: [{ role: "user", content: "tool then text" }],
+    stop_sequences: ["</done>"],
+  });
+  const toolBeforeTextParsed = collectStreamResult(parseSseEvents(await toolBeforeTextRes.text()));
+  assert.deepEqual(toolBeforeTextParsed.blocks, [
+    { type: "tool_use", id: "call_1", name: "lookup", input: { q: "ok" } },
+    { type: "text", text: "done" },
+  ]);
+  assert.equal(toolBeforeTextParsed.stopReason, "stop_sequence");
+  assert.equal(toolBeforeTextParsed.stopSequence, "</done>");
+  assert.deepEqual(toolBeforeTextParsed.usage, { input_tokens: 18, output_tokens: 6 });
+
+  // Upstream failure after deferred stop match flushes ONLY pre-stop text (no post-stop leak, no message_stop).
+  const failedDeferredRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "intermediate_cipher" },
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "kept</done>leaked1",
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "leaked2",
+        }),
+        sseFrame("response.failed", {
+          type: "response.failed",
+          response: { status: "failed", error: { code: "server_error", message: "Upstream stopped" } },
+        }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "deferred fail" }],
+    stop_sequences: ["</done>"],
+  });
+  const failedDeferredEvents = parseSseEvents(await failedDeferredRes.text());
+  const failedDeferredParsed = collectStreamResult(failedDeferredEvents);
+  assert.deepEqual(failedDeferredParsed.blocks, [{ type: "text", text: "kept" }]);
+  assert.equal(failedDeferredEvents.some(event => event.type === "message_stop"), false);
+  assert.equal(failedDeferredEvents.at(-1).type, "error");
+
+  // Explicit upstream zero counts are preserved while missing upstream usage remains empty.
+  const explicitZeroRes = await copilotResponsesMessages({
+    async responses() {
+      return Response.json({
+        id: "resp_zero",
+        status: "completed",
+        output: [{ type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "STOP" }] }],
+        usage: { input_tokens: 1, output_tokens: 0 },
+      });
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: false,
+    messages: [{ role: "user", content: "zero" }],
+    stop_sequences: ["STOP"],
+  });
+  assert.deepEqual((await explicitZeroRes.json()).usage, { input_tokens: 1, output_tokens: 0 });
 });
 
 test("copilotResponsesMessages streaming and non-streaming produce identical results across arbitrary chunk splits", async () => {

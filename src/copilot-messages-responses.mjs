@@ -235,11 +235,18 @@ function responsesBody(body, reasoningEfforts) {
   return { native, stopSequences };
 }
 
-const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 function usageFor(value) {
-  const input = tokenCount(value?.input_tokens), cached = Math.min(input, tokenCount(value?.input_tokens_details?.cached_tokens));
-  return { input_tokens: input - cached, output_tokens: tokenCount(value?.output_tokens),
-    ...(cached ? { cache_read_input_tokens: cached } : {}) };
+  if (!object(value)) return {};
+  const input = tokenCount(value.input_tokens);
+  const output = tokenCount(value.output_tokens);
+  const cachedRaw = tokenCount(value.input_tokens_details?.cached_tokens);
+  const cached = input !== undefined && cachedRaw !== undefined ? Math.min(input, cachedRaw) : undefined;
+  return {
+    ...(input !== undefined ? { input_tokens: input - (cached || 0) } : {}),
+    ...(output !== undefined ? { output_tokens: output } : {}),
+    ...(cached ? { cache_read_input_tokens: cached } : {}),
+  };
 }
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
@@ -300,8 +307,8 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   };
   const message = messageHead(model, "msg_" + randomUUID());
   const fragments = new Map(), streamed = new Map(), deferred = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
-  let index = 0, active, lastDeferredKey, final, failedEvent, matchedStopSequence = null, observedUsage, started = false, accepted = false, bytes = 0, deferText = false;
-  const start = () => emit("message_start", { message: { ...message, usage: usageFor() } });
+  let index = 0, active, lastDeferredKey, final, failedEvent, matchedStopSequence = null, deferredStopSequence = null, observedUsage, started = false, accepted = false, bytes = 0, deferText = false;
+  const start = () => emit("message_start", { message: { ...message, usage: usageFor(observedUsage) } });
   const appendWithStop = (state, delta) => {
     if (!stopSequences.length) {
       state.parts.push(delta);
@@ -368,7 +375,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       const event = JSON.parse(data);
       if (!object(event)) throw invalidReply();
       const eventUsage = event.response?.usage || event.usage;
-      if (object(eventUsage)) observedUsage = eventUsage;
+      if (object(eventUsage) && Object.keys(usageFor(eventUsage)).length) observedUsage = eventUsage;
       const type = event.type;
       if (type === "response.completed" || type === "response.incomplete") {
         final = applyStopSequences(responseResult(event.response, model, declaredTools, previousCalls, fragments), stopSequences);
@@ -395,28 +402,29 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         // Intermediate ciphertext can differ from the final replayable state.
         if (event.item.encrypted_content) deferText = true;
       }
+      if ((type === "response.output_item.added" || type === "response.output_item.done") && event.item?.type === "function_call") {
+        deferText = true;
+      }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
         if (!hasId(event.item_id)) throw invalidReply();
         const args = fragments.get(event.item_id) || { parts: [], done: "" };
         if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
         if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
         fragments.set(event.item_id, args);
+        deferText = true;
       }
       if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
       if (type === "response.output_text.delta" && deferText) {
         if (typeof event.delta !== "string") throw invalidReply();
-        const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
-        if (lastDeferredKey !== key) {
-          if (streamed.has(key) || deferred.has(key)) throw invalidReply();
-          deferred.set(key, { parts: [], pending: "" });
-          lastDeferredKey = key;
-        }
-        const { matched } = appendWithStop(deferred.get(key), event.delta);
-        if (matched !== null) {
-          matchedStopSequence = matched;
-          accepted = true;
-          sourceResponseAccepted(upstream);
-          break;
+        if (deferredStopSequence === null) {
+          const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
+          if (lastDeferredKey !== key) {
+            if (streamed.has(key) || deferred.has(key)) throw invalidReply();
+            deferred.set(key, { parts: [], pending: "" });
+            lastDeferredKey = key;
+          }
+          const { matched } = appendWithStop(deferred.get(key), event.delta);
+          if (matched !== null) deferredStopSequence = matched;
         }
         if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
           if (!started) { yield start(); started = true; }
@@ -475,7 +483,6 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       yield* flushActivePending();
       if (active?.blockStarted) { yield emit("content_block_stop", { index: index++ }); active = null; }
       else active = null;
-      yield* flushDeferredText();
       yield emit("message_delta", { delta: { stop_reason: "stop_sequence", stop_sequence: matchedStopSequence }, usage: usageFor(observedUsage) });
       yield emit("message_stop");
       return;
@@ -500,7 +507,8 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
       yield emit("content_block_stop", { index: index++ });
     }
-    yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: final.stopSequence }, usage: final.usage });
+    const finalUsage = Object.keys(final.usage).length ? final.usage : usageFor(observedUsage);
+    yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: final.stopSequence }, usage: finalUsage });
     yield emit("message_stop");
   } catch (error) {
     if (signal?.aborted) throw error;

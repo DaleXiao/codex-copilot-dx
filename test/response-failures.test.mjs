@@ -537,6 +537,196 @@ test("failure history never double-counts and requires confirmed directory sync 
   preRenameClock += 1000;
   assert.equal(await writerPreRename.flush(), true);
   assert.equal(createFailureHistory({ file: filePreRenameEviction, now: () => preRenameClock }).snapshot().total, 34);
+
+  // Case 8: unmarked plain EIO before changing an empty history file, followed by 33 other writers whose first
+  // receipt is evicted (newer than A's attempt), must NOT mistake another writer's eviction for A's commit.
+  const fileUnmarkedNoCommit = path.join(dir, "unmarked-no-commit-eviction-history.json");
+  let noCommitClock = Date.parse("2026-11-20T06:00:00Z");
+  let failNoCommit = true;
+  const writerNoCommit = createFailureHistory({
+    file: fileUnmarkedNoCommit,
+    now: () => noCommitClock,
+    writeFile: async (target, data, opts) => {
+      if (failNoCommit) {
+        const error = new Error("simulated plain pre-write EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerNoCommit.record(event);
+  assert.equal(await writerNoCommit.flush(), false);
+  for (let i = 0; i < 33; i++) {
+    noCommitClock += 1000;
+    const shortLived = createFailureHistory({ file: fileUnmarkedNoCommit, now: () => noCommitClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  const noCommitState = JSON.parse(await fs.readFile(fileUnmarkedNoCommit, "utf8"));
+  assert.equal(noCommitState.writers.length, 32);
+  assert.equal(noCommitState.evicted_writers.length, 1);
+  assert.equal(createFailureHistory({ file: fileUnmarkedNoCommit, now: () => noCommitClock }).snapshot().total, 33);
+  failNoCommit = false;
+  noCommitClock += 1000;
+  assert.equal(await writerNoCommit.flush(), true);
+  assert.equal(createFailureHistory({ file: fileUnmarkedNoCommit, now: () => noCommitClock }).snapshot().total, 34);
+
+  // Case 9: same-millisecond frozen clock — writer A commits seq 1, then fails unmarked on seq 2 while file is
+  // hidden; restoring the file and evicting A's seq 1 receipt still persists seq 2 (total 34, never drops to 33).
+  const fileSameMsSeq = path.join(dir, "same-ms-seq-eviction-history.json");
+  const fileSameMsHidden = path.join(dir, "same-ms-seq-eviction-history.json.hidden");
+  let sameMsClock = Date.parse("2026-11-20T06:00:00Z");
+  let sameMsMode = "allow";
+  const writerSameMs = createFailureHistory({
+    file: fileSameMsSeq,
+    now: () => sameMsClock,
+    writeFile: async (target, data, opts) => {
+      if (sameMsMode === "fail_unmarked") {
+        const error = new Error("simulated plain EIO while hidden");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerSameMs.record(event);
+  assert.equal(await writerSameMs.flush(), true);
+  await fs.rename(fileSameMsSeq, fileSameMsHidden);
+  sameMsMode = "fail_unmarked";
+  writerSameMs.record(event);
+  assert.equal(await writerSameMs.flush(), false);
+  await fs.rename(fileSameMsHidden, fileSameMsSeq);
+  for (let i = 0; i < 32; i++) {
+    sameMsClock += 1000;
+    const shortLived = createFailureHistory({ file: fileSameMsSeq, now: () => sameMsClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  assert.equal(createFailureHistory({ file: fileSameMsSeq, now: () => sameMsClock }).snapshot().total, 33);
+  sameMsMode = "allow";
+  assert.equal(await writerSameMs.flush(), true);
+  assert.equal(createFailureHistory({ file: fileSameMsSeq, now: () => sameMsClock }).snapshot().total, 34);
+
+  // Case 10: when bounded evicted_writers overflows past an unmarked uncertain write, flush neither double-counts
+  // nor silently reports success (returns false), while an explicitly marked pre-rename error still persists cleanly.
+  const overflowBaseClock = Date.parse("2026-11-20T06:00:00Z");
+  const buildOverflowFixture = (target, extraRowCount, baseTs) => {
+    const hourTs = Math.floor(baseTs / 3600000) * 3600000;
+    const makeId = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const evicted = [];
+    for (let i = 1; i <= 512; i++) evicted.push([makeId(i), baseTs + i, 1]);
+    const active = [];
+    for (let i = 513; i <= 544; i++) {
+      active.push({ id: makeId(i), at: baseTs + i, seq: 1, rows: [[hourTs, "claude_app", "mai-code-2.1", "stream", 1]] });
+    }
+    return fs.writeFile(target, JSON.stringify({
+      rows: [{
+        hour: hourTs,
+        application: "claude_app",
+        model: "mai-code-2.1",
+        phase: "stream",
+        count: extraRowCount,
+        last: { at: baseTs + 544, status: 200, request_id: null, client_request_id: null },
+      }],
+      writers: active,
+      evicted_writers: evicted,
+    }));
+  };
+
+  // 10a: unmarked pre-rename EIO + evicted_writers overflow reports unconfirmed (false), never silent true.
+  const fileOverflowUnmarked = path.join(dir, "overflow-unmarked-history.json");
+  let overflowClockA = overflowBaseClock;
+  let failOverflowA = true;
+  const writerOverflowA = createFailureHistory({
+    file: fileOverflowUnmarked,
+    now: () => overflowClockA,
+    writeFile: async (target, data, opts) => {
+      if (failOverflowA) {
+        const error = new Error("simulated plain EIO before overflow");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerOverflowA.record(event);
+  assert.equal(await writerOverflowA.flush(), false);
+  await buildOverflowFixture(fileOverflowUnmarked, 544, overflowBaseClock);
+  overflowClockA = overflowBaseClock + 600;
+  const triggerOverflowA = createFailureHistory({ file: fileOverflowUnmarked, now: () => overflowClockA });
+  triggerOverflowA.record(event);
+  assert.equal(await triggerOverflowA.flush(), true);
+  const overflowDiskA = JSON.parse(await fs.readFile(fileOverflowUnmarked, "utf8"));
+  assert.ok(overflowDiskA.evicted_writers_overflow_at >= overflowBaseClock);
+  failOverflowA = false;
+  assert.equal(await writerOverflowA.flush(), false);
+  assert.equal(createFailureHistory({ file: fileOverflowUnmarked, now: () => overflowClockA }).snapshot().total, 545);
+
+  // 10b: explicitly marked pre-rename error (committed: false) + evicted_writers overflow still persists cleanly.
+  const fileOverflowMarked = path.join(dir, "overflow-marked-history.json");
+  let overflowClockB = overflowBaseClock;
+  let failOverflowB = true;
+  const writerOverflowB = createFailureHistory({
+    file: fileOverflowMarked,
+    now: () => overflowClockB,
+    writeFile: async (target, data, opts) => {
+      if (failOverflowB) {
+        const error = new Error("simulated marked pre-rename EACCES before overflow");
+        error.code = "EACCES";
+        error.committed = false;
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerOverflowB.record(event);
+  assert.equal(await writerOverflowB.flush(), false);
+  await buildOverflowFixture(fileOverflowMarked, 544, overflowBaseClock);
+  overflowClockB = overflowBaseClock + 600;
+  const triggerOverflowB = createFailureHistory({ file: fileOverflowMarked, now: () => overflowClockB });
+  triggerOverflowB.record(event);
+  assert.equal(await triggerOverflowB.flush(), true);
+  failOverflowB = false;
+  assert.equal(await writerOverflowB.flush(), true);
+  assert.equal(createFailureHistory({ file: fileOverflowMarked, now: () => overflowClockB }).snapshot().total, 546);
+
+  // 10c: unmarked post-rename commit with hidden file + evicted_writers overflow never double-counts and returns false.
+  const fileOverflowPostRename = path.join(dir, "overflow-post-rename-history.json");
+  const fileOverflowPostHidden = path.join(dir, "overflow-post-rename-history.json.hidden");
+  let overflowClockC = overflowBaseClock;
+  let overflowModeC = "commit_hide_and_throw";
+  const writerOverflowC = createFailureHistory({
+    file: fileOverflowPostRename,
+    now: () => overflowClockC,
+    writeFile: async (target, data, opts) => {
+      if (overflowModeC === "commit_hide_and_throw") {
+        overflowModeC = "fail_before_write";
+        await atomicWriteFile(target, data, opts);
+        await fs.rename(target, fileOverflowPostHidden);
+        const error = new Error("simulated unmarked post-rename EIO before overflow");
+        error.code = "EIO";
+        throw error;
+      }
+      if (overflowModeC === "fail_before_write") {
+        const error = new Error("simulated pre-write retry EIO");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerOverflowC.record(event);
+  assert.equal(await writerOverflowC.flush(), false);
+  await fs.rm(fileOverflowPostHidden, { force: true });
+  await buildOverflowFixture(fileOverflowPostRename, 545, overflowBaseClock);
+  overflowClockC = overflowBaseClock + 600;
+  const triggerOverflowC = createFailureHistory({ file: fileOverflowPostRename, now: () => overflowClockC });
+  triggerOverflowC.record(event);
+  assert.equal(await triggerOverflowC.flush(), true);
+  overflowModeC = "allow";
+  assert.equal(await writerOverflowC.flush(), false);
+  assert.equal(createFailureHistory({ file: fileOverflowPostRename, now: () => overflowClockC }).snapshot().total, 546);
 });
 
 test("failure history flush reports false when lock contention exceeds retry budget and true once persisted", async t => {

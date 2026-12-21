@@ -9,7 +9,7 @@ import { githubTokenFingerprint } from "./github-identity.mjs";
 import { validateGithubToken } from "./auth.mjs";
 import { AUTH_PROFILE_CODEX, readAuthProfileCredentials } from "./auth-profile.mjs";
 import { buildHeaders, FALLBACK_VSCODE_VERSION, parseApiBase } from "./copilot.mjs";
-import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedResponseText } from "./upstream-body.mjs";
+import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedErrorBodyText, readBoundedResponseText } from "./upstream-body.mjs";
 
 const DEFAULT_MODELS_TIMEOUT_MS = 10000;
 const modelFlights = new WeakMap();
@@ -136,11 +136,17 @@ async function lookupLiveModels(credentials, { fetchImpl, timeoutMs, vscodeVersi
       redirect: "error",
       signal: controller.signal,
     });
-    const body = await readBoundedResponseText(response, {
-      maxBytes: response.ok ? MAX_UPSTREAM_MODEL_CATALOG_BYTES : MAX_UPSTREAM_ERROR_BODY_BYTES,
-      label: "Copilot live model catalog",
-      signal: controller.signal,
-    });
+    const body = response.ok
+      ? await readBoundedResponseText(response, {
+        maxBytes: MAX_UPSTREAM_MODEL_CATALOG_BYTES,
+        label: "Copilot live model catalog",
+        signal: controller.signal,
+      })
+      : await readBoundedErrorBodyText(response, {
+        maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+        label: "Copilot live model catalog",
+        signal: controller.signal,
+      });
     if (!response.ok) {
       const detail = safeText(body).slice(0, 240);
       throw new Error(`Copilot models endpoint returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);

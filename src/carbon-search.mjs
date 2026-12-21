@@ -1,5 +1,5 @@
 import { abortErrorStatusCode, createRequestAbort, httpError, MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES,
-  MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedResponseText, readJsonBody, sendJsonError, sendUpstreamError } from "./http-transport.mjs";
+  MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedErrorBodyText, readBoundedResponseText, readJsonBody, sendJsonError, sendUpstreamError } from "./http-transport.mjs";
 import { currentRequestContext } from "./request-context.mjs";
 import { markResponseModel } from "./stream-performance.mjs";
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
@@ -44,8 +44,9 @@ export function createCarbonSearchHandler({ acquireRequest, privacy, resolveProv
         upstream = await search(searchBody, { signal: abort.signal, providerProfile: provider?.profileId?.() });
       }
       release();release = () => {};
-      const text = await readBoundedResponseText(upstream, { maxBytes: upstream.ok ? MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES : MAX_UPSTREAM_ERROR_BODY_BYTES,
-        signal: abort.signal, label: "Carbon search" });
+      const text = upstream.ok
+        ? await readBoundedResponseText(upstream, { maxBytes: MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES, signal: abort.signal, label: "Carbon search" })
+        : await readBoundedErrorBodyText(upstream, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, signal: abort.signal, label: "Carbon search" });
       if (!upstream.ok) { sendUpstreamError(res, upstream, text);return; }
       res.writeHead(upstream.status, safeUpstreamResponseHeaders(upstream.headers, { contentType: "application/json" }));
       res.end(text);

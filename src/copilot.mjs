@@ -128,6 +128,10 @@ function isRetryableUpstreamStatus(status, method = "GET") {
   return safeMethod && RETRYABLE_UPSTREAM_STATUSES.has(status);
 }
 
+function upstreamForbidsRetry(response) {
+  return response?.headers?.get?.("x-should-retry")?.trim().toLowerCase() === "false";
+}
+
 function upstreamRetryDelay(attempt, baseDelayMs) {
   return Math.min(baseDelayMs * (2 ** attempt), MAX_UPSTREAM_RETRY_DELAY_MS);
 }
@@ -185,8 +189,8 @@ export async function fetchCopilotUpstream(
       const resp = await (managedNetwork ? transport(url, { ...init, onBodySent: reportBodySent }, { windowsRequestTimeoutMs })
         : report ? fetchWithBodyWriteTiming(url, init, report) : transport(url, init));
       debugLog(`upstream ${method} ${target} status=${resp.status} attempt=${attempt + 1}/${retryCount + 1} attempt_ms=${Date.now() - attemptStart} total_ms=${Date.now() - totalStart}`);
-      if (attempt < retryCount && isRetryableUpstreamStatus(resp.status, method)) {
-        await discardBoundedResponseBody(resp);
+      if (attempt < retryCount && isRetryableUpstreamStatus(resp.status, method) && !upstreamForbidsRetry(resp)) {
+        await discardBoundedResponseBody(resp, { signal });
         const delay = upstreamRetryDelay(attempt, baseDelay);
         console.warn(status("warn", `upstream ${target} returned ${resp.status}; retry ${attempt + 1}/${retryCount} in ${delay}ms`));
         await sleep(delay, { signal });

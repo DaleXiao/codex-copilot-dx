@@ -53,7 +53,11 @@ export async function fetchGithubIdentity(token, {
   let resp;
   try {
     resp = await awaitWithSignal(() => fetchImpl(`${GITHUB_API}/user`, {
-      headers: { Authorization: `token ${token.trim()}`, Accept: "application/json" },
+      headers: {
+        Authorization: `token ${token.trim()}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
       signal: controller.signal,
     }), controller.signal);
     if (!resp.ok) {

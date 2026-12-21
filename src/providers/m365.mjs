@@ -4,7 +4,7 @@ import { sourceTransport } from "../source-transport.mjs";
 import { SOURCE_HTTP_CLIENT } from "../source-response.mjs";
 import { createM365Auth, m365Error } from "./m365-auth.mjs";
 import { m365Paths, m365AccountKey, readM365Account, readM365Json, writeM365Binding } from "../m365-settings.mjs";
-import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedResponseText } from "../http-transport.mjs";
+import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
 import { prepareResponsesPayload, summarizeReqBody } from "../image-optimization.mjs";
 import { enforceResponsesPayloadByteBudget } from "../responses-byte-budget.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
@@ -170,7 +170,7 @@ export function createM365Provider({ home, env = process.env, account: accountOv
           response_age_seconds: age !== null && /^\d+$/.test(age) ? Number(age) : null };
       }
       if (response.ok) return response;
-      const raw = await readBoundedResponseText(response, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 error", signal: options.signal });
+      const raw = await readBoundedErrorBodyText(response, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 error", signal: options.signal });
       const safe = raw.split(credential.token).join("[redacted]");
       const headers = new Headers(response.headers);headers.delete("content-length");headers.delete("content-encoding");
       return new Response(safe, { status: response.status, headers });
@@ -298,7 +298,7 @@ export function createM365Provider({ home, env = process.env, account: accountOv
         const resp = await upstream(context.body, { sourceBodyManaged: true, assertActive: options.assertPrepareActive, signal: options.signal,
           currentInputStart: context.currentInputStart, onUpstreamStart: options.onUpstreamStart });
         markUpstreamHeaders(resp.status);
-        const errorText = resp.ok ? undefined : await readBoundedResponseText(resp, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 response error", signal: options.signal });
+        const errorText = resp.ok ? undefined : await readBoundedErrorBodyText(resp, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 response error", signal: options.signal });
         return { resp, reqContext: context, errorText, usedRetryPolicies: new Set() };
       },
     },

@@ -12,7 +12,7 @@ import {
   httpError,
   isAbortLikeError,
   MAX_UPSTREAM_ERROR_BODY_BYTES,
-  readBoundedResponseText,
+  readBoundedErrorBodyText,
 } from "./http-transport.mjs";
 import {
   incompleteUpstreamStream,
@@ -770,7 +770,7 @@ export async function forwardToChat(chatReq, emitEvent, onDone, onError, options
   if (!resp.ok) {
     markResponseErrorOrigin("upstream_http");
     markStreamFailure();
-    await onError(resp.status, upstreamErrorText ?? await readBoundedResponseText(resp, {
+    await onError(resp.status, upstreamErrorText ?? await readBoundedErrorBodyText(resp, {
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
       label: "Copilot Chat error body",
       signal,

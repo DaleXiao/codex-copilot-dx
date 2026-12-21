@@ -2,7 +2,7 @@ import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isProviderId } from "./provider-metadata.mjs";
 import { claudeModelEntries, resolveClaudeModel } from "./claude-models.mjs";
-import { createRequestAbort, abortErrorStatusCode, readJsonBody, readBoundedResponseText, writeOrDrain, MAX_UPSTREAM_ERROR_BODY_BYTES } from "./http-transport.mjs";
+import { createRequestAbort, abortErrorStatusCode, readJsonBody, readBoundedErrorBodyText, readBoundedResponseText, writeOrDrain, MAX_UPSTREAM_ERROR_BODY_BYTES } from "./http-transport.mjs";
 import { createRequestAdmission } from "./request-admission.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
 import { isLoopbackAddress, isLoopbackHostHeader } from "./security.mjs";
@@ -250,11 +250,17 @@ function validateMessagesRequest(req, res, body, turn) {
 }
 
 async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false }) {
-  const raw = await readBoundedResponseText(upstream, {
-    maxBytes: upstream.ok ? config.maxUpstreamResponsesResponseBytes : MAX_UPSTREAM_ERROR_BODY_BYTES,
-    label: "Claude gateway response",
-    signal: abort.signal,
-  });
+  const raw = upstream.ok
+    ? await readBoundedResponseText(upstream, {
+      maxBytes: config.maxUpstreamResponsesResponseBytes,
+      label: "Claude gateway response",
+      signal: abort.signal,
+    })
+    : await readBoundedErrorBodyText(upstream, {
+      maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+      label: "Claude gateway response",
+      signal: abort.signal,
+    });
   let value;
   if (toolGuard && upstream.ok && !countTokens) value = toolGuard.validateMessage(raw, restoreToolInput);
   else try { value = JSON.parse(raw); } catch {}

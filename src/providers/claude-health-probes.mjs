@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
-import { MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedResponseText } from "../http-transport.mjs";
+import { MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
 import { safeUpstreamResponseHeaders } from "../upstream-headers.mjs";
 
 const REUSE_MS = 250;
@@ -64,8 +64,9 @@ export function createClaudeHealthProbes({ now = () => performance.now() } = {})
       const retained = recent.get(key);
       const result = retained || await flights.run(key, async signal => {
         const response = await send(signal);
-        const text = await readBoundedResponseText(response, { signal, label: "Claude health check response",
-          maxBytes: response.ok ? maxResponseBytes : MAX_UPSTREAM_ERROR_BODY_BYTES });
+        const text = response.ok
+          ? await readBoundedResponseText(response, { signal, label: "Claude health check response", maxBytes: maxResponseBytes })
+          : await readBoundedErrorBodyText(response, { signal, label: "Claude health check response", maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES });
         const shape = responseShape(response.status, text);
         const stored = ["text", "empty", "thinking_only"].includes(shape);
         const result = { owner, status: response.status, headers: responseHeaders(response), text, at: now(), shape, stored, usageRecorded: false };

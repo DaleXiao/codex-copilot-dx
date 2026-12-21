@@ -6,6 +6,7 @@ import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
+import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
 
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const names = /^[A-Za-z0-9_-]{1,64}$/;
@@ -411,7 +412,7 @@ export function chatFunctionPart(call, originalNames) {
 
 const validCount = value => Number.isSafeInteger(value) && value >= 0;
 export function mergeChatUsage(previous, value) {
-  if (!value || typeof value !== "object") return previous;
+  if (!value || typeof value !== "object" || isZeroTotalChatUsage(value)) return previous;
   let next = previous;
   for (const key of ["prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"]) {
     if (validCount(value[key])) (next ||= {})[key] = value[key];
@@ -485,8 +486,9 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     if (!raw) return;
     if (raw === "[DONE]") { done = true;return; }
     let event;try { event = JSON.parse(raw); } catch { throw invalid("Invalid upstream Chat stream event", 502); }
-    if (event?.usage) usage = mergeChatUsage(usage, event.usage);
-    if (event?.usage || event?.copilot_usage) onUsage?.(event, usage);
+    const effectiveUsage = event?.usage && !isZeroTotalChatUsage(event.usage) ? event.usage : null;
+    if (effectiveUsage) usage = mergeChatUsage(usage, effectiveUsage);
+    if (effectiveUsage || event?.copilot_usage) onUsage?.(event, usage);
     const upstreamError = upstreamChatStreamError(event);
     if (upstreamError) {
       observeSourceStreamFailure(response, event.error);

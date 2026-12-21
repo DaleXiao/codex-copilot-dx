@@ -5,7 +5,7 @@ import { webSseData } from "./stream.mjs";
 import { cancelSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { normalizeCallLessToolOutputs, regroupImageToolOutputs } from "./responses-tool-output.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
-import { chatUsageForResponses } from "./usage-normalization.mjs";
+import { chatUsageForResponses, isZeroTotalChatUsage } from "./usage-normalization.mjs";
 import { isGeminiModelId } from "./models.mjs";
 import {
   abortErrorStatusCode,
@@ -140,6 +140,25 @@ function chatCompatibilityError(kind, itemType) {
   return error;
 }
 
+export function requestHasCallableTools(body) {
+  if (Array.isArray(body?.tools) && body.tools.length > 0) return true;
+  if (!Array.isArray(body?.input)) return false;
+  return body.input.some((item) =>
+    (item?.type === "additional_tools" || item?.type === "tool_search_output")
+    && Array.isArray(item.tools) && item.tools.length > 0);
+}
+
+export function omitToolChoiceWithoutTools(body, { dropNone = false } = {}) {
+  if (!body || typeof body !== "object" || requestHasCallableTools(body)) return body;
+  const dropChoice = body.tool_choice === "auto" || (dropNone && body.tool_choice === "none");
+  const dropParallel = body.parallel_tool_calls !== undefined;
+  if (!dropChoice && !dropParallel) return body;
+  const next = { ...body };
+  if (dropChoice) delete next.tool_choice;
+  if (dropParallel) delete next.parallel_tool_calls;
+  return next;
+}
+
 export function omitOptionalHostedSearch(body, { mutate = false, onRequired = () => chatCompatibilityError("tool", "web_search") } = {}) {
   const search = tool => tool?.type === "web_search" || tool?.type === "web_search_preview";
   if (!Array.isArray(body?.tools)) return body;
@@ -171,6 +190,86 @@ function displayReasoningItem(item) {
 }
 
 const isEmptyUser = message => message.role === "user" && (message.content === "" || Array.isArray(message.content) && message.content.length === 0);
+
+function isEasyResponsesMessage(item) {
+  return item?.type === undefined
+    && ["user", "assistant", "system", "developer"].includes(item?.role)
+    && Object.prototype.hasOwnProperty.call(item, "content");
+}
+
+function responsesCallId(item) {
+  if (item?.type === "function_call" || item?.type === "function_call_output") {
+    return typeof item.call_id === "string" && item.call_id.trim() ? item.call_id : null;
+  }
+  return null;
+}
+
+function isResponsesToolResult(item) {
+  return item?.type === "function_call_output" && responsesCallId(item) !== null;
+}
+
+function isResponsesUserSideItem(item, audioSupport) {
+  if ((item?.type === "message" || isEasyResponsesMessage(item)) && item.role === "user") return true;
+  if (item?.type === "agent_message") return true;
+  if (["input_image", "image_url", "image"].includes(item?.type)) return true;
+  if (audioSupport && item?.type === "input_audio") return true;
+  if (item?.type === "function_call_output" && responsesCallId(item) === null) return true;
+  return false;
+}
+
+function isResponsesDeveloperOrSystemMessage(item) {
+  return (item?.type === "message" || isEasyResponsesMessage(item))
+    && (item.role === "developer" || item.role === "system");
+}
+
+function deferUserMessagesInsideToolCalls(items, audioSupport) {
+  if (!Array.isArray(items) || items.length < 3) return items;
+  const laterResults = new Set();
+  const answeredLater = new Uint8Array(items.length);
+  let anyAnswered = false;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    const id = responsesCallId(item);
+    if (!id) continue;
+    if (item.type === "function_call_output") {
+      laterResults.add(id);
+    } else if (laterResults.delete(id)) {
+      answeredLater[index] = 1;
+      anyAnswered = true;
+    }
+  }
+  if (!anyAnswered) return items;
+
+  const ordered = [];
+  const deferred = [];
+  const unanswered = new Set();
+  let changed = false;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    if (isResponsesToolResult(item)) {
+      unanswered.delete(item.call_id);
+    } else {
+      if (unanswered.size === 0) {
+        if (deferred.length) {
+          ordered.push(...deferred);
+          deferred.length = 0;
+        }
+      } else if (
+        isResponsesUserSideItem(item, audioSupport)
+        || (deferred.length > 0 && isResponsesDeveloperOrSystemMessage(item))
+      ) {
+        deferred.push(item);
+        changed = true;
+        continue;
+      }
+      if (answeredLater[index]) unanswered.add(item.call_id);
+    }
+    ordered.push(item);
+  }
+  if (!changed) return items;
+  if (deferred.length) ordered.push(...deferred);
+  return ordered;
+}
 
 export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSupport = false, stream = true, flattenSystemText = false } = {}) {
   body = regroupImageToolOutputs(body);
@@ -220,11 +319,10 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSup
   if (typeof body.input === "string") {
     messages.push({ role: "user", content: body.input });
   } else if (Array.isArray(body.input)) {
-    for (let index = 0; index < body.input.length; index += 1) {
-      const item = body.input[index];
-      const isEasyMessage = item?.type === undefined
-        && ["user", "assistant", "system", "developer"].includes(item?.role)
-        && Object.prototype.hasOwnProperty.call(item, "content");
+    const orderedInput = deferUserMessagesInsideToolCalls(body.input, audioSupport);
+    for (let index = 0; index < orderedInput.length; index += 1) {
+      const item = orderedInput[index];
+      const isEasyMessage = isEasyResponsesMessage(item);
       if (item?.type === "message" || isEasyMessage) {
         let content = messageContent(item.content, item);
         if (flattenSystemText && item.role === "system" && Array.isArray(content) && content.length &&
@@ -263,8 +361,8 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSup
         messages.push({ role: "user", content: messageContent([item]) });
       } else if (item?.type === "function_call") {
         const toolCalls = [];
-        while (index < body.input.length && body.input[index]?.type === "function_call") {
-          const call = body.input[index];
+        while (index < orderedInput.length && orderedInput[index]?.type === "function_call") {
+          const call = orderedInput[index];
           if (call.namespace != null) throw chatCompatibilityError("input item", "namespaced_function_call");
           toolCalls.push({
             id: call.call_id || randomUUID(),
@@ -336,10 +434,11 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSup
         return { type: "function", function: fn };
       });
   }
+  const hasCallableTools = Boolean(chatReq.tools?.length);
   if (body.tool_choice !== undefined) {
     if (typeof body.tool_choice === "string") {
       if (!["auto", "none", "required"].includes(body.tool_choice)) throw chatCompatibilityError("tool choice", body.tool_choice);
-      chatReq.tool_choice = body.tool_choice;
+      if (hasCallableTools || body.tool_choice === "required") chatReq.tool_choice = body.tool_choice;
     } else if (body.tool_choice?.type === "function" && body.tool_choice.name) {
       if (body.tool_choice.namespace != null) throw chatCompatibilityError("tool choice", "namespaced_function");
       if (!chatReq.tools?.some(tool => tool.function.name === body.tool_choice.name)) {
@@ -361,7 +460,7 @@ export function responsesToChat(body, { reasoningEfforts, cacheSupport, audioSup
       throw chatCompatibilityError("tool choice", body.tool_choice?.type);
     }
   }
-  if (body.parallel_tool_calls !== undefined) chatReq.parallel_tool_calls = body.parallel_tool_calls;
+  if (body.parallel_tool_calls !== undefined && hasCallableTools) chatReq.parallel_tool_calls = body.parallel_tool_calls;
   if (body.reasoning?.effort !== undefined) {
     if (!["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(body.reasoning.effort)
       || (Array.isArray(reasoningEfforts) && !reasoningEfforts.includes(body.reasoning.effort))) {
@@ -676,7 +775,7 @@ function createChatToResponsesStream({
     emitTerminal,
     async handleEvent(parsed, abort, streamIdleTimeoutMs) {
       if (parsed.model) actualModel = parsed.model;
-      if (parsed.usage) {
+      if (parsed.usage && !isZeroTotalChatUsage(parsed.usage)) {
         reportedChatUsage = {
           ...reportedChatUsage, ...parsed.usage,
           prompt_tokens_details: { ...reportedChatUsage?.prompt_tokens_details, ...parsed.usage.prompt_tokens_details },

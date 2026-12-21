@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { prepareResponsesChatPayload } from "../src/responses-chat-payload.mjs";
 import { chatToResponses, forwardToChat, responsesToChat } from "../src/responses-bridge.mjs";
+import { regroupImageToolOutputs } from "../src/responses-tool-output.mjs";
 
-test("the image resize notice follows a complete parallel tool run without moving user messages", () => {
+test("the image resize notice and mid-tool user messages follow a complete parallel tool run in Chat conversion", () => {
   const call=id=>({type:"function_call",call_id:id,name:"read",arguments:"{}"});
   const result=id=>({type:"function_call_output",call_id:id,output:[{type:"input_image",image_url:"data:image/png;base64,fixture"}]});
   const notice={type:"message",role:"developer",content:"<image_resize_notice>fixture</image_resize_notice>"};
@@ -16,8 +17,10 @@ test("the image resize notice follows a complete parallel tool run without movin
     assert.deepEqual(JSON.parse(wire.messages[2].content),result("two").output);
   }
   const user={type:"message",role:"user",content:"new message"};
-  assert.deepEqual(layout(responsesToChat({...body,input:[call("one"),call("two"),result("one"),user,result("two")]})),
-    ["assistant","one","user","two"]);
+  const withUser={...body,input:[call("one"),call("two"),result("one"),user,result("two")]};
+  assert.equal(regroupImageToolOutputs(withUser),withUser);
+  assert.deepEqual(layout(responsesToChat(withUser)),
+    ["assistant","one","two","user"]);
   assert.deepEqual(layout(responsesToChat({...body,input:[call("one"),call("two"),result("one"),notice,result("one")]})),
     ["assistant","one","developer","one"]);
   assert.equal(body.input[3],notice);
@@ -399,7 +402,12 @@ test("Chat conversion preserves reasoning effort, validates advertised levels an
   const tool = { type: "function", name: "lookup", parameters: { type: "object" } };
   assert.deepEqual(responsesToChat({ ...base, tools: [tool], tool_choice: { type: "function", name: "lookup" } }).tool_choice,
     { type: "function", function: { name: "lookup" } });
-  for (const choice of ["auto", "none", "required"]) assert.equal(responsesToChat({ ...base, tool_choice: choice }).tool_choice, choice);
+  for (const choice of ["auto", "none", "required"]) assert.equal(responsesToChat({ ...base, tools: [tool], tool_choice: choice }).tool_choice, choice);
+  assert.equal(responsesToChat({ ...base, tool_choice: "auto", parallel_tool_calls: true }).tool_choice, undefined);
+  assert.equal(responsesToChat({ ...base, tool_choice: "auto", parallel_tool_calls: true }).parallel_tool_calls, undefined);
+  assert.equal(responsesToChat({ ...base, tools: [], tool_choice: "none", parallel_tool_calls: false }).tool_choice, undefined);
+  assert.equal(responsesToChat({ ...base, tools: [], tool_choice: "none", parallel_tool_calls: false }).parallel_tool_calls, undefined);
+  assert.equal(responsesToChat({ ...base, tool_choice: "required" }).tool_choice, "required");
   for (const invalid of [{ tools: {} }, { tools: [null] }, { tools: [{ type: "function" }] }, { tools: [tool], tool_choice: { type: "function", name: "missing" } },
     { tool_choice: "web_search" }, { reasoning: { effort: "future" } }, { text: { format: { type: "unknown" } } }]) {
     assert.throws(() => responsesToChat({ ...base, ...invalid }), error => error.code === "ccdx_responses_chat_incompatible");

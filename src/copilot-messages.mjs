@@ -4,6 +4,7 @@ import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
 import { markUpstreamHeaders } from "./stream-performance.mjs";
+import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
 import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 import {
   abortError,
@@ -124,7 +125,7 @@ async function* messageEvents(upstream, model, { signal } = {}) {
         break;
       }
       const choice = chunk.choices?.[0], delta = choice?.delta;
-      if (chunk.usage) usage = chunk.usage;
+      if (chunk.usage && !isZeroTotalChatUsage(chunk.usage)) usage = chunk.usage;
       if (!choice) continue;
       if (!started) {
         started = true;

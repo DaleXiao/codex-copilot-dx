@@ -256,7 +256,7 @@ function deferUserMessagesInsideToolCalls(items, audioSupport) {
         }
       } else if (
         isResponsesUserSideItem(item, audioSupport)
-        || (deferred.length > 0 && isResponsesDeveloperOrSystemMessage(item))
+        || isResponsesDeveloperOrSystemMessage(item)
       ) {
         deferred.push(item);
         changed = true;

@@ -135,6 +135,48 @@ test("responsesToChat defers user messages and trailing developer notices inject
   );
   // Original input array is never mutated.
   assert.equal(body.input[4].role, "user");
+
+  // Developer/system notice arriving BEFORE user steering (and standalone developer notice)
+  // must also be deferred while preserving relative order so call and result stay adjacent.
+  const devFirst = {
+    model: "gpt-5",
+    input: [
+      { type: "message", role: "user", content: "run tool" },
+      { type: "function_call", call_id: "c1", name: "read", arguments: "{\"a\":1}" },
+      { type: "message", role: "developer", content: "notice first" },
+      { type: "message", role: "user", content: "user steering second" },
+      { type: "function_call_output", call_id: "c1", output: "ok-1" },
+      { type: "message", role: "assistant", content: "done" },
+    ],
+  };
+  assert.deepEqual(
+    responsesToChat(devFirst).messages.map((message) => message.tool_call_id ? `tool:${message.tool_call_id}` : `${message.role}:${message.content ?? "calls"}`),
+    [
+      "user:run tool",
+      "assistant:calls",
+      "tool:c1",
+      "developer:notice first",
+      "user:user steering second",
+      "assistant:done",
+    ],
+  );
+
+  const devOnly = {
+    model: "gpt-5",
+    input: [
+      { type: "function_call", call_id: "c2", name: "stat", arguments: "{}" },
+      { type: "message", role: "developer", content: "standalone notice" },
+      { type: "function_call_output", call_id: "c2", output: "ok-2" },
+    ],
+  };
+  assert.deepEqual(
+    responsesToChat(devOnly).messages.map((message) => message.tool_call_id ? `tool:${message.tool_call_id}` : `${message.role}:${message.content ?? "calls"}`),
+    [
+      "assistant:calls",
+      "tool:c2",
+      "developer:standalone notice",
+    ],
+  );
 });
 
 test("responsesToChat does not defer turns after unanswered calls and preserves reused call_id ordering", () => {

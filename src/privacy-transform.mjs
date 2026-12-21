@@ -264,41 +264,6 @@ export function isStrictClaudeCodeBillingHeader(text) {
   }
   return seen.has("cc_version") && seen.has("cc_entrypoint");
 }
-
-function isSignedAnthropicAssistantTurn(message) {
-  if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
-  const content = message.content;
-  for (let i = 0; i < content.length; i++) {
-    const block = content[i];
-    if ((block?.type === "thinking" && typeof block.signature === "string" && block.signature.length > 0)
-      || (block?.type === "redacted_thinking" && typeof block.data === "string" && block.data.length > 0)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isSignedGeminiModelTurn(entry) {
-  if (entry?.role !== "model" || !Array.isArray(entry.parts)) return false;
-  const parts = entry.parts;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if ((typeof part?.thoughtSignature === "string" && part.thoughtSignature.length > 0)
-      || (typeof part?.thought_signature === "string" && part.thought_signature.length > 0)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isSignedGeminiFunctionCallPart(part) {
-  if (!part || typeof part !== "object" || !part.functionCall?.args) return false;
-  for (const key in part) {
-    if (!Object.hasOwn(part, key)) continue;
-    if (key !== "functionCall" && key !== "thoughtSignature" && key !== "thought_signature") return false;
-  }
-  return true;
-}
 function parseToolArguments(text) {
   return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
     ? JSON.rawJSON(context.source) : value);
@@ -344,11 +309,11 @@ function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) 
   }
 }
 function requestTexts(body, protocol) {
-  const items = [], signedItems = [], nested = [];
-  const pushItem = (target, parent, key, text, fieldPath, nestedEntry = null) => {
+  const items = [], nested = [];
+  const add = (parent, key, text, fieldPath, nestedEntry = null) => {
     if (text && !(text.startsWith("data:") && embeddedMedia.test(text))) {
       const secret = typeof key === "string" && secretKeyPattern.test(key);
-      target.push({
+      items.push({
         parent,
         key,
         text,
@@ -359,16 +324,14 @@ function requestTexts(body, protocol) {
       });
     }
   };
-  const add = (parent, key, text, fieldPath, nestedEntry = null) => pushItem(items, parent, key, text, fieldPath, nestedEntry);
-  const addSigned = (parent, key, text, fieldPath, nestedEntry = null) => pushItem(signedItems, parent, key, text, fieldPath, nestedEntry);
-  const text = (parent, key, fieldPath, sink = add) => {
+  const text = (parent, key, fieldPath) => {
     const val = parent?.[key];
-    if (typeof val === "string") sink(parent, key, val, fieldPath);
+    if (typeof val === "string") add(parent, key, val, fieldPath);
     else if (Array.isArray(val)) for (let i = 0; i < val.length; i++) {
       const block = val[i];
       if (!block) continue;
       const blockPath = step(fieldPath, i);
-      if (TEXT_BLOCK_TYPES.has(block.type)) sink(block, "text", block.text, step(blockPath, "text"));
+      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
       else if (block.type === "document") {
         if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
         if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
@@ -377,18 +340,18 @@ function requestTexts(body, protocol) {
       }
     }
   };
-  const args = (parent, key, fieldPath, sink = add) => {
+  const args = (parent, key, fieldPath) => {
     if (typeof parent[key] === "string") {
       try {
         const original = parent[key];
         const parsed = JSON.parse(original);
         const box = { value: parsed };
         const entry = { path: fieldPath, original, box, dirty: false };
-        if (typeof parsed === "string") sink(box, "value", parsed, null, entry);
-        else leaves(parsed, null, sink, true, entry);
+        if (typeof parsed === "string") add(box, "value", parsed, null, entry);
+        else leaves(parsed, null, add, true, entry);
         nested.push(entry);
       } catch { throw privacyFailure("arguments_invalid"); }
-    } else leaves(parent[key], fieldPath, sink, true);
+    } else leaves(parent[key], fieldPath, add, true);
   };
   const descriptions = (value, valuePath) => {
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
@@ -421,17 +384,13 @@ function requestTexts(body, protocol) {
       for (let c = 0; c < contents.length; c++) {
         const parts = contents[c]?.parts;
         if (!Array.isArray(parts)) continue;
-        const signedTurn = isSignedGeminiModelTurn(contents[c]);
         const pp = step(step(cp, c), "parts");
         for (let p = 0; p < parts.length; p++) {
           const part = parts[p];
           if (part?.thought) continue;
           const itemPath = step(pp, p);
-          if (typeof part?.text === "string") (signedTurn ? addSigned : add)(part, "text", part.text, step(itemPath, "text"));
-          if (part?.functionCall?.args) {
-            const callSink = signedTurn && isSignedGeminiFunctionCallPart(part) ? addSigned : add;
-            leaves(part.functionCall.args, step(step(itemPath, "functionCall"), "args"), callSink, true);
-          }
+          if (typeof part?.text === "string") add(part, "text", part.text, step(itemPath, "text"));
+          if (part?.functionCall?.args) leaves(part.functionCall.args, step(step(itemPath, "functionCall"), "args"), add, true);
           if (part?.functionResponse?.response) leaves(part.functionResponse.response, step(step(itemPath, "functionResponse"), "response"), add, true);
         }
       }
@@ -464,8 +423,7 @@ function requestTexts(body, protocol) {
         const message = messages[m];
         if (!message || typeof message !== "object") continue;
         const msgPath = step(mp, m);
-        const signedTurn = protocol === "messages" && isSignedAnthropicAssistantTurn(message);
-        text(message, "content", step(msgPath, "content"), signedTurn ? addSigned : add);
+        text(message, "content", step(msgPath, "content"));
         const calls = message.tool_calls;
         if (Array.isArray(calls)) {
           const tcp = step(msgPath, "tool_calls");
@@ -477,7 +435,7 @@ function requestTexts(body, protocol) {
           const mcp = step(msgPath, "content");
           for (let b = 0; b < message.content.length; b++) {
             const block = message.content[b], bp = step(mcp, b);
-            if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"), signedTurn ? addSigned : add);
+            if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"));
             if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content", step(bp, "content"));
           }
         }
@@ -524,7 +482,7 @@ function requestTexts(body, protocol) {
     }
   }
   if (protocol === "search") leaves(body.commands, step(null, "commands"), add);
-  return { items, signedItems, nested };
+  return { items, nested };
 }
 function ruleSpans(text, personal) {
   const spans = [];
@@ -810,54 +768,12 @@ export function collectPrivacyTextSpans(text, modelSpans, { personal = false, ru
   return merged;
 }
 
-function replaceKnownValuesInSignedText(text, knownEntries) {
-  const placeholderRanges = [];
-  if (text.includes(TOKEN_START)) {
-    let at = 0;
-    while ((at = text.indexOf(TOKEN_START, at)) !== -1) {
-      if (wholeTokenPattern.test(text.slice(at, at + 33))) {
-        placeholderRanges.push([at, at + 33]);
-        at += 33;
-      } else {
-        at += TOKEN_START.length;
-      }
-    }
-  }
-  const insidePlaceholder = (start, end) => placeholderRanges.some(([ps, pe]) => start < pe && end > ps);
-  const matches = [];
-  for (let i = 0; i < knownEntries.length; i++) {
-    const { value, token, wordStart, wordEnd } = knownEntries[i];
-    let from = 0;
-    while ((from = text.indexOf(value, from)) !== -1) {
-      const end = from + value.length;
-      if (!insidePlaceholder(from, end)
-        && !(wordStart && from > 0 && asciiIdentChar.test(text[from - 1]))
-        && !(wordEnd && end < text.length && asciiIdentChar.test(text[end]))) {
-        matches.push({ start: from, end, token });
-      }
-      from += value.length;
-    }
-  }
-  if (!matches.length) return null;
-  matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
-  let cursor = 0, out = "", count = 0;
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    if (match.start < cursor) continue;
-    out += text.slice(cursor, match.start) + match.token;
-    cursor = match.end;
-    count++;
-  }
-  return count ? { text: out + text.slice(cursor), count } : null;
-}
-
 export async function maskPrivacyRequest(body, { protocol, client = "api", personal = false, secret, find, signal, onPlan, onTiming, rules = ruleSpans, seedMappings }) {
   const started=onTiming&&performance.now();
-  const { items, signedItems, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
+  const { items, nested } = requestTexts(body, protocol), texts = items.map(item => item.text);
   let copy = body, cloned = null;
-  let bytes = texts.reduce((n, text) => n + Buffer.byteLength(text), 0);
-  if (signedItems.length) bytes += signedItems.reduce((n, item) => n + Buffer.byteLength(item.text), 0);
-  if (items.length + signedItems.length > 8192 || bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
+  const bytes=texts.reduce((n,text)=>n+Buffer.byteLength(text),0);
+  if (items.length > 8192 || bytes > 8 * 1024 * 1024) throw privacyFailure("request_too_large");
   const measure=onTiming&&bytes>=512*1024;
   const scanEnd=measure&&performance.now();
   const found=texts.length?await find(texts,{signal,onPlan}):[];
@@ -903,34 +819,6 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
         item.nestedEntry.dirty = true;
       } else {
         copy = cowSetPath(copy, cloned ??= new Set(), item.path, masked);
-      }
-    }
-  }
-  if (signedItems.length && values.size) {
-    const byValue = new Map();
-    for (const [token, value] of values) {
-      if (value && !wholeTokenPattern.test(value) && !byValue.has(value)) byValue.set(value, token);
-    }
-    const knownEntries = [...byValue.entries()]
-      .sort((a, b) => b[0].length - a[0].length)
-      .map(([value, token]) => ({
-        value,
-        token,
-        wordStart: asciiWordChar.test(value[0]),
-        wordEnd: asciiWordChar.test(value[value.length - 1]),
-      }));
-    if (knownEntries.length) {
-      for (let i = 0; i < signedItems.length; i++) {
-        const item = signedItems[i];
-        const replaced = replaceKnownValuesInSignedText(item.text, knownEntries);
-        if (!replaced) continue;
-        total.count += replaced.count;
-        if (item.nestedEntry) {
-          setField(item.parent, item.key, replaced.text);
-          item.nestedEntry.dirty = true;
-        } else {
-          copy = cowSetPath(copy, cloned ??= new Set(), item.path, replaced.text);
-        }
       }
     }
   }

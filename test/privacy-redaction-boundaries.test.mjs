@@ -9,43 +9,29 @@ import {
 
 const SECRET = Buffer.from("ccdx-privacy-test-secret-0123456789abcdef");
 
-test("signed Anthropic assistant turns preserve text and tool_use.input without minting new spans while re-masking known values", async () => {
+
+test("signed Anthropic assistant turns preserve thinking/redacted_thinking while scanning fresh unmapped secrets in sibling text and tool_use.input", async () => {
   const seenTexts = [];
-  const existingEmail = "alice.internal@corp.local";
+  const freshEmail = "fresh.unmapped@acme-corp.org";
+  const freshToken = "ghp_" + "Z".repeat(36);
   const body = {
     model: "claude-opus-4-6",
     messages: [
-      { role: "user", content: `Please write a file referencing ${existingEmail}` },
+      { role: "user", content: "Proceed with the plan" },
       {
         role: "assistant",
         content: [
-          { type: "thinking", thinking: "plan", signature: "sig_sealed_turn_1" },
-          { type: "text", text: `Writing to bob.signed@corp.local and ${existingEmail}` },
+          { type: "thinking", thinking: "opaque signed thought", signature: "sig_sealed_turn_1" },
+          { type: "redacted_thinking", data: "opaque_redacted_payload_1" },
+          { type: "text", text: `Contact ${freshEmail} using ${freshToken} and fresh_ner_secret_xyz` },
           {
             type: "tool_use",
             id: "toolu_1",
             name: "Write",
             input: {
               path: "/tmp/out.txt",
-              content: `contact ${existingEmail} or password=signed_only_literal`,
+              content: `owner=${freshEmail} token=${freshToken} ref=fresh_ner_secret_xyz`,
             },
-          },
-        ],
-      },
-      {
-        role: "user",
-        content: [
-          { type: "tool_result", tool_use_id: "toolu_1", content: "password=unmasked_result_secret" },
-        ],
-      },
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            id: "toolu_2",
-            name: "Write",
-            input: { content: "password=unsigned_turn_secret" },
           },
         ],
       },
@@ -58,38 +44,37 @@ test("signed Anthropic assistant turns preserve text and tool_use.input without 
     secret: SECRET,
     find: async (texts) => {
       seenTexts.push(...texts);
-      return texts.map(() => []);
+      return texts.map((t) => {
+        const idx = t.indexOf("fresh_ner_secret_xyz");
+        return idx >= 0
+          ? [{ start: Buffer.byteLength(t.slice(0, idx)), end: Buffer.byteLength(t.slice(0, idx + "fresh_ner_secret_xyz".length)), label: "common_secret", score: 0.99 }]
+          : [];
+      });
     },
   });
 
-  // Signed assistant text and tool_use.input were NOT sent to NER find().
-  assert.equal(seenTexts.some((t) => t.includes("bob.signed@corp.local")), false);
-  assert.equal(seenTexts.some((t) => t.includes("signed_only_literal")), false);
+  // Signed thinking and redacted_thinking blocks remain untouched and are not sent to NER.
+  assert.deepEqual(session.body.messages[1].content[0], body.messages[1].content[0]);
+  assert.deepEqual(session.body.messages[1].content[1], body.messages[1].content[1]);
+  assert.equal(seenTexts.some((t) => t.includes("opaque signed thought")), false);
+  assert.equal(seenTexts.some((t) => t.includes("opaque_redacted_payload_1")), false);
 
-  // Known secret/email from user message IS re-masked to the exact same placeholder in the signed turn.
-  const userMasked = session.body.messages[0].content;
-  const placeholderMatch = userMasked.match(/\{\{CCDX_[a-f0-9]{24}\}\}/);
-  assert.ok(placeholderMatch);
-  const emailPlaceholder = placeholderMatch[0];
-
-  assert.equal(
-    session.body.messages[1].content[1].text,
-    `Writing to bob.signed@corp.local and ${emailPlaceholder}`,
-  );
-  assert.equal(
-    session.body.messages[1].content[2].input.content,
-    `contact ${emailPlaceholder} or password=signed_only_literal`,
-  );
-
-  // User tool_result and unsigned assistant tool_use.input are still masked normally.
-  assert.equal(session.body.messages[2].content[0].content.includes("unmasked_result_secret"), false);
-  assert.equal(session.body.messages[3].content[0].input.content.includes("unsigned_turn_secret"), false);
+  // Ordinary sibling text and tool_use.input ARE scanned and fresh unmapped sensitive values are masked.
+  assert.equal(seenTexts.some((t) => t.includes(freshEmail)), true);
+  assert.equal(session.body.messages[1].content[2].text.includes(freshEmail), false);
+  assert.equal(session.body.messages[1].content[2].text.includes(freshToken), false);
+  assert.equal(session.body.messages[1].content[2].text.includes("fresh_ner_secret_xyz"), false);
+  assert.equal(session.body.messages[1].content[3].input.content.includes(freshEmail), false);
+  assert.equal(session.body.messages[1].content[3].input.content.includes(freshToken), false);
+  assert.equal(session.body.messages[1].content[3].input.content.includes("fresh_ner_secret_xyz"), false);
+  assert.equal(session.restoreText(session.body.messages[1].content[2].text), body.messages[1].content[2].text);
+  assert.equal(session.restoreText(session.body.messages[1].content[3].input.content), body.messages[1].content[3].input.content);
 });
 
-test("signed Gemini model turns preserve text and pure functionCall.args while re-masking seedMappings and masking unsigned/mixed parts", async () => {
+test("signed Gemini model turns preserve thought parts and signatures while scanning fresh unmapped secrets in sibling text and functionCall.args", async () => {
   const seenTexts = [];
-  const seededPlaceholder = "{{CCDX_111111111111111111111111}}";
-  const seededSecret = "seeded-api-value-99";
+  const freshTokenA = "ghp_" + "A".repeat(36);
+  const freshTokenB = "ghp_" + "B".repeat(36);
   const body = {
     request: {
       contents: [
@@ -97,16 +82,10 @@ test("signed Gemini model turns preserve text and pure functionCall.args while r
         {
           role: "model",
           parts: [
-            { text: "internal thought", thought: true, thoughtSignature: "gemini_sig_abc" },
-            { text: `Answer with ${seededSecret} and password=only_in_signed_gemini` },
-            { functionCall: { name: "Write", args: { body: `using ${seededSecret} and password=in_signed_call` } } },
-            // A part with more than functionCall/thoughtSignature must still be masked.
-            { text: "extra", functionCall: { name: "Run", args: { cmd: "password=in_mixed_part" } } },
+            { text: "internal thought", thought: true, thoughtSignature: "gemini_sig_thought" },
+            { text: `Visible reply carrying ${freshTokenA} and fresh_ner_gemini_xyz`, thoughtSignature: "gemini_sig_text" },
+            { functionCall: { name: "Write", args: { body: `args carrying ${freshTokenB} and fresh_ner_gemini_xyz` } }, thoughtSignature: "gemini_sig_call" },
           ],
-        },
-        {
-          role: "user",
-          parts: [{ functionResponse: { name: "Write", response: { out: "password=in_tool_response" } } }],
         },
       ],
     },
@@ -115,21 +94,33 @@ test("signed Gemini model turns preserve text and pure functionCall.args while r
   const session = await maskPrivacyRequest(body, {
     protocol: "gemini",
     secret: SECRET,
-    seedMappings: new Map([[seededPlaceholder, seededSecret]]),
     find: async (texts) => {
       seenTexts.push(...texts);
-      return texts.map(() => []);
+      return texts.map((t) => {
+        const idx = t.indexOf("fresh_ner_gemini_xyz");
+        return idx >= 0
+          ? [{ start: Buffer.byteLength(t.slice(0, idx)), end: Buffer.byteLength(t.slice(0, idx + "fresh_ner_gemini_xyz".length)), label: "common_secret", score: 0.99 }]
+          : [];
+      });
     },
   });
 
-  assert.equal(seenTexts.some((t) => t.includes("only_in_signed_gemini")), false);
-  assert.equal(seenTexts.some((t) => t.includes("in_signed_call")), false);
-
   const modelParts = session.body.request.contents[1].parts;
-  assert.equal(modelParts[1].text, `Answer with ${seededPlaceholder} and password=only_in_signed_gemini`);
-  assert.equal(modelParts[2].functionCall.args.body, `using ${seededPlaceholder} and password=in_signed_call`);
-  assert.equal(modelParts[3].functionCall.args.cmd.includes("in_mixed_part"), false);
-  assert.equal(session.body.request.contents[2].parts[0].functionResponse.response.out.includes("in_tool_response"), false);
+  // thought=true part and all thoughtSignature metadata remain untouched.
+  assert.deepEqual(modelParts[0], body.request.contents[1].parts[0]);
+  assert.equal(seenTexts.some((t) => t.includes("internal thought")), false);
+  assert.equal(modelParts[1].thoughtSignature, "gemini_sig_text");
+  assert.equal(modelParts[2].thoughtSignature, "gemini_sig_call");
+
+  // Fresh unmapped sensitive values in sibling text and functionCall.args ARE scanned and masked.
+  assert.equal(seenTexts.some((t) => t.includes(freshTokenA)), true);
+  assert.equal(seenTexts.some((t) => t.includes(freshTokenB)), true);
+  assert.equal(modelParts[1].text.includes(freshTokenA), false);
+  assert.equal(modelParts[1].text.includes("fresh_ner_gemini_xyz"), false);
+  assert.equal(modelParts[2].functionCall.args.body.includes(freshTokenB), false);
+  assert.equal(modelParts[2].functionCall.args.body.includes("fresh_ner_gemini_xyz"), false);
+  assert.equal(session.restoreText(modelParts[1].text), body.request.contents[1].parts[1].text);
+  assert.equal(session.restoreText(modelParts[2].functionCall.args.body), body.request.contents[1].parts[2].functionCall.args.body);
 });
 
 test("cursor token fields and prefixes are not masked as SECRET while credential tokens stay masked", async () => {

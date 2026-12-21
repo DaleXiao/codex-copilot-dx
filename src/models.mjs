@@ -37,7 +37,22 @@ export function isGeminiModelId(model) {
 }
 
 export function isGemini4OrLaterModelId(model) {
-  return typeof model === "string" && /(?:^|[/.])gemini-(?:[4-9]|\d{2,})(?:[._-]|$)/i.test(model);
+  return typeof model === "string"
+    && /(?:^|[/.])gemini-(?:(?:[4-9]|\d{2,})(?:[._-]|$)|helium(?:[._-]|$))/i.test(model);
+}
+
+export function canonicalGeminiModelId(model) {
+  if (typeof model !== "string") return "";
+  const normalized = model.trim().toLowerCase().replace(/^models\//, "");
+  if (normalized === "gemini-helium") return "gemini-4-helium";
+  if (normalized.startsWith("gemini-helium-")) return "gemini-4-" + normalized.slice("gemini-".length);
+  return normalized;
+}
+
+export function isEquivalentGeminiModelId(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const canonical = canonicalGeminiModelId(left);
+  return Boolean(canonical) && canonical === canonicalGeminiModelId(right);
 }
 
 export function modelIsResponsesOnly(model) {

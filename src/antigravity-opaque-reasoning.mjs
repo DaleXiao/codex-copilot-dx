@@ -1,15 +1,21 @@
 import { createHash } from "node:crypto";
 import { canonicalAntigravityJSON } from "./antigravity-history.mjs";
+import { isEquivalentGeminiModelId } from "./models.mjs";
 
 export const MAX_OPAQUE_LENGTH = 1024 * 1024;
 const MAX_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_AGE_MS = 60 * 60 * 1000;
-const GEMINI4_OPAQUE_MODEL = /^(?:ccdx-copilot-)?gemini-4(?:-|$)/i;
+const COPILOT_PREFIX = /^ccdx-copilot-/i;
+const GEMINI4_OPAQUE_MODEL = /^(?:ccdx-copilot-)?gemini-(?:4(?:-|$)|helium(?:-|$))/i;
 
 // Cross-model compatibility still needs verification against Copilot.
 export function compatibleOpaqueReasoningModel(storedModel, targetModel, allowFamily = false) {
   if (typeof storedModel !== "string" || !storedModel || typeof targetModel !== "string" || !targetModel) return false;
   if (storedModel === targetModel) return true;
+  if (COPILOT_PREFIX.test(storedModel) === COPILOT_PREFIX.test(targetModel)
+    && isEquivalentGeminiModelId(storedModel.replace(COPILOT_PREFIX, ""), targetModel.replace(COPILOT_PREFIX, ""))) {
+    return true;
+  }
   return allowFamily && GEMINI4_OPAQUE_MODEL.test(storedModel) && GEMINI4_OPAQUE_MODEL.test(targetModel);
 }
 

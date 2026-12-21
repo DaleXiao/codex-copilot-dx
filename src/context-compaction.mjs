@@ -98,12 +98,16 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
               try {
                 const result = await summarize(text, { ...deferredOptions, signal, requestId, onActivity, onUsage: value => { counts = value; } });
                 counts = result?.usage || counts || {};signal.throwIfAborted();
-                if (!result?.text?.trim() || Buffer.byteLength(result.text) > 512 * 1024) throw fail("ccdx_compaction_result_invalid", "The source returned no usable compression summary.");
+                const hasNativeCompaction = protocol === "responses" && plan.chunks.length === 1
+                  && result?.compactionItem?.type === "compaction"
+                  && typeof result.compactionItem.encrypted_content === "string"
+                  && result.compactionItem.encrypted_content.length > 0;
+                if (!hasNativeCompaction && (!result?.text?.trim() || Buffer.byteLength(result.text) > 512 * 1024)) throw fail("ccdx_compaction_result_invalid", "The source returned no usable compression summary.");
                 failedUsage ||= !Number.isSafeInteger(counts.input_tokens) || !Number.isSafeInteger(counts.output_tokens);
                 for (const field of ["input_tokens", "output_tokens"]) if (Number.isSafeInteger(counts[field]) && counts[field] >= 0) usage[field] = (usage[field] || 0) + counts[field];
                 const cachedTokens = counts.input_tokens_details?.cached_tokens;missingCached ||= !Number.isSafeInteger(cachedTokens);
                 if (Number.isSafeInteger(cachedTokens) && cachedTokens >= 0) usage.cached_input_tokens = (usage.cached_input_tokens || 0) + cachedTokens;
-                return result.text;
+                return hasNativeCompaction ? { compactionItem: result.compactionItem } : result.text;
               } finally {
                 if (counts) {
                   const cachedTokens = counts.input_tokens_details?.cached_tokens;
@@ -125,7 +129,10 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
           if (summaries.length > 1) text = await summary("Combine these continuation summaries. Preserve all distinct facts, constraints, failures and unresolved work:\n" + summaries.map((value, index) => `[Segment ${index + 1}]\n${value}`).join("\n\n"));
           signal.throwIfAborted();let result;
           if (protocol === "responses") {
-            const encrypted_content = sealContextCompaction(restoreText(text), { key: sealKey, scope }), rewritten = plan.rewriteItem({ type: "compaction", id: "cmp_ccdx_" + randomUUID(), encrypted_content });
+            const replacementItem = typeof text === "object" && text?.compactionItem
+              ? text.compactionItem
+              : { type: "compaction", id: "cmp_ccdx_" + randomUUID(), encrypted_content: sealContextCompaction(restoreText(text), { key: sealKey, scope }) };
+            const rewritten = plan.rewriteItem(replacementItem);
             const returnedUsage = failedUsage ? undefined : { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, total_tokens: usage.input_tokens + usage.output_tokens,
               ...(missingCached ? {} : { input_tokens_details: { cached_tokens: usage.cached_input_tokens } }) };
             const output = compactionItems(rewritten, protocol).map(item => item && (item.type === "message" || item.type === undefined && item.role)

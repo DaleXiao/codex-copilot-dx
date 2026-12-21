@@ -6,7 +6,7 @@ import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { withFileLock } from "./lock.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 
-const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, DEFAULT_LOCK_TIMEOUT_MS = 1000;
+const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, MAX_UNCERTAIN_ATTEMPTS = 64, DEFAULT_LOCK_TIMEOUT_MS = 1000;
 const APPS = new Set(["codex_app", "codex_cli", "codex", "claude_app", "claude_code", "claude", "gemini_app", "api"]);
 const PHASES = new Set(["local", "send", "headers", "stream", "upstream", "unknown"]);
 export const failureHistoryPath = (home = os.homedir()) => path.join(home, ".local", "share", "codex-copilot-dx", "failure-history.json");
@@ -66,10 +66,13 @@ function parseState(text, now) {
     }
     if (counts.size) writers.set(id, { at: entry.at, counts });
   }
-  return { buckets, writers };
+  const writersEvictedAt = Number.isSafeInteger(parsed?.writers_evicted_at) && keep(now, hour(parsed.writers_evicted_at))
+    ? parsed.writers_evicted_at
+    : 0;
+  return { buckets, writers, writersEvictedAt };
 }
 
-function serializeWriters(writers, now, currentWriterId) {
+function serializeWriters(writers, now, currentWriterId, previousEvictedAt = 0) {
   const entries = [];
   for (const [id, entry] of writers.entries()) {
     if (!Number.isSafeInteger(entry?.at) || !keep(now, hour(entry.at))) continue;
@@ -89,14 +92,26 @@ function serializeWriters(writers, now, currentWriterId) {
   });
   const kept = [];
   let totalBytes = 0;
+  let evictedAt = Number.isSafeInteger(previousEvictedAt) && keep(now, hour(previousEvictedAt))
+    ? previousEvictedAt
+    : 0;
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
-    if (kept.length >= MAX_WRITERS) break;
-    if (kept.length > 0 && totalBytes + entry.bytes > MAX_WRITER_BYTES) continue;
+    if (kept.length >= MAX_WRITERS || (kept.length > 0 && totalBytes + entry.bytes > MAX_WRITER_BYTES)) {
+      if (entry.at > evictedAt) evictedAt = entry.at;
+      continue;
+    }
     kept.push(entry.serialized);
     totalBytes += entry.bytes;
   }
-  return kept.reverse();
+  return { writers: kept.reverse(), writersEvictedAt: evictedAt };
+}
+
+function coversCounts(onDisk, expected) {
+  for (const [key, entry] of expected.entries()) {
+    if ((onDisk.get(key)?.count || 0) < entry.count) return false;
+  }
+  return true;
 }
 
 const options = { encoding: "utf8", maxBytes: MAX_BYTES };
@@ -126,19 +141,72 @@ export function createFailureHistory({
     ? writeFile
     : (target, data, opts) => atomicWriteFile(target, data, { ...opts, syncDirectory: syncDir });
   let buckets = new Map(), saving, cached, clock, dirty = false, needsDirSync = false;
-  const emitted = new Map(), confirmed = new Map();
+  const emitted = new Map(), confirmed = new Map(), uncertain = new Map();
   if (file) try { buckets = parseState(readBoundedFileSync(file, options), now()).buckets; } catch { /* Optional local history is not required for startup. */ }
+  function pruneUncertain(current) {
+    for (const [key, entry] of uncertain.entries()) {
+      if (!keep(current, entry.hour) || !entry.attempts.length) uncertain.delete(key);
+    }
+  }
+  function clearUncertainThrough(key, count) {
+    const record = uncertain.get(key);
+    if (!record) return;
+    record.attempts = record.attempts.filter(item => item.count > count);
+    if (!record.attempts.length) uncertain.delete(key);
+  }
   function markConfirmed(counts, current) {
     pruneConfirmed(confirmed, current);
     for (const [key, entry] of counts.entries()) {
       if (!keep(current, entry.hour)) continue;
       const prev = confirmed.get(key)?.count || 0;
-      if (entry.count > prev) confirmed.set(key, { hour: entry.hour, count: entry.count });
+      const next = Math.max(prev, entry.count);
+      if (next > prev) confirmed.set(key, { hour: entry.hour, count: next });
+      clearUncertainThrough(key, next);
+    }
+  }
+  function recordUncertain(counts, attemptAt) {
+    pruneUncertain(attemptAt);
+    for (const [key, entry] of counts.entries()) {
+      if (!keep(attemptAt, entry.hour)) continue;
+      const confirmedCount = confirmed.get(key)?.count || 0;
+      if (entry.count <= confirmedCount) continue;
+      let record = uncertain.get(key);
+      if (!record) uncertain.set(key, record = { hour: entry.hour, attempts: [] });
+      const last = record.attempts.at(-1);
+      if (last && last.count >= entry.count) continue;
+      if (last && last.at === attemptAt) {
+        last.count = Math.max(last.count, entry.count);
+      } else {
+        record.attempts.push({ count: entry.count, at: attemptAt });
+        if (record.attempts.length > MAX_UNCERTAIN_ATTEMPTS) {
+          const [first, second] = record.attempts.splice(0, 2);
+          record.attempts.unshift({ count: Math.max(first.count, second.count), at: first.at });
+        }
+      }
+    }
+  }
+  function resolveEvictedUncertain(writersEvictedAt, current) {
+    pruneUncertain(current);
+    if (!writersEvictedAt) return;
+    for (const [key, record] of uncertain.entries()) {
+      if (!keep(current, record.hour)) { uncertain.delete(key); continue; }
+      let evictedCount = 0;
+      const remaining = [];
+      for (const item of record.attempts) {
+        if (item.at <= writersEvictedAt) evictedCount = Math.max(evictedCount, item.count);
+        else remaining.push(item);
+      }
+      if (evictedCount > 0) {
+        const prev = confirmed.get(key)?.count || 0;
+        if (evictedCount > prev) confirmed.set(key, { hour: record.hour, count: evictedCount });
+      }
+      if (remaining.length) record.attempts = remaining;
+      else uncertain.delete(key);
     }
   }
   function flush(lockTimeoutMs = defaultLockTimeoutMs) {
     if (!file || saving || (!dirty && !needsDirSync)) return saving;
-    let failed = false, clearedDirty = false, attemptedPersist = false, pendingConfirmed = null, pendingConfirmedAt = 0;
+    let failed = false, clearedDirty = false, attemptedPersist = false, verifiedCommitted = false, pendingConfirmed = null, pendingConfirmedAt = 0;
     const timeoutMs = Number.isSafeInteger(lockTimeoutMs) && lockTimeoutMs > 0 ? lockTimeoutMs : defaultLockTimeoutMs;
     saving = withFileLock(file + ".lock", async () => {
       if (!dirty && needsDirSync && (!hasCustomWriteFile || hasCustomSyncDirectory)) {
@@ -154,12 +222,14 @@ export function createFailureHistory({
       const current = now();
       prune(emitted, current);
       pruneConfirmed(confirmed, current);
+      pruneUncertain(current);
       const snapshot = cloneBuckets(emitted);
-      let state = { buckets: new Map(), writers: new Map() };
+      let state = { buckets: new Map(), writers: new Map(), writersEvictedAt: 0 };
       try { state = parseState(await readBoundedFile(file, options), current); }
       catch { /* Start a fresh bounded projection on unreadable history. */ }
       const previous = state.writers.get(writerId)?.counts || new Map();
       if (previous.size) markConfirmed(previous, current);
+      else resolveEvictedUncertain(state.writersEvictedAt, current);
       const nextCounts = new Map();
       let changed = false;
       for (const row of values(snapshot)) {
@@ -182,11 +252,30 @@ export function createFailureHistory({
       if (changed || (needsDirSync && hasCustomWriteFile && !hasCustomSyncDirectory)) {
         if (nextCounts.size) state.writers.set(writerId, { at: current, counts: nextCounts });
         else state.writers.delete(writerId);
-        const writers = serializeWriters(state.writers, current, writerId);
+        const { writers, writersEvictedAt } = serializeWriters(state.writers, current, writerId, state.writersEvictedAt);
+        const payload = JSON.stringify({
+          rows: values(state.buckets),
+          writers,
+          ...(writersEvictedAt ? { writers_evicted_at: writersEvictedAt } : {}),
+        });
         attemptedPersist = true;
         pendingConfirmed = nextCounts;
         pendingConfirmedAt = current;
-        await persistFile(file, JSON.stringify({ rows: values(state.buckets), writers }), { mode: 0o600, preserveMode: false });
+        try {
+          await persistFile(file, payload, { mode: 0o600, preserveMode: false });
+        } catch (error) {
+          if (error?.committed === undefined) {
+            try {
+              const verified = parseState(await readBoundedFile(file, options), current);
+              const onDisk = verified.writers.get(writerId)?.counts;
+              if (onDisk?.size) {
+                markConfirmed(onDisk, current);
+                if (coversCounts(onDisk, nextCounts)) verifiedCommitted = true;
+              }
+            } catch { /* File missing or unreadable; leave commit state unresolved. */ }
+          }
+          throw error;
+        }
         markConfirmed(nextCounts, current);
         needsDirSync = false;
         return true;
@@ -199,12 +288,15 @@ export function createFailureHistory({
       return true;
     }, { timeoutMs }).catch((error) => {
       failed = true;
-      if (error?.committed) {
+      if (error?.committed === true || verifiedCommitted) {
         if (pendingConfirmed) markConfirmed(pendingConfirmed, pendingConfirmedAt);
         needsDirSync = true;
+      } else if (error?.committed === false) {
+        if (clearedDirty) dirty = true;
       } else {
         if (clearedDirty) dirty = true;
         if (attemptedPersist) needsDirSync = true;
+        if (pendingConfirmed) recordUncertain(pendingConfirmed, pendingConfirmedAt);
       }
       return false;
       /* An I/O error cannot delay or fail inference. */

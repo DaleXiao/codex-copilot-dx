@@ -453,6 +453,90 @@ test("failure history never double-counts and requires confirmed directory sync 
   longLivedSync.record(event);
   assert.equal(await longLivedSync.flush(), true);
   assert.equal(createFailureHistory({ file: fileCommittedEviction, now: () => committedClock }).snapshot().total, 34);
+
+  // Case 6: unmarked post-rename EIO while committed file is hidden (preventing immediate read-back), followed by
+  // restoring the file and 32 other writers evicting writer A's receipt, must not double-count on A's next flush.
+  const fileUnmarkedEviction = path.join(dir, "unmarked-evicted-receipt-history.json");
+  const fileUnmarkedHidden = path.join(dir, "unmarked-evicted-receipt-history.json.hidden");
+  let unmarkedClock = Date.parse("2026-11-20T06:00:00Z");
+  let unmarkedMode = "commit_hide_and_throw";
+  let writerAId = null;
+  const writerUnmarked = createFailureHistory({
+    file: fileUnmarkedEviction,
+    now: () => unmarkedClock,
+    writeFile: async (target, data, opts) => {
+      if (unmarkedMode === "commit_hide_and_throw") {
+        unmarkedMode = "fail_before_write";
+        await atomicWriteFile(target, data, opts);
+        writerAId = JSON.parse(data).writers[0].id;
+        await fs.rename(target, fileUnmarkedHidden);
+        const error = new Error("simulated unmarked post-rename EIO with hidden file");
+        error.code = "EIO";
+        throw error;
+      }
+      if (unmarkedMode === "fail_before_write") {
+        const error = new Error("simulated pre-write retry failure");
+        error.code = "EIO";
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerUnmarked.record(event);
+  assert.equal(await writerUnmarked.flush(), false);
+  assert.ok(writerAId);
+  await fs.rename(fileUnmarkedHidden, fileUnmarkedEviction);
+  for (let i = 0; i < 32; i++) {
+    unmarkedClock += 1000;
+    const shortLived = createFailureHistory({ file: fileUnmarkedEviction, now: () => unmarkedClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  const beforeResume = JSON.parse(await fs.readFile(fileUnmarkedEviction, "utf8"));
+  assert.equal(beforeResume.writers.length, 32);
+  assert.equal(beforeResume.writers.some(entry => entry.id === writerAId), false);
+  assert.equal(createFailureHistory({ file: fileUnmarkedEviction, now: () => unmarkedClock }).snapshot().total, 33);
+  unmarkedMode = "allow";
+  unmarkedClock += 1000;
+  assert.equal(await writerUnmarked.flush(), true);
+  assert.equal(createFailureHistory({ file: fileUnmarkedEviction, now: () => unmarkedClock }).snapshot().total, 33);
+  // A subsequent new event recorded by writer A still persists cleanly (33 -> 34).
+  unmarkedClock += 1000;
+  writerUnmarked.record(event);
+  assert.equal(await writerUnmarked.flush(), true);
+  assert.equal(createFailureHistory({ file: fileUnmarkedEviction, now: () => unmarkedClock }).snapshot().total, 34);
+
+  // Case 7: explicit pre-rename failure (error.committed === false) followed by 32 other writers causing eviction
+  // still persists the genuinely uncommitted count once writes succeed.
+  const filePreRenameEviction = path.join(dir, "pre-rename-evicted-history.json");
+  let preRenameClock = Date.parse("2026-11-20T06:00:00Z");
+  let failPreRename = true;
+  const writerPreRename = createFailureHistory({
+    file: filePreRenameEviction,
+    now: () => preRenameClock,
+    writeFile: async (target, data, opts) => {
+      if (failPreRename) {
+        const error = new Error("simulated pre-rename EACCES");
+        error.code = "EACCES";
+        error.committed = false;
+        throw error;
+      }
+      await atomicWriteFile(target, data, opts);
+    },
+  });
+  writerPreRename.record(event);
+  assert.equal(await writerPreRename.flush(), false);
+  for (let i = 0; i < 33; i++) {
+    preRenameClock += 1000;
+    const shortLived = createFailureHistory({ file: filePreRenameEviction, now: () => preRenameClock });
+    shortLived.record(event);
+    assert.equal(await shortLived.flush(), true);
+  }
+  assert.equal(createFailureHistory({ file: filePreRenameEviction, now: () => preRenameClock }).snapshot().total, 33);
+  failPreRename = false;
+  preRenameClock += 1000;
+  assert.equal(await writerPreRename.flush(), true);
+  assert.equal(createFailureHistory({ file: filePreRenameEviction, now: () => preRenameClock }).snapshot().total, 34);
 });
 
 test("failure history flush reports false when lock contention exceeds retry budget and true once persisted", async t => {

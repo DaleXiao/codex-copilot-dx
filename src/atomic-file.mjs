@@ -29,19 +29,34 @@ export function durableUnlinkSync(filePath) {
   syncDirectory(path.dirname(filePath));
 }
 
+function markCommitted(error, committed) {
+  if (error && typeof error === "object") {
+    try {
+      error.committed = committed;
+      if (error.committed === committed) return error;
+    } catch { /* Fall through to wrap non-extensible errors. */ }
+    return Object.assign(new Error(error.message || String(error), { cause: error }), {
+      code: error.code,
+      committed,
+    });
+  }
+  return Object.assign(new Error(String(error), { cause: error }), { committed });
+}
+
 export function atomicWriteFileSync(filePath, data, {
   mode = 0o600,
   preserveMode = true,
   beforeCommit,
 } = {}) {
   const directory = path.dirname(filePath);
-  const finalMode = preserveMode ? existingMode(filePath, mode) : mode;
   const tempPath = path.join(directory, `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 
-  let fd;
+  let fd, tempCreated = false, renamed = false, failed = false;
   try {
+    const finalMode = preserveMode ? existingMode(filePath, mode) : mode;
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     fd = fs.openSync(tempPath, "wx", finalMode);
+    tempCreated = true;
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -49,19 +64,22 @@ export function atomicWriteFileSync(filePath, data, {
     if (typeof beforeCommit === "function" && !beforeCommit()) return false;
     fs.chmodSync(tempPath, finalMode);
     fs.renameSync(tempPath, filePath);
-    try {
-      syncDirectory(directory);
-    } catch (error) {
-      if (error && typeof error === "object") error.committed = true;
-      throw error;
-    }
+    renamed = true;
+    syncDirectory(directory);
     return true;
+  } catch (error) {
+    failed = true;
+    throw markCommitted(error, renamed);
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-    try {
-      fs.unlinkSync(tempPath);
-    } catch (e) {
-      if (e?.code !== "ENOENT") throw e;
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (error) { if (!failed) throw error; }
+    }
+    if (tempCreated && !renamed) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch (e) {
+        if (e?.code !== "ENOENT" && !failed) throw e;
+      }
     }
   }
 }
@@ -164,24 +182,27 @@ export async function syncDirectoryAsync(directory) {
 
 export async function atomicWriteFile(filePath, data, { mode = 0o600, preserveMode = true, syncDirectory = syncDirectoryAsync } = {}) {
   const io = fs.promises, directory = path.dirname(filePath);
-  let finalMode = mode;
-  if (preserveMode) { try { finalMode = (await io.stat(filePath)).mode & 0o777; } catch (error) { if (error.code !== "ENOENT") throw error; } }
-  await io.mkdir(directory, { recursive: true, mode: 0o700 });
   const tempPath = path.join(directory, `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
-  let file;
+  let file, tempCreated = false, renamed = false, failed = false;
   try {
-    file = await io.open(tempPath, "wx", finalMode);await file.writeFile(data);await file.sync();await file.close();file = null;
+    let finalMode = mode;
+    if (preserveMode) { try { finalMode = (await io.stat(filePath)).mode & 0o777; } catch (error) { if (error.code !== "ENOENT") throw error; } }
+    await io.mkdir(directory, { recursive: true, mode: 0o700 });
+    file = await io.open(tempPath, "wx", finalMode);
+    tempCreated = true;
+    await file.writeFile(data);await file.sync();await file.close();file = null;
     await io.chmod(tempPath, finalMode);
     await io.rename(tempPath, filePath);
-    try {
-      await syncDirectory(directory);
-    } catch (error) {
-      if (error && typeof error === "object") error.committed = true;
-      throw error;
-    }
+    renamed = true;
+    await syncDirectory(directory);
+  } catch (error) {
+    failed = true;
+    throw markCommitted(error, renamed);
   } finally {
-    await file?.close();
-    try { await io.unlink(tempPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    try { await file?.close(); } catch (error) { if (!failed) throw error; }
+    if (tempCreated && !renamed) {
+      try { await io.unlink(tempPath); } catch (error) { if (error.code !== "ENOENT" && !failed) throw error; }
+    }
   }
 }
 

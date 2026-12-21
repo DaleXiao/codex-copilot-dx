@@ -92,4 +92,15 @@ test("atomicWriteFile applies mode before rename and marks post-rename syncDirec
   assert.equal(fs.readFileSync(filePath, "utf8"), JSON.stringify({ ok: true }));
   if (process.platform !== "win32") assert.equal(fs.statSync(filePath).mode & 0o777, 0o600);
   assert.deepEqual(fs.readdirSync(dir), ["history.json"]);
+
+  // Pre-rename failures are explicitly marked as committed: false.
+  const blocker = path.join(dir, "blocker");
+  fs.writeFileSync(blocker, "occupied");
+  await assert.rejects(
+    atomicWriteFile(path.join(blocker, "history.json"), "data", { mode: 0o600, preserveMode: false }),
+    (error) => {
+      assert.equal(error.committed, false);
+      return true;
+    },
+  );
 });

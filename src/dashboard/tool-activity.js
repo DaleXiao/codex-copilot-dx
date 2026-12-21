@@ -54,6 +54,7 @@
   const videoStyles = ["robot", "pit-stop"];
   const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
   const randomIntervalMs = 1800;
+  const siegeTankIntervalMs = 6500;
   const disclosure = el("tool-disclosure"), content = el("tool-activity-content");
   const pending = state => ["preparing", "waiting"].includes(state);
   const phrase = (key, values = {}) => globalThis.ccdxLanguage.format(key, values);
@@ -115,7 +116,7 @@
       if (videoStyles.includes(rendererName())) refreshAnimation();
       return;
     }
-    const interval = currentStyle() === "siege-tank" ? 5400 : randomIntervalMs;
+    const interval = currentStyle() === "siege-tank" ? siegeTankIntervalMs : randomIntervalMs;
     if (state.style === "random" && styleIndex < order.length - 1 && now - start >= interval) {
       styleIndex++;start = now;drawnTime = null;
       projectStyle();loadMachine();refreshAnimation();

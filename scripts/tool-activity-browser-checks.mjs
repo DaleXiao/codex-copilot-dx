@@ -175,16 +175,18 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     canvas.width = 360;canvas.height = 174;
     const context = canvas.getContext("2d", { willReadFrequently: true });
     const draw = globalThis.ccdxToolSiegeTank(context);
-    const sample = (time, surface, reducedMotion = false) => {
+    const sample = (time, surface, reducedMotion = false, ink = "#93b7ca") => {
       context.clearRect(0, 0, canvas.width, canvas.height);
-      draw("siege-tank", { time, width:canvas.width, height:canvas.height, dpr:1, surface, reducedMotion });
+      draw("siege-tank", { time, width:canvas.width, height:canvas.height, dpr:1, ink, surface, reducedMotion });
       return context.getImageData(0, 0, canvas.width, canvas.height).data;
     };
     const moving = sample(.4, "#111a13");
-    const deployed = sample(2.7, "#111a13");
-    const fired = sample(3.1, "#111a13");
-    const light = sample(2.7, "#ffffff");
-    const still = sample(3.1, "#111a13", true);
+    const retracted = sample(2.82, "#111a13");
+    const deployed = sample(3.42, "#111a13");
+    const fired = sample(3.70, "#111a13");
+    const light = sample(3.42, "#ffffff");
+    const mono = sample(3.42, "#222222", false, "#dddddd");
+    const still = sample(3.70, "#111a13", true);
     const count = (pixels, test) => {
       let total = 0;
       for (let i = 0; i < pixels.length; i += 4) {
@@ -192,19 +194,21 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       }
       return total;
     };
-    const blue = (r,g,b) => b > 155 && b > r + 75 && b > g + 35;
-    const gold = (r,g,b) => r > 216 && g > 120 && g < 212 && b < 90;
+    const blue = (r,g,b) => b > 75 && b > r + 15 && b > g + 5;
+    const warm = (r,g,b) => r > 195 && r > b + 24 && g > b + 10;
     const changed = (a,b) => a.some((value, index) => value !== b[index]);
     return {
-      vividArmor: count(deployed, blue) > 400 && count(light, blue) > 400,
-      deployedBraces: count(deployed, gold) > count(moving, gold) + 60,
-      firingFrame: changed(deployed, fired),
-      reducedMotion: !changed(still, sample(.4, "#111a13", true)),
+      steelBlueArmor: count(deployed, blue) > 400 && count(light, blue) > 400,
+      deployedBraces: changed(moving, retracted),
+      telescoping: changed(retracted, deployed) && !changed(deployed, sample(3.58, "#111a13")),
+      firingFrame: count(fired, warm) > count(deployed, warm),
+      reducedMotion: !changed(still, deployed) && !changed(still, sample(.4, "#111a13", true)),
       themedPlatform: changed(deployed, light),
+      monochrome: count(mono, (r,g,b) => r!==g || r!==b) === 0,
     };
   });
   assert.deepEqual(tankFrames, {
-    vividArmor: true, deployedBraces: true, firingFrame: true, reducedMotion: true, themedPlatform: true,
+    steelBlueArmor: true, deployedBraces: true, telescoping: true, firingFrame: true, reducedMotion: true, themedPlatform: true, monochrome: true,
   });
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");

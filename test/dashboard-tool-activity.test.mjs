@@ -167,7 +167,7 @@ test("random visits each style during a long round and off collapses while keepi
     if (siege) {
       f.advance(1800);assert.equal(f.el("tool-stage").dataset.style, "siege-tank");
     }
-    f.advance(siege ? 3600 : 1800);
+    f.advance(siege ? 4700 : 1800);
     visited.add(f.el("tool-stage").dataset.style);
   }
   assert.deepEqual([...visited].sort(), ["arm", "assembly", "clock", "gantry", "loader", "pit-stop", "production", "robot", "rotary", "siege-tank", "sorter", "warehouse"]);
@@ -301,6 +301,7 @@ test("procedural activity renderers share ccdxToolGfx and draw every style witho
       setTransform: noop, clearRect: noop, save: noop, restore: noop, translate: noop, scale: noop, transform: noop, rotate: noop,
       beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, arc: noop, ellipse: noop, quadraticCurveTo: noop, bezierCurveTo: noop,
       fill: noop, stroke: noop, fillRect: noop, strokeRect: noop, drawImage: noop, fillText: noop, setLineDash: noop, clip: noop, rect: noop,
+      createRadialGradient: () => ({ addColorStop: noop }),
       getImageData: () => ({ data: new Uint8ClampedArray([100, 120, 140, 255]) }),
       createImageData: (w,h) => ({ data: new Uint8ClampedArray(w*h*4) }), putImageData: noop,
     };
@@ -326,6 +327,7 @@ test("procedural activity renderers share ccdxToolGfx and draw every style witho
     runInNewContext(readFileSync(new URL(file, import.meta.url), "utf8"), sandbox);
     const draw = sandbox[fn](makeCanvas().getContext("2d"));
     for (const style of styles) draw(style, { time: 1.5, width: 320, height: 220, dpr: 1, ink: "#224466", surface: "#ffffff" });
+    if (fn === "ccdxToolSiegeTank") draw("siege-tank", { time: 3.74, width: 320, height: 220, dpr: 1.5, ink: "#dddddd", surface: "#222222" });
   }
   assert.ok(sandbox.ccdxToolGfx);
 });

@@ -7,7 +7,9 @@ import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { copilotResponsesMessages } from "./copilot-messages-responses.mjs";
 import {
   abortError,
+  admissionStreamError,
   bridgeResponseHeaders,
+  classifyBridgeBodyError,
   classifyBridgeStreamError,
   extractUpstreamError,
   incompleteStreamError,
@@ -119,7 +121,7 @@ async function* messageEvents(upstream, model, { signal } = {}) {
       if (!object(chunk)) throw invalidReply();
       if (chunk.error) {
         const upstreamError = extractUpstreamError(chunk);
-        observeSourceStreamFailure(upstream, upstreamError);
+        observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
         failedEvent = sanitizeUpstreamError(upstreamError, { fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE });
         break;
       }
@@ -229,12 +231,7 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
       sourceResponseFailed(upstream);
       if (error instanceof SyntaxError) throw invalidReply();
       if (error?.code && Number.isInteger(error?.statusCode)) throw error;
-      const classified = classifyBridgeStreamError(error, invalidReply());
-      throw Object.assign(httpError(classified.message, 502), {
-        code: classified.code,
-        ...(classified.diagnostic ? { transport: classified.diagnostic } : {}),
-        cause: error,
-      });
+      throw classifyBridgeBodyError(error);
     }
     if (!object(value)) {
       sourceResponseFailed(upstream);
@@ -242,7 +239,7 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
     }
     if (value?.error) {
       const upstreamError = extractUpstreamError(value);
-      observeSourceStreamFailure(upstream, upstreamError);
+      observeSourceStreamFailure(upstream, admissionStreamError(upstreamError));
       const mapped = sanitizeUpstreamError(upstreamError, { fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE });
       return tagBridgedUpstreamResponse(
         Response.json({ type: "error", error: mapped.error }, {

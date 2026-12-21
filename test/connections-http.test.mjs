@@ -1716,3 +1716,286 @@ test("translated unary Responses failures preserve both original provider status
   assert.equal(perf429?.origin, "upstream_http");
   assert.equal(perf429?.attempts?.at(-1)?.http_status, 429);
 });
+
+test("Claude MAI flushes deferred text after reasoning on response.failed, EOF, and transport error without regressing completed order", async () => {
+  const frame = value => `data: ${JSON.stringify(value)}\n\n`;
+  const parseSse = raw => raw.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+  const reasoning = { type: "reasoning", id: "rs_defer", summary: [], encrypted_content: "synthetic-cipher" };
+
+  for (const scenario of ["failed", "eof", "transport"]) {
+    const client = {
+      async responses() {
+        const prefix = [
+          frame({ type: "response.output_item.added", output_index: 0, item: reasoning }),
+          frame({ type: "response.output_item.done", output_index: 0, item: reasoning }),
+          frame({ type: "response.output_text.delta", output_index: 1, item_id: "msg_1", content_index: 0, delta: "Hello " }),
+          frame({ type: "response.output_text.delta", output_index: 1, item_id: "msg_1", content_index: 0, delta: "world" }),
+        ];
+        if (scenario === "failed") {
+          prefix.push(frame({ type: "response.failed", response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Upstream failed" } } }));
+          return new Response(prefix.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (scenario === "eof") {
+          return new Response(prefix.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        let sent = false;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(Buffer.from(prefix.join("")));
+              return;
+            }
+            throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" });
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    };
+    const res = await copilotResponsesMessages(client, {
+      model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: scenario }],
+    });
+    const events = parseSse(await res.text());
+    assert.equal(events[0].type, "message_start", scenario);
+    assert.equal(events.some(e => e.type === "content_block_start" && e.content_block.type === "redacted_thinking"), false, scenario);
+    const text = events.filter(e => e.type === "content_block_delta").map(e => e.delta.text).join("");
+    assert.equal(text, "Hello world", scenario);
+    assert.equal(events.at(-1).type, "error", scenario);
+    if (scenario === "failed") assert.equal(events.at(-1).error.code, "rate_limit_exceeded");
+    if (scenario === "eof") assert.equal(events.at(-1).error.code, "ccdx_upstream_stream_incomplete");
+    if (scenario === "transport") assert.equal(events.at(-1).error.code, "ccdx_upstream_stream_error");
+  }
+});
+
+test("Claude MAI accepts consecutive assistant parallel tool fragments and rejects incomplete tool results", async () => {
+  const model = "mai-code-2.1";
+  const opaqueReasoning = Buffer.from(JSON.stringify(["ccdx-copilot-reasoning-v1", model, "rs_par", "enc_par"])).toString("base64");
+  const seenInputs = [];
+  const client = {
+    async responses(native) {
+      seenInputs.push(native.input);
+      return Response.json({
+        id: "resp_par_ok", status: "completed",
+        output: [{ type: "message", id: "msg_ok", role: "assistant", content: [{ type: "output_text", text: "both handled" }] }],
+        usage: { input_tokens: 10, output_tokens: 4 },
+      });
+    },
+  };
+  const tools = [{ name: "lookup", input_schema: { type: "object" } }];
+  const res = await copilotResponsesMessages(client, {
+    model, tools, stream: false,
+    messages: [
+      { role: "user", content: "run two tools" },
+      { role: "assistant", content: [{ type: "redacted_thinking", data: opaqueReasoning }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_a", name: "lookup", input: { key: "a" } }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_b", name: "lookup", input: { key: "b" } }] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "call_a", content: "res a" },
+          { type: "tool_result", tool_use_id: "call_b", content: "res b" },
+        ],
+      },
+    ],
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(seenInputs[0].slice(1).map(item => item.type), [
+    "reasoning", "function_call", "function_call", "function_call_output", "function_call_output",
+  ]);
+
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model, tools, stream: false,
+      messages: [
+        { role: "user", content: "run two tools" },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_a", name: "lookup", input: { key: "a" } }] },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_b", name: "lookup", input: { key: "b" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_a", content: "res a" }] },
+        { role: "assistant", content: "premature reply" },
+      ],
+    }),
+    error => error.statusCode === 400 && error.code === "ccdx_copilot_messages_tool_results",
+  );
+});
+
+test("Copilot Messages bridges preserve unary body read diagnostics and bare/typed rate-limit errors", async () => {
+  const parseSse = raw => raw.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+
+  const undiciErr = new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+  const bareErr = new Error("abrupt body cut");
+  const timeout504Err = Object.assign(new Error("body timeout"), { statusCode: 504 });
+
+  for (const [label, thrown, expectedCode, expectedStatus, expectedDiagCode] of [
+    ["undici", undiciErr, "UND_ERR_SOCKET", 502, "UND_ERR_SOCKET"],
+    ["bare", bareErr, "ccdx_upstream_response_read_error", 502, "unknown"],
+    ["status504", timeout504Err, "ccdx_upstream_response_read_error", 504, "unknown"],
+  ]) {
+    const failingResponse = () => new Response(new ReadableStream({ pull() { throw thrown; } }), {
+      status: 200, headers: { "content-type": "application/json" },
+    });
+    await assert.rejects(
+      copilotResponsesMessages({ async responses() { return failingResponse(); } }, {
+        model: "mai-code-2.1", stream: false, messages: [{ role: "user", content: label }],
+      }),
+      error => error.statusCode === expectedStatus
+        && error.code === expectedCode
+        && error.transport?.phase === "response"
+        && error.transport?.code === expectedDiagCode
+        && error.cause === thrown,
+    );
+    await assert.rejects(
+      copilotMessages({ async chatCompletions() { return failingResponse(); } }, {
+        model: "gpt-4o", stream: false, messages: [{ role: "user", content: label }],
+      }, {}, "chat"),
+      error => error.statusCode === expectedStatus
+        && error.code === expectedCode
+        && error.transport?.phase === "response"
+        && error.transport?.code === expectedDiagCode
+        && error.cause === thrown,
+    );
+  }
+
+  // Bare string rate_limit_exceeded preserves code and triggers admission cooldown.
+  const admission = createSourceAdmission({ now: () => 5_000_000 });
+  const bareClient = admission.wrap({
+    async responses() {
+      return new Response(`data: ${JSON.stringify({ error: "rate_limit_exceeded" })}\n\n`, {
+        status: 200, headers: { "content-type": "text/event-stream" },
+      });
+    },
+  }, () => ({ source: "github", account: "acct-bare-rl" }));
+  const bareRes = await copilotResponsesMessages(bareClient, {
+    model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "bare" }],
+  }, { sourceBodyManaged: true });
+  const bareEvents = parseSse(await bareRes.text());
+  assert.equal(bareEvents[0].error.type, "rate_limit_error");
+  assert.equal(bareEvents[0].error.code, "rate_limit_exceeded");
+  assert.equal(admission.snapshot()[0].model_limits[0].reason, "rate");
+  admission.close();
+
+  // Generic safe code does not mask an explicit rate_limit_error type.
+  const typedRes = await copilotResponsesMessages({
+    async responses() {
+      return Response.json({
+        status: "failed",
+        error: { type: "rate_limit_error", code: "vendor_busy_42", message: "Slow down" },
+      });
+    },
+  }, { model: "mai-code-2.1", stream: false, messages: [{ role: "user", content: "typed" }] });
+  assert.equal(typedRes.status, 429);
+  const typedBody = await typedRes.json();
+  assert.equal(typedBody.error.type, "rate_limit_error");
+  assert.equal(typedBody.error.code, "vendor_busy_42");
+});
+
+test("Copilot Messages bridge aligns stream rate-limit classification with admission cooldown when generic codes are present", async () => {
+  const parseSse = raw => raw.split("\n\n").filter(Boolean)
+    .map(chunk => JSON.parse(chunk.split("\n").find(line => line.startsWith("data: ")).slice(6)));
+
+  const cases = [
+    {
+      label: "responses-object-type",
+      bridge: "responses",
+      model: "mai-code-2.1",
+      payload: { type: "error", error: { type: "rate_limit_error", code: "upstream_error", message: "synthetic limit" } },
+    },
+    {
+      label: "responses-bare-string",
+      bridge: "responses",
+      model: "mai-code-2.1",
+      payload: { type: "error", error: "rate_limit_exceeded", code: "upstream_error", message: "synthetic limit" },
+    },
+    {
+      label: "chat-bare-string",
+      bridge: "chat",
+      model: "gpt-4o",
+      payload: { type: "error", error: "rate_limit_exceeded", code: "upstream_error", message: "synthetic limit" },
+    },
+  ];
+
+  for (const scenario of cases) {
+    let clock = 10_000_000;
+    let upstreamCalls = 0;
+    const admission = createSourceAdmission({ now: () => clock, waitTimeoutMs: 30_000 });
+    const okReply = () => scenario.bridge === "responses"
+      ? new Response([
+        `data: ${JSON.stringify({
+          type: "response.completed",
+          response: {
+            id: "resp_after_cooldown", status: "completed",
+            output: [{ type: "message", id: "msg_after", role: "assistant", content: [{ type: "output_text", text: "recovered" }] }],
+            usage: { input_tokens: 5, output_tokens: 3 },
+          },
+        })}\n\n`,
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } })
+      : new Response([
+        `data: ${JSON.stringify({ id: "chat_after", choices: [{ delta: { content: "recovered" }, finish_reason: "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    const rawClient = {
+      async responses() {
+        upstreamCalls++;
+        if (upstreamCalls === 1) {
+          return new Response(`data: ${JSON.stringify(scenario.payload)}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "retry-after": "90" },
+          });
+        }
+        return okReply();
+      },
+      async chatCompletions() {
+        upstreamCalls++;
+        if (upstreamCalls === 1) {
+          return new Response(`data: ${JSON.stringify(scenario.payload)}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "retry-after": "90" },
+          });
+        }
+        return okReply();
+      },
+    };
+    const wrapped = admission.wrap(rawClient, () => ({ source: "github", account: `acct-${scenario.label}` }));
+    const invoke = () => scenario.bridge === "responses"
+      ? copilotResponsesMessages(wrapped, {
+        model: scenario.model, stream: true, messages: [{ role: "user", content: scenario.label }],
+      }, { sourceBodyManaged: true })
+      : copilotMessages(wrapped, {
+        model: scenario.model, stream: true, messages: [{ role: "user", content: scenario.label }],
+      }, { sourceBodyManaged: true }, "chat");
+
+    const first = await invoke();
+    assert.equal(first.status, 200, scenario.label);
+    assert.equal(first.headers.get("retry-after"), "90", scenario.label);
+    const events = parseSse(await first.text());
+    assert.equal(events.length, 1, scenario.label);
+    assert.equal(events[0].type, "error", scenario.label);
+    assert.equal(events[0].error.type, "rate_limit_error", scenario.label);
+    assert.equal(events[0].error.code, "upstream_error", scenario.label);
+    assert.equal(events[0].error.message, "synthetic limit", scenario.label);
+    assert.equal(upstreamCalls, 1, scenario.label);
+
+    const [groupSnapshot] = admission.snapshot();
+    assert.equal(groupSnapshot.model_limits.length, 1, scenario.label);
+    assert.equal(groupSnapshot.model_limits[0].reason, "rate", scenario.label);
+    assert.equal(groupSnapshot.model_limits[0].retry_after_ms, 90_000, scenario.label);
+
+    // Second request during advised cooldown stays local and does not hit upstream.
+    clock += 10_000;
+    await assert.rejects(
+      invoke(),
+      error => error.statusCode === 429 && error.code === "ccdx_source_limited" && error.retryAfterMs === 80_000,
+      scenario.label,
+    );
+    assert.equal(upstreamCalls, 1, scenario.label);
+
+    // After the cooldown expires, requests resume reaching upstream.
+    clock += 80_000;
+    const third = await invoke();
+    assert.equal(third.status, 200, scenario.label);
+    const recoveredEvents = parseSse(await third.text());
+    assert.equal(recoveredEvents.at(-1).type, "message_stop", scenario.label);
+    assert.equal(upstreamCalls, 2, scenario.label);
+    admission.close();
+  }
+});

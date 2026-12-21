@@ -214,6 +214,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       response: {},
       model: reqContext.body?.model,
       lastSequence: -1,
+      forwardedSequence: -1,
       toolArgumentGuard: new ToolArgumentDeltaGuard(),
       messageIds: new Map(),
       previousResponseId: reqContext.historyParentId ?? null,
@@ -230,7 +231,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       canWrite: () => !holdPrelude && !streamState.sawTerminal });
     const writeFrames = frame => {
       const written = writeOrDrain(res, frame, { signal: options.signal });
-      writtenSequence = streamState.lastSequence;
+      writtenSequence = streamState.forwardedSequence ?? streamState.lastSequence;
       terminalWritten = streamState.sawTerminal;
       return written;
     };
@@ -373,13 +374,17 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         if (terminalWritten) {
           if (!res.destroyed && !res.writableEnded) res.end();
         } else {
-          if (holdPrelude) {
+          if (holdPrelude && !streamState.sawTerminal) {
             holdPrelude = false;
             await flushPrelude().catch(() => {});
           }
-          await endStreamWithError(res, error, options.abort, {
-            response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
-          });
+          if (terminalWritten) {
+            if (!res.destroyed && !res.writableEnded) res.end();
+          } else {
+            await endStreamWithError(res, error, options.abort, {
+              response: streamState.response, model: streamState.model, sequenceNumber: writtenSequence + 1,
+            });
+          }
         }
       }
       return { successful: false, compacted: false };

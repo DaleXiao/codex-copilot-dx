@@ -688,3 +688,25 @@ test("native Responses flushes preceding valid frames when a malformed frame arr
   assert.match(held.text, /event: response\.failed/);
   assert.match(held.text, /upstream_stream_json_invalid/);
 });
+
+test("native Responses synthetic failure uses the last forwarded sequence rather than a rejected event sequence", async () => {
+  const created = { type: "response.created", sequence_number: 0, response: {
+    id: "resp_seq_guard", object: "response", created_at: 1700000000, model: "gpt-5.6-sol", status: "in_progress", output: [],
+  } };
+  const invalidCompleted = { type: "response.completed", sequence_number: 9, response: { status: "in_progress" } };
+  const singleChunk = Buffer.from(
+    `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
+    + `event: ${invalidCompleted.type}\ndata: ${JSON.stringify(invalidCompleted)}\n\n`,
+  );
+  const result = await invokeAdapter({
+    responsesFn: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(singleChunk); controller.close(); },
+    }), { headers: { "Content-Type": "text/event-stream" } }),
+  }, { body: { model: "gpt-5.6-sol", stream: true, input: "hello" } });
+  assert.equal(result.status, 200);
+  const events = [...result.text.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json));
+  assert.deepEqual(events.map(event => [event.type, event.sequence_number]), [
+    ["response.created", 0],
+    ["response.failed", 1],
+  ]);
+});

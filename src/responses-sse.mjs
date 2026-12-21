@@ -118,7 +118,9 @@ function inspectResponseSseEvent(state, eventName, event) {
   if (reasoningContext) state.reasoningContext = reasoningContext;
   const previousSequence = state.lastSequence;
   const sequence = event.sequence_number;
-  if (Number.isSafeInteger(sequence) && sequence >= 0) state.lastSequence = Math.max(previousSequence, sequence);
+  const nextSequence = Number.isSafeInteger(sequence) && sequence >= 0
+    ? Math.max(previousSequence, sequence)
+    : previousSequence;
   if (event.response && typeof event.response === "object" && !Array.isArray(event.response)) {
     if (typeof event.response.id === "string" && event.response.id) state.response.id = event.response.id;
     if (Number.isSafeInteger(event.response.created_at) && event.response.created_at >= 0) state.response.created_at = event.response.created_at;
@@ -163,14 +165,18 @@ function inspectResponseSseEvent(state, eventName, event) {
       json: eventType !== "response.custom_tool_call_input.delta",
     });
   }
-  if (!RESPONSES_TERMINAL_EVENT_TYPES.has(eventType)) return changed ? event : null;
+  if (!RESPONSES_TERMINAL_EVENT_TYPES.has(eventType)) {
+    state.lastSequence = nextSequence;
+    return changed ? event : null;
+  }
   if (eventType === "error" || eventType === "response.failed") {
     observeSourceStreamFailure(state.sourceResponse, event.response?.error ?? event.error ?? event);
     const response = { ...(event.response && typeof event.response === "object" ? event.response : {}), ...state.response };
-    const sequenceNumber = state.lastSequence > previousSequence ? state.lastSequence : previousSequence + 1;
+    const sequenceNumber = nextSequence > previousSequence ? nextSequence : previousSequence + 1;
     const failure = responseFailedEvent(event.response?.error ?? event.error ?? (eventType === "error" ? event : {}), {
       response, model: state.model, sequenceNumber, template: eventType === "response.failed" ? event : undefined,
     });
+    state.lastSequence = Math.max(nextSequence, sequenceNumber);
     state.sawTerminal = true;
     state.failure = { event: failure, eventType: "response.failed" };
     return failure;
@@ -183,6 +189,7 @@ function inspectResponseSseEvent(state, eventName, event) {
       "upstream_stream_terminal_invalid",
     );
   }
+  state.lastSequence = nextSequence;
   state.sawTerminal = true;
   sourceResponseAccepted(state.sourceResponse);
   if (eventType === "response.completed") {
@@ -195,6 +202,7 @@ function inspectResponseSseEvent(state, eventName, event) {
 }
 
 export function createResponseSseTransformer(state) {
+  if (!Number.isSafeInteger(state.forwardedSequence)) state.forwardedSequence = state.lastSequence;
   let eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
   let eventLength = 0;
   let previous1 = -1;
@@ -294,17 +302,23 @@ export function createResponseSseTransformer(state) {
       item.arguments = args.get(item.id);
       responseChanged = true;
     }
+    const savedSequence = state.lastSequence;
     let outputBytes = 0;
-    const frames = held.frames.map(({ id, close, forward }) => {
-      const value = args.get(id);
-      outputBytes += value ? Buffer.byteLength(value) : 0;
-      if (outputBytes > MAX_SSE_BUFFER_BYTES) throw httpError("Repaired Responses tool arguments exceed SSE buffer limit", 502);
-      if (value) close.arguments = value;
-      return forward(Boolean(value));
-    });
-    held = undefined; retainedBytes = 0;
-    frames.push(forwardEvent(frame, contentLength, chunk, eventName, event, responseChanged));
-    return Buffer.concat(frames);
+    try {
+      const frames = held.frames.map(({ id, close, forward }) => {
+        const value = args.get(id);
+        outputBytes += value ? Buffer.byteLength(value) : 0;
+        if (outputBytes > MAX_SSE_BUFFER_BYTES) throw httpError("Repaired Responses tool arguments exceed SSE buffer limit", 502);
+        if (value) close.arguments = value;
+        return forward(Boolean(value));
+      });
+      held = undefined; retainedBytes = 0;
+      frames.push(forwardEvent(frame, contentLength, chunk, eventName, event, responseChanged));
+      return Buffer.concat(frames);
+    } catch (error) {
+      state.lastSequence = savedSequence;
+      throw error;
+    }
   };
 
   return {
@@ -353,6 +367,7 @@ export function createResponseSseTransformer(state) {
               eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = index + 1;
               const forwarded = inspectEvent(frame, delimiterLength);
               if (!forwarded) continue;
+              state.forwardedSequence = state.lastSequence;
               const last = pending.at(-1);
               if (last && last.buffer === forwarded.buffer && last.byteOffset + last.byteLength === forwarded.byteOffset)
                 pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
@@ -387,6 +402,7 @@ export function createResponseSseTransformer(state) {
           segmentStart = end;
           const forwarded = inspectEvent(frame, delimiterLength);
           if (!forwarded) return;
+          state.forwardedSequence = state.lastSequence;
           const last = pending.at(-1);
           if (last && last.buffer === forwarded.buffer
             && last.byteOffset + last.byteLength === forwarded.byteOffset) {
@@ -438,7 +454,9 @@ export function createResponseSseTransformer(state) {
       const delimiterLength = previous3 === 0x0d ? 3 : 2;
       const frame = Buffer.from(eventBuffer.subarray(0, eventLength));
       eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;
-      return inspectEvent(frame, delimiterLength);
+      const forwarded = inspectEvent(frame, delimiterLength);
+      if (forwarded) state.forwardedSequence = state.lastSequence;
+      return forwarded;
     },
   };
 }

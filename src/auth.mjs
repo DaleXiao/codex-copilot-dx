@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
-import { githubIdentityMatchesExpected, normalizeGithubIdentity } from "./github-identity.mjs";
+import { githubIdentityLabel, githubIdentityMatchesExpected, normalizeGithubIdentity } from "./github-identity.mjs";
 import { parseSafePositiveInteger, parseTimerMs, RUNTIME_DEFAULTS } from "./runtime-config.mjs";
 import { status } from "./status.mjs";
 import { withFileLock } from "./lock.mjs";
@@ -263,11 +263,16 @@ export async function importDiscoveredGithubToken({
     const excluded = new Set(excludeTokens);
     const savedToken = readSavedGithubToken(home);
     const configuredLogin = String(env.CCDX_GITHUB_LOGIN || "").trim();
-    const expectedIdentity = configuredLogin
-      ? { login: configuredLogin }
-      : normalizeGithubIdentity(requestedExpectedIdentity) || expectedGithubIdentity(home, env, savedToken);
+    const runtimeIdentity = normalizeGithubIdentity(requestedExpectedIdentity);
+    if (runtimeIdentity?.login && configuredLogin && !githubIdentityMatchesExpected({ login: configuredLogin }, runtimeIdentity)) {
+      throw new Error(
+        `Refusing to switch GitHub Copilot account from ${githubIdentityLabel(runtimeIdentity)} to ${configuredLogin} while the adapter is running (CCDX_GITHUB_LOGIN conflicts with the bound runtime account). Restart ccdx to switch accounts intentionally.`,
+      );
+    }
+    const expectedIdentity = runtimeIdentity
+      || (configuredLogin ? { login: configuredLogin } : expectedGithubIdentity(home, env, savedToken));
     const strictExpectedIdentity = Boolean(configuredLogin || requestedStrictExpectedIdentity);
-    const explicitOnly = Boolean(requireExplicitWithoutExpectedIdentity && !expectedIdentity);
+    const explicitOnly = Boolean(requireExplicitWithoutExpectedIdentity && !runtimeIdentity);
     if (savedToken && !excluded.has(savedToken)) {
       if (!validateSavedToken) {
         return { ok: true, token: savedToken, source: { type: "saved-token" }, imported: false };
@@ -299,6 +304,14 @@ export async function importDiscoveredGithubToken({
     if (!discovered.ok) return null;
     const explicitSource = discovered.source?.type === "env" || discovered.source?.type === "token-file";
     if (expectedIdentity && (strictExpectedIdentity || !explicitSource) && !githubIdentityMatchesExpected(discovered.validation, expectedIdentity)) {
+      return null;
+    }
+    if (configuredLogin && !githubIdentityMatchesExpected(discovered.validation, { login: configuredLogin })) {
+      if (runtimeIdentity) {
+        throw new Error(
+          `Refusing to switch GitHub Copilot account from ${githubIdentityLabel(runtimeIdentity)} to ${configuredLogin} while the adapter is running (CCDX_GITHUB_LOGIN conflicts with the bound runtime account). Restart ccdx to switch accounts intentionally.`,
+        );
+      }
       return null;
     }
     if (explicitOnly && !explicitSource) return null;

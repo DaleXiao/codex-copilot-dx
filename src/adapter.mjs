@@ -706,7 +706,7 @@ export function createAdapterHandler(options = {}) {
   handler.resumeGateway = async () => { await antigravity?.resumeGateway?.(); };
   handler.promoteGateway = async () => { await antigravity?.promoteGateway?.(); };
   handler.commitGateway = () => { antigravity?.commitGateway?.(); };
-  handler.flushFailureHistory = () => failureHistory.flush();
+  handler.flushFailureHistory = options => failureHistory.flush(options);
   handler.cleanup = () => {
     disposed = true;
     activityEvents.close();

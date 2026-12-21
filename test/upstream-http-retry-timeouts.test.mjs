@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
 import { fetchCopilotUpstream } from "../src/copilot.mjs";
 import { fetchGithubIdentity } from "../src/auth.mjs";
 import {
@@ -156,7 +155,7 @@ test("discardBoundedResponseBody bounds stalled retry drains and preserves numer
 });
 
 test("bounded body timeouts settle in an isolated process without unrelated referenced handles", async () => {
-  const moduleUrl = pathToFileURL(new URL("../src/upstream-body.mjs", import.meta.url).pathname).href;
+  const moduleUrl = new URL("../src/upstream-body.mjs", import.meta.url).href;
   const script = `
     import { readBoundedErrorBodyText, discardBoundedResponseBody } from ${JSON.stringify(moduleUrl)};
     const stalled = () => new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), { status: 502 });

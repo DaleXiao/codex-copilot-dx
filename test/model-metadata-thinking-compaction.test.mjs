@@ -269,7 +269,7 @@ test("readCompactionSummary and createContextCompactionService pass through nati
   assert.deepEqual(parsedJson.compactionItem, nativeItem);
   assert.equal(parsedJson.usage.input_tokens, 120);
 
-  // SSE Responses reply delivering compaction item via output_item.done + completed.
+  // SSE Responses reply compatibility path: empty terminal output retains streamed compaction item.
   const sseBody = [
     `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
     `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_cmp_2", status: "completed", output: [], usage: { input_tokens: 90, output_tokens: 10 } } })}\n\n`,
@@ -277,6 +277,63 @@ test("readCompactionSummary and createContextCompactionService pass through nati
   const sseRes = new Response(sseBody, { headers: { "content-type": "text/event-stream" } });
   const parsedSse = await readCompactionSummary(sseRes, "responses");
   assert.deepEqual(parsedSse.compactionItem, nativeItem);
+
+  // Conflicting nonempty terminal output containing only final text discards any earlier streamed compaction item.
+  const conflictSseBody = [
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_conflict",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            id: "msg_final",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Authoritative final text summary" }],
+          },
+        ],
+        usage: { input_tokens: 95, output_tokens: 12 },
+      },
+    })}\n\n`,
+  ].join("");
+  const conflictParsed = await readCompactionSummary(
+    new Response(conflictSseBody, { headers: { "content-type": "text/event-stream" } }),
+    "responses",
+  );
+  assert.equal(conflictParsed.text, "Authoritative final text summary");
+  assert.equal(conflictParsed.compactionItem, undefined);
+
+  // Conflicting nonempty terminal output with invalid empty compaction item rejects instead of falling back to streamed item.
+  const invalidConflictSse = [
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_invalid_conflict",
+        status: "completed",
+        output: [{ type: "compaction", id: "cmp_bad", encrypted_content: "" }],
+      },
+    })}\n\n`,
+  ].join("");
+  await assert.rejects(
+    () => readCompactionSummary(new Response(invalidConflictSse, { headers: { "content-type": "text/event-stream" } }), "responses"),
+    { code: "ccdx_compaction_result_invalid" },
+  );
+
+  // Empty terminal output with streamed text deltas prefers the text summary over a conflicting streamed compaction item.
+  const deltaConflictSse = [
+    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Streamed text summary" })}\n\n`,
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_cmp_delta_conflict", status: "completed", output: [] } })}\n\n`,
+  ].join("");
+  const deltaConflictParsed = await readCompactionSummary(
+    new Response(deltaConflictSse, { headers: { "content-type": "text/event-stream" } }),
+    "responses",
+  );
+  assert.equal(deltaConflictParsed.text, "Streamed text summary");
+  assert.equal(deltaConflictParsed.compactionItem, undefined);
 
   // Empty encrypted_content without text still fails.
   const emptyRes = Response.json({

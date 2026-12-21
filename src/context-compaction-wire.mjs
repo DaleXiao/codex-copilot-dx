@@ -80,8 +80,12 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
         if (final.output?.some(item => /(?:function|custom_tool)_call$/.test(item.type))) throw fail("A compression response attempted a tool call.");
         const output = final.output?.flatMap(item => item.type === "message" ? item.content || [] : []).filter(part => part.type === "output_text").map(part => part.text).join("");
         if (typeof output === "string" && output) { reset();append(output); }
-        const sealed = final.output?.find(item => item?.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0);
-        if (sealed) compactionItem = sealed;
+        const hasFinalOutput = Array.isArray(final.output) && final.output.length > 0;
+        if (hasFinalOutput) {
+          compactionItem = final.output.find(item => item?.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) || null;
+        } else if (fragments.join("").trim()) {
+          compactionItem = null;
+        }
         observeUsage(final.usage);complete = true;
       }
     } else if (protocol === "messages") {

@@ -65,9 +65,11 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
   const append = value => { if (typeof value !== "string") return;textBytes += Buffer.byteLength(value);if (textBytes > MAX_TEXT) throw fail("The compression summary exceeds its text budget.");fragments.push(value); };
   const reset = () => { fragments = [];textBytes = 0; };
   const accept = event => {
+    const isError = Boolean(event?.error || ["error", "response.failed", "response.incomplete"].includes(event?.type));
+    if (protocol === "responses" && complete && !isError) return;
     const observed = event?.response || event;
     observeUsage(protocol === "gemini" ? observed?.usageMetadata : event?.message?.usage || observed?.usage || event?.usage);
-    if (event?.error || ["error", "response.failed", "response.incomplete"].includes(event?.type)) throw fail("The source did not complete the compression response.");
+    if (isError) throw fail("The source did not complete the compression response.");
     if (protocol === "responses") {
       if (event.type === "response.output_text.delta") append(event.delta);
       if (event.type === "response.output_item.done" && event.item?.type === "compaction"

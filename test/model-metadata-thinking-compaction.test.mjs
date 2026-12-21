@@ -335,6 +335,80 @@ test("readCompactionSummary and createContextCompactionService pass through nati
   assert.equal(deltaConflictParsed.text, "Streamed text summary");
   assert.equal(deltaConflictParsed.compactionItem, undefined);
 
+  // Late output_item.done / delta / duplicate completed frames after the first completed frame are ignored.
+  const lateAfterCompleteSse = [
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_first_complete",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            id: "msg_first",
+            role: "assistant",
+            content: [{ type: "output_text", text: "First completed final text summary" }],
+          },
+        ],
+        usage: { input_tokens: 80, output_tokens: 14 },
+      },
+    })}\n\n`,
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: " trailing junk" })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_late_duplicate",
+        status: "completed",
+        output: [nativeItem],
+        usage: { input_tokens: 999, output_tokens: 999 },
+      },
+    })}\n\n`,
+  ].join("");
+  const lateParsed = await readCompactionSummary(
+    new Response(lateAfterCompleteSse, { headers: { "content-type": "text/event-stream" } }),
+    "responses",
+  );
+  assert.equal(lateParsed.text, "First completed final text summary");
+  assert.equal(lateParsed.compactionItem, undefined);
+  assert.equal(lateParsed.usage.input_tokens, 80);
+
+  // End-to-end through createContextCompactionService: late output_item.done cannot override final text summary.
+  const lateService = createContextCompactionService({ recordUsageFn: async () => {} });
+  const lateServiceRes = await lateService.run({
+    body: {
+      model: "gpt-6.2-sol",
+      input: [
+        { type: "message", role: "user", content: "Keep requirements" },
+        { type: "function_call", call_id: "c1", name: "lookup", arguments: "{}" },
+        { type: "function_call_output", call_id: "c1", output: "verified fact" },
+        { type: "message", role: "user", content: "Continue" },
+      ],
+    },
+    protocol: "responses",
+    scope: "codex:api:gpt-6.2-sol",
+    source: "api",
+    client: "codex",
+    key: "k".repeat(64),
+    inputLimit: 16000,
+    outputAllowance: 1024,
+    nativeCompaction: false,
+    summarize: async () =>
+      readCompactionSummary(
+        new Response(lateAfterCompleteSse, { headers: { "content-type": "text/event-stream" } }),
+        "responses",
+      ),
+  });
+  assert.equal(lateServiceRes.status, 200);
+  const lateCompacted = await lateServiceRes.json();
+  const lateItem = lateCompacted.output.find((item) => item?.type === "compaction");
+  assert.notEqual(lateItem?.encrypted_content, nativeItem.encrypted_content);
+  const lateExpanded = expandGatewayCompaction(
+    { model: "gpt-6.2-sol", input: [lateItem, { type: "message", role: "user", content: "next" }] },
+    { key: "k".repeat(64), scope: "codex:api:gpt-6.2-sol" },
+  );
+  assert.match(JSON.stringify(lateExpanded.input), /First completed final text summary/);
+
   // Empty encrypted_content without text still fails.
   const emptyRes = Response.json({
     id: "resp_cmp_3",

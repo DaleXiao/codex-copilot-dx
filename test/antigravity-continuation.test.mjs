@@ -246,7 +246,8 @@ test("an interrupted turn resumes only from a new supported message and an exact
 
 test("an undelivered reply resumes after reopening with regrouped settled receipts", t => {
   const { open } = fixture(t), owner = "owner", scope = "scope";
-  const prepare = (engine, contents) => engine.prepare(scope, owner, { contents }, [], true, undefined, { codeAssist: true });
+  const tools = [{ functionDeclarations: [{ name: "read_file" }] }];
+  const prepare = (engine, contents) => engine.prepare(scope, owner, { contents, tools }, [], true, undefined, { codeAssist: true });
   const send = (attempt, requestId) => attempt.begin(antigravityToChat(attempt.restoreSettledHistory(attempt.request), {
     model: "fixture-chat", verifyTools: parts => attempt.verifyTools(parts),
   }).chat, undefined, { requestId });
@@ -270,10 +271,23 @@ test("an undelivered reply resumes after reopening with regrouped settled receip
   const withoutIds = values => values.map(({ id, ...value }) => value);
   const idless = [initial, message("model", "functionCall", withoutIds(calls)),
     message("user", "functionResponse", withoutIds(replies)), fresh];
-  assert.equal(prepare(reopened, idless).recovering.id, lost.id);
+  const resumedIdless = prepare(reopened, idless);
+  assert.equal(resumedIdless.recovering.id, lost.id);
+  assert.equal(resumedIdless.recovering.normalTools, true);
+  assert.deepEqual(resumedIdless.request.tools, tools);
+  assert.equal(resumedIdless.request.toolConfig, undefined);
   const resumed = prepare(reopened, split);
   assert.equal(resumed.recovering.id, lost.id);
+  assert.equal(resumed.recovering.normalTools, true);
+  assert.deepEqual(resumed.request.tools, tools);
+  assert.equal(resumed.request.toolConfig, undefined);
   assert.equal(resumed.request.contents.at(-1), fresh);
+  // An unframed user tail without an authored App turn must stay text-only even after verified regrouping.
+  const unframedSplit = [...split.slice(0, -1), user("Continue without App framing")];
+  const unframedResumed = prepare(reopened, unframedSplit);
+  assert.equal(unframedResumed.recovering.normalTools, false);
+  assert.deepEqual(unframedResumed.request.tools, []);
+  assert.equal(unframedResumed.request.toolConfig.functionCallingConfig.mode, "NONE");
   send(resumed, "resumed");resumed.finish([]);
   assert.throws(() => prepare(reopened, split), { code: "ccdx_antigravity_continuation_already_sent" });
 });

@@ -11,7 +11,7 @@ import { isTerminalAnimationTheme } from "./terminal-animation.mjs";
 import { settingsPreferencesSnapshot, writeSettingsPreferences } from "./settings-preferences.mjs";
 import { predictionControlSnapshot, controlPrediction } from "./prediction-control.mjs";
 import { imageSetupSummary, configureImageSetup } from "./image-setup.mjs";
-import { createImageDockControl } from "./codex-image-dock.mjs";
+import { createImageDockControl, resolveImageDockView } from "./codex-image-dock.mjs";
 import { createApplicationControl } from "./application-control.mjs";
 import { openCodex, autoLaunchEnabled } from "./launcher.mjs";
 import { createBarkNotifications } from "./bark-notifications.mjs";
@@ -49,9 +49,10 @@ export function createServiceControl({ env = process.env, home, platform = proce
     const image = featureSnapshot(() => imageSetupSummary({ ...options, models: providerRuntime?.imageModels?.().models || [] }));
     const enabled = nightlyUpdatePreference(options), nightly = nightlyStatus();
     const localPrivacy = providerRuntime?.privacy?.snapshot();
+    const imageRuntime = imageHostState.snapshot();
     return { source: "service_settings", saved, theme, color_theme, preferences: settingsPreferencesSnapshot(options), local_privacy: localPrivacy,
       applications: applicationControl.snapshot(), bark: notifications.snapshot(),
-      features: { prediction: { ...featureSnapshot(predictionControlSnapshot), bridge: prediction?.bridge || "stopped", active: prediction?.active === true }, image: { ...image, runtime: imageHostState.snapshot(), dock: dock.snapshot() } },
+      features: { prediction: { ...featureSnapshot(predictionControlSnapshot), bridge: prediction?.bridge || "stopped", active: prediction?.active === true }, image: { ...image, runtime: imageRuntime, dock: resolveImageDockView(dock.snapshot(), imageRuntime) } },
       decoded_body: decodedBodyLimitPreference(options), inflight_body: inflightBodyLimitPreference(options), upstream_body: upstreamBodyLimitPreference(options), manual_update: { available: typeof manualUpdate === "function" }, last_operation: lastOperation,
       ...(providerRuntime?.errorCaptureSnapshot ? { error_capture: providerRuntime.errorCaptureSnapshot() } : {}),
       ...(providerRuntime?.compaction ? { compaction: providerRuntime.compaction.snapshot() } : {}),
@@ -99,7 +100,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
     } else if (input.action === "prediction") {
       lastOperation = { feature: "prediction", result: await predictionControl(input.operation, { ...options, integration: clientIntegration }) };
     } else if (input.action === "image") {
-      if (["dock-status", "dock-enable", "dock-disable", "dock-repair"].includes(input.operation)) lastOperation = { feature: "image_dock", result: await dock.action(input.operation.slice(5)) };
+      if (["dock-status", "dock-enable", "dock-disable", "dock-repair"].includes(input.operation)) lastOperation = { feature: "image_dock", result: resolveImageDockView(await dock.action(input.operation.slice(5)), imageHostState.snapshot()) };
       else if (["check", "repair", "open", "focus", "restart"].includes(input.operation)) lastOperation = { feature: "image", result: await imageHostControl(input.operation, { ...options, host: adapterHost, port: adapterPort, integration: clientIntegration, state: imageHostState, dock, confirmed: input.confirmed, models: providerRuntime?.imageModels?.().models || [] }) };
       else if (["pause", "resume"].includes(input.operation)) writeServicePreference("image_enabled", input.operation === "resume", options);
       else lastOperation = { feature: "image", result: await imageControl(input, { ...options, providerRuntime, adapterPort, adapterHost }) };
@@ -168,6 +169,8 @@ export function createServiceControl({ env = process.env, home, platform = proce
     return snapshot();
   }
   return { snapshot, applicationControl, codexVisualizeEnabled: () => codexVisualizeEnabled,
+    exportImageHostState: () => imageHostState.exportState(),
+    importImageHostState: values => { imageHostState.importState(values);terminal?.image?.(imageHostState.snapshot()); },
     closeNotifications: () => notifications.close(), busy: () => pending > 0 || applicationControl.busy?.() === true,
     async inspectApplication(id, fresh = false) { await applicationControl.check(id, fresh);return snapshot(); },
     action(input) {

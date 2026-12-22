@@ -455,8 +455,8 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       await serviceWorker.ready({
         notice: code => console.warn(status("warn", `Update notice: ${code}. See Checks & repairs in the WebUI.`)),
         stop: () => shutdown("supervisor"),
-        exportState: () => ({ ...activeServer.ccdxExportState(), providers: providerRuntime.exportPrivateState() }),
-        importState: async state => { await activeServer.ccdxImportState(state);providerRuntime.importPrivateState(state.providers); },
+        exportState: () => ({ ...activeServer.ccdxExportState(), providers: providerRuntime.exportPrivateState(), imageHosts: serviceControl.exportImageHostState() }),
+        importState: async state => { await activeServer.ccdxImportState(state);providerRuntime.importPrivateState(state.providers);if (Array.isArray(state?.imageHosts)) serviceControl.importImageHostState(state.imageHosts); },
         release: async () => {
           await activeServer.ccdxReleaseGateway?.();
           terminalConsole.pause();await flushUsageWrites();await flushFailureHistoryBounded();await LOGGING.cleanup();

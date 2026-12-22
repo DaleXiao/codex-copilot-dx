@@ -452,3 +452,70 @@ test("host retries undelivered connected report when CCDX starts after Codex and
   child.emit("close", 0, null);
   assert.equal(await pending, 0);
 });
+
+test("host stops retrying after bounded delays and re-reports connected after a cold CCDX restart", async () => {
+  const child = fakeHost(), input = new PassThrough(), output = new PassThrough();
+  const connectedPosts = [];
+  let ccdxOnline = false;
+  let knownHosts = [];
+  const reconnected = Promise.withResolvers();
+  let guard;
+  const reconnectedWithin = () => Promise.race([
+    reconnected.promise,
+    new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("Timed out waiting for cold-restart reconnect")), 5000); }),
+  ]).finally(() => clearTimeout(guard));
+  const pending = runCodexImageHost({
+    codex: "/fixture",
+    argv: ["app-server", "--stdio"],
+    baseUrl: "http://127.0.0.1:2026/v1",
+    input,
+    output,
+    error: new PassThrough(),
+    spawnImpl: () => child,
+    reportRetryDelaysMs: [10, 10],
+    fetchImpl: async (url, options = {}) => {
+      if ((options.method || "GET") === "GET" && String(url).endsWith("/_ccdx/ui/settings")) {
+        return Response.json({
+          features: {
+            image: {
+              enabled: true,
+              runtime: { connected: knownHosts.length > 0, hosts: knownHosts },
+            },
+          },
+        });
+      }
+      const payload = JSON.parse(options.body);
+      if (payload.evidence.event === "connected") {
+        connectedPosts.push(payload.evidence.id);
+        if (!ccdxOnline) throw new Error("ECONNREFUSED");
+        knownHosts = [{ id: payload.evidence.id, pid: payload.evidence.pid, connected: true }];
+        reconnected.resolve();
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  input.write(JSON.stringify({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } }) + "\n");
+  await new Promise(setImmediate);
+  child.stdout.write(JSON.stringify({ id: 1, result: { userAgent: "fixture" } }) + "\n");
+  // Wait well past 10 + 10 ms to verify retries stop after 1 initial + 2 retries = 3 attempts.
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(connectedPosts.length, 3);
+
+  // CCDX restarts cold with empty runtime.hosts; next thread/start settings probe triggers a fresh connected report.
+  ccdxOnline = true;
+  knownHosts = [];
+  input.write(JSON.stringify({ id: 2, method: "thread/start", params: { cwd: "/tmp" } }) + "\n");
+  await reconnectedWithin();
+  assert.equal(connectedPosts.length, 4);
+
+  // A subsequent thread/start sees this hostId already in runtime.hosts and does not spam connected reports.
+  input.write(JSON.stringify({ id: 3, method: "thread/start", params: { cwd: "/tmp" } }) + "\n");
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(connectedPosts.length, 4);
+
+  input.end();
+  child.stdout.end();
+  child.stderr.end();
+  child.emit("close", 0, null);
+  assert.equal(await pending, 0);
+});

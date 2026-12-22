@@ -12,6 +12,18 @@ const hash = text => createHash("sha256").update(text).digest("hex");
 const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 const xml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+export function resolveImageDockView(dock, runtime) {
+  if (!dock) return dock;
+  if (dock.saved && dock.state === "pending_reopen" && runtime?.connected === true) {
+    return {
+      ...dock,
+      state: "connected",
+      tool_registration: runtime.tool_registration === "observed" ? "observed" : "unconfirmed",
+    };
+  }
+  return dock;
+}
+
 export function imageDockPaths(options = {}) {
   const directory = path.dirname(imageHostLauncherPath(options));
   return {

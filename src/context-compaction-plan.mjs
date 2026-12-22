@@ -117,8 +117,32 @@ export function planContextCompaction(body, { protocol, inputLimit, outputAllowa
   }
   const protectedRoots = new Set([...protectedItems].map(root)), selected = new Set();
   facts.forEach((_fact, index) => { if (!protectedRoots.has(root(index))) selected.add(index); });
+  const absorbedReasoning = new Set();
+  if (protocol === "responses" && selected.size) {
+    for (let index = items.length - 2; index >= 0; index--) {
+      const item = items[index];
+      if (item?.type !== "reasoning" || !facts[index].opaque || selected.has(index)) continue;
+      let hasSelectedTurnItem = false;
+      let allTurnItemsSelected = true;
+      for (let next = index + 1; next < items.length; next++) {
+        const nextItem = items[next];
+        if (facts[next].human || nextItem?.type === "compaction" || nextItem?.type === "compaction_trigger") break;
+        if (nextItem?.type === "reasoning" && hasSelectedTurnItem) break;
+        if (!selected.has(next)) {
+          allTurnItemsSelected = false;
+          break;
+        }
+        if (nextItem?.type !== "reasoning") hasSelectedTurnItem = true;
+      }
+      if (hasSelectedTurnItem && allTurnItemsSelected) {
+        selected.add(index);
+        absorbedReasoning.add(index);
+      }
+    }
+  }
   if (!selected.size) throw fail("ccdx_compaction_protected_history", "No completed history can be compressed while preserving user content, signed state and unfinished tools.");
-  const transcript = [...selected].map(index => JSON.stringify({ position: index, record: facts[index].record })).join("\n"), bytes = Buffer.from(transcript);
+  const transcriptIndices = [...selected].filter(index => !absorbedReasoning.has(index)).sort((a, b) => a - b);
+  const transcript = transcriptIndices.map(index => JSON.stringify({ position: index, record: facts[index].record })).join("\n"), bytes = Buffer.from(transcript);
   if (bytes.length > budget * MAX_CHUNKS) throw fail("ccdx_compaction_work_limit", "The history exceeds the bounded compression workload; the original conversation was kept.");
   const chunks = [];let offset = 0;
   while (offset < bytes.length) {

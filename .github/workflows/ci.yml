@@ -267,7 +267,7 @@ jobs:
           node scripts/privacy-client-replay.mjs --client claude --binary $claude --privacy off
           exit $LASTEXITCODE
   dashboard-browsers:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.engine == 'webkit' && matrix.palette == 'green' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -281,16 +281,21 @@ jobs:
           node-version: 24.x
           cache: npm
       - id: deps
-        run: npm ci --force
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            npm ci --force
+          else
+            npm ci
+          fi
       - name: Provision matching test-only Playwright package
         if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}
         run: npm install --prefix "$RUNNER_TEMP/ccdx-browser" playwright@1.62.1
       - if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}
         run: |
-          node "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/cli.js" install --with-deps ${{ matrix.engine }}
-          if [ "${{ matrix.engine }}" = "webkit" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends gstreamer1.0-libav gstreamer1.0-plugins-ugly
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            node "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/cli.js" install --with-deps ${{ matrix.engine }}
+          else
+            node "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/cli.js" install ${{ matrix.engine }}
           fi
       - name: Verify bilingual themes, small screens, timer and user-state preservation
         if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}

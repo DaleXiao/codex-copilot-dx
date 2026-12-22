@@ -18,11 +18,24 @@ const validLimit = value => value === null || Number.isSafeInteger(value) && val
 export const SOURCE_ADMISSION = Symbol("source admission");
 export const SOURCE_LIMIT_EVIDENCE = Symbol("source limit evidence");
 const SOURCE_STREAM_LIMIT = Symbol("source stream limit");
+export const ADMISSION_STREAM_LIMIT_CODES = new Set([
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "ramp_limit_exceeded",
+  "concurrency_limit",
+  "concurrency_limit_exceeded",
+  "too_many_concurrent_requests",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "quota_exceeded",
+  "quota_exhausted",
+  "model_quota_exceeded",
+  "enforced_spend_limit_reached",
+]);
 export function observeSourceStreamFailure(response, error) {
   sourceResponseFailed(response);
   const code = error?.details?.error_code || error?.upstream_code || error?.code || error?.type;
-  if (["rate_limit_error", "rate_limit_exceeded", "ramp_limit_exceeded", "concurrency_limit", "concurrency_limit_exceeded", "too_many_concurrent_requests",
-    "insufficient_quota", "credit_balance_exhausted", "quota_exceeded", "model_quota_exceeded", "enforced_spend_limit_reached"].includes(code)) {
+  if (ADMISSION_STREAM_LIMIT_CODES.has(code)) {
     if (response?.[SOURCE_STREAM_LIMIT]) response[SOURCE_STREAM_LIMIT](error);
     else sourceResponseStreamLimit(response, error);
   }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Anthropic from "@anthropic-ai/sdk";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
-import { createSourceAdmission } from "../src/source-admission.mjs";
+import { admissionStreamError, extractUpstreamError, sanitizeUpstreamError } from "../src/copilot-messages-errors.mjs";
+import { createSourceAdmission, sourceLimitFeedback } from "../src/source-admission.mjs";
 import { buildMessagesUsageRecord } from "../src/usage-store.mjs";
 
 const encoder = new TextEncoder();
@@ -625,7 +626,8 @@ test("copilotResponsesMessages preserves reasoning order and terminal usage on s
   assert.equal(orderedParsed.stopSequence, "</done>");
   assert.deepEqual(orderedParsed.usage, { input_tokens: 30, output_tokens: 8 });
 
-  // Earlier function_call followed by text matching stop_sequences preserves the tool_use block in order.
+  // Earlier function_call followed by text matching stop_sequences preserves the tool_use block in order
+  // and keeps stop_reason="tool_use" so the Claude client executes the pending tool call.
   const toolBeforeTextRes = await copilotResponsesMessages({
     async responses() {
       return streamResponse([
@@ -666,8 +668,8 @@ test("copilotResponsesMessages preserves reasoning order and terminal usage on s
     { type: "tool_use", id: "call_1", name: "lookup", input: { q: "ok" } },
     { type: "text", text: "done" },
   ]);
-  assert.equal(toolBeforeTextParsed.stopReason, "stop_sequence");
-  assert.equal(toolBeforeTextParsed.stopSequence, "</done>");
+  assert.equal(toolBeforeTextParsed.stopReason, "tool_use");
+  assert.equal(toolBeforeTextParsed.stopSequence, null);
   assert.deepEqual(toolBeforeTextParsed.usage, { input_tokens: 18, output_tokens: 6 });
 
   // Upstream failure after deferred stop match flushes ONLY pre-stop text (no post-stop leak, no message_stop).
@@ -783,4 +785,490 @@ test("copilotResponsesMessages streaming and non-streaming produce identical res
       assert.equal(actual.stopSequence, expected.stop_sequence, `chunkSize=${chunkSize} text=${JSON.stringify(text)}`);
     }
   }
+});
+
+test("copilotResponsesMessages prioritizes tool_use over trailing stop_sequence in both streaming and non-streaming turns", async () => {
+  const payload = {
+    id: "resp_tool_stop",
+    status: "completed",
+    output: [
+      { type: "function_call", id: "fc_1", call_id: "call_lookup", name: "lookup", arguments: '{"q":"status"}' },
+      { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "checkingSTOPignored" }] },
+    ],
+    usage: { input_tokens: 15, output_tokens: 6, input_tokens_details: { cached_tokens: 0 } },
+  };
+  const tools = [{ name: "lookup", input_schema: { type: "object" } }];
+
+  const unaryRes = await copilotResponsesMessages({ async responses() { return Response.json(payload); } }, {
+    model: "mai-code-2.1",
+    messages: [{ role: "user", content: "check" }],
+    tools,
+    stop_sequences: ["STOP"],
+  });
+  assert.equal(unaryRes.status, 200);
+  const unaryBody = await unaryRes.json();
+  assert.equal(unaryBody.stop_reason, "tool_use");
+  assert.equal(unaryBody.stop_sequence, null);
+  assert.deepEqual(unaryBody.content, [
+    { type: "tool_use", id: "call_lookup", name: "lookup", input: { q: "status" } },
+    { type: "text", text: "checking" },
+  ]);
+  assert.deepEqual(unaryBody.usage, { input_tokens: 15, output_tokens: 6, cache_read_input_tokens: 0 });
+
+  const streamRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", {
+          type: "response.output_item.added", output_index: 0,
+          item: { type: "function_call", id: "fc_1", call_id: "call_lookup", name: "lookup" },
+        }),
+        sseFrame("response.function_call_arguments.done", {
+          type: "response.function_call_arguments.done", item_id: "fc_1", arguments: '{"q":"status"}',
+        }),
+        sseFrame("response.output_text.delta", {
+          type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "checkingSTOPignored",
+        }),
+        sseFrame("response.completed", { type: "response.completed", response: payload }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "check" }],
+    tools,
+    stop_sequences: ["STOP"],
+  });
+  const streamed = collectStreamResult(parseSseEvents(await streamRes.text()));
+  assert.equal(streamed.stopReason, "tool_use");
+  assert.equal(streamed.stopSequence, null);
+  assert.deepEqual(streamed.blocks, unaryBody.content);
+  assert.deepEqual(streamed.usage, { input_tokens: 15, output_tokens: 6, cache_read_input_tokens: 0 });
+
+  // The returned assistant turn can be cleanly continued after executing the tool call.
+  const followUpRes = await copilotResponsesMessages({
+    async responses() {
+      return Response.json({
+        id: "resp_followup",
+        status: "completed",
+        output: [{ type: "message", id: "m2", role: "assistant", content: [{ type: "output_text", text: "all good" }] }],
+        usage: { input_tokens: 20, output_tokens: 2 },
+      });
+    },
+  }, {
+    model: "mai-code-2.1",
+    messages: [
+      { role: "user", content: "check" },
+      { role: "assistant", content: unaryBody.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_lookup", content: "healthy" }] },
+    ],
+    tools,
+  });
+  assert.equal(followUpRes.status, 200);
+});
+
+test("copilotResponsesMessages ignores malformed trailing tool calls after a stop sequence across unary, deferred, and active streams", async () => {
+  const completedWithBadTail = {
+    id: "resp_bad_tail",
+    status: "completed",
+    output: [
+      { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "okSTOPtail" }] },
+      { type: "function_call", id: "fc_bad", call_id: "call_bad", name: "lookup", arguments: "{" },
+    ],
+    usage: { input_tokens: 8, output_tokens: 4 },
+  };
+  const tools = [{ name: "lookup", input_schema: { type: "object" } }];
+
+  // 1. Unary
+  const unaryRes = await copilotResponsesMessages({ async responses() { return Response.json(completedWithBadTail); } }, {
+    model: "mai-code-2.1",
+    messages: [{ role: "user", content: "go" }],
+    tools,
+    stop_sequences: ["STOP"],
+  });
+  assert.equal(unaryRes.status, 200);
+  const unaryBody = await unaryRes.json();
+  assert.equal(unaryBody.stop_reason, "stop_sequence");
+  assert.equal(unaryBody.stop_sequence, "STOP");
+  assert.deepEqual(unaryBody.content, [{ type: "text", text: "ok" }]);
+
+  // 2. Deferred streaming (preceded by encrypted reasoning)
+  const deferredPayload = {
+    ...completedWithBadTail,
+    output: [
+      { type: "reasoning", id: "rs_1", encrypted_content: "cipher_1" },
+      ...completedWithBadTail.output,
+    ],
+  };
+  const deferredRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", encrypted_content: "cipher_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "okSTOPtail" }),
+        sseFrame("response.completed", { type: "response.completed", response: deferredPayload }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "go" }],
+    tools,
+    stop_sequences: ["STOP"],
+  });
+  const deferred = collectStreamResult(parseSseEvents(await deferredRes.text()));
+  assert.equal(deferred.stopReason, "stop_sequence");
+  assert.equal(deferred.stopSequence, "STOP");
+  assert.equal(deferred.blocks.length, 2);
+  assert.equal(deferred.blocks[0].type, "redacted_thinking");
+  assert.deepEqual(deferred.blocks[1], { type: "text", text: "ok" });
+
+  // 3. Active streaming
+  const activeRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m1", content_index: 0, delta: "okSTOPtail" }),
+        sseFrame("response.completed", { type: "response.completed", response: completedWithBadTail }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "go" }],
+    tools,
+    stop_sequences: ["STOP"],
+  });
+  const active = collectStreamResult(parseSseEvents(await activeRes.text()));
+  assert.equal(active.stopReason, "stop_sequence");
+  assert.equal(active.stopSequence, "STOP");
+  assert.deepEqual(active.blocks, [{ type: "text", text: "ok" }]);
+});
+
+test("copilotResponsesMessages recovers done-only text after reasoning on failure/EOF without duplicating delta or completed text", async () => {
+  // output_text.done followed by output_item.done (no delta) then response.failed -> text recovered once
+  const failedDoneOnly = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", encrypted_content: "cipher_1" } }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m1", output_index: 1, content_index: 0, text: "done-only reply" }),
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "done-only reply" }] },
+        }),
+        sseFrame("response.failed", { type: "response.failed", response: { error: { code: "server_error", message: "boom" } } }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "hi" }],
+  });
+  const failedEvents = parseSseEvents(await failedDoneOnly.text());
+  const failedParsed = collectStreamResult(failedEvents);
+  assert.deepEqual(failedParsed.blocks, [{ type: "text", text: "done-only reply" }]);
+  assert.equal(failedEvents.at(-1)?.type, "error");
+
+  // output_item.done-only followed by abrupt EOF -> text recovered once
+  const eofDoneOnly = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_2", encrypted_content: "cipher_2" } }),
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "message", id: "m2", role: "assistant", content: [{ type: "output_text", text: "eof item text" }] },
+        }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "hi" }],
+  });
+  const eofEvents = parseSseEvents(await eofDoneOnly.text());
+  assert.deepEqual(collectStreamResult(eofEvents).blocks, [{ type: "text", text: "eof item text" }]);
+  assert.equal(eofEvents.at(-1)?.type, "error");
+
+  // Normal delta + done + failed must not duplicate text
+  const deltaThenDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_3", encrypted_content: "cipher_3" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m3", output_index: 1, content_index: 0, delta: "already streamed" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m3", output_index: 1, content_index: 0, text: "already streamed" }),
+        sseFrame("response.failed", { type: "response.failed", response: { error: { code: "server_error", message: "late fail" } } }),
+      ]);
+    },
+  }, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.deepEqual(collectStreamResult(parseSseEvents(await deltaThenDone.text())).blocks, [{ type: "text", text: "already streamed" }]);
+});
+
+test("extractUpstreamError preserves outer diagnostics on nested bare string errors and admissionStreamError keeps quota precedence", async () => {
+  const nested = extractUpstreamError({
+    type: "response.failed",
+    code: "vendor_busy",
+    message: "slow down",
+    response: { error: "rate_limit_exceeded" },
+  });
+  assert.equal(nested.code, "vendor_busy");
+  assert.equal(nested.message, "slow down");
+  assert.equal(nested.type, "rate_limit_exceeded");
+
+  const sanitized = sanitizeUpstreamError(nested);
+  assert.equal(sanitized.status, 429);
+  assert.equal(sanitized.error.type, "rate_limit_error");
+  assert.equal(sanitized.error.code, "vendor_busy");
+  assert.equal(sanitized.error.message, "slow down");
+
+  const nestedAdmission = admissionStreamError(nested);
+  assert.equal(nestedAdmission.upstream_code, "rate_limit_exceeded");
+
+  // Pure nested bare error without outer diagnostics still works identically.
+  const bareOnly = extractUpstreamError({
+    type: "response.failed",
+    response: { error: "rate_limit_exceeded" },
+  });
+  assert.equal(bareOnly.code, "rate_limit_exceeded");
+  assert.equal(bareOnly.message, "rate_limit_exceeded");
+  assert.equal(bareOnly.type, undefined);
+
+  // Quota evidence must never be downgraded by a lower-priority rate_limit code.
+  const quotaErr = {
+    details: { error_code: "quota_exhausted", scope: "account" },
+    upstream_code: "rate_limit_exceeded",
+    message: "Account quota exhausted",
+  };
+  const normalizedQuota = admissionStreamError(quotaErr);
+  assert.equal(normalizedQuota.details.error_code, "quota_exhausted");
+  const feedback = sourceLimitFeedback(429, new Headers(), { error: normalizedQuota }, 1_000_000);
+  assert.deepEqual(feedback, { kind: "quota", scope: "source", delay: 300000 });
+
+  // Custom non-exact quota code must also beat exact rate_limit_exceeded.
+  const customQuota = admissionStreamError({
+    details: { error_code: "org_quota_limit", scope: "account" },
+    upstream_code: "rate_limit_exceeded",
+  });
+  assert.equal(customQuota.details.error_code, "quota_exceeded");
+  assert.equal(sourceLimitFeedback(429, new Headers(), { error: customQuota }, 1_000_000).delay, 300000);
+
+  // End-to-end: streaming response.failed with quota_exhausted + rate_limit_exceeded applies 300s source cooldown.
+  let now = 1_000_000;
+  const admission = createSourceAdmission({ initialLimit: 1, now: () => now });
+  const admittedClient = admission.wrap({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.failed", {
+          type: "response.failed",
+          response: {
+            error: {
+              details: { error_code: "quota_exhausted", scope: "account" },
+              upstream_code: "rate_limit_exceeded",
+              message: "Account quota exhausted",
+            },
+          },
+        }),
+      ]);
+    },
+  }, () => ({ source: "github", account: "acct-quota-precedence" }));
+  const failedQuotaRes = await copilotResponsesMessages(admittedClient, {
+    model: "mai-code-2.1",
+    stream: true,
+    messages: [{ role: "user", content: "hi" }],
+  });
+  await failedQuotaRes.text();
+  const snap = admission.snapshot().find(entry => entry.source === "github");
+  assert.equal(snap.reason, "quota");
+  assert.equal(snap.retry_after_ms, 300000);
+});
+
+test("done-only stop sequence freezes later text deltas and reconciles identically to JSON", async () => {
+  const terminalResponse = {
+    id: "resp_done_stop_freeze",
+    status: "completed",
+    output: [
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixSTOPtail" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Beta should never leak" }] },
+    ],
+    usage: { input_tokens: 12, output_tokens: 8 },
+  };
+  const reqBody = {
+    model: "mai-code-2.1",
+    stop_sequences: ["STOP"],
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  // Non-streaming JSON baseline
+  const jsonRes = await copilotResponsesMessages({
+    async responses() { return Response.json(terminalResponse); },
+  }, { ...reqBody, stream: false });
+  assert.equal(jsonRes.status, 200);
+  const jsonBody = await jsonRes.json();
+  assert.deepEqual(jsonBody.content, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(jsonBody.stop_reason, "stop_sequence");
+  assert.equal(jsonBody.stop_sequence, "STOP");
+
+  // Streaming: output_text.done on A (with stop) while deferText=false, then delta on B, then completed
+  const streamFromTextDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "Alpha prefixSTOPtail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const textDoneEvents = parseSseEvents(await streamFromTextDone.text());
+  const textDoneParsed = collectStreamResult(textDoneEvents);
+  assert.equal(textDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(textDoneParsed.blocks, jsonBody.content);
+  assert.equal(textDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(textDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: output_item.done on A (with stop) while deferText=false, then delta on B + malformed trailing tool chunk, then completed
+  const streamFromItemDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixSTOPtail" }] },
+        }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", delta: "{bad" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const itemDoneEvents = parseSseEvents(await streamFromItemDone.text());
+  const itemDoneParsed = collectStreamResult(itemDoneEvents);
+  assert.equal(itemDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(itemDoneParsed.blocks, jsonBody.content);
+  assert.equal(itemDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(itemDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: already-streamed A prefix (with holdback) + A done revealing stop + B delta + completed
+  const streamPartialThenDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 0, content_index: 0, delta: "Alpha prefixST" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "Alpha prefixSTOPtail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const partialDoneEvents = parseSseEvents(await streamPartialThenDone.text());
+  const partialDoneParsed = collectStreamResult(partialDoneEvents);
+  assert.equal(partialDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(partialDoneParsed.blocks, jsonBody.content);
+  assert.equal(partialDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(partialDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: done-only A (without stop) followed by delta B preserves [A, B] order instead of emitting B before A
+  const orderedTerminal = {
+    id: "resp_done_then_delta_order",
+    status: "completed",
+    output: [
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "First A" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Second B" }] },
+    ],
+    usage: { input_tokens: 10, output_tokens: 6 },
+  };
+  const orderedStream = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "First A" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Second B" }),
+        sseFrame("response.completed", { type: "response.completed", response: orderedTerminal }),
+      ]);
+    },
+  }, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "hi" }] });
+  const orderedParsed = collectStreamResult(parseSseEvents(await orderedStream.text()));
+  assert.deepEqual(orderedParsed.blocks, [
+    { type: "text", text: "First A" },
+    { type: "text", text: "Second B" },
+  ]);
+  assert.equal(orderedParsed.stopReason, "end_turn");
+});
+
+test("done stop boundary reconciles against nonempty deferred text behind reasoning on error, EOF, and trailing malformed tool chunks", async () => {
+  const terminalResponse = {
+    id: "resp_deferred_done_stop",
+    status: "completed",
+    output: [
+      { type: "reasoning", id: "rs_1", encrypted_content: "cipher_deferred" },
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixHALT tail" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Beta after boundary" }] },
+    ],
+    usage: { input_tokens: 15, output_tokens: 9 },
+  };
+  const reqBody = {
+    model: "mai-code-2.1",
+    stop_sequences: ["HALT"],
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  // 1. Pending reasoning defers A delta ("Alpha prefixHA"), A done supplies "Alpha prefixHALT tail",
+  //    B delta arrives, then upstream fails -> emits ONLY "Alpha prefix" and preserves the upstream error.
+  const failedRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 1, content_index: 0, text: "Alpha prefixHALT tail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+        sseFrame("response.failed", { type: "response.failed", response: { error: { code: "server_error", message: "upstream boom" } } }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const failedEvents = parseSseEvents(await failedRes.text());
+  const failedParsed = collectStreamResult(failedEvents);
+  assert.deepEqual(failedParsed.blocks, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(failedEvents.at(-1)?.type, "error");
+  assert.match(failedEvents.at(-1)?.error?.message || "", /upstream boom/);
+
+  // 2. Same sequence with a malformed trailing tool-argument event before valid response.completed
+  //    -> ignores trailing event and reconciles to "Alpha prefix" with stop_reason=stop_sequence.
+  const completedRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 1, content_index: 0, text: "Alpha prefixHALT tail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+        sseFrame("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", delta: "{bad" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const completedEvents = parseSseEvents(await completedRes.text());
+  const completedParsed = collectStreamResult(completedEvents);
+  assert.equal(completedEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(completedParsed.blocks.filter(block => block.type === "text"), [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(completedParsed.stopReason, "stop_sequence");
+  assert.equal(completedParsed.stopSequence, "HALT");
+
+  // 3. Same boundary delivered via response.output_item.done (assistant message) followed by B delta and abrupt EOF.
+  const itemDoneEofRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixHALT tail" }] },
+        }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const itemDoneEofEvents = parseSseEvents(await itemDoneEofRes.text());
+  assert.deepEqual(collectStreamResult(itemDoneEofEvents).blocks, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(itemDoneEofEvents.at(-1)?.type, "error");
 });

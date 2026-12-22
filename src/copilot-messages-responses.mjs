@@ -163,23 +163,6 @@ function findStopSequence(text, stopSequences) {
   return best;
 }
 
-function applyStopSequences(reply, stopSequences) {
-  if (!stopSequences.length) return { ...reply, stopSequence: null };
-  const result = [];
-  for (const item of reply.result) {
-    if (item.block.type === "text" && !item.refusal) {
-      const match = findStopSequence(item.block.text, stopSequences);
-      if (match) {
-        const text = item.block.text.slice(0, match.start);
-        if (text) result.push({ ...item, block: { ...item.block, text } });
-        return { result, stop: "stop_sequence", stopSequence: match.sequence, usage: reply.usage };
-      }
-    }
-    result.push(item);
-  }
-  return { ...reply, stopSequence: null };
-}
-
 function responsesBody(body, reasoningEfforts) {
   const thinking = body.thinking?.type;
   if (thinking && !["adaptive", "disabled"].includes(thinking)) {
@@ -245,14 +228,14 @@ function usageFor(value) {
   return {
     ...(input !== undefined ? { input_tokens: input - (cached || 0) } : {}),
     ...(output !== undefined ? { output_tokens: output } : {}),
-    ...(cached ? { cache_read_input_tokens: cached } : {}),
+    ...(cached !== undefined ? { cache_read_input_tokens: cached } : {}),
   };
 }
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
 const reasoningKey = id => "reasoning:" + id;
 
-function responseResult(response, model, declaredTools, previousCalls, fragments = new Map()) {
+function responseResult(response, model, declaredTools, previousCalls, fragments = new Map(), stopSequences = []) {
   const incomplete = response?.status === "incomplete";
   const reason = response?.incomplete_details?.reason;
   if (!Array.isArray(response?.output) || (response.status !== "completed" &&
@@ -272,9 +255,25 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
         if (part?.type === "refusal") refusal = true;
         const text = part?.type === "output_text" ? part.text : part?.type === "refusal" ? part.refusal : undefined;
         if (typeof text !== "string") throw invalidReply();
+        const key = responseContentKey(item.id ?? index, partIndex);
+        const fallbackKey = responseContentKey(index, partIndex);
+        if (stopSequences.length && part?.type === "output_text") {
+          const match = findStopSequence(text, stopSequences);
+          if (match) {
+            const truncated = text.slice(0, match.start);
+            if (truncated) {
+              result.push({ key, fallbackKey, block: { type: "text", text: truncated } });
+            }
+            // Executable tool calls emitted before a stop sequence must take precedence
+            // so the Claude Messages client executes them instead of leaving an unclosed turn.
+            const stop = calls.size ? "tool_use" : "stop_sequence";
+            const stopSequence = calls.size ? null : match.sequence;
+            return { result, stop, stopSequence, usage: usageFor(response.usage) };
+          }
+        }
         result.push({
-          key: responseContentKey(item.id ?? index, partIndex),
-          fallbackKey: responseContentKey(index, partIndex),
+          key,
+          fallbackKey,
           ...(part?.type === "refusal" ? { refusal: true } : {}),
           block: { type: "text", text },
         });
@@ -294,7 +293,7 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
   }
   const stop = incomplete ? reason === "max_output_tokens" ? "max_tokens" : "refusal"
     : calls.size ? "tool_use" : refusal ? "refusal" : "end_turn";
-  return { result, stop, usage: usageFor(response.usage) };
+  return { result, stop, stopSequence: null, usage: usageFor(response.usage) };
 }
 
 async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS, stopSequences = [] } = {}) {
@@ -306,9 +305,76 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     return encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   };
   const message = messageHead(model, "msg_" + randomUUID());
-  const fragments = new Map(), streamed = new Map(), deferred = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
+  const fragments = new Map(), streamed = new Map(), streamedAliases = new Set(), deferred = new Map(), deferredAliases = new Map(), matchedKeys = new Set(), pendingReasoning = new Set();
   let index = 0, active, lastDeferredKey, final, failedEvent, matchedStopSequence = null, deferredStopSequence = null, observedUsage, started = false, accepted = false, bytes = 0, deferText = false;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor(observedUsage) } });
+  const hasText = state => Boolean(state && (state.pending.length > 0 || state.parts.some(part => part.length > 0)));
+  const trimDeferredAfter = stopKey => {
+    let drop = false;
+    for (const key of [...deferred.keys()]) {
+      if (drop) deferred.delete(key);
+      else if (key === stopKey) drop = true;
+    }
+  };
+  const recordDoneText = (key, fallbackKey, text) => {
+    if (typeof text !== "string" || !text.length || deferredStopSequence !== null) return;
+    if (streamed.has(key) || streamedAliases.has(key) || (fallbackKey && (streamed.has(fallbackKey) || streamedAliases.has(fallbackKey)))) {
+      const match = stopSequences.length ? findStopSequence(text, stopSequences) : null;
+      if (match) {
+        if (active && (active.key === key || (fallbackKey && active.key === fallbackKey))) {
+          const emitted = active.parts.join("");
+          if (text.startsWith(emitted + active.pending) && emitted.length <= match.start) {
+            active.pending = text.slice(emitted.length, match.start);
+          }
+        }
+        deferred.clear();
+        deferredStopSequence = match.sequence;
+        deferText = true;
+      }
+      return;
+    }
+    const existingKey = deferred.has(key)
+      ? key
+      : fallbackKey && deferred.has(fallbackKey)
+        ? fallbackKey
+        : deferredAliases.get(key) || (fallbackKey ? deferredAliases.get(fallbackKey) : undefined);
+    let state = existingKey ? deferred.get(existingKey) : undefined;
+    if (hasText(state)) {
+      const current = state.parts.join("") + state.pending;
+      if (text.startsWith(current) && text.length > current.length) {
+        const { matched } = appendWithStop(state, text.slice(current.length));
+        if (matched !== null) {
+          deferredStopSequence = matched;
+          trimDeferredAfter(existingKey);
+        }
+      } else {
+        const match = stopSequences.length ? findStopSequence(text, stopSequences) : null;
+        if (match) {
+          const prefix = text.slice(0, match.start);
+          state.parts = prefix ? [prefix] : [];
+          state.pending = "";
+          deferredStopSequence = match.sequence;
+          trimDeferredAfter(existingKey);
+        }
+      }
+      return;
+    }
+    if (!state) {
+      state = { parts: [], pending: "" };
+      deferred.set(key, state);
+      lastDeferredKey = null;
+    }
+    if (fallbackKey && fallbackKey !== key) {
+      deferredAliases.set(fallbackKey, existingKey || key);
+      deferredAliases.set(key, existingKey || key);
+    }
+    deferText = true;
+    const { matched } = appendWithStop(state, text);
+    if (matched !== null) {
+      deferredStopSequence = matched;
+      trimDeferredAfter(existingKey || key);
+    }
+  };
   const appendWithStop = (state, delta) => {
     if (!stopSequences.length) {
       state.parts.push(delta);
@@ -378,13 +444,14 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       if (object(eventUsage) && Object.keys(usageFor(eventUsage)).length) observedUsage = eventUsage;
       const type = event.type;
       if (type === "response.completed" || type === "response.incomplete") {
-        final = applyStopSequences(responseResult(event.response, model, declaredTools, previousCalls, fragments), stopSequences);
+        final = responseResult(event.response, model, declaredTools, previousCalls, fragments, stopSequences);
         for (const [key, state] of streamed) {
           const match = final.result.find(item => item.key === key || item.fallbackKey === key);
           if (!match || matchedKeys.has(match.key) || match.block.text !== state.parts.join("") + state.pending) throw invalidReply();
           matchedKeys.add(match.key);
         }
         deferred.clear();
+        deferredAliases.clear();
         accepted = true;
         sourceResponseAccepted(upstream);
         break;
@@ -406,21 +473,54 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         deferText = true;
       }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
-        if (!hasId(event.item_id)) throw invalidReply();
-        const args = fragments.get(event.item_id) || { parts: [], done: "" };
-        if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
-        if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
-        fragments.set(event.item_id, args);
-        deferText = true;
+        if (deferredStopSequence === null || hasId(event.item_id)) {
+          if (!hasId(event.item_id)) throw invalidReply();
+          const args = fragments.get(event.item_id) || { parts: [], done: "" };
+          if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
+          if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
+          fragments.set(event.item_id, args);
+          deferText = true;
+        }
+      }
+      if (type === "response.output_text.done") {
+        const contentIndex = event.content_index ?? 0;
+        const key = responseContentKey(event.item_id ?? event.output_index ?? 0, contentIndex);
+        const fallbackKey = event.output_index !== undefined ? responseContentKey(event.output_index, contentIndex) : null;
+        recordDoneText(key, fallbackKey, event.text);
+        if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
+          if (!started) { yield start(); started = true; }
+          yield emit("ping");
+        }
+        continue;
+      }
+      if (type === "response.output_item.done" && event.item?.type === "message" && event.item.role === "assistant" && Array.isArray(event.item.content)) {
+        for (const [partIndex, part] of event.item.content.entries()) {
+          if (deferredStopSequence !== null) break;
+          if (part?.type !== "output_text") continue;
+          const key = responseContentKey(event.item.id ?? event.output_index ?? 0, partIndex);
+          const fallbackKey = event.output_index !== undefined ? responseContentKey(event.output_index, partIndex) : null;
+          recordDoneText(key, fallbackKey, part.text);
+        }
+        if (keepaliveMs > 0 && now() - lastEmitAt >= keepaliveMs) {
+          if (!started) { yield start(); started = true; }
+          yield emit("ping");
+        }
+        continue;
       }
       if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
-      if (type === "response.output_text.delta" && deferText) {
-        if (typeof event.delta !== "string") throw invalidReply();
+      if (type === "response.output_text.delta" && (deferText || deferredStopSequence !== null)) {
         if (deferredStopSequence === null) {
-          const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
+          if (typeof event.delta !== "string") throw invalidReply();
+          const contentIndex = event.content_index ?? 0;
+          const key = responseContentKey(event.item_id ?? event.output_index ?? 0, contentIndex);
+          const fallbackKey = event.output_index !== undefined ? responseContentKey(event.output_index, contentIndex) : null;
           if (lastDeferredKey !== key) {
             if (streamed.has(key) || deferred.has(key)) throw invalidReply();
             deferred.set(key, { parts: [], pending: "" });
+            if (fallbackKey && fallbackKey !== key) {
+              deferredAliases.set(fallbackKey, key);
+              deferredAliases.set(key, key);
+            }
             lastDeferredKey = key;
           }
           const { matched } = appendWithStop(deferred.get(key), event.delta);
@@ -440,13 +540,16 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         continue;
       }
       if (typeof event.delta !== "string") throw invalidReply();
-      const key = responseContentKey(event.item_id ?? event.output_index ?? 0, event.content_index ?? 0);
+      const contentIndex = event.content_index ?? 0;
+      const key = responseContentKey(event.item_id ?? event.output_index ?? 0, contentIndex);
+      const fallbackKey = event.output_index !== undefined ? responseContentKey(event.output_index, contentIndex) : null;
       if (active?.key !== key) {
         if (streamed.has(key)) throw invalidReply();
         yield* flushActivePending();
         if (active?.blockStarted) yield emit("content_block_stop", { index: index++ });
         active = { key, parts: [], pending: "", blockStarted: false };
         streamed.set(key, active);
+        if (fallbackKey && fallbackKey !== key) streamedAliases.add(fallbackKey);
       }
       const { emitText, matched } = appendWithStop(active, event.delta);
       if (!stopSequences.length || emitText) {
@@ -593,7 +696,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     }
     let reply;
     try {
-      reply = applyStopSequences(responseResult(response, body.model, declaredTools, previousCalls), stopSequences);
+      reply = responseResult(response, body.model, declaredTools, previousCalls, undefined, stopSequences);
     } catch (error) {
       sourceResponseFailed(upstream);
       throw error;

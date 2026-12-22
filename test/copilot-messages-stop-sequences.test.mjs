@@ -1085,3 +1085,113 @@ test("extractUpstreamError preserves outer diagnostics on nested bare string err
   assert.equal(snap.reason, "quota");
   assert.equal(snap.retry_after_ms, 300000);
 });
+
+test("done-only stop sequence freezes later text deltas and reconciles identically to JSON", async () => {
+  const terminalResponse = {
+    id: "resp_done_stop_freeze",
+    status: "completed",
+    output: [
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixSTOPtail" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Beta should never leak" }] },
+    ],
+    usage: { input_tokens: 12, output_tokens: 8 },
+  };
+  const reqBody = {
+    model: "mai-code-2.1",
+    stop_sequences: ["STOP"],
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  // Non-streaming JSON baseline
+  const jsonRes = await copilotResponsesMessages({
+    async responses() { return Response.json(terminalResponse); },
+  }, { ...reqBody, stream: false });
+  assert.equal(jsonRes.status, 200);
+  const jsonBody = await jsonRes.json();
+  assert.deepEqual(jsonBody.content, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(jsonBody.stop_reason, "stop_sequence");
+  assert.equal(jsonBody.stop_sequence, "STOP");
+
+  // Streaming: output_text.done on A (with stop) while deferText=false, then delta on B, then completed
+  const streamFromTextDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "Alpha prefixSTOPtail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const textDoneEvents = parseSseEvents(await streamFromTextDone.text());
+  const textDoneParsed = collectStreamResult(textDoneEvents);
+  assert.equal(textDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(textDoneParsed.blocks, jsonBody.content);
+  assert.equal(textDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(textDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: output_item.done on A (with stop) while deferText=false, then delta on B + malformed trailing tool chunk, then completed
+  const streamFromItemDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixSTOPtail" }] },
+        }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", delta: "{bad" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const itemDoneEvents = parseSseEvents(await streamFromItemDone.text());
+  const itemDoneParsed = collectStreamResult(itemDoneEvents);
+  assert.equal(itemDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(itemDoneParsed.blocks, jsonBody.content);
+  assert.equal(itemDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(itemDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: already-streamed A prefix (with holdback) + A done revealing stop + B delta + completed
+  const streamPartialThenDone = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 0, content_index: 0, delta: "Alpha prefixST" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "Alpha prefixSTOPtail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Beta should never leak" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const partialDoneEvents = parseSseEvents(await streamPartialThenDone.text());
+  const partialDoneParsed = collectStreamResult(partialDoneEvents);
+  assert.equal(partialDoneEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(partialDoneParsed.blocks, jsonBody.content);
+  assert.equal(partialDoneParsed.stopReason, jsonBody.stop_reason);
+  assert.equal(partialDoneParsed.stopSequence, jsonBody.stop_sequence);
+
+  // Streaming: done-only A (without stop) followed by delta B preserves [A, B] order instead of emitting B before A
+  const orderedTerminal = {
+    id: "resp_done_then_delta_order",
+    status: "completed",
+    output: [
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "First A" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Second B" }] },
+    ],
+    usage: { input_tokens: 10, output_tokens: 6 },
+  };
+  const orderedStream = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 0, content_index: 0, text: "First A" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 1, content_index: 0, delta: "Second B" }),
+        sseFrame("response.completed", { type: "response.completed", response: orderedTerminal }),
+      ]);
+    },
+  }, { model: "mai-code-2.1", stream: true, messages: [{ role: "user", content: "hi" }] });
+  const orderedParsed = collectStreamResult(parseSseEvents(await orderedStream.text()));
+  assert.deepEqual(orderedParsed.blocks, [
+    { type: "text", text: "First A" },
+    { type: "text", text: "Second B" },
+  ]);
+  assert.equal(orderedParsed.stopReason, "end_turn");
+});

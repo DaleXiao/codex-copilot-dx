@@ -311,7 +311,20 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   const hasText = state => Boolean(state && (state.pending.length > 0 || state.parts.some(part => part.length > 0)));
   const recordDoneText = (key, fallbackKey, text) => {
     if (typeof text !== "string" || !text.length || deferredStopSequence !== null) return;
-    if (streamed.has(key) || streamedAliases.has(key) || (fallbackKey && (streamed.has(fallbackKey) || streamedAliases.has(fallbackKey)))) return;
+    if (streamed.has(key) || streamedAliases.has(key) || (fallbackKey && (streamed.has(fallbackKey) || streamedAliases.has(fallbackKey)))) {
+      const match = stopSequences.length ? findStopSequence(text, stopSequences) : null;
+      if (match) {
+        if (active && (active.key === key || (fallbackKey && active.key === fallbackKey))) {
+          const emitted = active.parts.join("");
+          if (text.startsWith(emitted + active.pending) && emitted.length <= match.start) {
+            active.pending = text.slice(emitted.length, match.start);
+          }
+        }
+        deferredStopSequence = match.sequence;
+        deferText = true;
+      }
+      return;
+    }
     const existingKey = deferred.has(key)
       ? key
       : fallbackKey && deferred.has(fallbackKey)
@@ -322,12 +335,13 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     if (!state) {
       state = { parts: [], pending: "" };
       deferred.set(key, state);
-      lastDeferredKey = key;
+      lastDeferredKey = null;
     }
     if (fallbackKey && fallbackKey !== key) {
       deferredAliases.set(fallbackKey, existingKey || key);
       deferredAliases.set(key, existingKey || key);
     }
+    deferText = true;
     const { matched } = appendWithStop(state, text);
     if (matched !== null) deferredStopSequence = matched;
   };
@@ -429,12 +443,14 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         deferText = true;
       }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
-        if (!hasId(event.item_id)) throw invalidReply();
-        const args = fragments.get(event.item_id) || { parts: [], done: "" };
-        if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
-        if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
-        fragments.set(event.item_id, args);
-        deferText = true;
+        if (deferredStopSequence === null || hasId(event.item_id)) {
+          if (!hasId(event.item_id)) throw invalidReply();
+          const args = fragments.get(event.item_id) || { parts: [], done: "" };
+          if (type.endsWith(".delta") && typeof event.delta === "string") args.parts.push(event.delta);
+          if (type.endsWith(".done") && typeof event.arguments === "string") args.done = event.arguments;
+          fragments.set(event.item_id, args);
+          deferText = true;
+        }
       }
       if (type === "response.output_text.done") {
         const contentIndex = event.content_index ?? 0;
@@ -462,9 +478,9 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         continue;
       }
       if (type === "response.output_text.delta" && pendingReasoning.size) deferText = true;
-      if (type === "response.output_text.delta" && deferText) {
-        if (typeof event.delta !== "string") throw invalidReply();
+      if (type === "response.output_text.delta" && (deferText || deferredStopSequence !== null)) {
         if (deferredStopSequence === null) {
+          if (typeof event.delta !== "string") throw invalidReply();
           const contentIndex = event.content_index ?? 0;
           const key = responseContentKey(event.item_id ?? event.output_index ?? 0, contentIndex);
           const fallbackKey = event.output_index !== undefined ? responseContentKey(event.output_index, contentIndex) : null;

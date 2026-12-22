@@ -217,9 +217,9 @@ function isResponsesUserSideItem(item, audioSupport) {
   return false;
 }
 
-function isResponsesDeveloperOrSystemMessage(item) {
+function isResponsesNonUserMessage(item) {
   return (item?.type === "message" || isEasyResponsesMessage(item))
-    && (item.role === "developer" || item.role === "system");
+    && (item.role === "assistant" || item.role === "developer" || item.role === "system");
 }
 
 function deferUserMessagesInsideToolCalls(items, audioSupport) {
@@ -256,7 +256,7 @@ function deferUserMessagesInsideToolCalls(items, audioSupport) {
         }
       } else if (
         isResponsesUserSideItem(item, audioSupport)
-        || isResponsesDeveloperOrSystemMessage(item)
+        || isResponsesNonUserMessage(item)
       ) {
         deferred.push(item);
         changed = true;

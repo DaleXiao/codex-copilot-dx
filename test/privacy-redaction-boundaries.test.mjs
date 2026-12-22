@@ -287,6 +287,41 @@ test("cursor-named fields in Responses shell-action env maps redact credentials 
   assert.equal(restored.input[1].action.env.continuation_token, synthApiKey);
 });
 
+test("natural prose mentioning next/previous token never exempts NER common_secret spans while structured cursor fields stay intact", async () => {
+  const proseCases = [
+    "To authenticate, use the next token: opaque_private_value",
+    "Please send next token: opaque_private_value",
+    "Use the previous token = opaque_private_value",
+    "Share the page token: opaque_private_value",
+    "Pass nextPageToken opaque_private_value without a delimiter",
+  ];
+  for (const text of proseCases) {
+    const start = text.indexOf("opaque_private_value");
+    const end = start + "opaque_private_value".length;
+    const spans = collectPrivacyTextSpans(text, [
+      { start, end, label: "common_secret", score: 0.99 },
+    ]);
+    assert.equal(spans.length, 1, `expected secret span to remain masked in prose: ${text}`);
+    assert.equal(text.slice(spans[0].start, spans[0].end), "opaque_private_value");
+  }
+
+  // Structured cursor fields (JSON, query, header/key-value) remain exempt from NER false positives.
+  const structuredCases = [
+    '{"nextPageToken": "Cg0I1234567890abcdef=="}',
+    "next_page_token: Cg0I1234567890abcdef==",
+    "continuation_token=Cg0I1234567890abcdef==",
+    "next-token: Cg0I1234567890abcdef==",
+  ];
+  for (const text of structuredCases) {
+    const start = text.indexOf("Cg0I1234567890abcdef==");
+    const end = start + "Cg0I1234567890abcdef==".length;
+    const spans = collectPrivacyTextSpans(text, [
+      { start, end, label: "common_secret", score: 0.99 },
+    ]);
+    assert.deepEqual(spans, [], `expected structured cursor token to stay unmasked: ${text}`);
+  }
+});
+
 test("strict Claude Code billing header system block is skipped while spoofed or malformed ones are scanned", async () => {
   const validHeader = "x-anthropic-billing-header: cc_version=2.1.112.9ad; cc_entrypoint=cli; cch=a1b2c; cc_prompt_index=42; cc_turn_index=3; cc_turn_origin=human; cc_gateway=1;";
   assert.equal(isStrictClaudeCodeBillingHeader(validHeader), true);

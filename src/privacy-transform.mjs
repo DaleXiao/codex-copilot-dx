@@ -202,21 +202,16 @@ function isCursorTokenAt(text, start) {
   let i = start - 1;
   while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
   if (i < 0) return false;
-  if (text[i] === ":" || text[i] === "=" || text[i] === "：") {
-    i--;
-    while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
-  }
+  if (text[i] !== ":" && text[i] !== "=" && text[i] !== "：") return false;
+  i--;
+  while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
   const end = i + 1;
   if (!endsWithTokenInsensitive(text, end)) return false;
   let begin = end - 5;
-  let spaces = 0;
   while (begin > 0) {
     const ch = text[begin - 1];
     const code = ch.charCodeAt(0);
     if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || ch === "_" || ch === "-") {
-      begin--;
-    } else if (ch === " " && spaces < 2) {
-      spaces++;
       begin--;
     } else {
       break;

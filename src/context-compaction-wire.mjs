@@ -82,7 +82,7 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
         if (final.status !== undefined && final.status !== "completed") throw fail("The source returned an incomplete compression summary.");
         if (final.output?.some(item => /(?:function|custom_tool)_call$/.test(item.type))) throw fail("A compression response attempted a tool call.");
         const output = final.output?.flatMap(item => item.type === "message" ? item.content || [] : []).filter(part => part.type === "output_text").map(part => part.text).join("");
-        if (typeof output === "string" && output) { reset();append(output); }
+        if (typeof output === "string" && output.trim()) { reset();append(output); }
         const hasFinalOutput = Array.isArray(final.output) && final.output.length > 0;
         const onlyEmptyMessageScaffold = hasFinalOutput
           && final.output.every(item => item?.type === "message"

@@ -342,6 +342,47 @@ test("readCompactionSummary and createContextCompactionService pass through nati
   assert.deepEqual(emptyScaffoldParsed.compactionItem, nativeItem);
   assert.equal(emptyScaffoldParsed.text, "");
 
+  // Whitespace-only terminal scaffold preserves a streamed compaction item when no summary deltas arrived.
+  const whitespaceScaffoldCompactionOnlySse = [
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_ws_scaffold_only",
+        status: "completed",
+        output: [{ type: "message", id: "msg_ws", role: "assistant", content: [{ type: "output_text", text: "  " }] }],
+        usage: { input_tokens: 90, output_tokens: 10 },
+      },
+    })}\n\n`,
+  ].join("");
+  const whitespaceOnlyParsed = await readCompactionSummary(
+    new Response(whitespaceScaffoldCompactionOnlySse, { headers: { "content-type": "text/event-stream" } }),
+    "responses",
+  );
+  assert.deepEqual(whitespaceOnlyParsed.compactionItem, nativeItem);
+  assert.equal(whitespaceOnlyParsed.text, "");
+
+  // Whitespace-only terminal scaffold must NOT wipe nonempty streamed summary deltas or keep an unconfirmed compaction item.
+  const whitespaceScaffoldWithSummarySse = [
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: nativeItem })}\n\n`,
+    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Streamed summary survives whitespace scaffold" })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_cmp_ws_scaffold_summary",
+        status: "completed",
+        output: [{ type: "message", id: "msg_ws", role: "assistant", content: [{ type: "output_text", text: "  " }] }],
+        usage: { input_tokens: 92, output_tokens: 11 },
+      },
+    })}\n\n`,
+  ].join("");
+  const whitespaceWithSummaryParsed = await readCompactionSummary(
+    new Response(whitespaceScaffoldWithSummarySse, { headers: { "content-type": "text/event-stream" } }),
+    "responses",
+  );
+  assert.equal(whitespaceWithSummaryParsed.text, "Streamed summary survives whitespace scaffold");
+  assert.equal(whitespaceWithSummaryParsed.compactionItem, undefined);
+
   // Empty terminal output with streamed text deltas prefers the text summary over a conflicting streamed compaction item.
   const deltaConflictSse = [
     `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Streamed text summary" })}\n\n`,

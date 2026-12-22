@@ -52,7 +52,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]].filter
         const appStarts = { codex: "2026-01-01T00:00:00.000Z", claude_app: "2026-01-01T00:00:00.000Z", antigravity: "2026-01-01T00:00:00.000Z" }, appGenerations = { codex: 0, claude_app: 0, antigravity: 0 };
         const appPaths = { codex: "/Applications/Codex.app", claude_app: "/Applications/Claude.app", antigravity: "/Applications/Gemini.app" };
         serviceControl = createServiceControl({ home: root, env, providerRuntime: runtime,
-          applicationControlFactory: values => createApplicationControl({ ...values,
+          applicationControlFactory: values => createApplicationControl({ ...values, platform: "darwin",
             inspect: async () => ({ apps: Object.fromEntries(Object.keys(appStates).map((id, index) => [id, { status: appStates[id], app: appPaths[id], target: appPaths[id], pid: 100 + index + 10 * appGenerations[id], started: appStarts[id] }])), processes: [] }),
             configuration: id => ({ state: "configured", revision: appRevisions[id] }), connections: async () => [],
             inspectGemini:async({app})=>({status:appStates.antigravity,app,pids:[]}),

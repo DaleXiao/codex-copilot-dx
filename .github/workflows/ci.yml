@@ -133,7 +133,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        node: ["24.x", "22.15.0"]
+        node: ["22.15.0", "24.x"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -286,7 +286,12 @@ jobs:
         if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}
         run: npm install --prefix "$RUNNER_TEMP/ccdx-browser" playwright@1.62.1
       - if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}
-        run: node "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/cli.js" install --with-deps ${{ matrix.engine }}
+        run: |
+          node "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/cli.js" install --with-deps ${{ matrix.engine }}
+          if [ "${{ matrix.engine }}" = "webkit" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gstreamer1.0-libav gstreamer1.0-plugins-ugly
+          fi
       - name: Verify bilingual themes, small screens, timer and user-state preservation
         if: ${{ !cancelled() && always() && steps.deps.outcome == 'success' }}
         run: node scripts/dashboard-browser-replay.mjs --palettes ${{ matrix.palette }} --engines ${{ matrix.engine }} --playwright "$RUNNER_TEMP/ccdx-browser/node_modules/playwright/index.js" --output "$RUNNER_TEMP/ccdx-dashboard-screenshots"

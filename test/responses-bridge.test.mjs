@@ -347,6 +347,37 @@ test("empty reasoning does not introduce assistant turns or split parallel tool 
     assert.throws(() => responsesToChat({ model: "model", input: [item] }), { code: "ccdx_responses_chat_incompatible" });
 });
 
+test("interleaved user and assistant messages inside answered tool calls are deferred together without inverting order", () => {
+  const input = [
+    { type: "message", role: "user", content: "start" },
+    { type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}" },
+    { type: "message", role: "user", content: "queued follow-up" },
+    { type: "message", role: "assistant", content: "intermediate note" },
+    { type: "function_call_output", call_id: "call_1", output: "result-1" },
+  ];
+  const before = structuredClone(input);
+  const { messages } = responsesToChat({ model: "model", input });
+  assert.deepEqual(input, before);
+  assert.deepEqual(messages.map(message => message.role), ["user", "assistant", "tool", "user", "assistant"]);
+  assert.equal(messages[1].tool_calls?.[0]?.id, "call_1");
+  assert.equal(messages[2].tool_call_id, "call_1");
+  assert.equal(messages[3].content, "queued follow-up");
+  assert.equal(messages[4].content, "intermediate note");
+
+  // Also preserves parallel tool call adjacency when an assistant message sits between parallel calls.
+  const parallel = [
+    { type: "function_call", call_id: "call_a", name: "lookup", arguments: "{}" },
+    { role: "assistant", content: "checking second" },
+    { type: "function_call", call_id: "call_b", name: "lookup", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_a", output: "ok-a" },
+    { type: "function_call_output", call_id: "call_b", output: "ok-b" },
+  ];
+  const parallelMessages = responsesToChat({ model: "model", input: parallel }).messages;
+  assert.deepEqual(parallelMessages.map(message => message.role), ["assistant", "tool", "tool", "assistant"]);
+  assert.deepEqual(parallelMessages[0].tool_calls.map(call => call.id), ["call_a", "call_b"]);
+  assert.equal(parallelMessages[3].content, "checking second");
+});
+
 test("the bridge accepts its own display summary in a later Gemini request", () => {
   const model = "gemini-4-neon";
   const output = chatToResponses({ model, choices: [{ finish_reason: "stop", message: { content: [

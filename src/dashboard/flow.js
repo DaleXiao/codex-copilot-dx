@@ -58,6 +58,8 @@
       if (!node) {
         node = entry("div", "flow-node");
         const button = entry("button", "flow-choice"), count = entry("span", "flow-count"), note = entry("span", "flow-note");button.type = "button";
+        const appIcon = type === "apps" && globalThis.ccdxIcons?.requestApp?.(group.id);
+        if (appIcon) button.dataset.requestApp = appIcon;
         button.addEventListener("click", () => {
           selected = selected?.type === type && selected.id === group.id ? null : { type, id: group.id };
           el("flow-active").open = Boolean(selected);lastSignature = "";render();

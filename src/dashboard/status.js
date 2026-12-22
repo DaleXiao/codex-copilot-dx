@@ -565,6 +565,8 @@
           Number.isFinite(totalMs) ? requestTime(totalMs) : "—", outcome, ""], { labels: [3] });
         const appName = document.createElement("span");
         appName.className = "recent-request-app";
+        const appIcon = globalThis.ccdxIcons?.requestApp?.(app);
+        if (appIcon) appName.dataset.requestApp = appIcon;
         localize(appName, `flow_app_${app}`);
         row.children[1].append(appName);
         ["time", "model", "duration", "result"].forEach((name, index) => { row.children[index].className = "recent-request-" + name; });

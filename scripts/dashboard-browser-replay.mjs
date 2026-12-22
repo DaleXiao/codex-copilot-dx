@@ -51,6 +51,35 @@ const concurrentFlow = () => [
   { request_id: "flow-code", application: "claude_code", provider: "m365", model: "claude-test", first_output_ms: 200, upstream_attempts: 1, elapsed_ms: 1000 },
   { request_id: "flow-app", application: "claude_app", provider: "m365", model: "claude-other", first_output_ms: null, upstream_attempts: 2, elapsed_ms: 900 },
 ];
+const brandedFlow = () => [...concurrentFlow(), {
+  request_id: "flow-antigravity", application: "gemini_app", provider: "google", model: "gemini-test",
+  first_output_ms: null, upstream_attempts: 1, elapsed_ms: 850,
+}];
+async function assertRequestAppIcons(page, width, palette) {
+  const views = [
+    ["#flow-apps .flow-choice", width <= 460 ? "24px" : width <= 760 ? "26px" : "32px"],
+    ["#context-body .recent-request-app", "20px"],
+  ];
+  for (const [selector, size] of views) {
+    const marks = await page.locator(selector).evaluateAll(async nodes => {
+      const readMark = async node => {
+        const style = getComputedStyle(node, "::before");
+        const brand = node.dataset.requestApp;
+        if (!brand) return { plain: style.content === "none" };
+        const image = new Image();
+        image.src = style.backgroundImage.slice(4, -1).replace(/^["']|["']$/g, "");
+        await image.decode();
+        return { brand, width: style.width, height: style.height, radius: style.borderRadius, filter: style.filter };
+      };
+      return Promise.all(nodes.map(readMark));
+    });
+    assert.ok(marks.some(mark => mark.plain), "Other app labels keep their original appearance");
+    assert.deepEqual(marks.filter(mark => mark.brand).sort((a, b) => a.brand.localeCompare(b.brand)),
+      ["antigravity", "claude", "codex"].map(brand => ({
+        brand, width: size, height: size, radius: "50%", filter: palette === "mono" ? "grayscale(1)" : "none",
+      })));
+  }
+}
 let signin = null, rejectIdentity = true;
 const accountTools = {
   snapshot: () => structuredClone(signin), dispose() {},
@@ -856,6 +885,12 @@ try {
         assert.equal(await page.locator("#flow-active-body tr").count(), 3);
         assert.match(await page.locator("#flow-active-body").innerText(), language === "zh" ? /正在重试/ : /Retrying/);
         assert.equal(await page.locator("#flow-active-body tr").last().locator("td").first().evaluate(node => getComputedStyle(node).borderBottomWidth), "0px");
+        flowRequests = brandedFlow();
+        extraRequests = flowRequests.map(row => ({ ...row, at: "2026-10-21T06:51:08Z", outcome: "completed", context: {} }));
+        await refreshStatus();
+        await assertRequestAppIcons(page, width, palette);
+        assert.deepEqual(await balancedWires(), { symmetricGaps: true, symmetricBends: true }, "App icons keep mirrored flow geometry");
+        flowRequests = concurrentFlow();extraRequests = [];await refreshStatus();
         // A status refresh can replace this table between locator resolution and evaluation.
         await page.waitForFunction(() => {
           const node = document.querySelector("#source-requests .tool-details");

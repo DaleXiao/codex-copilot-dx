@@ -137,6 +137,26 @@ test("Windows discovery uses registered Store metadata, not guessed executables 
   }
 });
 
+test("Windows discovery accepts multiple manifest entries sharing one executable", { skip: process.platform !== "win32" }, () => {
+  const discover = applications => installedWindowsPredictionApp({ exec(command, args, options) {
+    const manifest = `<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Applications>${applications}</Applications></Package>`;
+    const fixture = `function Get-AppxPackage { param($Name) @{
+      Status=0; SignatureKind=3; Publisher='CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B';
+      PackageFamilyName='${registration.family}'; PackageFullName='OpenAI.Codex_fixture';
+      InstallLocation='${registration.root}'; Version='26.1215.8310.0'
+    } }; function Get-AppxPackageManifest { param($Package) [xml]'${manifest}' };`;
+    return execFileSync(command, [...args.slice(0, -1), fixture + args.at(-1)], { ...options, stdio: "pipe" });
+  } });
+
+  const main = '<Application Id="App" Executable="app/ChatGPT.exe" />';
+  const legacy = '<Application Id="Codex" Executable="app/Codex.exe" />';
+  const skydive = '<Application Id="Skydive" Executable="app/ChatGPT.exe" />';
+  assert.deepEqual(discover(main + skydive), { app: executable, family: registration.family, version: "26.1215.8310.0" });
+  assert.equal(discover(legacy).app, path.win32.join(registration.root, "app/Codex.exe"));
+  assert.throws(() => discover(main + legacy), /Windows prediction check failed/);
+  assert.throws(() => discover('<Application Id="Other" Executable="Other.exe" />'), /Windows prediction check failed/);
+});
+
 test("Windows version inspection reads only the verified registered package", async () => {
   let call;
   const version = await inspectWindowsCodexVersion({ env: { SystemRoot: "C:\\Windows" }, exec: async (command, args, options) => {

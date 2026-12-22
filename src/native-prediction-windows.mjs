@@ -53,9 +53,9 @@ export function windowsPredictionAppProcesses(app, { env = process.env, ...optio
 const WINDOWS_APP_SCRIPT = `$p=@(Get-AppxPackage -Name OpenAI.Codex | Where-Object { [int]$_.Status -eq 0 -and [int]$_.SignatureKind -eq 3 -and $_.Publisher -eq '${WINDOWS_PUBLISHER}' -and $_.PackageFamilyName -eq '${WINDOWS_PACKAGE_FAMILY}' });
     if($p.Count -ne 1){throw 'A single official OpenAI.Codex MSIX registration is required'};
     $m=Get-AppxPackageManifest -Package ([string]$p[0].PackageFullName);
-    $a=@($m.Package.Applications.Application | Where-Object { [System.IO.Path]::GetFileName($_.Executable) -in @('Codex.exe','ChatGPT.exe') });
+    $a=@($m.Package.Applications.Application | Where-Object { [System.IO.Path]::GetFileName($_.Executable) -in @('Codex.exe','ChatGPT.exe') } | Select-Object -ExpandProperty Executable -Unique);
     if($a.Count -ne 1){throw 'Unknown Windows App executable'};
-    @{root=$p[0].InstallLocation;executable=$a[0].Executable;family=$p[0].PackageFamilyName;version=[string]$p[0].Version} | ConvertTo-Json -Compress`;
+    @{root=$p[0].InstallLocation;executable=$a[0];family=$p[0].PackageFamilyName;version=[string]$p[0].Version} | ConvertTo-Json -Compress`;
 
 export async function inspectWindowsCodexVersion({ env = process.env, exec = execFileAsync } = {}) {
   const script = `$p=@(Get-AppxPackage -Name OpenAI.Codex | Where-Object { [int]$_.Status -eq 0 -and [int]$_.SignatureKind -eq 3 -and $_.Publisher -eq '${WINDOWS_PUBLISHER}' -and $_.PackageFamilyName -eq '${WINDOWS_PACKAGE_FAMILY}' });if($p.Count -ne 1){throw 'Unknown App registration'};[string]$p[0].Version`;

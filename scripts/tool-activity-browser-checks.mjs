@@ -174,6 +174,15 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     const canvas = document.createElement("canvas");
     canvas.width = 360;canvas.height = 174;
     const context = canvas.getContext("2d", { willReadFrequently: true });
+    const fillStyle = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "fillStyle");
+    let invalidFillStyles = 0;
+    Object.defineProperty(context, "fillStyle", {
+      get() { return fillStyle.get.call(this); },
+      set(value) {
+        if (typeof value === "string" && !CSS.supports("color", value)) invalidFillStyles++;
+        fillStyle.set.call(this, value);
+      },
+    });
     const draw = globalThis.ccdxToolSiegeTank(context);
     const sample = (time, surface, reducedMotion = false, ink = "#93b7ca") => {
       context.clearRect(0, 0, canvas.width, canvas.height);
@@ -186,6 +195,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     const fired = sample(3.70, "#111a13");
     const light = sample(3.42, "#ffffff");
     const mono = sample(3.42, "#222222", false, "#dddddd");
+    const monoLight = sample(0, "#f7f7f7", false, "#494949");
     const still = sample(3.70, "#111a13", true);
     const count = (pixels, test) => {
       let total = 0;
@@ -204,11 +214,14 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       firingFrame: count(fired, warm) > count(deployed, warm),
       reducedMotion: !changed(still, deployed) && !changed(still, sample(.4, "#111a13", true)),
       themedPlatform: changed(deployed, light),
-      monochrome: count(mono, (r,g,b) => r!==g || r!==b) === 0,
+      monochrome: count(mono, (r,g,b) => r!==g || r!==b) === 0
+        && count(monoLight, (r,g,b) => r!==g || r!==b) === 0,
+      invalidFillStyles,
     };
   });
   assert.deepEqual(tankFrames, {
-    steelBlueArmor: true, deployedBraces: true, telescoping: true, firingFrame: true, reducedMotion: true, themedPlatform: true, monochrome: true,
+    steelBlueArmor: true, deployedBraces: true, telescoping: true, firingFrame: true, reducedMotion: true, themedPlatform: true,
+    monochrome: true, invalidFillStyles: 0,
   });
   await page.selectOption("#tool-style", "random");
   const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");

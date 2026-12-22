@@ -420,7 +420,11 @@
         dark = dot(paper, luminance) < 115;
         palette = { ...palettes[dark ? "dark" : "light"], paper: surface, grid: tone(.10) };
         if (accent.every(value => value === accent[0]) && paper.every(value => value === paper[0])) {
-          const gray = color => { const level = Math.round(dot(rgb(color), luminance)); return `rgb(${level},${level},${level})`; };
+          const gray = color => {
+            // Keep the hex format used by shade() when it interpolates the ramps.
+            const channel = Math.round(dot(rgb(color), luminance)).toString(16).padStart(2, "0");
+            return `#${channel.repeat(3)}`;
+          };
           for (const [name, value] of Object.entries(palette)) palette[name] = Array.isArray(value) ? value.map(gray) : gray(value);
         }
         paletteKey = key;

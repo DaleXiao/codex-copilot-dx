@@ -412,6 +412,13 @@ test("host retries undelivered connected report when CCDX starts after Codex and
   const child = fakeHost(), input = new PassThrough(), output = new PassThrough();
   const attempts = [];
   const delivered = Promise.withResolvers();
+  // Production retry timer stays unreferenced; keep this in-memory test event loop
+  // alive with a bounded referenced timeout until delivery or timeout.
+  let guard;
+  const deliveredWithin = Promise.race([
+    delivered.promise,
+    new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("Timed out waiting for connected retry")), 5000); }),
+  ]).finally(() => clearTimeout(guard));
   const pending = runCodexImageHost({
     codex: "/fixture",
     argv: ["app-server", "--stdio"],
@@ -434,7 +441,7 @@ test("host retries undelivered connected report when CCDX starts after Codex and
   input.write(JSON.stringify({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } }) + "\n");
   await new Promise(setImmediate);
   child.stdout.write(JSON.stringify({ id: 1, result: { userAgent: "fixture" } }) + "\n");
-  await delivered.promise;
+  await deliveredWithin;
   // Wait longer than another retry interval to prove retries stopped after delivery.
   await new Promise(resolve => setTimeout(resolve, 60));
   const connectedCount = attempts.filter(event => event === "connected").length;

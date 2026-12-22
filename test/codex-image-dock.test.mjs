@@ -12,6 +12,7 @@ import { controlImage } from "../src/image-control.mjs";
 import { runImageCommand } from "../src/cli-image.mjs";
 import { collectDoctorChecks } from "../src/doctor.mjs";
 import { clientStateFingerprint } from "../src/service-worker.mjs";
+import { switchServiceVersion } from "../src/service-supervisor.mjs";
 import { writeServicePreference } from "../src/user-settings.mjs";
 
 function dockFixture(t, { appName = "O'App.app", manager = "Aqua", managerUid = "501", launchdValue = "", loaded = false, failSetenv = false, failHostCheck = false } = {}) {
@@ -308,4 +309,107 @@ test("clientIntegration.refreshDock, service-control, controlImage, cli-image, d
   const dockWarn = warnChecks.find(c => c.id === "image-host-dock");
   assert.equal(dockWarn?.kind, "warn");
   assert.equal(dockWarn?.fix, "ccdx app codex image dock repair");
+});
+
+test("warm-worker handoff defers mutating Dock repair until commit so missing owned files never break or leak across rollback", async t => {
+  const f = dockFixture(t);
+  const profile = { home: f.root, env: f.env };
+  await f.dock.action("enable");
+  assert.equal(fs.existsSync(f.paths.agent), true);
+
+  // Remove the owned LaunchAgent while the service is running.
+  fs.rmSync(f.paths.agent);
+  assert.equal(f.dock.snapshot().state, "needs_repair");
+  const baselineFp = clientStateFingerprint(profile);
+  const business = [{ id: "codex", enabled: true, source: "github", default_model: "gpt-5.4", scopes: [], models: [["github", "gpt-5.4"]], default_unavailable: false }];
+  const baseline = { fingerprint: baselineFp, business, activity: { active: 0, total: 1 }, health: {} };
+
+  const makeIntegration = () => createClientIntegration({
+    port: 2026,
+    host: "127.0.0.1",
+    home: f.root,
+    env: f.env,
+    platform: "darwin",
+    imageDock: f.dock,
+    inspectImageLauncher: () => ({ applicable: true, exists: true, owned: true, valid: true, status: "ready" }),
+    startPrediction: async () => null,
+  });
+
+  // 1. Cancelled handoff after promotion must roll back cleanly without recreating the missing LaunchAgent.
+  const oldIntegration = makeIntegration();
+  const rolledBackCandidate = makeIntegration();
+  let cancelBeforeCommit = false;
+  const oldWorkerRollback = {
+    async call(action) {
+      if (action === "inspect") return { busy: false, fingerprint: clientStateFingerprint(profile), business, activity: { active: 0, total: 1 }, health: {} };
+      if (action === "quiesce") return { fingerprint: clientStateFingerprint(profile), business, activity: { active: 0, total: 1 }, state: { ok: true } };
+      if (action === "resume") {
+        await oldIntegration.start({ autoSetup: false });
+        return { fingerprint: clientStateFingerprint(profile), business, health: {} };
+      }
+      return {};
+    },
+    async stop() {},
+  };
+  await assert.rejects(switchServiceVersion({
+    worker: oldWorkerRollback,
+    current: { cleanup() {} },
+    candidate: { target: "next", version: "1.7.12", cleanup() {}, async install() { return { commit() {}, rollback() {} }; } },
+    baseline,
+    cancelled: () => cancelBeforeCommit,
+    launch: () => ({
+      ready: Promise.resolve({ version: "1.7.12", fingerprint: clientStateFingerprint(profile), business, health: {} }),
+      async call(action) {
+        if (action === "promote") {
+          await rolledBackCandidate.start({ autoSetup: false });
+          cancelBeforeCommit = true;
+          return { fingerprint: clientStateFingerprint(profile), business, health: {} };
+        }
+        return {};
+      },
+      async stop() {},
+    }),
+  }), /update_cancelled/);
+  assert.equal(fs.existsSync(f.paths.agent), false, "Rollback must not leave a recreated LaunchAgent on disk");
+  assert.equal(clientStateFingerprint(profile), baselineFp);
+
+  // 2. Successful handoff promotes without mutating the fingerprint, commits, and repairs Dock in post-commit activation.
+  const committedCandidate = makeIntegration();
+  let postCommitTask = null;
+  const oldWorkerCommit = {
+    async call(action) {
+      if (action === "inspect") return { busy: false, fingerprint: clientStateFingerprint(profile), business, activity: { active: 0, total: 1 }, health: {} };
+      if (action === "quiesce") return { fingerprint: clientStateFingerprint(profile), business, activity: { active: 0, total: 1 }, state: { ok: true } };
+      return {};
+    },
+    async stop() {},
+  };
+  const switched = await switchServiceVersion({
+    worker: oldWorkerCommit,
+    current: { cleanup() {} },
+    candidate: { target: "next", version: "1.7.12", async install() { return { commit() {}, rollback() {} }; } },
+    baseline,
+    launch: () => ({
+      ready: Promise.resolve({ version: "1.7.12", fingerprint: clientStateFingerprint(profile), business, health: {} }),
+      async call(action) {
+        if (action === "promote") {
+          await committedCandidate.start({ autoSetup: false });
+          assert.equal(fs.existsSync(f.paths.agent), false, "Promotion must defer Dock repair until commit");
+          return { fingerprint: clientStateFingerprint(profile), business, health: {} };
+        }
+        if (action === "commit") {
+          const inspected = { fingerprint: clientStateFingerprint(profile), business, health: {} };
+          postCommitTask = committedCandidate.retireImages();
+          return inspected;
+        }
+        return {};
+      },
+      async stop() {},
+    }),
+  });
+  assert.equal(switched.version, "1.7.12");
+  await postCommitTask;
+  assert.equal(fs.existsSync(f.paths.agent), true, "Post-commit activation must repair the missing LaunchAgent");
+  assert.equal(f.dock.snapshot().state, "pending_reopen");
+  assert.notEqual(clientStateFingerprint(profile), baselineFp);
 });

@@ -309,6 +309,13 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
   let index = 0, active, lastDeferredKey, final, failedEvent, matchedStopSequence = null, deferredStopSequence = null, observedUsage, started = false, accepted = false, bytes = 0, deferText = false;
   const start = () => emit("message_start", { message: { ...message, usage: usageFor(observedUsage) } });
   const hasText = state => Boolean(state && (state.pending.length > 0 || state.parts.some(part => part.length > 0)));
+  const trimDeferredAfter = stopKey => {
+    let drop = false;
+    for (const key of [...deferred.keys()]) {
+      if (drop) deferred.delete(key);
+      else if (key === stopKey) drop = true;
+    }
+  };
   const recordDoneText = (key, fallbackKey, text) => {
     if (typeof text !== "string" || !text.length || deferredStopSequence !== null) return;
     if (streamed.has(key) || streamedAliases.has(key) || (fallbackKey && (streamed.has(fallbackKey) || streamedAliases.has(fallbackKey)))) {
@@ -320,6 +327,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
             active.pending = text.slice(emitted.length, match.start);
           }
         }
+        deferred.clear();
         deferredStopSequence = match.sequence;
         deferText = true;
       }
@@ -331,7 +339,26 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         ? fallbackKey
         : deferredAliases.get(key) || (fallbackKey ? deferredAliases.get(fallbackKey) : undefined);
     let state = existingKey ? deferred.get(existingKey) : undefined;
-    if (hasText(state)) return;
+    if (hasText(state)) {
+      const current = state.parts.join("") + state.pending;
+      if (text.startsWith(current) && text.length > current.length) {
+        const { matched } = appendWithStop(state, text.slice(current.length));
+        if (matched !== null) {
+          deferredStopSequence = matched;
+          trimDeferredAfter(existingKey);
+        }
+      } else {
+        const match = stopSequences.length ? findStopSequence(text, stopSequences) : null;
+        if (match) {
+          const prefix = text.slice(0, match.start);
+          state.parts = prefix ? [prefix] : [];
+          state.pending = "";
+          deferredStopSequence = match.sequence;
+          trimDeferredAfter(existingKey);
+        }
+      }
+      return;
+    }
     if (!state) {
       state = { parts: [], pending: "" };
       deferred.set(key, state);
@@ -343,7 +370,10 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     }
     deferText = true;
     const { matched } = appendWithStop(state, text);
-    if (matched !== null) deferredStopSequence = matched;
+    if (matched !== null) {
+      deferredStopSequence = matched;
+      trimDeferredAfter(existingKey || key);
+    }
   };
   const appendWithStop = (state, delta) => {
     if (!stopSequences.length) {

@@ -1195,3 +1195,80 @@ test("done-only stop sequence freezes later text deltas and reconciles identical
   ]);
   assert.equal(orderedParsed.stopReason, "end_turn");
 });
+
+test("done stop boundary reconciles against nonempty deferred text behind reasoning on error, EOF, and trailing malformed tool chunks", async () => {
+  const terminalResponse = {
+    id: "resp_deferred_done_stop",
+    status: "completed",
+    output: [
+      { type: "reasoning", id: "rs_1", encrypted_content: "cipher_deferred" },
+      { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixHALT tail" }] },
+      { type: "message", id: "m_b", role: "assistant", content: [{ type: "output_text", text: "Beta after boundary" }] },
+    ],
+    usage: { input_tokens: 15, output_tokens: 9 },
+  };
+  const reqBody = {
+    model: "mai-code-2.1",
+    stop_sequences: ["HALT"],
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  // 1. Pending reasoning defers A delta ("Alpha prefixHA"), A done supplies "Alpha prefixHALT tail",
+  //    B delta arrives, then upstream fails -> emits ONLY "Alpha prefix" and preserves the upstream error.
+  const failedRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 1, content_index: 0, text: "Alpha prefixHALT tail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+        sseFrame("response.failed", { type: "response.failed", response: { error: { code: "server_error", message: "upstream boom" } } }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const failedEvents = parseSseEvents(await failedRes.text());
+  const failedParsed = collectStreamResult(failedEvents);
+  assert.deepEqual(failedParsed.blocks, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(failedEvents.at(-1)?.type, "error");
+  assert.match(failedEvents.at(-1)?.error?.message || "", /upstream boom/);
+
+  // 2. Same sequence with a malformed trailing tool-argument event before valid response.completed
+  //    -> ignores trailing event and reconciles to "Alpha prefix" with stop_reason=stop_sequence.
+  const completedRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_text.done", { type: "response.output_text.done", item_id: "m_a", output_index: 1, content_index: 0, text: "Alpha prefixHALT tail" }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+        sseFrame("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", delta: "{bad" }),
+        sseFrame("response.completed", { type: "response.completed", response: terminalResponse }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const completedEvents = parseSseEvents(await completedRes.text());
+  const completedParsed = collectStreamResult(completedEvents);
+  assert.equal(completedEvents.some(event => event.type === "error"), false);
+  assert.deepEqual(completedParsed.blocks.filter(block => block.type === "text"), [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(completedParsed.stopReason, "stop_sequence");
+  assert.equal(completedParsed.stopSequence, "HALT");
+
+  // 3. Same boundary delivered via response.output_item.done (assistant message) followed by B delta and abrupt EOF.
+  const itemDoneEofRes = await copilotResponsesMessages({
+    async responses() {
+      return streamResponse([
+        sseFrame("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_a", output_index: 1, content_index: 0, delta: "Alpha prefixHA" }),
+        sseFrame("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "message", id: "m_a", role: "assistant", content: [{ type: "output_text", text: "Alpha prefixHALT tail" }] },
+        }),
+        sseFrame("response.output_text.delta", { type: "response.output_text.delta", item_id: "m_b", output_index: 2, content_index: 0, delta: "Beta after boundary" }),
+      ]);
+    },
+  }, { ...reqBody, stream: true });
+  const itemDoneEofEvents = parseSseEvents(await itemDoneEofRes.text());
+  assert.deepEqual(collectStreamResult(itemDoneEofEvents).blocks, [{ type: "text", text: "Alpha prefix" }]);
+  assert.equal(itemDoneEofEvents.at(-1)?.type, "error");
+});

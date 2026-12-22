@@ -327,8 +327,28 @@ test("inspectImageHostLauncher classifies ready, stale, transient snapshot, cust
   const ready = inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry });
   assert.equal(ready.status, "ready");
   assert.equal(ready.valid, true);
+  assert.equal(ready.host_check, true);
   assert.equal(ready.entry, stableEntry);
   assert.equal(ready.codex, codex);
+
+  // Legacy 4-line owned wrapper remains recognized with host_check: false
+  const q = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const legacyWrapper = "#!/bin/sh\n# CCDX native image host\n"
+    + `if [ -f ${q(stableEntry)} ]; then\n`
+    + `  exec ${q(process.execPath)} ${q(stableEntry)} '--codex' ${q(codex)} '--base-url' 'http://127.0.0.1:2026/v1' '--' "$@"\n`
+    + `fi\n`
+    + `exec ${q(codex)} "$@"\n`;
+  await fs.writeFile(launch.env.CODEX_CLI_PATH, legacyWrapper, { mode: 0o700 });
+  const legacyInspected = inspectImageHostLauncher({ home: root, env, platform: "darwin", entry: stableEntry });
+  assert.equal(legacyInspected.status, "ready");
+  assert.equal(legacyInspected.valid, true);
+  assert.equal(legacyInspected.host_check, false);
+  assert.equal(legacyInspected.codex, codex);
+  // Restore current wrapper for subsequent assertions
+  await prepareImageHostLaunch({
+    home: root, env, platform: "darwin", node: process.execPath, entry: stableEntry,
+    discoverApp: async () => ({ app }), exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+  });
 
   // Port mismatch -> stale_base_url
   assert.equal(inspectImageHostLauncher({ home: root, env, platform: "darwin", port: 9999, entry: stableEntry }).status, "stale_base_url");
@@ -386,4 +406,49 @@ test("inspectImageHostLauncher classifies ready, stale, transient snapshot, cust
   });
   await cleanIntegration.refreshImageHostLauncher({ home: root, env, platform: "darwin" });
   assert.equal(skippedCalls, 0);
+});
+
+test("host retries undelivered connected report when CCDX starts after Codex and stops once delivered", async () => {
+  const child = fakeHost(), input = new PassThrough(), output = new PassThrough();
+  const attempts = [];
+  const delivered = Promise.withResolvers();
+  // Production retry timer stays unreferenced; keep this in-memory test event loop
+  // alive with a bounded referenced timeout until delivery or timeout.
+  let guard;
+  const deliveredWithin = Promise.race([
+    delivered.promise,
+    new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("Timed out waiting for connected retry")), 5000); }),
+  ]).finally(() => clearTimeout(guard));
+  const pending = runCodexImageHost({
+    codex: "/fixture",
+    argv: ["app-server", "--stdio"],
+    baseUrl: "http://127.0.0.1:2026/v1",
+    input,
+    output,
+    error: new PassThrough(),
+    spawnImpl: () => child,
+    reportRetryDelaysMs: [15, 15],
+    fetchImpl: async (_url, options) => {
+      const payload = JSON.parse(options.body);
+      attempts.push(payload.evidence.event);
+      if (payload.evidence.event === "connected" && attempts.length < 3) {
+        throw new Error("ECONNREFUSED");
+      }
+      if (payload.evidence.event === "connected") delivered.resolve();
+      return Response.json({ ok: true });
+    },
+  });
+  input.write(JSON.stringify({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } }) + "\n");
+  await new Promise(setImmediate);
+  child.stdout.write(JSON.stringify({ id: 1, result: { userAgent: "fixture" } }) + "\n");
+  await deliveredWithin;
+  // Wait longer than another retry interval to prove retries stopped after delivery.
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const connectedCount = attempts.filter(event => event === "connected").length;
+  assert.equal(connectedCount, 3);
+  input.end();
+  child.stdout.end();
+  child.stderr.end();
+  child.emit("close", 0, null);
+  assert.equal(await pending, 0);
 });

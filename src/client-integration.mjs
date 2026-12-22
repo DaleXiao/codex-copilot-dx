@@ -7,11 +7,12 @@ import { createPredictionState } from "./native-prediction-state.mjs";
 import { supervisePrediction } from "./native-prediction-recovery.mjs";
 import { operationErrorDetails } from "./operation-error.mjs";
 import { runPredictionOperation } from "./prediction-operations.mjs";
+import { createImageDockControl } from "./codex-image-dock.mjs";
 
 // The CLI composes the services; this module owns optional client integration
 // lifecycle. It never forwards model requests or depends on dashboard rendering.
-export function createClientIntegration({ port, host, info = () => {}, warning = () => {}, configLog,
-  inspectImageLauncher, prepareImageLauncher,
+export function createClientIntegration({ port, host, home, env, platform, info = () => {}, warning = () => {}, configLog,
+  inspectImageLauncher, prepareImageLauncher, imageDock,
   startPrediction = async options => {
     const preparation = options.environment ? { configured: true, environment: options.environment }
       : await runPredictionOperation("startup", { autoSetup: options.autoSetup, env: process.env, platform: process.platform });
@@ -19,8 +20,12 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     return (await import("./native-prediction.mjs")).startNativePrediction({ ...options, autoSetup: false, environment: preparation.environment });
   } } = {}) {
   const prediction = createPredictionState();
+  const integrationOptions = { ...(home ? { home } : {}), ...(env ? { env } : {}), ...(platform ? { platform } : {}) };
+  const dockOptions = { host, port, ...integrationOptions };
+  let dock = imageDock || null;
+  const getImageDock = () => (dock ||= createImageDockControl(dockOptions));
   let native = null;
-  let operation = null, operationName = null, closed = false, launcherRefresh = null;
+  let operation = null, operationName = null, closed = false, launcherRefresh = null, dockRefresh = null;
   let pendingRoutePid = null, codexSetup = null;
   async function startPredictionBridge(expectedPort, environment, autoSetup = false) {
     const started = await startPrediction({ state: prediction, warning: info,
@@ -58,16 +63,17 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     if (closed) return Promise.resolve(null);
     if (launcherRefresh) return launcherRefresh;
     launcherRefresh = (async () => {
-      const platform = options.platform ?? process.platform;
-      if (platform !== "darwin") return null;
+      const merged = { ...integrationOptions, ...options };
+      const targetPlatform = merged.platform ?? process.platform;
+      if (targetPlatform !== "darwin") return null;
       try {
         const mod = (!inspectImageLauncher || !prepareImageLauncher) ? await import("./codex-image-host-launch.mjs") : null;
         const inspect = inspectImageLauncher || mod.inspectImageHostLauncher;
         const prepare = prepareImageLauncher || mod.prepareImageHostLaunch;
-        const current = inspect({ host, port, ...options });
+        const current = inspect({ host, port, ...merged });
         if (!current?.applicable || !current.owned || current.valid) return null;
-        if (!servicePreferences(options).image_enabled) return null;
-        return await prepare({ host, port, ...options });
+        if (!servicePreferences(merged).image_enabled) return null;
+        return await prepare({ host, port, ...merged });
       } catch (error) {
         warning(`Native image host launcher refresh skipped: ${error.message}`);
         return null;
@@ -75,12 +81,36 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     })().finally(() => { launcherRefresh = null; });
     return launcherRefresh;
   }
+  function refreshDock() {
+    if (closed) return Promise.resolve(null);
+    if (dockRefresh) return dockRefresh;
+    dockRefresh = (async () => {
+      try {
+        const control = getImageDock();
+        const saved = control.snapshot();
+        if (!saved.saved) return null;
+        const checked = await control.action("status");
+        if (checked.state === "needs_repair") return await control.action("repair");
+        if (checked.state === "conflict" || checked.state === "unreadable") {
+          warning(`Dock image setup needs review (${checked.state}); existing settings were preserved`);
+        }
+        return checked;
+      } catch (error) {
+        warning(`Dock image setup needs review: ${error.message}`);
+        return null;
+      }
+    })().finally(() => { dockRefresh = null; });
+    return dockRefresh;
+  }
   function retireImages() {
     try {
-      const retired = retireLegacyImages({ adapterPort: port, adapterHost: host });
+      const retired = retireLegacyImages({ adapterPort: port, adapterHost: host, ...integrationOptions });
       if (retired.preserved) warning("User-modified legacy image files were preserved; review them manually. The old image service is retired.");
     } catch { warning("Legacy image cleanup was incomplete; review the old image files before the next CCDX start. The old image service is retired."); }
-    runInBackground(() => refreshImageHostLauncher());
+    return runInBackground(async () => {
+      await refreshImageHostLauncher();
+      await refreshDock();
+    });
   }
   return {
     async imageHostLaunch(options = {}) {
@@ -88,6 +118,8 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
       catch (error) { warning(error.message);return null; }
     },
     refreshImageHostLauncher,
+    refreshDock,
+    imageDock: getImageDock,
     retireImages,
     async configure({ initialModels } = {}) {
       try {

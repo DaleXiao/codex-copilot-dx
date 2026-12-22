@@ -21,6 +21,7 @@ import { inspectPredictionEnvironment } from "./native-prediction-environment.mj
 import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
 import { inspectImageHostLauncher } from "./codex-image-host-launch.mjs";
+import { createImageDockControl } from "./codex-image-dock.mjs";
 import { autoLaunchEnabled } from "./launcher.mjs";
 import { inspectNightlyRuntimes, nightlyRuntimeRoot } from "./nightly-update.mjs";
 import { inspectAdapterCompatibility } from "./doctor-compat.mjs";
@@ -206,6 +207,7 @@ export async function collectDoctorChecks({
   inspectPredictionEnvironmentFn = inspectPredictionEnvironment,
   readImageProviderConfigFn = imageSetupSummary,
   inspectImageHostLauncherFn = inspectImageHostLauncher,
+  inspectImageDockFn = opts => createImageDockControl(opts).snapshot(),
   inspectNightlyRuntimesFn = inspectNightlyRuntimes,
   inspectAntigravityCatalogIdentifiersFn = inspectAntigravityCatalogIdentifiers,
   inspectPrivacyCompiledCacheFn = inspectPrivacyCompiledCache,
@@ -267,6 +269,34 @@ export async function collectDoctorChecks({
       }
     } catch {
       checks.push({ id: "image-host-launcher", kind: "warn", message: "Native image host launcher could not be inspected; existing file preserved" });
+    }
+    try {
+      const dock = inspectImageDockFn({ home, env, host, port, platform });
+      if (dock?.saved) {
+        if (dock.state === "needs_repair") {
+          checks.push({
+            id: "image-host-dock",
+            kind: "warn",
+            message: "macOS Dock image host setup needs repair; run ccdx app codex image dock repair",
+            fix: "ccdx app codex image dock repair",
+          });
+        } else if (dock.state === "conflict" || dock.state === "unreadable") {
+          checks.push({
+            id: "image-host-dock",
+            kind: "warn",
+            message: `macOS Dock image host setup needs review (${dock.state}); existing settings preserved`,
+            fix: "ccdx app codex image dock status",
+          });
+        } else {
+          checks.push({
+            id: "image-host-dock",
+            kind: "ok",
+            message: "macOS Dock image host setup is saved (run ccdx app codex image dock status to verify session environment)",
+          });
+        }
+      }
+    } catch {
+      checks.push({ id: "image-host-dock", kind: "warn", message: "macOS Dock image host setup could not be inspected; existing settings preserved" });
     }
   }
   const updateEnvironment = inspectUpdateEnvironmentFn();

@@ -43,6 +43,17 @@
     }
     el("image-check").addEventListener("click", () => void imageAction("check", el("image-check")));
     el("image-repair").addEventListener("click", () => void imageAction("repair", el("image-repair")));
+    const dockAction = (operation, button) => change({ action: "image", operation: "dock-" + operation }, button);
+    el("image-dock-enabled").addEventListener("change", async () => {
+      const enabled = el("image-dock-enabled").checked;
+      if (enabled && !(await globalThis.ccdxConfirmAction("image_dock_enable", "image_dock_scope"))) {
+        el("image-dock-enabled").checked = false;
+        return;
+      }
+      void dockAction(enabled ? "enable" : "disable", el("image-dock-enabled"));
+    });
+    el("image-dock-check").addEventListener("click", () => void dockAction("status", el("image-dock-check")));
+    el("image-dock-repair").addEventListener("click", () => void dockAction("repair", el("image-dock-repair")));
     const appButton = (intent, button) => {
       if (imageApp.status === "unsupported" && intent === "prediction") { void prediction("open");return; }
       const operation = imageApp.status === "running" ? imageApp.needs_restart || saved?.features?.prediction?.display_pending ? "restart" : "focus"
@@ -128,7 +139,14 @@
       el("setting-codex_visualize_enabled").disabled = !visualize;
       if (notes) localize(el("effect-codex_visualize_enabled"), !visualize ? "feature_unavailable" : visualize.value ? "codex_visualize_on" : "codex_visualize_off");
       renderImageApp();
-      const image = data.features?.image, signature = JSON.stringify(image ? { ...image, runtime: undefined } : null);
+      const image = data.features?.image, signature = JSON.stringify(image ? { ...image, runtime: undefined, dock: undefined } : null);
+      const docking = image?.dock;
+      el("image-dock-controls").hidden = docking?.supported !== true;
+      el("image-dock-enabled").checked = docking?.saved === true;
+      el("image-dock-enabled").disabled = docking?.supported !== true;
+      el("image-dock-check").disabled = docking?.supported !== true;
+      el("image-dock-repair").disabled = docking?.supported !== true || !docking?.saved;
+      if (notes) localize(el("image-dock-status"), "image_dock_" + (docking?.state || "unsupported"));
       if (signature !== imageSignature) {
         imageSignature = signature;
         const list = el("image-models"), focus = list.contains(document.activeElement) ? document.activeElement.value : null;

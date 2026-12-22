@@ -288,7 +288,7 @@ function hostWriter(stream, signal) {
   };
 }
 
-export async function runCodexImageHost({ codex, argv, baseUrl, env = process.env, input = process.stdin, output = process.stdout, error = process.stderr, spawnImpl = spawn } = {}) {
+export async function runCodexImageHost({ codex, argv, baseUrl, env = process.env, input = process.stdin, output = process.stdout, error = process.stderr, spawnImpl = spawn, fetchImpl = fetch, reportRetryDelaysMs = [2000, 5000, 15000, 30000, 60000] } = {}) {
   const args = argv || [], at = args.indexOf("app-server"), rest = args.slice(at + 1);
   const stdio = at >= 0 && !["daemon", "proxy", "generate-ts", "generate-json-schema"].includes(rest[0])
     && !rest.some(value => /^--listen=(?!stdio:\/\/)/.test(value))
@@ -303,23 +303,41 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
   child.stdin.on("error", inputClosed);child.stdin.on("close", inputClosed);input.on("error", fail);child.stdout.on("error", fail);output.on("error", fail);
   child.stderr.pipe(error, { end: false });
   const hostId = randomUUID();let reporting = Promise.resolve(), pendingReports = 0;
+  let connectedDelivered = false, hostClosed = false, retryTimer = null, retryAttempt = 0;
+  const clearRetry = () => { if (retryTimer) { clearTimeout(retryTimer);retryTimer = null; } };
+  const scheduleConnectedRetry = () => {
+    if (hostClosed || connectedDelivered || reportingAbort.signal.aborted || retryTimer || !reportRetryDelaysMs?.length) return;
+    const delay = reportRetryDelaysMs[Math.min(retryAttempt, reportRetryDelaysMs.length - 1)];
+    retryAttempt++;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!hostClosed && !connectedDelivered && !reportingAbort.signal.aborted) report({ event: "connected" });
+    }, delay);
+    retryTimer.unref?.();
+  };
   const report = evidence => {
+    if (evidence.event === "closed") { hostClosed = true;clearRetry(); }
     if (pendingReports >= 16) return;
     pendingReports++;
     reporting = reporting.then(async () => {
       const url = new URL(baseUrl);url.pathname = "/_ccdx/ui/settings";
-      const response = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.any([reportingAbort.signal, AbortSignal.timeout(1000)]),
+      const response = await fetchImpl(url, { method: "POST", redirect: "error", signal: AbortSignal.any([reportingAbort.signal, AbortSignal.timeout(1000)]),
         headers: { "X-CCDX-Dashboard": "1", Origin: url.origin, "Content-Type": "application/json" },
         body: JSON.stringify({ action: "image", operation: "report", evidence: { ...evidence, id: hostId, pid: process.pid } }) });
       await response.body?.cancel();
-    }).catch(() => {}).finally(() => { pendingReports--; });
+      if (response.ok) {
+        if (evidence.event !== "closed") { connectedDelivered = true;clearRetry(); }
+      } else if (evidence.event === "connected") scheduleConnectedRetry();
+    }).catch(() => {
+      if (evidence.event === "connected") scheduleConnectedRetry();
+    }).finally(() => { pendingReports--; });
   };
   const destination = hostWriter(child.stdin, inputAbort.signal), client = hostWriter(output, outputAbort.signal);
   const write = message => destination.write(JSON.stringify(message) + "\n");
   let inputPump = Promise.resolve(), outputPump = Promise.resolve();
   if (!stdio) { input.pipe(child.stdin);child.stdout.pipe(output, { end: false }); }
   else {
-    bridge = createImageHostBridge({ baseUrl, codexHome: path.resolve(env.CODEX_HOME || path.join(env.HOME || process.env.HOME || os.homedir(), ".codex")), sendToCodex: write, onEvent: report });
+    bridge = createImageHostBridge({ baseUrl, codexHome: path.resolve(env.CODEX_HOME || path.join(env.HOME || process.env.HOME || os.homedir(), ".codex")), sendToCodex: write, fetchImpl, onEvent: report });
     inputPump = pumpLines(input, (raw, wire) => {
       let message;try { message = JSON.parse(raw); } catch { return destination.write(wire); }
       const forward = next => next === message ? destination.write(wire) : write(next);
@@ -353,6 +371,7 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
     if (failure) throw failure;
     return code ?? (signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1);
   } finally {
+    clearRetry();
     bridge?.close();inputAbort.abort();outputAbort.abort();reportingAbort.abort();
     input.unpipe(child.stdin);input.pause();
     child.stdin.off("error", inputClosed);child.stdin.off("close", inputClosed);input.off("error", fail);child.stdout.off("error", fail);output.off("error", fail);

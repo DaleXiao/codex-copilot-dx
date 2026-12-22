@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
@@ -10,6 +11,7 @@ import { authProfilePaths, readAuthProfileCredentials } from './auth-profile.mjs
 import { m365Paths } from './m365-settings.mjs';
 import { readPredictionSettings } from './native-prediction-profile.mjs';
 import { legacyImageProviderPath } from './image-retirement.mjs';
+import { imageDockPaths } from './codex-image-dock.mjs';
 
 export const HANDOFF_MAX_BYTES = 64 * 1024 * 1024;
 export function clientStateFingerprint(options = {}) {
@@ -30,6 +32,15 @@ export function clientStateFingerprint(options = {}) {
   // starts. User intent and trust ownership must stay stable across handoff.
   hash.update(JSON.stringify([prediction.enabled, prediction.store ?? null, prediction.certificateHash ?? null,
     prediction.credentialsDirectory ?? null, prediction.app?.app ?? null, prediction.app?.profile ?? null]));
+  const dock = imageDockPaths(options);
+  const dockFiles = [dock.state, dock.script, dock.agent];
+  if (dockFiles.some(file => fs.existsSync(file))) {
+    for (const file of dockFiles) {
+      hash.update(file);
+      try { hash.update(readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024 })); }
+      catch (error) { if (error.code !== 'ENOENT') throw error;hash.update('missing'); }
+    }
+  }
   return hash.digest('hex');
 }
 export function serviceBusinessState(runtime) {

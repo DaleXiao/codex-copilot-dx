@@ -11,13 +11,14 @@ import { isTerminalAnimationTheme } from "./terminal-animation.mjs";
 import { settingsPreferencesSnapshot, writeSettingsPreferences } from "./settings-preferences.mjs";
 import { predictionControlSnapshot, controlPrediction } from "./prediction-control.mjs";
 import { imageSetupSummary, configureImageSetup } from "./image-setup.mjs";
+import { createImageDockControl } from "./codex-image-dock.mjs";
 import { createApplicationControl } from "./application-control.mjs";
 import { openCodex, autoLaunchEnabled } from "./launcher.mjs";
 import { createBarkNotifications } from "./bark-notifications.mjs";
 
 export function createServiceControl({ env = process.env, home, platform = process.platform, providerRuntime, clientIntegration, terminal,
   nightlyStatus = () => null, nightlyChanged = () => {},
-  manualUpdate, predictionControl = controlPrediction, imageControl = configureImageSetup, imageHostControl = controlImage, codexLaunchControl = controlCodexLaunch,
+  manualUpdate, predictionControl = controlPrediction, imageControl = configureImageSetup, imageHostControl = controlImage, codexLaunchControl = controlCodexLaunch, imageDock,
   clientVersions, applicationControlFactory = createApplicationControl,
   adapterPort = 2026, adapterHost = "127.0.0.1", bark,
   readImages = () => imageSetupSummary({ env, home }).configured, readPrediction = () => readPredictionSettings({ env, home }) } = {}) {
@@ -25,6 +26,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
   let codexVisualizeEnabled = readUserSettings(options).codex_visualize_enabled ?? (env.CCDX_CODEX_VISUALIZE === "1");
   const notifications = bark ?? createBarkNotifications(options);
   const imageHostState = createImageHostState();
+  const dock = imageDock || clientIntegration?.imageDock?.() || createImageDockControl({ ...options, host: adapterHost, port: adapterPort });
   const applicationControl = applicationControlFactory({ ...options, providerRuntime, clientIntegration, imageHostState, port: adapterPort, host: adapterHost,
     async openCodexApp() {
       if (platform === "win32") {
@@ -49,7 +51,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
     const localPrivacy = providerRuntime?.privacy?.snapshot();
     return { source: "service_settings", saved, theme, color_theme, preferences: settingsPreferencesSnapshot(options), local_privacy: localPrivacy,
       applications: applicationControl.snapshot(), bark: notifications.snapshot(),
-      features: { prediction: { ...featureSnapshot(predictionControlSnapshot), bridge: prediction?.bridge || "stopped", active: prediction?.active === true }, image: { ...image, runtime: imageHostState.snapshot() } },
+      features: { prediction: { ...featureSnapshot(predictionControlSnapshot), bridge: prediction?.bridge || "stopped", active: prediction?.active === true }, image: { ...image, runtime: imageHostState.snapshot(), dock: dock.snapshot() } },
       decoded_body: decodedBodyLimitPreference(options), inflight_body: inflightBodyLimitPreference(options), upstream_body: upstreamBodyLimitPreference(options), manual_update: { available: typeof manualUpdate === "function" }, last_operation: lastOperation,
       ...(providerRuntime?.errorCaptureSnapshot ? { error_capture: providerRuntime.errorCaptureSnapshot() } : {}),
       ...(providerRuntime?.compaction ? { compaction: providerRuntime.compaction.snapshot() } : {}),
@@ -97,7 +99,8 @@ export function createServiceControl({ env = process.env, home, platform = proce
     } else if (input.action === "prediction") {
       lastOperation = { feature: "prediction", result: await predictionControl(input.operation, { ...options, integration: clientIntegration }) };
     } else if (input.action === "image") {
-      if (["check", "repair", "open", "focus", "restart"].includes(input.operation)) lastOperation = { feature: "image", result: await imageHostControl(input.operation, { ...options, host: adapterHost, port: adapterPort, integration: clientIntegration, state: imageHostState, confirmed: input.confirmed, models: providerRuntime?.imageModels?.().models || [] }) };
+      if (["dock-status", "dock-enable", "dock-disable", "dock-repair"].includes(input.operation)) lastOperation = { feature: "image_dock", result: await dock.action(input.operation.slice(5)) };
+      else if (["check", "repair", "open", "focus", "restart"].includes(input.operation)) lastOperation = { feature: "image", result: await imageHostControl(input.operation, { ...options, host: adapterHost, port: adapterPort, integration: clientIntegration, state: imageHostState, dock, confirmed: input.confirmed, models: providerRuntime?.imageModels?.().models || [] }) };
       else if (["pause", "resume"].includes(input.operation)) writeServicePreference("image_enabled", input.operation === "resume", options);
       else lastOperation = { feature: "image", result: await imageControl(input, { ...options, providerRuntime, adapterPort, adapterHost }) };
     } else if (input.action === "update") {

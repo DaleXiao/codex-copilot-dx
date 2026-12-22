@@ -51,11 +51,13 @@ function extractUpstreamErrorMessage(text) {
   return typeof message === "string" ? message : "";
 }
 
+const THINKING_BOUND_TO_OTHER_CONVERSATION = /(?:\b(?:redacted_thinking|thinking|thought|signature)s?\b.{0,120}bound to a different conversation|bound to a different conversation.{0,60}\b(?:redacted_thinking|thinking|thought|signature)s?\b)/i;
+
 export function isAnthropicThinkingBindingMismatchError(status, text) {
   if (![400, 422].includes(status)) return false;
   const message = extractUpstreamErrorMessage(text);
   if (!message || message.length > 65536) return false;
-  return /bound to a different conversation/i.test(message)
+  return THINKING_BOUND_TO_OTHER_CONVERSATION.test(message)
     || /invalid\s+[`'" ]?signature[`'" ]?\s+in\s+[`'" ]?thinking[`'" ]?\s+block/i.test(message);
 }
 

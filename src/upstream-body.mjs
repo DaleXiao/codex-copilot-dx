@@ -196,11 +196,13 @@ export async function readBoundedErrorBodyText(response, {
   label = "Upstream error body",
   signal,
   timeoutMs = DEFAULT_UPSTREAM_ERROR_BODY_TIMEOUT_MS,
+  onTimeout,
 } = {}) {
   try {
     return await readBoundedResponseText(response, { maxBytes, label, signal, timeoutMs });
   } catch (error) {
     if (!signal?.aborted && error?.code === "ccdx_upstream_body_timeout") {
+      onTimeout?.(error);
       void cancelResponseBody(response);
       return "";
     }

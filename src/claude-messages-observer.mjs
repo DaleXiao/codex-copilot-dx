@@ -190,7 +190,9 @@ export function createMessagesObserver(onEvent, maxBytes = 8 * 1024 * 1024, clie
     try { error = JSON.parse(text); } catch {}
     if (error?.type === "error" || error?.error && typeof error.error === "object") {
       onEvent({ ...error, type: "error" });
-      throw new Error("Upstream returned a JSON error outside an SSE data frame");
+      const err = new Error("Upstream returned a JSON error outside an SSE data frame");
+      err.bareJsonError = true;
+      throw err;
     }
   };
 
@@ -544,7 +546,7 @@ export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, gu
       },
     } : null,
   );
-  const filter = frames => {
+  const filter = (frames, { allowTrailingBareError = false } = {}) => {
     const output = [];
     try {
       for (const chunk of frames) {
@@ -562,7 +564,9 @@ export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, gu
           }
         }
       }
-      if (pending.length) throw new Error("Missing Claude stream frame");
+      if (pending.length && !(allowTrailingBareError && pending.length === 1 && pending[0]?.type === "error")) {
+        throw new Error("Missing Claude stream frame");
+      }
       return output;
     } catch (error) {
       if (output.length && error && typeof error === "object") error.partialFrames = output;
@@ -580,9 +584,9 @@ export function createGuardedMessagesObserver(onEvent, maxBytes, clientModel, gu
     } catch (error) {
       if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
         try {
-          error.partialFrames = filter(error.partialFrames);
+          error.partialFrames = filter(error.partialFrames, { allowTrailingBareError: Boolean(error?.bareJsonError) });
         } catch (filterError) {
-          pending.length = 0;
+          for (const event of pending.splice(0)) if (event?.type === "error") onEvent(event);
           throw filterError;
         }
       }

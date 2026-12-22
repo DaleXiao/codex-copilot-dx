@@ -335,3 +335,52 @@ test("failed stream retry preparation emits only a single terminal response.fail
     clearResponseHistoryForTests();
   }
 });
+
+test("failed stream retry preparation flushes buffered valid prefix and original upstream failure", async () => {
+  clearResponseHistoryForTests();
+  try {
+    rememberParent();
+    let acquisitions = 0;
+    const created = {
+      type: "response.created",
+      sequence_number: 0,
+      response: { id: "resp_retry_failed", object: "response", created_at: 1700000000, model: "gpt-5.6-sol", status: "in_progress", output: [] },
+    };
+    const failed = { ...failureEvent(), sequence_number: 1 };
+    const result = await invoke({
+      acquireRequest: async () => {
+        acquisitions += 1;
+        if (acquisitions === 2) {
+          const err = new Error("Retry preparation queue saturated");
+          err.statusCode = 503;
+          throw err;
+        }
+        const release = () => {};
+        release.reserveResponseHistory = async () => () => {};
+        return release;
+      },
+      responsesFn: async () => new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setImmediate(resolve));
+          controller.enqueue(new TextEncoder().encode(
+            `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
+            + `event: ${failed.type}\ndata: ${JSON.stringify(failed)}\n\n`,
+          ));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    }, continuation());
+    assert.equal(acquisitions, 2);
+    assert.equal(result.status, 200);
+    assert.equal((result.text.match(/event: response\.failed/g) || []).length, 1);
+    const payloads = [...result.text.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json));
+    assert.deepEqual(payloads.map((event) => [event.type, event.sequence_number]), [
+      ["response.created", 0],
+      ["response.failed", 1],
+    ]);
+    assert.equal(payloads[1].response.id, "resp_retry_failed");
+    assert.match(payloads[1].response.error.message, /Encrypted function output content/);
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});

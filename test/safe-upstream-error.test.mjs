@@ -91,3 +91,15 @@ test("context_window_exceeded extracts text maximum without overwriting structur
   const structured = classifyUpstreamError({ error: { code: "context_window_exceeded", maximum: 200000, message: "Maximum context length is 128000 tokens." } }, 400);
   assert.equal(structured?.maximum, 200000);
 });
+
+test("thinking_binding_mismatch requires thinking or signature context and does not misclassify compaction errors", () => {
+  const compaction = { error: { type: "invalid_request_error", message: "The compaction block is bound to a different conversation." } };
+  assert.notEqual(classifyUpstreamError(compaction, 400)?.code, "thinking_binding_mismatch");
+  assert.equal(classifyUpstreamError(compaction, 400)?.code, "invalid_request_error");
+
+  const thinking = { error: { type: "invalid_request_error", message: "A redacted_thinking block is bound to a different conversation." } };
+  assert.equal(classifyUpstreamError(thinking, 400)?.code, "thinking_binding_mismatch");
+
+  const signature = { error: { message: "Block signature is bound to a different conversation." } };
+  assert.equal(classifyUpstreamError(signature, 422)?.code, "thinking_binding_mismatch");
+});

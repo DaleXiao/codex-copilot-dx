@@ -6,7 +6,10 @@ import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { withFileLock } from "./lock.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 
-const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, MAX_EVICTED_WRITERS = 512, MAX_EVICTED_WRITER_BYTES = 32 * 1024, MAX_UNCERTAIN_ATTEMPTS = 64, DEFAULT_LOCK_TIMEOUT_MS = 1000;
+const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, READ_MAX_BYTES = 1024 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, MAX_EVICTED_WRITERS = 512, MAX_EVICTED_WRITER_BYTES = 32 * 1024, MAX_UNCERTAIN_ATTEMPTS = 64, DEFAULT_LOCK_TIMEOUT_MS = 1000;
+const BASE_PAYLOAD_OVERHEAD_BYTES = Buffer.byteLength('{"rows":,"writers":[]}');
+const EVICTED_PAYLOAD_OVERHEAD_BYTES = Buffer.byteLength(',"evicted_writers":[]');
+const OVERFLOW_PAYLOAD_OVERHEAD_BYTES = Buffer.byteLength(',"evicted_writers_overflow_at":') + 16;
 const APPS = new Set(["codex_app", "codex_cli", "codex", "claude_app", "claude_code", "claude", "gemini_app", "api"]);
 const PHASES = new Set(["local", "send", "headers", "stream", "upstream", "unknown"]);
 export const failureHistoryPath = (home = os.homedir()) => path.join(home, ".local", "share", "codex-copilot-dx", "failure-history.json");
@@ -84,7 +87,14 @@ function parseState(text, now) {
   return { buckets, writers, evictedWriters, evictedWritersOverflowAt };
 }
 
-function serializeWriters(writers, now, currentWriterId, previousEvicted = new Map(), previousOverflowAt = 0) {
+function serializeWriters(
+  writers,
+  now,
+  currentWriterId,
+  previousEvicted = new Map(),
+  previousOverflowAt = 0,
+  { maxMetadataBytes = MAX_WRITER_BYTES + MAX_EVICTED_WRITER_BYTES } = {},
+) {
   const entries = [];
   for (const [id, entry] of writers.entries()) {
     if (!Number.isSafeInteger(entry?.at) || !keep(now, hour(entry.at))) continue;
@@ -103,19 +113,26 @@ function serializeWriters(writers, now, currentWriterId, previousEvicted = new M
     if (b.id === currentWriterId) return -1;
     return a.at - b.at;
   });
+  const totalMetadataBudget = Math.max(0, maxMetadataBytes);
+  const evictedReserve = Math.min(MAX_EVICTED_WRITER_BYTES, Math.floor(totalMetadataBudget / 4));
+  const writerBudget = Math.min(MAX_WRITER_BYTES, Math.max(0, totalMetadataBudget - evictedReserve));
   const kept = [];
   const keptIds = new Set();
   const dropped = [];
   let totalBytes = 0;
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
-    if (kept.length >= MAX_WRITERS || (kept.length > 0 && totalBytes + entry.bytes > MAX_WRITER_BYTES)) {
+    const nextBytes = totalBytes + (kept.length > 0 ? 1 : 0) + entry.bytes;
+    const fitsBudget = kept.length === 0
+      ? nextBytes <= totalMetadataBudget
+      : nextBytes <= writerBudget;
+    if (kept.length >= MAX_WRITERS || !fitsBudget) {
       dropped.push(entry);
       continue;
     }
     kept.push(entry.serialized);
     keptIds.add(entry.id);
-    totalBytes += entry.bytes;
+    totalBytes = nextBytes;
   }
   const evictedMap = new Map();
   for (const [id, entry] of previousEvicted.entries()) {
@@ -136,6 +153,7 @@ function serializeWriters(writers, now, currentWriterId, previousEvicted = new M
     evictedEntries.push({ at: entry.at, serialized, bytes: Buffer.byteLength(JSON.stringify(serialized)) });
   }
   evictedEntries.sort((a, b) => a.at - b.at);
+  const evictedBudget = Math.min(MAX_EVICTED_WRITER_BYTES, Math.max(0, totalMetadataBudget - totalBytes));
   const keptEvicted = [];
   let evictedBytes = 0;
   let overflowAt = Number.isSafeInteger(previousOverflowAt) && keep(now, hour(previousOverflowAt))
@@ -143,12 +161,13 @@ function serializeWriters(writers, now, currentWriterId, previousEvicted = new M
     : 0;
   for (let index = evictedEntries.length - 1; index >= 0; index--) {
     const entry = evictedEntries[index];
-    if (keptEvicted.length >= MAX_EVICTED_WRITERS || (keptEvicted.length > 0 && evictedBytes + entry.bytes > MAX_EVICTED_WRITER_BYTES)) {
+    const nextEvictedBytes = evictedBytes + (keptEvicted.length > 0 ? 1 : 0) + entry.bytes;
+    if (keptEvicted.length >= MAX_EVICTED_WRITERS || nextEvictedBytes > evictedBudget) {
       if (entry.at > overflowAt) overflowAt = entry.at;
       continue;
     }
     keptEvicted.push(entry.serialized);
-    evictedBytes += entry.bytes;
+    evictedBytes = nextEvictedBytes;
   }
   return {
     writers: kept.reverse(),
@@ -164,7 +183,7 @@ function coversCounts(onDisk, expected) {
   return true;
 }
 
-const options = { encoding: "utf8", maxBytes: MAX_BYTES };
+const readOptions = { encoding: "utf8", maxBytes: READ_MAX_BYTES };
 const values = buckets => [...buckets.values()].flatMap(group => [...group.values()]);
 const prune = (buckets, now) => { for (const key of buckets.keys()) if (!keep(now, key)) buckets.delete(key); };
 const pruneConfirmed = (counts, now) => { for (const [key, entry] of counts.entries()) if (!keep(now, entry.hour)) counts.delete(key); };
@@ -192,7 +211,7 @@ export function createFailureHistory({
     : (target, data, opts) => atomicWriteFile(target, data, { ...opts, syncDirectory: syncDir });
   let buckets = new Map(), saving, cached, clock, dirty = false, needsDirSync = false, writeSeq = 0;
   const emitted = new Map(), confirmed = new Map(), uncertain = new Map(), unconfirmed = new Map();
-  if (file) try { buckets = parseState(readBoundedFileSync(file, options), now()).buckets; } catch { /* Optional local history is not required for startup. */ }
+  if (file) try { buckets = parseState(readBoundedFileSync(file, readOptions), now()).buckets; } catch { /* Optional local history is not required for startup. */ }
   function pruneUncertain(current) {
     for (const [key, entry] of uncertain.entries()) {
       if (!keep(current, entry.hour) || !entry.attempts.length) uncertain.delete(key);
@@ -301,9 +320,15 @@ export function createFailureHistory({
       let readSucceeded = false;
       let state = { buckets: new Map(), writers: new Map(), evictedWriters: new Map(), evictedWritersOverflowAt: 0 };
       try {
-        state = parseState(await readBoundedFile(file, options), current);
+        state = parseState(await readBoundedFile(file, readOptions), current);
         readSucceeded = true;
-      } catch { /* Start a fresh bounded projection on unreadable history. */ }
+      } catch (error) {
+        if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) {
+          // Preserve existing history on transient read errors or oversized files rather than wiping it.
+          throw error;
+        }
+        /* Missing or corrupt JSON starts a fresh bounded projection. */
+      }
       const previousEntry = state.writers.get(writerId);
       const previous = previousEntry?.counts || new Map();
       if (previous.size) {
@@ -335,15 +360,22 @@ export function createFailureHistory({
         const attemptSeq = ++writeSeq;
         if (nextCounts.size) state.writers.set(writerId, { at: current, seq: attemptSeq, counts: nextCounts });
         else state.writers.delete(writerId);
+        const rows = values(state.buckets);
+        const rowsBytes = Buffer.byteLength(JSON.stringify(rows));
+        const maxMetadataBytes = Math.max(
+          0,
+          MAX_BYTES - BASE_PAYLOAD_OVERHEAD_BYTES - EVICTED_PAYLOAD_OVERHEAD_BYTES - OVERFLOW_PAYLOAD_OVERHEAD_BYTES - rowsBytes,
+        );
         const { writers, evictedWriters, evictedWritersOverflowAt } = serializeWriters(
           state.writers,
           current,
           writerId,
           state.evictedWriters,
           state.evictedWritersOverflowAt,
+          { maxMetadataBytes },
         );
         const payload = JSON.stringify({
-          rows: values(state.buckets),
+          rows,
           writers,
           ...(evictedWriters.length ? { evicted_writers: evictedWriters } : {}),
           ...(evictedWritersOverflowAt ? { evicted_writers_overflow_at: evictedWritersOverflowAt } : {}),
@@ -357,7 +389,7 @@ export function createFailureHistory({
         } catch (error) {
           if (error?.committed === undefined) {
             try {
-              const verified = parseState(await readBoundedFile(file, options), current);
+              const verified = parseState(await readBoundedFile(file, readOptions), current);
               const onDiskEntry = verified.writers.get(writerId);
               const onDisk = onDiskEntry?.counts;
               if (onDisk?.size) {

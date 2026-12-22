@@ -743,3 +743,61 @@ test("failure history flush reports false when lock contention exceeds retry bud
   assert.equal(await history.flush({ lockTimeoutMs: 200 }), true);
   assert.equal(createFailureHistory({ file, now: () => at }).snapshot().total, 1);
 });
+
+test("failure history strictly caps total serialized JSON within 512 KiB and preserves unreadable or oversized files", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-byte-cap-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const baseAt = Date.parse("2026-11-21T00:00:00Z");
+  const maxBytes = 512 * 1024;
+  const makeId = n => `10000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+  // 1. Worst-case 24h x 32 long-model rows + heavy active writers + 512 evicted writers must stay <= 512 KiB
+  //    and remain readable on subsequent opens/flushes without resetting history.
+  const denseFile = path.join(dir, "dense-history.json");
+  const longModel = "m".repeat(110);
+  const rows = [];
+  const writerRows = [];
+  for (let h = 0; h < 24; h++) {
+    const hourTs = baseAt - (23 - h) * 3600000;
+    for (let g = 0; g < 31; g++) {
+      const model = `${longModel}-${String(g).padStart(2, "0")}`;
+      rows.push({
+        hour: hourTs,
+        application: "claude_app",
+        model,
+        phase: "upstream",
+        count: 2,
+        last: { at: hourTs + 1000, status: 504, request_id: makeId(h * 100 + g + 1), client_request_id: makeId(h * 100 + g + 5000) },
+      });
+      writerRows.push([hourTs, "claude_app", model, "upstream", 1]);
+    }
+  }
+  const writers = [];
+  for (let w = 1; w <= 6; w++) {
+    writers.push({ id: makeId(9000 + w), at: baseAt - (10 - w) * 1000, seq: 1, rows: writerRows });
+  }
+  const evicted = [];
+  for (let e = 1; e <= 512; e++) evicted.push([makeId(20000 + e), baseAt - (600 - e) * 1000, 1]);
+  // Seed a legacy pre-fix oversized (>512 KiB, <1 MiB) history file to verify recovery & compaction back <= 512 KiB.
+  const seeded = JSON.stringify({ rows, writers, evicted_writers: evicted });
+  assert.ok(Buffer.byteLength(seeded) > maxBytes, "seeded fixture should exceed legacy 512 KiB read cap");
+  await fs.writeFile(denseFile, seeded);
+
+  const expectedInitialTotal = rows.reduce((sum, row) => sum + row.count, 0);
+  const reader = createFailureHistory({ file: denseFile, now: () => baseAt });
+  assert.equal(reader.snapshot().total, expectedInitialTotal);
+  reader.record({ application: "claude_app", model: `${longModel}-00`, origin: "upstream_http", http_status: 504, upstream_attempts: 1 });
+  assert.equal(await reader.flush(), true);
+  const compactedRaw = await fs.readFile(denseFile, "utf8");
+  assert.ok(Buffer.byteLength(compactedRaw) <= maxBytes, `compacted history must be <= 512 KiB, got ${Buffer.byteLength(compactedRaw)}`);
+  assert.equal(createFailureHistory({ file: denseFile, now: () => baseAt }).snapshot().total, expectedInitialTotal + 1);
+
+  // 2. A file exceeding even the 1 MiB read cap must NOT be wiped/overwritten on flush.
+  const hugeFile = path.join(dir, "huge-history.json");
+  const hugeContent = JSON.stringify({ rows: [], padding: "x".repeat(1024 * 1024 + 64) });
+  await fs.writeFile(hugeFile, hugeContent);
+  const writerOnHuge = createFailureHistory({ file: hugeFile, now: () => baseAt });
+  writerOnHuge.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_http", http_status: 504, upstream_attempts: 1 });
+  assert.equal(await writerOnHuge.flush(), false);
+  assert.equal((await fs.stat(hugeFile)).size, Buffer.byteLength(hugeContent));
+});

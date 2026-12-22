@@ -146,7 +146,12 @@
       el("image-dock-enabled").disabled = docking?.supported !== true;
       el("image-dock-check").disabled = docking?.supported !== true;
       el("image-dock-repair").disabled = docking?.supported !== true || !docking?.saved;
-      if (notes) localize(el("image-dock-status"), "image_dock_" + (docking?.state || "unsupported"));
+      const dockKey = docking?.state === "connected"
+        ? image?.enabled === false ? "image_dock_connected_paused"
+          : docking.tool_registration === "observed" ? "image_dock_registered" : "image_dock_connected"
+        : docking?.state === "pending_reopen" && image?.enabled === false ? "image_dock_pending_paused"
+          : "image_dock_" + (docking?.state || "unsupported");
+      if (notes) localize(el("image-dock-status"), dockKey);
       if (signature !== imageSignature) {
         imageSignature = signature;
         const list = el("image-models"), focus = list.contains(document.activeElement) ? document.activeElement.value : null;

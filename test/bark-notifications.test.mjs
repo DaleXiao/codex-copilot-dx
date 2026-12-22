@@ -413,7 +413,7 @@ test("existing HTTP destinations still work and the newest Claude session surviv
     secretStore: { async get() { return url.replace("https:", "http:"); } },
     async fetchImpl(destination) { pushes.push(destination);return Response.json({ code: 200 }); },
   });
-  t.after(async () => { bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
   const sessionId = "local_00000000-0000-0000-0000-000000000001";
   const journal = await claudeJournal(home);
   await journal.write(journal.human(started), journal.answer(started + 1000));
@@ -442,7 +442,7 @@ test("transiently unreadable Claude session JSON preserves previous turn count f
     secretStore: { async get() { return url; } },
     async fetchImpl(_destination, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
   });
-  t.after(async () => { bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
   await delay(180);
   assert.equal(pushes.length, 0, "Historical turn must not trigger notification");
 
@@ -514,4 +514,44 @@ test("Claude Bark waits for the main task across async agent stops and publishes
   await writeSession(4, 500, next.uuid);
   for (let attempt = 0; pushes.length < 2 && attempt < 30; attempt++) await delay(30);
   assert.equal(pushes.length, 2, "A new human task can notify in the same session");
+});
+
+test("Bark scanner ignores symlinked session files and outside symlinked directories", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-symlink-"));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-outside-"));
+  const env = { XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const claude = path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions");
+  await fs.mkdir(claude, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "c".repeat(32) }));
+  const started = Date.now(), pushes = [];
+  const journal = await claudeJournal(home);
+  await journal.write(journal.human(started), journal.answer(started + 1000));
+  const externalSession = path.join(outside, "local_00000000-0000-0000-0000-000000000099.json");
+  await fs.writeFile(externalSession, JSON.stringify({
+    ...journal.metadata,
+    sessionId: "local_00000000-0000-0000-0000-000000000099",
+    createdAt: started,
+    completedTurns: 1,
+    latestUserFrameAt: started,
+    lastTurnEdgeAt: started + 1000,
+  }));
+  const bark = createBarkNotifications({ env, home, platform: "darwin", now: () => started, scanIntervalMs: 30,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(destination) { pushes.push(destination);return Response.json({ code: 200 }); },
+  });
+  t.after(async () => {
+    await bark.close();
+    await fs.rm(home, { recursive: true, force: true, maxRetries: 8 });
+    await fs.rm(outside, { recursive: true, force: true, maxRetries: 8 });
+  });
+  try {
+    await fs.symlink(externalSession, path.join(claude, "local_00000000-0000-0000-0000-000000000099.json"));
+    await fs.symlink(outside, path.join(claude, "linked-dir"), "dir");
+  } catch (error) {
+    if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) return t.skip("Symlinks require elevated privileges on Windows");
+    throw error;
+  }
+  await delay(200);
+  assert.equal(pushes.length, 0, "Symlinked files and directories outside root must never trigger notifications");
 });

@@ -27,9 +27,10 @@ export function readBoundedFileSync(filePath, { maxBytes = MAX_SETTINGS_FILE_BYT
   } finally { fs.closeSync(fd); }
 }
 
-export async function readBoundedFile(filePath, { maxBytes = MAX_SETTINGS_FILE_BYTES, encoding } = {}) {
+export async function readBoundedFile(filePath, { maxBytes = MAX_SETTINGS_FILE_BYTES, encoding, noFollow = false } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid local file byte limit");
-  const file = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (noFollow ? (fs.constants.O_NOFOLLOW || 0) : 0);
+  const file = await fs.promises.open(filePath, flags);
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size > maxBytes) throw Object.assign(new Error("Local configuration file exceeds its read limit or is not a regular file"), { code: "ccdx_local_file_limit" });

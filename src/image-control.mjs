@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { adapterBaseUrl, ADAPTER_PROTOCOL_VERSION } from "./running-adapter.mjs";
 import { inspectImageHostLauncher } from "./codex-image-host-launch.mjs";
+import { resolveImageDockView } from "./codex-image-dock.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
 import { readBoundedResponseText } from "./upstream-body.mjs";
 import { controlCodexLaunch } from "./codex-launch-control.mjs";
@@ -22,9 +23,10 @@ export async function controlImage(operation, { connection = checkImageConnectio
     const checked = await controlCodexLaunch("check", { ...options, readSummary, intent: "image" });
     const summary = readSummary({ ...options, models: options.models || [] });
     const launcher = inspectLauncher(options);
-    const dockStatus = dock ? await dock.action("status").catch(() => dock.snapshot()) : undefined;
+    const runtime = options.state?.snapshot();
+    const dockStatus = dock ? resolveImageDockView(await dock.action("status").catch(() => dock.snapshot()), runtime) : undefined;
     return { status: "checked", connection: await connection({ host: options.host, port: options.port }),
-      launcher_present: launcher.exists, launcher, ...(dockStatus ? { dock: dockStatus } : {}), runtime: options.state?.snapshot(), app: checked.app, ...summary };
+      launcher_present: launcher.exists, launcher, ...(dockStatus ? { dock: dockStatus } : {}), runtime, app: checked.app, ...summary };
   }
   return controlCodexLaunch(operation, { ...options, readSummary, intent: "image" });
 }
@@ -63,6 +65,46 @@ export function createImageHostState({
       hosts.delete(value.id);
       hosts.set(value.id, host);
       if (hosts.size > 16) hosts.delete(hosts.keys().next().value);
+    },
+    exportState() {
+      return [...hosts.values()]
+        .filter(host => host.connected && alive(host.pid))
+        .map(host => ({
+          id: host.id,
+          pid: host.pid,
+          connected: true,
+          threads: [...host.threads],
+          event: host.event,
+          updated_at: host.updated_at,
+        }));
+    },
+    importState(values) {
+      if (!Array.isArray(values)) return;
+      for (const entry of values) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        if (!/^[a-f0-9-]{36}$/.test(entry.id || "") || !Number.isSafeInteger(entry.pid) || entry.pid < 1) continue;
+        if (entry.connected !== true || !alive(entry.pid)) continue;
+        if (!["connected", "registered", "generated", "failed"].includes(entry.event)) continue;
+        const threads = Array.isArray(entry.threads)
+          ? [...new Set(entry.threads.filter(id => typeof id === "string" && /^[a-f0-9]{32}$/.test(id)))].slice(-32)
+          : [];
+        const updatedAt = Number.isSafeInteger(entry.updated_at) ? entry.updated_at : now();
+        const existing = hosts.get(entry.id);
+        if (existing) {
+          if (existing.pid !== entry.pid) continue;
+          if ((existing.updated_at || 0) >= updatedAt) {
+            existing.threads = [...new Set([...threads, ...existing.threads])].slice(-32);
+            continue;
+          }
+          existing.connected = true;
+          existing.threads = [...new Set([...existing.threads, ...threads])].slice(-32);
+          existing.event = entry.event;
+          existing.updated_at = updatedAt;
+          continue;
+        }
+        hosts.set(entry.id, { id: entry.id, pid: entry.pid, connected: true, threads, event: entry.event, updated_at: updatedAt });
+        if (hosts.size > 16) hosts.delete(hosts.keys().next().value);
+      }
     },
     snapshot() {
       const values = [...hosts.values()].map(host => ({

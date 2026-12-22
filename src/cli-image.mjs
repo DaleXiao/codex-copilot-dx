@@ -18,14 +18,18 @@ export async function runImageCommand({ action, model, output = process.stdout, 
       ...(dockAction ? { body: { action: "image", operation: action } } : ["check", "repair", "open"].includes(action) ? { body: { action: "image", operation: action } } : {}),
       ...(action === "select" ? { body: { action: "image", operation: "select", model } } : {}) });
     result = data.features.image;
-    if (data.last_operation?.feature === "image") output.write(JSON.stringify(data.last_operation.result, null, 2) + "\n");
+    if (["image", "image_dock"].includes(data.last_operation?.feature)) output.write(JSON.stringify(data.last_operation.result, null, 2) + "\n");
   } catch (error) {
     if (dockAction || ["models", "select", "check", "repair", "open"].includes(action)) throw error;
     result = { ...imageSetupSummary(local), dock: createImageDockControl({ ...local, host: adapterHost, port: adapterPort }).snapshot() };
   }
   output.write(`Native Codex images: ${!result.enabled ? "disabled" : result.configured ? "enabled" : "needs GitHub access"}\n`);
   if (result.runtime) output.write(`App host: ${result.runtime.connected ? "connected" : "unconfirmed"}; chat tool: ${result.runtime.tool_registration}\n`);
-  if (result.dock) output.write(`Dock automatic host: ${terminalCell(result.dock.state)}; chat tool loading is unconfirmed.\n`);
+  if (result.dock) {
+    const dockTool = result.dock.tool_registration === "observed" ? "chat tool registration observed in a connected host." : "chat tool loading is unconfirmed.";
+    output.write(`Dock automatic host: ${terminalCell(result.dock.state)}; ${dockTool}\n`);
+    if (result.dock.saved && !result.enabled) output.write("Image requests are currently paused; enable Native Codex images to generate images.\n");
+  }
   if (dockAction) output.write("Affects this graphical login session (Dock, Spotlight, Login Items and App auto-update relaunches), including other processes reading CODEX_CLI_PATH. Fully quit and reopen Codex, then use a new chat.\n");
   output.write(`Image model: ${terminalCell(result.selected_model || "Automatic; catalog unavailable")}\n`);
   if (result.availability === "selected_unavailable") output.write("Saved image model is unavailable; choose an available model.\n");

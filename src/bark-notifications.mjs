@@ -158,7 +158,7 @@ async function claudeTranscript(projects, session, previousStamp) {
 }
 
 async function claudeCompletion(file, since, previous, projects, sameSessionSnapshot) {
-  const session = record(await readBoundedFile(file, { encoding: "utf8", maxBytes: MB }));
+  const session = record(await readBoundedFile(file, { encoding: "utf8", maxBytes: MB, noFollow: true }));
   if (!session || path.basename(file) !== session.sessionId + ".json") return null;
   const count = session.completedTurns ?? 0;
   if (!Number.isSafeInteger(count) || count < 0) return null;
@@ -399,38 +399,63 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       const entries = (await files.readdir(root, { recursive: true, withFileTypes: true }))
         .filter(entry => entry.isFile() && source.pattern.test(entry.name));
       if (closed || snapshot !== settings) return;
+      const SCAN_CONCURRENCY = 32;
+      const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+      const verifiedDirs = new Map([[root, true]]);
+      const parentInsideRoot = async parentPath => {
+        if (verifiedDirs.has(parentPath)) return verifiedDirs.get(parentPath);
+        const resolved = await files.realpath(parentPath).catch(() => null);
+        const ok = Boolean(resolved && (resolved === root || resolved.startsWith(rootPrefix)));
+        verifiedDirs.set(parentPath, ok);
+        return ok;
+      };
       const selected = [];
       if (entries.length > 4096) {
-        for (const entry of entries) {
+        for (let offset = 0; offset < entries.length; offset += SCAN_CONCURRENCY) {
           if (closed || snapshot !== settings) return;
-          const file = path.join(entry.parentPath, entry.name);
-          const stat = await files.stat(file).catch(() => null);
-          if (stat?.isFile()) selected.push({ file, stat });
+          const batch = entries.slice(offset, offset + SCAN_CONCURRENCY);
+          const results = await Promise.all(batch.map(async entry => {
+            const file = path.join(entry.parentPath, entry.name);
+            const stat = await files.lstat(file).catch(() => null);
+            return stat?.isFile() ? { file, parentPath: entry.parentPath, stat } : null;
+          }));
+          for (const item of results) if (item) selected.push(item);
         }
         selected.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
         selected.length = Math.min(selected.length, 4096);
       } else {
-        for (const entry of entries) selected.push({ file: path.join(entry.parentPath, entry.name) });
+        for (const entry of entries) selected.push({ file: path.join(entry.parentPath, entry.name), parentPath: entry.parentPath });
       }
-      for (const entry of selected) {
+      for (let offset = 0; offset < selected.length; offset += SCAN_CONCURRENCY) {
         if (closed || snapshot !== settings) break;
-        try {
-          const { file } = entry;
-          const stat = entry.stat ?? await files.stat(file);
-          if (source.application === "codex" && stat.mtimeMs < since - 1000) continue;
-          const stamp = [stat.ino, stat.size, stat.mtimeMs].join(":");
-          const previous = scanned.get(file);
-          const unchanged = previous?.stamp === stamp;
-          if (unchanged && !previous?.pending) continue;
-          if (!(await files.realpath(file)).startsWith(root + path.sep)) continue;
-          const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous, claudeProjects, unchanged) : null;
-          const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
-          for (const event of events) await deliver(event, snapshot);
-          if (snapshot === settings) {
-            const { event, ...state } = claude ?? previous ?? {};
-            remember(file, { ...state, stamp });
-          }
-        } catch { /* The client may be writing or rotating its session file. */ }
+        const batch = selected.slice(offset, offset + SCAN_CONCURRENCY);
+        const inspections = await Promise.all(batch.map(async entry => {
+          try {
+            const { file, parentPath } = entry;
+            const stat = entry.stat ?? await files.lstat(file);
+            if (!stat.isFile()) return null;
+            if (source.application === "codex" && stat.mtimeMs < since - 1000) return null;
+            const stamp = [stat.ino, stat.size, stat.mtimeMs].join(":");
+            const previous = scanned.get(file);
+            const unchanged = previous?.stamp === stamp;
+            if (unchanged && !previous?.pending) return null;
+            if (!(await parentInsideRoot(parentPath))) return null;
+            const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous, claudeProjects, unchanged) : null;
+            const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
+            return { file, stamp, previous, claude, events };
+          } catch { return null; /* The client may be writing or rotating its session file. */ }
+        }));
+        for (const item of inspections) {
+          if (closed || snapshot !== settings) break;
+          if (!item) continue;
+          try {
+            for (const event of item.events) await deliver(event, snapshot);
+            if (snapshot === settings) {
+              const { event, ...state } = item.claude ?? item.previous ?? {};
+              remember(item.file, { ...state, stamp: item.stamp });
+            }
+          } catch { /* The client may be writing or rotating its session file. */ }
+        }
       }
       return true;
     } catch { return false; }

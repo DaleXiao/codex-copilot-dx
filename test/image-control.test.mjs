@@ -21,6 +21,40 @@ test("runtime image evidence distinguishes registration, process exit and invali
   assert.equal(resumed.snapshot().connected, true);assert.equal(resumed.snapshot().tool_registration, "observed");
 });
 
+test("runtime image host state exports and imports live hosts across warm handoff without clobbering fresher reports", () => {
+  const livePids = new Set([101, 102]);
+  let tick = 100;
+  const source = createImageHostState({ alive: pid => livePids.has(pid), now: () => ++tick });
+  const hostA = { id: "11111111-1111-1111-1111-111111111111", pid: 101 };
+  const hostB = { id: "22222222-2222-2222-2222-222222222222", pid: 102 };
+  source.report({ ...hostA, event: "connected" });
+  source.report({ ...hostA, event: "registered", thread: "a".repeat(32) });
+  source.report({ ...hostB, event: "connected" });
+  const exported = source.exportState();
+  assert.equal(exported.length, 2);
+
+  // Dead PIDs and malformed entries are ignored on import; fresher local entries are not clobbered.
+  livePids.delete(102);
+  let targetTick = 500;
+  const target = createImageHostState({ alive: pid => livePids.has(pid), now: () => ++targetTick });
+  target.importState([
+    ...exported,
+    { id: "bad", pid: 101, connected: true, threads: [] },
+    { id: "33333333-3333-3333-3333-333333333333", pid: 101, connected: true, threads: ["not-hex"] },
+  ]);
+  const snap = target.snapshot();
+  assert.equal(snap.connected, true);
+  assert.equal(snap.tool_registration, "observed");
+  assert.equal(snap.hosts.length, 1);
+  assert.equal(snap.hosts[0].id, hostA.id);
+  assert.deepEqual(snap.hosts[0].threads, ["a".repeat(32)]);
+
+  // A fresher local report with a new thread is not overwritten by an older imported snapshot.
+  target.report({ ...hostA, event: "registered", thread: "b".repeat(32) });
+  target.importState(exported);
+  assert.deepEqual(target.snapshot().hosts[0].threads, ["a".repeat(32), "b".repeat(32)]);
+});
+
 test("manual image repair prepares owned launch files and never reopens a running App", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-image-control-"));t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   let running = true, opened = 0, configured = 0;

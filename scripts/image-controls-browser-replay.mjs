@@ -30,12 +30,16 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       refreshGithubCatalog: async()=>registry.models, inspectDesktop: async()=>false, secretStore: { get: async()=>null,close(){} },restoreClaude:()=>({preserved:0}) });
     const dockCalls = [];
     let dockState = { supported: true, saved: false, state: "disabled", tool_registration: "unconfirmed" };
+    let preserveExternalOnDisable = false;
     const imageDock = {
       snapshot: () => ({ ...dockState }),
       async action(op) {
         dockCalls.push(op);
         if (op === "enable" || op === "repair") dockState = { supported: true, saved: true, state: "pending_reopen", tool_registration: "unconfirmed" };
-        else if (op === "disable") dockState = { supported: true, saved: false, state: "disabled", tool_registration: "unconfirmed" };
+        else if (op === "disable") {
+          dockState = { supported: true, saved: false, state: "disabled", tool_registration: "unconfirmed" };
+          return { ...dockState, external_value_preserved: preserveExternalOnDisable };
+        }
         return { ...dockState };
       },
     };
@@ -97,10 +101,22 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && document.getElementById("image-dock-enabled").checked && !document.getElementById("image-dock-repair").disabled);
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-check").click();assert.equal((await reply).status(),200);
       await page.waitForFunction(()=>!document.getElementById("image-dock-check").hasAttribute("aria-busy") && !document.getElementById("image-dock-repair").disabled);
+      // Dock error renders in #image-dock-note and persists across settings refresh without overwriting #image-dock-status.
+      await page.route("**/_ccdx/ui/settings", route => route.request().method() === "POST" && JSON.parse(route.request().postData()).operation === "dock-status"
+        ? route.fulfill({ status:409, contentType:"application/json", body:JSON.stringify({error:"Custom CODEX_CLI_PATH preserved"}) }) : route.continue());
+      await page.locator("#image-dock-check").click();
+      await page.waitForFunction(()=>!document.getElementById("image-dock-note").hidden && document.getElementById("image-dock-note").textContent.includes("Custom CODEX_CLI_PATH preserved") && !document.getElementById("image-dock-status").textContent.includes("Custom CODEX_CLI_PATH preserved"));
+      await page.unroute("**/_ccdx/ui/settings");
+      await page.locator("#refresh").click();
+      await page.waitForFunction(()=>!document.getElementById("image-dock-note").hidden && document.getElementById("image-dock-note").textContent.includes("Custom CODEX_CLI_PATH preserved"));
+      // Connected host updates #image-dock-status to connected, and repair clears #image-dock-note.
+      await controls.action({ action:"image", operation:"report", evidence:{ id:"11111111-1111-1111-1111-111111111111", pid:process.pid, event:"connected" } });
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-repair").click();assert.equal((await reply).status(),200);
-      await page.waitForFunction(()=>!document.getElementById("image-dock-repair").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").disabled);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-repair").hasAttribute("aria-busy") && document.getElementById("image-dock-note").hidden && /connected|已连接/i.test(document.getElementById("image-dock-status").textContent));
+      // Disabling when an external CODEX_CLI_PATH was preserved surfaces a localized notice in #image-dock-note.
+      preserveExternalOnDisable = true;
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-enabled").click();assert.equal((await reply).status(),200);
-      await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").checked && document.getElementById("image-dock-repair").disabled);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").checked && document.getElementById("image-dock-repair").disabled && !document.getElementById("image-dock-note").hidden && document.getElementById("image-dock-note").textContent.includes("CODEX_CLI_PATH"));
       assert.deepEqual(dockCalls,["enable","status","repair","disable"]);
       assert.deepEqual(errors,[]);report.push({engine,language,defaultOn:true,multipleSingleChoice:true,sourceCatalog:true,codexModelConfig:true,selectionPersisted:true,conversationUnchanged:true,staleModelFailsClosed:true,failedSaveRestored:true,dockControls:true,cloudCalls:0});
     } finally { await context.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));handler.cleanup();await runtime.close();fs.rmSync(root,{recursive:true,force:true}); }

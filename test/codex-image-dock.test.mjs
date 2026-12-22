@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { createImageDockControl, imageDockPaths } from "../src/codex-image-dock.mjs";
+import { createImageDockControl, imageDockPaths, resolveImageDockView } from "../src/codex-image-dock.mjs";
 import { prepareImageHostLaunch, inspectImageHostLauncher } from "../src/codex-image-host-launch.mjs";
 import { createClientIntegration } from "../src/client-integration.mjs";
 import { createServiceControl } from "../src/service-control.mjs";
@@ -412,4 +412,79 @@ test("warm-worker handoff defers mutating Dock repair until commit so missing ow
   assert.equal(fs.existsSync(f.paths.agent), true, "Post-commit activation must repair the missing LaunchAgent");
   assert.equal(f.dock.snapshot().state, "pending_reopen");
   assert.notEqual(clientStateFingerprint(profile), baselineFp);
+});
+
+test("resolveImageDockView upgrades pending_reopen when live host is connected, preserves errors, and cli-image surfaces dock details", async t => {
+  const f = dockFixture(t);
+  await f.dock.action("enable");
+  const pending = f.dock.snapshot();
+  assert.equal(resolveImageDockView(pending, { connected: false, tool_registration: "unconfirmed" }).state, "pending_reopen");
+  assert.deepEqual(
+    resolveImageDockView(pending, { connected: true, tool_registration: "unconfirmed" }),
+    { ...pending, state: "connected", tool_registration: "unconfirmed" },
+  );
+  assert.deepEqual(
+    resolveImageDockView(pending, { connected: true, tool_registration: "observed" }),
+    { ...pending, state: "connected", tool_registration: "observed" },
+  );
+  for (const state of ["needs_repair", "conflict", "unreadable", "unconfirmed", "disabled", "unsupported"]) {
+    const view = resolveImageDockView({ supported: true, saved: state !== "disabled", state, tool_registration: "unconfirmed" }, { connected: true, tool_registration: "observed" });
+    assert.equal(view.state, state, `must not mask ${state}`);
+  }
+
+  writeServicePreference("image_enabled", false, { home: f.root, env: f.env });
+  const control = createServiceControl({
+    home: f.root,
+    env: f.env,
+    platform: "darwin",
+    imageDock: f.dock,
+    readPrediction: () => ({ enabled: false }),
+  });
+  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "connected" } });
+  assert.equal(control.snapshot().features.image.dock.state, "connected");
+  assert.equal(control.snapshot().features.image.dock.tool_registration, "unconfirmed");
+  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "registered", thread: "a".repeat(32) } });
+  assert.equal(control.snapshot().features.image.dock.state, "connected");
+  assert.equal(control.snapshot().features.image.dock.tool_registration, "observed");
+
+  const checkResult = await controlImage("check", {
+    home: f.root,
+    env: f.env,
+    platform: "darwin",
+    dock: f.dock,
+    state: { snapshot: () => control.snapshot().features.image.runtime },
+    connection: async () => ({ state: "verified" }),
+    readSummary: () => ({ enabled: true, configured: true }),
+    inspectLauncher: () => ({ exists: true, owned: true, valid: true, status: "ready" }),
+    inspect: async () => ({ status: "running", pid: process.pid, host: "connected", tool_registration: "observed" }),
+  });
+  assert.equal(checkResult.dock.state, "connected");
+  assert.equal(checkResult.dock.tool_registration, "observed");
+
+  // CLI prints observed registration and paused-image warning when image_enabled is false.
+  let statusText = "";
+  await runImageCommand({
+    action: "dock-status",
+    home: f.root,
+    env: f.env,
+    output: { write(chunk) { statusText += chunk; } },
+    request: async ({ body }) => control.action(body),
+  });
+  assert.match(statusText, /"state": "connected"/);
+  assert.match(statusText, /Dock automatic host: connected; chat tool registration observed in a connected host\./);
+  assert.match(statusText, /Image requests are currently paused/);
+
+  // CLI prints last_operation.result JSON for dock-disable including external_value_preserved: true.
+  writeServicePreference("image_enabled", true, { home: f.root, env: f.env });
+  f.setSessionValue("/custom/preserved-after-enable");
+  let disableText = "";
+  await runImageCommand({
+    action: "dock-disable",
+    home: f.root,
+    env: f.env,
+    output: { write(chunk) { disableText += chunk; } },
+    request: async ({ body }) => control.action(body),
+  });
+  assert.match(disableText, /"external_value_preserved": true/);
+  assert.doesNotMatch(disableText, /Image requests are currently paused/);
 });

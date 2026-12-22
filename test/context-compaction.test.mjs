@@ -274,3 +274,44 @@ test("compaction active slot is released if AbortSignal.any throws synchronously
   );
   assert.equal(service.snapshot().active_recoveries, 0);
 });
+
+test("Responses compression absorbs encrypted reasoning attached to a completed selected turn without leaking ciphertext or dropping protected reasoning", () => {
+  const completedReasoning = { type: "reasoning", id: "rs_done", encrypted_content: "secret-completed-cipher", summary: [] };
+  const pendingReasoning = { type: "reasoning", id: "rs_pending", encrypted_content: "secret-pending-cipher", summary: [] };
+  const body = {
+    model: "gpt-6.2-sol",
+    input: [
+      { type: "message", role: "user", content: "Inspect repository" },
+      completedReasoning,
+      { type: "function_call", call_id: "c1", name: "read", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "verified content" },
+      pendingReasoning,
+      { type: "function_call", call_id: "c2", name: "read", arguments: "{}" },
+      { type: "message", role: "user", content: "Continue" },
+    ],
+  };
+  const plan = planContextCompaction(body, { protocol: "responses", ...limits });
+  assert.equal(plan.selected_items, 3);
+  assert.equal(plan.preserved_items, 4);
+  assert.doesNotMatch(plan.chunks.join(""), /secret-completed-cipher|secret-pending-cipher/);
+  assert.match(plan.chunks.join(""), /verified content/);
+  const output = plan.rewrite("read c1 verified").input;
+  assert.equal(output.includes(completedReasoning), false);
+  assert.equal(output.includes(pendingReasoning), true);
+  assert.equal(output[0], body.input[0]);
+  assert.equal(output[1].role, "assistant");
+  assert.strictEqual(output[2], pendingReasoning);
+  assert.strictEqual(output[3], body.input[5]);
+  assert.strictEqual(output[4], body.input[6]);
+
+  // Standalone encrypted reasoning with no selected assistant/tool turn remains protected.
+  const standalone = {
+    model: "gpt-6.2-sol",
+    input: [
+      { type: "message", role: "user", content: "start" },
+      { type: "reasoning", id: "rs_only", encrypted_content: "keep-standalone", summary: [] },
+      { type: "message", role: "user", content: "next" },
+    ],
+  };
+  assert.throws(() => planContextCompaction(standalone, { protocol: "responses", ...limits }), { code: "ccdx_compaction_protected_history" });
+});

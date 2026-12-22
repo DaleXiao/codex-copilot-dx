@@ -84,8 +84,14 @@ export async function readCompactionSummary(response, protocol, { signal, onActi
         const output = final.output?.flatMap(item => item.type === "message" ? item.content || [] : []).filter(part => part.type === "output_text").map(part => part.text).join("");
         if (typeof output === "string" && output) { reset();append(output); }
         const hasFinalOutput = Array.isArray(final.output) && final.output.length > 0;
+        const onlyEmptyMessageScaffold = hasFinalOutput
+          && final.output.every(item => item?.type === "message"
+            && (!Array.isArray(item.content)
+              || item.content.every(part => part?.type === "output_text" && typeof part.text === "string" && !part.text.trim())));
         if (hasFinalOutput) {
-          compactionItem = final.output.find(item => item?.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) || null;
+          const finalCompaction = final.output.find(item => item?.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) || null;
+          if (finalCompaction) compactionItem = finalCompaction;
+          else if (!onlyEmptyMessageScaffold || fragments.join("").trim()) compactionItem = null;
         } else if (fragments.join("").trim()) {
           compactionItem = null;
         }

@@ -179,17 +179,26 @@ function splitNameWords(name) {
   return words;
 }
 
+function hasCredentialQualifier(words, limit = words.length) {
+  for (let i = 0; i < limit; i++) {
+    const word = words[i];
+    if (CREDENTIAL_QUALIFIERS.has(word)) return true;
+    for (let j = 0; j < CREDENTIAL_SUBSTRINGS.length; j++) {
+      if (word.includes(CREDENTIAL_SUBSTRINGS[j])) return true;
+    }
+  }
+  return false;
+}
+
 function isCursorTokenWords(words) {
   if (words.length < 2 || words[words.length - 1] !== "token") return false;
   if (!CURSOR_TOKEN_QUALIFIERS.has(words[words.length - 2])) return false;
-  for (let i = 0; i < words.length - 1; i++) {
-    const word = words[i];
-    if (CREDENTIAL_QUALIFIERS.has(word)) return false;
-    for (let j = 0; j < CREDENTIAL_SUBSTRINGS.length; j++) {
-      if (word.includes(CREDENTIAL_SUBSTRINGS[j])) return false;
-    }
-  }
-  return true;
+  return !hasCredentialQualifier(words, words.length - 1);
+}
+
+function isCursorIdentChar(ch) {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || ch === "_" || ch === "-";
 }
 
 export function isCursorTokenField(name) {
@@ -202,28 +211,28 @@ function isCursorTokenAt(text, start) {
   let i = start - 1;
   while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
   if (i < 0) return false;
-  if (text[i] === ":" || text[i] === "=" || text[i] === "：") {
-    i--;
-    while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
-  }
+  if (text[i] !== ":" && text[i] !== "=" && text[i] !== "：") return false;
+  i--;
+  while (i >= 0 && (text[i] === " " || text[i] === "\t" || text[i] === '"' || text[i] === "'" || text[i] === "`")) i--;
   const end = i + 1;
   if (!endsWithTokenInsensitive(text, end)) return false;
   let begin = end - 5;
-  let spaces = 0;
-  while (begin > 0) {
-    const ch = text[begin - 1];
-    const code = ch.charCodeAt(0);
-    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || ch === "_" || ch === "-") {
-      begin--;
-    } else if (ch === " " && spaces < 2) {
-      spaces++;
-      begin--;
-    } else {
-      break;
-    }
-  }
+  while (begin > 0 && isCursorIdentChar(text[begin - 1])) begin--;
   if (end - begin < 9) return false;
-  return isCursorTokenWords(splitNameWords(text.slice(begin, end)));
+  if (!isCursorTokenWords(splitNameWords(text.slice(begin, end)))) return false;
+  let pos = begin;
+  for (let qualifiers = 0; qualifiers < 2 && pos > 0; qualifiers++) {
+    const sep = text[pos - 1];
+    if (sep !== " " && sep !== "\t" && sep !== "." && sep !== "/") break;
+    while (pos > 0 && (text[pos - 1] === " " || text[pos - 1] === "\t")) pos--;
+    if (pos > 0 && (text[pos - 1] === "." || text[pos - 1] === "/")) pos--;
+    while (pos > 0 && (text[pos - 1] === " " || text[pos - 1] === "\t")) pos--;
+    const qEnd = pos;
+    while (pos > 0 && isCursorIdentChar(text[pos - 1])) pos--;
+    if (pos === qEnd) break;
+    if (hasCredentialQualifier(splitNameWords(text.slice(pos, qEnd)))) return false;
+  }
+  return true;
 }
 
 export function isStrictClaudeCodeBillingHeader(text) {

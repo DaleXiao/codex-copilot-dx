@@ -287,6 +287,71 @@ test("cursor-named fields in Responses shell-action env maps redact credentials 
   assert.equal(restored.input[1].action.env.continuation_token, synthApiKey);
 });
 
+test("natural prose mentioning next/previous token never exempts NER common_secret spans while structured cursor fields stay intact", async () => {
+  const proseCases = [
+    "To authenticate, use the next token: opaque_private_value",
+    "Please send next token: opaque_private_value",
+    "Use the previous token = opaque_private_value",
+    "Share the page token: opaque_private_value",
+    "Pass nextPageToken opaque_private_value without a delimiter",
+  ];
+  for (const text of proseCases) {
+    const start = text.indexOf("opaque_private_value");
+    const end = start + "opaque_private_value".length;
+    const spans = collectPrivacyTextSpans(text, [
+      { start, end, label: "common_secret", score: 0.99 },
+    ]);
+    assert.equal(spans.length, 1, `expected secret span to remain masked in prose: ${text}`);
+    assert.equal(text.slice(spans[0].start, spans[0].end), "opaque_private_value");
+  }
+
+  // Adjacent separated credential qualifiers before a cursor-shaped label MUST retain redaction spans.
+  const qualifiedCredentialCases = [
+    "auth page_token: opaque_private_value",
+    "secret next_page_token = opaque_private_value",
+    "session.resume_token: opaque_private_value",
+    "oauth/continuation_token = opaque_private_value",
+    "api_key cursor_token: opaque_private_value",
+    "api user next_page_token: opaque_private_value",
+    '"auth next_page_token": "opaque_private_value"',
+  ];
+  for (const text of qualifiedCredentialCases) {
+    const start = text.indexOf("opaque_private_value");
+    const end = start + "opaque_private_value".length;
+    const spans = collectPrivacyTextSpans(text, [
+      { start, end, label: "common_secret", score: 0.99 },
+    ]);
+    assert.equal(spans.length, 1, `expected credential-qualified cursor label to remain masked: ${text}`);
+    assert.equal(text.slice(spans[0].start, spans[0].end), "opaque_private_value");
+  }
+
+  // Structured cursor fields (JSON, query, header/key-value) remain exempt from NER false positives.
+  const structuredCases = [
+    '{"nextPageToken": "Cg0I1234567890abcdef=="}',
+    "next_page_token: Cg0I1234567890abcdef==",
+    "response.next_page_token: Cg0I1234567890abcdef==",
+    "https://api.example.com/auth/items?next_page_token=Cg0I1234567890abcdef==",
+    "continuation_token=Cg0I1234567890abcdef==",
+    "next-token: Cg0I1234567890abcdef==",
+  ];
+  for (const text of structuredCases) {
+    const start = text.indexOf("Cg0I1234567890abcdef==");
+    const end = start + "Cg0I1234567890abcdef==".length;
+    const spans = collectPrivacyTextSpans(text, [
+      { start, end, label: "common_secret", score: 0.99 },
+    ]);
+    assert.deepEqual(spans, [], `expected structured cursor token to stay unmasked: ${text}`);
+  }
+
+  // A preceding sibling JSON credential field stays masked while the adjacent nextPageToken stays unmasked.
+  const siblingJson = '{"access_token": "real_access_value_99", "nextPageToken": "Cg0I1234567890abcdef=="}';
+  const sibStart = siblingJson.indexOf("Cg0I1234567890abcdef==");
+  const sibSpans = collectPrivacyTextSpans(siblingJson, [
+    { start: sibStart, end: sibStart + "Cg0I1234567890abcdef==".length, label: "common_secret", score: 0.99 },
+  ]);
+  assert.deepEqual(sibSpans.map((s) => siblingJson.slice(s.start, s.end)), ["real_access_value_99"]);
+});
+
 test("strict Claude Code billing header system block is skipped while spoofed or malformed ones are scanned", async () => {
   const validHeader = "x-anthropic-billing-header: cc_version=2.1.112.9ad; cc_entrypoint=cli; cch=a1b2c; cc_prompt_index=42; cc_turn_index=3; cc_turn_origin=human; cc_gateway=1;";
   assert.equal(isStrictClaudeCodeBillingHeader(validHeader), true);

@@ -19,6 +19,8 @@ const DEFAULTS = { enabled: false, minutes: DEFAULT_MINUTES, minimum_minutes: DE
 const ID = /^[a-zA-Z0-9-]{1,120}$/;
 const ROLLOUT = /^rollout-[^/\\]+\.jsonl$/;
 const CLAUDE_SESSION = /^local_[0-9a-f-]{36}\.json$/i;
+const CLAUDE_CLI_SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const CLAUDE_CALL_ID = /^[a-zA-Z0-9_-]{1,160}$/;
 const MB = 1024 * 1024;
 const ICONS = "https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png/light/";
 const APPS = {
@@ -91,19 +93,88 @@ async function completions(file, since) {
   } finally { await handle.close(); }
 }
 
-async function claudeCompletion(file, since, previousCount) {
+function claudeTaskFromTranscript(rows, session) {
+  let prompt, answer;
+  const active = new Set(), queued = new Set();
+  for (const line of rows) {
+    const row = record(line);
+    if (!row || row.sessionId !== session.cliSessionId || row.isSidechain) continue;
+    const content = row.message?.content;
+    const notice = row.type === "queue-operation" ? row.content : row.turnOrigin === "task_notification" ? content : null;
+    if (typeof notice === "string" && notice.trimStart().startsWith("<task-notification>")) {
+      const task = /<task-id>([a-zA-Z0-9_-]{1,160})<\/task-id>/.exec(notice)?.[1];
+      const call = /<tool-use-id>([a-zA-Z0-9_-]{1,160})<\/tool-use-id>/.exec(notice)?.[1];
+      if (call && /<status>(?:completed|failed|stopped)<\/status>/.test(notice)) active.delete(call);
+      if (task && row.operation === "enqueue") queued.add(task);
+      if (task && (row.operation === "remove" || row.type === "user")) queued.delete(task);
+      if (row.type === "user") answer = undefined;
+    } else if (row.type === "user") {
+      answer = undefined;
+      if (row.turnOrigin === "human" && !row.isMeta && ID.test(row.uuid || "")) {
+        prompt = { id: row.uuid, start: Date.parse(row.timestamp) };
+      } else if (row.toolUseResult?.isAsync === true && Array.isArray(content)) {
+        for (const part of content) if (part?.type === "tool_result" && CLAUDE_CALL_ID.test(part.tool_use_id || "")) active.add(part.tool_use_id);
+      }
+    } else if (row.type === "assistant") {
+      answer = row.uuid === session.lastAssistantUuid && row.message?.stop_reason === "end_turn"
+        && Array.isArray(content) && content.some(part => part?.type === "text" && typeof part.text === "string" && part.text.trim())
+        ? Date.parse(row.timestamp) : undefined;
+    } else if (row.type === "system" && row.subtype === "stop_hook_summary" && row.preventedContinuation) {
+      answer = undefined;
+    }
+  }
+  return prompt && Number.isFinite(prompt.start) && answer > prompt.start
+    && answer >= session.latestUserFrameAt && answer <= session.lastTurnEdgeAt
+    && !active.size && !queued.size ? prompt : null;
+}
+
+async function claudeTranscript(projects, session, previousStamp) {
+  if (!CLAUDE_CLI_SESSION.test(session.cliSessionId || "") || !ID.test(session.lastAssistantUuid || "")) return {};
+  const root = await files.realpath(projects).catch(() => null);
+  if (!root) return {};
+  for (const cwd of new Set([session.cwd, session.originCwd])) {
+    if (typeof cwd !== "string" || !path.isAbsolute(cwd)) continue;
+    const folder = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+    const file = path.join(root, folder, session.cliSessionId + ".jsonl");
+    if (await files.realpath(file).catch(() => null) !== file) continue;
+    const handle = await files.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || !stat.size) continue;
+      const stamp = [file, stat.ino, stat.size, stat.mtimeMs].join(":");
+      if (stamp === previousStamp) return { stamp };
+      const tail = Buffer.alloc(Math.min(stat.size, 8 * MB));
+      const offset = stat.size - tail.length;
+      const { bytesRead } = await handle.read(tail, 0, tail.length, offset);
+      const after = await handle.stat();
+      if (bytesRead !== tail.length || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) return {};
+      const rows = tail.toString("utf8").split("\n");
+      if (offset) rows.shift();
+      if (rows.pop() !== "") return {};
+      return { stamp, task: claudeTaskFromTranscript(rows, session) };
+    } finally { await handle.close(); }
+  }
+  return {};
+}
+
+async function claudeCompletion(file, since, previous, projects, sameSessionSnapshot) {
   const session = record(await readBoundedFile(file, { encoding: "utf8", maxBytes: MB }));
   if (!session || path.basename(file) !== session.sessionId + ".json") return null;
   const count = session.completedTurns ?? 0;
   if (!Number.isSafeInteger(count) || count < 0) return null;
   const start = session.latestUserFrameAt, time = session.lastTurnEdgeAt;
   // Claude Desktop's Code mode increments completedTurns only on a successful SDK result.
-  const advanced = previousCount === undefined ? count === 1 && session.createdAt >= since : count > previousCount;
+  const advanced = previous?.count === undefined ? count === 1 && session.createdAt >= since
+    : count > previous.count || count === previous.count && previous.pending;
   if (!advanced || session.spawnedFrom || session.lastTurnCutShort || session.lastTurnStopped || session.interruptedAwaitingPerson
     || !Number.isSafeInteger(start) || !Number.isSafeInteger(time) || time < since || time <= start
     || Number.isSafeInteger(session.errorAt) && session.errorAt >= start) return { count };
-  const id = createHash("sha256").update("claude_app/" + session.sessionId + "/" + count).digest("hex");
-  return { count, event: { id, time, duration: time - start, application: "claude_app", sessionName: session.title } };
+  // The SDK may finish a turn while an Agent result is queued. Use the root
+  // transcript to prove the task has reached a final reply with no pending work.
+  const transcript = await claudeTranscript(projects, session, sameSessionSnapshot ? previous?.transcriptStamp : undefined);
+  if (!transcript.task) return { count, pending: true, transcriptStamp: transcript.stamp };
+  const id = createHash("sha256").update("claude_app/" + session.sessionId + "/human/" + transcript.task.id).digest("hex");
+  return { count, event: { id, time, duration: time - transcript.task.start, application: "claude_app", sessionName: session.title } };
 }
 
 async function readCodexSessionName(directory, id) {
@@ -176,6 +247,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   const file = path.join(folder, "bark.json"), ledger = path.join(folder, "bark-delivered.json");
   const codex = codexPaths({ env, home }).directory;
   const claude = claudeClientPaths({ env, home, platform });
+  const claudeProjects = path.join(path.dirname(claude.code), "projects");
   const sources = [
     { directory: path.join(codex, "sessions"), pattern: ROLLOUT, application: "codex" },
     ...[...new Set([claude.threep, claude.normal])].map(file => ({
@@ -348,12 +420,16 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
           if (source.application === "codex" && stat.mtimeMs < since - 1000) continue;
           const stamp = [stat.ino, stat.size, stat.mtimeMs].join(":");
           const previous = scanned.get(file);
-          if (previous?.stamp === stamp) continue;
+          const unchanged = previous?.stamp === stamp;
+          if (unchanged && !previous?.pending) continue;
           if (!(await files.realpath(file)).startsWith(root + path.sep)) continue;
-          const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous?.count) : null;
+          const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous, claudeProjects, unchanged) : null;
           const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
           for (const event of events) await deliver(event, snapshot);
-          if (snapshot === settings) remember(file, { stamp, count: claude ? claude.count : previous?.count });
+          if (snapshot === settings) {
+            const { event, ...state } = claude ?? previous ?? {};
+            remember(file, { ...state, stamp });
+          }
         } catch { /* The client may be writing or rotating its session file. */ }
       }
       return true;

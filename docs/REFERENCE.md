@@ -383,6 +383,8 @@ New Bark URLs require HTTPS. Existing HTTP addresses remain usable with a settin
 
 CCDX checks local Codex turns, Claude Desktop sessions in Code mode, and Antigravity sessions with a complete local transcript and a fully idle main conversation. Each source must provide matching start and completion evidence. Intermediate API responses, cancelled turns and background subagents are skipped. The notification carries the configured text and a client icon. Prompt and response content stay local, and the push URL stays in the OS credential store. Cloud-only sessions and ordinary Claude Chat and Cowork sessions lack these local completion records.
 
+For Claude Desktop Code, CCDX sends at most one notification per human request after the main session gives a final reply and its recorded background work and queued task notifications are settled. CCDX requires a matching local transcript to confirm that boundary.
+
 The Antigravity App can ask CCDX to check for a completed turn immediately with its [official Stop hook](https://antigravity.google/docs/hooks#stop). Merge the following entry into `~/.gemini/config/hooks.json`. Use the absolute path to the `ccdx` launcher if the App does not have it on PATH. If CCDX uses a custom `XDG_CONFIG_HOME`, set the same value in the hook command.
 
 ```json

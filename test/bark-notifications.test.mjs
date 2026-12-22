@@ -9,6 +9,18 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBarkNotifications, parseBarkUrl } from "../src/bark-notifications.mjs";
 
+async function claudeJournal(home) {
+  const cwd = path.join(home, "workspace"), cliSessionId = "99999999-9999-9999-9999-999999999999";
+  const directory = path.join(home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
+  await fs.mkdir(directory, { recursive: true });
+  const file = path.join(directory, cliSessionId + ".jsonl");
+  const write = (...rows) => fs.writeFile(file, rows.map(row => line({ sessionId: cliSessionId, ...row })).join(""));
+  const human = (time, uuid = "human-1") => ({ type: "user", turnOrigin: "human", uuid, timestamp: new Date(time).toISOString() });
+  const answer = (time, uuid = "assistant-1") => ({ type: "assistant", uuid, timestamp: new Date(time).toISOString(),
+    message: { stop_reason: "end_turn", content: [{ type: "text", text: "private reply" }] } });
+  return { metadata: { cwd, cliSessionId, lastAssistantUuid: "assistant-1" }, write, human, answer };
+}
+
 const key = "fixture-bark-device-key";
 const url = "https://bark.example/" + key;
 const title = "Long task done", body = "A local Codex task finished.";
@@ -47,8 +59,9 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
   const old = clock - 3600000;
   const sessionId = "local_11111111-1111-1111-1111-111111111111";
   const claudeFile = path.join(claude, sessionId + ".json");
+  const journal = await claudeJournal(home);
   const claudeTurn = (completedTurns, options = {}) => fs.writeFile(claudeFile, JSON.stringify({
-    sessionId, createdAt: old, completedTurns, latestUserFrameAt: clock - 120000,
+    ...journal.metadata, sessionId, createdAt: old, completedTurns, latestUserFrameAt: clock - 120000,
     lastTurnEdgeAt: clock, title: "  Claude\n Code review  ", ...options,
   }));
   await claudeTurn(3, { lastTurnEdgeAt: old, latestUserFrameAt: old - 120000 });
@@ -94,6 +107,7 @@ test("the same Bark settings use Claude or Antigravity text and icon only after 
     + line({ type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", step_index: 2, created_at: finish, content: "private reply" }));
   // Only the transcript changed after the earlier database update.
   clock += 1000;
+  await journal.write(journal.human(clock - 120000), journal.answer(clock));
   await claudeTurn(5);
   for (let attempt = 0; pushes.length < 2 && attempt < 60; attempt++) await delay(30);
   await delay(200);
@@ -401,7 +415,9 @@ test("existing HTTP destinations still work and the newest Claude session surviv
   });
   t.after(async () => { bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
   const sessionId = "local_00000000-0000-0000-0000-000000000001";
-  await fs.writeFile(path.join(claude, sessionId + ".json"), JSON.stringify({ sessionId, createdAt: started,
+  const journal = await claudeJournal(home);
+  await journal.write(journal.human(started), journal.answer(started + 1000));
+  await fs.writeFile(path.join(claude, sessionId + ".json"), JSON.stringify({ ...journal.metadata, sessionId, createdAt: started,
     completedTurns: 1, latestUserFrameAt: started, lastTurnEdgeAt: started + 1000 }));
   for (let attempt = 0; !pushes.length && attempt < 60; attempt++) await delay(80);
   assert.equal(bark.snapshot().insecure, true);
@@ -419,6 +435,7 @@ test("transiently unreadable Claude session JSON preserves previous turn count f
   const started = Date.now(), pushes = [];
   const sessionId = "local_00000000-0000-0000-0000-000000000002";
   const file = path.join(claude, sessionId + ".json");
+  const journal = await claudeJournal(home);
   // Initial baseline: 1 completed turn before Bark starts watching.
   await fs.writeFile(file, JSON.stringify({ sessionId, createdAt: started - 5000, completedTurns: 1, latestUserFrameAt: started - 4000, lastTurnEdgeAt: started - 3000 }));
   const bark = createBarkNotifications({ env, home, platform: "darwin", now: () => started, scanIntervalMs: 80,
@@ -435,8 +452,66 @@ test("transiently unreadable Claude session JSON preserves previous turn count f
   assert.equal(pushes.length, 0);
 
   // Next scan sees the completed turn (completedTurns: 2). Because previous.count (1) was preserved, it MUST notify.
-  await fs.writeFile(file, JSON.stringify({ sessionId, createdAt: started - 5000, completedTurns: 2, latestUserFrameAt: started + 100, lastTurnEdgeAt: started + 1000 }));
+  await journal.write(journal.human(started + 100), journal.answer(started + 1000));
+  await fs.writeFile(file, JSON.stringify({ ...journal.metadata, sessionId, createdAt: started - 5000,
+    completedTurns: 2, latestUserFrameAt: started + 100, lastTurnEdgeAt: started + 1000 }));
   for (let attempt = 0; !pushes.length && attempt < 40; attempt++) await delay(60);
   assert.equal(pushes.length, 1);
   assert.match(pushes[0].icon, /claude/i);
+});
+
+test("Claude Bark waits for the main task across async agent stops and publishes once per human input", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-claude-task-"));
+  const env = { XDG_CONFIG_HOME: path.join(home, "settings") }, folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const claude = path.join(home, "Library", "Application Support", "Claude-3p", "claude-code-sessions");
+  await fs.mkdir(claude, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "a".repeat(32) }));
+  const start = Date.now(), pushes = [], journal = await claudeJournal(home);
+  const sessionId = "local_00000000-0000-0000-0000-000000000003";
+  const writeSession = (completedTurns, edge, lastAssistantUuid) => fs.writeFile(path.join(claude, sessionId + ".json"), JSON.stringify({
+    ...journal.metadata, sessionId, createdAt: start, completedTurns, latestUserFrameAt: start,
+    lastTurnEdgeAt: start + edge, lastAssistantUuid,
+  }));
+  const bark = createBarkNotifications({ env, home, platform: "darwin", now: () => start, scanIntervalMs: 30,
+    secretStore: { async get() { return url; } }, async fetchImpl(_address, init) { pushes.push(JSON.parse(init.body));return Response.json({ code: 200 }); },
+  });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  const human = journal.human(start);
+  const asyncResult = { type: "user", toolUseResult: { isAsync: true, status: "async_launched" },
+    message: { content: [{ type: "tool_result", tool_use_id: "toolu_agent1" }] } };
+  const interim = journal.answer(start + 100, "assistant-interim");
+  const notice = "<task-notification><task-id>agent1</task-id><tool-use-id>toolu_agent1</tool-use-id><status>completed</status></task-notification>";
+  const enqueue = { type: "queue-operation", operation: "enqueue", content: notice };
+  const resumed = { type: "user", turnOrigin: "task_notification", message: { content: notice } };
+  const final = journal.answer(start + 200, "assistant-final");
+  const consumedResult = { ...asyncResult, message: { content: [{ type: "tool_result", tool_use_id: "toolu_agent0" }] } };
+  const consumedNotice = notice.replaceAll("agent1", "agent0");
+  const prefix = [human, consumedResult, { ...enqueue, content: consumedNotice },
+    { ...enqueue, operation: "remove", content: consumedNotice }, asyncResult];
+  await journal.write(...prefix, interim);
+  await writeSession(1, 100, interim.uuid);
+  await delay(180);
+  assert.equal(pushes.length, 0, "An end_turn can occur while an async Agent is still working");
+  await journal.write(...prefix, enqueue, interim);
+  await delay(180);
+  assert.equal(pushes.length, 0, "A recorded agent completion still waiting in the queue is not the final reply");
+  await journal.write(...prefix, enqueue, interim, resumed);
+  await delay(180);
+  assert.equal(pushes.length, 0, "A child result can queue and resume the parent without a new human input");
+  await writeSession(2, 200, final.uuid);
+  await delay(180);
+  assert.equal(pushes.length, 0, "The metadata can be written before the final transcript entry");
+  await journal.write(...prefix, enqueue, interim, resumed, final);
+  for (let attempt = 0; pushes.length < 1 && attempt < 30; attempt++) await delay(30);
+  assert.equal(pushes.length, 1, "A transcript-only update completes the pending task");
+  const sameTask = journal.answer(start + 300, "assistant-same-task");
+  await journal.write(...prefix, enqueue, interim, resumed, final, sameTask);
+  await writeSession(3, 300, sameTask.uuid);
+  await delay(180);
+  assert.equal(pushes.length, 1, "A new SDK result for the same human task is deduplicated");
+  const next = journal.answer(start + 500, "assistant-next");
+  await journal.write(human, final, journal.human(start + 400, "human-2"), next);
+  await writeSession(4, 500, next.uuid);
+  for (let attempt = 0; pushes.length < 2 && attempt < 30; attempt++) await delay(30);
+  assert.equal(pushes.length, 2, "A new human task can notify in the same session");
 });

@@ -1,6 +1,6 @@
-# CCDX 1.7.10
+# CCDX 1.7.11
 
-- Support stop sequences in Claude App with Copilot Responses models such as MAI Code 2.1, preserving confirmed reasoning state and reported usage in streaming replies.
-- Use the coal loader’s fine-line style for the Siege tank animation, with a telescoping barrel and consistent shadows.
+- Send Claude Desktop Code Bark notifications after the main task finishes, with one notification per user request.
+- Fix dark patches on the Siege tank in monochrome themes.
 
-Unverified: Live Claude App replay against GitHub Copilot MAI.
+Unverified: End-to-end Bark delivery from a live Claude Desktop task.

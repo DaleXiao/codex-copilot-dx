@@ -28,7 +28,18 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
     const base = `http://127.0.0.1:${server.address().port}`, client = { runtimeStatus: () => ({}), images: async (_op,body) => { dispatches++;selectedRequest=body.model;return Response.json({ error: { message: "synthetic quota" } }, { status: 429 }); } };
     const runtime = createProviderRuntime({ home: root, env, platform: "linux", corePort: server.address().port, githubClient: client, githubRegistry: registry,
       refreshGithubCatalog: async()=>registry.models, inspectDesktop: async()=>false, secretStore: { get: async()=>null,close(){} },restoreClaude:()=>({preserved:0}) });
-    const controls = createServiceControl({ home:root,env,providerRuntime:runtime });
+    const dockCalls = [];
+    let dockState = { supported: true, saved: false, state: "disabled", tool_registration: "unconfirmed" };
+    const imageDock = {
+      snapshot: () => ({ ...dockState }),
+      async action(op) {
+        dockCalls.push(op);
+        if (op === "enable" || op === "repair") dockState = { supported: true, saved: true, state: "pending_reopen", tool_registration: "unconfirmed" };
+        else if (op === "disable") dockState = { supported: true, saved: false, state: "disabled", tool_registration: "unconfirmed" };
+        return { ...dockState };
+      },
+    };
+    const controls = createServiceControl({ home:root,env,providerRuntime:runtime,imageDock });
     handler=createAdapterHandler({ codexClient:client,providerRuntime:runtime,dashboardOptions:{home:root,env,serviceControl:controls,authStatusFn:()=>({profiles:{codex:{configured:true,valid:true}}}),updateStatusFn:async()=>({status:"unavailable"})} });
     const context=await browser.newContext({viewport:{width:language==="zh"?360:1280,height:1000}});
     await context.addInitScript(language=>{localStorage.setItem("ccdx.dashboard.language",language);localStorage.setItem("ccdx.dashboard.autoRefresh","off");},language);
@@ -69,7 +80,29 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       await page.locator('[data-route="codex"]').click();await page.locator("#refresh").click();await page.locator("#image-model-note").waitFor({state:"visible"});
       response=await loopbackFetch(base+"/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});assert.equal(response.status,503);assert.equal(dispatches,1);
       assert.equal(readAccessSettings({home:root,env}).clients.codex.image_model,"render-one");
-      assert.deepEqual(errors,[]);report.push({engine,language,defaultOn:true,multipleSingleChoice:true,sourceCatalog:true,codexModelConfig:true,selectionPersisted:true,conversationUnchanged:true,staleModelFailsClosed:true,failedSaveRestored:true,cloudCalls:0});
+      await open("#image-dock-controls");
+      await page.locator("#image-dock-controls").waitFor({state:"visible"});
+      assert.equal(await page.locator("#image-dock-enabled").isChecked(),false);
+      assert.equal(await page.locator("#image-dock-repair").isDisabled(),true);
+      await page.locator("#image-dock-enabled").click();
+      await page.locator("#action-confirm[open]").waitFor({state:"visible"});
+      await page.locator("#action-confirm-cancel").click();
+      await page.waitForFunction(()=>!document.getElementById("action-confirm").open && !document.getElementById("image-dock-enabled").checked);
+      assert.equal(dockCalls.length,0);
+      reply=post(r=>r.url().includes("/_ccdx/ui/settings"));
+      await page.locator("#image-dock-enabled").click();
+      await page.locator("#action-confirm[open]").waitFor({state:"visible"});
+      await page.locator("#action-confirm-apply").click();
+      assert.equal((await reply).status(),200);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && document.getElementById("image-dock-enabled").checked && !document.getElementById("image-dock-repair").disabled);
+      reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-check").click();assert.equal((await reply).status(),200);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-check").hasAttribute("aria-busy") && !document.getElementById("image-dock-repair").disabled);
+      reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-repair").click();assert.equal((await reply).status(),200);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-repair").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").disabled);
+      reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-enabled").click();assert.equal((await reply).status(),200);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").checked && document.getElementById("image-dock-repair").disabled);
+      assert.deepEqual(dockCalls,["enable","status","repair","disable"]);
+      assert.deepEqual(errors,[]);report.push({engine,language,defaultOn:true,multipleSingleChoice:true,sourceCatalog:true,codexModelConfig:true,selectionPersisted:true,conversationUnchanged:true,staleModelFailsClosed:true,failedSaveRestored:true,dockControls:true,cloudCalls:0});
     } finally { await context.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));handler.cleanup();await runtime.close();fs.rmSync(root,{recursive:true,force:true}); }
   } } finally { await browser.close(); }
 }

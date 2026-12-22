@@ -16,14 +16,15 @@ export async function checkImageConnection({ host = "127.0.0.1", port = 2026, fe
   } catch { return { state: "unreachable", scope: "node_loopback", app_path: "unconfirmed" }; }
 }
 
-export async function controlImage(operation, { connection = checkImageConnection, readSummary = imageSetupSummary, inspectLauncher = inspectImageHostLauncher, ...options } = {}) {
+export async function controlImage(operation, { connection = checkImageConnection, readSummary = imageSetupSummary, inspectLauncher = inspectImageHostLauncher, dock, ...options } = {}) {
   if (!["check", "repair", "open", "focus", "restart"].includes(operation)) throw new Error("Unknown image control");
   if (operation === "check") {
     const checked = await controlCodexLaunch("check", { ...options, readSummary, intent: "image" });
     const summary = readSummary({ ...options, models: options.models || [] });
     const launcher = inspectLauncher(options);
+    const dockStatus = dock ? await dock.action("status").catch(() => dock.snapshot()) : undefined;
     return { status: "checked", connection: await connection({ host: options.host, port: options.port }),
-      launcher_present: launcher.exists, launcher, runtime: options.state?.snapshot(), app: checked.app, ...summary };
+      launcher_present: launcher.exists, launcher, ...(dockStatus ? { dock: dockStatus } : {}), runtime: options.state?.snapshot(), app: checked.app, ...summary };
   }
   return controlCodexLaunch(operation, { ...options, readSummary, intent: "image" });
 }

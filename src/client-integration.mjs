@@ -7,11 +7,12 @@ import { createPredictionState } from "./native-prediction-state.mjs";
 import { supervisePrediction } from "./native-prediction-recovery.mjs";
 import { operationErrorDetails } from "./operation-error.mjs";
 import { runPredictionOperation } from "./prediction-operations.mjs";
+import { createImageDockControl } from "./codex-image-dock.mjs";
 
 // The CLI composes the services; this module owns optional client integration
 // lifecycle. It never forwards model requests or depends on dashboard rendering.
-export function createClientIntegration({ port, host, info = () => {}, warning = () => {}, configLog,
-  inspectImageLauncher, prepareImageLauncher,
+export function createClientIntegration({ port, host, home, env, platform, info = () => {}, warning = () => {}, configLog,
+  inspectImageLauncher, prepareImageLauncher, imageDock,
   startPrediction = async options => {
     const preparation = options.environment ? { configured: true, environment: options.environment }
       : await runPredictionOperation("startup", { autoSetup: options.autoSetup, env: process.env, platform: process.platform });
@@ -19,8 +20,11 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     return (await import("./native-prediction.mjs")).startNativePrediction({ ...options, autoSetup: false, environment: preparation.environment });
   } } = {}) {
   const prediction = createPredictionState();
+  const dockOptions = { host, port, ...(home ? { home } : {}), ...(env ? { env } : {}), ...(platform ? { platform } : {}) };
+  let dock = imageDock || null;
+  const getImageDock = () => (dock ||= createImageDockControl(dockOptions));
   let native = null;
-  let operation = null, operationName = null, closed = false, launcherRefresh = null;
+  let operation = null, operationName = null, closed = false, launcherRefresh = null, dockRefresh = null;
   let pendingRoutePid = null, codexSetup = null;
   async function startPredictionBridge(expectedPort, environment, autoSetup = false) {
     const started = await startPrediction({ state: prediction, warning: info,
@@ -75,6 +79,27 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
     })().finally(() => { launcherRefresh = null; });
     return launcherRefresh;
   }
+  function refreshDock() {
+    if (closed) return Promise.resolve(null);
+    if (dockRefresh) return dockRefresh;
+    dockRefresh = (async () => {
+      try {
+        const control = getImageDock();
+        const saved = control.snapshot();
+        if (!saved.saved) return null;
+        const checked = await control.action("status");
+        if (checked.state === "needs_repair") return await control.action("repair");
+        if (checked.state === "conflict" || checked.state === "unreadable") {
+          warning(`Dock image setup needs review (${checked.state}); existing settings were preserved`);
+        }
+        return checked;
+      } catch (error) {
+        warning(`Dock image setup needs review: ${error.message}`);
+        return null;
+      }
+    })().finally(() => { dockRefresh = null; });
+    return dockRefresh;
+  }
   function retireImages() {
     try {
       const retired = retireLegacyImages({ adapterPort: port, adapterHost: host });
@@ -88,6 +113,8 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
       catch (error) { warning(error.message);return null; }
     },
     refreshImageHostLauncher,
+    refreshDock,
+    imageDock: getImageDock,
     retireImages,
     async configure({ initialModels } = {}) {
       try {
@@ -99,12 +126,14 @@ export function createClientIntegration({ port, host, info = () => {}, warning =
         codexSetup = { setup: result.coreSetup, checked_at: new Date().toISOString() };
       } catch (error) { codexSetup = { setup: "configuration_unavailable", checked_at: new Date().toISOString() };throw error; }
       retireImages();
+      await refreshDock();
       return { imageEnabled: servicePreferences().image_enabled, imageMcpSkipped: false, compressionSetup: runInBackground(ensureCodexThreadCompression) };
     },
     start({ autoSetup = true } = {}) { return serialize("start", async () => {
       try {
         native ||= await startPredictionBridge(undefined, undefined, autoSetup);
       } catch (error) { prediction.unavailable(error); warning(`${error.message}. Core startup will continue.`); }
+      if (!closed) await refreshDock();
       return native;
     }); },
     fix() { return serialize("fix", async () => {

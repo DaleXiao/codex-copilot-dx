@@ -154,6 +154,12 @@
           <p id="image-host-note" class="hint" role="status"></p>
           <p id="image-action-note" class="hint" role="status" hidden></p>
           <p id="image-model-note" class="hint" role="status" hidden></p>
+          <div id="image-dock-controls" hidden>
+            <div class="setting-row"><label for="image-dock-enabled" data-i18n="image_dock_enable">Automatic host for Dock launches</label><input id="image-dock-enabled" type="checkbox" role="switch" disabled></div>
+            <p class="hint" data-i18n="image_dock_scope">Applies to this graphical login session (Dock, Spotlight, Login Items and App auto-update relaunches), including other processes reading CODEX_CLI_PATH. Fully quit and reopen Codex, then use a new chat.</p>
+            <p id="image-dock-status" class="hint" role="status"></p>
+            <div class="section-actions"><button id="image-dock-check" type="button" data-i18n="image_dock_check">Check Dock setup</button><button id="image-dock-repair" type="button" data-i18n="image_dock_repair">Repair Dock setup</button></div>
+          </div>
           <div class="image-metrics hint"><strong id="image">—</strong><span id="image-detail">—</span></div>
         </details>
         <details class="panel dashboard-section" id="runtime-resources">

@@ -1,6 +1,7 @@
 import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.mjs";
 import { httpError, MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedResponseText } from "./http-transport.mjs";
 import { transportErrorDetails } from "./operation-error.mjs";
+import { ADMISSION_STREAM_LIMIT_CODES } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseFeedback } from "./source-response.mjs";
 import { upstreamRetryAfter } from "./upstream-headers.mjs";
 
@@ -24,21 +25,9 @@ const SAFE_RATE_LIMIT_HEADERS = new Set([
   "traceparent",
 ]);
 const SAFE_RATE_LIMIT_PREFIXES = ["x-ratelimit-", "x-ms-ratelimit-"];
-const ADMISSION_STREAM_LIMIT_CODES = new Set([
-  "rate_limit_error",
-  "rate_limit_exceeded",
-  "ramp_limit_exceeded",
-  "concurrency_limit",
-  "concurrency_limit_exceeded",
-  "too_many_concurrent_requests",
-  "insufficient_quota",
-  "credit_balance_exhausted",
-  "quota_exceeded",
-  "model_quota_exceeded",
-  "enforced_spend_limit_reached",
-]);
 
 const isObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
+const nonEmptyString = value => typeof value === "string" && value.trim() ? value : undefined;
 
 export const abortError = signal => signal?.reason instanceof Error
   ? signal.reason
@@ -63,41 +52,47 @@ export function safeErrorCode(value) {
   return redactDiagnosticText(trimmed) === trimmed ? trimmed : undefined;
 }
 
+function extractBareStringError(primary, fallback = null) {
+  const bareError = nonEmptyString(fallback?.error) ?? nonEmptyString(primary?.error);
+  const bareCode = safeErrorCode(bareError);
+  const description = nonEmptyString(primary?.error_description)
+    || nonEmptyString(primary?.message)
+    || nonEmptyString(fallback?.error_description)
+    || nonEmptyString(fallback?.message)
+    || bareError;
+  const explicitPayloadCode = nonEmptyString(primary?.code) || nonEmptyString(fallback?.code);
+  const primaryType = nonEmptyString(primary?.error_type)
+    || (nonEmptyString(primary?.type) && primary.type !== "error" && primary.type !== "response.failed" ? primary.type : undefined);
+  const fallbackType = nonEmptyString(fallback?.error_type)
+    || (nonEmptyString(fallback?.type) && fallback.type !== "error" && fallback.type !== "response.failed" ? fallback.type : undefined);
+  const explicitPayloadType = primaryType || fallbackType;
+  const explicitUpstreamCode = nonEmptyString(primary?.upstream_code) || nonEmptyString(fallback?.upstream_code);
+  const code = explicitPayloadCode || bareCode;
+  const type = explicitPayloadType || (bareCode && bareCode !== code ? bareCode : undefined);
+  const upstreamCode = explicitUpstreamCode || (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined);
+  const param = typeof primary?.param === "string" ? primary.param : typeof fallback?.param === "string" ? fallback.param : undefined;
+  const limit = Number.isSafeInteger(primary?.limit) ? primary.limit : Number.isSafeInteger(fallback?.limit) ? fallback.limit : undefined;
+  const details = isObject(primary?.details) ? primary.details : isObject(fallback?.details) ? fallback.details : undefined;
+  return {
+    ...(code ? { code } : {}),
+    ...(type ? { type } : {}),
+    ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
+    ...(param !== undefined ? { param } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(details ? { details } : {}),
+    message: description,
+  };
+}
+
 export function extractUpstreamError(payload) {
   if (!isObject(payload)) return null;
   if (isObject(payload.response?.error)) return payload.response.error;
   if (typeof payload.response?.error === "string" && payload.response.error.trim()) {
-    return extractUpstreamError(payload.response);
+    return extractBareStringError(payload, payload.response);
   }
   if (isObject(payload.error)) return payload.error;
   if (typeof payload.error === "string" && payload.error.trim()) {
-    const bareCode = safeErrorCode(payload.error);
-    const description = typeof payload.error_description === "string" && payload.error_description.trim()
-      ? payload.error_description
-      : typeof payload.message === "string" && payload.message.trim()
-        ? payload.message
-        : payload.error;
-    const explicitPayloadCode = typeof payload.code === "string" && payload.code.trim() ? payload.code : undefined;
-    const explicitPayloadType = typeof payload.error_type === "string" && payload.error_type.trim()
-      ? payload.error_type
-      : typeof payload.type === "string" && payload.type.trim() && payload.type !== "error"
-        ? payload.type
-        : undefined;
-    const explicitUpstreamCode = typeof payload.upstream_code === "string" && payload.upstream_code.trim()
-      ? payload.upstream_code
-      : undefined;
-    const code = explicitPayloadCode || bareCode;
-    const type = explicitPayloadType || (bareCode && bareCode !== code ? bareCode : undefined);
-    const upstreamCode = explicitUpstreamCode || (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined);
-    return {
-      ...(code ? { code } : {}),
-      ...(type ? { type } : {}),
-      ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
-      ...(typeof payload.param === "string" ? { param: payload.param } : {}),
-      ...(Number.isSafeInteger(payload.limit) ? { limit: payload.limit } : {}),
-      ...(isObject(payload.details) ? { details: payload.details } : {}),
-      message: description,
-    };
+    return extractBareStringError(payload);
   }
   if (payload.type === "error" || payload.status === "failed") {
     return {
@@ -154,16 +149,34 @@ export function mapAnthropicErrorType(code, type, httpStatus) {
   return { type: "api_error", status: httpStatus || 502 };
 }
 
-function normalizeAdmissionLimitCode(value) {
+function admissionLimitRank(code) {
+  const lower = String(code || "").toLowerCase();
+  if (/insufficient_quota|credit_balance|spend_limit|quota/.test(lower)) return 3;
+  if (/concurr|too_many_concurrent|parallel_requests/.test(lower)) return 2;
+  if (/rate_limit|ramp_limit/.test(lower)) return 1;
+  return 0;
+}
+
+function classifyAdmissionCandidate(value) {
   const raw = typeof value === "string" ? value.trim() : "";
-  if (!raw) return "";
-  if (ADMISSION_STREAM_LIMIT_CODES.has(raw)) return raw;
+  if (!raw) return null;
+  if (ADMISSION_STREAM_LIMIT_CODES.has(raw)) {
+    return { code: raw, rank: admissionLimitRank(raw), exact: true };
+  }
   const lower = raw.toLowerCase();
-  if (ADMISSION_STREAM_LIMIT_CODES.has(lower)) return lower;
-  if (/insufficient_quota|credit_balance|spend_limit|quota/.test(lower)) return "quota_exceeded";
-  if (/concurr|too_many_concurrent|parallel_requests/.test(lower)) return "concurrency_limit_exceeded";
-  if (/rate_limit|ramp_limit/.test(lower)) return "rate_limit_error";
-  return "";
+  if (ADMISSION_STREAM_LIMIT_CODES.has(lower)) {
+    return { code: lower, rank: admissionLimitRank(lower), exact: true };
+  }
+  if (/insufficient_quota|credit_balance|spend_limit|quota/.test(lower)) {
+    return { code: "quota_exceeded", rank: 3, exact: false };
+  }
+  if (/concurr|too_many_concurrent|parallel_requests/.test(lower)) {
+    return { code: "concurrency_limit_exceeded", rank: 2, exact: false };
+  }
+  if (/rate_limit|ramp_limit/.test(lower)) {
+    return { code: "rate_limit_error", rank: 1, exact: false };
+  }
+  return null;
 }
 
 export function admissionStreamError(rawError) {
@@ -175,24 +188,20 @@ export function admissionStreamError(rawError) {
     base.code,
     base.type,
   ];
-  let limitCode = "";
-  for (const candidate of candidates) {
-    const raw = typeof candidate === "string" ? candidate.trim() : "";
-    if (raw && ADMISSION_STREAM_LIMIT_CODES.has(raw)) {
-      limitCode = raw;
-      break;
+  let best = null;
+  for (let index = 0; index < candidates.length; index++) {
+    const match = classifyAdmissionCandidate(candidates[index]);
+    if (!match) continue;
+    if (
+      !best
+      || match.rank > best.rank
+      || (match.rank === best.rank && match.exact && !best.exact)
+    ) {
+      best = match;
     }
   }
-  if (!limitCode) {
-    for (const candidate of candidates) {
-      const normalized = normalizeAdmissionLimitCode(candidate);
-      if (normalized) {
-        limitCode = normalized;
-        break;
-      }
-    }
-  }
-  if (!limitCode) return rawError;
+  if (!best) return rawError;
+  const limitCode = best.code;
   const firstSlot = base.details?.error_code || base.upstream_code || base.code || base.type;
   if (firstSlot === limitCode) return rawError;
   if (isObject(base.details)) {

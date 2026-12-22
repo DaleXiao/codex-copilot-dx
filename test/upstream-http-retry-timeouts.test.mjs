@@ -102,15 +102,18 @@ test("readBoundedResponseText and readBoundedErrorBodyText bound stalled upstrea
     (error) => error?.code === "ccdx_upstream_body_timeout",
   );
 
-  // readBoundedErrorBodyText returns empty string on stalled body timeout without hanging.
+  // readBoundedErrorBodyText returns empty string on stalled body timeout without hanging,
+  // and notifies callers opting into onTimeout.
   let errorCancelled = false;
+  let timeoutNotified = null;
   const started = Date.now();
   const timedOutText = await readBoundedErrorBodyText(
     stalledStreamResponse(502, () => { errorCancelled = true; }),
-    { timeoutMs: 30 },
+    { timeoutMs: 30, onTimeout: error => { timeoutNotified = error; } },
   );
   assert.equal(timedOutText, "");
   assert.equal(errorCancelled, true);
+  assert.equal(timeoutNotified?.code, "ccdx_upstream_body_timeout");
   assert.ok(Date.now() - started < 1000);
 
   // Normal error bodies are still read verbatim.

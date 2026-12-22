@@ -225,34 +225,40 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     const prelude = [];
     let preludeBytes = 0;
+    let preludeHasTerminal = false;
     let writtenSequence = -1, terminalWritten = false;
     const keepalive = createSseKeepalive({ res, signal: options.signal,
       intervalMs: options.keepaliveIntervalMs,
       canWrite: () => !holdPrelude && !streamState.sawTerminal });
-    const writeFrames = frame => {
-      const written = writeOrDrain(res, frame, { signal: options.signal });
-      writtenSequence = streamState.forwardedSequence ?? streamState.lastSequence;
-      terminalWritten = streamState.sawTerminal;
+    const writeFrames = async (frame, { terminal = streamState.sawTerminal } = {}) => {
+      const written = await writeOrDrain(res, frame, { signal: options.signal });
+      if (written) {
+        writtenSequence = streamState.forwardedSequence ?? streamState.lastSequence;
+        terminalWritten ||= terminal;
+      }
       return written;
     };
     const flushPrelude = async () => {
       if (!preludeBytes) return true;
       writeHeaders();
       const body = prelude.length === 1 ? prelude[0] : Buffer.concat(prelude, preludeBytes);
+      const hasTerminal = preludeHasTerminal;
       prelude.length = 0;
       preludeBytes = 0;
+      preludeHasTerminal = false;
       keepalive.activity();
-      return writeFrames(body);
+      return writeFrames(body, { terminal: hasTerminal });
     };
-    const forwardFrame = async (frame) => {
+    const forwardFrame = async (frame, { terminal = streamState.sawTerminal } = {}) => {
       if (!frame) return true;
       if (!holdPrelude) {
         writeHeaders();
         keepalive.activity();
-        return writeFrames(frame);
+        return writeFrames(frame, { terminal });
       }
       prelude.push(frame);
       preludeBytes += frame.byteLength;
+      if (terminal) preludeHasTerminal = true;
       if (!streamState.sawOutput && preludeBytes <= STREAM_RETRY_PRELUDE_MAX_BYTES) return true;
       retryDisabledReason = streamState.sawOutput ? "output_started" : "prelude_limit";
       holdPrelude = false;
@@ -279,7 +285,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
             frame = transformer.push(value.subarray(offset, offset + SSE_WRITE_BATCH_BYTES));
           } catch (error) {
             if (error?.partialFrame) {
-              if (!await forwardFrame(error.partialFrame)) return { successful: false, compacted: false };
+              if (!await forwardFrame(error.partialFrame, { terminal: false })) return { successful: false, compacted: false };
             }
             throw error;
           }
@@ -311,6 +317,10 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         });
       }
       if (retry) {
+        prelude.length = 0;
+        preludeBytes = 0;
+        preludeHasTerminal = false;
+        holdPrelude = false;
         console.warn(status("warn", retry.warning));
         try {
           await closeReader();
@@ -374,7 +384,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         if (terminalWritten) {
           if (!res.destroyed && !res.writableEnded) res.end();
         } else {
-          if (holdPrelude && !streamState.sawTerminal) {
+          if (holdPrelude && !options.signal?.aborted && !isAbortLikeError(error)) {
             holdPrelude = false;
             await flushPrelude().catch(() => {});
           }

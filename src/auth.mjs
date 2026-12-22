@@ -284,8 +284,16 @@ export async function importDiscoveredGithubToken({
       const validation = await validateGithubToken(savedToken, { fetchImpl, signal });
       if (validation.transient) throw new Error("GitHub access could not be checked. The saved credential was preserved; check your network and retry.");
       if (validation.ok && !explicitOnly && githubIdentityMatchesExpected(validation, expectedIdentity)) {
-        writeGithubTokenMetadata(validation, home, savedToken);
-        return { ok: true, token: savedToken, source: { type: "saved-token" }, validation, imported: false };
+        if (configuredLogin && !githubIdentityMatchesExpected(validation, { login: configuredLogin })) {
+          if (runtimeIdentity) {
+            throw new Error(
+              `Refusing to switch GitHub Copilot account from ${githubIdentityLabel(runtimeIdentity)} to ${configuredLogin} while the adapter is running (CCDX_GITHUB_LOGIN conflicts with the bound runtime account). Restart ccdx to switch accounts intentionally.`,
+            );
+          }
+        } else {
+          writeGithubTokenMetadata(validation, home, savedToken);
+          return { ok: true, token: savedToken, source: { type: "saved-token" }, validation, imported: false };
+        }
       }
     }
 

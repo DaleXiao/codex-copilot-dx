@@ -710,3 +710,43 @@ test("native Responses synthetic failure uses the last forwarded sequence rather
     ["response.failed", 1],
   ]);
 });
+
+test("held stream retry prelude flushes buffered response.created and upstream response.failed on non-JSON retry error without duplicating terminal", async () => {
+  const created = { type: "response.created", sequence_number: 0, response: {
+    id: "resp_held_fail", object: "response", created_at: 1700000000, model: "gpt-5.6-sol", status: "in_progress", output: [],
+  } };
+  const failed = { type: "response.failed", sequence_number: 1, response: {
+    id: "resp_held_fail", object: "response", created_at: 1700000000, model: "gpt-5.6-sol", status: "failed", output: [],
+    error: { code: "invalid_encrypted_content", message: "Encrypted content could not be decrypted." },
+  } };
+  const sse = Buffer.from(
+    `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
+    + `event: ${failed.type}\ndata: ${JSON.stringify(failed)}\n\n`,
+  );
+  const result = await invokeAdapter({
+    responsesFn: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(sse); controller.close(); },
+    }), { headers: { "Content-Type": "text/event-stream" } }),
+    proxyOptions: {
+      compatibility: {
+        prepareEncryptedReplayRetry: async () => { throw new Error("unexpected retry helper failure"); },
+      },
+    },
+  }, {
+    body: {
+      model: "gpt-5.6-sol",
+      stream: true,
+      input: [
+        { type: "reasoning", id: "rs_1", encrypted_content: "opaque-state", summary: [] },
+        { role: "user", content: "continue" },
+      ],
+    },
+  });
+  assert.equal(result.status, 200);
+  const events = [...result.text.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json));
+  assert.deepEqual(events.map(event => [event.type, event.sequence_number]), [
+    ["response.created", 0],
+    ["response.failed", 1],
+  ]);
+  assert.equal(events[1].response.error.code, "invalid_encrypted_content");
+});

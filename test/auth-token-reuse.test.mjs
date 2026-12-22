@@ -233,3 +233,27 @@ test("conflicting CCDX_GITHUB_LOGIN is refused before discovery or disk overwrit
   assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
   assert.equal(readGithubTokenMetadata(home, "ghu_account_a")?.login, "account-a");
 });
+
+test("id-only runtime binding still refuses conflicting CCDX_GITHUB_LOGIN when validating a saved token", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-id-login-conflict-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const accountA = { login: "account-a", id: "501" };
+  writeToken("ghu_account_a", home, accountA);
+  const fetchImpl = async (url, init = {}) => {
+    const auth = init.headers?.Authorization || "";
+    if (url === "https://api.github.com/user" && auth === "token ghu_account_a") return Response.json(accountA);
+    if (url === "https://api.github.com/copilot_internal/v2/token" && auth === "token ghu_account_a") return Response.json(tokenData("service-a"));
+    return new Response("unauthorized", { status: 401 });
+  };
+  await assert.rejects(
+    importDiscoveredGithubToken({
+      home,
+      env: { CCDX_GITHUB_LOGIN: "account-b" },
+      expectedIdentity: { id: "501" },
+      validateSavedToken: true,
+      fetchImpl,
+    }),
+    /Refusing to switch GitHub Copilot account from .* to account-b/,
+  );
+  assert.equal(fs.readFileSync(githubTokenPath(home), "utf8").trim(), "ghu_account_a");
+});

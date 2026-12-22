@@ -900,3 +900,52 @@ test("guarded Claude messages observer preserves valid prefix and earlier guard 
   assert.equal(caught.partialFrames?.length, 1);
   assert.deepEqual(Buffer.concat(caught.partialFrames), startFrame);
 });
+
+test("guarded Claude messages observer preserves prefix and bare JSON error event without throwing Missing Claude stream frame", async () => {
+  const { createGuardedMessagesObserver } = await import("../src/claude-messages-observer.mjs");
+  const startFrame = Buffer.from(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...message, content: [] } })}\n\n`);
+  const bareError = Buffer.from(`${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Upstream overloaded" } })}\n`);
+  const seen = [];
+  const guard = {
+    frame(event, chunk) {
+      return [{ event, chunk }];
+    },
+  };
+  const observer = createGuardedMessagesObserver(event => seen.push(event), 1024 * 1024, "claude-opus-5.5", guard, null);
+  let caught;
+  try {
+    observer.write(Buffer.concat([startFrame, bareError]));
+  } catch (error) {
+    caught = error;
+  }
+  assert.match(caught?.message || "", /JSON error outside an SSE data frame/);
+  assert.deepEqual(seen.map(event => event.type), ["message_start", "error"]);
+  assert.equal(seen[1].error?.type, "overloaded_error");
+  assert.equal(caught.partialFrames?.length, 1);
+  assert.deepEqual(Buffer.concat(caught.partialFrames), startFrame);
+});
+
+test("Claude gateway synthesizes valid Anthropic JSON error when an upstream HTTP error body times out", async t => {
+  let cancelled = false;
+  const f = await gateway(t, async () => new Response(new ReadableStream({
+    pull() { return new Promise(() => {}); },
+    cancel() { cancelled = true; },
+  }), {
+    status: 429,
+    headers: {
+      "Content-Type": "application/json",
+      "Retry-After": "12",
+      "anthropic-ratelimit-requests-remaining": "0",
+    },
+  }), { upstreamErrorBodyTimeoutMs: 30 });
+  const res = await f.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hello" }], max_tokens: 32, stream: false });
+  assert.equal(res.status, 429);
+  assert.match(res.headers.get("content-type") || "", /^application\/json/i);
+  assert.equal(res.headers.get("retry-after"), "12");
+  assert.equal(res.headers.get("anthropic-ratelimit-requests-remaining"), "0");
+  const body = await res.json();
+  assert.equal(body.type, "error");
+  assert.equal(body.error.type, "rate_limit_error");
+  assert.equal(body.error.code, "ccdx_upstream_error_body_timeout");
+  assert.equal(cancelled, true);
+});

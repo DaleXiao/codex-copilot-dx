@@ -249,7 +249,17 @@ function validateMessagesRequest(req, res, body, turn) {
   return true;
 }
 
-async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false }) {
+function anthropicTimeoutErrorType(statusCode) {
+  if (statusCode === 429) return "rate_limit_error";
+  if (statusCode === 503 || statusCode === 529) return "overloaded_error";
+  if (statusCode === 401) return "authentication_error";
+  if (statusCode === 403) return "permission_error";
+  if (statusCode >= 400 && statusCode < 500) return "invalid_request_error";
+  return "api_error";
+}
+
+async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false, headers = null, errorBodyTimeoutMs }) {
+  let errorBodyTimedOut = false;
   const raw = upstream.ok
     ? await readBoundedResponseText(upstream, {
       maxBytes: config.maxUpstreamResponsesResponseBytes,
@@ -260,6 +270,8 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
       label: "Claude gateway response",
       signal: abort.signal,
+      ...(Number.isFinite(errorBodyTimeoutMs) && errorBodyTimeoutMs > 0 ? { timeoutMs: errorBodyTimeoutMs } : {}),
+      onTimeout() { errorBodyTimedOut = true; },
     });
   let value;
   if (toolGuard && upstream.ok && !countTokens) value = toolGuard.validateMessage(raw, restoreToolInput);
@@ -273,11 +285,12 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_response", headers: upstream.headers });
   }
   if (!upstream.ok) {
+    const timedOutWithoutBody = errorBodyTimedOut && !raw;
     if (translatedSuccessError) {
       const evidence = upstreamErrorEvidence(raw, { status: upstream.status });
       context.onHttpError?.({
         ...evidence,
-        code: evidence.code || evidence.error_type || "upstream_error",
+        code: timedOutWithoutBody ? "ccdx_upstream_error_body_timeout" : (evidence.code || evidence.error_type || "upstream_error"),
         model_error: true,
         origin: "upstream_response",
         upstream_http_status: providerStatus,
@@ -286,9 +299,28 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     } else {
       context.onHttpError?.({
         ...upstreamErrorEvidence(raw, { status: upstream.status }),
+        ...(timedOutWithoutBody ? { code: "ccdx_upstream_error_body_timeout" } : {}),
         origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
         ...(providerStatus !== upstream.status ? { upstream_http_status: providerStatus } : {}),
         headers: upstream.headers,
+      });
+    }
+    if (timedOutWithoutBody) {
+      const statusCode = upstream.status || 502;
+      if (headers) {
+        for (const name of Object.keys(headers)) {
+          const lower = name.toLowerCase();
+          if (lower === "content-type" || lower === "content-length" || lower === "content-encoding") delete headers[name];
+        }
+        headers["Content-Type"] = "application/json";
+      }
+      return JSON.stringify({
+        type: "error",
+        error: {
+          type: anthropicTimeoutErrorType(statusCode),
+          code: "ccdx_upstream_error_body_timeout",
+          message: `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`,
+        },
       });
     }
   }
@@ -477,6 +509,7 @@ export function createClaudeGatewayHandler({
   provider, apiKey, desktopAliases = false, appContract, messagesSystemMode = "passthrough",
   log = () => {}, onRequest = () => {}, env = process.env, performance: sharedPerformance, validateConversation,
   resolveRequest, privacy, compaction, privacyClient = "claude", record = recordUsage, keepaliveIntervalMs,
+  upstreamErrorBodyTimeoutMs,
   acquireRequest = createRequestAdmission({ maxBytes: 16 * 1024 * 1024, maxQueued: 8 }),
 } = {}) {
   if (!provider || !isProviderId(provider.id) || typeof apiKey !== "string" || apiKey.length < 32) {
@@ -663,7 +696,8 @@ export function createClaudeGatewayHandler({
         for (const [name, value] of upstream.headers) if (/^anthropic-ratelimit-[a-z0-9-]+$/.test(name)) headers[name] = value;
         if (!upstream.ok || !turn.streamed) {
           const outgoing = await prepareClaudeJsonResponse(upstream, {
-            config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus, translatedSuccessError,
+            config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus, translatedSuccessError, headers,
+            errorBodyTimeoutMs: upstreamErrorBodyTimeoutMs,
           });
           if (!res.destroyed && !res.writableEnded) { res.writeHead(upstream.status, headers); res.end(outgoing); }
         } else {

@@ -316,6 +316,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     }
 
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
+    let verifiedBoundary = savedBoundary;
     if (boundary === undefined && (waiting?.state === "tool_wait" || newUserInput && allowInterruption && (manualRecovery || canRecover))) {
       const proof = waiting.value.ids?.length && store.view(scope, owner, db => db.get("batch", waiting.id) ? null
         : readToolProof(db, toolKey(waiting.value.ids)));
@@ -343,8 +344,29 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
           for (const item of grouped.slice(0, end)) if (item?.role === "model" && Array.isArray(item.parts)) proof.verifyTools(item.parts);
           fingerprint = store.view(scope, owner, db => proof.restoredPrefix(db, end));
         }
-        if (fingerprint === waiting.value.fingerprint) boundary = position;
+        if (fingerprint === waiting.value.fingerprint) {
+          boundary = position;
+          verifiedBoundary = position;
+        }
       }
+    }
+    const effectivePriorInputAt = authoredRecovery && (verifiedBoundary ?? (confirmedCut && waiting.value.checkpoint));
+    const effectivePreviousRecoveryInput = verifiedBoundary === savedBoundary
+      ? previousRecoveryInput
+      : (effectivePriorInputAt > 0 && authoredRecoveryInput(contents, effectivePriorInputAt - 1));
+    const effectiveNewRecoveryInput = verifiedBoundary === savedBoundary
+      ? newRecoveryInput
+      : Boolean(effectivePreviousRecoveryInput && recoveryInput && recoveryInput.position >= effectivePriorInputAt
+        && recoveryInput.key !== effectivePreviousRecoveryInput.key);
+    const effectiveFramedNewTurn = verifiedBoundary === savedBoundary
+      ? framedNewTurn
+      : Boolean(recoveryInput && verifiedBoundary !== undefined && recoveryInput.position >= verifiedBoundary
+        && (!effectivePreviousRecoveryInput || recoveryInput.key !== effectivePreviousRecoveryInput.key));
+    if (verifiedBoundary !== undefined && savedBoundary === undefined
+      && (manualRecovery || canRecover && noToolIssued)
+      && effectivePreviousRecoveryInput && !effectiveNewRecoveryInput) {
+      throw waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
+        : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
     }
 
     let confirmedToolPrefix;
@@ -446,9 +468,9 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         // Explicit generation failures and canonical non-legacy interruptions
         // without issued tool calls never sent a tool to Antigravity. A verified
         // coalesced legacy cut also proves the previous attempt was text-only.
-        const normalTools = (waiting.value.generationFailed || legacyTextOnly || noToolIssued) && savedBoundary !== undefined
+        const normalTools = (waiting.value.generationFailed || legacyTextOnly || noToolIssued) && verifiedBoundary !== undefined
           && !waiting.value.ids?.length && !keep && !batch
-          && (newRecoveryInput || noToolIssued && framedNewTurn || allowUnframedRecoveryTools && !previousRecoveryInput);
+          && (effectiveNewRecoveryInput || noToolIssued && effectiveFramedNewTurn || allowUnframedRecoveryTools && !effectivePreviousRecoveryInput);
         recovering = { id: waiting.id, cut, keep, normalTools,
           toolMayHaveRun: Boolean(confirmedToolPrefix || waiting.value.ids?.length), confirmedToolPrefix };
         value = normalTools ? { ...request, contents: project(cut) } : recoveryRequest(cut);
@@ -464,8 +486,8 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       boundary,
       checkpointResume,
       continuingLegacy,
-      previousRecoveryInput,
-      savedBoundary,
+      previousRecoveryInput: effectivePreviousRecoveryInput,
+      savedBoundary: verifiedBoundary,
       recoveryPrefix,
       parallelProof,
       parallelParts,

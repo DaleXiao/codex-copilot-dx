@@ -150,25 +150,36 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
   });
   let continuationStorage = null;
   try { continuationStorage = inspectAntigravityContinuationStorage({ home, env }); } catch { continuationStorage = null; }
-  if (continuationStorage?.exists && continuationStorage.needsVacuumMigration) {
+  if (continuationStorage?.exists && (continuationStorage.needsVacuumMigration || continuationStorage.needsCompaction)) {
+    const compactOnly = !continuationStorage.needsVacuumMigration && continuationStorage.needsCompaction;
     await run("antigravity-continuation-storage", async () => {
       if (adapterRunning) {
         return {
           kind: "warn",
           result: "needs_service_stop",
-          message: "Adapter is running; stop CCDX before running ccdx doctor --fix to migrate the Antigravity continuation database to incremental auto_vacuum",
+          message: compactOnly
+            ? "Adapter is running; stop CCDX before running ccdx doctor --fix to compact the Antigravity continuation database"
+            : "Adapter is running; stop CCDX before running ccdx doctor --fix to migrate the Antigravity continuation database to incremental auto_vacuum",
         };
       }
-      const result = migrateAntigravityContinuationStorage({ home, env });
+      const result = migrateAntigravityContinuationStorage({ home, env }, { compact: compactOnly });
       if (result.status === "fixed_verified") {
         return {
           kind: "ok",
           result: "fixed_verified",
-          message: `Antigravity continuation database migrated to incremental auto_vacuum (${result.beforeBytes} -> ${result.afterBytes} bytes)`,
+          message: compactOnly
+            ? `Antigravity continuation database compacted (${formatCacheBytes(result.beforeBytes)} -> ${formatCacheBytes(result.afterBytes)})`
+            : `Antigravity continuation database migrated to incremental auto_vacuum (${result.beforeBytes} -> ${result.afterBytes} bytes)`,
         };
       }
       if (result.status === "unchanged") {
-        return { kind: "ok", result: "unchanged", message: "Antigravity continuation database already uses incremental auto_vacuum" };
+        return {
+          kind: "ok",
+          result: "unchanged",
+          message: compactOnly
+            ? `Antigravity continuation database already compacted (${formatCacheBytes(result.afterBytes)})`
+            : "Antigravity continuation database already uses incremental auto_vacuum",
+        };
       }
       if (result.status === "busy") {
         return {
@@ -177,10 +188,22 @@ export async function repairDoctor({ home, env = process.env, host, port, platfo
           message: "Antigravity continuation database is busy; stop CCDX and retry ccdx doctor --fix",
         };
       }
+      if (compactOnly && result.compacted && result.overBudget) {
+        const sizeNote = result.changed
+          ? `compacted (${formatCacheBytes(result.beforeBytes)} -> ${formatCacheBytes(result.afterBytes)})`
+          : `remains at ${formatCacheBytes(result.afterBytes)}`;
+        return {
+          kind: "warn",
+          result: "needs_review",
+          message: `Antigravity continuation database ${sizeNote} and still exceeds the ${formatCacheBytes(continuationStorage.maxBytes)} budget; runtime reclamation will trim eligible older tool proofs on activity`,
+        };
+      }
       return {
         kind: "warn",
         result: result.status || "needs_review",
-        message: "Antigravity continuation database could not be verified after migration",
+        message: compactOnly
+          ? "Antigravity continuation database could not be verified after compaction"
+          : "Antigravity continuation database could not be verified after migration",
       };
     });
   }

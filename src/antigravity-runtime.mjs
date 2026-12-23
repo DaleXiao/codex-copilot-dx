@@ -362,7 +362,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const native=includeNative&&saved.native_source&&profileFor(saved.native_source);
     return [...new Set([copilot?.owner,copilot?.previousOwner,native].filter(Boolean))];
   }
-  function snapshot(){
+  function snapshot({ includeStaleCount = false } = {}){
     const {catalog_seed,...config}=settings(),sourceEnabled=access().providers.github,activity=handler.snapshot(config);
     const sources=nativeSources(), selectedNative=sources.find(item=>item.id===config.native_source);
     const catalog=models();
@@ -382,17 +382,31 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const gatewayMode=["gateway","gateway_chat"].includes(current?.launch_mode)||(!current?.launch_mode&&gatewayActive);
     const reload=gatewayMode?gatewayReload:googleReload;
     const visibleApp=current?{status:current.status,version:current.version||null,pids:current.pid?[current.pid]:[]}:app;
-    let recoveries=[],continuationUnavailable=false;
+    let recoveries=[],staleRecoveries=0,continuationUnavailable=false;
     if(gatewayActive||config.enabled&&sourceEnabled)try{
-      recoveries=recoveryOwners(config,sourceEnabled,gatewayActive).flatMap(owner=>handler.continuation.recoveryRows(owner))
-        .sort((a,b)=>b.at-a.at).slice(0,20);
+      const owners=recoveryOwners(config,sourceEnabled,gatewayActive);
+      const perOwner=owners.map(owner=>({owner,rows:handler.continuation.recoveryRows(owner)}));
+      recoveries=perOwner.flatMap(({rows})=>rows).sort((a,b)=>(b.at||0)-(a.at||0)).slice(0,20);
+      let truncated=false;
+      for(const {owner,rows} of perOwner){
+        if(rows.length>=20){
+          if(includeStaleCount&&typeof handler.continuation.countStaleRecoveries==="function"){
+            staleRecoveries+=handler.continuation.countStaleRecoveries(owner);
+          }else{
+            truncated=true;
+          }
+        }else{
+          staleRecoveries+=rows.filter(row=>row.stale===true).length;
+        }
+      }
+      if(truncated)staleRecoveries=null;
     }catch{continuationUnavailable=true;}
     const gatewaySources=[...(config.enabled&&sourceEnabled?["GitHub Copilot"]:[]),...(selectedNative?[selectedNative.name]:[])];
     const visibleLastOperation=lastOperation?.app&&current&&(current.inspection||0)>(lastOperation.app.inspection||0)
       ?{...lastOperation,app:current}:lastOperation;
     const slots=catalogSlots();
     const googleOmitted=expected.length-published.length;
-    return {source:"gemini_antigravity",...config,recoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),
+    return {source:"gemini_antigravity",...config,recoveries,stale_recoveries:staleRecoveries,continuation_unavailable:continuationUnavailable,native_sources:sources.map(({id,name})=>({id,name})),
       copilot_timeout:{effective_ms:effectiveCopilotTimeoutMs(config),default_ms:defaultCopilotTimeoutMs,locked:copilotTimeoutMs!==undefined},
       copilot_stream_idle_timeout:{effective_ms:effectiveCopilotStreamIdleTimeoutMs(config),default_ms:defaultCopilotStreamIdleTimeoutMs,locked:lockedCopilotStreamIdleTimeoutMs!==undefined},
       source_enabled:sourceEnabled,default_model_unavailable:defaultUnavailable,models_reload_required:reload,app:visibleApp,application:current||null,route_observed:activity.observed,
@@ -406,25 +420,42 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       models:listed,model_groups:groups,activity,last_operation:visibleLastOperation};
   }
   async function action(input={},baseUrl){
-    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","copilot_stream_idle_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
+    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","copilot_stream_idle_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id","include_stale_count"].includes(name)))throw httpError("Invalid Gemini operation",400);
     const operation=input.action||"status";
+    const includeStaleCount=input.include_stale_count===true;
+    if(input.include_stale_count!==undefined&&(typeof input.include_stale_count!=="boolean"||operation!=="summary"&&operation!=="status"))throw httpError("Invalid Gemini operation",400);
     const protocol=input.wire_protocol;
     if(protocol!==undefined&&(operation!=="gateway-open"||!["genai","openai"].includes(protocol)))throw httpError("Choose genai or openai when opening the Antigravity gateway",400);
     const timeout=input.copilot_timeout_seconds;
     const streamIdleTimeout=input.copilot_stream_idle_timeout_seconds;
     const nativeSource=input.native_source;
-    if(!["status","summary","refresh","models","save-models","sync-models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover"].includes(operation))throw httpError("Unknown Gemini operation",400);
-    if(input.recovery_id!==undefined&&operation!=="recover")throw httpError("Recovery requires the recover operation",400);
-    if(operation==="recover"){
+    if(!["status","summary","refresh","models","save-models","sync-models","enable","disable","open","preview","standalone-open","gateway-open","web-open","web-restart","recover","dismiss-recovery","dismiss-stale-recoveries"].includes(operation))throw httpError("Unknown Gemini operation",400);
+    if(input.recovery_id!==undefined&&operation!=="recover"&&operation!=="dismiss-recovery")throw httpError("Recovery requires the recover or dismiss-recovery operation",400);
+    if(operation==="recover"||operation==="dismiss-recovery"){
       if(input.confirmed!==true||typeof input.recovery_id!=="string"||!(/^[a-f0-9]{64}$/.test(input.recovery_id)))throw httpError("Provide one full recovery ID and confirm recovery",400);
       const owners=recoveryOwners(settings(),access().providers.github,gateway?.active()===true);
       if(!owners.length)throw httpError("Antigravity recovery is unavailable",409);
       for(const [index,owner] of owners.entries()){
-        try{handler.continuation.arm(owner,input.recovery_id);break;}
+        try{
+          if(operation==="dismiss-recovery")handler.continuation.dismiss(owner,input.recovery_id);
+          else handler.continuation.arm(owner,input.recovery_id);
+          break;
+        }
         catch(error){if(error.code!=="ccdx_antigravity_continuation_recovery_expired"||index===owners.length-1)throw error;}
       }
-      lastOperation={action:operation,status:"recovery_ready",at:new Date().toISOString()};
+      lastOperation={action:operation,status:operation==="dismiss-recovery"?"recovery_dismissed":"recovery_ready",at:new Date().toISOString()};
       return snapshot();
+    }
+    if(operation==="dismiss-stale-recoveries"){
+      if(input.confirmed!==true)throw httpError("Confirm dismissing stale Antigravity recoveries",400);
+      const owners=recoveryOwners(settings(),access().providers.github,gateway?.active()===true);
+      if(!owners.length)throw httpError("Antigravity recovery is unavailable",409);
+      let dismissed=0;
+      for(const owner of owners){
+        dismissed+=handler.continuation.dismissStale(owner).dismissed;
+      }
+      lastOperation={action:operation,status:dismissed>0?"stale_recoveries_dismissed":"no_stale_recoveries",dismissed,at:new Date().toISOString()};
+      return snapshot({includeStaleCount:true});
     }
     const changingModels=operation==="models"||operation==="save-models";
     if((input.models!==undefined||input.default_model!==undefined)&&!changingModels)throw httpError("Models require a model settings operation",400);
@@ -498,7 +529,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       });
       lastOperation={action:operation,status:operation==="sync-models"?"models_synced":"models_saved",at:new Date().toISOString()};
     }
-    if(operation==="summary"||operation==="models"&&input.models===undefined&&nativeSource===undefined)return snapshot();
+    if(operation==="summary"||operation==="models"&&input.models===undefined&&nativeSource===undefined)return snapshot({includeStaleCount});
     if(["enable","disable"].includes(operation)){
       if(operation==="enable"&&input.accept_background_copilot!==true)throw httpError("Antigravity background requests use GitHub Copilot; accept this scope before enabling",400);
       if(operation==="enable")readClientGatewayKeys(options);
@@ -519,7 +550,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       }else if(operation==="preview"){
         const plan=await applicationControl.previewAntigravity();lastOperation={action:operation,status:plan.status,...(plan.status==="prepared"?{plan:{command:plan.command,args:plan.args}}:{}),at:new Date().toISOString()};
       }else await applicationControl.check("antigravity",true);
-      return snapshot();
+      return snapshot({includeStaleCount});
     }
     app=await inspect({home,env,platform,exec});route=baseUrl+"/antigravity";
     if(["open","preview"].includes(operation)){
@@ -535,7 +566,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       }
       if(operation==="preview"&&plan.status==="prepared")lastOperation.plan={command:plan.command,args:plan.args};
     }
-    return snapshot();
+    return snapshot({includeStaleCount});
   }
   function exportGatewayState(){
     if(!gateway?.active?.())return null;
@@ -594,7 +625,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   function commitGateway(){
     gateway?.commitOwnership?.();
   }
-  return {handle,snapshot,action,busy:()=>handler.busy()||gateway?.busy?.()===true,
+  return {handle,snapshot,action,enterpriseGatewayRunning:()=>gateway?.active()===true,
+    busy:()=>handler.busy()||gateway?.busy?.()===true,
     gatewayBusy:()=>gateway?.handoffBusy?.()===true||handler.busy(),
     exportGatewayState,importGatewayState,releaseGateway,resumeGateway,promoteGateway,commitGateway,
     close(){stagedGateway=null;gateway?.close();continuationStore.close();web?.close()}};

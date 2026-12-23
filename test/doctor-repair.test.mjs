@@ -413,3 +413,75 @@ test("doctor warns on legacy auto_vacuum=NONE continuation DB and doctor --fix m
   assert.equal(verifyDb.prepare("SELECT body FROM t WHERE id = 1").get().body, "hello");
   verifyDb.close();
 });
+
+test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries, and doctor --fix compacts only when stopped", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { accessSettingsPath } = await import("../src/access-settings.mjs");
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
+  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  const oldAccessed = Date.now() - 10 * 86_400_000;
+  db.exec(`
+    PRAGMA auto_vacuum = INCREMENTAL;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE scopes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL);
+    CREATE TABLE records (scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(scope, kind, id));
+    CREATE TABLE storage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL);
+    INSERT INTO storage VALUES (1, 1024);
+    INSERT INTO scopes VALUES ('s-old', 'o1', ${oldAccessed});
+    INSERT INTO records VALUES ('s-old', 'attempt', 'a1', 'tool_wait', 'keep-me');
+  `);
+  // Create >32 MiB of reclaimable freelist pages inside an auto_vacuum=2 database.
+  const insert = db.prepare("INSERT INTO records VALUES ('s-old', 'tools', ?, 'verified', ?)");
+  const chunk = "x".repeat(1024 * 1024);
+  db.exec("BEGIN IMMEDIATE;");
+  for (let i = 0; i < 36; i++) insert.run(`bloat-${i}`, chunk);
+  db.exec("COMMIT; DELETE FROM records WHERE kind = 'tools'; PRAGMA wal_checkpoint(TRUNCATE);");
+  db.close();
+  const sizeBefore = fs.statSync(file).size;
+  assert.ok(sizeBefore > 32 * 1024 * 1024);
+
+  const doctorChecks = await collectDoctorChecks({
+    home: f.home, env, checkAdapter: false,
+    inspectUpdateEnvironmentFn: () => ({ state: "matched" }),
+    inspectCredentialPermissionsFn: () => "private",
+  });
+  const storageWarn = doctorChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(storageWarn?.kind, "warn");
+  assert.match(storageWarn?.message || "", /reclaimable freelist/i);
+  assert.equal(storageWarn?.fix, "ccdx doctor --fix");
+
+  const staleWarn = doctorChecks.find(check => check.id === "antigravity-stale-recoveries");
+  assert.equal(staleWarn?.kind, "warn");
+  assert.match(staleWarn?.message || "", /1 stale recovery record older than 7 days/);
+  assert.equal(staleWarn?.fix, "ccdx app antigravity recover --prune-stale");
+
+  const baseRepair = {
+    home: f.home, env,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  };
+
+  // Running adapter refuses VACUUM compaction.
+  const busyChecks = await repairDoctor({ ...baseRepair, adapterRunning: true });
+  const busyRes = busyChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(busyRes?.kind, "warn");
+  assert.equal(busyRes?.result, "needs_service_stop");
+
+  // Stopped adapter compacts cleanly and preserves data.
+  const fixedChecks = await repairDoctor({ ...baseRepair, adapterRunning: false });
+  const fixedRes = fixedChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(fixedRes?.kind, "ok");
+  assert.equal(fixedRes?.result, "fixed_verified");
+
+  assert.ok(fs.statSync(file).size < 1024 * 1024, "compaction must shrink bloated freelist back below 1 MiB");
+  const verifyDb = new DatabaseSync(file, { readOnly: true });
+  assert.equal(verifyDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
+  assert.equal(verifyDb.prepare("SELECT body FROM records WHERE id = 'a1'").get().body, "keep-me");
+  verifyDb.close();
+});

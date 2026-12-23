@@ -57,6 +57,75 @@ test("Antigravity recovery lists codes and requires unique selection before writ
   assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "recover", recovery_id: first, confirmed: true } });
 });
 
+test("Antigravity recovery supports --dismiss and --prune-stale with preview, confirmation, and flag validation", async () => {
+  const f = fixture();
+  const staleId = "deadbeef" + "a".repeat(56);
+  const freshId = "cafebabe" + "b".repeat(56);
+  let rows = [
+    { id: staleId, state: "tool", at: 100, interrupted: true, stale: true },
+    { id: freshId, state: "upstream", at: Date.now(), interrupted: true, stale: false },
+  ];
+  let staleCount = 1;
+  f.options.request = async input => {
+    f.calls.push(input);
+    if (input.body?.action === "dismiss-recovery") {
+      rows = rows.filter(r => r.id !== input.body.recovery_id);
+      return { recoveries: rows, stale_recoveries: staleCount, last_operation: { status: "recovery_dismissed" } };
+    }
+    if (input.body?.action === "dismiss-stale-recoveries") {
+      const dismissed = staleCount;
+      rows = rows.filter(r => !r.stale);
+      staleCount = 0;
+      return { recoveries: rows, stale_recoveries: 0, last_operation: { status: "stale_recoveries_dismissed", dismissed } };
+    }
+    return { recoveries: rows, stale_recoveries: staleCount };
+  };
+
+  // Invalid flag combinations fail fast before any HTTP call.
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--dismiss"]), /Provide --id with --dismiss/);
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--dismiss", "--prune-stale"]), /Choose either --dismiss --id or --prune-stale/);
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--id", "deadbeef"]), /Do not combine --id with --prune-stale/);
+  assert.equal(f.calls.length, 0);
+
+  // Listing exposes stale boolean and uses the fast summary path without stale_count=1.
+  const listed = JSON.parse(await f.run(["app", "antigravity", "recover", "--format", "json"]));
+  assert.equal(listed.find(r => r.id === staleId)?.stale, true);
+  assert.equal(listed.find(r => r.id === freshId)?.stale, false);
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary" });
+
+  // --prune-stale --preview requests stale_count=1 and performs no write.
+  const previewPrune = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--preview", "--format", "json"]));
+  assert.deepEqual(previewPrune, { action: "dismiss-stale-recoveries", stale_count: 1, performed: false });
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary&stale_count=1" });
+  assert.ok(f.calls.every(call => !call.body));
+
+  // --prune-stale --yes dispatches dismiss-stale-recoveries and reports remaining rows.
+  const pruned = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--yes", "--format", "json"]));
+  assert.deepEqual(pruned, { dismissed: 1, remaining: 1, state: "dismissed" });
+  assert.deepEqual(f.calls.at(-2), { path: "gemini?scope=summary&stale_count=1" });
+  assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "dismiss-stale-recoveries", confirmed: true } });
+
+  // Second --prune-stale with 0 stale recoveries makes no POST.
+  const callsBeforeNoop = f.calls.length;
+  const noop = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--yes", "--format", "json"]));
+  assert.deepEqual(noop, { dismissed: 0, state: "unchanged" });
+  assert.equal(f.calls.length, callsBeforeNoop + 1);
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary&stale_count=1" });
+
+  // --dismiss --id --preview makes no POST; --yes dispatches dismiss-recovery.
+  const previewDismiss = JSON.parse(await f.run(["app", "antigravity", "recover", "--dismiss", "--id", "cafebabe", "--preview", "--format", "json"]));
+  assert.deepEqual(previewDismiss, { id: freshId, state: "upstream", action: "dismiss", performed: false });
+  const dismissed = JSON.parse(await f.run(["app", "antigravity", "recover", "--dismiss", "--id", "cafebabe", "--yes", "--format", "json"]));
+  assert.deepEqual(dismissed, { code: "cafebabe", state: "dismissed" });
+  assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "dismiss-recovery", recovery_id: freshId, confirmed: true } });
+
+  // Talking to an older service without stale metadata or returning null fails cleanly instead of reporting 0 stale.
+  f.options.request = async () => ({ recoveries: [{ id: staleId, state: "upstream", at: 100 }] });
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--yes"]), /needs the updated running service/);
+  f.options.request = async () => ({ recoveries: [{ id: staleId, state: "upstream", at: 100, stale: true }], stale_recoveries: null });
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--yes"]), /needs the updated running service/);
+});
+
 const graph = () => ({ source: "connections", management_version: 1,
   providers: [{ id: "github", name: "GitHub Copilot", enabled: true, builtin: true }, { id: "m365", name: "Microsoft 365", enabled: true, builtin: true },
     { id: "api_work", name: "Work API", enabled: false, builtin: false, base_url: "https://example.test/v1", endpoints: { responses: "https://example.test/v1/responses", messages: "https://example.test/v1/messages" }, models: [], auth_header: "bearer", key_saved: true }],

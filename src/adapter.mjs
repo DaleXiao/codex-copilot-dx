@@ -172,7 +172,11 @@ function buildActivityProbe({ options, requestMetrics, nativeImages, codexModelR
   const antigravityInstance = getAntigravity();
   let enterpriseGatewayRunning = false;
   if (antigravityInstance) {
-    try { enterpriseGatewayRunning = antigravityInstance.snapshot()?.enterprise_gateway_running === true; }
+    try {
+      enterpriseGatewayRunning = typeof antigravityInstance.enterpriseGatewayRunning === "function"
+        ? antigravityInstance.enterpriseGatewayRunning() === true
+        : antigravityInstance.snapshot()?.enterprise_gateway_running === true;
+    }
     catch { enterpriseGatewayRunning = true; }
   }
   return {

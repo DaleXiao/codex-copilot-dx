@@ -2426,3 +2426,212 @@ test("Google-mode Copilot conversations expose and arm non-legacy recoveries wit
   assert.match(resumed.text, /recovered in google mode/);
   assert.equal(runtime.snapshot().recoveries.some(item => item.id === row.id), false);
 });
+
+test("antigravity runtime exposes stale_recoveries and supports confirmed dismiss-recovery and dismiss-stale-recoveries", async t => {
+  const f = fixture(t, "stopped");
+  const token = "fixture-antigravity-dismiss-key";
+  const copilotOwner = "github-credential:" + githubTokenFingerprint(token);
+  const runtime = f.createRuntime({
+    ...f.options,
+    guardSource: undefined,
+    readToken: () => token,
+    nativeSources: () => [{ id: "api_fixture", name: "Gemini fixture", models: [{ id: "gemini-fixture" }] }],
+    getSource: () => ({ profileId: () => "native:api_fixture", client: {} }),
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "models", native_source: "api_fixture" });
+
+  const day = 86_400_000;
+  const staleAt = Date.now() - 10 * day;
+  let staleId, freshId, foreignId;
+  const staleStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env }, { now: () => staleAt });
+  try {
+    const staleEngine = createAntigravityContinuation(staleStore, { now: () => staleAt });
+    const conv = staleStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", ["session:rt-stale"]);
+    const turn = staleEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: "stale" }] }] }, conv.aliases);
+    turn.begin({ messages: [{ role: "user", content: "stale" }] });
+    turn.finish([{ id: "call_rt_stale", name: "lookup", args: {} }]);
+    turn.end();
+    staleId = turn.id;
+
+    // Seed a foreign native owner stale recovery that must remain untouched when gateway is inactive.
+    const nativeConv = staleStore.conversation("native:api_fixture", "ccdx-api-api_fixture-gemini-fixture", ["session:rt-native-stale"]);
+    const nativeTurn = staleEngine.prepareNative(nativeConv.scope, "native:api_fixture", { contents: [{ role: "user", parts: [{ text: "native stale" }] }] }, nativeConv.aliases);
+    nativeTurn.begin();
+    nativeTurn.headersReceived();
+    nativeTurn.end();
+    [foreignId] = staleEngine.recoveryRows("native:api_fixture").map(row => row.id);
+  } finally {
+    staleStore.close();
+  }
+
+  const freshStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const freshEngine = createAntigravityContinuation(freshStore);
+    const conv = freshStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", ["session:rt-fresh"]);
+    const turn = freshEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: "fresh" }] }] }, conv.aliases);
+    turn.begin({ messages: [{ role: "user", content: "fresh" }] });
+    turn.headersReceived();
+    turn.end();
+    freshId = turn.id;
+  } finally {
+    freshStore.close();
+  }
+
+  const snap = runtime.snapshot();
+  assert.equal(snap.stale_recoveries, 1);
+  assert.equal(snap.recoveries.find(r => r.id === staleId)?.stale, true);
+  assert.equal(snap.recoveries.find(r => r.id === freshId)?.stale, false);
+
+  // Validation guards: missing confirmation, recovery_id on bulk prune, and foreign owner dismiss.
+  await assert.rejects(runtime.action({ action: "dismiss-recovery", recovery_id: freshId }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-stale-recoveries" }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-stale-recoveries", confirmed: true, recovery_id: staleId }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-recovery", confirmed: true, recovery_id: foreignId }), {
+    code: "ccdx_antigravity_continuation_recovery_expired",
+  });
+
+  // Bulk dismiss-stale-recoveries retires only the stale Copilot row.
+  const pruned = await runtime.action({ action: "dismiss-stale-recoveries", confirmed: true });
+  assert.equal(pruned.last_operation.status, "stale_recoveries_dismissed");
+  assert.equal(pruned.last_operation.dismissed, 1);
+  assert.equal(pruned.stale_recoveries, 0);
+  assert.equal(pruned.recoveries.some(r => r.id === staleId), false);
+  assert.equal(pruned.recoveries.some(r => r.id === freshId), true);
+
+  // Second bulk prune is an honest no-op.
+  const secondPrune = await runtime.action({ action: "dismiss-stale-recoveries", confirmed: true });
+  assert.equal(secondPrune.last_operation.status, "no_stale_recoveries");
+  assert.equal(secondPrune.last_operation.dismissed, 0);
+
+  // Explicit single dismiss-recovery retires the remaining fresh row.
+  const dismissed = await runtime.action({ action: "dismiss-recovery", confirmed: true, recovery_id: freshId });
+  assert.equal(dismissed.last_operation.status, "recovery_dismissed");
+  assert.equal(dismissed.recoveries.length, 0);
+
+  // Foreign native stale recovery remained untouched because gateway was inactive.
+  const verifyNative = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const nativeEngine = createAntigravityContinuation(verifyNative);
+    assert.equal(nativeEngine.recoveryRows("native:api_fixture").some(r => r.id === foreignId), true);
+  } finally {
+    verifyNative.close();
+  }
+});
+
+test("backlog above 20 keeps full stale count off status and activity probes while stale_count=1 and prune remain exact", async t => {
+  const f = fixture(t, "stopped");
+  const token = "fixture-antigravity-backlog-key";
+  const copilotOwner = "github-credential:" + githubTokenFingerprint(token);
+  const day = 86_400_000;
+  const staleAt = Date.now() - 10 * day;
+
+  // Seed 12 stale recoveries older than 7 days, then 22 fresh recoveries so top-20 visible rows are all fresh.
+  const staleStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env }, { now: () => staleAt });
+  try {
+    const staleEngine = createAntigravityContinuation(staleStore, { now: () => staleAt });
+    for (let i = 0; i < 12; i++) {
+      const conv = staleStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", [`session:bg-stale-${i}`]);
+      const turn = staleEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: `stale-${i}` }] }] }, conv.aliases);
+      turn.begin({ messages: [{ role: "user", content: `stale-${i}` }] });
+      turn.headersReceived();
+      turn.end();
+    }
+  } finally {
+    staleStore.close();
+  }
+
+  const freshStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const freshEngine = createAntigravityContinuation(freshStore);
+    for (let i = 0; i < 22; i++) {
+      const conv = freshStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", [`session:bg-fresh-${i}`]);
+      const turn = freshEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: `fresh-${i}` }] }] }, conv.aliases);
+      turn.begin({ messages: [{ role: "user", content: `fresh-${i}` }] });
+      turn.headersReceived();
+      turn.end();
+    }
+  } finally {
+    freshStore.close();
+  }
+
+  const runtime = f.createRuntime({
+    ...f.options,
+    guardSource: undefined,
+    readToken: () => token,
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+
+  // Fast status/summary snapshot skips full stale scan when capped at 20 rows (stale_recoveries: null).
+  const fastSnap = runtime.snapshot();
+  assert.equal(fastSnap.recoveries.length, 20);
+  assert.equal(fastSnap.recoveries.filter(r => r.stale).length, 0);
+  assert.equal(fastSnap.stale_recoveries, null);
+  assert.equal((await runtime.action({ action: "summary" })).stale_recoveries, null);
+
+  // Explicit include_stale_count computes the exact buried stale count (12).
+  const exactSummary = await runtime.action({ action: "summary", include_stale_count: true });
+  assert.equal(exactSummary.recoveries.length, 20);
+  assert.equal(exactSummary.stale_recoveries, 12);
+
+  // Guard: include_stale_count must be boolean and only allowed on status/summary.
+  await assert.rejects(runtime.action({ action: "summary", include_stale_count: "yes" }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "models", include_stale_count: true }), { statusCode: 400 });
+
+  // Through the real adapter: activityProbe never calls snapshot() (or readToken()/SQLite), status/summary skip full scan, stale_count=1 returns 12.
+  let readTokenCalls = 0;
+  const handler = createAdapterHandler({
+    env: f.options.env,
+    dashboardOptions: { home: f.home },
+    antigravityOptions: {
+      ...f.options,
+      guardSource: undefined,
+      readToken: () => {
+        readTokenCalls += 1;
+        return token;
+      },
+    },
+  });
+  t.after(() => handler.cleanup?.());
+
+  const getUi = url => {
+    const req = Readable.from([]);
+    Object.assign(req, {
+      method: "GET",
+      url,
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: "127.0.0.1:2026", "x-ccdx-dashboard": "1" },
+    });
+    return invokeAdapterRequest({}, req, handler);
+  };
+
+  // Initialize antigravity runtime inside the adapter via summary route.
+  const summaryRes = await getUi("/_ccdx/ui/gemini?scope=summary");
+  assert.equal(summaryRes.status, 200, summaryRes.text);
+  assert.equal(JSON.parse(summaryRes.text).recoveries.length, 20);
+  assert.equal(JSON.parse(summaryRes.text).stale_recoveries, null);
+  assert.ok(readTokenCalls >= 1);
+
+  const callsBeforeProbes = readTokenCalls;
+  for (let i = 0; i < 5; i++) {
+    const probe = handler.activityProbe();
+    assert.equal(probe.antigravity_gateway_running, false);
+  }
+  assert.equal(readTokenCalls, callsBeforeProbes, "activityProbe must not call antigravity.snapshot()");
+
+  const statusRes = await getUi("/_ccdx/status");
+  assert.equal(statusRes.status, 200, statusRes.text);
+  assert.equal(JSON.parse(statusRes.text).gemini.recoveries.length, 20);
+  assert.equal(JSON.parse(statusRes.text).gemini.stale_recoveries, null);
+
+  const exactRes = await getUi("/_ccdx/ui/gemini?scope=summary&stale_count=1");
+  assert.equal(exactRes.status, 200, exactRes.text);
+  assert.equal(JSON.parse(exactRes.text).stale_recoveries, 12);
+
+  // Bulk prune retires all 12 buried stale recoveries while keeping all 22 fresh recoveries intact.
+  const pruned = await runtime.action({ action: "dismiss-stale-recoveries", confirmed: true });
+  assert.equal(pruned.last_operation.status, "stale_recoveries_dismissed");
+  assert.equal(pruned.last_operation.dismissed, 12);
+  assert.equal(pruned.recoveries.length, 20);
+  assert.equal(pruned.stale_recoveries, 0);
+});

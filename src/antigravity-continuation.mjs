@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { continuationError } from "./antigravity-continuation-store.mjs";
+import { continuationError, STALE_RECOVERY_AGE_MS } from "./antigravity-continuation-store.mjs";
 import { durableToolTurn, matchDurableToolTurn } from "./antigravity-opaque-reasoning.mjs";
 import { parseAntigravityJSON } from "./antigravity-chat-bridge.mjs";
 import { canonicalAntigravityJSON as canonical, hasAntigravityToolHistory } from "./antigravity-history.mjs";
@@ -81,38 +81,55 @@ const INLINE_TOOL_RESULT_KEY_MAX_CHARS = 2048;
 const isLegacyRecoveryAttempt = (attempt, migration) => Boolean(attempt &&
   (attempt.value.legacyRecovery === true || migration && migration.confirmationGuard !== true));
 
+function recoveryActivityAt(record, scopeAccessed = null) {
+  let latest = null;
+  for (const candidate of [
+    record?.value?.armedAt,
+    record?.value?.toolRecoveryRequestedAt,
+    record?.value?.finishedAt,
+    record?.value?.at,
+  ]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && (latest === null || candidate > latest)) {
+      latest = candidate;
+    }
+  }
+  if (latest !== null) return latest;
+  return typeof scopeAccessed === "number" && Number.isFinite(scopeAccessed) ? scopeAccessed : null;
+}
+
 function canonicalToolResultContent(content) {
   let parsed;
   try { parsed = parseAntigravityJSON(content); } catch {}
   return canonical(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { output: content });
 }
 
-function awaitingHeadersError(attempt, active) {
+function awaitingHeadersError(attempt, active, now = Date.now) {
   if (!attempt?.value.awaitingHeaders || attempt.state !== "unknown" && attempt.state !== "sent") return null;
   return withPriorRequest(
-    active.has(attempt.id) || dispatchIsAlive(attempt) === true ? headerBusy() : headerTimeout(attempt.value.preHeaderFailure),
+    active.has(attempt.id) || dispatchIsAlive(attempt, { now }) === true ? headerBusy() : headerTimeout(attempt.value.preHeaderFailure),
     attempt,
   );
 }
 
-function throwExistingAttemptError(existing, active) {
+function throwExistingAttemptError(existing, active, now = Date.now) {
   if (existing.value.generationFailed) throw previousGenerationFailure(existing);
   if (existing.value.replyNotDelivered && ["unknown", "tool_wait"].includes(existing.state)) {
     throw withPriorRequest(undeliveredReply(), existing);
   }
-  const preHeader = awaitingHeadersError(existing, active);
+  const preHeader = awaitingHeadersError(existing, active, now);
   if (preHeader) throw preHeader;
   if (existing.state === "unknown" || existing.state === "recovery") throw withPriorRequest(newMessageRequired(), existing);
   if (existing.state === "sent") {
-    throw withPriorRequest(dispatchIsAlive(existing) === true || active.has(existing.id) ? stillRunning() : newMessageRequired(), existing);
+    throw withPriorRequest(dispatchIsAlive(existing, { now }) === true || active.has(existing.id) ? stillRunning() : newMessageRequired(), existing);
   }
   throw withPriorRequest(replay(), existing);
 }
 
-export function createAntigravityContinuation(store, { allowFamily = false, zeroDeliveryRetries = DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES } = {}) {
+export function createAntigravityContinuation(store, { allowFamily = false, zeroDeliveryRetries = DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES, now = Date.now } = {}) {
   const zeroDeliveryRetryCap = parseAntigravityZeroDeliveryRetries(zeroDeliveryRetries);
   const active = new Set();
   const toolResultDigestCache = new Map();
+  const staleCountCache = new Map();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
   const index = (name, value) => store.fingerprint(name, value);
   const toolKey = ids => index("call-ids", JSON.stringify([...ids].sort()));
@@ -158,7 +175,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     });
   }
 
-  const prepareNative = createNativeContinuationPreparer({ store, active, ticket, acknowledgeRefusal });
+  const prepareNative = createNativeContinuationPreparer({ store, active, ticket, acknowledgeRefusal, now });
 
   function loadLegacyState(scope, owner, history, { legacyRecovery, codeAssist, inspectOnly }) {
     const containsTools = legacyRecovery && hasAntigravityToolHistory(history.contents);
@@ -203,7 +220,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     codeAssist,
     allowUnframedRecoveryTools,
   }) {
-    const running = dispatchIsAlive(waiting);
+    const running = dispatchIsAlive(waiting, { now });
     const unconfirmed = waiting?.state === "unknown" || waiting?.state === "sent" && running !== true && !active.has(waiting.id);
     const continuingLegacy = !inspectOnly && isLegacyRecoveryAttempt(waiting, legacyState?.saved);
     const canRecover = !inspectOnly && allowInterruption && unconfirmed;
@@ -303,7 +320,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       if (savedBoundary !== undefined && previousRecoveryInput) {
         throw waiting.value.generationFailed ? previousGenerationFailure(waiting)
           : waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
-          : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
+          : awaitingHeadersError(waiting, active, now) ?? withPriorRequest(newMessageRequired(), waiting);
       }
       throw withPriorRequest(legacyRecoveryPending(waiting.id), waiting);
     }
@@ -312,7 +329,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     }
     if ((manualRecovery || canRecover && noToolIssued) && previousRecoveryInput && !newRecoveryInput) {
       throw waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
-        : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
+        : awaitingHeadersError(waiting, active, now) ?? withPriorRequest(newMessageRequired(), waiting);
     }
 
     let boundary = savedBoundary ?? (newRecoveryInput ? confirmedCut?.through : undefined);
@@ -366,7 +383,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       && (manualRecovery || canRecover && noToolIssued)
       && effectivePreviousRecoveryInput && !effectiveNewRecoveryInput) {
       throw waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
-        : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
+        : awaitingHeadersError(waiting, active, now) ?? withPriorRequest(newMessageRequired(), waiting);
     }
 
     let confirmedToolPrefix;
@@ -439,7 +456,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       if (!userInterrupted) {
         throw newUserInput && boundary === undefined ? withPriorRequest(historyUnverified(), waiting)
           : waiting.value.replyNotDelivered ? withPriorRequest(undeliveredReply(), waiting)
-          : awaitingHeadersError(waiting, active) ?? withPriorRequest(newMessageRequired(), waiting);
+          : awaitingHeadersError(waiting, active, now) ?? withPriorRequest(newMessageRequired(), waiting);
       }
       if (!recovering) {
         const known = batch?.results.length || 0;
@@ -539,7 +556,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
 
     const retryUnsent = row => dispatchIdentity && row?.value.dispatchIdentity === dispatchIdentity
       && row.value.beforeDispatch && row.value.replayAllowed && attemptKeys.includes(row.id) && !active.has(row.id)
-      && (row.state === "unknown" || row.state === "sent" && dispatchIsAlive(row) === false);
+      && (row.state === "unknown" || row.state === "sent" && dispatchIsAlive(row, { now }) === false);
 
     function checkRecoveryReplay(db) {
       const indexed = recoveryInput && db.get("attempt-index", recoveryInput.key);
@@ -548,7 +565,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       if (!earlier || earlier.state !== "rejected" && !retryUnsent(earlier)) {
         throw earlier?.value.generationFailed ? previousGenerationFailure(earlier)
           : earlier?.value.replyNotDelivered && ["unknown", "tool_wait"].includes(earlier.state) ? withPriorRequest(undeliveredReply(), earlier)
-          : awaitingHeadersError(earlier, active) ?? withPriorRequest(replay(), earlier);
+          : awaitingHeadersError(earlier, active, now) ?? withPriorRequest(replay(), earlier);
       }
     }
 
@@ -579,7 +596,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       if (refused.statusCode !== 429) acknowledgeRefusal(scope, owner, id, refusedKey);
       throw refused;
     }
-    if (existing) throwExistingAttemptError(existing, active);
+    if (existing) throwExistingAttemptError(existing, active, now);
 
     const plan = resolveRecoveryPlan({
       scope, owner, request, contents, boundaries, tape, checkpoint, checkpointInput, rawDigestTape,
@@ -690,8 +707,15 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         if (waiting?.state !== "tool_wait") return;
         store.change(scope, owner, db => {
           const current = db.get("attempt", waiting.id);
-          if (current?.state === "tool_wait" && current.value.toolRecoveryRequested !== true) {
-            db.put("attempt", waiting.id, "tool_wait", { ...current.value, toolRecoveryRequested: true });
+          if (current?.state === "tool_wait") {
+            const requestedAt = now();
+            if (current.value.toolRecoveryRequested !== true || !Number.isFinite(current.value.toolRecoveryRequestedAt) || requestedAt - current.value.toolRecoveryRequestedAt >= 60_000) {
+              db.put("attempt", waiting.id, "tool_wait", {
+                ...current.value,
+                toolRecoveryRequested: true,
+                toolRecoveryRequestedAt: requestedAt,
+              });
+            }
           }
         });
       },
@@ -714,7 +738,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
           if (legacy?.migration && db.hasHistory()) throw turnChanged();
           const latest = waitingAttempt(db);
           if (latest?.id !== waiting?.id || latest?.state !== waiting?.state) {
-            throw withPriorRequest(latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest) === true) ? stillRunning() : turnChanged(), latest || waiting);
+            throw withPriorRequest(latest?.state === "sent" && (active.has(latest.id) || dispatchIsAlive(latest, { now }) === true) ? stillRunning() : turnChanged(), latest || waiting);
           }
           if (recovering?.confirmedToolPrefix && !recovering.confirmedToolPrefix(db)) throw turnChanged();
           const previousResults = db.getMany("submitted", [...results.values()].map(result => result.id));
@@ -832,7 +856,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
             fingerprint: digest,
             canonical: true,
             tail,
-            at: Date.now(),
+            at: now(),
             workerPid: process.pid,
             workerInstance: CONTINUATION_WORKER_INSTANCE,
             ...(priorZeroDeliveryRetries > 0 ? { zeroDeliveryRetries: priorZeroDeliveryRetries } : {}),
@@ -926,7 +950,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
           const staged = stage?.(db, id, issued, issuedOpaque);
           db.put("attempt", id, calls.length ? "tool_wait" : "complete", {
             ...attempt.value,
-            ...(calls.length ? { ids: issued.map(call => call.id), finishedAt: Date.now() } : {}),
+            ...(calls.length ? { ids: issued.map(call => call.id), finishedAt: now() } : {}),
           });
           return staged;
         });
@@ -1018,16 +1042,54 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       if (matches.length !== 1) throw historyUnverified();
       return matches[0];
     },
-    recoveryRows(owner, { legacyOnly = false } = {}) {
-      return store.recoveryRows(owner, (record, readScope) => !active.has(record.id) && dispatchIsAlive(record) !== true
+    recoveryRows(owner, { legacyOnly = false, staleAgeMs = STALE_RECOVERY_AGE_MS } = {}) {
+      const currentTime = now();
+      return store.recoveryRows(owner, (record, readScope) => !active.has(record.id) && dispatchIsAlive(record, { now }) !== true
         && (!legacyOnly || isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)), legacyOnly ? LEGACY_TOOL_HISTORY : null)
-        .map(({ record }) => ({
-          id: record.id,
-          at: record.value.at,
-          state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",
-          interrupted: record.state !== "tool_wait" || record.value.replyNotDelivered === true || record.value.toolRecoveryRequested === true,
-          ...(record.state === "tool_wait" && record.value.finishedAt ? { waiting_since: record.value.finishedAt } : {}),
-        }));
+        .map(({ record, accessed }) => {
+          const activityAt = recoveryActivityAt(record, accessed);
+          const stale = activityAt !== null && currentTime - activityAt >= staleAgeMs;
+          return {
+            id: record.id,
+            at: record.value.at,
+            state: record.state === "tool_wait" ? "tool" : record.state === "recovery" ? "ready" : "upstream",
+            interrupted: record.state !== "tool_wait" || record.value.replyNotDelivered === true || record.value.toolRecoveryRequested === true,
+            stale,
+            ...(record.state === "tool_wait" && record.value.finishedAt ? { waiting_since: record.value.finishedAt } : {}),
+          };
+        });
+    },
+    countStaleRecoveries(owner, { legacyOnly = false, staleAgeMs = STALE_RECOVERY_AGE_MS } = {}) {
+      const currentTime = now();
+      const versionBefore = typeof store.readVersion === "function" ? store.readVersion() : null;
+      const cacheKey = `${owner}\0${legacyOnly ? 1 : 0}\0${staleAgeMs}`;
+      const cached = versionBefore !== null ? staleCountCache.get(cacheKey) : undefined;
+      if (cached && cached.version === versionBefore && currentTime >= cached.at && currentTime < cached.validUntil) {
+        return cached.count;
+      }
+      let validUntil = Infinity;
+      let cacheable = versionBefore !== null;
+      const count = store.countStaleRecoveries(owner, (record, readScope, accessed) => {
+        if (active.has(record.id) || dispatchIsAlive(record, { now }) === true) {
+          cacheable = false;
+          return false;
+        }
+        if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)) return false;
+        const activityAt = recoveryActivityAt(record, accessed);
+        if (activityAt === null) return false;
+        const staleAt = activityAt + staleAgeMs;
+        if (currentTime >= staleAt) return true;
+        if (staleAt < validUntil) validUntil = staleAt;
+        return false;
+      }, legacyOnly ? LEGACY_TOOL_HISTORY : null);
+      const versionAfter = cacheable && typeof store.readVersion === "function" ? store.readVersion() : null;
+      if (cacheable && versionAfter !== null && versionAfter === versionBefore) {
+        if (staleCountCache.size >= 16) staleCountCache.clear();
+        staleCountCache.set(cacheKey, { version: versionBefore, at: currentTime, validUntil, count });
+      } else {
+        staleCountCache.delete(cacheKey);
+      }
+      return count;
     },
     arm(owner, id, { legacyOnly = false } = {}) {
       if (active.has(id)) throw stillRunning();
@@ -1035,8 +1097,26 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)) {
           throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
         }
-        if (dispatchIsAlive(record) === true) throw stillRunning();
+        if (dispatchIsAlive(record, { now }) === true) throw stillRunning();
       });
+    },
+    dismiss(owner, id, { legacyOnly = false } = {}) {
+      if (active.has(id)) throw stillRunning();
+      store.dismiss(owner, id, (record, readScope) => {
+        if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)) {
+          throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
+        }
+        if (dispatchIsAlive(record, { now }) === true) throw stillRunning();
+      });
+    },
+    dismissStale(owner, { legacyOnly = false, staleAgeMs = STALE_RECOVERY_AGE_MS } = {}) {
+      const currentTime = now();
+      return store.dismissStale(owner, (record, readScope, accessed) => {
+        if (active.has(record.id) || dispatchIsAlive(record, { now }) === true) return false;
+        if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)) return false;
+        const activityAt = recoveryActivityAt(record, accessed);
+        return activityAt !== null && currentTime - activityAt >= staleAgeMs;
+      }, legacyOnly ? LEGACY_TOOL_HISTORY : null);
     },
   };
 }

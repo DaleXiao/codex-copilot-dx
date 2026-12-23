@@ -873,9 +873,9 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 @media (max-width:500px) {
   .privacy-ocr-group label span { padding-inline:9px; }
 }
-#privacy-mode-confirm { margin:8px 0 12px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-panel); background:var(--page); }
-#privacy-mode-confirm p { margin:0 0 8px; }
-#privacy-mode-confirm .section-actions { margin-top:0; }
+#privacy-mode-confirm, #privacy-legacy-cache-confirm { margin:8px 0 12px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-panel); background:var(--page); }
+#privacy-mode-confirm p, #privacy-legacy-cache-confirm p { margin:0 0 8px; }
+#privacy-mode-confirm .section-actions, #privacy-legacy-cache-confirm .section-actions { margin-top:0; }
 .privacy-dialog-modes { margin-top:12px; }
 .privacy-preview { margin-top:12px; }
 .privacy-preview label { display:block; margin:12px 0 6px; }

@@ -10,6 +10,10 @@ const COMPRESSED_BODY_WEIGHT_MULTIPLIER = 4;
 const ADMISSION_ROUTES = new Set(["responses", "responses_compact", "messages", "messages_count_tokens", "search", "images", "antigravity", "antigravity_control"]);
 const RECENT_WAITS = 16;
 const ADMISSION_RETRY_AFTER_MS = 1000;
+const ADMISSION_CODE_PREFIXES = ["ccdx_request", "ccdx_decompression", "ccdx_decoded_body", "ccdx_response_history"];
+export const REQUEST_ADMISSION_ERROR_CODES = new Set(
+  ADMISSION_CODE_PREFIXES.flatMap(prefix => [`${prefix}_queue_full`, `${prefix}_admission_timeout`]),
+);
 
 function admissionError(code, message) {
   const error = httpError(message, 503);

@@ -959,3 +959,148 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
   assert.equal(replaceCounts.get("source-requests-body"), 2);
   assert.equal(replaceCounts.get("failure-history-body"), 3);
 });
+
+test("failure history renders low-cardinality last.reason in the phase cell while keeping legacy rows unchanged", () => {
+  const nodes = new Map();
+  const createNode = () => ({ textContent: "", children: [], hidden: false, open: true, value: "", attributes: {}, dataset: {},
+    closest() { return null; }, querySelectorAll() { return []; },
+    get lastElementChild() { return this.children.at(-1) || null; },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); } });
+  const document = { documentElement: { lang: "en" }, getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const api = runInNewContext(`${renderScript}\n({ render });`, {
+    document, ccdxLanguage: dashboardLanguage, location: { origin: "http://127.0.0.1:10099" },
+  });
+  api.render({
+    instance_id: "inst-reason", version: "1.7.13", pid: 1234, uptime_ms: 5000,
+    stream_performance: { recent_requests: [], by_route: {} },
+    http_errors: {
+      recent: [],
+      history: {
+        total: 3,
+        groups: [
+          { application: "codex_cli", model: "gpt-5", phase: "headers", count: 2, last: { at: "2026-12-23T01:00:00Z", request_id: "req-reason", reason: "transport_econnreset" } },
+          { application: "claude_code", model: "claude-sonnet", phase: "upstream", count: 1, last: { at: "2026-12-23T01:01:00Z", request_id: "req-legacy" } },
+        ],
+      },
+    },
+    response_failures: { recent: [] },
+  });
+  const rows = nodes.get("failure-history-body").children;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].children.length, 6);
+  assert.equal(rows[0].children[2].textContent, "Waiting for response headers · transport_econnreset");
+  assert.equal(rows[1].children.length, 6);
+  assert.equal(rows[1].children[2].textContent, "Upstream rejected");
+});
+
+test("dashboard privacy legacy cache button requires inline confirmation and sends confirm_legacy in EN and ZH", async () => {
+  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const makeNode = () => ({
+    hidden: false, disabled: false, checked: false, value: "", textContent: "", focused: false,
+    attributes: {}, listeners: new Map(),
+    setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(type, fn) { this.listeners.set(type, fn); },
+    click() { this.listeners.get("click")?.(); },
+    focus() { this.focused = true; },
+    closest() { return null; },
+    showModal() {}, close() {},
+  });
+  for (const id of [
+    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options",
+    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
+    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-preview-box",
+    "privacy-cancel", "privacy-retry", "privacy-clear-cache", "privacy-remove",
+    "privacy-cache-size", "privacy-legacy-cache-note", "privacy-legacy-cache-actions",
+    "privacy-clear-legacy-cache", "privacy-legacy-cache-confirm", "privacy-legacy-cache-confirm-text",
+    "privacy-legacy-cache-confirm-cancel", "privacy-legacy-cache-confirm-apply",
+    "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
+    "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict", "privacy-dialog-mode-hint",
+    "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
+    "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
+  ]) nodes.set(id, makeNode());
+
+  const requests = [];
+  let failCode = null;
+  let serverState = {
+    enabled: false, personal: false, mode: "strict", state: "not_downloaded", revision: "rev-legacy-1",
+    backend: null, device: null, behind_remaining_ms: 0, retry_after_ms: 0,
+    downloaded_bytes: 0, download_bytes: 100, pending_checks: 0, action_pending: false,
+    cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0, legacy_shared_bytes: 86 * 1048576, legacy_install_present: false, legacy_shared_preserved_reason: "legacy_unmanaged" },
+  };
+  const context = {
+    document: { visibilityState: "visible", getElementById: id => nodes.get(id) || null, addEventListener() {}, dispatchEvent() {} },
+    window: { addEventListener() {} },
+    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
+    AbortSignal,
+    fetch: async (_url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (body) requests.push(body);
+      if (body?.action === "clear_legacy_cache") {
+        if (failCode) return { ok: false, json: async () => ({ code: failCode }) };
+        serverState = {
+          ...serverState,
+          revision: "rev-legacy-2",
+          cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0, legacy_shared_bytes: 0, legacy_install_present: false, legacy_shared_preserved_reason: null },
+        };
+      }
+      return { ok: true, json: async () => serverState };
+    },
+    ccdxLanguage: dashboardLanguage,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  context.globalThis = context;
+  runInNewContext(privacyScript, context);
+  await new Promise(setImmediate);
+
+  // Visible even when privacy-v2 is not_downloaded, with confirmation panel initially hidden.
+  assert.equal(nodes.get("privacy-legacy-cache-actions").hidden, false);
+  assert.equal(nodes.get("privacy-clear-legacy-cache").hidden, false);
+  assert.equal(nodes.get("privacy-legacy-cache-confirm").hidden, true);
+
+  // Clicking the trigger opens inline confirmation without issuing a POST yet; cancel closes cleanly.
+  nodes.get("privacy-clear-legacy-cache").click();
+  assert.equal(requests.length, 0);
+  assert.equal(nodes.get("privacy-legacy-cache-confirm").hidden, false);
+  assert.match(nodes.get("privacy-legacy-cache-confirm-text").textContent, /86\.0 MiB.*1\.6\.16/i);
+  nodes.get("privacy-legacy-cache-confirm-cancel").click();
+  assert.equal(nodes.get("privacy-legacy-cache-confirm").hidden, true);
+  assert.equal(requests.length, 0);
+
+  // Busy & shared-cache-busy errors surface dedicated messages.
+  failCode = "ccdx_privacy_busy";
+  nodes.get("privacy-clear-legacy-cache").click();
+  nodes.get("privacy-legacy-cache-confirm-apply").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(nodes.get("privacy-error").textContent, /try clearing the cache shortly/i);
+
+  failCode = "ccdx_privacy_shared_cache_busy";
+  nodes.get("privacy-clear-legacy-cache").click();
+  nodes.get("privacy-legacy-cache-confirm-apply").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(nodes.get("privacy-error").textContent, /Another CCDX instance is using the local privacy cache/i);
+
+  // Confirmed apply sends confirm_legacy: true and hides note/actions once legacy_shared_bytes drops to 0.
+  failCode = null;
+  requests.length = 0;
+  nodes.get("privacy-clear-legacy-cache").click();
+  nodes.get("privacy-legacy-cache-confirm-apply").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(requests, [{ action: "clear_legacy_cache", revision: "rev-legacy-1", confirm_legacy: true }]);
+  assert.equal(nodes.get("privacy-legacy-cache-note").hidden, true);
+  assert.equal(nodes.get("privacy-legacy-cache-actions").hidden, true);
+  assert.equal(nodes.get("privacy-clear-legacy-cache").hidden, true);
+  assert.equal(nodes.get("privacy-legacy-cache-confirm").hidden, true);
+
+  // Verify ZH copy.
+  const zhCtx = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
+  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhCtx);
+  assert.match(zhCtx.ccdxLanguage.format("privacy_clear_legacy_cache"), /清理旧版缓存/);
+  assert.match(zhCtx.ccdxLanguage.format("privacy_clear_legacy_cache_confirm", { size: "86.0 MiB" }), /86\.0 MiB.*1\.6\.16/);
+});

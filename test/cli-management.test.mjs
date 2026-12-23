@@ -275,6 +275,12 @@ test("privacy commands and the existing running preference alias use the WebUI p
   await f.run(["config", "set", "privacy_mode", "strict", "--yes"]);
   assert.deepEqual(f.calls.filter(call => call.body).map(call => call.body), [{ action: "mode", mode: "strict", revision: "privacy-revision" }]);
   f.calls.length = 0;await f.run(["config", "privacy", "remove", "--preview"]);assert.equal(f.calls.length, 0);
+  const legacyPreview = JSON.parse(await f.run(["config", "privacy", "clear-legacy-cache", "--preview", "--format", "json"]));
+  assert.equal(f.calls.length, 0);
+  assert.equal(legacyPreview.operation, "clear-legacy-cache");
+  assert.match(legacyPreview.effect, /1\.6\.16/);
+  await f.run(["config", "privacy", "clear-legacy-cache", "--yes", "--format", "json"]);
+  assert.deepEqual(f.calls.filter(call => call.body).map(call => call.body), [{ action: "clear_legacy_cache", revision: "privacy-revision", confirm_legacy: true }]);
 });
 test("canonical routes and deep help share one public grammar", () => {
   for (const spec of MANAGED_COMMANDS) {

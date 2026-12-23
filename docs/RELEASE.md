@@ -10,6 +10,9 @@
 - Preserve outer error codes, messages, details, and quota precedence when upstream responses wrap nested error objects or pair vendor codes with quota exhaustion.
 - Track physical SQLite page and WAL usage in Antigravity continuation storage so background reclamation, incremental vacuum, WAL truncation, and `ccdx doctor --fix` compaction keep on-disk files within budget without slowing active requests.
 - Mark Antigravity recoveries older than 7 days as stale in `ccdx app antigravity recover` and `ccdx doctor`, and add explicit `--dismiss --id` and `--prune-stale` cleanup actions to retire abandoned recoveries and unpin old conversation scopes safely.
+- Flush RFC 9110 `426 Upgrade Required` (`Upgrade: HTTP/1.1`) responses cleanly with socket error handling and bounded close timers on unsupported `/v1/responses` WebSocket upgrades so Codex clients fall back to HTTP SSE on the first attempt without retry storms.
+- Persist low-cardinality failure reasons (such as transport error codes, timeouts, safe upstream error categories, and local rejection codes) on `failure-history.json` entries and show them in the dashboard 24-hour failure history while keeping the bounded history format backward compatible.
+- Add explicit, confirmed manual cleanup controls (`ccdx config privacy clear-legacy-cache` and the System dashboard confirmation panel) for legacy CCDX <= 1.6.16 compiled privacy caches while keeping ordinary cache clears, model removal, and legacy model weights untouched.
 - Known warm-upgrade note: after a one-time warm upgrade from 1.7.11 to 1.7.12, an already-connected Codex App image host re-registers on its next chat or periodic keepalive probe; warm handoffs from 1.7.12 onward preserve connected host state automatically.
 
 Unverified: Manual layout checks on physical Windows hardware and real macOS Dock relaunch / login-item verification.

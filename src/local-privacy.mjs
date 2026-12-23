@@ -10,7 +10,7 @@ import { maskPrivacyRequest, observePrivacyDelivery, protectPrivacyResponse, cre
 import { maskPrivacyImages, requestHasInlineImages } from "./privacy-image.mjs";
 import { createPrivacyDetection, PRIVACY_BATCH_BYTES } from "./privacy-detection.mjs";
 import { createPrivacyDetectionCacheStore } from "./privacy-detection-cache-store.mjs";
-import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, hasCompiledPrivacyCache, hasForeignActivePrivacyLease, measureRegularFileBytes, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
+import { acquireSharedPrivacyLease, clearCompiledPrivacyCaches, clearLegacyCompiledPrivacyCaches, hasCompiledPrivacyCache, hasForeignActivePrivacyLease, hasLegacyCompiledPrivacyCache, measureRegularFileBytes, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "./privacy-cache-maintenance.mjs";
 import { markRequestObservation, markRequestPhase } from "./stream-performance.mjs";
 
 const WINDOWS_ANTIGRAVITY_LARGE_WAIT_MS = 45_000;
@@ -430,7 +430,7 @@ export function createLocalPrivacy(options = {}) {
     });
   }
   async function action(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache", "images", "ocr_engine"].includes(key))) throw privacyFailure("action_invalid");
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["action", "revision", "personal", "mode", "text", "persist_cache", "images", "ocr_engine", "confirm_legacy"].includes(key))) throw privacyFailure("action_invalid");
     if (input.action === "try") {
       if (clearingDiskCaches) throw privacyFailure("busy");
       const detectorBefore = model.snapshot?.() || {};
@@ -608,6 +608,55 @@ export function createLocalPrivacy(options = {}) {
         preserved_legacy_bytes: afterCache.legacy_shared_bytes,
         preserved_legacy_install: afterCache.legacy_install_present,
         reason: afterCache.legacy_shared_bytes > 0 ? "legacy_unmanaged" : null,
+      };
+    } else if (input.action === "clear_legacy_cache") {
+      if (input.confirm_legacy !== true) throw privacyFailure("action_invalid");
+      if (pending || clearingDiskCaches || detection.busy() || model.busy()) throw privacyFailure("busy");
+      const detector = model.snapshot?.() || {};
+      invalidateCacheProbe();
+      const beforeCache = cacheSnapshot(detector, detection.snapshot(), rules.stats());
+      const hasLegacyCache = hasLegacyCompiledPrivacyCache(paths);
+      if (hasLegacyCache && hasForeignActivePrivacyLease(paths, { ignoreLeaseIds: ownLeaseIds() })) {
+        throw privacyFailure("shared_cache_busy");
+      }
+      if (hasLegacyCache) {
+        const current = generation;
+        actionError = null;
+        const clearWork = (async () => {
+          if (disposed || current !== generation) return;
+          await withExclusivePrivacyDirectories(
+            paths,
+            async () => {
+              if (disposed || current !== generation) return;
+              await clearLegacyCompiledPrivacyCaches(paths);
+            },
+            {
+              ignoreLeaseIds: ownLeaseIds(),
+              ...(lockTimeoutMs !== undefined ? { timeoutMs: lockTimeoutMs } : {}),
+              createBusyError: () => privacyFailure("shared_cache_busy"),
+            },
+          );
+        })();
+        pending = clearWork;
+        try {
+          await clearWork;
+        } catch (error) {
+          invalidateCacheProbe();
+          changes.changed();
+          throw error;
+        } finally {
+          if (pending === clearWork) pending = null;
+          invalidateCacheProbe();
+        }
+      }
+      const afterCache = cacheSnapshot(model.snapshot?.() || {}, detection.snapshot(), rules.stats());
+      lastCacheAction = {
+        action: "clear_legacy_cache",
+        at: new Date().toISOString(),
+        cleared_bytes: Math.max(0, beforeCache.legacy_shared_bytes - afterCache.legacy_shared_bytes),
+        preserved_legacy_bytes: afterCache.legacy_shared_bytes,
+        preserved_legacy_install: afterCache.legacy_install_present,
+        reason: afterCache.legacy_shared_preserved_reason,
       };
     } else if (input.action === "disable") {
       generation++;policyEpoch++;lastPersistenceAllowed = false;actionError = null;behindUntil = 0;save({ privacy_enabled: false }, input.revision);diskCache.deactivateAndWipe({ unlinkDisk: true, forceUnlink: true });detection.cancelQueued();model.stop();

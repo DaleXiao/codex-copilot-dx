@@ -177,9 +177,10 @@ export const MANAGED_COMMANDS = [
   command("config show", "Show service and terminal preferences", { ...read, "--effective": "flag" }),
   command("config set <key> <value>", "Save a validated service preference", confirm),
   command("config privacy status", "Show masking readiness, detection work, wait budget and the latest reply failure", read),
-  ...["enable", "disable", "remove", "ocr-download", "ocr-remove"].map(action => command(`config privacy ${action}`,
+  ...["enable", "disable", "remove", "clear-legacy-cache", "ocr-download", "ocr-remove"].map(action => command(`config privacy ${action}`,
     action === "enable" ? "Download, verify and prepare local masking before activation"
       : action === "remove" ? "Disable masking and delete its local model"
+      : action === "clear-legacy-cache" ? "Delete legacy shared local masking caches (CCDX <= 1.6.16)"
       : action === "ocr-download" ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)"
       : action === "ocr-remove" ? "Delete the optional PP-OCRv6 image OCR model"
       : "Disable masking for later requests", { ...read, ...confirm })),

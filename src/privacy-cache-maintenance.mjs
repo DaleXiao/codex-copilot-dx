@@ -495,6 +495,67 @@ export async function clearCompiledPrivacyCaches(paths) {
   return cleared;
 }
 
+function isRealDirectory(dirPath) {
+  if (typeof dirPath !== "string" || !dirPath) return false;
+  try {
+    const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+    return Boolean(stat && !stat.isSymbolicLink() && stat.isDirectory());
+  } catch {
+    return false;
+  }
+}
+
+function isManagedPrivacyPath(target, paths) {
+  if (typeof target !== "string" || !target || !paths || typeof paths !== "object") return false;
+  const resolved = path.resolve(target);
+  if (typeof paths.root === "string" && paths.root && isSubpath(paths.root, resolved)) return true;
+  if (typeof paths.coremlCache === "string" && paths.coremlCache && resolved === path.resolve(paths.coremlCache)) return true;
+  if (typeof paths.e5rtCache === "string" && paths.e5rtCache && resolved === path.resolve(paths.e5rtCache)) return true;
+  return false;
+}
+
+function legacyCompiledCacheTargets(paths) {
+  if (!paths || typeof paths !== "object") return [];
+  const targets = [];
+  if (
+    typeof paths.legacyCoremlCache === "string" && paths.legacyCoremlCache
+    && typeof paths.legacyModel === "string" && paths.legacyModel
+    && typeof paths.legacyRoot === "string" && paths.legacyRoot
+    && path.basename(paths.legacyCoremlCache) === "coreml"
+    && isSubpath(paths.legacyRoot, paths.legacyModel)
+    && !isManagedPrivacyPath(paths.legacyCoremlCache, paths)
+    && isRealDirectory(paths.legacyRoot)
+  ) {
+    targets.push([paths.legacyCoremlCache, paths.legacyModel]);
+  }
+  if (
+    typeof paths.legacyE5rtCache === "string" && paths.legacyE5rtCache
+    && path.basename(paths.legacyE5rtCache) === "com.apple.e5rt.e5bundlecache"
+    && !isManagedPrivacyPath(paths.legacyE5rtCache, paths)
+  ) {
+    const parent = path.dirname(paths.legacyE5rtCache);
+    const grandParent = path.dirname(parent);
+    if (isRealDirectory(grandParent)) {
+      targets.push([paths.legacyE5rtCache, parent]);
+    }
+  }
+  return targets;
+}
+
+export function hasLegacyCompiledPrivacyCache(paths) {
+  return legacyCompiledCacheTargets(paths).some(([target, parent]) => isSafeCacheDirectory(target, parent));
+}
+
+export async function clearLegacyCompiledPrivacyCaches(paths) {
+  let cleared = false;
+  for (const [target, parent] of legacyCompiledCacheTargets(paths)) {
+    if (!isSafeCacheDirectory(target, parent)) continue;
+    await fsPromises.rm(target, { recursive: true, force: true });
+    cleared = true;
+  }
+  return cleared;
+}
+
 export function hasLegacyPrivacyInstall(paths) {
   if (!paths || typeof paths !== "object" || typeof paths.legacyRoot !== "string" || !paths.legacyRoot) return false;
   if (paths.root && path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return false;

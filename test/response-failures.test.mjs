@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { createClaudeGatewayHandler } from "../src/claude-gateway.mjs";
 import { createFailureHistory } from "../src/failure-history.mjs";
+import { createRequestAdmission, REQUEST_ADMISSION_ERROR_CODES } from "../src/request-admission.mjs";
+import { runWithRequestContext } from "../src/request-context.mjs";
 import {
   createResponseFailureDiagnostics,
   formatResponseFailureLog,
@@ -800,4 +805,321 @@ test("failure history strictly caps total serialized JSON within 512 KiB and pre
   writerOnHuge.record({ application: "claude_app", model: "mai-code-2.1", origin: "upstream_http", http_status: 504, upstream_attempts: 1 });
   assert.equal(await writerOnHuge.flush(), false);
   assert.equal((await fs.stat(hugeFile)).size, Buffer.byteLength(hugeContent));
+});
+
+test("failure history persists low-cardinality error reasons, rejects arbitrary upstream strings, stays backward compatible, and fits 512 KiB", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-reasons-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const baseAt = Date.parse("2026-11-22T08:00:00Z");
+  const file = path.join(dir, "history.json");
+  let at = baseAt;
+
+  // 1. Seed legacy row without last.reason and a tampered row with an unsafe secret-like reason.
+  await fs.writeFile(file, JSON.stringify({
+    rows: [
+      {
+        hour: baseAt,
+        application: "codex_cli",
+        model: "gpt-legacy",
+        phase: "upstream",
+        count: 1,
+        last: { at: baseAt + 1000, status: 502, request_id: null, client_request_id: null },
+      },
+      {
+        hour: baseAt,
+        application: "codex_cli",
+        model: "gpt-tampered",
+        phase: "upstream",
+        count: 1,
+        last: { at: baseAt + 2000, status: 500, request_id: null, client_request_id: null, reason: "Bearer secret_token_xyz" },
+      },
+    ],
+    writers: [],
+  }));
+
+  const history = createFailureHistory({ file, now: () => at });
+  const initialGroups = new Map(history.snapshot().groups.map(group => [group.model, group]));
+  assert.equal(initialGroups.get("gpt-legacy").last.reason, undefined, "legacy rows without reason remain readable");
+  assert.equal(initialGroups.get("gpt-tampered").last.reason, undefined, "unsafe persisted reasons are stripped on load");
+
+  // 2. Record representative transport, timeout, safe upstream, empty-body, spoofed upstream, privacy, admission, and stream failures.
+  const cases = [
+    { model: "m-econnreset", details: { application: "codex_app", model: "m-econnreset", origin: "transport", code: "ccdx_api_network_unavailable", http_status: 502, upstream_attempts: 1, transport: { code: "ECONNRESET" } }, expected: "transport_econnreset" },
+    { model: "m-hdr-timeout", details: { application: "codex_app", model: "m-hdr-timeout", origin: "transport", code: "upstream_timeout", http_status: 504, upstream_attempts: 1, attempt_timings: [{ body_sent_ms: 12, headers_ms: null }], transport: { code: "UND_ERR_HEADERS_TIMEOUT" } }, expected: "transport_und_err_headers_timeout" },
+    { model: "m-abort-timeout", details: { application: "codex_app", model: "m-abort-timeout", origin: "transport", code: "upstream_timeout", http_status: 504, upstream_attempts: 1, attempt_timings: [{ body_sent_ms: 12, headers_ms: null }], transport: { code: "unknown" } }, expected: "upstream_timeout" },
+    { model: "m-transport-generic", details: { application: "codex_app", model: "m-transport-generic", origin: "transport", code: "ccdx_api_network_unavailable", http_status: 502, upstream_attempts: 1, transport: { code: "unknown" } }, expected: "transport_error" },
+    { model: "m-quota", details: { application: "claude_code", model: "m-quota", origin: "upstream_http", http_status: 429, upstream_code: "credit_balance_exhausted", code: "vendor_x", upstream_attempts: 1 }, expected: "credit_balance_exhausted" },
+    { model: "m-empty-body", details: { application: "claude_code", model: "m-empty-body", origin: "upstream_http", http_status: 502, error_body: "empty", upstream_attempts: 1 }, expected: "ccdx_upstream_empty_error_body" },
+    { model: "m-overloaded-type", details: { application: "claude_code", model: "m-overloaded-type", origin: "upstream_http", http_status: 529, code: "upstream_error", error_type: "overloaded_error", upstream_attempts: 1 }, expected: "overloaded_error" },
+    { model: "m-spoofed-local", details: { application: "claude_code", model: "m-spoofed-local", origin: "upstream_http", http_status: 500, code: "ccdx_privacy_busy", upstream_attempts: 1 }, expected: "http_500" },
+    { model: "m-arbitrary-secret", details: { application: "claude_code", model: "m-arbitrary-secret", origin: "upstream_http", http_status: 503, code: "req_user_secret_99999", upstream_attempts: 1 }, expected: "http_503" },
+    { model: "m-privacy", details: { application: "codex_app", model: "m-privacy", origin: "privacy", http_status: 503, code: "ccdx_privacy_check_timeout", upstream_attempts: 0 }, expected: "ccdx_privacy_check_timeout" },
+    { model: "m-admission", details: { application: "claude_app", model: "m-admission", origin: "source_admission", http_status: 503, code: "ccdx_source_queue_full", upstream_attempts: 0 }, expected: "ccdx_source_queue_full" },
+    { model: "m-stream-drop", details: { application: "gemini_app", model: "m-stream-drop", origin: "upstream_event", http_status: 200, upstream_attempts: 1, transport: { code: "ERR_STREAM_PREMATURE_CLOSE" } }, expected: "transport_err_stream_premature_close" },
+    { model: "m-stream-unknown", details: { application: "gemini_app", model: "m-stream-unknown", origin: "upstream_event", http_status: 200, code: "vendor_custom_987", upstream_attempts: 1 }, expected: "upstream_stream_error" },
+  ];
+  for (const item of cases) {
+    at += 1000;
+    history.record(item.details);
+  }
+  assert.equal(await history.flush(), true);
+
+  const rawText = await fs.readFile(file, "utf8");
+  assert.doesNotMatch(rawText, /secret_token_xyz|req_user_secret_99999|vendor_custom_987/);
+  const reloaded = new Map(createFailureHistory({ file, now: () => at }).snapshot().groups.map(group => [group.model, group]));
+  for (const item of cases) {
+    assert.equal(reloaded.get(item.model)?.last?.reason, item.expected, `reason mismatch for ${item.model}`);
+  }
+
+  // 3. Worst-case 24h x 31 long-model rows carrying the longest valid reason still compact strictly <= 512 KiB.
+  const denseReasonFile = path.join(dir, "dense-reason-history.json");
+  const makeId = n => `20000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const longModel = `gpt-5.4-codex.${"preview.".repeat(12)}v`;
+  const longestReason = "ccdx_antigravity_continuation_checkpoint_pending_tools";
+  const rows = [];
+  const writerRows = [];
+  for (let h = 0; h < 24; h++) {
+    const hourTs = baseAt - (23 - h) * 3600000;
+    for (let g = 0; g < 31; g++) {
+      const model = `${longModel}-${String(g).padStart(2, "0")}`;
+      rows.push({
+        hour: hourTs,
+        application: "gemini_app",
+        model,
+        phase: "local",
+        count: 3,
+        last: { at: hourTs + 1000, status: 409, request_id: makeId(h * 100 + g + 1), client_request_id: makeId(h * 100 + g + 5000), reason: longestReason },
+      });
+      writerRows.push([hourTs, "gemini_app", model, "local", 1]);
+    }
+  }
+  const writers = Array.from({ length: 5 }, (_, i) => ({ id: makeId(9000 + i), at: baseAt - (10 - i) * 1000, seq: 1, rows: writerRows }));
+  const evicted = Array.from({ length: 512 }, (_, i) => [makeId(20000 + i), baseAt - (600 - i) * 1000, 1]);
+  await fs.writeFile(denseReasonFile, JSON.stringify({ rows, writers, evicted_writers: evicted }));
+
+  const denseReader = createFailureHistory({ file: denseReasonFile, now: () => baseAt });
+  denseReader.record({ application: "gemini_app", model: `${longModel}-00`, origin: "client_validation", code: longestReason, http_status: 409, upstream_attempts: 0 });
+  assert.equal(await denseReader.flush(), true);
+  const compacted = await fs.readFile(denseReasonFile, "utf8");
+  assert.ok(Buffer.byteLength(compacted) <= 512 * 1024, `compacted reason history must be <= 512 KiB, got ${Buffer.byteLength(compacted)}`);
+  const verified = createFailureHistory({ file: denseReasonFile, now: () => baseAt }).snapshot();
+  assert.equal(verified.groups.find(g => g.model === `${longModel}-00`)?.last?.reason, longestReason);
+});
+
+test("failure history preserves real local request/supplemental admission and gateway 503 rejection reasons", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-admission-reasons-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  let at = Date.parse("2026-11-22T10:00:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+  const httpErrors = createHttpFailureDiagnostics({ history, now: () => at });
+
+  const recordThroughGatewayPath = (model, error, { route = "messages", origin = "transport" } = {}) => {
+    at += 1000;
+    httpErrors.record(buildHttpFailureDetails({
+      statusCode: error.statusCode,
+      route,
+      model,
+      code: error.code,
+      origin,
+      upstream_attempts: 0,
+      application: "claude_code",
+    }));
+  };
+
+  // 1. Trigger all 8 real request & supplemental admission rejections using createRequestAdmission.
+  const observedCodes = new Set();
+  const fullPool = createRequestAdmission({ maxBytes: 1024, maxSupplementalBytes: 1024, maxQueued: 1, waitTimeoutMs: 5000 });
+  const holdReq = { headers: { "content-length": "1024" } };
+  const releaseActive = await fullPool(holdReq);
+  const queuedMain = fullPool(holdReq);
+  await assert.rejects(fullPool(holdReq), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_request_queue_full";
+  });
+
+  const holdDecomp = await releaseActive.acquireDecompression();
+  const queuedDecomp = releaseActive.acquireDecompression();
+  await assert.rejects(releaseActive.acquireDecompression(), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decompression_queue_full";
+  });
+  holdDecomp();
+  (await queuedDecomp)();
+
+  const holdDecoded = await releaseActive.reserveDecodedBody(1024);
+  const queuedDecoded = releaseActive.reserveDecodedBody(1024);
+  await assert.rejects(releaseActive.reserveDecodedBody(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decoded_body_queue_full";
+  });
+  holdDecoded();
+  (await queuedDecoded)();
+
+  const holdHistory = await releaseActive.reserveResponseHistory(1024);
+  const queuedHistory = releaseActive.reserveResponseHistory(1024);
+  await assert.rejects(releaseActive.reserveResponseHistory(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err, { route: "responses" });
+    return err.statusCode === 503 && err.code === "ccdx_response_history_queue_full";
+  });
+  holdHistory();
+  (await queuedHistory)();
+
+  releaseActive();
+  (await queuedMain)();
+
+  const timeoutPool = createRequestAdmission({ maxBytes: 1024, maxSupplementalBytes: 1024, maxQueued: 2, waitTimeoutMs: 15 });
+  const holdTimeout = await timeoutPool(holdReq);
+  await assert.rejects(timeoutPool(holdReq), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_request_admission_timeout";
+  });
+  const holdDecompTimeout = await holdTimeout.acquireDecompression();
+  await assert.rejects(holdTimeout.acquireDecompression(), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decompression_admission_timeout";
+  });
+  holdDecompTimeout();
+  const holdDecodedTimeout = await holdTimeout.reserveDecodedBody(1024);
+  await assert.rejects(holdTimeout.reserveDecodedBody(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decoded_body_admission_timeout";
+  });
+  holdDecodedTimeout();
+  const holdHistoryTimeout = await holdTimeout.reserveResponseHistory(1024);
+  await assert.rejects(holdTimeout.reserveResponseHistory(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err, { route: "responses" });
+    return err.statusCode === 503 && err.code === "ccdx_response_history_admission_timeout";
+  });
+  holdHistoryTimeout();
+  holdTimeout();
+
+  assert.deepEqual([...observedCodes].sort(), [...REQUEST_ADMISSION_ERROR_CODES].sort());
+
+  // 2. End-to-end through the real Claude gateway error handler -> onHttpError -> buildHttpFailureDetails -> history.
+  const apiKey = "k".repeat(40);
+  const gatewayAdmission = createRequestAdmission({ maxBytes: 1024, maxQueued: 1, waitTimeoutMs: 5000 });
+  const gwHold = await gatewayAdmission({ headers: { "content-length": "1024" } });
+  const gwQueued = gatewayAdmission({ headers: { "content-length": "1024" } });
+  const gateway = createClaudeGatewayHandler({
+    provider: { id: "m365", models: () => [], client: { messages: async () => { throw new Error("should not call upstream"); } } },
+    apiKey,
+    acquireRequest: gatewayAdmission,
+  });
+  let gwEvidence = {};
+  let gwStatus = 0;
+  let gwBody = "";
+  const req = Object.assign(new PassThrough(), {
+    method: "POST",
+    url: "/v1/messages",
+    headers: {
+      host: "127.0.0.1:2026",
+      "x-api-key": apiKey,
+      "content-type": "application/json",
+      "content-length": "1024",
+      "x-ccdx-client": "claude-code",
+    },
+    socket: { remoteAddress: "127.0.0.1" },
+  });
+  const res = Object.assign(new EventEmitter(), {
+    statusCode: 200,
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    setHeader() {},
+    writeHead(status) { gwStatus = status; this.statusCode = status; this.headersSent = true; },
+    end(chunk) { if (chunk) gwBody += String(chunk); this.writableEnded = true; this.emit("finish"); },
+  });
+  const gwContext = {
+    requestId: "30000000-0000-4000-8000-000000000001",
+    model: "claude-gw-queue-full",
+    onHttpError: ev => { gwEvidence = { ...gwEvidence, ...ev }; },
+  };
+  await runWithRequestContext(gwContext, () => gateway(req, res));
+  gwHold();
+  (await gwQueued)();
+  assert.equal(gwStatus, 503);
+  assert.equal(JSON.parse(gwBody).error.code, "ccdx_request_queue_full");
+  assert.equal(gwEvidence.origin, "transport");
+  assert.equal(gwEvidence.code, "ccdx_request_queue_full");
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    ...gwEvidence,
+    statusCode: gwStatus,
+    route: "messages",
+    requestId: gwContext.requestId,
+    model: gwContext.model,
+    upstream_attempts: 0,
+    application: gwContext.application,
+  }));
+
+  // 3. Abort timeout reasons are preserved; uncoded transport/validation fallbacks keep origin defaults; upstream spoofing is rejected.
+  for (const timeoutReason of ["stream_handshake_timeout", "stream_idle_timeout", "messages_prepare_timeout", "responses_prepare_timeout", "compaction_idle_timeout"]) {
+    at += 1000;
+    httpErrors.record(buildHttpFailureDetails({
+      statusCode: 504,
+      route: "messages",
+      model: `m-${timeoutReason}`,
+      code: timeoutReason,
+      origin: "transport",
+      upstream_attempts: timeoutReason.includes("stream") ? 1 : 0,
+      application: "claude_code",
+    }));
+  }
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 502,
+    route: "messages",
+    model: "m-uncoded-transport",
+    origin: "transport",
+    upstream_attempts: 1,
+    application: "claude_code",
+  }));
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 400,
+    route: "messages",
+    model: "m-uncoded-validation",
+    origin: "client_validation",
+    upstream_attempts: 0,
+    application: "claude_code",
+  }));
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 503,
+    route: "messages",
+    model: "m-upstream-spoof-queue-full",
+    code: "ccdx_request_queue_full",
+    origin: "upstream_http",
+    upstream_attempts: 1,
+    application: "claude_code",
+  }));
+
+  assert.equal(await history.flush(), true);
+  const reloaded = new Map(createFailureHistory({ file, now: () => at }).snapshot().groups.map(group => [group.model, group]));
+  for (const code of REQUEST_ADMISSION_ERROR_CODES) {
+    const group = reloaded.get(`m-${code}`);
+    assert.equal(group?.phase, "local", `phase mismatch for ${code}`);
+    assert.equal(group?.last?.status, 503, `status mismatch for ${code}`);
+    assert.equal(group?.last?.reason, code, `reason mismatch for ${code}`);
+  }
+  const gwGroup = reloaded.get("claude-gw-queue-full");
+  assert.equal(gwGroup?.phase, "local");
+  assert.equal(gwGroup?.last?.status, 503);
+  assert.equal(gwGroup?.last?.reason, "ccdx_request_queue_full");
+
+  for (const timeoutReason of ["stream_handshake_timeout", "stream_idle_timeout", "messages_prepare_timeout", "responses_prepare_timeout", "compaction_idle_timeout"]) {
+    assert.equal(reloaded.get(`m-${timeoutReason}`)?.last?.reason, timeoutReason);
+  }
+  assert.equal(reloaded.get("m-uncoded-transport")?.last?.reason, "transport_error");
+  assert.equal(reloaded.get("m-uncoded-validation")?.last?.reason, "client_validation_error");
+  assert.equal(reloaded.get("m-upstream-spoof-queue-full")?.last?.reason, "http_503");
 });

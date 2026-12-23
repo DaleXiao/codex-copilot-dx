@@ -973,6 +973,8 @@ test("failure history preserves real local request/supplemental admission and ga
   (await queuedMain)();
 
   const timeoutPool = createRequestAdmission({ maxBytes: 1024, maxSupplementalBytes: 1024, maxQueued: 2, waitTimeoutMs: 15 });
+  const keepAlive = setTimeout(() => {}, 1000);
+  t.after(() => clearTimeout(keepAlive));
   const holdTimeout = await timeoutPool(holdReq);
   await assert.rejects(timeoutPool(holdReq), err => {
     observedCodes.add(err.code);
@@ -1001,6 +1003,7 @@ test("failure history preserves real local request/supplemental admission and ga
   });
   holdHistoryTimeout();
   holdTimeout();
+  clearTimeout(keepAlive);
 
   assert.deepEqual([...observedCodes].sort(), [...REQUEST_ADMISSION_ERROR_CODES].sort());
 

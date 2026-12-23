@@ -1446,13 +1446,16 @@ test("stale recovery classification, arm/tool-recovery refresh, dismiss canonica
 
 test("countStaleRecoveries streams with backlog > 20 and invalidates cache across local writes, peer writers, and clock transitions", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ag-stale-cache-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const day = 86_400_000;
   let clock = 100 * day;
   const owner = "github-credential:stale-cache-owner";
   const store = createAntigravityContinuationStore({ home: dir, env: {} }, { now: () => clock });
   const peerStore = createAntigravityContinuationStore({ home: dir, env: {} }, { now: () => clock });
-  t.after(() => { store.close(); peerStore.close(); });
+  t.after(() => {
+    store.close();
+    peerStore.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
 
   let scans = 0;
   const instrumentedStore = {

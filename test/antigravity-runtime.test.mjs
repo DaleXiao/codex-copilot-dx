@@ -2580,7 +2580,7 @@ test("backlog above 20 keeps full stale count off status and activity probes whi
 
   // Through the real adapter: activityProbe never calls snapshot() (or readToken()/SQLite), status/summary skip full scan, stale_count=1 returns 12.
   let readTokenCalls = 0;
-  const handler = createAdapterHandler({
+  const handler = f.createHandler({
     env: f.options.env,
     dashboardOptions: { home: f.home },
     antigravityOptions: {
@@ -2592,7 +2592,6 @@ test("backlog above 20 keeps full stale count off status and activity probes whi
       },
     },
   });
-  t.after(() => handler.cleanup?.());
 
   const getUi = url => {
     const req = Readable.from([]);

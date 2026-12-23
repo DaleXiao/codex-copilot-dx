@@ -12,6 +12,7 @@ import { httpError } from "./http-errors.mjs";
 
 const require = createRequire(import.meta.url);
 const MAX_BYTES = 256 * 1024 * 1024;
+export const ANTIGRAVITY_CONTINUATION_MAX_BYTES = MAX_BYTES;
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const MAX_PROOF_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_PROOF_CACHE_ENTRIES = 4096;
@@ -21,10 +22,13 @@ const CACHEABLE_PROOF_KINDS = new Set(["tools", "submitted", "issued", "tool-ind
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const SCOPE_RETENTION_MS = 91 * DAY;
+export const STALE_RECOVERY_AGE_MS = 7 * DAY;
+const SCHEMA_BASELINE_PAGES = 16;
 const OPAQUE_TRIM_MIN_BODY_BYTES = 1024;
 const OPAQUE_TRIM_PRESSURE_TARGET_RATIO = 0.75;
 const OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO = 0.8;
 const OPAQUE_TRIM_PROACTIVE_TARGET_RATIO = 0.65;
+const OPAQUE_TRIM_PHYSICAL_OVERFLOW_TARGET_RATIO = 0.9;
 const OPAQUE_TRIM_PROACTIVE_GRACE_MS = 24 * HOUR;
 const OPAQUE_TRIM_ACTIVE_KEEP_RECENT = 32;
 const OPAQUE_TRIM_BATCH_SIZE = 64;
@@ -35,6 +39,9 @@ const OPAQUE_TRIM_DELAY_MS = 50;
 const OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS = HOUR;
 const VACUUM_STEP_PAGES = 4096;
 const VACUUM_IDLE_THRESHOLD_PAGES = 256;
+const VACUUM_STALLED_BACKOFF_MS = 5 * 60 * 1000;
+const JOURNAL_SIZE_LIMIT_MAX_BYTES = 8 * 1024 * 1024;
+const STORAGE_BLOAT_WARN_BYTES = 32 * 1024 * 1024;
 const BUSY_TIMEOUT_MS = 500;
 
 export function continuationError(reason, message, status = 409) {
@@ -53,14 +60,14 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const directory = path.dirname(accessSettingsPath(options));
   const file = path.join(directory, "antigravity-continuation.sqlite");
   const keyFile = path.join(directory, "antigravity-continuation.key");
-  let db, key, closed = false, prunedAt = null, incrementalVacuum = false;
-  let findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery;
+  let db, key, closed = false, prunedAt = null, incrementalVacuum = false, pageSize = 4096;
+  let findRecord, findAlias, insertAlias, toolScopes, accountLinks, recoveryQuery, staleAttemptCandidatesStmt;
   let hasHistoryStmt, listKindStmt, listBoundedStmt, upsertScopeStmt, insertScopeIgnoreStmt;
   let upsertRecordStmt, deleteRecordStmt, storageBytesStmt, findAccountLinkStmt, insertAccountLinkStmt;
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
-  let pruneOldScopesStmt, dataVersionStmt, freelistCountStmt, walCheckpointPassiveStmt;
+  let pruneOldScopesStmt, dataVersionStmt, pageCountStmt, freelistCountStmt, walCheckpointPassiveStmt;
   let opaqueCandidateScopesStmt, opaqueCandidatesByScopeStmt, opaqueCandidatesSelfStmt;
-  let reclaimTimer, reclaimExhaustedAt = null;
+  let reclaimTimer, reclaimJob = null, reclaimExhaustedAt = null, vacuumStalledAt = null;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
@@ -98,10 +105,13 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         handle.exec("PRAGMA auto_vacuum = INCREMENTAL");
       }
       incrementalVacuum = handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 2;
+      pageSize = Math.max(512, Number(handle.prepare("PRAGMA page_size").get()?.page_size ?? 4096));
+      const journalLimit = Math.min(JOURNAL_SIZE_LIMIT_MAX_BYTES, Math.max(65536, Math.floor(maxBytes / 16)));
       handle.exec(`
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA journal_size_limit = ${journalLimit};
       `);
       handle.exec(`
         BEGIN IMMEDIATE;
@@ -180,11 +190,16 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         WHERE records.kind='issued' AND records.id=? AND scopes.owner=? LIMIT 3`);
       accountLinks = handle.prepare("SELECT credential, body FROM account_links WHERE owner=?");
       // Node 22 iterators need their statement to stay reachable until the read ends.
-      recoveryQuery = handle.prepare(`SELECT records.* FROM records JOIN scopes ON scope=scopes.id
+      recoveryQuery = handle.prepare(`SELECT records.*, scopes.accessed AS scopeAccessed FROM records JOIN scopes ON scope=scopes.id
         WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
         AND (? IS NULL OR EXISTS (SELECT 1 FROM records migration WHERE migration.scope=records.scope
           AND migration.kind='migration' AND migration.id=?))
         ORDER BY records.rowid DESC`);
+      staleAttemptCandidatesStmt = handle.prepare(`SELECT records.*, scopes.accessed AS scopeAccessed FROM records JOIN scopes ON scope=scopes.id
+        WHERE owner=? AND kind='attempt' AND state IN ('sent','unknown','recovery','tool_wait')
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM records migration WHERE migration.scope=records.scope
+          AND migration.kind='migration' AND migration.id=?))
+        ORDER BY scopes.accessed ASC, records.rowid ASC`);
       hasHistoryStmt = handle.prepare("SELECT 1 FROM records WHERE scope=? AND (kind<>'attempt' OR state<>'rejected') LIMIT 1");
       listKindStmt = handle.prepare("SELECT * FROM records WHERE scope=? AND kind=? ORDER BY rowid");
       listBoundedStmt = handle.prepare("SELECT rowid, * FROM records WHERE scope=? AND kind=? LIMIT ?");
@@ -229,6 +244,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
             ORDER BY rowid DESC LIMIT 1 OFFSET ?)
         ORDER BY rowid ASC
         LIMIT ?`);
+      pageCountStmt = handle.prepare("PRAGMA page_count");
       freelistCountStmt = handle.prepare("PRAGMA freelist_count");
       walCheckpointPassiveStmt = handle.prepare("PRAGMA wal_checkpoint(PASSIVE)");
       dataVersionStmt = handle.prepare("PRAGMA data_version");
@@ -312,17 +328,37 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       db.exec("PRAGMA shrink_memory;");
     } catch { /* Best-effort SQLite page-cache reclamation. */ }
   }
-  function freelistPages() {
-    if (!incrementalVacuum || !freelistCountStmt) return 0;
+  function rawFreelistPages() {
+    if (!freelistCountStmt) return 0;
     try { return Number(freelistCountStmt.get()?.freelist_count ?? 0); }
     catch { return 0; }
+  }
+  function freelistPages() {
+    return incrementalVacuum ? rawFreelistPages() : 0;
+  }
+  function totalPhysicalDataBytes() {
+    if (!pageCountStmt) return 0;
+    try {
+      const pages = Number(pageCountStmt.get()?.page_count ?? 0);
+      return Math.max(0, pages - SCHEMA_BASELINE_PAGES) * pageSize;
+    } catch { return 0; }
+  }
+  function livePhysicalDataBytes() {
+    if (!pageCountStmt) return 0;
+    try {
+      const pages = Number(pageCountStmt.get()?.page_count ?? 0);
+      return Math.max(0, pages - rawFreelistPages() - SCHEMA_BASELINE_PAGES) * pageSize;
+    } catch { return 0; }
+  }
+  function effectiveStorageBytes() {
+    return Math.max(storageBytesStmt.get().bytes, livePhysicalDataBytes());
   }
   function maintainStorage({ truncateWal = false } = {}) {
     try {
       const freelist = freelistPages();
       if (freelist > 0) db.exec(`PRAGMA incremental_vacuum(${Math.min(freelist, VACUUM_STEP_PAGES)});`);
       const passive = walCheckpointPassiveStmt?.get();
-      if (truncateWal && passive && passive.busy === 0 && passive.log > 0 && passive.checkpointed === passive.log) {
+      if (truncateWal && passive && passive.busy === 0 && passive.checkpointed === passive.log) {
         db.exec("PRAGMA busy_timeout = 0;");
         try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); }
         finally { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`); }
@@ -360,10 +396,15 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     evictCachedProof(row.scope, row.kind, row.id, row.state);
     return true;
   }
-  function trimOpaqueBatch(rows, targetBytes, maxBatchBytes = OPAQUE_TRIM_BATCH_BYTES) {
+  function trimOpaqueBatch(
+    rows,
+    targetBytes,
+    maxBatchBytes = OPAQUE_TRIM_BATCH_BYTES,
+    measureBytes = () => storageBytesStmt.get().bytes,
+  ) {
     let reclaimed = false, processed = 0, bytes = 0;
     for (const candidate of rows) {
-      if (storageBytesStmt.get().bytes <= targetBytes || bytes >= maxBatchBytes) break;
+      if (measureBytes() <= targetBytes || bytes >= maxBatchBytes) break;
       processed++;
       const row = findRecord.get(candidate.scope, "tools", candidate.id);
       if (!row) continue;
@@ -395,29 +436,77 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     return batch;
   }
   // Commit and yield between batches so other clients can use the same event loop.
-  function scheduleOpaqueReclaim(scope, time, { force = false } = {}) {
-    if (closed || !db || reclaimTimer) return;
-    if (!force && reclaimExhaustedAt !== null && time - reclaimExhaustedAt < OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS) return;
+  function scheduleOpaqueReclaim(scope, time, { force = false, vacuumOnly = false } = {}) {
+    if (closed || !db) return;
     const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
     const target = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TARGET_RATIO);
-    const initialBytes = storageBytesStmt.get().bytes;
-    if (!force ? initialBytes <= trigger : initialBytes <= target) return;
-    let cursor, reclaimed = false, vacuuming = false;
+    const physicalOverflowTarget = Math.floor(maxBytes * OPAQUE_TRIM_PHYSICAL_OVERFLOW_TARGET_RATIO);
+    const canTrim = !vacuumOnly
+      && (force || reclaimExhaustedAt === null || time - reclaimExhaustedAt >= OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS);
+    const initialEffective = canTrim ? effectiveStorageBytes() : 0;
+    const needsTrim = canTrim && (!force ? initialEffective > trigger : initialEffective > target);
+    if (reclaimTimer && reclaimJob) {
+      const scopeChanged = reclaimJob.scope !== scope;
+      reclaimJob.scope = scope;
+      if (force) reclaimJob.force = true;
+      if (needsTrim) {
+        if (reclaimJob.vacuuming) {
+          reclaimJob.vacuuming = false;
+          reclaimJob.tier = 0;
+          reclaimJob.cursor = undefined;
+          reclaimJob.tier0MaxAccessed = null;
+          reclaimJob.restart = false;
+        } else if (!reclaimJob.started) {
+          reclaimJob.tier = 0;
+          reclaimJob.cursor = undefined;
+          reclaimJob.tier0MaxAccessed = null;
+        } else if (scopeChanged || force) {
+          reclaimJob.restart = true;
+        }
+      }
+      return;
+    }
+    const currentFreelist = freelistPages();
+    const canVacuum = currentFreelist >= VACUUM_IDLE_THRESHOLD_PAGES
+      && (force || vacuumStalledAt === null || time - vacuumStalledAt >= VACUUM_STALLED_BACKOFF_MS);
+    const needsVacuum = canVacuum && (vacuumOnly || force || totalPhysicalDataBytes() > trigger);
+    if (!needsTrim && !needsVacuum) return;
+    reclaimJob = {
+      scope,
+      force,
+      tier: 0,
+      cursor: undefined,
+      tier0MaxAccessed: null,
+      reclaimed: false,
+      vacuuming: !needsTrim,
+      started: false,
+      restart: false,
+    };
     const schedule = () => {
-      if (!closed && db) reclaimTimer = setTimeout(step, OPAQUE_TRIM_DELAY_MS).unref();
+      if (!closed && db && reclaimJob) reclaimTimer = setTimeout(step, OPAQUE_TRIM_DELAY_MS).unref();
     };
     function step() {
       reclaimTimer = undefined;
-      if (closed || !db) return;
+      const job = reclaimJob;
+      if (closed || !db || !job) {
+        reclaimJob = null;
+        return;
+      }
       try {
-        if (!vacuuming) {
+        const stepTime = now();
+        job.started = true;
+        if (!job.vacuuming) {
           const outcome = transaction(() => {
-            if (storageBytesStmt.get().bytes <= target) return { done: true, reachedTarget: true };
-            const batch = oldestOpaqueOther(scope, time - OPAQUE_TRIM_PROACTIVE_GRACE_MS, cursor);
-            const result = trimOpaqueBatch(batch, target);
-            if (result.reclaimed) { clearReadCaches();reclaimed = true; }
-            if (result.processed) cursor = batch[result.processed - 1];
-            const reachedTarget = storageBytesStmt.get().bytes <= target;
+            const activeTarget = job.tier === 0 ? target : physicalOverflowTarget;
+            const measure = job.tier === 0 ? effectiveStorageBytes : livePhysicalDataBytes;
+            const maxAccessed = job.tier === 0 ? stepTime - OPAQUE_TRIM_PROACTIVE_GRACE_MS : Number.MAX_SAFE_INTEGER;
+            if (job.tier === 0) job.tier0MaxAccessed = maxAccessed;
+            if (measure() <= activeTarget) return { done: true, reachedTarget: true };
+            const batch = oldestOpaqueOther(job.scope, maxAccessed, job.cursor);
+            const result = trimOpaqueBatch(batch, activeTarget, OPAQUE_TRIM_BATCH_BYTES, measure);
+            if (result.reclaimed) { clearReadCaches();job.reclaimed = true; }
+            if (result.processed) job.cursor = batch[result.processed - 1];
+            const reachedTarget = measure() <= activeTarget;
             const more = !reachedTarget && (result.processed < batch.length || batch.length === OPAQUE_TRIM_BATCH_SIZE);
             return { done: !more, reachedTarget };
           });
@@ -425,15 +514,46 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
             schedule();
             return;
           }
-          reclaimExhaustedAt = outcome.reachedTarget ? null : now();
-          if (!reclaimed) return;
-          vacuuming = true;
+          if (!outcome.reachedTarget && job.restart) {
+            job.restart = false;
+            job.tier = 0;
+            job.cursor = undefined;
+            job.tier0MaxAccessed = null;
+            schedule();
+            return;
+          }
+          if (job.tier === 0 && !outcome.reachedTarget && livePhysicalDataBytes() > maxBytes) {
+            job.tier = 1;
+            const boundary = job.tier0MaxAccessed ?? (stepTime - OPAQUE_TRIM_PROACTIVE_GRACE_MS);
+            job.cursor = { accessed: boundary, scopeRowid: Number.MAX_SAFE_INTEGER, rowid: 0 };
+            schedule();
+            return;
+          }
+          reclaimExhaustedAt = job.tier === 0 && outcome.reachedTarget ? null : stepTime;
+          if (!job.reclaimed && freelistPages() < VACUUM_IDLE_THRESHOLD_PAGES) {
+            reclaimJob = null;
+            return;
+          }
+          job.vacuuming = true;
         }
         const before = freelistPages();
         maintainStorage({ truncateWal: true });
         const after = freelistPages();
-        if (after >= VACUUM_IDLE_THRESHOLD_PAGES && after < before) schedule();
-      } catch { /* Continue serving requests if best-effort maintenance fails. */ }
+        if (after >= VACUUM_IDLE_THRESHOLD_PAGES) {
+          if (after < before) {
+            vacuumStalledAt = null;
+            schedule();
+            return;
+          }
+          vacuumStalledAt = now();
+        } else {
+          vacuumStalledAt = null;
+        }
+        reclaimJob = null;
+      } catch {
+        reclaimJob = null;
+        /* Continue serving requests if best-effort maintenance fails. */
+      }
     }
     schedule();
   }
@@ -675,7 +795,12 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
             modelRoutes[index] = scope;
           }
         });
-        if (reclaimed) maintainStorage();
+        if (reclaimed) {
+          maintainStorage();
+          if (freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES) {
+            scheduleOpaqueReclaim(scopeId(known[0]), now(), { vacuumOnly: true });
+          }
+        }
         const aliases = [];
         for (let index = 0; index < ids.length; index++) {
           if (channelKeys && !channelRoutes[index]) aliases.push(channelKeys[index]);
@@ -728,11 +853,20 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           throw error;
         }
         if (pruneDue) prunedAt = time;
-        if (storageBytesStmt.get().bytes > Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO)) {
+        const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
+        if (effectiveStorageBytes() > trigger) {
           scheduleOpaqueReclaim(currentScopeId, time);
+        } else if (freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES && totalPhysicalDataBytes() > trigger) {
+          scheduleOpaqueReclaim(currentScopeId, time, { vacuumOnly: true });
         }
-        if (reclaimed || (pruneDue && freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES)) maintainStorage();
-        else if (pruneDue) shrinkMemory();
+        if (reclaimed || (pruneDue && freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES)) {
+          maintainStorage({ truncateWal: pruneDue });
+          if (freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES) {
+            scheduleOpaqueReclaim(currentScopeId, time, { vacuumOnly: true });
+          }
+        } else if (pruneDue) {
+          shrinkMemory();
+        }
         return value;
       });
     },
@@ -742,11 +876,24 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         const recoveries = [];
         for (const row of recoveryQuery.iterate(ownerId(owner), migrationId, migrationId)) {
           const record = read(row);
-          if (!visible(record, (kind, id) => read(findRecord.get(row.scope, kind, id)))) continue;
-          recoveries.push({ record, scope: row.scope, kind: row.kind });
+          if (!visible(record, (kind, id) => read(findRecord.get(row.scope, kind, id)), row.scopeAccessed)) continue;
+          recoveries.push({ record, scope: row.scope, kind: row.kind, accessed: row.scopeAccessed });
           if (recoveries.length === 20) break;
         }
         return recoveries;
+      });
+    },
+    countStaleRecoveries(owner, isStale = () => false, migrationId = null) {
+      if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return 0;
+      return guarded(() => {
+        let count = 0;
+        for (const row of staleAttemptCandidatesStmt.all(ownerId(owner), migrationId, migrationId)) {
+          let record;
+          try { record = read(row); }
+          catch { continue; }
+          if (isStale(record, (kind, id) => read(findRecord.get(row.scope, kind, id)), row.scopeAccessed)) count++;
+        }
+        return count;
       });
     },
     arm(owner, ticket, validate) {
@@ -755,26 +902,85 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
         const record = read(row), state = "recovery";
         validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
-        const value = { ...record.value };
+        const time = now();
+        const value = { ...record.value, armedAt: time };
         const body = sealContextCompaction(JSON.stringify(value), {
           key, scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]), maxBytes: MAX_RECORD_BYTES,
         });
         updateRecordStateBodyStmt.run(state, body, row.scope, row.kind, row.id);
+        upsertScopeStmt.run(row.scope, ownerId(owner), time, 0);
       }));
+    },
+    dismiss(owner, ticket, validate) {
+      if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) {
+        throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
+      }
+      return guarded(() => {
+        const time = now();
+        transaction(() => {
+          const row = findArmAttemptStmt.get(ownerId(owner), ticket);
+          if (!row) throw continuationError("recovery_expired", "This Antigravity recovery is no longer available.");
+          const record = read(row);
+          validate?.(record, (kind, id) => read(findRecord.get(row.scope, kind, id)));
+          retireAttemptRow(row, record);
+          clearReadCaches();
+        });
+        reclaimExhaustedAt = null;
+        maintainStorage({ truncateWal: true });
+        const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
+        if (effectiveStorageBytes() > trigger) {
+          scheduleOpaqueReclaim("", time);
+        } else if (freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES) {
+          scheduleOpaqueReclaim("", time, { vacuumOnly: true });
+        }
+      });
+    },
+    dismissStale(owner, canDismiss = () => false, migrationId = null) {
+      if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return { dismissed: 0 };
+      return guarded(() => {
+        const time = now();
+        const dismissed = transaction(() => {
+          let count = 0;
+          for (const row of staleAttemptCandidatesStmt.all(ownerId(owner), migrationId, migrationId)) {
+            let record;
+            try { record = read(row); }
+            catch { continue; }
+            if (!canDismiss(record, (kind, id) => read(findRecord.get(row.scope, kind, id)), row.scopeAccessed)) continue;
+            retireAttemptRow(row, record);
+            count++;
+          }
+          if (count > 0) clearReadCaches();
+          return count;
+        });
+        if (dismissed > 0) {
+          reclaimExhaustedAt = null;
+          maintainStorage({ truncateWal: true });
+          const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
+          if (effectiveStorageBytes() > trigger) {
+            scheduleOpaqueReclaim("", time);
+          } else if (freelistPages() >= VACUUM_IDLE_THRESHOLD_PAGES) {
+            scheduleOpaqueReclaim("", time, { vacuumOnly: true });
+          }
+        }
+        return { dismissed };
+      });
     },
     close() {
       closed = true;
       clearTimeout(reclaimTimer);
       reclaimTimer = undefined;
+      reclaimJob = null;
       reclaimExhaustedAt = null;
+      vacuumStalledAt = null;
       db?.close();
-      db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = undefined;
+      db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = staleAttemptCandidatesStmt = undefined;
       hasHistoryStmt = listKindStmt = listBoundedStmt = upsertScopeStmt = insertScopeIgnoreStmt = undefined;
       upsertRecordStmt = deleteRecordStmt = storageBytesStmt = findAccountLinkStmt = insertAccountLinkStmt = undefined;
       findScopeOwnerStmt = updateScopeOwnerStmt = wireModelsStmt = findArmAttemptStmt = updateRecordStateBodyStmt = undefined;
-      pruneOldScopesStmt = dataVersionStmt = freelistCountStmt = walCheckpointPassiveStmt = undefined;
+      pruneOldScopesStmt = dataVersionStmt = pageCountStmt = freelistCountStmt = walCheckpointPassiveStmt = undefined;
       opaqueCandidateScopesStmt = opaqueCandidatesByScopeStmt = opaqueCandidatesSelfStmt = undefined;
       incrementalVacuum = false;
+      pageSize = 4096;
       lastDataVersion = null;
       referencedModelsCache = null;
       recordQueries.clear();
@@ -784,6 +990,62 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       recentProofBytes = 0;
     },
   };
+  function retireAttemptRow(row, record) {
+    const state = "abandoned";
+    const body = sealContextCompaction(JSON.stringify(record.value), {
+      key,
+      scope: JSON.stringify(["antigravity-continuation", row.scope, row.kind, row.id, state]),
+      maxBytes: MAX_RECORD_BYTES,
+    });
+    updateRecordStateBodyStmt.run(state, body, row.scope, row.kind, row.id);
+    deleteRecordStmt.run(row.scope, "checkpoint", row.id);
+    if (Array.isArray(record.value?.ids) && record.value.ids.length > 0) {
+      const hasUnsubmitted = record.value.ids.some(callId => {
+        if (typeof callId !== "string" || !callId) return false;
+        const receipt = findRecord.get(row.scope, "submitted", hash("submitted-call", callId));
+        return receipt?.state !== "sent";
+      });
+      if (hasUnsubmitted) {
+        const toolKeyId = hash("call-ids", JSON.stringify([...record.value.ids].sort()));
+        const toolsRow = findRecord.get(row.scope, "tools", toolKeyId);
+        if (toolsRow?.state === "verified") {
+          let proof;
+          try { proof = read(toolsRow); }
+          catch { proof = null; }
+          if (proof?.value && Array.isArray(proof.value.issued) && typeof proof.value.fingerprint === "string") {
+            const abandonedProof = { issued: proof.value.issued, fingerprint: proof.value.fingerprint };
+            const toolsBody = sealContextCompaction(JSON.stringify(abandonedProof), {
+              key,
+              scope: JSON.stringify(["antigravity-continuation", row.scope, "tools", toolKeyId, state]),
+              maxBytes: MAX_RECORD_BYTES,
+            });
+            updateRecordStateBodyStmt.run(state, toolsBody, row.scope, "tools", toolKeyId);
+            evictCachedProof(row.scope, "tools", toolKeyId, "verified");
+          }
+        }
+      }
+    }
+    const savedBatchRow = findRecord.get(row.scope, "batch", row.id);
+    if (savedBatchRow?.state === "pending") {
+      let savedBatch;
+      try { savedBatch = read(savedBatchRow); }
+      catch { savedBatch = null; }
+      if (savedBatch?.value && typeof savedBatch.value === "object") {
+        const abandonedBatch = {
+          ...savedBatch.value,
+          calls: null,
+          members: [],
+          reasoning: null,
+        };
+        const batchBody = sealContextCompaction(JSON.stringify(abandonedBatch), {
+          key,
+          scope: JSON.stringify(["antigravity-continuation", row.scope, "batch", row.id, state]),
+          maxBytes: MAX_RECORD_BYTES,
+        });
+        updateRecordStateBodyStmt.run(state, batchBody, row.scope, "batch", row.id);
+      }
+    }
+  }
 }
 
 function continuationStorageFile(options = {}) {
@@ -798,7 +1060,14 @@ function sqliteFileBytes(file) {
   return total;
 }
 
-export function inspectAntigravityContinuationStorage(options = {}) {
+function sqliteWalBytes(file) {
+  try { return fs.statSync(file + "-wal").size; } catch { return 0; }
+}
+
+export function inspectAntigravityContinuationStorage(
+  options = {},
+  { maxBytes = MAX_BYTES, now = Date.now, staleRecoveryAgeMs = STALE_RECOVERY_AGE_MS } = {},
+) {
   const file = continuationStorageFile(options);
   if (!fs.existsSync(file)) {
     return {
@@ -807,13 +1076,22 @@ export function inspectAntigravityContinuationStorage(options = {}) {
       file,
       autoVacuum: null,
       needsVacuumMigration: false,
+      needsCompaction: false,
+      overBudget: false,
+      maxBytes,
       bytes: 0,
+      logicalBytes: null,
+      walBytes: 0,
       pageCount: 0,
       pageSize: 0,
       freelistPages: 0,
+      freelistBytes: 0,
+      staleRecoveryCount: 0,
+      staleRecoveryAgeMs,
     };
   }
   const bytes = sqliteFileBytes(file);
+  const walBytes = sqliteWalBytes(file);
   let handle;
   try {
     const { DatabaseSync } = require("node:sqlite");
@@ -822,16 +1100,41 @@ export function inspectAntigravityContinuationStorage(options = {}) {
     const pageCount = Number(handle.prepare("PRAGMA page_count").get()?.page_count ?? 0);
     const pageSize = Number(handle.prepare("PRAGMA page_size").get()?.page_size ?? 0);
     const freelistPages = Number(handle.prepare("PRAGMA freelist_count").get()?.freelist_count ?? 0);
+    const freelistBytes = freelistPages * pageSize;
+    let logicalBytes = null;
+    try {
+      const value = handle.prepare("SELECT bytes FROM storage WHERE id = 1").get()?.bytes;
+      if (typeof value === "number" && Number.isFinite(value)) logicalBytes = value;
+    } catch { /* Minimal or legacy fixtures without storage table. */ }
+    let staleRecoveryCount = 0;
+    try {
+      const cutoff = now() - staleRecoveryAgeMs;
+      staleRecoveryCount = Number(handle.prepare(`SELECT COUNT(*) AS count
+        FROM records r JOIN scopes s ON s.id = r.scope
+        WHERE r.kind = 'attempt' AND r.state IN ('sent','unknown','recovery','tool_wait')
+          AND s.accessed <= ?`).get(cutoff)?.count ?? 0);
+    } catch { /* Minimal fixtures without records/scopes tables. */ }
+    const overBudget = bytes > maxBytes;
+    const needsCompaction = autoVacuum === 2 && pageCount > 0
+      && (overBudget || freelistBytes >= STORAGE_BLOAT_WARN_BYTES || walBytes >= STORAGE_BLOAT_WARN_BYTES);
     return {
       exists: true,
       valid: autoVacuum >= 0,
       file,
       autoVacuum,
       needsVacuumMigration: autoVacuum === 0 && pageCount > 0,
+      needsCompaction,
+      overBudget,
+      maxBytes,
       bytes,
+      logicalBytes,
+      walBytes,
       pageCount,
       pageSize,
       freelistPages,
+      freelistBytes,
+      staleRecoveryCount,
+      staleRecoveryAgeMs,
     };
   } catch {
     return {
@@ -840,20 +1143,28 @@ export function inspectAntigravityContinuationStorage(options = {}) {
       file,
       autoVacuum: null,
       needsVacuumMigration: false,
+      needsCompaction: false,
+      overBudget: bytes > maxBytes,
+      maxBytes,
       bytes,
+      logicalBytes: null,
+      walBytes,
       pageCount: 0,
       pageSize: 0,
       freelistPages: 0,
+      freelistBytes: 0,
+      staleRecoveryCount: 0,
+      staleRecoveryAgeMs,
     };
   } finally {
     try { handle?.close(); } catch {}
   }
 }
 
-export function migrateAntigravityContinuationStorage(options = {}) {
+export function migrateAntigravityContinuationStorage(options = {}, { compact = false, maxBytes = MAX_BYTES } = {}) {
   const file = continuationStorageFile(options);
   if (!fs.existsSync(file)) {
-    return { status: "not_applicable", changed: false, file, autoVacuum: null, beforeBytes: 0, afterBytes: 0 };
+    return { status: "not_applicable", changed: false, file, autoVacuum: null, beforeBytes: 0, afterBytes: 0, overBudget: false };
   }
   const beforeBytes = sqliteFileBytes(file);
   let handle;
@@ -863,12 +1174,50 @@ export function migrateAntigravityContinuationStorage(options = {}) {
     handle.exec("PRAGMA busy_timeout = 500;");
     const current = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
     if (current === 2) {
-      return { status: "unchanged", changed: false, file, autoVacuum: 2, beforeBytes, afterBytes: beforeBytes };
+      if (!compact) {
+        return {
+          status: "unchanged",
+          changed: false,
+          file,
+          autoVacuum: 2,
+          beforeBytes,
+          afterBytes: beforeBytes,
+          overBudget: beforeBytes > maxBytes,
+        };
+      }
+      handle.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(file, 0o600); } catch {}
+      }
+      const verified = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+      handle.close();
+      handle = undefined;
+      const afterBytes = sqliteFileBytes(file);
+      const overBudget = afterBytes > maxBytes;
+      const shrank = afterBytes < beforeBytes;
+      return {
+        status: verified !== 2 || overBudget ? "needs_review" : shrank ? "fixed_verified" : "unchanged",
+        changed: shrank,
+        compacted: true,
+        overBudget,
+        file,
+        autoVacuum: verified,
+        beforeBytes,
+        afterBytes,
+      };
     }
     if (current !== 0) {
-      return { status: "preserved", changed: false, file, autoVacuum: current, beforeBytes, afterBytes: beforeBytes };
+      return {
+        status: "preserved",
+        changed: false,
+        file,
+        autoVacuum: current,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        overBudget: beforeBytes > maxBytes,
+      };
     }
-    handle.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    handle.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     if (process.platform !== "win32") {
       try { fs.chmodSync(file, 0o600); } catch {}
     }
@@ -879,6 +1228,7 @@ export function migrateAntigravityContinuationStorage(options = {}) {
     return {
       status: verified === 2 ? "fixed_verified" : "needs_review",
       changed: verified === 2,
+      overBudget: afterBytes > maxBytes,
       file,
       autoVacuum: verified,
       beforeBytes,
@@ -887,13 +1237,15 @@ export function migrateAntigravityContinuationStorage(options = {}) {
   } catch (error) {
     const msg = String(error?.message || "");
     const busy = error?.errcode === 5 || error?.errcode === 6 || /database is locked|database is busy/i.test(msg);
+    const afterBytes = sqliteFileBytes(file);
     return {
       status: busy ? "busy" : "needs_review",
       changed: false,
+      overBudget: afterBytes > maxBytes,
       file,
       autoVacuum: null,
       beforeBytes,
-      afterBytes: sqliteFileBytes(file),
+      afterBytes,
     };
   } finally {
     try { handle?.close(); } catch {}

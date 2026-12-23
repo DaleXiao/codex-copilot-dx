@@ -417,13 +417,41 @@ export async function collectDoctorChecks({
 
   try {
     const continuationStorage = inspectAntigravityContinuationStorage({ home, env });
-    if (continuationStorage?.exists && continuationStorage.valid && continuationStorage.needsVacuumMigration) {
-      checks.push({
-        id: "antigravity-continuation-storage",
-        kind: "warn",
-        message: "Antigravity continuation database uses legacy auto_vacuum=NONE and cannot shrink freed pages; stop CCDX and run ccdx doctor --fix",
-        fix: "ccdx doctor --fix",
-      });
+    if (continuationStorage?.exists && continuationStorage.valid) {
+      if (continuationStorage.needsVacuumMigration) {
+        checks.push({
+          id: "antigravity-continuation-storage",
+          kind: "warn",
+          message: "Antigravity continuation database uses legacy auto_vacuum=NONE and cannot shrink freed pages; stop CCDX and run ccdx doctor --fix",
+          fix: "ccdx doctor --fix",
+        });
+      } else if (continuationStorage.needsCompaction) {
+        const reasons = [];
+        if (continuationStorage.overBudget) {
+          reasons.push(`exceeds ${formatCacheBytes(continuationStorage.maxBytes)} physical budget`);
+        }
+        if (continuationStorage.freelistBytes > 0) {
+          reasons.push(`${formatCacheBytes(continuationStorage.freelistBytes)} reclaimable freelist`);
+        }
+        if (continuationStorage.walBytes > 0) {
+          reasons.push(`${formatCacheBytes(continuationStorage.walBytes)} WAL`);
+        }
+        checks.push({
+          id: "antigravity-continuation-storage",
+          kind: "warn",
+          message: `Antigravity continuation database (${formatCacheBytes(continuationStorage.bytes)}: ${reasons.join(", ")}); stop CCDX and run ccdx doctor --fix to compact`,
+          fix: "ccdx doctor --fix",
+        });
+      }
+      if (continuationStorage.staleRecoveryCount > 0) {
+        const n = continuationStorage.staleRecoveryCount;
+        checks.push({
+          id: "antigravity-stale-recoveries",
+          kind: "warn",
+          message: `Antigravity continuation storage has ${n} stale recovery ${n === 1 ? "record" : "records"} older than 7 days pinning old conversation scopes; run ccdx app antigravity recover --prune-stale`,
+          fix: "ccdx app antigravity recover --prune-stale",
+        });
+      }
     }
   } catch { /* Read-only SQLite storage inspection is best-effort. */ }
 

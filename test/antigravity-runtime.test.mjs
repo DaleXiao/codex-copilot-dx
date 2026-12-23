@@ -2426,3 +2426,95 @@ test("Google-mode Copilot conversations expose and arm non-legacy recoveries wit
   assert.match(resumed.text, /recovered in google mode/);
   assert.equal(runtime.snapshot().recoveries.some(item => item.id === row.id), false);
 });
+
+test("antigravity runtime exposes stale_recoveries and supports confirmed dismiss-recovery and dismiss-stale-recoveries", async t => {
+  const f = fixture(t, "stopped");
+  const token = "fixture-antigravity-dismiss-key";
+  const copilotOwner = "github-credential:" + githubTokenFingerprint(token);
+  const runtime = f.createRuntime({
+    ...f.options,
+    guardSource: undefined,
+    readToken: () => token,
+    nativeSources: () => [{ id: "api_fixture", name: "Gemini fixture", models: [{ id: "gemini-fixture" }] }],
+    getSource: () => ({ profileId: () => "native:api_fixture", client: {} }),
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "models", native_source: "api_fixture" });
+
+  const day = 86_400_000;
+  const staleAt = Date.now() - 10 * day;
+  let staleId, freshId, foreignId;
+  const staleStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env }, { now: () => staleAt });
+  try {
+    const staleEngine = createAntigravityContinuation(staleStore, { now: () => staleAt });
+    const conv = staleStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", ["session:rt-stale"]);
+    const turn = staleEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: "stale" }] }] }, conv.aliases);
+    turn.begin({ messages: [{ role: "user", content: "stale" }] });
+    turn.finish([{ id: "call_rt_stale", name: "lookup", args: {} }]);
+    turn.end();
+    staleId = turn.id;
+
+    // Seed a foreign native owner stale recovery that must remain untouched when gateway is inactive.
+    const nativeConv = staleStore.conversation("native:api_fixture", "ccdx-api-api_fixture-gemini-fixture", ["session:rt-native-stale"]);
+    const nativeTurn = staleEngine.prepareNative(nativeConv.scope, "native:api_fixture", { contents: [{ role: "user", parts: [{ text: "native stale" }] }] }, nativeConv.aliases);
+    nativeTurn.begin();
+    nativeTurn.headersReceived();
+    nativeTurn.end();
+    [foreignId] = staleEngine.recoveryRows("native:api_fixture").map(row => row.id);
+  } finally {
+    staleStore.close();
+  }
+
+  const freshStore = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const freshEngine = createAntigravityContinuation(freshStore);
+    const conv = freshStore.conversation(copilotOwner, "ccdx-copilot-gemini-4-carbon-high", ["session:rt-fresh"]);
+    const turn = freshEngine.prepare(conv.scope, copilotOwner, { contents: [{ role: "user", parts: [{ text: "fresh" }] }] }, conv.aliases);
+    turn.begin({ messages: [{ role: "user", content: "fresh" }] });
+    turn.headersReceived();
+    turn.end();
+    freshId = turn.id;
+  } finally {
+    freshStore.close();
+  }
+
+  const snap = runtime.snapshot();
+  assert.equal(snap.stale_recoveries, 1);
+  assert.equal(snap.recoveries.find(r => r.id === staleId)?.stale, true);
+  assert.equal(snap.recoveries.find(r => r.id === freshId)?.stale, false);
+
+  // Validation guards: missing confirmation, recovery_id on bulk prune, and foreign owner dismiss.
+  await assert.rejects(runtime.action({ action: "dismiss-recovery", recovery_id: freshId }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-stale-recoveries" }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-stale-recoveries", confirmed: true, recovery_id: staleId }), { statusCode: 400 });
+  await assert.rejects(runtime.action({ action: "dismiss-recovery", confirmed: true, recovery_id: foreignId }), {
+    code: "ccdx_antigravity_continuation_recovery_expired",
+  });
+
+  // Bulk dismiss-stale-recoveries retires only the stale Copilot row.
+  const pruned = await runtime.action({ action: "dismiss-stale-recoveries", confirmed: true });
+  assert.equal(pruned.last_operation.status, "stale_recoveries_dismissed");
+  assert.equal(pruned.last_operation.dismissed, 1);
+  assert.equal(pruned.stale_recoveries, 0);
+  assert.equal(pruned.recoveries.some(r => r.id === staleId), false);
+  assert.equal(pruned.recoveries.some(r => r.id === freshId), true);
+
+  // Second bulk prune is an honest no-op.
+  const secondPrune = await runtime.action({ action: "dismiss-stale-recoveries", confirmed: true });
+  assert.equal(secondPrune.last_operation.status, "no_stale_recoveries");
+  assert.equal(secondPrune.last_operation.dismissed, 0);
+
+  // Explicit single dismiss-recovery retires the remaining fresh row.
+  const dismissed = await runtime.action({ action: "dismiss-recovery", confirmed: true, recovery_id: freshId });
+  assert.equal(dismissed.last_operation.status, "recovery_dismissed");
+  assert.equal(dismissed.recoveries.length, 0);
+
+  // Foreign native stale recovery remained untouched because gateway was inactive.
+  const verifyNative = createAntigravityContinuationStore({ home: f.home, env: f.options.env });
+  try {
+    const nativeEngine = createAntigravityContinuation(verifyNative);
+    assert.equal(nativeEngine.recoveryRows("native:api_fixture").some(r => r.id === foreignId), true);
+  } finally {
+    verifyNative.close();
+  }
+});

@@ -1301,3 +1301,145 @@ test("pre-header tracking without dispatchIdentity surfaces header_busy and head
     { statusCode: 409, code: "ccdx_antigravity_continuation_outcome_unknown", reconnectRequestId: "req-google-postheader", noRetry: true },
   );
 });
+
+test("stale recovery classification, arm/tool-recovery refresh, dismiss canonical abandonment, and dismissStale safety", t => {
+  const { open, options } = fixture(t), owner = "owner", model = "ccdx-copilot-gemini-4-carbon-high";
+  const day = 86_400_000;
+  let clock = 100 * day;
+
+  // Dismiss on a non-existent database throws recovery_expired without creating sqlite files on disk.
+  const emptyStore = open({ now: () => clock });
+  const emptyEngine = createAntigravityContinuation(emptyStore, { now: () => clock });
+  assert.throws(() => emptyEngine.dismiss(owner, "a".repeat(64)), { code: "ccdx_antigravity_continuation_recovery_expired" });
+  assert.equal(fs.existsSync(path.join(options.home, ".config", "codex-copilot-dx", "antigravity-continuation.sqlite")), false);
+
+  const store = open({ now: () => clock });
+  const engine = createAntigravityContinuation(store, { now: () => clock });
+
+  // Scope 1: stale tool_wait with opaque proof, staged checkpoint, and pending batch.
+  const convStale = store.conversation(owner, model, ["chat:stale-tool"]);
+  const staleCall = { id: "call_stale_1", name: "read_file", args: { path: "stale.txt" } };
+  const turnStale = engine.prepare(convStale.scope, owner, { contents: [user("run stale")] }, convStale.aliases, false, undefined, {
+    model, upstreamModel: "gemini-4-carbon",
+  });
+  turnStale.begin({ messages: [{ role: "user", content: "run stale" }] });
+  turnStale.finish([staleCall], { value: "opaque-stale", ids: ["call_stale_1"], model: "gemini-4-carbon" }, (db, attemptId) => {
+    db.put("checkpoint", attemptId, "pending", { messages: [{ role: "user", content: "run stale" }] });
+    db.put("batch", attemptId, "pending", {
+      key: attemptId,
+      scope: convStale.scope,
+      members: [{ id: "call_stale_1", name: "read_file", argumentsDigest: "d" }],
+      ids: JSON.stringify(["call_stale_1"]),
+      reasoning: "opaque-stale",
+      calls: [staleCall],
+      issued: 1,
+      results: [],
+    });
+  });
+  turnStale.end();
+
+  // Scope 2: stale interrupted upstream turn (will be refreshed by arm()).
+  const turnArmed = engine.prepare("scope-armed", owner, { contents: [user("armed turn")] });
+  turnArmed.begin({ messages: [{ role: "user", content: "armed turn" }] });
+  turnArmed.headersReceived();
+  turnArmed.end();
+
+  // Scope 3: stale tool_wait refreshed by markToolRecoveryNeeded().
+  const turnFlagged = engine.prepare("scope-flagged", owner, { contents: [user("flagged tool")] });
+  turnFlagged.begin({ messages: [{ role: "user", content: "flagged tool" }] });
+  turnFlagged.finish([{ id: "call_flag_1", name: "read_file", args: { path: "f.txt" } }]);
+  turnFlagged.end();
+
+  // Scope 4: fresh tool_wait (<7d old at t=108d).
+  clock = 106 * day;
+  const turnFresh = engine.prepare("scope-fresh", owner, { contents: [user("fresh tool")] });
+  turnFresh.begin({ messages: [{ role: "user", content: "fresh tool" }] });
+  turnFresh.finish([{ id: "call_fresh_1", name: "read_file", args: { path: "n.txt" } }]);
+  turnFresh.end();
+
+  // Scope 5: live in-flight attempt (must never be listed or dismissed).
+  clock = 108 * day;
+  const turnLive = engine.prepare("scope-live", owner, { contents: [user("live turn")] });
+  turnLive.begin({ messages: [{ role: "user", content: "live turn" }] });
+
+  // At t=108d: scopes 1, 2, 3 are stale (8d >= 7d); scope 4 is fresh (2d); scope 5 is live.
+  const rows1 = engine.recoveryRows(owner);
+  assert.equal(rows1.find(r => r.id === turnStale.id)?.stale, true);
+  assert.equal(rows1.find(r => r.id === turnArmed.id)?.stale, true);
+  assert.equal(rows1.find(r => r.id === turnFlagged.id)?.stale, true);
+  assert.equal(rows1.find(r => r.id === turnFresh.id)?.stale, false);
+  assert.equal(rows1.some(r => r.id === turnLive.id), false);
+  assert.equal(engine.countStaleRecoveries(owner), 3);
+
+  // Live attempt refuses dismissal with stillRunning.
+  assert.throws(() => engine.dismiss(owner, turnLive.id), { code: "ccdx_antigravity_continuation_outcome_unknown" });
+
+  // arm() refreshes activity timestamp so armed recovery is no longer stale.
+  engine.arm(owner, turnArmed.id);
+  assert.equal(engine.recoveryRows(owner).find(r => r.id === turnArmed.id)?.stale, false);
+  assert.equal(engine.countStaleRecoveries(owner), 2);
+
+  // markToolRecoveryNeeded() refreshes activity timestamp on scope-flagged.
+  const prepFlagged = engine.prepare("scope-flagged", owner, {
+    contents: [
+      user("flagged tool"),
+      { role: "model", parts: [{ functionCall: { id: "call_flag_1", name: "read_file", args: { path: "f.txt" } } }] },
+    ],
+  });
+  prepFlagged.markToolRecoveryNeeded();
+  assert.equal(engine.recoveryRows(owner).find(r => r.id === turnFlagged.id)?.stale, false);
+  assert.equal(engine.countStaleRecoveries(owner), 1);
+
+  // dismissStale retires ONLY scope 1 (stale-tool) and preserves armed, flagged, fresh, and live scopes.
+  const pruned = engine.dismissStale(owner);
+  assert.deepEqual(pruned, { dismissed: 1 });
+  assert.equal(engine.countStaleRecoveries(owner), 0);
+  const remaining = engine.recoveryRows(owner);
+  assert.equal(remaining.some(r => r.id === turnStale.id), false);
+  assert.equal(remaining.some(r => r.id === turnArmed.id), true);
+  assert.equal(remaining.some(r => r.id === turnFlagged.id), true);
+  assert.equal(remaining.some(r => r.id === turnFresh.id), true);
+
+  // Verify canonical abandonment of attempt, checkpoint, batch, and tools proof on scope 1.
+  store.view(convStale.scope, owner, db => {
+    assert.equal(db.get("attempt", turnStale.id)?.state, "abandoned");
+    assert.equal(db.get("checkpoint", turnStale.id), undefined);
+    const batch = db.get("batch", turnStale.id);
+    assert.equal(batch?.state, "abandoned");
+    assert.equal(batch?.value.calls, null);
+    assert.deepEqual(batch?.value.members, []);
+    assert.equal(batch?.value.reasoning, null);
+    const [toolsRow] = db.list("tools", ["abandoned"]);
+    assert.ok(toolsRow);
+    assert.equal(toolsRow.value.value, undefined);
+    assert.equal(toolsRow.value.issued.length, 1);
+    assert.equal(typeof toolsRow.value.fingerprint, "string");
+  });
+
+  // scopeForChat still recognizes the abandoned tool group while replaying that tool result fails closed.
+  assert.equal(engine.scopeForChat(owner, model, [[staleCall]], { acceptCopilotModel: true }), convStale.scope);
+  const replayTurn = engine.prepare(convStale.scope, owner, {
+    contents: [
+      user("run stale"),
+      { role: "model", parts: [{ functionCall: staleCall }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_stale_1", name: "read_file", response: { output: "ok" } } }] },
+    ],
+  }, [], false, undefined, { model, upstreamModel: "gemini-4-carbon" });
+  assert.equal(replayTurn.verifyTools(replayTurn.request.contents[1].parts), null);
+  assert.throws(
+    () => antigravityToChat(replayTurn.request, { model: "gemini-4-carbon", verifyTools: replayTurn.verifyTools }),
+    { statusCode: 400, code: "ccdx_antigravity_continuation_tool_origin" },
+  );
+
+  // Explicit single dismiss retires fresh recovery and second dismiss reports recovery_expired.
+  engine.dismiss(owner, turnFresh.id);
+  assert.equal(engine.recoveryRows(owner).some(r => r.id === turnFresh.id), false);
+  assert.throws(() => engine.dismiss(owner, turnFresh.id), { code: "ccdx_antigravity_continuation_recovery_expired" });
+
+  // Dismissed scope is unpinned and pruned once past 91-day retention window.
+  clock = 200 * day;
+  store.change("scope-trigger-prune", owner, db => { db.put("wire-model", "model", "verified", { id: model }); });
+  assert.equal(store.view(convStale.scope, owner, db => db.get("attempt", turnStale.id)), undefined);
+
+  turnLive.end();
+});

@@ -8,16 +8,49 @@ export async function runAppCommand({ path, ids, flags, output, request, readSta
   const action = path.at(-1);
   if (path[1] === "antigravity" && action === "recover") {
     const id = flags.id?.toLowerCase();
+    const dismiss = Boolean(flags.dismiss);
+    const pruneStale = Boolean(flags.prune_stale);
+    if (dismiss && pruneStale) throw new Error("Choose either --dismiss --id or --prune-stale.");
+    if (pruneStale && id) throw new Error("Do not combine --id with --prune-stale.");
+    if (dismiss && !id) throw new Error("Provide --id with --dismiss, or use --prune-stale to retire all stale recoveries.");
     if (id && !/^(?:[a-f0-9]{8}|[a-f0-9]{64})$/.test(id)) throw new Error("Enter the 8-character recovery code or the full recovery ID.");
     const state = await request({ path: "gemini?scope=summary" });
     if (state.continuation_unavailable) throw new Error("CCDX could not read the Antigravity conversation records. Start a new conversation to continue.");
     const rows = state.recoveries || [];
+    if (pruneStale) {
+      if (state.stale_recoveries === undefined && rows.length > 0 && rows.some(row => typeof row.stale !== "boolean")) {
+        throw new Error("This command needs the updated running service; no recoveries were changed.");
+      }
+      const staleCount = Number.isInteger(state.stale_recoveries) ? state.stale_recoveries : rows.filter(row => row.stale === true).length;
+      if (flags.preview) return print({ action: "dismiss-stale-recoveries", stale_count: staleCount, performed: false });
+      if (staleCount === 0) return print({ dismissed: 0, state: "unchanged" });
+      await confirm(`Dismiss ${staleCount} stale Antigravity ${staleCount === 1 ? "recovery" : "recoveries"}? Those conversations will require a new thread if reopened.`);
+      const updated = await request({ path: "gemini", body: { action: "dismiss-stale-recoveries", confirmed: true } });
+      const dismissed = updated.last_operation?.dismissed ?? staleCount;
+      return print({
+        dismissed,
+        remaining: (updated.recoveries || []).length,
+        state: dismissed > 0 ? "dismissed" : "unchanged",
+      });
+    }
     if (!id) return print(rows.filter(row => row.state !== "tool" || row.interrupted !== false || Date.now() - (row.waiting_since ?? row.at) >= 90_000)
-      .map(({ id: ticket, state, at }) => ({ code: ticket.slice(0, 8), id: ticket, state, time: new Date(at).toISOString() })),
-      [["code", "Recovery code"], ["state", "State"], ["time", "Time"]]);
+      .map(({ id: ticket, state, at, stale }) => ({
+        code: ticket.slice(0, 8),
+        id: ticket,
+        state,
+        ...(typeof stale === "boolean" ? { stale } : {}),
+        time: new Date(at).toISOString(),
+      })),
+      [["code", "Recovery code"], ["state", "State"], ["stale", "Stale"], ["time", "Time"]]);
     const matching = rows.filter(row => row.id.startsWith(id));
     if (matching.length !== 1) throw new Error(matching.length ? "Recovery code is ambiguous. List the full IDs with --format json." : "Recovery code is no longer available.");
     const [row] = matching;
+    if (dismiss) {
+      if (flags.preview) return print({ id: row.id, state: row.state, action: "dismiss", performed: false });
+      await confirm("Dismiss this Antigravity recovery? That conversation cannot resume from this interrupted turn.");
+      await request({ path: "gemini", body: { action: "dismiss-recovery", recovery_id: row.id, confirmed: true } });
+      return print({ code: row.id.slice(0, 8), state: "dismissed" });
+    }
     if (flags.preview) return print({ id: row.id, state: row.state, performed: false });
     if (row.state !== "ready") {
       await confirm("Continue from confirmed progress in this Antigravity conversation?");

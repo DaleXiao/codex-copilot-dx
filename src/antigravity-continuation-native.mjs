@@ -18,7 +18,7 @@ import {
   nativeRecoveryMatches,
 } from "./antigravity-continuation-digest.mjs";
 
-export function createNativeContinuationPreparer({ store, active, ticket, acknowledgeRefusal }) {
+export function createNativeContinuationPreparer({ store, active, ticket, acknowledgeRefusal, now = Date.now }) {
   return function prepareNative(scope, owner, request, aliases, requestId, dispatchIdentity) {
     if (!Array.isArray(request.contents)) return null;
     const turn = { count: request.contents.length, digest: nativeHistoryDigest(request.contents), native: true };
@@ -31,7 +31,7 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
       const refused = sourceRejection(existing, "Gemini", dispatchIdentity);
       if (refused) throw refused;
       if (existing && existing.state !== "rejected") {
-        const error = active.has(id) || dispatchIsAlive(existing) === true ? headerBusy()
+        const error = active.has(id) || dispatchIsAlive(existing, { now }) === true ? headerBusy()
           : existing.state === "complete" ? replay()
           : existing.value.replyNotDelivered ? undeliveredReply()
           : existing.value.awaitingHeaders ? headerTimeout(existing.value.preHeaderFailure)
@@ -40,7 +40,7 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
         throw error;
       }
       if (waiting) {
-        if (active.has(waiting.id) || dispatchIsAlive(waiting) === true) throw withPriorRequest(stillRunning(), waiting);
+        if (active.has(waiting.id) || dispatchIsAlive(waiting, { now }) === true) throw withPriorRequest(stillRunning(), waiting);
         if (!nativeRecoveryMatches(request, waiting)) {
           if (waiting.state === "recovery") throw withPriorRequest(historyUnverified(), waiting);
           throw withPriorRequest(unresolved(waiting.id), waiting);
@@ -84,7 +84,7 @@ export function createNativeContinuationPreparer({ store, active, ticket, acknow
             turn: { ...turn, tail: checkpointTail(request.contents, nativeHistoryDigest) },
             requestId,
             dispatchIdentity,
-            at: Date.now(),
+            at: now(),
             workerPid: process.pid,
             workerInstance: CONTINUATION_WORKER_INSTANCE,
             awaitingHeaders: true,

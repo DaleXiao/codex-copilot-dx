@@ -715,3 +715,180 @@ test("held WAL reader does not block foreground writes or background maintenance
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("physical-only over-budget triggers background reclaim, incremental vacuum, and WAL truncation while logical bytes stay under 80%", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-phys-reclaim-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let clock = 10 * day;
+  const maxBytes = 360_000;
+  const store = createAntigravityContinuationStore(config, { now: () => clock, maxBytes });
+  // ~2,700 B raw -> ~3,700 B sealed, spilling across 4 KiB SQLite pages so physical exceeds 80% while logical stays below 80%.
+  const proof = { fingerprint: "kept", issued: [{ id: "phys" }], value: "p".repeat(2_700) };
+  const file = path.join(path.dirname(accessSettingsPath(config)), "antigravity-continuation.sqlite");
+  const totalFilesBytes = () => ["", "-wal", "-shm"].reduce((sum, s) => {
+    try { return sum + fs.statSync(file + s).size; } catch { return sum; }
+  }, 0);
+  try {
+    store.change("old-phys", owner, db => {
+      for (let i = 0; i < 66; i++) db.put("tools", `p-${i}`, "verified", proof);
+    });
+    const beforeInspect = inspectAntigravityContinuationStorage(config, { maxBytes, now: () => clock });
+    const beforeLivePhysical = Math.max(0, beforeInspect.pageCount - beforeInspect.freelistPages - 16) * beforeInspect.pageSize;
+    assert.ok(beforeInspect.logicalBytes < Math.floor(maxBytes * 0.8),
+      `logical bytes (${beforeInspect.logicalBytes}) must stay under 80% trigger (${Math.floor(maxBytes * 0.8)})`);
+    assert.ok(beforeLivePhysical > Math.floor(maxBytes * 0.8),
+      `live physical bytes (${beforeLivePhysical}) must exceed 80% trigger (${Math.floor(maxBytes * 0.8)})`);
+
+    clock += 2 * day;
+    store.change("current-phys", owner, db => {
+      db.put("tools", "cur-0", "verified", proof);
+    });
+    const beforeTotalBytes = totalFilesBytes();
+
+    const deadline = performance.now() + 4000;
+    while (store.view("old-phys", owner, db => db.get("tools", "p-0")?.value?.value) !== null && performance.now() < deadline) {
+      await delay(20);
+    }
+    assert.equal(store.view("old-phys", owner, db => db.get("tools", "p-0")?.value?.value), null);
+    // Allow background incremental_vacuum + WAL truncate steps to settle.
+    const settleDeadline = performance.now() + 3000;
+    while ((totalFilesBytes() >= beforeTotalBytes || inspectAntigravityContinuationStorage(config, { maxBytes }).walBytes > 0) && performance.now() < settleDeadline) {
+      await delay(25);
+    }
+    const afterInspect = inspectAntigravityContinuationStorage(config, { maxBytes, now: () => clock });
+    assert.ok(afterInspect.bytes < beforeTotalBytes, `expected physical size (${afterInspect.bytes}) to shrink below ${beforeTotalBytes}`);
+    assert.equal(afterInspect.walBytes, 0, "background maintenance must truncate the WAL file when unblocked");
+    assert.equal(store.view("current-phys", owner, db => db.get("tools", "cur-0")?.value?.value), proof.value);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("physical >100% overflow tier reclaims <24h inactive scopes while preserving current scope and unsettled active scopes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-phys-overflow-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", hour = 3_600_000, day = 24 * hour;
+  let clock = 50 * day;
+  const maxBytes = 320_000;
+  const store = createAntigravityContinuationStore(config, { now: () => clock, maxBytes });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const opaque = "Q".repeat(8_000);
+  // ~2,700 B raw -> ~3,700 B sealed; on 4 KiB pages each row spills onto an overflow page (~1.7x physical vs logical).
+  const recentProof = { fingerprint: "kept", issued: [{ id: "ov" }], value: "o".repeat(2_700) };
+  try {
+    // Active protected scope with unsettled tool_wait.
+    const turn = cont.prepare("protected-ov", owner, { contents: [{ role: "user", parts: [{ text: "tool" }] }] }, [], false, undefined, {
+      model: "copilot:gemini-4-neon", upstreamModel: "gemini-4-neon",
+    });
+    const chat = antigravityToChat(turn.request, { model: "gemini-4-neon", verifyTools: turn.verifyTools });
+    turn.begin(chat.chat);
+    turn.finish([{ id: "call_ov", name: "read_file", args: { path: "/tmp/ov.txt" } }], { value: opaque, ids: ["call_ov"], model: "gemini-4-neon" });
+    turn.end();
+
+    // Recent (<24h) inactive scope and current scope push live physical > 100% while logical stays <= maxBytes.
+    clock += hour;
+    store.change("recent-inactive", owner, db => {
+      for (let i = 0; i < 50; i++) db.put("tools", `ri-${i}`, "verified", recentProof);
+    });
+    clock += hour;
+    store.change("current-ov", owner, db => {
+      for (let i = 0; i < 20; i++) db.put("tools", `co-${i}`, "verified", recentProof);
+    });
+    const mid = inspectAntigravityContinuationStorage(config, { maxBytes, now: () => clock });
+    const midLivePhysical = Math.max(0, mid.pageCount - mid.freelistPages - 16) * mid.pageSize;
+    assert.ok(mid.logicalBytes <= maxBytes, `logical (${mid.logicalBytes}) must stay <= maxBytes (${maxBytes})`);
+    assert.ok(midLivePhysical > maxBytes, `live physical (${midLivePhysical}) must exceed maxBytes (${maxBytes})`);
+
+    const deadline = performance.now() + 4000;
+    while (store.view("recent-inactive", owner, db => db.get("tools", "ri-0")?.value?.value) !== null && performance.now() < deadline) {
+      await delay(20);
+    }
+    assert.equal(store.view("recent-inactive", owner, db => db.get("tools", "ri-0")?.value?.value), null,
+      "tier-1 physical overflow must trim oldest <24h inactive scope");
+    assert.equal(store.view("current-ov", owner, db => db.get("tools", "co-0")?.value?.value), recentProof.value,
+      "current scope must stay untouched");
+    const protectedProof = store.view("protected-ov", owner, db => db.list("tools", ["verified"])[0]?.value?.value);
+    assert.equal(protectedProof, opaque, "unsettled active scope must never be trimmed");
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("inspectAntigravityContinuationStorage and migrateAntigravityContinuationStorage compact bloated auto_vacuum=2 DBs and count stale recoveries", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-cont-compact-"));
+  const config = { env: { XDG_CONFIG_HOME: dir }, home: dir };
+  const owner = "owner", day = 86_400_000;
+  let clock = 10 * day;
+  const store = createAntigravityContinuationStore(config, { now: () => clock });
+  const cont = createAntigravityContinuation(store, { now: () => clock });
+  const proof = { fingerprint: "kept", issued: [{ id: "c" }], value: "c".repeat(6_000) };
+  try {
+    // Seed one stale tool_wait (at t=10d) and one fresh tool_wait (at t=17d) plus bloat.
+    const t1 = cont.prepare("stale-conv", owner, { contents: [{ role: "user", parts: [{ text: "old" }] }] });
+    t1.begin({ messages: [{ role: "user", content: "old" }] });
+    t1.finish([{ id: "call_old", name: "read_file", args: { path: "a" } }]);
+    t1.end();
+
+    store.change("bloat", owner, db => {
+      for (let i = 0; i < 40; i++) db.put("tools", `b-${i}`, "verified", proof);
+    });
+
+    clock = 17 * day;
+    const t2 = cont.prepare("fresh-conv", owner, { contents: [{ role: "user", parts: [{ text: "new" }] }] });
+    t2.begin({ messages: [{ role: "user", content: "new" }] });
+    t2.finish([{ id: "call_new", name: "read_file", args: { path: "b" } }]);
+    t2.end();
+    store.close();
+
+    // Delete the bloat rows directly without incremental_vacuum so freelist + WAL remain stranded.
+    const file = path.join(path.dirname(accessSettingsPath(config)), "antigravity-continuation.sqlite");
+    const raw = new DatabaseSync(file);
+    try {
+      raw.exec("DELETE FROM records WHERE id LIKE 'b-%';");
+    } finally {
+      raw.close();
+    }
+
+    const inspectAt = 18 * day;
+    const inspected = inspectAntigravityContinuationStorage(config, { maxBytes: 120_000, now: () => inspectAt });
+    assert.equal(inspected.exists, true);
+    assert.equal(inspected.valid, true);
+    assert.equal(inspected.autoVacuum, 2);
+    assert.equal(inspected.needsVacuumMigration, false);
+    assert.equal(inspected.overBudget, true);
+    assert.equal(inspected.needsCompaction, true);
+    assert.equal(inspected.staleRecoveryCount, 1);
+    assert.ok(inspected.freelistBytes > 0);
+    assert.ok(inspected.logicalBytes > 0);
+
+    // Default compact: false keeps auto_vacuum=2 unchanged for backward compatibility.
+    const unchanged = migrateAntigravityContinuationStorage(config, { compact: false, maxBytes: 120_000 });
+    assert.equal(unchanged.status, "unchanged");
+    assert.equal(unchanged.changed, false);
+
+    // compact: true runs VACUUM + WAL truncate and shrinks well below budget.
+    const compacted = migrateAntigravityContinuationStorage(config, { compact: true, maxBytes: 200_000 });
+    assert.equal(compacted.status, "fixed_verified");
+    assert.equal(compacted.changed, true);
+    assert.equal(compacted.compacted, true);
+    assert.equal(compacted.overBudget, false);
+    assert.ok(compacted.afterBytes < compacted.beforeBytes);
+
+    const postInspect = inspectAntigravityContinuationStorage(config, { maxBytes: 200_000, now: () => inspectAt });
+    assert.equal(postInspect.freelistPages, 0);
+    assert.equal(postInspect.walBytes, 0);
+    assert.equal(postInspect.staleRecoveryCount, 1);
+
+    // Honest needs_review when physical bytes still exceed maxBytes after compaction.
+    const stillOver = migrateAntigravityContinuationStorage(config, { compact: true, maxBytes: 8_000 });
+    assert.equal(stillOver.status, "needs_review");
+    assert.equal(stillOver.compacted, true);
+    assert.equal(stillOver.overBudget, true);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

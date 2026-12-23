@@ -290,12 +290,13 @@ function hostWriter(stream, signal) {
   };
 }
 
-export async function runCodexImageHost({ codex, argv, baseUrl, env = process.env, input = process.stdin, output = process.stdout, error = process.stderr, spawnImpl = spawn, fetchImpl = fetch, reportRetryDelaysMs = [2000, 5000, 15000, 30000, 60000, 60000] } = {}) {
+export async function runCodexImageHost({ codex, argv, baseUrl, env = process.env, input = process.stdin, output = process.stdout, error = process.stderr, spawnImpl = spawn, fetchImpl = fetch, reportRetryDelaysMs = [2000, 5000, 15000, 30000, 60000, 60000], keepaliveIntervalMs = 60000 } = {}) {
   const args = argv || [], at = args.indexOf("app-server"), rest = args.slice(at + 1);
   const stdio = at >= 0 && !["daemon", "proxy", "generate-ts", "generate-json-schema"].includes(rest[0])
     && !rest.some(value => /^--listen=(?!stdio:\/\/)/.test(value))
     && (rest.indexOf("--listen") < 0 || rest[rest.indexOf("--listen") + 1] === "stdio://");
-  const childEnv = { ...env, CODEX_APP_RUNTIME_CLI_PATH: codex };delete childEnv.CODEX_CLI_PATH;
+  const hostSource = env.CCDX_IMAGE_HOST_SOURCE === "ccdx_launch" ? "ccdx_launch" : "session";
+  const childEnv = { ...env, CODEX_APP_RUNTIME_CLI_PATH: codex };delete childEnv.CODEX_CLI_PATH;delete childEnv.CCDX_IMAGE_HOST_SOURCE;
   const child = spawnImpl(codex, args, { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const completed = once(child, "close");completed.catch(() => {});
   const inputAbort = new AbortController(), outputAbort = new AbortController(), reportingAbort = new AbortController();
@@ -306,7 +307,38 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
   child.stderr.pipe(error, { end: false });
   const hostId = randomUUID();let reporting = Promise.resolve(), pendingReports = 0;
   let initialized = false, connectedDelivered = false, connectedInFlight = false, hostClosed = false, retryTimer = null, retryAttempt = 0;
+  const keepaliveMaxMs = Math.max(keepaliveIntervalMs || 0, 300000);
+  let keepaliveTimer = null, keepaliveDelay = keepaliveIntervalMs || 0, keepaliveInFlight = false;
   const clearRetry = () => { if (retryTimer) { clearTimeout(retryTimer);retryTimer = null; } };
+  const clearKeepalive = () => { if (keepaliveTimer) { clearTimeout(keepaliveTimer);keepaliveTimer = null; } };
+  const scheduleKeepalive = (delay = keepaliveDelay) => {
+    if (!stdio || !initialized || hostClosed || reportingAbort.signal.aborted || !keepaliveIntervalMs || keepaliveIntervalMs <= 0 || keepaliveTimer || keepaliveInFlight) return;
+    keepaliveTimer = setTimeout(async () => {
+      keepaliveTimer = null;
+      if (!initialized || hostClosed || reportingAbort.signal.aborted) return;
+      keepaliveInFlight = true;
+      let reachable = false;
+      try {
+        const url = new URL(baseUrl);url.pathname = "/_ccdx/ui/settings";
+        const response = await fetchImpl(url, {
+          headers: { "X-CCDX-Dashboard": "1" },
+          signal: AbortSignal.any([reportingAbort.signal, AbortSignal.timeout(1000)]),
+        });
+        if (response.ok) {
+          reachable = true;
+          const settings = await boundedJson(response);
+          try { onSettings(settings); } catch {}
+        } else {
+          await response.body?.cancel?.().catch(() => {});
+        }
+      } catch {} finally {
+        keepaliveInFlight = false;
+        keepaliveDelay = reachable ? keepaliveIntervalMs : Math.min(Math.max(keepaliveDelay || keepaliveIntervalMs, keepaliveIntervalMs) * 2, keepaliveMaxMs);
+        scheduleKeepalive();
+      }
+    }, delay);
+    keepaliveTimer.unref?.();
+  };
   const scheduleConnectedRetry = () => {
     if (hostClosed || connectedDelivered || reportingAbort.signal.aborted || retryTimer
       || !reportRetryDelaysMs?.length || retryAttempt >= reportRetryDelaysMs.length) return;
@@ -318,8 +350,8 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
     retryTimer.unref?.();
   };
   const report = evidence => {
-    if (evidence.event === "connected") initialized = true;
-    if (evidence.event === "closed") { hostClosed = true;clearRetry(); }
+    if (evidence.event === "connected") { initialized = true;scheduleKeepalive(); }
+    if (evidence.event === "closed") { hostClosed = true;clearRetry();clearKeepalive(); }
     if (pendingReports >= 16) return;
     pendingReports++;
     if (evidence.event === "connected") connectedInFlight = true;
@@ -327,10 +359,10 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
       const url = new URL(baseUrl);url.pathname = "/_ccdx/ui/settings";
       const response = await fetchImpl(url, { method: "POST", redirect: "error", signal: AbortSignal.any([reportingAbort.signal, AbortSignal.timeout(1000)]),
         headers: { "X-CCDX-Dashboard": "1", Origin: url.origin, "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "image", operation: "report", evidence: { ...evidence, id: hostId, pid: process.pid } }) });
+        body: JSON.stringify({ action: "image", operation: "report", evidence: { ...evidence, id: hostId, pid: process.pid, source: hostSource } }) });
       await response.body?.cancel();
       if (response.ok) {
-        if (evidence.event !== "closed") { connectedDelivered = true;retryAttempt = 0;clearRetry(); }
+        if (evidence.event !== "closed") { connectedDelivered = true;retryAttempt = 0;clearRetry();keepaliveDelay = keepaliveIntervalMs || 0;scheduleKeepalive(); }
       } else if (evidence.event === "connected") scheduleConnectedRetry();
     }).catch(() => {
       if (evidence.event === "connected") scheduleConnectedRetry();
@@ -340,6 +372,7 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
     });
   };
   const onSettings = settings => {
+    keepaliveDelay = keepaliveIntervalMs || 0;
     const hosts = settings?.features?.image?.runtime?.hosts;
     if (!initialized || hostClosed || connectedInFlight || !Array.isArray(hosts)) return;
     if (hosts.some(host => host?.id === hostId && host.connected === true)) return;
@@ -388,6 +421,7 @@ export async function runCodexImageHost({ codex, argv, baseUrl, env = process.en
     return code ?? (signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1);
   } finally {
     clearRetry();
+    clearKeepalive();
     bridge?.close();inputAbort.abort();outputAbort.abort();reportingAbort.abort();
     input.unpipe(child.stdin);input.pause();
     child.stdin.off("error", inputClosed);child.stdin.off("close", inputClosed);input.off("error", fail);child.stdout.off("error", fail);output.off("error", fail);

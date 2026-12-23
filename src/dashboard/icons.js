@@ -50,7 +50,7 @@
   }));
   const kind = value => kinds.get(value) || "unknown";
   const requestApps = new Map([
-    ["codex", "codex"], ["codex_app", "codex"], ["gemini_app", "antigravity"], ["claude_app", "claude"],
+    ["codex", "codex"], ["codex_cli", "codex"], ["codex_app", "codex"], ["gemini_app", "antigravity"], ["claude_app", "claude"],
   ]);
   const requestApp = id => requestApps.get(id);
   globalThis.ccdxIcons = { icon, provider, set, kind, requestApp };

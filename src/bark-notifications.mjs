@@ -260,6 +260,11 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   let stopWatcher, antigravityScan, scanFlight, closeFlight;
   const shutdown = new AbortController();
   const scanned = new Map();
+  const deliveryAttempts = new Map();
+  const exhaustedDeliveries = new Map();
+  const MAX_DELIVERY_ATTEMPTS = 3;
+  const MAX_RETRY_TRACKED = 512;
+  const MAX_EXHAUSTED_TRACKED = 4096;
 
   function readSettings() {
     try {
@@ -296,6 +301,60 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     });
   }
 
+  function unclaim(eventId) {
+    try {
+      withFileLockSync(ledger + ".lock", () => {
+        let raw;
+        try { raw = record(readBoundedFileSync(ledger, { encoding: "utf8", maxBytes: 64 * 1024 })); }
+        catch (error) {
+          if (error.code === "ENOENT") return;
+          throw error;
+        }
+        if (!Array.isArray(raw)) return;
+        const remaining = raw.filter(entry => entry && typeof entry.id === "string"
+          && /^[a-f0-9]{64}$/.test(entry.id) && Number.isSafeInteger(entry.time) && entry.id !== eventId);
+        if (remaining.length !== raw.length) atomicWriteFileSync(ledger, JSON.stringify(remaining), { mode: 0o600 });
+      });
+    } catch { /* Preserve failed status when ledger cleanup cannot write. */ }
+  }
+
+  function pruneExhausted(cutoff) {
+    for (const [id, recordedAt] of exhaustedDeliveries) {
+      if (recordedAt < cutoff) exhaustedDeliveries.delete(id);
+    }
+  }
+
+  function markDeliveryExhausted(eventId) {
+    const current = now();
+    if (exhaustedDeliveries.has(eventId)) {
+      exhaustedDeliveries.set(eventId, current);
+      return true;
+    }
+    if (exhaustedDeliveries.size >= MAX_EXHAUSTED_TRACKED) pruneExhausted(current - 86400000);
+    if (exhaustedDeliveries.size >= MAX_EXHAUSTED_TRACKED) return false;
+    exhaustedDeliveries.set(eventId, current);
+    return true;
+  }
+
+  function handleFailedDelivery(eventId) {
+    const existing = deliveryAttempts.get(eventId);
+    if (existing !== undefined || deliveryAttempts.size < MAX_RETRY_TRACKED) {
+      const next = (existing || 0) + 1;
+      if (next < MAX_DELIVERY_ATTEMPTS) {
+        deliveryAttempts.set(eventId, next);
+        unclaim(eventId);
+        return false;
+      }
+      deliveryAttempts.delete(eventId);
+      if (markDeliveryExhausted(eventId)) unclaim(eventId);
+      return true;
+    }
+    // Retry table is at capacity: do not evict active retry counters.
+    // Settle this overflow event immediately (releasing its ledger claim only if tracked as exhausted).
+    if (markDeliveryExhausted(eventId)) unclaim(eventId);
+    return true;
+  }
+
   async function scan() {
     if (running) return;
     running = true;
@@ -327,26 +386,43 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   }
 
   async function deliver(event, snapshot) {
-    if (closed || snapshot !== settings || event.duration < snapshot.minutes * 60000) return;
+    if (closed || snapshot !== settings || event.duration < snapshot.minutes * 60000) return true;
+    if (exhaustedDeliveries.has(event.id)) return true;
+    let claimed = false;
     try {
       const destination = parseBarkUrl(await secretStore.get(snapshot.ref));
-      if (closed || snapshot !== settings) return;
+      if (closed || snapshot !== settings) return true;
       let sessionName;
       if (snapshot.include_session_name && !snapshot.body) {
         sessionName = event.sessionId ? await readCodexSessionName(codex, event.sessionId) : event.sessionName;
-        if (closed || snapshot !== settings) return;
+        if (closed || snapshot !== settings) return true;
       }
-      try { if (!claim(event)) return; }
-      catch { lastResult = "ledger_failed";return; }
+      try { if (!claim(event)) return true; claimed = true; }
+      catch { lastResult = "ledger_failed";return true; }
       const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]);
       const result = await fetchImpl(destination.endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" }, redirect: "error", signal,
         body: JSON.stringify({ device_key: destination.deviceKey, ...notificationMessage(snapshot, event, sessionName) }),
       });
       const reply = await readBoundedResponseText(result, { maxBytes: 4096, label: "Bark response", signal });
-      if (!closed && snapshot === settings) lastResult = result.ok && record(reply)?.code === 200 ? "sent" : "failed";
+      const ok = result.ok && record(reply)?.code === 200;
+      if (!closed && snapshot === settings) lastResult = ok ? "sent" : "failed";
+      if (ok) {
+        deliveryAttempts.delete(event.id);
+        exhaustedDeliveries.delete(event.id);
+        return true;
+      }
+      if (!closed && !shutdown.signal.aborted && snapshot === settings) {
+        return handleFailedDelivery(event.id);
+      }
+      return true;
     } catch {
       if (!closed && snapshot === settings) lastResult = "failed";
+      // Keep the durable claim when aborted by shutdown/close so restarts do not duplicate in-flight pushes.
+      if (claimed && !closed && !shutdown.signal.aborted && snapshot === settings) {
+        return handleFailedDelivery(event.id);
+      }
+      return true;
     }
   }
 
@@ -387,8 +463,8 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         const stamp = [row.last_modified_time, row.step_count, stat.ino, stat.size, stat.mtimeMs].join(":");
         if (scanned.get(key)?.stamp === stamp) continue;
         const event = await antigravityCompletion(file, stat.size, row, since);
-        if (event) await deliver(event, snapshot);
-        if (snapshot === settings) remember(key, { stamp });
+        const settled = event ? await deliver(event, snapshot) : true;
+        if (snapshot === settings && settled) remember(key, { stamp });
       } catch { /* The client may be writing or rotating its transcript. */ }
     }
     return true;
@@ -396,19 +472,13 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
 
   async function scanSource(source, root, snapshot) {
     try {
+      const rootStat = await files.lstat(root, { bigint: true });
+      if (!rootStat.isDirectory()) return false;
       const entries = (await files.readdir(root, { recursive: true, withFileTypes: true }))
         .filter(entry => entry.isFile() && source.pattern.test(entry.name));
       if (closed || snapshot !== settings) return;
       const SCAN_CONCURRENCY = 32;
       const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
-      const verifiedDirs = new Map([[root, true]]);
-      const parentInsideRoot = async parentPath => {
-        if (verifiedDirs.has(parentPath)) return verifiedDirs.get(parentPath);
-        const resolved = await files.realpath(parentPath).catch(() => null);
-        const ok = Boolean(resolved && (resolved === root || resolved.startsWith(rootPrefix)));
-        verifiedDirs.set(parentPath, ok);
-        return ok;
-      };
       const selected = [];
       if (entries.length > 4096) {
         for (let offset = 0; offset < entries.length; offset += SCAN_CONCURRENCY) {
@@ -417,21 +487,21 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
           const results = await Promise.all(batch.map(async entry => {
             const file = path.join(entry.parentPath, entry.name);
             const stat = await files.lstat(file).catch(() => null);
-            return stat?.isFile() ? { file, parentPath: entry.parentPath, stat } : null;
+            return stat?.isFile() ? { file, stat } : null;
           }));
           for (const item of results) if (item) selected.push(item);
         }
         selected.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
         selected.length = Math.min(selected.length, 4096);
       } else {
-        for (const entry of entries) selected.push({ file: path.join(entry.parentPath, entry.name), parentPath: entry.parentPath });
+        for (const entry of entries) selected.push({ file: path.join(entry.parentPath, entry.name) });
       }
       for (let offset = 0; offset < selected.length; offset += SCAN_CONCURRENCY) {
         if (closed || snapshot !== settings) break;
         const batch = selected.slice(offset, offset + SCAN_CONCURRENCY);
         const inspections = await Promise.all(batch.map(async entry => {
           try {
-            const { file, parentPath } = entry;
+            const { file } = entry;
             const stat = entry.stat ?? await files.lstat(file);
             if (!stat.isFile()) return null;
             if (source.application === "codex" && stat.mtimeMs < since - 1000) return null;
@@ -439,7 +509,8 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
             const previous = scanned.get(file);
             const unchanged = previous?.stamp === stamp;
             if (unchanged && !previous?.pending) return null;
-            if (!(await parentInsideRoot(parentPath))) return null;
+            const resolved = await files.realpath(file).catch(() => null);
+            if (!resolved || resolved !== file || !resolved.startsWith(rootPrefix)) return null;
             const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous, claudeProjects, unchanged) : null;
             const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
             return { file, stamp, previous, claude, events };
@@ -449,8 +520,11 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
           if (closed || snapshot !== settings) break;
           if (!item) continue;
           try {
-            for (const event of item.events) await deliver(event, snapshot);
-            if (snapshot === settings) {
+            let settled = true;
+            for (const event of item.events) {
+              if (!(await deliver(event, snapshot))) settled = false;
+            }
+            if (snapshot === settings && settled) {
               const { event, ...state } = item.claude ?? item.previous ?? {};
               remember(item.file, { ...state, stamp: item.stamp });
             }
@@ -512,7 +586,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         throw error;
       }
       if (replacement && prior) await secretStore.remove(prior).catch(() => {});
-      watching = false;lastResult = null;settings = next;since = now();scanned.clear();antigravityCatalog = undefined;
+      watching = false;lastResult = null;settings = next;since = now();scanned.clear();deliveryAttempts.clear();exhaustedDeliveries.clear();antigravityCatalog = undefined;
       watchAntigravityStop();
       schedule(0);
       return snapshot();

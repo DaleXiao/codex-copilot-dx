@@ -131,7 +131,7 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
   }
 
   const imageArgs = platform === "darwin" && imageHost?.env?.CODEX_CLI_PATH
-    ? ["--env", "CODEX_CLI_PATH=" + imageHost.env.CODEX_CLI_PATH] : [];
+    ? ["--env", "CODEX_CLI_PATH=" + imageHost.env.CODEX_CLI_PATH, "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"] : [];
   if (imageArgs.length) log(status("info", "Image host configured for the next Codex launch and new chats; a running App is not restarted"));
   const appCandidates = appPathCandidates();
   const imageApp = imageArgs.length && appCandidates.includes(imageHost.app) ? imageHost.app : null;

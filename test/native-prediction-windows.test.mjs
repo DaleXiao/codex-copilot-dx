@@ -474,3 +474,31 @@ test("native Windows first activation and rollback do not need external certific
   assert.deepEqual(fs.readFileSync(path.join(settings.credentialsDirectory, "bridge.key")), before);
   await runPredictionCommand({ ...options, action: "off" });assert.equal(readPredictionSettings(options).enabled, false);
 });
+
+test("Windows manifest lookup deduplicates equivalent relative executable paths while failing closed on distinct targets", () => {
+  let capturedScript = "";
+  const app = installedWindowsPredictionApp({
+    env: { SystemRoot: "C:\\Windows" },
+    exec(_command, args) {
+      capturedScript = args.at(-1);
+      return JSON.stringify(registration);
+    },
+  });
+  assert.equal(app.app, executable);
+  assert.match(capturedScript, /Group-Object/);
+  assert.match(capturedScript, /ToLowerInvariant\(\)/);
+  assert.doesNotMatch(capturedScript, /-ExpandProperty Executable -Unique/);
+
+  if (process.platform === "win32") {
+    const match = capturedScript.match(/Group-Object \{ (.+?) \} \| ForEach-Object \{ \$_\.Group\[0\] \}/);
+    assert.ok(match, "expected canonical Group-Object expression in WINDOWS_APP_SCRIPT");
+    const command = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const runGroup = items => JSON.parse(execFileSync(command, [
+      "-NoProfile", "-NonInteractive", "-Command",
+      `$rows=@(${items.map(item => `'${item}'`).join(",")} | Group-Object { ${match[1]} } | ForEach-Object { $_.Group[0] });ConvertTo-Json -InputObject $rows -Compress`,
+    ], { encoding: "utf8", windowsHide: true, timeout: 10_000 }));
+    assert.deepEqual(runGroup(["app\\Codex.exe", "app/Codex.exe", ".\\app\\.\\CODEX.EXE", "app\\\\Codex.exe"]), ["app\\Codex.exe"]);
+    assert.equal(runGroup(["app\\Codex.exe", "other\\Codex.exe"]).length, 2);
+    assert.equal(runGroup(["app\\Codex.exe", "app\\ChatGPT.exe"]).length, 2);
+  }
+});

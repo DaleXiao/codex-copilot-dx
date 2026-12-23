@@ -294,6 +294,20 @@ export async function collectDoctorChecks({
             message: "macOS Dock image host setup is saved (run ccdx app codex image dock status to verify session environment)",
           });
         }
+      } else if (dock?.state === "needs_repair") {
+        checks.push({
+          id: "image-host-dock",
+          kind: "warn",
+          message: "macOS Dock image host files remain without saved state; run ccdx app codex image dock disable to remove them or enable to finish setup",
+          fix: "ccdx app codex image dock disable",
+        });
+      } else if (dock?.state === "conflict") {
+        checks.push({
+          id: "image-host-dock",
+          kind: "warn",
+          message: "macOS Dock image host setup needs review (conflict); existing settings preserved",
+          fix: "ccdx app codex image dock status",
+        });
       }
     } catch {
       checks.push({ id: "image-host-dock", kind: "warn", message: "macOS Dock image host setup could not be inspected; existing settings preserved" });

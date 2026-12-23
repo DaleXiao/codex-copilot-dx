@@ -4,7 +4,7 @@ import { dashboardToolRequest, pauseServiceFeature } from "./cli-tools.mjs";
 import { createImageDockControl } from "./codex-image-dock.mjs";
 
 export async function runImageCommand({ action, model, output = process.stdout, home, env = process.env,
-  adapterPort = 2026, adapterHost = "127.0.0.1", request = dashboardToolRequest } = {}) {
+  adapterPort = 2026, adapterHost = "127.0.0.1", request = dashboardToolRequest, dockControl = createImageDockControl } = {}) {
   const dockAction = ["dock-status", "dock-enable", "dock-disable", "dock-repair"].includes(action);
   if (!dockAction && !["status", "models", "enable", "disable", "select", "check", "repair", "open"].includes(action)) {
     throw new Error("Choose image status, models, enable, disable, check, repair, open, dock status|enable|disable|repair or select --id MODEL");
@@ -15,13 +15,21 @@ export async function runImageCommand({ action, model, output = process.stdout, 
   try {
     if (action === "select" && !model) throw new Error("Supply --id with an available image model ID");
     const data = await request({ ...address, path: "settings", timeoutMs: action === "open" ? 210000 : action === "repair" || dockAction ? 15000 : action === "status" ? 1000 : 5000,
+      ...(dockAction || ["select", "check", "repair", "open"].includes(action) ? { detailedErrors: true } : {}),
       ...(dockAction ? { body: { action: "image", operation: action } } : ["check", "repair", "open"].includes(action) ? { body: { action: "image", operation: action } } : {}),
       ...(action === "select" ? { body: { action: "image", operation: "select", model } } : {}) });
     result = data.features.image;
     if (["image", "image_dock"].includes(data.last_operation?.feature)) output.write(JSON.stringify(data.last_operation.result, null, 2) + "\n");
   } catch (error) {
-    if (dockAction || ["models", "select", "check", "repair", "open"].includes(action)) throw error;
-    result = { ...imageSetupSummary(local), dock: createImageDockControl({ ...local, host: adapterHost, port: adapterPort }).snapshot() };
+    if (action === "dock-status" && error?.statusCode === undefined) {
+      const localDock = await dockControl({ ...local, host: adapterHost, port: adapterPort }).action("status");
+      output.write(JSON.stringify(localDock, null, 2) + "\n");
+      result = { ...imageSetupSummary(local), dock: localDock };
+    } else if (dockAction || ["models", "select", "check", "repair", "open"].includes(action)) {
+      throw error;
+    } else {
+      result = { ...imageSetupSummary(local), dock: dockControl({ ...local, host: adapterHost, port: adapterPort }).snapshot() };
+    }
   }
   output.write(`Native Codex images: ${!result.enabled ? "disabled" : result.configured ? "enabled" : "needs GitHub access"}\n`);
   if (result.runtime) output.write(`App host: ${result.runtime.connected ? "connected" : "unconfirmed"}; chat tool: ${result.runtime.tool_registration}\n`);

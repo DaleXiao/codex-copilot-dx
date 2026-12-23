@@ -519,3 +519,71 @@ test("host stops retrying after bounded delays and re-reports connected after a 
   child.emit("close", 0, null);
   assert.equal(await pending, 0);
 });
+
+test("runCodexImageHost reports host source, strips CCDX_IMAGE_HOST_SOURCE from child env, and re-reports after cold restart while idle", async () => {
+  for (const [envValue, expectedSource] of [[undefined, "session"], ["ccdx_launch", "ccdx_launch"]]) {
+    const child = fakeHost();
+    const input = new PassThrough(), output = new PassThrough();
+    let spawnedEnv = null;
+    const reports = [];
+    let knownHosts = [];
+    let settingsProbes = 0;
+    const reconnected = Promise.withResolvers();
+    let guard;
+    const pending = runCodexImageHost({
+      codex: "/fake/codex",
+      argv: ["app-server"],
+      baseUrl: "http://127.0.0.1:2026/v1",
+      env: envValue ? { CCDX_IMAGE_HOST_SOURCE: envValue } : {},
+      input,
+      output,
+      error: new PassThrough(),
+      spawnImpl: (_cmd, _args, opts) => { spawnedEnv = opts.env; return child; },
+      reportRetryDelaysMs: [10],
+      keepaliveIntervalMs: 30,
+      fetchImpl: async (url, options = {}) => {
+        if ((options.method || "GET") === "GET" && String(url).endsWith("/_ccdx/ui/settings")) {
+          settingsProbes++;
+          return Response.json({
+            features: {
+              image: {
+                enabled: true,
+                runtime: { connected: knownHosts.length > 0, hosts: knownHosts },
+              },
+            },
+          });
+        }
+        const payload = JSON.parse(options.body);
+        reports.push(payload.evidence);
+        if (payload.evidence.event === "connected") {
+          knownHosts = [{ id: payload.evidence.id, pid: payload.evidence.pid, connected: true, source: payload.evidence.source }];
+          if (reports.filter(entry => entry.event === "connected").length >= 2) reconnected.resolve();
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    input.write(JSON.stringify({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } }) + "\n");
+    await new Promise(setImmediate);
+    child.stdout.write(JSON.stringify({ id: 1, result: { userAgent: "fixture" } }) + "\n");
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal("CCDX_IMAGE_HOST_SOURCE" in spawnedEnv, false);
+    assert.equal(reports.filter(entry => entry.event === "connected").length, 1);
+    assert.equal(reports[0].source, expectedSource);
+
+    // Simulate a cold CCDX restart (runtime.hosts wiped) with ZERO chat/thread activity.
+    knownHosts = [];
+    await Promise.race([
+      reconnected.promise,
+      new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("timed out waiting for idle keepalive reconnect")), 1500); }),
+    ]).finally(() => clearTimeout(guard));
+    assert.ok(settingsProbes >= 1);
+    assert.equal(reports.filter(entry => entry.event === "connected").length, 2);
+    assert.equal(reports.at(-1).source, expectedSource);
+
+    input.end();
+    child.stdout.end();
+    child.stderr.end();
+    child.emit("close", 0, null);
+    assert.equal(await pending, 0);
+  }
+});

@@ -656,13 +656,38 @@ test("Dock handles owned orphans, external orphan conflicts, bootout races, and 
   const mkdirFail = dockFixture(t);
   const originalMkdir = fs.mkdirSync;
   const launchAgentsDir = path.dirname(mkdirFail.paths.agent);
-  t.mock.method(fs, "mkdirSync", (target, opts) => {
+  const mkdirMock = t.mock.method(fs, "mkdirSync", (target, opts) => {
     if (target === launchAgentsDir) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
     return originalMkdir.call(fs, target, opts);
   });
   await assert.rejects(() => mkdirFail.dock.action("enable"), /previous settings were restored/i);
+  mkdirMock.mock.restore();
   assert.equal(fs.existsSync(mkdirFail.paths.wrapper), false, "freshly prepared wrapper must be removed when post-prepare mkdir fails");
   assert.equal(fs.existsSync(mkdirFail.paths.agent), false);
   assert.equal(fs.existsSync(mkdirFail.paths.script), false);
   assert.equal(fs.existsSync(mkdirFail.paths.state), false);
+
+  // 7. Rolling back after post-prepare mkdir EACCES on an existing owned launcher restores its original mode (e.g. 0755) and inode.
+  const existingModeFail = dockFixture(t);
+  await existingModeFail.dock.action("enable");
+  await existingModeFail.dock.action("disable");
+  assert.equal(fs.existsSync(existingModeFail.paths.wrapper), true);
+  fs.chmodSync(existingModeFail.paths.wrapper, 0o755);
+  const existingBefore = fs.lstatSync(existingModeFail.paths.wrapper);
+  const existingBytes = fs.readFileSync(existingModeFail.paths.wrapper);
+  const existingLaunchAgentsDir = path.dirname(existingModeFail.paths.agent);
+  const restoreMkdir = t.mock.method(fs, "mkdirSync", (target, opts) => {
+    if (target === existingLaunchAgentsDir) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return originalMkdir.call(fs, target, opts);
+  });
+  await assert.rejects(() => existingModeFail.dock.action("enable"), /previous settings were restored/i);
+  restoreMkdir.mock.restore();
+  const existingAfter = fs.lstatSync(existingModeFail.paths.wrapper);
+  assert.equal(existingAfter.mode & 0o777, existingBefore.mode & 0o777, "existing owned wrapper mode must be restored on rollback");
+  if (process.platform !== "win32") assert.equal(existingAfter.mode & 0o777, 0o755);
+  assert.equal(existingAfter.ino, existingBefore.ino, "unchanged existing owned wrapper inode should be preserved when only mode is restored");
+  assert.deepEqual(fs.readFileSync(existingModeFail.paths.wrapper), existingBytes);
+  assert.equal(fs.existsSync(existingModeFail.paths.agent), false);
+  assert.equal(fs.existsSync(existingModeFail.paths.script), false);
+  assert.equal(fs.existsSync(existingModeFail.paths.state), false);
 });

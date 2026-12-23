@@ -235,23 +235,25 @@ export function createImageDockControl({
         return { tracked: false, original: null };
       }
     };
-    const isUnchanged = (file, original) => {
-      try {
-        const stat = fs.lstatSync(file);
-        if (!original || !stat.isFile()) return false;
-        return stat.dev === original.stat.dev
-          && stat.ino === original.stat.ino
-          && stat.size === original.stat.size
-          && stat.mtimeMs === original.stat.mtimeMs
-          && fs.readFileSync(file).equals(original.bytes);
-      } catch (error) {
-        return !original && error.code === "ENOENT";
-      }
-    };
     const restoreFile = (file, original, fallbackMode) => {
-      if (isUnchanged(file, original)) return;
-      if (!original) fs.rmSync(file, { force: true });
-      else atomicWriteFileSync(file, original.bytes, { mode: (original.stat.mode & 0o777) || fallbackMode, preserveMode: false });
+      if (!original) {
+        if (!fileExists(file)) return;
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      const targetMode = (original.stat.mode & 0o777) || fallbackMode;
+      let stat = null;
+      try { stat = fs.lstatSync(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (stat && stat.isFile()
+        && stat.dev === original.stat.dev
+        && stat.ino === original.stat.ino
+        && stat.size === original.stat.size
+        && stat.mtimeMs === original.stat.mtimeMs
+        && fs.readFileSync(file).equals(original.bytes)) {
+        if ((stat.mode & 0o777) !== targetMode) fs.chmodSync(file, targetMode);
+        return;
+      }
+      atomicWriteFileSync(file, original.bytes, { mode: targetMode, preserveMode: false });
     };
     const originals = new Map();
     const wrapperStatus = inspectWrapper();

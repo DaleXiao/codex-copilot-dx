@@ -25,6 +25,8 @@ import {
 } from "./claude-client-config.mjs";
 import { configureCodexApi } from "./codex-api-config.mjs";
 import { createRequestAdmission } from "./request-admission.mjs";
+import { loadRuntimeConfig } from "./runtime-config.mjs";
+import { inflightBodyLimitPreference } from "./user-settings.mjs";
 import { createConversationSourceGuard } from "./conversation-source-guard.mjs";
 import { createMessagesHistoryTransfer } from "./messages-history-transfer.mjs";
 import { compileClientModels } from "./client-model-plan.mjs";
@@ -60,8 +62,14 @@ export function createConnectionRuntime({
   const options = { home, env, platform, preserveClientConfiguration },
     secrets = secretStore || createApiSecretStore(options),
     modelDisplay = createApiModelDisplayStore(options);
+  const claudeRuntimeConfig = loadRuntimeConfig(env);
   const guardConversation = createConversationSourceGuard(options),
-    acquireClaudeRequest = createRequestAdmission({ maxBytes: 16 * 1024 * 1024, maxQueued: 8 });
+    acquireClaudeRequest = createRequestAdmission({
+      maxBytes: inflightBodyLimitPreference(options).bytes,
+      maxSupplementalBytes: claudeRuntimeConfig.maxInflightBodyBytes,
+      maxQueued: claudeRuntimeConfig.maxQueuedRequests,
+      waitTimeoutMs: claudeRuntimeConfig.requestQueueTimeoutMs,
+    });
   const messagesTransfer = createMessagesHistoryTransfer({
     ...options,
     onTransfer: () => log("info", "Conversation continued on the selected source; original history kept"),

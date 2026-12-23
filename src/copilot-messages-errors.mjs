@@ -1,5 +1,5 @@
 import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.mjs";
-import { httpError, MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedResponseText } from "./http-transport.mjs";
+import { httpError, MAX_UPSTREAM_ERROR_BODY_BYTES, isUpstreamErrorBodyTimedOut, markUpstreamErrorBodyTimedOut, readBoundedErrorBodyText } from "./http-transport.mjs";
 import { transportErrorDetails } from "./operation-error.mjs";
 import { ADMISSION_STREAM_LIMIT_CODES } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseFeedback } from "./source-response.mjs";
@@ -52,6 +52,49 @@ export function safeErrorCode(value) {
   return redactDiagnosticText(trimmed) === trimmed ? trimmed : undefined;
 }
 
+const OUTER_WRAPPER_TYPES = new Set(["error", "response", "response.failed", "response.incomplete"]);
+
+function errorTypeOf(obj) {
+  return nonEmptyString(obj?.error_type)
+    || (nonEmptyString(obj?.type) && !OUTER_WRAPPER_TYPES.has(obj.type) ? obj.type : undefined);
+}
+
+function bestRankedLimitCode(values) {
+  let best = null;
+  for (const raw of values) {
+    const code = safeErrorCode(raw);
+    if (!code) continue;
+    const rank = admissionLimitRank(code);
+    if (rank <= 0) continue;
+    const exact = ADMISSION_STREAM_LIMIT_CODES.has(code) || ADMISSION_STREAM_LIMIT_CODES.has(code.toLowerCase());
+    if (!best || rank > best.rank || (rank === best.rank && exact && !best.exact)) {
+      best = { code, rank, exact };
+    }
+  }
+  return best;
+}
+
+function shouldPromoteLimitCode(currentCode, candidate) {
+  if (!candidate) return false;
+  const currentRank = admissionLimitRank(currentCode);
+  if (candidate.rank <= currentRank) return false;
+  return candidate.rank >= 3 || currentRank > 0;
+}
+
+function hasDiagnosticFields(obj) {
+  if (!isObject(obj)) return false;
+  return Boolean(
+    nonEmptyString(obj.code)
+    || nonEmptyString(obj.upstream_code)
+    || errorTypeOf(obj)
+    || nonEmptyString(obj.message)
+    || nonEmptyString(obj.error_description)
+    || typeof obj.param === "string"
+    || Number.isSafeInteger(obj.limit)
+    || isObject(obj.details),
+  );
+}
+
 function extractBareStringError(primary, fallback = null) {
   const bareError = nonEmptyString(fallback?.error) ?? nonEmptyString(primary?.error);
   const bareCode = safeErrorCode(bareError);
@@ -61,15 +104,14 @@ function extractBareStringError(primary, fallback = null) {
     || nonEmptyString(fallback?.message)
     || bareError;
   const explicitPayloadCode = nonEmptyString(primary?.code) || nonEmptyString(fallback?.code);
-  const primaryType = nonEmptyString(primary?.error_type)
-    || (nonEmptyString(primary?.type) && primary.type !== "error" && primary.type !== "response.failed" ? primary.type : undefined);
-  const fallbackType = nonEmptyString(fallback?.error_type)
-    || (nonEmptyString(fallback?.type) && fallback.type !== "error" && fallback.type !== "response.failed" ? fallback.type : undefined);
-  const explicitPayloadType = primaryType || fallbackType;
+  const explicitPayloadType = errorTypeOf(primary) || errorTypeOf(fallback);
   const explicitUpstreamCode = nonEmptyString(primary?.upstream_code) || nonEmptyString(fallback?.upstream_code);
-  const code = explicitPayloadCode || bareCode;
+  const bareLimit = bareCode ? bestRankedLimitCode([bareCode]) : null;
+  const promoteBare = Boolean(explicitPayloadCode && bareLimit && shouldPromoteLimitCode(explicitPayloadCode, bareLimit));
+  const code = promoteBare ? bareCode : (explicitPayloadCode || bareCode);
   const type = explicitPayloadType || (bareCode && bareCode !== code ? bareCode : undefined);
-  const upstreamCode = explicitUpstreamCode || (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined);
+  const upstreamCode = explicitUpstreamCode
+    || (promoteBare ? explicitPayloadCode : (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined));
   const param = typeof primary?.param === "string" ? primary.param : typeof fallback?.param === "string" ? fallback.param : undefined;
   const limit = Number.isSafeInteger(primary?.limit) ? primary.limit : Number.isSafeInteger(fallback?.limit) ? fallback.limit : undefined;
   const details = isObject(primary?.details) ? primary.details : isObject(fallback?.details) ? fallback.details : undefined;
@@ -84,13 +126,103 @@ function extractBareStringError(primary, fallback = null) {
   };
 }
 
+function extractNestedObjectError(inner, outerSources) {
+  const activeOuters = outerSources.filter(hasDiagnosticFields);
+  if (!activeOuters.length) return inner;
+
+  const innerCode = nonEmptyString(inner.code);
+  const innerUpstreamCode = nonEmptyString(inner.upstream_code);
+  const innerType = errorTypeOf(inner);
+  const innerMessage = nonEmptyString(inner.message) || nonEmptyString(inner.error_description);
+  const innerDetails = isObject(inner.details) ? inner.details : null;
+  const innerParam = typeof inner.param === "string" ? inner.param : undefined;
+  const innerLimit = Number.isSafeInteger(inner.limit) ? inner.limit : undefined;
+
+  const outerCodes = activeOuters.map(obj => nonEmptyString(obj.code)).filter(Boolean);
+  const outerUpstreamCodes = activeOuters.map(obj => nonEmptyString(obj.upstream_code)).filter(Boolean);
+  const outerTypes = activeOuters.map(errorTypeOf).filter(Boolean);
+  const outerDetailsList = activeOuters.map(obj => (isObject(obj.details) ? obj.details : null)).filter(Boolean);
+  const outerParam = activeOuters.map(obj => (typeof obj.param === "string" ? obj.param : undefined)).find(v => v !== undefined);
+  const outerLimit = activeOuters.map(obj => (Number.isSafeInteger(obj.limit) ? obj.limit : undefined)).find(v => v !== undefined);
+
+  const innerCandidates = [innerCode, innerDetails?.error_code, innerUpstreamCode, innerType];
+  const outerCandidates = activeOuters.flatMap(obj => [obj.code, obj.details?.error_code, obj.upstream_code, errorTypeOf(obj)]);
+  const bestInnerLimit = bestRankedLimitCode(innerCandidates);
+  const bestOuterLimit = bestRankedLimitCode(outerCandidates);
+  const bestOverallLimit = bestRankedLimitCode([...innerCandidates, ...outerCandidates]);
+
+  const merged = { ...inner };
+  const baseCode = innerCode || outerCodes[0];
+  if (shouldPromoteLimitCode(baseCode, bestOverallLimit)) {
+    merged.code = bestOverallLimit.code;
+  } else if (baseCode) {
+    merged.code = baseCode;
+  }
+
+  let mergedDetails = null;
+  for (let index = outerDetailsList.length - 1; index >= 0; index--) {
+    mergedDetails = { ...(mergedDetails || {}), ...outerDetailsList[index] };
+  }
+  if (innerDetails) {
+    mergedDetails = { ...(mergedDetails || {}), ...innerDetails };
+  }
+  if (mergedDetails) {
+    let bestDetailsLimit = null;
+    for (const details of [innerDetails, ...outerDetailsList]) {
+      if (!details) continue;
+      const candidate = bestRankedLimitCode([details.error_code]);
+      if (!candidate) continue;
+      if (!bestDetailsLimit || candidate.rank > bestDetailsLimit.rank || (candidate.rank === bestDetailsLimit.rank && candidate.exact && !bestDetailsLimit.exact)) {
+        bestDetailsLimit = { ...candidate, scope: nonEmptyString(details.scope) };
+      }
+    }
+    if (bestDetailsLimit && bestDetailsLimit.rank > admissionLimitRank(mergedDetails.error_code)) {
+      mergedDetails.error_code = bestDetailsLimit.code;
+      if (bestDetailsLimit.scope) mergedDetails.scope = bestDetailsLimit.scope;
+    }
+    merged.details = mergedDetails;
+  }
+
+  const secondaryCandidates = [
+    ...(bestOverallLimit && bestOverallLimit.code !== merged.code ? [bestOverallLimit.code] : []),
+    innerUpstreamCode,
+    ...outerUpstreamCodes,
+    innerCode,
+    ...outerCodes,
+  ].filter(value => value && value !== merged.code);
+  if (secondaryCandidates.length) merged.upstream_code = secondaryCandidates[0];
+
+  const mergedType = innerType || outerTypes[0];
+  if (mergedType) merged.type = mergedType;
+
+  const outerBeatInner = Boolean(bestOuterLimit && bestOuterLimit.rank > (bestInnerLimit?.rank || 0));
+  const winningOuter = outerBeatInner
+    ? activeOuters.find(obj => bestRankedLimitCode([obj.code, obj.details?.error_code, obj.upstream_code, errorTypeOf(obj)])?.rank === bestOuterLimit.rank)
+    : null;
+  const outerMessage = (winningOuter && (nonEmptyString(winningOuter.message) || nonEmptyString(winningOuter.error_description)))
+    || activeOuters.map(obj => nonEmptyString(obj.message) || nonEmptyString(obj.error_description)).find(Boolean);
+  if (!innerMessage && outerMessage) {
+    merged.message = outerMessage;
+  } else if (innerMessage && outerMessage && outerBeatInner) {
+    const lowerInner = innerMessage.toLowerCase();
+    const lowerOuter = outerMessage.toLowerCase();
+    if (lowerOuter.includes(lowerInner)) merged.message = outerMessage;
+    else if (lowerInner.includes(lowerOuter)) merged.message = innerMessage;
+    else merged.message = `${outerMessage} (${innerMessage})`;
+  }
+
+  if (innerParam === undefined && outerParam !== undefined) merged.param = outerParam;
+  if (innerLimit === undefined && outerLimit !== undefined) merged.limit = outerLimit;
+  return merged;
+}
+
 export function extractUpstreamError(payload) {
   if (!isObject(payload)) return null;
-  if (isObject(payload.response?.error)) return payload.response.error;
+  if (isObject(payload.response?.error)) return extractNestedObjectError(payload.response.error, [payload.response, payload]);
   if (typeof payload.response?.error === "string" && payload.response.error.trim()) {
     return extractBareStringError(payload, payload.response);
   }
-  if (isObject(payload.error)) return payload.error;
+  if (isObject(payload.error)) return extractNestedObjectError(payload.error, [payload]);
   if (typeof payload.error === "string" && payload.error.trim()) {
     return extractBareStringError(payload);
   }
@@ -220,10 +352,14 @@ export function sanitizeUpstreamError(rawError, {
     .map(safeErrorCode)
     .filter(Boolean);
   const explicitCode = candidateCodes[0];
-  const semanticCode = candidateCodes.find(candidate => classifyAnthropicSemanticError(candidate, httpStatus));
   const rawType = safeErrorCode(error.type) || "";
-  const { type, status } = mapAnthropicErrorType(semanticCode || explicitCode, rawType, httpStatus);
-  const code = explicitCode || (rawType && rawType !== type ? rawType : undefined);
+  const bestLimit = bestRankedLimitCode([...candidateCodes, rawType]);
+  const preferredCode = shouldPromoteLimitCode(explicitCode, bestLimit) ? bestLimit.code : explicitCode;
+  const semanticCode = preferredCode && classifyAnthropicSemanticError(preferredCode, httpStatus)
+    ? preferredCode
+    : candidateCodes.find(candidate => classifyAnthropicSemanticError(candidate, httpStatus));
+  const { type, status } = mapAnthropicErrorType(semanticCode || preferredCode, rawType, httpStatus);
+  const code = preferredCode || (rawType && rawType !== type ? rawType : undefined);
   const textMessage = typeof error.message === "string" && error.message.trim()
     ? boundedDiagnosticText(error.message, { maxChars: 240, fallback: "" })
     : rawText && !/^\s*</.test(rawText)
@@ -319,14 +455,18 @@ export async function translateUpstreamErrorResponse(upstream, {
   signal,
   label = "Copilot error reply",
   fallbackMessage = "Copilot failed to complete the request for Claude App.",
+  errorBodyTimeoutMs,
 } = {}) {
   holdSourceResponse(upstream);
   let raw = "";
+  let errorBodyTimedOut = isUpstreamErrorBodyTimedOut(upstream);
   try {
-    raw = await readBoundedResponseText(upstream, {
+    raw = await readBoundedErrorBodyText(upstream, {
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
       signal,
       label,
+      ...(Number.isFinite(errorBodyTimeoutMs) && errorBodyTimeoutMs > 0 ? { timeoutMs: errorBodyTimeoutMs } : {}),
+      onTimeout() { errorBodyTimedOut = true; },
     });
   } catch (error) {
     if (signal?.aborted) {
@@ -335,6 +475,24 @@ export async function translateUpstreamErrorResponse(upstream, {
       throw error;
     }
     raw = "";
+  }
+  const statusCode = upstream.status || 502;
+  if (errorBodyTimedOut && !raw.trim()) {
+    await cancelSourceResponse(upstream).catch(() => {});
+    settleSourceResponse(upstream, false);
+    const { type } = mapAnthropicErrorType(undefined, undefined, statusCode);
+    const headers = bridgeResponseHeaders(upstream.headers, "application/json");
+    return markUpstreamErrorBodyTimedOut(tagBridgedUpstreamResponse(
+      Response.json({
+        type: "error",
+        error: {
+          type,
+          code: "ccdx_upstream_error_body_timeout",
+          message: `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`,
+        },
+      }, { status: statusCode, headers }),
+      { upstreamStatus: statusCode, origin: "upstream_http" },
+    ));
   }
   let parsed = null;
   try { parsed = raw ? JSON.parse(raw) : null; } catch {}
@@ -346,13 +504,13 @@ export async function translateUpstreamErrorResponse(upstream, {
   settleSourceResponse(upstream, false);
 
   const mapped = sanitizeUpstreamError(extracted, {
-    status: upstream.status,
+    status: statusCode,
     rawText: raw,
     fallbackMessage,
   });
   const headers = bridgeResponseHeaders(upstream.headers, "application/json");
   return tagBridgedUpstreamResponse(
-    Response.json({ type: "error", error: mapped.error }, { status: upstream.status, headers }),
-    { upstreamStatus: upstream.status, origin: "upstream_http" },
+    Response.json({ type: "error", error: mapped.error }, { status: statusCode, headers }),
+    { upstreamStatus: statusCode, origin: "upstream_http" },
   );
 }

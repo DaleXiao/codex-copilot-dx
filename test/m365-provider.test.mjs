@@ -255,3 +255,40 @@ test("M365 refreshes an unhealthy network after waiting in source admission with
   assert.equal(builds, 2);
   assert.deepEqual(fetchedFrom, [1, 2]);
 });
+
+test("M365 releases error headers before reading a stalled error body and marks timeout provenance", async t => {
+  const { isUpstreamErrorBodyTimedOut } = await import("../src/http-transport.mjs");
+  let cancelled = false;
+  const events = [];
+  const p = createM365Provider({
+    home: fixture(t),
+    auth: auth(),
+    persist: false,
+    fetchImpl: async (_url, init) => {
+      if (init.method === "GET") return Response.json(catalog);
+      return new Response(new ReadableStream({
+        pull() {
+          events.push("body_pull");
+          return new Promise(() => {});
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), { status: 429, headers: { "Retry-After": "11" } });
+    },
+  });
+  t.after(() => p.close());
+  await p.refresh();
+
+  const response = await p.client.messages(
+    { model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] },
+    {
+      errorBodyTimeoutMs: 25,
+      onUpstreamErrorHeaders(status) { events.push(`error_headers:${status}`); },
+    },
+  );
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "11");
+  assert.equal(isUpstreamErrorBodyTimedOut(response), true);
+  assert.equal(cancelled, true);
+  assert.deepEqual(events, ["error_headers:429", "body_pull"]);
+  assert.equal(await response.text(), "");
+});

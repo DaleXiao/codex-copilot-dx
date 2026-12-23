@@ -949,3 +949,177 @@ test("Claude gateway synthesizes valid Anthropic JSON error when an upstream HTT
   assert.equal(body.error.code, "ccdx_upstream_error_body_timeout");
   assert.equal(cancelled, true);
 });
+
+test("Claude gateway aligns default admission budget with runtime config and emits Retry-After on local 503", async t => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-admission-home-"));
+  t.after(() => fs.rmSync(cleanHome, { recursive: true, force: true }));
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.XDG_CONFIG_HOME;
+  delete cleanEnv.CCDX_MAX_INFLIGHT_BODY_BYTES;
+  delete cleanEnv.CCDX_MAX_QUEUED_REQUESTS;
+  delete cleanEnv.CCDX_REQUEST_QUEUE_TIMEOUT_MS;
+
+  const defaultServer = await gateway(t, async () => Response.json(message), { home: cleanHome, env: cleanEnv });
+  assert.equal(defaultServer.server.snapshot().admission.maxBytes, 32 * 1024 * 1024);
+
+  const settingsDir = path.join(cleanHome, ".config", "codex-copilot-dx");
+  fs.mkdirSync(settingsDir, { recursive: true });
+  fs.writeFileSync(path.join(settingsDir, "config.json"), JSON.stringify({ inflight_body_limit_mib: 64 }));
+  const configuredServer = await gateway(t, async () => Response.json(message), { home: cleanHome, env: cleanEnv });
+  assert.equal(configuredServer.server.snapshot().admission.maxBytes, 64 * 1024 * 1024);
+
+  let releaseUpstream;
+  const inUpstream = new Promise(resolve => { releaseUpstream = resolve; });
+  let releaseGate;
+  const upstreamBlock = new Promise(resolve => { releaseGate = resolve; });
+  const envServer = await gateway(t, async () => {
+    releaseUpstream();
+    await upstreamBlock;
+    return Response.json(message);
+  }, {
+    home: cleanHome,
+    env: {
+      ...cleanEnv,
+      CCDX_MAX_INFLIGHT_BODY_BYTES: "4096",
+      CCDX_MAX_QUEUED_REQUESTS: "1",
+      CCDX_REQUEST_QUEUE_TIMEOUT_MS: "25",
+    },
+  });
+  assert.equal(envServer.server.snapshot().admission.maxBytes, 4096);
+
+  const payload = { model: "claude-opus-5.5", messages: [{ role: "user", content: "x".repeat(3000) }], max_tokens: 16, stream: false };
+  const firstReq = envServer.request(payload);
+  await inUpstream;
+  const secondReq = envServer.request(payload);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const thirdRes = await envServer.request(payload);
+  assert.equal(thirdRes.status, 503);
+  assert.equal(thirdRes.headers.get("retry-after"), "1");
+  const thirdBody = await thirdRes.json();
+  assert.equal(thirdBody.error.type, "overloaded_error");
+  assert.equal(thirdBody.error.code, "ccdx_request_queue_full");
+
+  const secondRes = await secondReq;
+  assert.equal(secondRes.status, 503);
+  assert.equal(secondRes.headers.get("retry-after"), "1");
+  const secondBody = await secondRes.json();
+  assert.equal(secondBody.error.type, "overloaded_error");
+  assert.equal(secondBody.error.code, "ccdx_request_admission_timeout");
+
+  releaseGate();
+  const firstRes = await firstReq;
+  assert.equal(firstRes.status, 200);
+});
+
+test("Claude gateway preserves requested model and stream mode in telemetry when rejected before dispatch", async t => {
+  const perf = createStreamPerformanceMetrics({ routeNames: ["messages"] });
+  const f = await gateway(t, async () => Response.json(message), {
+    performance: perf,
+    resolveRequest() {
+      throw Object.assign(new Error("Source temporarily unavailable"), { statusCode: 503, code: "ccdx_client_source_disabled", retryAfterMs: 2000 });
+    },
+  });
+  const res = await f.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }], max_tokens: 16, stream: true });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("retry-after"), "2");
+  const snap = perf.snapshot();
+  assert.equal(snap.recent_requests.length, 1);
+  assert.equal(snap.recent_requests[0].model, "claude-opus-5.5");
+  assert.equal(snap.recent_requests[0].http_status, 503);
+  assert.equal(snap.recent_requests[0].outcome, "failed");
+});
+
+test("Claude gateway synthesizes structured Anthropic JSON error for immediate empty 429 and 503 upstream replies", async t => {
+  for (const [status, rawBody, expectedType] of [
+    [429, "", "rate_limit_error"],
+    [503, "   \n  ", "overloaded_error"],
+  ]) {
+    const f = await gateway(t, async () => new Response(rawBody, {
+      status,
+      headers: { "Retry-After": "9", "anthropic-ratelimit-requests-remaining": "0" },
+    }));
+    const res = await f.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hello" }], max_tokens: 16, stream: false });
+    assert.equal(res.status, status);
+    assert.match(res.headers.get("content-type") || "", /^application\/json/i);
+    assert.equal(res.headers.get("retry-after"), "9");
+    assert.equal(res.headers.get("anthropic-ratelimit-requests-remaining"), "0");
+    const body = await res.json();
+    assert.equal(body.type, "error");
+    assert.equal(body.error.type, expectedType);
+    assert.equal(body.error.code, "ccdx_upstream_empty_error_body");
+    assert.match(body.error.message, new RegExp(`HTTP ${status}`));
+  }
+});
+
+test("Claude gateway preserves stalled error-body timeout marker from M365 and releases admission on error headers", async t => {
+  const { createM365Provider } = await import("../src/providers/m365.mjs");
+  const { createClaudeHealthProbes } = await import("../src/providers/claude-health-probes.mjs");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-m365-timeout-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const catalog = { data: [{ id: "claude-opus-5.5", publisher: "Anthropic", supported_endpoints: ["/v1/messages"] }] };
+  let activeBytesDuringStalledBody = -1;
+  let gatewayRef = null;
+  let cancelled = false;
+  const m365 = createM365Provider({
+    home,
+    persist: false,
+    auth: {
+      getToken: async () => ({ token: "tok_test", account: { id: "a", tenant: "t", login: "u@e.test" }, expiresAt: Date.now() + 3600_000 }),
+      snapshot: () => ({ token_cached: true, reason: null }),
+      reset() {},
+    },
+    fetchImpl: async (_url, init) => {
+      if (init.method === "GET") return Response.json(catalog);
+      return new Response(new ReadableStream({
+        pull() {
+          activeBytesDuringStalledBody = gatewayRef.server.snapshot().admission.activeBytes;
+          return new Promise(() => {});
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), { status: 429, headers: { "Retry-After": "15" } });
+    },
+  });
+  t.after(() => m365.close());
+  await m365.refresh();
+
+  gatewayRef = await gateway(t, () => {}, {
+    provider: { id: "m365", models: () => m365.catalog(), client: m365.client },
+    upstreamErrorBodyTimeoutMs: 30,
+  });
+  const res = await gatewayRef.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hello" }], max_tokens: 16, stream: false });
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "15");
+  assert.equal(activeBytesDuringStalledBody, 0);
+  assert.equal(cancelled, true);
+  const body = await res.json();
+  assert.equal(body.error.type, "rate_limit_error");
+  assert.equal(body.error.code, "ccdx_upstream_error_body_timeout");
+
+  // Health probe wrapper also preserves timeout provenance into Claude gateway synthesis.
+  const probes = createClaudeHealthProbes();
+  const probeGateway = await gateway(t, async (_body, options) => probes.run({
+    url: "https://example.test/v1/messages",
+    headers: {},
+    bodyText: "{}",
+    maxResponseBytes: 8192,
+    errorBodyTimeoutMs: options.errorBodyTimeoutMs,
+    signal: options.signal,
+    record() {},
+  }, async () => new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), {
+    status: 503,
+    headers: { "Retry-After": "6" },
+  })), { upstreamErrorBodyTimeoutMs: 30 });
+  const probeRes = await probeGateway.request({ model: "claude-opus-5.5", messages: [{ role: "user", content: "." }], max_tokens: 1, stream: false });
+  assert.equal(probeRes.status, 503);
+  assert.equal(probeRes.headers.get("retry-after"), "6");
+  const probeBody = await probeRes.json();
+  assert.equal(probeBody.error.type, "overloaded_error");
+  assert.equal(probeBody.error.code, "ccdx_upstream_error_body_timeout");
+});

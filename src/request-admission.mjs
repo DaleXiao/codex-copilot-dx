@@ -9,6 +9,15 @@ const REQUEST_QUEUE_TIMEOUT_MS = HTTP_RUNTIME_CONFIG.requestQueueTimeoutMs;
 const COMPRESSED_BODY_WEIGHT_MULTIPLIER = 4;
 const ADMISSION_ROUTES = new Set(["responses", "responses_compact", "messages", "messages_count_tokens", "search", "images", "antigravity", "antigravity_control"]);
 const RECENT_WAITS = 16;
+const ADMISSION_RETRY_AFTER_MS = 1000;
+
+function admissionError(code, message) {
+  const error = httpError(message, 503);
+  error.code = code;
+  error.errorType = "overloaded_error";
+  error.retryAfterMs = ADMISSION_RETRY_AFTER_MS;
+  return error;
+}
 
 export function contentEncodings(contentEncoding) {
   return String(contentEncoding || "identity")
@@ -36,7 +45,7 @@ export function admissionAbortError(signal) {
   return error;
 }
 
-function createSupplementalAdmission({ maxWeight, maxQueued, waitTimeoutMs, label, blockBehindExclusive = false }) {
+function createSupplementalAdmission({ maxWeight, maxQueued, waitTimeoutMs, label, codePrefix = "ccdx_request", blockBehindExclusive = false }) {
   const queue = [];
   let activeWeight = 0;
   let activeRequestedWeight = 0;
@@ -105,7 +114,7 @@ function createSupplementalAdmission({ maxWeight, maxQueued, waitTimeoutMs, labe
       && queue.some((entry) => entry.weight === maxWeight);
     const mustWait = blockedByExclusive || activeWeight + weight > maxWeight;
     if (queue.length >= maxQueued && mustWait) {
-      return Promise.reject(httpError(`${label} queue is full (${maxQueued} waiting)`, 503));
+      return Promise.reject(admissionError(`${codePrefix}_queue_full`, `${label} queue is full (${maxQueued} waiting)`));
     }
 
     return new Promise((resolve, reject) => {
@@ -132,7 +141,7 @@ function createSupplementalAdmission({ maxWeight, maxQueued, waitTimeoutMs, labe
       const onAbort = () => fail(admissionAbortError(signal));
       signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
-        fail(httpError(`${label} admission timed out after ${waitTimeoutMs}ms`, 503));
+        fail(admissionError(`${codePrefix}_admission_timeout`, `${label} admission timed out after ${waitTimeoutMs}ms`));
       }, waitTimeoutMs);
       timer.unref?.();
       queue.push(entry);
@@ -166,12 +175,14 @@ export function createRequestAdmission({
     maxQueued: queueLimit,
     waitTimeoutMs: timeoutMs,
     label: "Request decompression",
+    codePrefix: "ccdx_decompression",
   });
   const acquireDecodedBody = createSupplementalAdmission({
     maxWeight: supplementalByteLimit,
     maxQueued: queueLimit,
     waitTimeoutMs: timeoutMs,
     label: "Decoded request body",
+    codePrefix: "ccdx_decoded_body",
     blockBehindExclusive: true,
   });
   const acquireResponseHistory = createSupplementalAdmission({
@@ -179,6 +190,7 @@ export function createRequestAdmission({
     maxQueued: queueLimit,
     waitTimeoutMs: timeoutMs,
     label: "Response history",
+    codePrefix: "ccdx_response_history",
   });
   const queue = [];
   let activeBytes = 0;
@@ -333,7 +345,7 @@ export function createRequestAdmission({
     if (!blockedByExclusive && available) return Promise.resolve(activate(weight, progressive));
     if (queue.length >= queueLimit) {
       counters.rejected += 1;
-      return Promise.reject(httpError(`Request queue is full (${queueLimit} waiting)`, 503));
+      return Promise.reject(admissionError("ccdx_request_queue_full", `Request queue is full (${queueLimit} waiting)`));
     }
     counters.queued += 1;
     const start = Date.now(), context = currentRequestContext();
@@ -375,7 +387,7 @@ export function createRequestAdmission({
       const onAbort = () => cancel(admissionAbortError(signal), "aborted");
       signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
-        cancel(httpError(`Request admission timed out after ${timeoutMs}ms`, 503), "timed_out");
+        cancel(admissionError("ccdx_request_admission_timeout", `Request admission timed out after ${timeoutMs}ms`), "timed_out");
       }, timeoutMs);
       timer.unref?.();
       queue.push(entry);

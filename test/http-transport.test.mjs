@@ -501,3 +501,55 @@ test("readJsonBody: large preallocated identity bodies survive async growUpload 
     assert.equal(growCalls, 2);
   }
 });
+
+test("createRequestAdmission: 503 rejections carry structured overloaded_error codes and Retry-After", async () => {
+  const req = { headers: { "content-length": "10" } };
+  const acquire = createRequestAdmission({ maxBytes: 10, maxQueued: 1, waitTimeoutMs: 15 });
+  const first = await acquire(req);
+  const second = acquire(req);
+  try {
+    await assert.rejects(
+      acquire(req),
+      (error) => error.statusCode === 503
+        && error.code === "ccdx_request_queue_full"
+        && error.errorType === "overloaded_error"
+        && error.retryAfterMs === 1000,
+    );
+    await assert.rejects(
+      second,
+      (error) => error.statusCode === 503
+        && error.code === "ccdx_request_admission_timeout"
+        && error.errorType === "overloaded_error"
+        && error.retryAfterMs === 1000,
+    );
+  } finally {
+    first();
+  }
+
+  const supplemental = createRequestAdmission({ maxBytes: 64, maxSupplementalBytes: 10, maxQueued: 1, waitTimeoutMs: 15 });
+  const leaseA = await supplemental({ headers: { "content-length": "1" } });
+  const leaseB = await supplemental({ headers: { "content-length": "1" } });
+  const leaseC = await supplemental({ headers: { "content-length": "1" } });
+  try {
+    await leaseA.reserveResponseHistory(10);
+    const waiting = leaseB.reserveResponseHistory(10);
+    await assert.rejects(
+      leaseC.reserveResponseHistory(10),
+      (error) => error.statusCode === 503
+        && error.code === "ccdx_response_history_queue_full"
+        && error.errorType === "overloaded_error"
+        && error.retryAfterMs === 1000,
+    );
+    await assert.rejects(
+      waiting,
+      (error) => error.statusCode === 503
+        && error.code === "ccdx_response_history_admission_timeout"
+        && error.errorType === "overloaded_error"
+        && error.retryAfterMs === 1000,
+    );
+  } finally {
+    leaseA();
+    leaseB();
+    leaseC();
+  }
+});

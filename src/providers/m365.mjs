@@ -4,7 +4,7 @@ import { sourceTransport } from "../source-transport.mjs";
 import { SOURCE_HTTP_CLIENT } from "../source-response.mjs";
 import { createM365Auth, m365Error } from "./m365-auth.mjs";
 import { m365Paths, m365AccountKey, readM365Account, readM365Json, writeM365Binding } from "../m365-settings.mjs";
-import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
+import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, markUpstreamErrorBodyTimedOut, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
 import { prepareResponsesPayload, summarizeReqBody } from "../image-optimization.mjs";
 import { enforceResponsesPayloadByteBudget } from "../responses-byte-budget.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
@@ -170,10 +170,20 @@ export function createM365Provider({ home, env = process.env, account: accountOv
           response_age_seconds: age !== null && /^\d+$/.test(age) ? Number(age) : null };
       }
       if (response.ok) return response;
-      const raw = await readBoundedErrorBodyText(response, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "M365 error", signal: options.signal });
+      try { options.onUpstreamErrorHeaders?.(response.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
+      let errorBodyTimedOut = false;
+      const raw = await readBoundedErrorBodyText(response, {
+        maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+        label: "M365 error",
+        signal: options.signal,
+        ...(Number.isFinite(options.errorBodyTimeoutMs) && options.errorBodyTimeoutMs > 0 ? { timeoutMs: options.errorBodyTimeoutMs } : {}),
+        onTimeout() { errorBodyTimedOut = true; },
+      });
       const safe = raw.split(credential.token).join("[redacted]");
       const headers = new Headers(response.headers);headers.delete("content-length");headers.delete("content-encoding");
-      return new Response(safe, { status: response.status, headers });
+      const wrapped = new Response(safe, { status: response.status, headers });
+      if (errorBodyTimedOut) markUpstreamErrorBodyTimedOut(wrapped);
+      return wrapped;
     } catch (error) {
       if (error.sourceQueue || error.origin === "source_admission") throw error;
       if (options.signal?.aborted) throw options.signal.reason || error;

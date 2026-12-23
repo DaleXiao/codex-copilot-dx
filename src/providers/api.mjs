@@ -129,7 +129,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     const wire = { key, stream, requestModel, headers, serialized };
     if (api === "messages" && options.onClaudeHealthProbe && !options.countTokens && !stream) {
       return healthProbes.run({ url, headers, bodyText: serialized, signal: options.signal, record: options.onClaudeHealthProbe,
-        maxResponseBytes: loadRuntimeConfig(env).maxUpstreamResponsesResponseBytes }, signal => sendRequest(url, body, {
+        maxResponseBytes: loadRuntimeConfig(env).maxUpstreamResponsesResponseBytes, errorBodyTimeoutMs: options.errorBodyTimeoutMs }, signal => sendRequest(url, body, {
         ...options, signal: AbortSignal.any([signal, lifetime.signal]),
         onUpstreamStart() { if (!options.signal?.aborted) options.onUpstreamStart?.(); },
         onUpstreamErrorHeaders(status) { if (!options.signal?.aborted) options.onUpstreamErrorHeaders?.(status); },

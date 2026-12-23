@@ -198,10 +198,12 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
   const upstream = await client.chatCompletions(chatBody(body), { ...options, signal });
   markUpstreamHeaders(upstream.status);
   if (!upstream.ok) {
+    try { options.onUpstreamErrorHeaders?.(upstream.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
     return translateUpstreamErrorResponse(upstream, {
       signal: options.signal,
       label: "Copilot Chat error reply",
       fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE,
+      errorBodyTimeoutMs: options.errorBodyTimeoutMs,
     });
   }
   holdSourceResponse(upstream);

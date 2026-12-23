@@ -641,10 +641,12 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   markUpstreamHeaders(upstream.status);
   if (native.reasoning) markRequestObservation({ reasoning_effort_sent: native.reasoning.effort });
   if (!upstream.ok) {
+    try { options.onUpstreamErrorHeaders?.(upstream.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
     return translateUpstreamErrorResponse(upstream, {
       signal: options.signal,
       label: "Copilot Responses error reply",
       fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE,
+      errorBodyTimeoutMs: options.errorBodyTimeoutMs,
     });
   }
   holdSourceResponse(upstream);

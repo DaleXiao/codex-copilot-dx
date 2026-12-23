@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Anthropic from "@anthropic-ai/sdk";
 import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
-import { admissionStreamError, extractUpstreamError, sanitizeUpstreamError } from "../src/copilot-messages-errors.mjs";
+import { copilotMessages } from "../src/copilot-messages.mjs";
+import { admissionStreamError, extractUpstreamError, sanitizeUpstreamError, translateUpstreamErrorResponse } from "../src/copilot-messages-errors.mjs";
+import { isUpstreamErrorBodyTimedOut } from "../src/http-transport.mjs";
 import { createSourceAdmission, sourceLimitFeedback } from "../src/source-admission.mjs";
 import { buildMessagesUsageRecord } from "../src/usage-store.mjs";
 
@@ -1271,4 +1273,165 @@ test("done stop boundary reconciles against nonempty deferred text behind reason
   const itemDoneEofEvents = parseSseEvents(await itemDoneEofRes.text());
   assert.deepEqual(collectStreamResult(itemDoneEofEvents).blocks, [{ type: "text", text: "Alpha prefix" }]);
   assert.equal(itemDoneEofEvents.at(-1)?.type, "error");
+});
+
+test("extractUpstreamError merges outer diagnostics on nested object errors and enforces quota precedence over outer vendor or rate-limit codes", () => {
+  // 1. Nested response.error with outer quota code, message, and details outranking inner rate_limit_exceeded.
+  const nestedResponsePayload = {
+    type: "response.failed",
+    code: "quota_exhausted",
+    message: "Monthly quota exhausted",
+    details: { error_code: "quota_exhausted", scope: "org" },
+    response: {
+      error: {
+        type: "rate_limit_error",
+        code: "rate_limit_exceeded",
+        message: "Too many requests",
+        details: { error_code: "rate_limit_exceeded", retry_after: 5 },
+      },
+    },
+  };
+  const extractedNested = extractUpstreamError(nestedResponsePayload);
+  assert.equal(extractedNested.code, "quota_exhausted");
+  assert.equal(extractedNested.upstream_code, "rate_limit_exceeded");
+  assert.equal(extractedNested.details.error_code, "quota_exhausted");
+  assert.equal(extractedNested.details.scope, "org");
+  assert.equal(extractedNested.details.retry_after, 5);
+  assert.equal(extractedNested.message, "Monthly quota exhausted (Too many requests)");
+  // Input objects are never mutated.
+  assert.equal(nestedResponsePayload.response.error.code, "rate_limit_exceeded");
+  assert.equal(nestedResponsePayload.response.error.details.error_code, "rate_limit_exceeded");
+
+  const sanitizedNested = sanitizeUpstreamError(extractedNested, { status: 429 });
+  assert.equal(sanitizedNested.status, 429);
+  assert.equal(sanitizedNested.error.type, "rate_limit_error");
+  assert.equal(sanitizedNested.error.code, "quota_exhausted");
+  assert.match(sanitizedNested.error.message, /Monthly quota exhausted/);
+  assert.equal(sourceLimitFeedback(429, new Headers(), { error: admissionStreamError(extractedNested) }, 1_000_000).delay, 300000);
+
+  // 2. Nested payload.error fills missing code/message/param/limit/details from outer envelope.
+  const nestedTopPayload = {
+    type: "error",
+    code: "context_length_exceeded",
+    error_type: "invalid_request_error",
+    message: "Prompt exceeds context window",
+    param: "messages",
+    limit: 200000,
+    details: { request_scope: "turn" },
+    error: { type: "error" },
+  };
+  const extractedTop = extractUpstreamError(nestedTopPayload);
+  assert.equal(extractedTop.code, "context_length_exceeded");
+  assert.equal(extractedTop.type, "invalid_request_error");
+  assert.equal(extractedTop.message, "Prompt exceeds context window");
+  assert.equal(extractedTop.param, "messages");
+  assert.equal(extractedTop.limit, 200000);
+  assert.deepEqual(extractedTop.details, { request_scope: "turn" });
+
+  // 3. Explicit outer vendor code vs nested quota conflict: quota wins in public error and source admission.
+  const vendorVsQuota = extractUpstreamError({
+    type: "response.failed",
+    code: "vendor_busy",
+    message: "Upstream busy",
+    response: {
+      error: {
+        code: "insufficient_quota",
+        message: "Out of credits",
+      },
+    },
+  });
+  assert.equal(vendorVsQuota.code, "insufficient_quota");
+  assert.equal(vendorVsQuota.upstream_code, "vendor_busy");
+  const sanitizedVendorVsQuota = sanitizeUpstreamError(vendorVsQuota, { status: 429 });
+  assert.equal(sanitizedVendorVsQuota.error.type, "rate_limit_error");
+  assert.equal(sanitizedVendorVsQuota.error.code, "insufficient_quota");
+
+  const directQuotaConflict = sanitizeUpstreamError({
+    code: "vendor_busy",
+    details: { error_code: "quota_exhausted", scope: "account" },
+    message: "Quota exhausted",
+  }, { status: 429 });
+  assert.equal(directQuotaConflict.error.type, "rate_limit_error");
+  assert.equal(directQuotaConflict.error.code, "quota_exhausted");
+
+  // 4. Bare string quota error with outer explicit vendor code promotes quota too.
+  const bareQuota = extractUpstreamError({
+    type: "response.failed",
+    code: "vendor_busy",
+    message: "Credits depleted",
+    response: { error: "insufficient_quota" },
+  });
+  assert.equal(bareQuota.code, "insufficient_quota");
+  assert.equal(bareQuota.upstream_code, "vendor_busy");
+  assert.equal(sanitizeUpstreamError(bareQuota, { status: 429 }).error.code, "insufficient_quota");
+});
+
+test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, release admission early, and settle source slots", async () => {
+  for (const [mode, status, retryAfter, expectedType, assertOrder] of [
+    ["chat", 503, "7", "overloaded_error", true],
+    ["responses", 503, "8", "overloaded_error", true],
+    ["chat", 429, "14", "rate_limit_error", false],
+  ]) {
+    let cancelled = false;
+    const events = [];
+    const admission = createSourceAdmission({ initialLimit: 1 });
+    const makeStalled = () => new Response(new ReadableStream({
+      pull() {
+        events.push("body_pull");
+        return new Promise(() => {});
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 }), { status, headers: { "Retry-After": retryAfter } });
+    const rawClient = {
+      async chatCompletions() { return makeStalled(); },
+      async responses() { return makeStalled(); },
+    };
+    const client = admission.wrap(rawClient, () => ({ source: "github", account: `acct-${mode}-${status}` }));
+    const res = mode === "chat"
+      ? await copilotMessages(client, {
+        model: "claude-opus-5.5",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, {
+        sourceBodyManaged: true,
+        errorBodyTimeoutMs: 25,
+        onUpstreamErrorHeaders(code) { events.push(`error_headers:${code}`); },
+      }, "chat")
+      : await copilotResponsesMessages(client, {
+        model: "mai-code-2.1",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, {
+        sourceBodyManaged: true,
+        errorBodyTimeoutMs: 25,
+        onUpstreamErrorHeaders(code) { events.push(`error_headers:${code}`); },
+      });
+
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get("retry-after"), retryAfter);
+    assert.equal(isUpstreamErrorBodyTimedOut(res), true);
+    assert.equal(cancelled, true);
+    if (assertOrder) assert.deepEqual(events, [`error_headers:${status}`, "body_pull"]);
+    else assert.ok(events.includes(`error_headers:${status}`));
+    const body = await res.json();
+    assert.equal(body.type, "error");
+    assert.equal(body.error.type, expectedType);
+    assert.equal(body.error.code, "ccdx_upstream_error_body_timeout");
+    const snap = admission.snapshot().find(entry => entry.source === "github");
+    assert.equal(snap.active, 0);
+    admission.close();
+  }
+
+  // Direct helper test: translateUpstreamErrorResponse respects custom errorBodyTimeoutMs.
+  const stalled = new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), {
+    status: 502,
+    headers: { "x-request-id": "req_stalled_502" },
+  });
+  const translated = await translateUpstreamErrorResponse(stalled, { errorBodyTimeoutMs: 20 });
+  assert.equal(translated.status, 502);
+  assert.equal(translated.headers.get("x-request-id"), "req_stalled_502");
+  assert.equal(isUpstreamErrorBodyTimedOut(translated), true);
+  const translatedBody = await translated.json();
+  assert.equal(translatedBody.error.type, "api_error");
+  assert.equal(translatedBody.error.code, "ccdx_upstream_error_body_timeout");
 });

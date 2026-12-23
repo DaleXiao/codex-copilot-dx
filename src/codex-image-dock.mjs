@@ -225,34 +225,62 @@ export function createImageDockControl({
     if (!state && orphans.present && !orphans.owned) {
       throw new Error("Dock setup file ownership conflict; existing files were preserved");
     }
-    let wrapperTracked = false, wrapperOriginal = null;
-    try {
-      const stat = fs.lstatSync(paths.wrapper);
-      if (stat.isFile()) { wrapperOriginal = fs.readFileSync(paths.wrapper); wrapperTracked = true; }
-    } catch (error) {
-      if (error.code === "ENOENT") wrapperTracked = true;
-    }
-    const restoreWrapper = () => {
-      if (!wrapperTracked) return;
-      if (wrapperOriginal === null) fs.rmSync(paths.wrapper, { force: true });
-      else atomicWriteFileSync(paths.wrapper, wrapperOriginal, { mode: 0o700 });
+    const captureFile = file => {
+      try {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile()) return { tracked: true, original: { stat, bytes: fs.readFileSync(file) } };
+        return { tracked: false, original: null };
+      } catch (error) {
+        if (error.code === "ENOENT") return { tracked: true, original: null };
+        return { tracked: false, original: null };
+      }
     };
+    const isUnchanged = (file, original) => {
+      try {
+        const stat = fs.lstatSync(file);
+        if (!original || !stat.isFile()) return false;
+        return stat.dev === original.stat.dev
+          && stat.ino === original.stat.ino
+          && stat.size === original.stat.size
+          && stat.mtimeMs === original.stat.mtimeMs
+          && fs.readFileSync(file).equals(original.bytes);
+      } catch (error) {
+        return !original && error.code === "ENOENT";
+      }
+    };
+    const restoreFile = (file, original, fallbackMode) => {
+      if (isUnchanged(file, original)) return;
+      if (!original) fs.rmSync(file, { force: true });
+      else atomicWriteFileSync(file, original.bytes, { mode: (original.stat.mode & 0o777) || fallbackMode, preserveMode: false });
+    };
+    const originals = new Map();
+    const wrapperStatus = inspectWrapper();
+    if (!wrapperStatus.exists || wrapperStatus.owned) {
+      const captured = captureFile(paths.wrapper);
+      if (captured.tracked) originals.set(paths.wrapper, captured.original);
+    }
+    for (const file of [paths.agent, paths.script, paths.state]) {
+      const captured = captureFile(file);
+      if (captured.tracked) originals.set(file, captured.original);
+    }
     let launch;
     try {
       launch = await prepare({ ...options, platform, persistent: true });
     } catch (error) {
-      try { restoreWrapper(); } catch {}
+      if (originals.has(paths.wrapper)) {
+        try { restoreFile(paths.wrapper, originals.get(paths.wrapper), 0o700); } catch {}
+      }
       throw error;
     }
     if (!launch || launch.env.CODEX_CLI_PATH !== paths.wrapper) {
-      try { restoreWrapper(); } catch {}
+      if (originals.has(paths.wrapper)) {
+        try { restoreFile(paths.wrapper, originals.get(paths.wrapper), 0o700); } catch {}
+      }
       throw new Error("The image host launcher could not be prepared");
     }
-    const { script, agent } = buildDockFiles();
-    const originals = new Map([paths.agent, paths.script, paths.state].map(file => [file, fs.existsSync(file) ? fs.readFileSync(file) : null]));
-    if (wrapperTracked) originals.set(paths.wrapper, wrapperOriginal);
-    for (const file of [paths.script, paths.agent]) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     try {
+      const { script, agent } = buildDockFiles();
+      for (const file of [paths.script, paths.agent]) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       if (await current() !== value) throw new Error("The GUI session environment changed during setup");
       atomicWriteFileSync(paths.script, script, { mode: 0o700 });
       atomicWriteFileSync(paths.state, JSON.stringify({
@@ -268,9 +296,8 @@ export function createImageDockControl({
     } catch {
       try {
         if (await current() === paths.wrapper && value !== paths.wrapper) await launchctl(["unsetenv", key]);
-        for (const [file, bytes] of originals) {
-          if (bytes === null) fs.rmSync(file, { force: true });
-          else atomicWriteFileSync(file, bytes, { mode: file === paths.script || file === paths.wrapper ? 0o700 : 0o600 });
+        for (const [file, original] of originals) {
+          restoreFile(file, original, file === paths.script || file === paths.wrapper ? 0o700 : 0o600);
         }
       } catch {
         throw new Error("Dock setup failed and rollback needs repair; inspect Dock image status");

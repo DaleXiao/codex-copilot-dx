@@ -672,3 +672,72 @@ test("Bark releases failed delivery claims for bounded retries without infinite 
   const deliveredAfterPermanent = JSON.parse(await fs.readFile(ledger, "utf8"));
   assert.equal(deliveredAfterPermanent.length, 1, "Failed delivery must not leave a permanent deduplication claim in the ledger");
 });
+
+test("Bark keeps retries strictly bounded when failing events exceed retry tracking capacity", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-outage-cap-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
+  const start = Date.now();
+  const totalEvents = 513;
+  let content = line({ type: "session_meta", payload: { id: "outage-session" } });
+  for (let i = 1; i <= totalEvents; i++) {
+    content += line({
+      type: "event_msg",
+      timestamp: new Date(start + i).toISOString(),
+      payload: { type: "task_complete", turn_id: `turn-${i}`, root_turn_id: `turn-${i}`, duration_ms: 10, last_agent_message: `msg-${i}` },
+    });
+  }
+  await fs.writeFile(path.join(sessions, "rollout-outage.jsonl"), content);
+  let postCount = 0;
+  let recoveredCalls = 0;
+  let allowRecovery = false;
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => start,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      if (allowRecovery) {
+        recoveredCalls++;
+        return Response.json({ code: 200 });
+      }
+      postCount++;
+      JSON.parse(init.body);
+      return Response.json({ code: 500 }, { status: 503 });
+    },
+  });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  // Wait for 3 retry scans to finish and settle, then confirm additional scans issue zero extra POSTs.
+  let stablePolls = 0, lastCount = -1;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    await delay(40);
+    if (postCount > 0 && postCount === lastCount) {
+      if (++stablePolls >= 5) break;
+    } else {
+      stablePolls = 0;
+      lastCount = postCount;
+    }
+  }
+  assert.ok(postCount >= totalEvents, `expected at least one attempt per event, got ${postCount}`);
+  assert.ok(postCount <= totalEvents * 3, `expected at most ${totalEvents * 3} attempts, got ${postCount}`);
+  assert.equal(postCount, 512 * 3 + 1, "512 tracked events retry 3 times and the 513th overflow event settles without evicting active counters");
+
+  // Confirm retry capacity is released after exhaustion: a new event in a later session still delivers cleanly.
+  allowRecovery = true;
+  await fs.writeFile(
+    path.join(sessions, "rollout-after-outage.jsonl"),
+    line({ type: "session_meta", payload: { id: "after-outage-session" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(start + 1000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-after", root_turn_id: "turn-after", duration_ms: 10, last_agent_message: "recovered" },
+    }),
+  );
+  for (let attempt = 0; recoveredCalls < 1 && attempt < 60; attempt++) await delay(30);
+  assert.equal(recoveredCalls, 1);
+});

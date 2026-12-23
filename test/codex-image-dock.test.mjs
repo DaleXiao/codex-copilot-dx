@@ -640,4 +640,29 @@ test("Dock handles owned orphans, external orphan conflicts, bootout races, and 
   assert.equal(fs.existsSync(partial.paths.script), false, "remaining owned files should still be cleaned up");
   assert.equal(fs.existsSync(partial.paths.agent), true);
   assert.deepEqual(partial.dock.snapshot(), { supported: true, saved: false, state: "needs_repair", tool_registration: "unconfirmed" });
+
+  // 5. Rejecting a user-owned custom wrapper leaves its exact file inode and metadata untouched.
+  const customWrapper = dockFixture(t);
+  fs.mkdirSync(path.dirname(customWrapper.paths.wrapper), { recursive: true });
+  fs.writeFileSync(customWrapper.paths.wrapper, "#!/bin/sh\necho custom-user-wrapper\n", { mode: 0o755 });
+  const beforeStat = fs.lstatSync(customWrapper.paths.wrapper);
+  await assert.rejects(() => customWrapper.dock.action("enable"), /custom|ownership|preserved|launcher/i);
+  const afterStat = fs.lstatSync(customWrapper.paths.wrapper);
+  assert.equal(afterStat.ino, beforeStat.ino, "custom wrapper inode must remain untouched when preparation refuses ownership");
+  assert.equal(afterStat.mode, beforeStat.mode);
+  assert.equal(fs.readFileSync(customWrapper.paths.wrapper, "utf8"), "#!/bin/sh\necho custom-user-wrapper\n");
+
+  // 6. A directory-creation error (e.g., EACCES creating LaunchAgents) after prepare rolls back the newly created wrapper.
+  const mkdirFail = dockFixture(t);
+  const originalMkdir = fs.mkdirSync;
+  const launchAgentsDir = path.dirname(mkdirFail.paths.agent);
+  t.mock.method(fs, "mkdirSync", (target, opts) => {
+    if (target === launchAgentsDir) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return originalMkdir.call(fs, target, opts);
+  });
+  await assert.rejects(() => mkdirFail.dock.action("enable"), /previous settings were restored/i);
+  assert.equal(fs.existsSync(mkdirFail.paths.wrapper), false, "freshly prepared wrapper must be removed when post-prepare mkdir fails");
+  assert.equal(fs.existsSync(mkdirFail.paths.agent), false);
+  assert.equal(fs.existsSync(mkdirFail.paths.script), false);
+  assert.equal(fs.existsSync(mkdirFail.paths.state), false);
 });

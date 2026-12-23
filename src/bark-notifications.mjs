@@ -261,7 +261,10 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   const shutdown = new AbortController();
   const scanned = new Map();
   const deliveryAttempts = new Map();
+  const exhaustedDeliveries = new Map();
   const MAX_DELIVERY_ATTEMPTS = 3;
+  const MAX_RETRY_TRACKED = 512;
+  const MAX_EXHAUSTED_TRACKED = 4096;
 
   function readSettings() {
     try {
@@ -315,12 +318,41 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     } catch { /* Preserve failed status when ledger cleanup cannot write. */ }
   }
 
-  function recordDeliveryAttempt(eventId) {
-    const next = (deliveryAttempts.get(eventId) || 0) + 1;
-    deliveryAttempts.delete(eventId);
-    deliveryAttempts.set(eventId, next);
-    if (deliveryAttempts.size > 512) deliveryAttempts.delete(deliveryAttempts.keys().next().value);
-    return next;
+  function pruneExhausted(cutoff) {
+    for (const [id, recordedAt] of exhaustedDeliveries) {
+      if (recordedAt < cutoff) exhaustedDeliveries.delete(id);
+    }
+  }
+
+  function markDeliveryExhausted(eventId) {
+    const current = now();
+    if (exhaustedDeliveries.has(eventId)) {
+      exhaustedDeliveries.set(eventId, current);
+      return true;
+    }
+    if (exhaustedDeliveries.size >= MAX_EXHAUSTED_TRACKED) pruneExhausted(current - 86400000);
+    if (exhaustedDeliveries.size >= MAX_EXHAUSTED_TRACKED) return false;
+    exhaustedDeliveries.set(eventId, current);
+    return true;
+  }
+
+  function handleFailedDelivery(eventId) {
+    const existing = deliveryAttempts.get(eventId);
+    if (existing !== undefined || deliveryAttempts.size < MAX_RETRY_TRACKED) {
+      const next = (existing || 0) + 1;
+      if (next < MAX_DELIVERY_ATTEMPTS) {
+        deliveryAttempts.set(eventId, next);
+        unclaim(eventId);
+        return false;
+      }
+      deliveryAttempts.delete(eventId);
+      if (markDeliveryExhausted(eventId)) unclaim(eventId);
+      return true;
+    }
+    // Retry table is at capacity: do not evict active retry counters.
+    // Settle this overflow event immediately (releasing its ledger claim only if tracked as exhausted).
+    if (markDeliveryExhausted(eventId)) unclaim(eventId);
+    return true;
   }
 
   async function scan() {
@@ -355,7 +387,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
 
   async function deliver(event, snapshot) {
     if (closed || snapshot !== settings || event.duration < snapshot.minutes * 60000) return true;
-    if ((deliveryAttempts.get(event.id) || 0) >= MAX_DELIVERY_ATTEMPTS) return true;
+    if (exhaustedDeliveries.has(event.id)) return true;
     let claimed = false;
     try {
       const destination = parseBarkUrl(await secretStore.get(snapshot.ref));
@@ -377,19 +409,18 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       if (!closed && snapshot === settings) lastResult = ok ? "sent" : "failed";
       if (ok) {
         deliveryAttempts.delete(event.id);
+        exhaustedDeliveries.delete(event.id);
         return true;
       }
       if (!closed && !shutdown.signal.aborted && snapshot === settings) {
-        unclaim(event.id);
-        return recordDeliveryAttempt(event.id) >= MAX_DELIVERY_ATTEMPTS;
+        return handleFailedDelivery(event.id);
       }
       return true;
     } catch {
       if (!closed && snapshot === settings) lastResult = "failed";
       // Keep the durable claim when aborted by shutdown/close so restarts do not duplicate in-flight pushes.
       if (claimed && !closed && !shutdown.signal.aborted && snapshot === settings) {
-        unclaim(event.id);
-        return recordDeliveryAttempt(event.id) >= MAX_DELIVERY_ATTEMPTS;
+        return handleFailedDelivery(event.id);
       }
       return true;
     }
@@ -555,7 +586,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         throw error;
       }
       if (replacement && prior) await secretStore.remove(prior).catch(() => {});
-      watching = false;lastResult = null;settings = next;since = now();scanned.clear();deliveryAttempts.clear();antigravityCatalog = undefined;
+      watching = false;lastResult = null;settings = next;since = now();scanned.clear();deliveryAttempts.clear();exhaustedDeliveries.clear();antigravityCatalog = undefined;
       watchAntigravityStop();
       schedule(0);
       return snapshot();

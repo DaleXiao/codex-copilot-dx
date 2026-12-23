@@ -6,6 +6,7 @@ import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
 import { withFileLock } from "./lock.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 import { TRANSPORT_ERROR_CODES } from "./operation-error.mjs";
+import { REQUEST_ADMISSION_ERROR_CODES } from "./request-admission.mjs";
 import { SAFE_UPSTREAM_REASON_CODES } from "./safe-upstream-error.mjs";
 
 const HOUR = 3600000, HOURS = 24, PER_HOUR = 32, MAX_BYTES = 512 * 1024, READ_MAX_BYTES = 1024 * 1024, MAX_WRITERS = 32, MAX_WRITER_BYTES = 256 * 1024, MAX_EVICTED_WRITERS = 512, MAX_EVICTED_WRITER_BYTES = 32 * 1024, MAX_UNCERTAIN_ATTEMPTS = 64, DEFAULT_LOCK_TIMEOUT_MS = 1000;
@@ -18,8 +19,15 @@ const TRANSPORT_REASONS = new Set([...TRANSPORT_ERROR_CODES].map(code => `transp
 const UPSTREAM_SYNTHETIC_REASONS = new Set([
   "ccdx_upstream_empty_error_body",
   "ccdx_upstream_error_body_timeout",
+  "ccdx_upstream_body_timeout",
+  "ccdx_upstream_response_read_error",
+  "ccdx_upstream_response_too_large",
+  "ccdx_upstream_response_unreadable",
   "ccdx_upstream_stream_error",
   "ccdx_upstream_stream_incomplete",
+  "ccdx_chat_no_visible_output",
+  "ccdx_invalid_responses_response",
+  "ccdx_invalid_compaction_response",
   "ccdx_copilot_messages_reply_invalid",
   "ccdx_antigravity_stream_failed",
   "ccdx_antigravity_upstream_finish_error",
@@ -32,8 +40,14 @@ const UPSTREAM_SYNTHETIC_REASONS = new Set([
 const FIXED_REASONS = new Set([
   ...SAFE_UPSTREAM_REASON_CODES,
   ...TRANSPORT_REASONS,
+  ...REQUEST_ADMISSION_ERROR_CODES,
   ...UPSTREAM_SYNTHETIC_REASONS,
   "upstream_timeout",
+  "stream_handshake_timeout",
+  "stream_idle_timeout",
+  "responses_prepare_timeout",
+  "messages_prepare_timeout",
+  "compaction_idle_timeout",
   "transport_error",
   "client_aborted",
   "client_closed",
@@ -49,6 +63,8 @@ const FIXED_REASONS = new Set([
   "ccdx_model_ambiguous",
   "ccdx_model_catalog_unavailable",
   "ccdx_client_source_disabled",
+  "ccdx_client_credential_required",
+  "ccdx_client_effort_unavailable",
   "source_changed_tool_call_pending",
   "source_changed_tool_result_unmatched",
   "source_changed_tool_history_invalid",
@@ -58,7 +74,8 @@ const FIXED_REASONS = new Set([
   "prefix_changed_tool_history_invalid",
   "prefix_changed_active_tool_turn",
   "ccdx_request_admission_unavailable",
-  "ccdx_request_admission_timeout",
+  "ccdx_request_body_too_large",
+  "ccdx_visual_history_timeout",
   "ccdx_source_capacity",
   "ccdx_source_closed",
   "ccdx_source_limited",
@@ -66,19 +83,106 @@ const FIXED_REASONS = new Set([
   "ccdx_source_queue_timeout",
   "ccdx_source_queue_cancelled",
   "ccdx_api_network_unavailable",
+  "ccdx_api_cancelled",
+  "ccdx_api_closed",
+  "ccdx_api_config_invalid",
+  "ccdx_api_cooling_down",
+  "ccdx_api_environment_key_missing",
+  "ccdx_api_not_ready",
   "ccdx_api_model_unavailable",
   "ccdx_api_effort_unavailable",
+  "ccdx_api_output_limit_invalid",
+  "ccdx_api_parameter_unavailable",
+  "ccdx_api_reasoning_budget_invalid",
+  "ccdx_api_reasoning_unavailable",
+  "ccdx_api_redirect_refused",
+  "ccdx_api_secret_unavailable",
+  "ccdx_api_thinking_unavailable",
+  "ccdx_api_tool_limit_exceeded",
+  "ccdx_api_tools_unavailable",
+  "ccdx_api_url_invalid",
+  "ccdx_api_web_search_unavailable",
   "ccdx_model_catalog_empty",
+  "ccdx_catalog_unavailable",
   "ccdx_internal_error",
   "ccdx_browser_origin_forbidden",
+  "ccdx_local_only",
+  "ccdx_gateway_auth",
+  "ccdx_gateway_closed",
+  "ccdx_gateway_error",
+  "ccdx_invalid_path",
+  "ccdx_not_found",
+  "ccdx_method",
+  "ccdx_media_type",
   "ccdx_claude_retired",
+  "ccdx_messages_invalid",
   "ccdx_messages_system_invalid",
   "ccdx_messages_text_invalid",
   "ccdx_messages_sampling_removed",
+  "ccdx_tool_input_invalid",
+  "ccdx_custom_tools_require_responses",
+  "ccdx_carbon_invalid_tool_call",
+  "ccdx_carbon_tool_incompatible",
+  "ccdx_responses_chat_incompatible",
+  "ccdx_history_rebuild_required",
+  "ccdx_provider_history_rebuild_required",
+  "ccdx_conversation_state_invalid",
+  "ccdx_copilot_messages_assistant_content_unsupported",
+  "ccdx_copilot_messages_content_invalid",
+  "ccdx_copilot_messages_content_unsupported",
+  "ccdx_copilot_messages_image_unsupported",
+  "ccdx_copilot_messages_output_format_unsupported",
+  "ccdx_copilot_messages_role_unsupported",
+  "ccdx_copilot_messages_stop_sequences_invalid",
+  "ccdx_copilot_messages_system_unsupported",
+  "ccdx_copilot_messages_thinking_unsupported",
+  "ccdx_copilot_messages_tool_choice_unsupported",
+  "ccdx_copilot_messages_tool_result_unsupported",
   "ccdx_copilot_messages_tool_results",
+  "ccdx_copilot_messages_tool_unsupported",
+  "ccdx_copilot_messages_tools_invalid",
+  "ccdx_copilot_messages_top_k_unsupported",
   "ccdx_copilot_messages_reasoning_state_invalid",
+  "ccdx_compaction_budget_unavailable",
+  "ccdx_compaction_busy",
+  "ccdx_compaction_failed",
+  "ccdx_compaction_history_unavailable",
+  "ccdx_compaction_key_unavailable",
+  "ccdx_compaction_limit_unknown",
+  "ccdx_compaction_native_unavailable",
+  "ccdx_compaction_output_limit",
+  "ccdx_compaction_privacy_unavailable",
+  "ccdx_compaction_protected_history",
+  "ccdx_compaction_protocol_unknown",
+  "ccdx_compaction_result_invalid",
+  "ccdx_compaction_source_busy",
+  "ccdx_compaction_state_invalid",
+  "ccdx_compaction_still_rejected",
+  "ccdx_compaction_timeout",
+  "ccdx_compaction_upstream_error",
+  "ccdx_compaction_work_limit",
+  "ccdx_history_transfer_busy",
+  "ccdx_history_transfer_content_unsupported",
+  "ccdx_history_transfer_invalid",
+  "ccdx_history_transfer_rebuild_required",
+  "ccdx_history_transfer_state_invalid",
+  "ccdx_history_transfer_tool_incomplete",
   "ccdx_antigravity_model_placeholder",
   "ccdx_conversation_source_changed",
+  "ccdx_antigravity_file_reference",
+  "ccdx_antigravity_image_count_limit",
+  "ccdx_antigravity_message_part",
+  "ccdx_antigravity_part_metadata",
+  "ccdx_antigravity_protocol",
+  "ccdx_antigravity_reconnect_busy",
+  "ccdx_antigravity_video_unsupported",
+  "ccdx_antigravity_continuation_already_sent",
+  "ccdx_antigravity_continuation_header_busy",
+  "ccdx_antigravity_continuation_header_timeout",
+  "ccdx_antigravity_continuation_legacy_recovery_pending",
+  "ccdx_antigravity_continuation_previous_generation_failed",
+  "ccdx_antigravity_continuation_source_limited",
+  "ccdx_antigravity_continuation_source_refused",
   "ccdx_antigravity_continuation_storage",
   "ccdx_antigravity_continuation_capacity",
   "ccdx_antigravity_continuation_conversation_conflict",
@@ -125,15 +229,13 @@ const FIXED_REASONS = new Set([
   "ccdx_privacy_settings_changed",
   "ccdx_privacy_action_invalid",
 ]);
-const normalizeReason = value => typeof value === "string" && value.length <= 64
-  && (FIXED_REASONS.has(value) || /^http_[45]\d\d$/.test(value))
-  ? value
-  : null;
+const fixedReason = value => typeof value === "string" && value.length <= 64 && FIXED_REASONS.has(value) ? value : null;
+const normalizeReason = value => fixedReason(value) || (typeof value === "string" && /^http_[45]\d\d$/.test(value) ? value : null);
 const httpErrorStatus = value => Number.isInteger(value) && value >= 400 && value <= 599 ? value : null;
 
 function failureReason(details) {
   if (!details || typeof details !== "object") return null;
-  const localReason = normalizeReason(details.reason);
+  const localReason = fixedReason(details.reason);
   if (localReason) return localReason;
   if (typeof details.upstream_code === "string" && SAFE_UPSTREAM_REASON_CODES.has(details.upstream_code)) {
     return details.upstream_code;
@@ -145,12 +247,12 @@ function failureReason(details) {
   if (details.origin === "transport") {
     if (details.code === "upstream_timeout") return "upstream_timeout";
     if (details.code === "client_aborted" || details.code === "client_closed" || details.code === "request_body_timeout") return details.code;
-    const known = normalizeReason(details.code);
+    const known = fixedReason(details.code);
     if (known && known !== "ccdx_api_network_unavailable") return known;
     return "transport_error";
   }
   if (details.origin === "privacy") {
-    return normalizeReason(details.code) || "privacy_error";
+    return fixedReason(details.code) || "privacy_error";
   }
   if (details.origin === "upstream_http") {
     if (typeof details.code === "string" && SAFE_UPSTREAM_REASON_CODES.has(details.code)) return details.code;
@@ -175,8 +277,9 @@ function failureReason(details) {
     if (UPSTREAM_SYNTHETIC_REASONS.has(details.error_type)) return details.error_type;
     return "upstream_response_error";
   }
-  const known = normalizeReason(details.code);
+  const known = fixedReason(details.code);
   if (known) return known;
+  if (details.origin === "client_disconnect") return "client_aborted";
   if (details.origin === "source_admission") return "source_admission_rejected";
   if (details.origin === "client_validation") return "client_validation_error";
   const status = httpErrorStatus(details.http_status);

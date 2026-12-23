@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { createClaudeGatewayHandler } from "../src/claude-gateway.mjs";
 import { createFailureHistory } from "../src/failure-history.mjs";
+import { createRequestAdmission, REQUEST_ADMISSION_ERROR_CODES } from "../src/request-admission.mjs";
+import { runWithRequestContext } from "../src/request-context.mjs";
 import {
   createResponseFailureDiagnostics,
   formatResponseFailureLog,
@@ -899,4 +904,222 @@ test("failure history persists low-cardinality error reasons, rejects arbitrary 
   assert.ok(Buffer.byteLength(compacted) <= 512 * 1024, `compacted reason history must be <= 512 KiB, got ${Buffer.byteLength(compacted)}`);
   const verified = createFailureHistory({ file: denseReasonFile, now: () => baseAt }).snapshot();
   assert.equal(verified.groups.find(g => g.model === `${longModel}-00`)?.last?.reason, longestReason);
+});
+
+test("failure history preserves real local request/supplemental admission and gateway 503 rejection reasons", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-admission-reasons-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  let at = Date.parse("2026-11-22T10:00:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+  const httpErrors = createHttpFailureDiagnostics({ history, now: () => at });
+
+  const recordThroughGatewayPath = (model, error, { route = "messages", origin = "transport" } = {}) => {
+    at += 1000;
+    httpErrors.record(buildHttpFailureDetails({
+      statusCode: error.statusCode,
+      route,
+      model,
+      code: error.code,
+      origin,
+      upstream_attempts: 0,
+      application: "claude_code",
+    }));
+  };
+
+  // 1. Trigger all 8 real request & supplemental admission rejections using createRequestAdmission.
+  const observedCodes = new Set();
+  const fullPool = createRequestAdmission({ maxBytes: 1024, maxSupplementalBytes: 1024, maxQueued: 1, waitTimeoutMs: 5000 });
+  const holdReq = { headers: { "content-length": "1024" } };
+  const releaseActive = await fullPool(holdReq);
+  const queuedMain = fullPool(holdReq);
+  await assert.rejects(fullPool(holdReq), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_request_queue_full";
+  });
+
+  const holdDecomp = await releaseActive.acquireDecompression();
+  const queuedDecomp = releaseActive.acquireDecompression();
+  await assert.rejects(releaseActive.acquireDecompression(), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decompression_queue_full";
+  });
+  holdDecomp();
+  (await queuedDecomp)();
+
+  const holdDecoded = await releaseActive.reserveDecodedBody(1024);
+  const queuedDecoded = releaseActive.reserveDecodedBody(1024);
+  await assert.rejects(releaseActive.reserveDecodedBody(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decoded_body_queue_full";
+  });
+  holdDecoded();
+  (await queuedDecoded)();
+
+  const holdHistory = await releaseActive.reserveResponseHistory(1024);
+  const queuedHistory = releaseActive.reserveResponseHistory(1024);
+  await assert.rejects(releaseActive.reserveResponseHistory(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err, { route: "responses" });
+    return err.statusCode === 503 && err.code === "ccdx_response_history_queue_full";
+  });
+  holdHistory();
+  (await queuedHistory)();
+
+  releaseActive();
+  (await queuedMain)();
+
+  const timeoutPool = createRequestAdmission({ maxBytes: 1024, maxSupplementalBytes: 1024, maxQueued: 2, waitTimeoutMs: 15 });
+  const holdTimeout = await timeoutPool(holdReq);
+  await assert.rejects(timeoutPool(holdReq), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_request_admission_timeout";
+  });
+  const holdDecompTimeout = await holdTimeout.acquireDecompression();
+  await assert.rejects(holdTimeout.acquireDecompression(), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decompression_admission_timeout";
+  });
+  holdDecompTimeout();
+  const holdDecodedTimeout = await holdTimeout.reserveDecodedBody(1024);
+  await assert.rejects(holdTimeout.reserveDecodedBody(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err);
+    return err.statusCode === 503 && err.code === "ccdx_decoded_body_admission_timeout";
+  });
+  holdDecodedTimeout();
+  const holdHistoryTimeout = await holdTimeout.reserveResponseHistory(1024);
+  await assert.rejects(holdTimeout.reserveResponseHistory(1024), err => {
+    observedCodes.add(err.code);
+    recordThroughGatewayPath(`m-${err.code}`, err, { route: "responses" });
+    return err.statusCode === 503 && err.code === "ccdx_response_history_admission_timeout";
+  });
+  holdHistoryTimeout();
+  holdTimeout();
+
+  assert.deepEqual([...observedCodes].sort(), [...REQUEST_ADMISSION_ERROR_CODES].sort());
+
+  // 2. End-to-end through the real Claude gateway error handler -> onHttpError -> buildHttpFailureDetails -> history.
+  const apiKey = "k".repeat(40);
+  const gatewayAdmission = createRequestAdmission({ maxBytes: 1024, maxQueued: 1, waitTimeoutMs: 5000 });
+  const gwHold = await gatewayAdmission({ headers: { "content-length": "1024" } });
+  const gwQueued = gatewayAdmission({ headers: { "content-length": "1024" } });
+  const gateway = createClaudeGatewayHandler({
+    provider: { id: "m365", models: () => [], client: { messages: async () => { throw new Error("should not call upstream"); } } },
+    apiKey,
+    acquireRequest: gatewayAdmission,
+  });
+  let gwEvidence = {};
+  let gwStatus = 0;
+  let gwBody = "";
+  const req = Object.assign(new PassThrough(), {
+    method: "POST",
+    url: "/v1/messages",
+    headers: {
+      host: "127.0.0.1:2026",
+      "x-api-key": apiKey,
+      "content-type": "application/json",
+      "content-length": "1024",
+      "x-ccdx-client": "claude-code",
+    },
+    socket: { remoteAddress: "127.0.0.1" },
+  });
+  const res = Object.assign(new EventEmitter(), {
+    statusCode: 200,
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    setHeader() {},
+    writeHead(status) { gwStatus = status; this.statusCode = status; this.headersSent = true; },
+    end(chunk) { if (chunk) gwBody += String(chunk); this.writableEnded = true; this.emit("finish"); },
+  });
+  const gwContext = {
+    requestId: "30000000-0000-4000-8000-000000000001",
+    model: "claude-gw-queue-full",
+    onHttpError: ev => { gwEvidence = { ...gwEvidence, ...ev }; },
+  };
+  await runWithRequestContext(gwContext, () => gateway(req, res));
+  gwHold();
+  (await gwQueued)();
+  assert.equal(gwStatus, 503);
+  assert.equal(JSON.parse(gwBody).error.code, "ccdx_request_queue_full");
+  assert.equal(gwEvidence.origin, "transport");
+  assert.equal(gwEvidence.code, "ccdx_request_queue_full");
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    ...gwEvidence,
+    statusCode: gwStatus,
+    route: "messages",
+    requestId: gwContext.requestId,
+    model: gwContext.model,
+    upstream_attempts: 0,
+    application: gwContext.application,
+  }));
+
+  // 3. Abort timeout reasons are preserved; uncoded transport/validation fallbacks keep origin defaults; upstream spoofing is rejected.
+  for (const timeoutReason of ["stream_handshake_timeout", "stream_idle_timeout", "messages_prepare_timeout", "responses_prepare_timeout", "compaction_idle_timeout"]) {
+    at += 1000;
+    httpErrors.record(buildHttpFailureDetails({
+      statusCode: 504,
+      route: "messages",
+      model: `m-${timeoutReason}`,
+      code: timeoutReason,
+      origin: "transport",
+      upstream_attempts: timeoutReason.includes("stream") ? 1 : 0,
+      application: "claude_code",
+    }));
+  }
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 502,
+    route: "messages",
+    model: "m-uncoded-transport",
+    origin: "transport",
+    upstream_attempts: 1,
+    application: "claude_code",
+  }));
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 400,
+    route: "messages",
+    model: "m-uncoded-validation",
+    origin: "client_validation",
+    upstream_attempts: 0,
+    application: "claude_code",
+  }));
+  at += 1000;
+  httpErrors.record(buildHttpFailureDetails({
+    statusCode: 503,
+    route: "messages",
+    model: "m-upstream-spoof-queue-full",
+    code: "ccdx_request_queue_full",
+    origin: "upstream_http",
+    upstream_attempts: 1,
+    application: "claude_code",
+  }));
+
+  assert.equal(await history.flush(), true);
+  const reloaded = new Map(createFailureHistory({ file, now: () => at }).snapshot().groups.map(group => [group.model, group]));
+  for (const code of REQUEST_ADMISSION_ERROR_CODES) {
+    const group = reloaded.get(`m-${code}`);
+    assert.equal(group?.phase, "local", `phase mismatch for ${code}`);
+    assert.equal(group?.last?.status, 503, `status mismatch for ${code}`);
+    assert.equal(group?.last?.reason, code, `reason mismatch for ${code}`);
+  }
+  const gwGroup = reloaded.get("claude-gw-queue-full");
+  assert.equal(gwGroup?.phase, "local");
+  assert.equal(gwGroup?.last?.status, 503);
+  assert.equal(gwGroup?.last?.reason, "ccdx_request_queue_full");
+
+  for (const timeoutReason of ["stream_handshake_timeout", "stream_idle_timeout", "messages_prepare_timeout", "responses_prepare_timeout", "compaction_idle_timeout"]) {
+    assert.equal(reloaded.get(`m-${timeoutReason}`)?.last?.reason, timeoutReason);
+  }
+  assert.equal(reloaded.get("m-uncoded-transport")?.last?.reason, "transport_error");
+  assert.equal(reloaded.get("m-uncoded-validation")?.last?.reason, "client_validation_error");
+  assert.equal(reloaded.get("m-upstream-spoof-queue-full")?.last?.reason, "http_503");
 });

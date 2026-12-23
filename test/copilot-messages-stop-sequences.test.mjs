@@ -1364,6 +1364,23 @@ test("extractUpstreamError merges outer diagnostics on nested object errors and 
   assert.equal(bareQuota.code, "insufficient_quota");
   assert.equal(bareQuota.upstream_code, "vendor_busy");
   assert.equal(sanitizeUpstreamError(bareQuota, { status: 429 }).error.code, "insufficient_quota");
+
+  // 5. Lower-priority nested model rate-limit scope/reset text never hijacks account-quota cooldown via admissionStreamError.
+  const outerQuotaInner1s = extractUpstreamError({
+    code: "insufficient_quota",
+    message: "Account quota exhausted",
+    error: {
+      code: "rate_limit_exceeded",
+      details: { scope: "model" },
+      message: "Model rate limit resets in 1s",
+    },
+  });
+  assert.equal(outerQuotaInner1s.code, "insufficient_quota");
+  assert.equal(outerQuotaInner1s.details, undefined);
+  assert.deepEqual(
+    sourceLimitFeedback(429, new Headers(), { error: admissionStreamError(outerQuotaInner1s) }, 1_000_000),
+    { kind: "quota", scope: "source", delay: 300000 },
+  );
 });
 
 test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, release admission early on 429 and 503, and settle source slots", async () => {
@@ -1458,48 +1475,91 @@ test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, r
     admission.close();
   }
 
-  // Wrapped bridges preserve outer quota precedence on the source scheduler during early 429 reads.
-  for (const [mode, payload] of [
-    ["chat", {
+  // Wrapped bridges preserve outer quota precedence and 300s default cooldown even when nested rate-limit text says "resets in 1s".
+  const largePadding = "x".repeat(5000);
+  for (const [label, mode, payload, delivery] of [
+    ["chat-429-early", "chat", {
       code: "insufficient_quota",
       message: "Account quota exhausted",
-      error: { code: "rate_limit_exceeded", message: "Too many requests" },
-    }],
-    ["responses", {
+      error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" },
+    }, "http429"],
+    ["responses-429-early", "responses", {
       type: "response.failed",
       code: "insufficient_quota",
       message: "Account quota exhausted",
-      response: { error: { code: "rate_limit_exceeded", message: "Too many requests" } },
-    }],
+      response: { error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" } },
+    }, "http429"],
+    ["chat-429-large-body", "chat", {
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      padding: largePadding,
+      error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" },
+    }, "http429"],
+    ["responses-429-large-body", "responses", {
+      type: "response.failed",
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      padding: largePadding,
+      response: { error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" } },
+    }, "http429"],
+    ["chat-sse-failure", "chat", {
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" },
+    }, "sse"],
+    ["responses-sse-failure", "responses", {
+      type: "response.failed",
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      response: { error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" } },
+    }, "sse"],
   ]) {
     let clock = 2_000_000;
     let calls = 0;
     const admission = createSourceAdmission({ initialLimit: 1, now: () => clock });
-    const rawClient = {
-      async chatCompletions() { calls++; return Response.json(payload, { status: 429 }); },
-      async responses() { calls++; return Response.json(payload, { status: 429 }); },
+    const makeUpstream = () => {
+      calls++;
+      if (delivery === "sse") {
+        return mode === "chat"
+          ? streamResponse([encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)])
+          : streamResponse([sseFrame("response.failed", payload)]);
+      }
+      return Response.json(payload, { status: 429 });
     };
-    const client = admission.wrap(rawClient, () => ({ source: "github", account: `acct-quota-${mode}` }));
+    const rawClient = {
+      async chatCompletions() { return makeUpstream(); },
+      async responses() { return makeUpstream(); },
+    };
+    const client = admission.wrap(rawClient, () => ({ source: "github", account: `acct-quota-${label}` }));
     const res = mode === "chat"
       ? await copilotMessages(client, {
         model: "claude-opus-5.5",
-        stream: false,
+        stream: delivery === "sse",
         messages: [{ role: "user", content: "hi" }],
       }, { sourceBodyManaged: true }, "chat")
       : await copilotResponsesMessages(client, {
         model: "mai-code-2.1",
-        stream: false,
+        stream: delivery === "sse",
         messages: [{ role: "user", content: "hi" }],
       }, { sourceBodyManaged: true });
 
-    assert.equal(res.status, 429);
-    const body = await res.json();
-    assert.equal(body.error.type, "rate_limit_error");
-    assert.equal(body.error.code, "insufficient_quota");
+    if (delivery === "sse") {
+      assert.equal(res.status, 200, label);
+      const events = parseSseEvents(await res.text());
+      const errorEvent = events.find(event => event.type === "error");
+      assert.equal(errorEvent?.error?.type, "rate_limit_error", label);
+      assert.equal(errorEvent?.error?.code, "insufficient_quota", label);
+    } else {
+      assert.equal(res.status, 429, label);
+      const body = await res.json();
+      assert.equal(body.error.type, "rate_limit_error", label);
+      assert.equal(body.error.code, "insufficient_quota", label);
+    }
     const snap = admission.snapshot().find(entry => entry.source === "github");
-    assert.equal(snap.active, 0);
-    assert.equal(snap.reason, "quota");
-    assert.equal(snap.retry_after_ms, 300000);
+    assert.equal(snap.active, 0, label);
+    assert.equal(snap.reason, "quota", label);
+    assert.equal(snap.retry_after_ms, 300000, label);
+    assert.ok(snap.model_limits.every(item => item.reason === "unknown"), label);
 
     // Cooldown is source-scoped: another model on the same source stays blocked locally without calling upstream.
     await assert.rejects(
@@ -1515,8 +1575,9 @@ test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, r
           messages: [{ role: "user", content: "hi" }],
         }, { sourceBodyManaged: true }),
       error => error.statusCode === 429 && error.code === "ccdx_source_limited" && error.retryAfterMs === 300000,
+      label,
     );
-    assert.equal(calls, 1);
+    assert.equal(calls, 1, label);
     admission.close();
   }
 

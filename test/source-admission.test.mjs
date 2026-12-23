@@ -248,22 +248,39 @@ test("sourceLimitFeedback enforces quota precedence across outer and nested 429 
   const outerQuotaNestedRate = sourceLimitFeedback(429, new Headers(), {
     code: "insufficient_quota",
     message: "Account quota exhausted",
-    error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Too many requests on this model" },
+    error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" },
   }, 1_000_000);
   assert.deepEqual(outerQuotaNestedRate, { kind: "quota", scope: "source", delay: 300000 });
 
   const responsesEnvelope = sourceLimitFeedback(429, new Headers(), {
     type: "response.failed",
     code: "insufficient_quota",
-    response: { error: { code: "rate_limit_exceeded", message: "Slow down" } },
+    message: "Account quota exhausted",
+    response: { error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" } },
   }, 1_000_000);
   assert.deepEqual(responsesEnvelope, { kind: "quota", scope: "source", delay: 300000 });
 
+  const outerQuotaOwnReset = sourceLimitFeedback(429, new Headers(), {
+    code: "insufficient_quota",
+    message: "Account quota exhausted. Resets in 10m",
+    error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Model rate limit resets in 1s" },
+  }, 1_000_000);
+  assert.deepEqual(outerQuotaOwnReset, { kind: "quota", scope: "source", delay: 600000 });
+
   const outerScopeNestedQuota = sourceLimitFeedback(429, new Headers(), {
     details: { scope: "account" },
+    message: "Quota will reset after 15m",
     error: { code: "quota_exhausted", message: "Quota exhausted" },
   }, 1_000_000);
-  assert.deepEqual(outerScopeNestedQuota, { kind: "quota", scope: "source", delay: 300000 });
+  assert.deepEqual(outerScopeNestedQuota, { kind: "quota", scope: "source", delay: 900000 });
+
+  const innerQuotaOuterRate = sourceLimitFeedback(429, new Headers(), {
+    code: "rate_limit_exceeded",
+    details: { scope: "model" },
+    message: "Model rate limit resets in 1s",
+    error: { code: "insufficient_quota", message: "Account quota exhausted" },
+  }, 1_000_000);
+  assert.deepEqual(innerQuotaOuterRate, { kind: "quota", scope: "source", delay: 300000 });
 
   const bareQuotaString = sourceLimitFeedback(429, new Headers(), {
     code: "vendor_busy",

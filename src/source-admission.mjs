@@ -117,15 +117,19 @@ export function sourceLimitFeedback(status, headers, body, now = Date.now()) {
     ? [best.owner, ...layers.filter(layer => layer !== best.owner && ((layerRanks.get(layer) || 0) === 0 || layerRanks.get(layer) === best.rank))]
     : layers;
   const messageOf = layer => (typeof layer?.message === "string" && layer.message.trim() ? layer.message.slice(0, MAX_ERROR_BYTES) : "");
-  const eligibleMessages = eligibleLayers.map(messageOf).filter(Boolean);
   const allMessages = layers.map(messageOf).filter(Boolean);
   const scope = eligibleLayers.map(layer => (typeof layer?.details?.scope === "string" ? layer.details.scope : "")).find(Boolean) || "";
   const param = eligibleLayers.map(layer => (typeof layer?.param === "string" ? layer.param : "")).find(Boolean) || "";
   const modelScoped = scope === "model" || param === "model" || /^model_.*quota/i.test(code);
-  const quotaMessageMatch = allMessages.some(text => QUOTA_MESSAGE_RE.test(text));
+  const quotaMessageLayers = layers.filter(layer => QUOTA_MESSAGE_RE.test(messageOf(layer)));
+  const quotaMessageMatch = quotaMessageLayers.length > 0;
   if (best?.rank === 3 || quotaMessageMatch) {
-    for (const text of [...eligibleMessages, ...allMessages]) {
-      const reset = /\b(?:quota will reset after|resets in)\s+((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(text)?.[1];
+    const quotaLayers = best?.rank === 3
+      ? eligibleLayers
+      : [...quotaMessageLayers, ...layers.filter(layer => !quotaMessageLayers.includes(layer) && (layerRanks.get(layer) || 0) === 0)];
+    const quotaMessages = quotaLayers.map(messageOf).filter(Boolean);
+    for (const text of quotaMessages) {
+      const reset = /\b(?:quota will reset after|resets in)\s+(\d+h(?:\d+m)?(?:\d+(?:\.\d+)?s)?|\d+m(?:\d+(?:\.\d+)?s)?|\d+(?:\.\d+)?s)/i.exec(text)?.[1];
       if (!reset) continue;
       const duration = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(reset);
       if (duration) {
@@ -133,9 +137,11 @@ export function sourceLimitFeedback(status, headers, body, now = Date.now()) {
         break;
       }
     }
-    const scopeMessages = best?.rank === 3 ? eligibleMessages : allMessages;
-    const accountQuota = ACCOUNT_QUOTA_CODE_RE.test(code) || SOURCE_SCOPES.has(scope);
-    return { kind: "quota", scope: modelScoped || scopeMessages.some(text => /on this model/i.test(text)) || !accountQuota ? "model" : "source", delay: delay || 300000 };
+    const quotaScope = quotaLayers.map(layer => (typeof layer?.details?.scope === "string" ? layer.details.scope : "")).find(Boolean) || "";
+    const quotaParam = quotaLayers.map(layer => (typeof layer?.param === "string" ? layer.param : "")).find(Boolean) || "";
+    const quotaModelScoped = quotaScope === "model" || quotaParam === "model" || /^model_.*quota/i.test(code);
+    const accountQuota = ACCOUNT_QUOTA_CODE_RE.test(code) || SOURCE_SCOPES.has(quotaScope);
+    return { kind: "quota", scope: quotaModelScoped || quotaMessages.some(text => /on this model/i.test(text)) || !accountQuota ? "model" : "source", delay: delay || 300000 };
   }
   if (best?.rank === 2 || allMessages.some(text => CONCURRENCY_MESSAGE_RE.test(text))) {
     const limit = eligibleLayers.map(layer => layer?.limit).find(value => Number.isSafeInteger(value) && value >= 1 && value <= MAX_LIMIT);

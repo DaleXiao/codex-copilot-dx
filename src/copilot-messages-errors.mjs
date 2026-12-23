@@ -7,6 +7,7 @@ import { upstreamRetryAfter } from "./upstream-headers.mjs";
 
 const SAFE_ERROR_CODE = /^[a-z0-9_.:-]{1,64}$/i;
 const BRIDGED_UPSTREAM_RESPONSE = Symbol("bridged upstream response");
+const ADMISSION_LIMIT_MESSAGE = Symbol("admission limit message");
 const SAFE_REQUEST_ID = /^[A-Za-z0-9._:/-]{1,160}$/;
 const REQUEST_ID_HEADERS = [
   "x-request-id",
@@ -98,6 +99,21 @@ function hasDiagnosticFields(obj) {
 function extractBareStringError(primary, fallback = null) {
   const bareError = nonEmptyString(fallback?.error) ?? nonEmptyString(primary?.error);
   const bareCode = safeErrorCode(bareError);
+  const layerLimitOf = obj => (obj
+    ? bestRankedLimitCode([
+      obj.code,
+      obj.details?.error_code,
+      obj.upstream_code,
+      errorTypeOf(obj),
+      typeof obj.error === "string" ? obj.error : undefined,
+    ])
+    : null);
+  const primaryRank = layerLimitOf(primary)?.rank || 0;
+  const fallbackRank = layerLimitOf(fallback)?.rank || 0;
+  const winningRank = Math.max(primaryRank, fallbackRank);
+  const isEligibleRank = rank => !winningRank || rank === 0 || rank === winningRank;
+  const primaryEligible = isEligibleRank(primaryRank);
+  const fallbackEligible = Boolean(fallback) && isEligibleRank(fallbackRank);
   const description = nonEmptyString(primary?.error_description)
     || nonEmptyString(primary?.message)
     || nonEmptyString(fallback?.error_description)
@@ -112,10 +128,13 @@ function extractBareStringError(primary, fallback = null) {
   const type = explicitPayloadType || (bareCode && bareCode !== code ? bareCode : undefined);
   const upstreamCode = explicitUpstreamCode
     || (promoteBare ? explicitPayloadCode : (bareCode && bareCode !== code && bareCode !== type ? bareCode : undefined));
-  const param = typeof primary?.param === "string" ? primary.param : typeof fallback?.param === "string" ? fallback.param : undefined;
-  const limit = Number.isSafeInteger(primary?.limit) ? primary.limit : Number.isSafeInteger(fallback?.limit) ? fallback.limit : undefined;
-  const details = isObject(primary?.details) ? primary.details : isObject(fallback?.details) ? fallback.details : undefined;
-  return {
+  const param = primaryEligible && typeof primary?.param === "string" ? primary.param
+    : fallbackEligible && typeof fallback?.param === "string" ? fallback.param : undefined;
+  const limit = primaryEligible && Number.isSafeInteger(primary?.limit) ? primary.limit
+    : fallbackEligible && Number.isSafeInteger(fallback?.limit) ? fallback.limit : undefined;
+  const details = primaryEligible && isObject(primary?.details) ? primary.details
+    : fallbackEligible && isObject(fallback?.details) ? fallback.details : undefined;
+  const extracted = {
     ...(code ? { code } : {}),
     ...(type ? { type } : {}),
     ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
@@ -124,6 +143,20 @@ function extractBareStringError(primary, fallback = null) {
     ...(details ? { details } : {}),
     message: description,
   };
+  if (winningRank > 0 && fallback) {
+    const messageOf = obj => nonEmptyString(obj?.error_description) || nonEmptyString(obj?.message);
+    const ordered = [
+      ...(primaryEligible && primaryRank === winningRank ? [primary] : []),
+      ...(fallbackEligible && fallbackRank === winningRank ? [fallback] : []),
+      ...(primaryEligible && primaryRank === 0 ? [primary] : []),
+      ...(fallbackEligible && fallbackRank === 0 ? [fallback] : []),
+    ];
+    Object.defineProperty(extracted, ADMISSION_LIMIT_MESSAGE, {
+      value: ordered.map(messageOf).filter(Boolean).join("\n"),
+      enumerable: false,
+    });
+  }
+  return extracted;
 }
 
 function extractNestedObjectError(inner, outerSources) {
@@ -141,15 +174,24 @@ function extractNestedObjectError(inner, outerSources) {
   const outerCodes = activeOuters.map(obj => nonEmptyString(obj.code)).filter(Boolean);
   const outerUpstreamCodes = activeOuters.map(obj => nonEmptyString(obj.upstream_code)).filter(Boolean);
   const outerTypes = activeOuters.map(errorTypeOf).filter(Boolean);
-  const outerDetailsList = activeOuters.map(obj => (isObject(obj.details) ? obj.details : null)).filter(Boolean);
-  const outerParam = activeOuters.map(obj => (typeof obj.param === "string" ? obj.param : undefined)).find(v => v !== undefined);
-  const outerLimit = activeOuters.map(obj => (Number.isSafeInteger(obj.limit) ? obj.limit : undefined)).find(v => v !== undefined);
+  const outerDetailsEntries = activeOuters
+    .map(obj => ({ obj, details: isObject(obj.details) ? obj.details : null }))
+    .filter(entry => entry.details);
 
+  const layerLimitOf = obj => bestRankedLimitCode([obj.code, obj.details?.error_code, obj.upstream_code, errorTypeOf(obj)]);
   const innerCandidates = [innerCode, innerDetails?.error_code, innerUpstreamCode, innerType];
   const outerCandidates = activeOuters.flatMap(obj => [obj.code, obj.details?.error_code, obj.upstream_code, errorTypeOf(obj)]);
   const bestInnerLimit = bestRankedLimitCode(innerCandidates);
+  const innerRank = bestInnerLimit?.rank || 0;
   const bestOuterLimit = bestRankedLimitCode(outerCandidates);
   const bestOverallLimit = bestRankedLimitCode([...innerCandidates, ...outerCandidates]);
+  const winningRank = bestOverallLimit?.rank || 0;
+  const isEligibleRank = rank => !winningRank || rank === 0 || rank === winningRank;
+  const innerEligible = isEligibleRank(innerRank);
+  const outerBeatInner = Boolean(bestOuterLimit && bestOuterLimit.rank > innerRank);
+  const eligibleOuters = activeOuters.filter(obj => isEligibleRank(layerLimitOf(obj)?.rank || 0));
+  const outerParam = eligibleOuters.map(obj => (typeof obj.param === "string" ? obj.param : undefined)).find(v => v !== undefined);
+  const outerLimit = eligibleOuters.map(obj => (Number.isSafeInteger(obj.limit) ? obj.limit : undefined)).find(v => v !== undefined);
 
   const merged = { ...inner };
   const baseCode = innerCode || outerCodes[0];
@@ -159,17 +201,33 @@ function extractNestedObjectError(inner, outerSources) {
     merged.code = baseCode;
   }
 
+  const mergeDetails = (acc, details, eligible) => {
+    if (!details) return acc;
+    if (eligible) return { ...(acc || {}), ...details };
+    const { scope: _ignoredScope, error_code: _ignoredCode, ...rest } = details;
+    return Object.keys(rest).length ? { ...(acc || {}), ...rest } : acc;
+  };
   let mergedDetails = null;
-  for (let index = outerDetailsList.length - 1; index >= 0; index--) {
-    mergedDetails = { ...(mergedDetails || {}), ...outerDetailsList[index] };
-  }
-  if (innerDetails) {
-    mergedDetails = { ...(mergedDetails || {}), ...innerDetails };
+  if (outerBeatInner && !innerEligible) {
+    mergedDetails = mergeDetails(mergedDetails, innerDetails, false);
+    for (let index = outerDetailsEntries.length - 1; index >= 0; index--) {
+      const { obj, details } = outerDetailsEntries[index];
+      mergedDetails = mergeDetails(mergedDetails, details, isEligibleRank(layerLimitOf(obj)?.rank || 0));
+    }
+  } else {
+    for (let index = outerDetailsEntries.length - 1; index >= 0; index--) {
+      const { obj, details } = outerDetailsEntries[index];
+      mergedDetails = mergeDetails(mergedDetails, details, isEligibleRank(layerLimitOf(obj)?.rank || 0));
+    }
+    mergedDetails = mergeDetails(mergedDetails, innerDetails, innerEligible);
   }
   if (mergedDetails) {
+    const eligibleDetails = [
+      ...(innerEligible && innerDetails ? [innerDetails] : []),
+      ...outerDetailsEntries.filter(({ obj }) => isEligibleRank(layerLimitOf(obj)?.rank || 0)).map(({ details }) => details),
+    ];
     let bestDetailsLimit = null;
-    for (const details of [innerDetails, ...outerDetailsList]) {
-      if (!details) continue;
+    for (const details of eligibleDetails) {
       const candidate = bestRankedLimitCode([details.error_code]);
       if (!candidate) continue;
       if (!bestDetailsLimit || candidate.rank > bestDetailsLimit.rank || (candidate.rank === bestDetailsLimit.rank && candidate.exact && !bestDetailsLimit.exact)) {
@@ -181,6 +239,8 @@ function extractNestedObjectError(inner, outerSources) {
       if (bestDetailsLimit.scope) mergedDetails.scope = bestDetailsLimit.scope;
     }
     merged.details = mergedDetails;
+  } else {
+    delete merged.details;
   }
 
   const secondaryCandidates = [
@@ -195,9 +255,8 @@ function extractNestedObjectError(inner, outerSources) {
   const mergedType = innerType || outerTypes[0];
   if (mergedType) merged.type = mergedType;
 
-  const outerBeatInner = Boolean(bestOuterLimit && bestOuterLimit.rank > (bestInnerLimit?.rank || 0));
   const winningOuter = outerBeatInner
-    ? activeOuters.find(obj => bestRankedLimitCode([obj.code, obj.details?.error_code, obj.upstream_code, errorTypeOf(obj)])?.rank === bestOuterLimit.rank)
+    ? activeOuters.find(obj => layerLimitOf(obj)?.rank === bestOuterLimit.rank)
     : null;
   const outerMessage = (winningOuter && (nonEmptyString(winningOuter.message) || nonEmptyString(winningOuter.error_description)))
     || activeOuters.map(obj => nonEmptyString(obj.message) || nonEmptyString(obj.error_description)).find(Boolean);
@@ -211,8 +270,29 @@ function extractNestedObjectError(inner, outerSources) {
     else merged.message = `${outerMessage} (${innerMessage})`;
   }
 
-  if (innerParam === undefined && outerParam !== undefined) merged.param = outerParam;
-  if (innerLimit === undefined && outerLimit !== undefined) merged.limit = outerLimit;
+  if (!innerEligible) {
+    if (outerParam !== undefined) merged.param = outerParam;
+    else delete merged.param;
+    if (outerLimit !== undefined) merged.limit = outerLimit;
+    else delete merged.limit;
+  } else {
+    if (innerParam === undefined && outerParam !== undefined) merged.param = outerParam;
+    if (innerLimit === undefined && outerLimit !== undefined) merged.limit = outerLimit;
+  }
+
+  if (winningRank > 0) {
+    const messageOf = obj => nonEmptyString(obj?.message) || nonEmptyString(obj?.error_description);
+    const winningLayers = [
+      ...(outerBeatInner ? [] : (innerEligible && innerRank === winningRank ? [inner] : [])),
+      ...eligibleOuters.filter(obj => (layerLimitOf(obj)?.rank || 0) === winningRank),
+      ...(innerEligible && innerRank === 0 ? [inner] : []),
+      ...eligibleOuters.filter(obj => (layerLimitOf(obj)?.rank || 0) === 0),
+    ];
+    Object.defineProperty(merged, ADMISSION_LIMIT_MESSAGE, {
+      value: winningLayers.map(messageOf).filter(Boolean).join("\n"),
+      enumerable: false,
+    });
+  }
   return merged;
 }
 
@@ -314,6 +394,8 @@ function classifyAdmissionCandidate(value) {
 export function admissionStreamError(rawError) {
   const base = isObject(rawError) ? rawError : null;
   if (!base) return rawError;
+  const hasAdmissionMessage = Object.prototype.hasOwnProperty.call(base, ADMISSION_LIMIT_MESSAGE);
+  const admissionMessage = hasAdmissionMessage ? base[ADMISSION_LIMIT_MESSAGE] : undefined;
   const candidates = [
     base.details?.error_code,
     base.upstream_code,
@@ -335,11 +417,18 @@ export function admissionStreamError(rawError) {
   if (!best) return rawError;
   const limitCode = best.code;
   const firstSlot = base.details?.error_code || base.upstream_code || base.code || base.type;
-  if (firstSlot === limitCode) return rawError;
-  if (isObject(base.details)) {
-    return { ...base, details: { ...base.details, error_code: limitCode } };
+  const needsMessageOverride = hasAdmissionMessage && admissionMessage !== base.message;
+  if (firstSlot === limitCode && !needsMessageOverride) return rawError;
+  const next = { ...base };
+  if (needsMessageOverride) {
+    if (admissionMessage) next.message = admissionMessage;
+    else delete next.message;
   }
-  return { ...base, upstream_code: limitCode };
+  if (firstSlot !== limitCode) {
+    if (isObject(base.details)) next.details = { ...base.details, error_code: limitCode };
+    else next.upstream_code = limitCode;
+  }
+  return next;
 }
 
 export function sanitizeUpstreamError(rawError, {

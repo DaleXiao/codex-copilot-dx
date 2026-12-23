@@ -721,6 +721,43 @@ export function createAdapterHandler(options = {}) {
 
 // Public server entry point.
 
+const UNSUPPORTED_UPGRADE_RESPONSE =
+  "HTTP/1.1 426 Upgrade Required\r\n" +
+  "Upgrade: HTTP/1.1\r\n" +
+  "Connection: Upgrade, close\r\n" +
+  "Content-Length: 0\r\n" +
+  "\r\n";
+
+export function refuseUnsupportedUpgrade(socket, { destroyTimeoutMs = 1000 } = {}) {
+  if (!socket) return;
+  socket.on?.("error", () => {});
+  if (socket.destroyed || !socket.writable) {
+    socket.destroy?.();
+    return;
+  }
+  const timeoutMs = Number.isFinite(destroyTimeoutMs) && destroyTimeoutMs > 0 ? destroyTimeoutMs : 1000;
+  let timer = setTimeout(() => {
+    timer = null;
+    if (!socket.destroyed) socket.destroy?.();
+  }, timeoutMs);
+  timer.unref?.();
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  socket.once?.("close", clearTimer);
+  try {
+    socket.setNoDelay?.(true);
+    socket.resume?.();
+    socket.end(UNSUPPORTED_UPGRADE_RESPONSE);
+  } catch {
+    clearTimer();
+    socket.destroy?.();
+  }
+}
+
 export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}) {
   const handoffState = options.handoffState;
   options = { ...options };
@@ -754,12 +791,12 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   if (options.rebindable) server.ccdxCleanup = cleanupTerminalActivity;
   else server.on("close", cleanupTerminalActivity);
 
-  server.on("upgrade", (req, socket) => {
+  server.on("upgrade", (_req, socket) => {
     // The responses_websockets upgrade expects a server-push protocol that this
-    // adapter does not implement. Refuse it so the client can fall back to the
-    // supported HTTP SSE transport instead of waiting on an unusable socket.
-    socket.write("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    socket.destroy();
+    // adapter does not implement. Flush RFC 9110 426 Upgrade Required cleanly
+    // before closing so clients fall back to HTTP SSE on the first attempt
+    // without TCP-RST retry storms or unhandled socket error events.
+    refuseUnsupportedUpgrade(socket);
   });
 
   return new Promise((resolve, reject) => {

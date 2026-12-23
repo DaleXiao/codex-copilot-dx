@@ -12,7 +12,7 @@ import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
+import { acquireSharedPrivacyLease, measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
@@ -1112,4 +1112,185 @@ test("privacy disk cache measurement deduplicates hardlinked CoreML weight files
   assert.equal(snap.e5rt_bytes, 8_000);
   assert.equal(snap.disk_bytes, 19_000);
   assert.equal(snap.legacy_shared_bytes, 10_000);
+});
+
+test("explicit clear_legacy_cache requires confirmation, guards exclusivity and symlinks, and deletes only legacy compiled caches", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-clear-legacy-"));
+  const env = {
+    XDG_CONFIG_HOME: path.join(home, "cfg"),
+    XDG_CACHE_HOME: path.join(home, "cache"),
+    CFFIXED_USER_HOME: home,
+  };
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
+  const legacyWeights = path.join(paths.legacyModel, "model_int8.onnx");
+  const legacyRunner = path.join(paths.legacyComponents, paths.release, paths.name);
+  const legacyCoremlFile = path.join(paths.legacyCoremlCache, "compiled.mlmodelc", "weights.bin");
+  const legacyE5rtFile = path.join(paths.legacyE5rtCache, "bundle", "graph.e5");
+  const siblingE5rtParentFile = path.join(path.dirname(paths.legacyE5rtCache), "keep-sibling.txt");
+  const v2Weights = path.join(paths.model, "model_int8.onnx");
+  const v2CoremlFile = path.join(paths.coremlCache, "compiled.mlmodelc", "weights.bin");
+  const v2E5rtFile = path.join(paths.e5rtCache, "bundle", "graph.e5");
+
+  writeFileSized(legacyWeights, Buffer.alloc(1024, 1));
+  writeFileSized(legacyRunner, Buffer.alloc(512, 2));
+  writeFileSized(legacyCoremlFile, Buffer.alloc(4096, 3));
+  writeFileSized(legacyE5rtFile, Buffer.alloc(8192, 4));
+  writeFileSized(siblingE5rtParentFile, Buffer.from("keep"));
+  writeFileSized(v2Weights, Buffer.alloc(2048, 5));
+  writeFileSized(v2CoremlFile, Buffer.alloc(3072, 6));
+  writeFileSized(v2E5rtFile, Buffer.alloc(1536, 7));
+
+  let busy = false;
+  let stopCalls = 0;
+  let loadCalls = 0;
+  const privacy = createLocalPrivacy({
+    home,
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    lockTimeoutMs: 120,
+    model: {
+      snapshot: () => ({ state: "ready", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => { loadCalls++; },
+      find: async texts => texts.map(() => []),
+      stop: () => { stopCalls++; },
+      stopAndWait: async () => { stopCalls++; return { drained: true }; },
+      remove: async () => {},
+      close() {},
+      busy: () => busy,
+    },
+  });
+  t.after(() => privacy.close());
+
+  const rev = privacy.snapshot().revision;
+  assert.equal(privacy.snapshot().cache.legacy_shared_bytes, 4096 + 8192);
+
+  // 1. Missing or false confirm_legacy is rejected without deleting anything.
+  await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: rev }), { code: "ccdx_privacy_action_invalid" });
+  await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: false }), { code: "ccdx_privacy_action_invalid" });
+  await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: "stale-rev", confirm_legacy: true }), { code: "ccdx_privacy_settings_changed" });
+  assert.equal(fs.existsSync(legacyCoremlFile), true);
+  assert.equal(fs.existsSync(legacyE5rtFile), true);
+
+  // 2. Local busy state blocks clear_legacy_cache.
+  busy = true;
+  await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: true }), { code: "ccdx_privacy_busy" });
+  busy = false;
+
+  // 3. Foreign active lease blocks clear_legacy_cache.
+  const foreignLease = await acquireSharedPrivacyLease(paths, { pid: process.pid, workerPid: process.pid });
+  try {
+    await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: true }), { code: "ccdx_privacy_shared_cache_busy" });
+    assert.equal(fs.existsSync(legacyCoremlFile), true);
+    assert.equal(fs.existsSync(legacyE5rtFile), true);
+  } finally {
+    foreignLease.release();
+  }
+
+  // 4. Confirmed clear_legacy_cache removes ONLY legacy compiled caches without stopping/reloading privacy-v2.
+  const after = await privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: true });
+  assert.equal(stopCalls, 0, "clear_legacy_cache must not stop active privacy-v2 worker");
+  assert.equal(loadCalls, 0, "clear_legacy_cache must not reload active privacy-v2 worker");
+  assert.equal(fs.existsSync(paths.legacyCoremlCache), false);
+  assert.equal(fs.existsSync(paths.legacyE5rtCache), false);
+  assert.equal(fs.existsSync(legacyWeights), true, "legacy ONNX weights must stay untouched");
+  assert.equal(fs.existsSync(legacyRunner), true, "legacy runner must stay untouched");
+  assert.equal(fs.existsSync(siblingE5rtParentFile), true, "sibling files in Library/Caches/<name> must stay untouched");
+  assert.equal(fs.existsSync(v2Weights), true, "privacy-v2 weights must stay untouched");
+  assert.equal(fs.existsSync(v2CoremlFile), true, "privacy-v2 CoreML cache must stay untouched");
+  assert.equal(fs.existsSync(v2E5rtFile), true, "privacy-v2 E5RT cache must stay untouched");
+  assert.equal(after.cache.legacy_shared_bytes, 0);
+  assert.equal(after.cache.legacy_install_present, true);
+  assert.equal(after.cache.legacy_shared_preserved_reason, "legacy_unmanaged");
+  assert.equal(after.last_cache_action.action, "clear_legacy_cache");
+  assert.equal(after.last_cache_action.cleared_bytes, 4096 + 8192);
+  assert.equal(after.last_cache_action.preserved_legacy_bytes, 0);
+  assert.equal(after.last_cache_action.preserved_legacy_install, true);
+  assert.equal(after.last_cache_action.reason, "legacy_unmanaged");
+
+  // 5. Idempotent when legacy compiled caches are already gone.
+  const second = await privacy.action({ action: "clear_legacy_cache", revision: after.revision, confirm_legacy: true });
+  assert.equal(second.last_cache_action.cleared_bytes, 0);
+
+  // 6. Orphan E5RT-only cleanup when privacy-v2 is not downloaded clears reason to null.
+  const orphanHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-orphan-e5rt-"));
+  const orphanEnv = {
+    XDG_CONFIG_HOME: path.join(orphanHome, "cfg"),
+    XDG_CACHE_HOME: path.join(orphanHome, "cache"),
+    CFFIXED_USER_HOME: orphanHome,
+  };
+  t.after(() => fs.rmSync(orphanHome, { recursive: true, force: true }));
+  const orphanPaths = privacyPaths({ home: orphanHome, env: orphanEnv, platform: "darwin", arch: "arm64" });
+  writeFileSized(path.join(orphanPaths.legacyE5rtCache, "bundle.e5"), Buffer.alloc(6144, 9));
+  const orphanPrivacy = createLocalPrivacy({
+    home: orphanHome,
+    env: orphanEnv,
+    platform: "darwin",
+    arch: "arm64",
+    model: {
+      snapshot: () => ({ state: "not_downloaded", pending_checks: 0 }),
+      installed: async () => false,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => texts.map(() => []),
+      stop: () => {},
+      stopAndWait: async () => ({ drained: true }),
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    },
+  });
+  t.after(() => orphanPrivacy.close());
+  assert.equal(orphanPrivacy.snapshot().cache.legacy_shared_bytes, 6144);
+  const orphanCleared = await orphanPrivacy.action({ action: "clear_legacy_cache", revision: orphanPrivacy.snapshot().revision, confirm_legacy: true });
+  assert.equal(orphanCleared.cache.legacy_shared_bytes, 0);
+  assert.equal(orphanCleared.cache.legacy_install_present, false);
+  assert.equal(orphanCleared.cache.legacy_shared_preserved_reason, null);
+  assert.equal(orphanCleared.last_cache_action.cleared_bytes, 6144);
+  assert.equal(orphanCleared.last_cache_action.reason, null);
+
+  // 7. Symlinked legacy target or ancestor is never deleted or traversed.
+  if (process.platform !== "win32") {
+    const symHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-legacy-symlink-"));
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-external-"));
+    const externalSentinel = path.join(externalDir, "sentinel.txt");
+    writeFileSized(externalSentinel, Buffer.from("do-not-delete"));
+    t.after(() => {
+      fs.rmSync(symHome, { recursive: true, force: true });
+      fs.rmSync(externalDir, { recursive: true, force: true });
+    });
+    const symEnv = { XDG_CONFIG_HOME: path.join(symHome, "cfg"), XDG_CACHE_HOME: path.join(symHome, "cache"), CFFIXED_USER_HOME: symHome };
+    const symPaths = privacyPaths({ home: symHome, env: symEnv, platform: "darwin", arch: "arm64" });
+    fs.mkdirSync(symPaths.legacyModel, { recursive: true });
+    fs.symlinkSync(externalDir, symPaths.legacyCoremlCache);
+    fs.mkdirSync(path.dirname(symPaths.legacyE5rtCache), { recursive: true });
+    fs.symlinkSync(externalDir, symPaths.legacyE5rtCache);
+    const symPrivacy = createLocalPrivacy({
+      home: symHome,
+      env: symEnv,
+      platform: "darwin",
+      arch: "arm64",
+      model: {
+        snapshot: () => ({ state: "not_downloaded", pending_checks: 0 }),
+        installed: async () => false,
+        download: async () => {},
+        load: async () => {},
+        find: async texts => texts.map(() => []),
+        stop: () => {},
+        stopAndWait: async () => ({ drained: true }),
+        remove: async () => {},
+        close() {},
+        busy: () => false,
+      },
+    });
+    t.after(() => symPrivacy.close());
+    await symPrivacy.action({ action: "clear_legacy_cache", revision: symPrivacy.snapshot().revision, confirm_legacy: true });
+    assert.equal(fs.existsSync(externalSentinel), true, "external symlink target must never be deleted");
+    assert.equal(fs.lstatSync(symPaths.legacyCoremlCache).isSymbolicLink(), true, "symlinked legacyCoremlCache must not be removed");
+    assert.equal(fs.lstatSync(symPaths.legacyE5rtCache).isSymbolicLink(), true, "symlinked legacyE5rtCache must not be removed");
+  }
 });

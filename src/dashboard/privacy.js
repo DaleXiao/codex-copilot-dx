@@ -3,7 +3,7 @@
   const words = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
   const modes = ["balanced", "strict"];
   const ocrEngines = ["auto", "system", "ppocr"];
-  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, dialogMode = "strict", transientError = null;
+  let state = null, pending = false, timer, pushed = 0, confirmBalanced = false, confirmLegacyClear = false, dialogMode = "strict", transientError = null;
   const visible = () => !root.closest("[hidden]") && document.visibilityState === "visible";
   const savedMode = () => state?.mode === "balanced" ? "balanced" : "strict";
   const savedOcrEngine = () => ocrEngines.includes(state?.ocr_engine) ? state.ocr_engine : "auto";
@@ -17,6 +17,7 @@
   function apply(value) {
     const previous = state?.revision;state = value;
     if (savedMode() !== "strict") confirmBalanced = false;
+    if (!(Number.isFinite(state?.cache?.legacy_shared_bytes) && state.cache.legacy_shared_bytes > 0)) confirmLegacyClear = false;
     render();
     if (value.preferences || previous && previous !== state.revision) document.dispatchEvent(new CustomEvent("ccdx:privacy-preferences", { detail: value.preferences ? { preferences: value.preferences } : null }));
   }
@@ -140,7 +141,8 @@
     el("privacy-retry").hidden = state.state !== "error" && !state.error && !cooldownSec;el("privacy-retry").disabled = pending;
     el("privacy-remove").hidden = busy || state.state === "not_downloaded";el("privacy-remove").disabled = pending;
     const clearCacheButton = el("privacy-clear-cache"), cacheSize = el("privacy-cache-size"), legacyCacheNote = el("privacy-legacy-cache-note");
-    if (clearCacheButton || cacheSize || legacyCacheNote) {
+    const legacyCacheActions = el("privacy-legacy-cache-actions"), clearLegacyButton = el("privacy-clear-legacy-cache"), legacyConfirm = el("privacy-legacy-cache-confirm");
+    if (clearCacheButton || cacheSize || legacyCacheNote || clearLegacyButton || legacyConfirm) {
       const cache = state.cache;
       const totalBytes = Number.isFinite(cache?.total_bytes) && cache.total_bytes > 0 ? cache.total_bytes : 0;
       const diskBytes = Number.isFinite(cache?.disk_bytes) && cache.disk_bytes > 0 ? cache.disk_bytes : 0;
@@ -148,6 +150,7 @@
       const legacySharedBytes = Number.isFinite(cache?.legacy_shared_bytes) && cache.legacy_shared_bytes > 0 ? cache.legacy_shared_bytes : 0;
       const legacyInstallPresent = cache?.legacy_install_present === true;
       const showCache = state.state !== "downloading" && (state.state !== "not_downloaded" || totalBytes > 0);
+      const showLegacyClear = state.state !== "downloading" && legacySharedBytes > 0;
       if (cacheSize) {
         cacheSize.hidden = !showCache;
         if (showCache) {
@@ -171,6 +174,20 @@
           legacyCacheNote.textContent = "";
           legacyCacheNote.removeAttribute("data-i18n");
         }
+      }
+      if (legacyCacheActions) legacyCacheActions.hidden = !showLegacyClear;
+      if (clearLegacyButton) {
+        clearLegacyButton.hidden = !showLegacyClear;
+        clearLegacyButton.disabled = busy;
+      }
+      if (legacyConfirm) {
+        legacyConfirm.hidden = !showLegacyClear || !confirmLegacyClear;
+        if (!legacyConfirm.hidden && el("privacy-legacy-cache-confirm-text")) {
+          words("privacy-legacy-cache-confirm-text", "privacy_clear_legacy_cache_confirm", { size: formatBytes(legacySharedBytes) });
+        }
+        const cancelLegacy = el("privacy-legacy-cache-confirm-cancel"), applyLegacy = el("privacy-legacy-cache-confirm-apply");
+        if (cancelLegacy) cancelLegacy.disabled = pending;
+        if (applyLegacy) applyLegacy.disabled = busy;
       }
     }
     if (state.state === "error" && cooldownSec > 0) {
@@ -223,7 +240,7 @@
             ? "privacy_image_platform_unsupported"
             : error.code === "ccdx_privacy_ocr_platform_unsupported"
               ? "privacy_ocr_platform_unsupported"
-              : error.code === "ccdx_privacy_busy" && action === "clear_cache"
+              : error.code === "ccdx_privacy_busy" && (action === "clear_cache" || action === "clear_legacy_cache")
               ? "privacy_clear_cache_busy"
               : error.code === "ccdx_privacy_busy"
                 ? "privacy_busy"
@@ -283,6 +300,19 @@
   el("privacy-cancel").addEventListener("click", () => void act("disable"));
   el("privacy-retry").addEventListener("click", () => void act("enable"));
   el("privacy-clear-cache")?.addEventListener("click", () => void act("clear_cache"));
+  el("privacy-clear-legacy-cache")?.addEventListener("click", () => {
+    if (!state || pending) return;
+    confirmLegacyClear = true;render();
+    el("privacy-legacy-cache-confirm-apply")?.focus?.();
+  });
+  el("privacy-legacy-cache-confirm-cancel")?.addEventListener("click", () => {
+    confirmLegacyClear = false;render();
+    el("privacy-clear-legacy-cache")?.focus?.();
+  });
+  el("privacy-legacy-cache-confirm-apply")?.addEventListener("click", () => {
+    confirmLegacyClear = false;
+    void act("clear_legacy_cache", { confirm_legacy: true });
+  });
   el("privacy-remove").addEventListener("click", () => void act("remove"));
   el("privacy-preview").addEventListener("click", async () => {
     const trigger = el("privacy-preview");trigger.disabled = true;el("privacy-result").hidden = true;

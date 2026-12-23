@@ -176,9 +176,14 @@ export async function runManagementCommand(command, options = {}) {
     };
     if (path[1] === "privacy") {
       if (action === "status") return print(await request({ path: "privacy" }));
-      const apiAction = action === "ocr-download" ? "ocr_download" : action === "ocr-remove" ? "ocr_remove" : action;
+      const apiAction = action === "ocr-download" ? "ocr_download"
+        : action === "ocr-remove" ? "ocr_remove"
+        : action === "clear-legacy-cache" ? "clear_legacy_cache"
+        : action;
       const previewEffect = action === "enable"
         ? "Download and prepare before activation"
+        : action === "clear-legacy-cache"
+          ? "Delete legacy CoreML/E5RT compiled caches from CCDX <= 1.6.16; close any running CCDX <= 1.6.16 instance first. Legacy model weights and current privacy-v2 files stay untouched"
         : action === "ocr-download"
           ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)"
           : action === "ocr-remove"
@@ -189,13 +194,15 @@ export async function runManagementCommand(command, options = {}) {
         ? "Download and prepare local masking before enabling it?"
         : action === "remove"
           ? "Disable masking and delete its downloaded component and model?"
+          : action === "clear-legacy-cache"
+            ? "Delete legacy shared masking caches (CCDX <= 1.6.16)? Close any running CCDX <= 1.6.16 instance first."
           : action === "ocr-download"
             ? "Download and verify the optional PP-OCRv6 image OCR model (~30 MB)?"
             : action === "ocr-remove"
               ? "Delete the optional PP-OCRv6 image OCR model?"
               : "Disable masking for later requests?";
       await confirm(prompt);
-      return print(await changePrivacy(apiAction));
+      return print(await changePrivacy(apiAction, apiAction === "clear_legacy_cache" ? { confirm_legacy: true } : {}));
     }
     const preferenceOptions = { ...options, backupScope: "service" }, local = settingsPreferencesSnapshot(preferenceOptions);
     const effective = live => Object.fromEntries(Object.entries(live.effective || {}).filter(([key]) => Object.hasOwn(local.defaults, key)));

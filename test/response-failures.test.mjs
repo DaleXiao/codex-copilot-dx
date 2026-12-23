@@ -801,3 +801,102 @@ test("failure history strictly caps total serialized JSON within 512 KiB and pre
   assert.equal(await writerOnHuge.flush(), false);
   assert.equal((await fs.stat(hugeFile)).size, Buffer.byteLength(hugeContent));
 });
+
+test("failure history persists low-cardinality error reasons, rejects arbitrary upstream strings, stays backward compatible, and fits 512 KiB", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-reasons-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const baseAt = Date.parse("2026-11-22T08:00:00Z");
+  const file = path.join(dir, "history.json");
+  let at = baseAt;
+
+  // 1. Seed legacy row without last.reason and a tampered row with an unsafe secret-like reason.
+  await fs.writeFile(file, JSON.stringify({
+    rows: [
+      {
+        hour: baseAt,
+        application: "codex_cli",
+        model: "gpt-legacy",
+        phase: "upstream",
+        count: 1,
+        last: { at: baseAt + 1000, status: 502, request_id: null, client_request_id: null },
+      },
+      {
+        hour: baseAt,
+        application: "codex_cli",
+        model: "gpt-tampered",
+        phase: "upstream",
+        count: 1,
+        last: { at: baseAt + 2000, status: 500, request_id: null, client_request_id: null, reason: "Bearer secret_token_xyz" },
+      },
+    ],
+    writers: [],
+  }));
+
+  const history = createFailureHistory({ file, now: () => at });
+  const initialGroups = new Map(history.snapshot().groups.map(group => [group.model, group]));
+  assert.equal(initialGroups.get("gpt-legacy").last.reason, undefined, "legacy rows without reason remain readable");
+  assert.equal(initialGroups.get("gpt-tampered").last.reason, undefined, "unsafe persisted reasons are stripped on load");
+
+  // 2. Record representative transport, timeout, safe upstream, empty-body, spoofed upstream, privacy, admission, and stream failures.
+  const cases = [
+    { model: "m-econnreset", details: { application: "codex_app", model: "m-econnreset", origin: "transport", code: "ccdx_api_network_unavailable", http_status: 502, upstream_attempts: 1, transport: { code: "ECONNRESET" } }, expected: "transport_econnreset" },
+    { model: "m-hdr-timeout", details: { application: "codex_app", model: "m-hdr-timeout", origin: "transport", code: "upstream_timeout", http_status: 504, upstream_attempts: 1, attempt_timings: [{ body_sent_ms: 12, headers_ms: null }], transport: { code: "UND_ERR_HEADERS_TIMEOUT" } }, expected: "transport_und_err_headers_timeout" },
+    { model: "m-abort-timeout", details: { application: "codex_app", model: "m-abort-timeout", origin: "transport", code: "upstream_timeout", http_status: 504, upstream_attempts: 1, attempt_timings: [{ body_sent_ms: 12, headers_ms: null }], transport: { code: "unknown" } }, expected: "upstream_timeout" },
+    { model: "m-transport-generic", details: { application: "codex_app", model: "m-transport-generic", origin: "transport", code: "ccdx_api_network_unavailable", http_status: 502, upstream_attempts: 1, transport: { code: "unknown" } }, expected: "transport_error" },
+    { model: "m-quota", details: { application: "claude_code", model: "m-quota", origin: "upstream_http", http_status: 429, upstream_code: "credit_balance_exhausted", code: "vendor_x", upstream_attempts: 1 }, expected: "credit_balance_exhausted" },
+    { model: "m-empty-body", details: { application: "claude_code", model: "m-empty-body", origin: "upstream_http", http_status: 502, error_body: "empty", upstream_attempts: 1 }, expected: "ccdx_upstream_empty_error_body" },
+    { model: "m-overloaded-type", details: { application: "claude_code", model: "m-overloaded-type", origin: "upstream_http", http_status: 529, code: "upstream_error", error_type: "overloaded_error", upstream_attempts: 1 }, expected: "overloaded_error" },
+    { model: "m-spoofed-local", details: { application: "claude_code", model: "m-spoofed-local", origin: "upstream_http", http_status: 500, code: "ccdx_privacy_busy", upstream_attempts: 1 }, expected: "http_500" },
+    { model: "m-arbitrary-secret", details: { application: "claude_code", model: "m-arbitrary-secret", origin: "upstream_http", http_status: 503, code: "req_user_secret_99999", upstream_attempts: 1 }, expected: "http_503" },
+    { model: "m-privacy", details: { application: "codex_app", model: "m-privacy", origin: "privacy", http_status: 503, code: "ccdx_privacy_check_timeout", upstream_attempts: 0 }, expected: "ccdx_privacy_check_timeout" },
+    { model: "m-admission", details: { application: "claude_app", model: "m-admission", origin: "source_admission", http_status: 503, code: "ccdx_source_queue_full", upstream_attempts: 0 }, expected: "ccdx_source_queue_full" },
+    { model: "m-stream-drop", details: { application: "gemini_app", model: "m-stream-drop", origin: "upstream_event", http_status: 200, upstream_attempts: 1, transport: { code: "ERR_STREAM_PREMATURE_CLOSE" } }, expected: "transport_err_stream_premature_close" },
+    { model: "m-stream-unknown", details: { application: "gemini_app", model: "m-stream-unknown", origin: "upstream_event", http_status: 200, code: "vendor_custom_987", upstream_attempts: 1 }, expected: "upstream_stream_error" },
+  ];
+  for (const item of cases) {
+    at += 1000;
+    history.record(item.details);
+  }
+  assert.equal(await history.flush(), true);
+
+  const rawText = await fs.readFile(file, "utf8");
+  assert.doesNotMatch(rawText, /secret_token_xyz|req_user_secret_99999|vendor_custom_987/);
+  const reloaded = new Map(createFailureHistory({ file, now: () => at }).snapshot().groups.map(group => [group.model, group]));
+  for (const item of cases) {
+    assert.equal(reloaded.get(item.model)?.last?.reason, item.expected, `reason mismatch for ${item.model}`);
+  }
+
+  // 3. Worst-case 24h x 31 long-model rows carrying the longest valid reason still compact strictly <= 512 KiB.
+  const denseReasonFile = path.join(dir, "dense-reason-history.json");
+  const makeId = n => `20000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const longModel = `gpt-5.4-codex.${"preview.".repeat(12)}v`;
+  const longestReason = "ccdx_antigravity_continuation_checkpoint_pending_tools";
+  const rows = [];
+  const writerRows = [];
+  for (let h = 0; h < 24; h++) {
+    const hourTs = baseAt - (23 - h) * 3600000;
+    for (let g = 0; g < 31; g++) {
+      const model = `${longModel}-${String(g).padStart(2, "0")}`;
+      rows.push({
+        hour: hourTs,
+        application: "gemini_app",
+        model,
+        phase: "local",
+        count: 3,
+        last: { at: hourTs + 1000, status: 409, request_id: makeId(h * 100 + g + 1), client_request_id: makeId(h * 100 + g + 5000), reason: longestReason },
+      });
+      writerRows.push([hourTs, "gemini_app", model, "local", 1]);
+    }
+  }
+  const writers = Array.from({ length: 5 }, (_, i) => ({ id: makeId(9000 + i), at: baseAt - (10 - i) * 1000, seq: 1, rows: writerRows }));
+  const evicted = Array.from({ length: 512 }, (_, i) => [makeId(20000 + i), baseAt - (600 - i) * 1000, 1]);
+  await fs.writeFile(denseReasonFile, JSON.stringify({ rows, writers, evicted_writers: evicted }));
+
+  const denseReader = createFailureHistory({ file: denseReasonFile, now: () => baseAt });
+  denseReader.record({ application: "gemini_app", model: `${longModel}-00`, origin: "client_validation", code: longestReason, http_status: 409, upstream_attempts: 0 });
+  assert.equal(await denseReader.flush(), true);
+  const compacted = await fs.readFile(denseReasonFile, "utf8");
+  assert.ok(Buffer.byteLength(compacted) <= 512 * 1024, `compacted reason history must be <= 512 KiB, got ${Buffer.byteLength(compacted)}`);
+  const verified = createFailureHistory({ file: denseReasonFile, now: () => baseAt }).snapshot();
+  assert.equal(verified.groups.find(g => g.model === `${longModel}-00`)?.last?.reason, longestReason);
+});

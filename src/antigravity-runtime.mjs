@@ -362,7 +362,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const native=includeNative&&saved.native_source&&profileFor(saved.native_source);
     return [...new Set([copilot?.owner,copilot?.previousOwner,native].filter(Boolean))];
   }
-  function snapshot(){
+  function snapshot({ includeStaleCount = false } = {}){
     const {catalog_seed,...config}=settings(),sourceEnabled=access().providers.github,activity=handler.snapshot(config);
     const sources=nativeSources(), selectedNative=sources.find(item=>item.id===config.native_source);
     const catalog=models();
@@ -387,11 +387,19 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       const owners=recoveryOwners(config,sourceEnabled,gatewayActive);
       const perOwner=owners.map(owner=>({owner,rows:handler.continuation.recoveryRows(owner)}));
       recoveries=perOwner.flatMap(({rows})=>rows).sort((a,b)=>(b.at||0)-(a.at||0)).slice(0,20);
+      let truncated=false;
       for(const {owner,rows} of perOwner){
-        staleRecoveries+=rows.length>=20&&typeof handler.continuation.countStaleRecoveries==="function"
-          ?handler.continuation.countStaleRecoveries(owner)
-          :rows.filter(row=>row.stale===true).length;
+        if(rows.length>=20){
+          if(includeStaleCount&&typeof handler.continuation.countStaleRecoveries==="function"){
+            staleRecoveries+=handler.continuation.countStaleRecoveries(owner);
+          }else{
+            truncated=true;
+          }
+        }else{
+          staleRecoveries+=rows.filter(row=>row.stale===true).length;
+        }
       }
+      if(truncated)staleRecoveries=null;
     }catch{continuationUnavailable=true;}
     const gatewaySources=[...(config.enabled&&sourceEnabled?["GitHub Copilot"]:[]),...(selectedNative?[selectedNative.name]:[])];
     const visibleLastOperation=lastOperation?.app&&current&&(current.inspection||0)>(lastOperation.app.inspection||0)
@@ -412,8 +420,10 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       models:listed,model_groups:groups,activity,last_operation:visibleLastOperation};
   }
   async function action(input={},baseUrl){
-    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","copilot_stream_idle_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id"].includes(name)))throw httpError("Invalid Gemini operation",400);
+    if(input&&Object.keys(input).some(name=>!["action","accept_background_copilot","models","default_model","copilot_timeout_seconds","copilot_stream_idle_timeout_seconds","native_source","launch_mode","wire_protocol","confirmed","expected_pid","expected_started","recovery_id","include_stale_count"].includes(name)))throw httpError("Invalid Gemini operation",400);
     const operation=input.action||"status";
+    const includeStaleCount=input.include_stale_count===true;
+    if(input.include_stale_count!==undefined&&(typeof input.include_stale_count!=="boolean"||operation!=="summary"&&operation!=="status"))throw httpError("Invalid Gemini operation",400);
     const protocol=input.wire_protocol;
     if(protocol!==undefined&&(operation!=="gateway-open"||!["genai","openai"].includes(protocol)))throw httpError("Choose genai or openai when opening the Antigravity gateway",400);
     const timeout=input.copilot_timeout_seconds;
@@ -445,7 +455,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
         dismissed+=handler.continuation.dismissStale(owner).dismissed;
       }
       lastOperation={action:operation,status:dismissed>0?"stale_recoveries_dismissed":"no_stale_recoveries",dismissed,at:new Date().toISOString()};
-      return snapshot();
+      return snapshot({includeStaleCount:true});
     }
     const changingModels=operation==="models"||operation==="save-models";
     if((input.models!==undefined||input.default_model!==undefined)&&!changingModels)throw httpError("Models require a model settings operation",400);
@@ -519,7 +529,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       });
       lastOperation={action:operation,status:operation==="sync-models"?"models_synced":"models_saved",at:new Date().toISOString()};
     }
-    if(operation==="summary"||operation==="models"&&input.models===undefined&&nativeSource===undefined)return snapshot();
+    if(operation==="summary"||operation==="models"&&input.models===undefined&&nativeSource===undefined)return snapshot({includeStaleCount});
     if(["enable","disable"].includes(operation)){
       if(operation==="enable"&&input.accept_background_copilot!==true)throw httpError("Antigravity background requests use GitHub Copilot; accept this scope before enabling",400);
       if(operation==="enable")readClientGatewayKeys(options);
@@ -540,7 +550,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       }else if(operation==="preview"){
         const plan=await applicationControl.previewAntigravity();lastOperation={action:operation,status:plan.status,...(plan.status==="prepared"?{plan:{command:plan.command,args:plan.args}}:{}),at:new Date().toISOString()};
       }else await applicationControl.check("antigravity",true);
-      return snapshot();
+      return snapshot({includeStaleCount});
     }
     app=await inspect({home,env,platform,exec});route=baseUrl+"/antigravity";
     if(["open","preview"].includes(operation)){
@@ -556,7 +566,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
       }
       if(operation==="preview"&&plan.status==="prepared")lastOperation.plan={command:plan.command,args:plan.args};
     }
-    return snapshot();
+    return snapshot({includeStaleCount});
   }
   function exportGatewayState(){
     if(!gateway?.active?.())return null;
@@ -615,7 +625,8 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
   function commitGateway(){
     gateway?.commitOwnership?.();
   }
-  return {handle,snapshot,action,busy:()=>handler.busy()||gateway?.busy?.()===true,
+  return {handle,snapshot,action,enterpriseGatewayRunning:()=>gateway?.active()===true,
+    busy:()=>handler.busy()||gateway?.busy?.()===true,
     gatewayBusy:()=>gateway?.handoffBusy?.()===true||handler.busy(),
     exportGatewayState,importGatewayState,releaseGateway,resumeGateway,promoteGateway,commitGateway,
     close(){stagedGateway=null;gateway?.close();continuationStore.close();web?.close()}};

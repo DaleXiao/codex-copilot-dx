@@ -87,19 +87,22 @@ test("Antigravity recovery supports --dismiss and --prune-stale with preview, co
   await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--id", "deadbeef"]), /Do not combine --id with --prune-stale/);
   assert.equal(f.calls.length, 0);
 
-  // Listing exposes stale boolean.
+  // Listing exposes stale boolean and uses the fast summary path without stale_count=1.
   const listed = JSON.parse(await f.run(["app", "antigravity", "recover", "--format", "json"]));
   assert.equal(listed.find(r => r.id === staleId)?.stale, true);
   assert.equal(listed.find(r => r.id === freshId)?.stale, false);
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary" });
 
-  // --prune-stale --preview performs no write.
+  // --prune-stale --preview requests stale_count=1 and performs no write.
   const previewPrune = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--preview", "--format", "json"]));
   assert.deepEqual(previewPrune, { action: "dismiss-stale-recoveries", stale_count: 1, performed: false });
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary&stale_count=1" });
   assert.ok(f.calls.every(call => !call.body));
 
   // --prune-stale --yes dispatches dismiss-stale-recoveries and reports remaining rows.
   const pruned = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--yes", "--format", "json"]));
   assert.deepEqual(pruned, { dismissed: 1, remaining: 1, state: "dismissed" });
+  assert.deepEqual(f.calls.at(-2), { path: "gemini?scope=summary&stale_count=1" });
   assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "dismiss-stale-recoveries", confirmed: true } });
 
   // Second --prune-stale with 0 stale recoveries makes no POST.
@@ -107,7 +110,7 @@ test("Antigravity recovery supports --dismiss and --prune-stale with preview, co
   const noop = JSON.parse(await f.run(["app", "antigravity", "recover", "--prune-stale", "--yes", "--format", "json"]));
   assert.deepEqual(noop, { dismissed: 0, state: "unchanged" });
   assert.equal(f.calls.length, callsBeforeNoop + 1);
-  assert.equal(f.calls.at(-1).body, undefined);
+  assert.deepEqual(f.calls.at(-1), { path: "gemini?scope=summary&stale_count=1" });
 
   // --dismiss --id --preview makes no POST; --yes dispatches dismiss-recovery.
   const previewDismiss = JSON.parse(await f.run(["app", "antigravity", "recover", "--dismiss", "--id", "cafebabe", "--preview", "--format", "json"]));
@@ -116,8 +119,10 @@ test("Antigravity recovery supports --dismiss and --prune-stale with preview, co
   assert.deepEqual(dismissed, { code: "cafebabe", state: "dismissed" });
   assert.deepEqual(f.calls.at(-1), { path: "gemini", body: { action: "dismiss-recovery", recovery_id: freshId, confirmed: true } });
 
-  // Talking to an older service without stale metadata fails cleanly instead of reporting 0 stale.
+  // Talking to an older service without stale metadata or returning null fails cleanly instead of reporting 0 stale.
   f.options.request = async () => ({ recoveries: [{ id: staleId, state: "upstream", at: 100 }] });
+  await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--yes"]), /needs the updated running service/);
+  f.options.request = async () => ({ recoveries: [{ id: staleId, state: "upstream", at: 100, stale: true }], stale_recoveries: null });
   await assert.rejects(f.run(["app", "antigravity", "recover", "--prune-stale", "--yes"]), /needs the updated running service/);
 });
 

@@ -129,6 +129,7 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
   const zeroDeliveryRetryCap = parseAntigravityZeroDeliveryRetries(zeroDeliveryRetries);
   const active = new Set();
   const toolResultDigestCache = new Map();
+  const staleCountCache = new Map();
   const ticket = (scope, fingerprint) => store.fingerprint("attempt", scope + "\0" + fingerprint);
   const index = (name, value) => store.fingerprint(name, value);
   const toolKey = ids => index("call-ids", JSON.stringify([...ids].sort()));
@@ -1060,12 +1061,35 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     },
     countStaleRecoveries(owner, { legacyOnly = false, staleAgeMs = STALE_RECOVERY_AGE_MS } = {}) {
       const currentTime = now();
-      return store.countStaleRecoveries(owner, (record, readScope, accessed) => {
-        if (active.has(record.id) || dispatchIsAlive(record, { now }) === true) return false;
+      const versionBefore = typeof store.readVersion === "function" ? store.readVersion() : null;
+      const cacheKey = `${owner}\0${legacyOnly ? 1 : 0}\0${staleAgeMs}`;
+      const cached = versionBefore !== null ? staleCountCache.get(cacheKey) : undefined;
+      if (cached && cached.version === versionBefore && currentTime >= cached.at && currentTime < cached.validUntil) {
+        return cached.count;
+      }
+      let validUntil = Infinity;
+      let cacheable = versionBefore !== null;
+      const count = store.countStaleRecoveries(owner, (record, readScope, accessed) => {
+        if (active.has(record.id) || dispatchIsAlive(record, { now }) === true) {
+          cacheable = false;
+          return false;
+        }
         if (legacyOnly && !isLegacyRecoveryAttempt(record, readScope("migration", LEGACY_TOOL_HISTORY)?.value)) return false;
         const activityAt = recoveryActivityAt(record, accessed);
-        return activityAt !== null && currentTime - activityAt >= staleAgeMs;
+        if (activityAt === null) return false;
+        const staleAt = activityAt + staleAgeMs;
+        if (currentTime >= staleAt) return true;
+        if (staleAt < validUntil) validUntil = staleAt;
+        return false;
       }, legacyOnly ? LEGACY_TOOL_HISTORY : null);
+      const versionAfter = cacheable && typeof store.readVersion === "function" ? store.readVersion() : null;
+      if (cacheable && versionAfter !== null && versionAfter === versionBefore) {
+        if (staleCountCache.size >= 16) staleCountCache.clear();
+        staleCountCache.set(cacheKey, { version: versionBefore, at: currentTime, validUntil, count });
+      } else {
+        staleCountCache.delete(cacheKey);
+      }
+      return count;
     },
     arm(owner, id, { legacyOnly = false } = {}) {
       if (active.has(id)) throw stillRunning();

@@ -14,11 +14,14 @@ export async function runAppCommand({ path, ids, flags, output, request, readSta
     if (pruneStale && id) throw new Error("Do not combine --id with --prune-stale.");
     if (dismiss && !id) throw new Error("Provide --id with --dismiss, or use --prune-stale to retire all stale recoveries.");
     if (id && !/^(?:[a-f0-9]{8}|[a-f0-9]{64})$/.test(id)) throw new Error("Enter the 8-character recovery code or the full recovery ID.");
-    const state = await request({ path: "gemini?scope=summary" });
+    const state = await request({ path: pruneStale ? "gemini?scope=summary&stale_count=1" : "gemini?scope=summary" });
     if (state.continuation_unavailable) throw new Error("CCDX could not read the Antigravity conversation records. Start a new conversation to continue.");
     const rows = state.recoveries || [];
     if (pruneStale) {
       if (state.stale_recoveries === undefined && rows.length > 0 && rows.some(row => typeof row.stale !== "boolean")) {
+        throw new Error("This command needs the updated running service; no recoveries were changed.");
+      }
+      if (state.stale_recoveries === null) {
         throw new Error("This command needs the updated running service; no recoveries were changed.");
       }
       const staleCount = Number.isInteger(state.stale_recoveries) ? state.stale_recoveries : rows.filter(row => row.stale === true).length;

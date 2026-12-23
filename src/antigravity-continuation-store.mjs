@@ -74,6 +74,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   const proofLookup = new Map();
   let recentProofBytes = 0;
   let lastDataVersion = null;
+  let localWriteVersion = 0;
   let referencedModelsCache = null;
 
   function open() {
@@ -631,6 +632,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       const value = fn();
       db.exec("COMMIT");
       committed = true;
+      localWriteVersion += 1;
       return value;
     } catch (error) {
       if (!committed) {
@@ -870,9 +872,17 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         return value;
       });
     },
+    readVersion() {
+      if (!db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return null;
+      return guarded(() => {
+        syncExternalVersion();
+        return `${lastDataVersion}:${localWriteVersion}`;
+      });
+    },
     recoveryRows(owner, visible = () => true, migrationId = null) {
       if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return [];
       return guarded(() => {
+        syncExternalVersion();
         const recoveries = [];
         for (const row of recoveryQuery.iterate(ownerId(owner), migrationId, migrationId)) {
           const record = read(row);
@@ -886,8 +896,9 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     countStaleRecoveries(owner, isStale = () => false, migrationId = null) {
       if (!owner || !db && !fs.existsSync(file) && !fs.existsSync(keyFile)) return 0;
       return guarded(() => {
+        syncExternalVersion();
         let count = 0;
-        for (const row of staleAttemptCandidatesStmt.all(ownerId(owner), migrationId, migrationId)) {
+        for (const row of staleAttemptCandidatesStmt.iterate(ownerId(owner), migrationId, migrationId)) {
           let record;
           try { record = read(row); }
           catch { continue; }
@@ -982,6 +993,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       incrementalVacuum = false;
       pageSize = 4096;
       lastDataVersion = null;
+      localWriteVersion += 1;
       referencedModelsCache = null;
       recordQueries.clear();
       listStateQueries.clear();

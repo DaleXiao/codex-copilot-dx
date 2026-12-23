@@ -1443,3 +1443,96 @@ test("stale recovery classification, arm/tool-recovery refresh, dismiss canonica
 
   turnLive.end();
 });
+
+test("countStaleRecoveries streams with backlog > 20 and invalidates cache across local writes, peer writers, and clock transitions", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ag-stale-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const day = 86_400_000;
+  let clock = 100 * day;
+  const owner = "github-credential:stale-cache-owner";
+  const store = createAntigravityContinuationStore({ home: dir, env: {} }, { now: () => clock });
+  const peerStore = createAntigravityContinuationStore({ home: dir, env: {} }, { now: () => clock });
+  t.after(() => { store.close(); peerStore.close(); });
+
+  let scans = 0;
+  const instrumentedStore = {
+    ...store,
+    countStaleRecoveries(...args) {
+      scans += 1;
+      return store.countStaleRecoveries(...args);
+    },
+  };
+  const engine = createAntigravityContinuation(instrumentedStore, { now: () => clock });
+  const peerEngine = createAntigravityContinuation(peerStore, { now: () => clock });
+
+  // Seed 12 stale unsettled scopes at day 100, then 25 fresh unsettled scopes at day 106 (37 > 20).
+  const staleIds = [];
+  for (let i = 0; i < 12; i++) {
+    const turn = engine.prepare(`scope-stale-${i}`, owner, { contents: [user(`stale-${i}`)] });
+    turn.begin({ messages: [{ role: "user", content: `stale-${i}` }] });
+    turn.headersReceived();
+    turn.end();
+    staleIds.push(turn.id);
+  }
+  clock = 106 * day;
+  for (let i = 0; i < 25; i++) {
+    const turn = engine.prepare(`scope-fresh-${i}`, owner, { contents: [user(`fresh-${i}`)] });
+    turn.begin({ messages: [{ role: "user", content: `fresh-${i}` }] });
+    turn.headersReceived();
+    turn.end();
+  }
+
+  // At day 108: visible capped list has 20 fresh rows (0 stale), while total stale count is 12.
+  clock = 108 * day;
+  const visible = engine.recoveryRows(owner);
+  assert.equal(visible.length, 20);
+  assert.equal(visible.filter(r => r.stale).length, 0);
+
+  assert.equal(engine.countStaleRecoveries(owner), 12);
+  assert.equal(scans, 1);
+
+  // Repeated calls before the next staleness boundary hit the cache without re-scanning SQLite.
+  assert.equal(engine.countStaleRecoveries(owner), 12);
+  clock = 112 * day;
+  assert.equal(engine.countStaleRecoveries(owner), 12);
+  assert.equal(scans, 1);
+
+  // Advancing past the 7-day boundary of the 25 fresh rows invalidates the cache without any DB write.
+  clock = 113 * day;
+  assert.equal(engine.countStaleRecoveries(owner), 37);
+  assert.equal(scans, 2);
+  assert.equal(engine.countStaleRecoveries(owner), 37);
+  assert.equal(scans, 2);
+
+  // Moving back to day 108 invalidates the cache and returns 12.
+  clock = 108 * day;
+  assert.equal(engine.countStaleRecoveries(owner), 12);
+  assert.equal(scans, 3);
+
+  // External peer writer dismissing 2 stale recoveries invalidates via PRAGMA data_version.
+  peerEngine.dismiss(owner, staleIds[0]);
+  peerEngine.dismiss(owner, staleIds[1]);
+  assert.equal(engine.countStaleRecoveries(owner), 10);
+  assert.equal(scans, 4);
+  assert.equal(engine.countStaleRecoveries(owner), 10);
+  assert.equal(scans, 4);
+
+  // External peer writer adding another stale recovery invalidates via PRAGMA data_version.
+  const peerOldStore = createAntigravityContinuationStore({ home: dir, env: {} }, { now: () => 99 * day });
+  try {
+    const peerOldEngine = createAntigravityContinuation(peerOldStore, { now: () => 99 * day });
+    const extra = peerOldEngine.prepare("scope-peer-stale", owner, { contents: [user("peer-stale")] });
+    extra.begin({ messages: [{ role: "user", content: "peer-stale" }] });
+    extra.headersReceived();
+    extra.end();
+  } finally {
+    peerOldStore.close();
+  }
+  assert.equal(engine.countStaleRecoveries(owner), 11);
+  assert.equal(scans, 5);
+
+  // Local write invalidates cache immediately.
+  engine.dismiss(owner, staleIds[2]);
+  assert.equal(engine.countStaleRecoveries(owner), 10);
+  assert.equal(scans, 6);
+});

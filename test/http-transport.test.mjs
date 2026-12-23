@@ -507,6 +507,7 @@ test("createRequestAdmission: 503 rejections carry structured overloaded_error c
   const acquire = createRequestAdmission({ maxBytes: 10, maxQueued: 1, waitTimeoutMs: 15 });
   const first = await acquire(req);
   const second = acquire(req);
+  const keepAlive = setTimeout(() => {}, 1000);
   try {
     await assert.rejects(
       acquire(req),
@@ -523,6 +524,7 @@ test("createRequestAdmission: 503 rejections carry structured overloaded_error c
         && error.retryAfterMs === 1000,
     );
   } finally {
+    clearTimeout(keepAlive);
     first();
   }
 
@@ -530,6 +532,7 @@ test("createRequestAdmission: 503 rejections carry structured overloaded_error c
   const leaseA = await supplemental({ headers: { "content-length": "1" } });
   const leaseB = await supplemental({ headers: { "content-length": "1" } });
   const leaseC = await supplemental({ headers: { "content-length": "1" } });
+  const keepSupplementalAlive = setTimeout(() => {}, 1000);
   try {
     await leaseA.reserveResponseHistory(10);
     const waiting = leaseB.reserveResponseHistory(10);
@@ -548,6 +551,7 @@ test("createRequestAdmission: 503 rejections carry structured overloaded_error c
         && error.retryAfterMs === 1000,
     );
   } finally {
+    clearTimeout(keepSupplementalAlive);
     leaseA();
     leaseB();
     leaseC();

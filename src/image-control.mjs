@@ -46,13 +46,17 @@ export function createImageHostState({
   const hosts = new Map();
   return {
     report(value) {
-      if (!value || Object.keys(value).some(key => !["id", "pid", "event", "thread"].includes(key))
+      if (!value || Object.keys(value).some(key => !["id", "pid", "event", "thread", "source"].includes(key))
         || !/^[a-f0-9-]{36}$/.test(value.id || "") || !Number.isSafeInteger(value.pid) || value.pid < 1
         || !["connected", "registered", "generated", "failed", "closed"].includes(value.event)
-        || value.thread !== undefined && !/^[a-f0-9]{32}$/.test(value.thread)) throw new Error("Invalid image host evidence");
+        || value.thread !== undefined && !/^[a-f0-9]{32}$/.test(value.thread)
+        || value.source !== undefined && !["session", "ccdx_launch"].includes(value.source)) throw new Error("Invalid image host evidence");
       const previous = hosts.get(value.id);
-      if (previous && previous.pid !== value.pid) throw new Error("Image host identity changed");
+      if (previous && (previous.pid !== value.pid || (previous.source && value.source && previous.source !== value.source))) {
+        throw new Error("Image host identity changed");
+      }
       const host = previous || { id: value.id, pid: value.pid, connected: false, threads: [] };
+      if (value.source !== undefined) host.source = value.source;
       // A later tool event also proves this host is live, including when CCDX
       // restarted after the host's initial connection report.
       if (["connected", "registered", "generated", "failed"].includes(value.event)) host.connected = true;
@@ -76,6 +80,7 @@ export function createImageHostState({
           threads: [...host.threads],
           event: host.event,
           updated_at: host.updated_at,
+          ...(host.source ? { source: host.source } : {}),
         }));
     },
     importState(values) {
@@ -85,13 +90,15 @@ export function createImageHostState({
         if (!/^[a-f0-9-]{36}$/.test(entry.id || "") || !Number.isSafeInteger(entry.pid) || entry.pid < 1) continue;
         if (entry.connected !== true || !alive(entry.pid)) continue;
         if (!["connected", "registered", "generated", "failed"].includes(entry.event)) continue;
+        const source = entry.source === "session" || entry.source === "ccdx_launch" ? entry.source : undefined;
         const threads = Array.isArray(entry.threads)
           ? [...new Set(entry.threads.filter(id => typeof id === "string" && /^[a-f0-9]{32}$/.test(id)))].slice(-32)
           : [];
         const updatedAt = Number.isSafeInteger(entry.updated_at) ? entry.updated_at : now();
         const existing = hosts.get(entry.id);
         if (existing) {
-          if (existing.pid !== entry.pid) continue;
+          if (existing.pid !== entry.pid || (existing.source && source && existing.source !== source)) continue;
+          if (!existing.source && source) existing.source = source;
           if ((existing.updated_at || 0) >= updatedAt) {
             existing.threads = [...new Set([...threads, ...existing.threads])].slice(-32);
             continue;
@@ -102,7 +109,15 @@ export function createImageHostState({
           existing.updated_at = updatedAt;
           continue;
         }
-        hosts.set(entry.id, { id: entry.id, pid: entry.pid, connected: true, threads, event: entry.event, updated_at: updatedAt });
+        hosts.set(entry.id, {
+          id: entry.id,
+          pid: entry.pid,
+          connected: true,
+          threads,
+          event: entry.event,
+          updated_at: updatedAt,
+          ...(source ? { source } : {}),
+        });
         if (hosts.size > 16) hosts.delete(hosts.keys().next().value);
       }
     },
@@ -113,9 +128,12 @@ export function createImageHostState({
         connected: host.connected && alive(host.pid),
       }));
       const connected = values.filter(host => host.connected);
+      const sessionConnected = connected.filter(host => host.source === "session");
       return {
         connected: connected.length > 0,
         tool_registration: connected.some(host => host.threads.length) ? "observed" : "unconfirmed",
+        dock_connected: sessionConnected.length > 0,
+        dock_tool_registration: sessionConnected.some(host => host.threads.length) ? "observed" : "unconfirmed",
         hosts: values,
       };
     },

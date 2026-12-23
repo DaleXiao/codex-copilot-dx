@@ -718,6 +718,9 @@ test("connections format interpolates args in model aria-labels and console swit
   assert.ok(selector.includes("#upstream-body-limit"));
   assert.ok(selector.includes("#upstream-body-limit-save"));
   assert.ok(selector.includes("#upstream-body-limit-default"));
+  assert.match(consoleScript, /applySettings\(data\);\s*\n\s*setControlsDisabled\(true\);/);
+  const iconsScript = readFileSync(new URL("../src/dashboard/icons.js", import.meta.url), "utf8");
+  assert.match(iconsScript, /\["codex_cli",\s*"codex"\]/);
 });
 
 test("dashboard exposes Antigravity request-limit link and wires Copilot outbound limit controls", async () => {

@@ -555,3 +555,120 @@ test("Bark scanner ignores symlinked session files and outside symlinked directo
   await delay(200);
   assert.equal(pushes.length, 0, "Symlinked files and directories outside root must never trigger notifications");
 });
+
+test("Bark scanner blocks ancestor directory symlink swap between scan batches", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-swap-"));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-swap-outside-"));
+  const env = { XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const claude = path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions");
+  const nested = path.join(claude, "nested");
+  const moved = path.join(home, "moved-nested");
+  await fs.mkdir(nested, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title: "", body: "", include_session_name: true, ref: "d".repeat(32) }));
+  const started = Date.now(), pushes = [];
+  const journal = await claudeJournal(home);
+  await journal.write(journal.human(started), journal.answer(started + 1000));
+  const sessionId = n => `local_00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  // Place 33 valid files in the same nested directory so they span two 32-file batches regardless of readdir order.
+  for (let i = 1; i <= 33; i++) {
+    const id = sessionId(i);
+    await fs.writeFile(path.join(nested, id + ".json"), JSON.stringify({
+      ...journal.metadata, sessionId: id, createdAt: started, completedTurns: 1,
+      latestUserFrameAt: started, lastTurnEdgeAt: started + 1000, title: "Internal batch 1",
+    }));
+  }
+  // Prepare matching filenames in the outside directory carrying a valid external session on batch 2.
+  for (let i = 1; i <= 33; i++) {
+    const id = sessionId(i);
+    await fs.writeFile(path.join(outside, id + ".json"), JSON.stringify({
+      ...journal.metadata, sessionId: id, createdAt: started, completedTurns: 1,
+      latestUserFrameAt: started, lastTurnEdgeAt: started + 1000, title: "EXTERNAL_SECRET_TITLE",
+    }));
+  }
+  let swapped = false;
+  let symlinkUnsupported = false;
+  const bark = createBarkNotifications({ env, home, platform: "darwin", now: () => started, scanIntervalMs: 60000,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_destination, init) {
+      pushes.push(JSON.parse(init.body));
+      if (!swapped) {
+        swapped = true;
+        await fs.rename(nested, moved);
+        try {
+          await fs.symlink(outside, nested, "dir");
+        } catch (error) {
+          if (process.platform === "win32" && (error.code === "EPERM" || error.code === "EACCES")) {
+            symlinkUnsupported = true;
+            await fs.rename(moved, nested);
+          } else {
+            throw error;
+          }
+        }
+      }
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => {
+    await bark.close();
+    await fs.rm(home, { recursive: true, force: true, maxRetries: 8 });
+    await fs.rm(outside, { recursive: true, force: true, maxRetries: 8 });
+  });
+  for (let attempt = 0; pushes.length < 32 && attempt < 60; attempt++) await delay(30);
+  await delay(200);
+  if (symlinkUnsupported) return t.skip("Symlinks require elevated privileges on Windows");
+  assert.equal(swapped, true);
+  assert.equal(pushes.length, 32, "Files in batch 2 must not escape via a parent directory replaced by an external symlink");
+  assert.doesNotMatch(JSON.stringify(pushes), /EXTERNAL_SECRET_TITLE/);
+});
+
+test("Bark releases failed delivery claims for bounded retries without infinite loops", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-retry-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const ledger = path.join(folder, "bark-delivered.json");
+  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "e".repeat(32) }));
+  let clock = Date.now();
+  let transientCalls = 0, permanentCalls = 0;
+  let phase = "transient";
+  const bark = createBarkNotifications({ env, home, now: () => clock, scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl() {
+      if (phase === "transient") {
+        transientCalls++;
+        if (transientCalls === 1) return Response.json({ code: 500 }, { status: 503 });
+        if (transientCalls === 2) throw new Error("network timeout");
+        return Response.json({ code: 200 });
+      }
+      permanentCalls++;
+      return Response.json({ code: 500 }, { status: 500 });
+    },
+  });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  clock += 100;
+  await fs.writeFile(path.join(sessions, "rollout-transient.jsonl"),
+    line({ type: "session_meta", payload: { id: "retry-session" } })
+    + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-transient", root_turn_id: "turn-transient", duration_ms: 10, last_agent_message: "ok" } }));
+  for (let attempt = 0; bark.snapshot().delivery !== "sent" && attempt < 60; attempt++) await delay(30);
+  assert.equal(transientCalls, 3);
+  assert.equal(bark.snapshot().delivery, "sent");
+  const deliveredAfterRecovery = JSON.parse(await fs.readFile(ledger, "utf8"));
+  assert.equal(deliveredAfterRecovery.length, 1);
+
+  phase = "permanent";
+  clock += 100;
+  await fs.writeFile(path.join(sessions, "rollout-permanent.jsonl"),
+    line({ type: "session_meta", payload: { id: "retry-session" } })
+    + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-permanent", root_turn_id: "turn-permanent", duration_ms: 10, last_agent_message: "ok" } }));
+  for (let attempt = 0; permanentCalls < 3 && attempt < 60; attempt++) await delay(30);
+  await delay(150);
+  assert.equal(permanentCalls, 3, "Permanent delivery failures must stop after the bounded retry cap");
+  assert.equal(bark.snapshot().delivery, "failed");
+  const deliveredAfterPermanent = JSON.parse(await fs.readFile(ledger, "utf8"));
+  assert.equal(deliveredAfterPermanent.length, 1, "Failed delivery must not leave a permanent deduplication claim in the ledger");
+});

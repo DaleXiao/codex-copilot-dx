@@ -267,8 +267,12 @@
     settingsPending = true;
     applications?.render();
     syncAccountControls();
-    const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #image-dock-enabled, #image-dock-check, #image-dock-repair, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #upstream-body-limit, #upstream-body-limit-save, #upstream-body-limit-default, #install-update')];
-    controls.forEach(input => { input.disabled = true; });
+    const queryControls = () => {
+      const controls = [...document.querySelectorAll('[role=switch][id^="setting-"], #codex-auto-launch, #nightly-update, #save-history, #clean-history, #fix-prediction, #apply-source, #save-review, #source-provider, #source-model, #source-review, #source-review-effort, #terminal-color-theme, #prediction-continue, #prediction-open, #prediction-setup, #prediction-remove, #image-models input, #image-check, #image-repair, #image-open, #image-dock-enabled, #image-dock-check, #image-dock-repair, #decoded-limit, #decoded-limit-save, #decoded-limit-default, #inflight-body-limit, #inflight-body-limit-save, #inflight-body-limit-default, #upstream-body-limit, #upstream-body-limit-save, #upstream-body-limit-default, #install-update')];
+      return controls;
+    };
+    const setControlsDisabled = disabled => { queryControls().forEach(input => { input.disabled = disabled; }); };
+    setControlsDisabled(true);
     const note = el(body.action === "application" ? "application-state" : body.key === "codex_auto_launch" ? "codex-auto-launch-note" : body.action === "codex_app" ? body.intent === "prediction" ? "prediction-open-note" : "image-action-note" : body.action === "prediction" ? body.operation === "open" ? "prediction-open-note" : "prediction-action-note" : body.action === "image" ? body.operation?.startsWith("dock-") ? "image-dock-note" : "effect-image_enabled" : body.action === "update" ? "manual-update-note" : body.action === "decoded_limit" ? "decoded-limit-note" : body.action === "inflight_body_limit" ? "inflight-body-limit-note" : body.action === "upstream_body_limit" ? "upstream-body-limit-note" : body.action === "nightly_update" ? "nightly-state" : body.key ? `effect-${body.key}` : body.action === "color_theme" ? "terminal-color-note"
       : body.action.startsWith("history_") ? "effect-history" : body.action === "prediction_fix" ? "prediction-note"
         : body.operation === "switch" ? "source-control-note" : body.operation === "auto-review" ? "review-control-note"
@@ -283,6 +287,7 @@
       if (body.action === "provider" && body.operation === "off") { sourceDirty = false;reviewDirty = false; }
       el("review-control-note").textContent = "";
       applySettings(data);
+      setControlsDisabled(true);
       if (body.action === "image" && body.operation?.startsWith("dock-")) {
         if (data.last_operation?.result?.external_value_preserved === true) { note.hidden = false;label(note, "image_dock_external_preserved"); }
         else { note.hidden = true;note.removeAttribute("data-i18n");note.textContent = ""; }
@@ -308,7 +313,7 @@
       else if (error.code === "ccdx_upstream_limit_environment" || error.code === "ccdx_inflight_limit_environment") label(note, "controlled_by_environment");
       else { note.removeAttribute("data-i18n");note.textContent = error.message; }
     } finally {
-      settingsPending = false;controls.forEach(input => { input.disabled = false; });
+      settingsPending = false;setControlsDisabled(false);
       syncAccountControls();
       if (settings) for (const [key, value] of Object.entries(settings.effective)) if (value.locked) {
         const node = el(key === "codex_auto_launch" ? "codex-auto-launch" : `setting-${key}`);if (node) node.disabled = true;

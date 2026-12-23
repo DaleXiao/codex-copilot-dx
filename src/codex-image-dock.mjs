@@ -14,12 +14,20 @@ const xml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").repl
 
 export function resolveImageDockView(dock, runtime) {
   if (!dock) return dock;
-  if (dock.saved && dock.state === "pending_reopen" && runtime?.connected === true) {
-    return {
-      ...dock,
-      state: "connected",
-      tool_registration: runtime.tool_registration === "observed" ? "observed" : "unconfirmed",
-    };
+  if (dock.saved && dock.state === "pending_reopen") {
+    const hasSessionHost = Array.isArray(runtime?.hosts)
+      ? runtime.hosts.some(host => host?.connected === true && host.source === "session")
+      : runtime?.dock_connected === true;
+    if (hasSessionHost) {
+      const observed = Array.isArray(runtime?.hosts)
+        ? runtime.hosts.some(host => host?.connected === true && host.source === "session" && Array.isArray(host.threads) && host.threads.length > 0)
+        : runtime?.dock_tool_registration === "observed";
+      return {
+        ...dock,
+        state: "connected",
+        tool_registration: observed ? "observed" : "unconfirmed",
+      };
+    }
   }
   return dock;
 }
@@ -55,10 +63,57 @@ export function createImageDockControl({
     return state;
   };
 
+  const buildDockFiles = () => {
+    const script = "#!/bin/sh\n# CCDX Dock image host\n"
+      + `current=$(/bin/launchctl getenv ${key} 2>/dev/null || :)\n`
+      + `if [ -n "$current" ] && [ "$current" != ${quote(paths.wrapper)} ]; then exit 0; fi\n`
+      + `if ${quote(paths.wrapper)} --ccdx-host-check >/dev/null 2>&1; then\n`
+      + `  /bin/launchctl setenv ${key} ${quote(paths.wrapper)}\n`
+      + `elif [ "$current" = ${quote(paths.wrapper)} ]; then\n`
+      + `  /bin/launchctl unsetenv ${key}\n`
+      + "fi\n";
+    const agent = '<?xml version="1.0" encoding="UTF-8"?>\n'
+      + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+      + `<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>${xml(paths.script)}</string></array><key>RunAtLoad</key><true/></dict></plist>\n`;
+    return { script, agent };
+  };
+
+  const fileExists = file => {
+    try { fs.lstatSync(file); return true; }
+    catch (error) { return error.code !== "ENOENT"; }
+  };
+
+  const matchesExactFile = (file, expected) => {
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size !== Buffer.byteLength(expected, "utf8")) return false;
+      return fs.readFileSync(file, "utf8") === expected;
+    } catch {
+      return false;
+    }
+  };
+
+  const inspectOrphans = () => {
+    const agentExists = fileExists(paths.agent);
+    const scriptExists = fileExists(paths.script);
+    if (!agentExists && !scriptExists) return { present: false, owned: false };
+    const expected = buildDockFiles();
+    const ownedAgent = !agentExists || matchesExactFile(paths.agent, expected.agent);
+    const ownedScript = !scriptExists || matchesExactFile(paths.script, expected.script);
+    return { present: true, owned: ownedAgent && ownedScript };
+  };
+
   const owned = state => [
     [paths.agent, state.agentHash],
     [paths.script, state.scriptHash],
-  ].every(([file, digest]) => !fs.existsSync(file) || hash(fs.readFileSync(file, "utf8")) === digest);
+  ].every(([file, digest]) => {
+    try {
+      const stat = fs.lstatSync(file);
+      return stat.isFile() && hash(fs.readFileSync(file, "utf8")) === digest;
+    } catch (error) {
+      return error.code === "ENOENT";
+    }
+  });
 
   const launchctl = async args => {
     const result = await exec("/bin/launchctl", args, { encoding: "utf8", timeout: 3000, maxBuffer: 65536 });
@@ -88,7 +143,16 @@ export function createImageDockControl({
     if (platform !== "darwin") return { supported: false, saved: false, state: "unsupported", tool_registration: "unconfirmed" };
     try {
       const state = read();
-      if (!state) return { supported: true, saved: false, state: observed || "disabled", tool_registration: "unconfirmed" };
+      if (!state) {
+        const orphans = inspectOrphans();
+        const orphanState = orphans.present ? (orphans.owned ? "needs_repair" : "conflict") : null;
+        return {
+          supported: true,
+          saved: false,
+          state: observed === "conflict" || orphanState === "conflict" ? "conflict" : orphanState || observed || "disabled",
+          tool_registration: "unconfirmed",
+        };
+      }
       const launcher = inspectWrapper();
       const conflict = !owned(state) || (launcher.exists && !launcher.owned) || observed === "conflict";
       const needsRepair = !fs.existsSync(paths.agent) || !fs.existsSync(paths.script)
@@ -109,9 +173,12 @@ export function createImageDockControl({
     if (!["status", "enable", "disable", "repair"].includes(operation)) throw new Error("Unknown Dock image operation");
     await context();
     const state = read(), value = await current();
+    const orphans = state ? null : inspectOrphans();
     if (operation === "status") {
       observed = !state
-        ? value ? "conflict" : "disabled"
+        ? (value && (!orphans.owned || value !== paths.wrapper)) || (orphans.present && !orphans.owned)
+          ? "conflict"
+          : orphans.present ? "needs_repair" : "disabled"
         : value && value !== paths.wrapper ? "conflict"
           : value === paths.wrapper ? "pending_reopen" : "needs_repair";
       if (state && owned(state) && observed === "pending_reopen") {
@@ -127,48 +194,67 @@ export function createImageDockControl({
     }
     if (state && !owned(state)) throw new Error("Dock setup files were changed externally; they were preserved");
     if (operation === "disable") {
-      if (!state) return snapshot();
+      if (!state && !orphans.present) return snapshot();
+      if (!state && !orphans.owned) throw new Error("Dock setup files were changed externally; they were preserved");
       // RunAtLoad is one-shot. Unload a job restored by an earlier login before removing its files.
       let loaded = false;
       try { await launchctl(["print", `gui/${uid()}/${label}`]); loaded = true; }
       catch (error) { if (error.code !== 113 && error.code !== 3) throw new Error("Could not check the saved login agent"); }
-      if (loaded) await launchctl(["bootout", `gui/${uid()}/${label}`]);
+      if (loaded) {
+        try { await launchctl(["bootout", `gui/${uid()}/${label}`]); }
+        catch (error) { if (error.code !== 113 && error.code !== 3) throw error; }
+      }
       if (value === paths.wrapper && await current() === paths.wrapper) {
         await launchctl(["unsetenv", key]);
         if (await current()) throw new Error("Could not restore the GUI session environment");
       }
-      for (const file of [paths.agent, paths.script, paths.state]) fs.rmSync(file, { force: true });
+      if (state) fs.rmSync(paths.state, { force: true });
+      let removeError = null;
+      for (const file of [paths.agent, paths.script]) {
+        try { fs.rmSync(file, { force: true }); }
+        catch (error) { if (!removeError) removeError = error; }
+      }
       observed = null;
+      if (removeError) throw removeError;
       return { ...snapshot(), external_value_preserved: Boolean(value && value !== paths.wrapper) };
     }
     if (operation === "repair" && !state) throw new Error("Enable Dock image setup before repairing it");
-    if ((value && value !== paths.wrapper) || (!state && value)) {
+    if ((value && value !== paths.wrapper) || (!state && value && !orphans.owned)) {
       throw new Error("A custom Codex CLI path is already set in the GUI session; it was preserved");
     }
-    if (!state && (fs.existsSync(paths.agent) || fs.existsSync(paths.script))) {
+    if (!state && orphans.present && !orphans.owned) {
       throw new Error("Dock setup file ownership conflict; existing files were preserved");
     }
-    const launch = await prepare({ ...options, platform, persistent: true });
+    let wrapperTracked = false, wrapperOriginal = null;
+    try {
+      const stat = fs.lstatSync(paths.wrapper);
+      if (stat.isFile()) { wrapperOriginal = fs.readFileSync(paths.wrapper); wrapperTracked = true; }
+    } catch (error) {
+      if (error.code === "ENOENT") wrapperTracked = true;
+    }
+    const restoreWrapper = () => {
+      if (!wrapperTracked) return;
+      if (wrapperOriginal === null) fs.rmSync(paths.wrapper, { force: true });
+      else atomicWriteFileSync(paths.wrapper, wrapperOriginal, { mode: 0o700 });
+    };
+    let launch;
+    try {
+      launch = await prepare({ ...options, platform, persistent: true });
+    } catch (error) {
+      try { restoreWrapper(); } catch {}
+      throw error;
+    }
     if (!launch || launch.env.CODEX_CLI_PATH !== paths.wrapper) {
+      try { restoreWrapper(); } catch {}
       throw new Error("The image host launcher could not be prepared");
     }
-    const script = "#!/bin/sh\n# CCDX Dock image host\n"
-      + `current=$(/bin/launchctl getenv ${key} 2>/dev/null || :)\n`
-      + `if [ -n "$current" ] && [ "$current" != ${quote(paths.wrapper)} ]; then exit 0; fi\n`
-      + `if ${quote(paths.wrapper)} --ccdx-host-check >/dev/null 2>&1; then\n`
-      + `  /bin/launchctl setenv ${key} ${quote(paths.wrapper)}\n`
-      + `elif [ "$current" = ${quote(paths.wrapper)} ]; then\n`
-      + `  /bin/launchctl unsetenv ${key}\n`
-      + "fi\n";
-    const agent = '<?xml version="1.0" encoding="UTF-8"?>\n'
-      + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-      + `<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>${xml(paths.script)}</string></array><key>RunAtLoad</key><true/></dict></plist>\n`;
+    const { script, agent } = buildDockFiles();
     const originals = new Map([paths.agent, paths.script, paths.state].map(file => [file, fs.existsSync(file) ? fs.readFileSync(file) : null]));
+    if (wrapperTracked) originals.set(paths.wrapper, wrapperOriginal);
     for (const file of [paths.script, paths.agent]) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     try {
       if (await current() !== value) throw new Error("The GUI session environment changed during setup");
       atomicWriteFileSync(paths.script, script, { mode: 0o700 });
-      atomicWriteFileSync(paths.agent, agent, { mode: 0o600 });
       atomicWriteFileSync(paths.state, JSON.stringify({
         version: 1,
         wrapper: paths.wrapper,
@@ -176,6 +262,7 @@ export function createImageDockControl({
         agentHash: hash(agent),
         scriptHash: hash(script),
       }) + "\n", { mode: 0o600 });
+      atomicWriteFileSync(paths.agent, agent, { mode: 0o600 });
       await launchctl(["setenv", key, paths.wrapper]);
       if (await current() !== paths.wrapper) throw new Error("Dock session environment did not retain the image host path");
     } catch {
@@ -183,7 +270,7 @@ export function createImageDockControl({
         if (await current() === paths.wrapper && value !== paths.wrapper) await launchctl(["unsetenv", key]);
         for (const [file, bytes] of originals) {
           if (bytes === null) fs.rmSync(file, { force: true });
-          else atomicWriteFileSync(file, bytes, { mode: file === paths.script ? 0o700 : 0o600 });
+          else atomicWriteFileSync(file, bytes, { mode: file === paths.script || file === paths.wrapper ? 0o700 : 0o600 });
         }
       } catch {
         throw new Error("Dock setup failed and rollback needs repair; inspect Dock image status");

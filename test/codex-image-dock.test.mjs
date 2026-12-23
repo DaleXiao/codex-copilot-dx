@@ -15,7 +15,7 @@ import { clientStateFingerprint } from "../src/service-worker.mjs";
 import { switchServiceVersion } from "../src/service-supervisor.mjs";
 import { writeServicePreference } from "../src/user-settings.mjs";
 
-function dockFixture(t, { appName = "O'App.app", manager = "Aqua", managerUid = "501", launchdValue = "", loaded = false, failSetenv = false, failHostCheck = false } = {}) {
+function dockFixture(t, { appName = "O'App.app", manager = "Aqua", managerUid = "501", launchdValue = "", loaded = false, failSetenv = false, failHostCheck = false, failBootoutCode = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-image-dock-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const env = { XDG_CONFIG_HOME: path.join(root, "cfg"), XDG_DATA_HOME: path.join(root, "data") };
@@ -53,6 +53,7 @@ function dockFixture(t, { appName = "O'App.app", manager = "Aqua", managerUid = 
       }
       if (args[0] === "bootout" && args[1] === `gui/${managerUid}/com.ccdx.image-host`) {
         jobLoaded = false;
+        if (failBootoutCode !== null) throw Object.assign(new Error("Could not find service"), { code: failBootoutCode });
         return { stdout: "" };
       }
       throw new Error(`Unexpected launchctl args: ${args.join(" ")}`);
@@ -170,13 +171,25 @@ test("Dock setup preserves custom CODEX_CLI_PATH, external file edits, and rolls
   assert.equal(customEnv.getSessionValue(), "/usr/local/bin/custom-codex");
   assert.equal(fs.existsSync(customEnv.paths.agent), false);
 
-  // 2. Rollback when launchctl setenv fails leaves no partial files
+  // 2. Rollback when launchctl setenv fails leaves no partial files, including newly created wrapper
   const rollback = dockFixture(t, { failSetenv: true });
   await assert.rejects(() => rollback.dock.action("enable"), /previous settings were restored/i);
+  assert.equal(fs.existsSync(rollback.paths.wrapper), false);
   assert.equal(fs.existsSync(rollback.paths.agent), false);
   assert.equal(fs.existsSync(rollback.paths.script), false);
   assert.equal(fs.existsSync(rollback.paths.state), false);
   assert.equal(rollback.getSessionValue(), "");
+
+  // 2b. Rollback restores a pre-existing owned wrapper byte-for-byte on setenv failure
+  const rollbackRestore = dockFixture(t, { failSetenv: true });
+  fs.mkdirSync(path.dirname(rollbackRestore.paths.wrapper), { recursive: true });
+  const priorWrapper = "#!/bin/sh\n# CCDX native image host\n# prior\n";
+  fs.writeFileSync(rollbackRestore.paths.wrapper, priorWrapper, { mode: 0o700 });
+  await assert.rejects(() => rollbackRestore.dock.action("enable"), /previous settings were restored/i);
+  assert.equal(fs.readFileSync(rollbackRestore.paths.wrapper, "utf8"), priorWrapper);
+  assert.equal(fs.existsSync(rollbackRestore.paths.agent), false);
+  assert.equal(fs.existsSync(rollbackRestore.paths.script), false);
+  assert.equal(fs.existsSync(rollbackRestore.paths.state), false);
 
   // 3. Externally modified plist or script is detected as conflict and never overwritten/deleted
   const modified = dockFixture(t);
@@ -414,21 +427,54 @@ test("warm-worker handoff defers mutating Dock repair until commit so missing ow
   assert.notEqual(clientStateFingerprint(profile), baselineFp);
 });
 
-test("resolveImageDockView upgrades pending_reopen when live host is connected, preserves errors, and cli-image surfaces dock details", async t => {
+test("resolveImageDockView requires session-sourced hosts, preserves errors, and cli-image handles dock details and offline status", async t => {
   const f = dockFixture(t);
   await f.dock.action("enable");
   const pending = f.dock.snapshot();
-  assert.equal(resolveImageDockView(pending, { connected: false, tool_registration: "unconfirmed" }).state, "pending_reopen");
+  assert.equal(resolveImageDockView(pending, { connected: false, tool_registration: "unconfirmed", hosts: [] }).state, "pending_reopen");
+  // CCDX-launched or unsourced connected hosts must NOT falsely mark Dock as connected.
+  assert.equal(
+    resolveImageDockView(pending, {
+      connected: true,
+      tool_registration: "observed",
+      hosts: [{ id: "11111111-1111-1111-1111-111111111111", pid: process.pid, connected: true, source: "ccdx_launch", threads: ["a".repeat(32)] }],
+    }).state,
+    "pending_reopen",
+  );
+  assert.equal(
+    resolveImageDockView(pending, {
+      connected: true,
+      tool_registration: "observed",
+      hosts: [{ id: "11111111-1111-1111-1111-111111111111", pid: process.pid, connected: true, threads: ["a".repeat(32)] }],
+    }).state,
+    "pending_reopen",
+  );
   assert.deepEqual(
-    resolveImageDockView(pending, { connected: true, tool_registration: "unconfirmed" }),
+    resolveImageDockView(pending, {
+      connected: true,
+      tool_registration: "unconfirmed",
+      dock_connected: true,
+      dock_tool_registration: "unconfirmed",
+      hosts: [{ id: "11111111-1111-1111-1111-111111111111", pid: process.pid, connected: true, source: "session", threads: [] }],
+    }),
     { ...pending, state: "connected", tool_registration: "unconfirmed" },
   );
   assert.deepEqual(
-    resolveImageDockView(pending, { connected: true, tool_registration: "observed" }),
+    resolveImageDockView(pending, {
+      connected: true,
+      tool_registration: "observed",
+      dock_connected: true,
+      dock_tool_registration: "observed",
+      hosts: [{ id: "11111111-1111-1111-1111-111111111111", pid: process.pid, connected: true, source: "session", threads: ["a".repeat(32)] }],
+    }),
     { ...pending, state: "connected", tool_registration: "observed" },
   );
   for (const state of ["needs_repair", "conflict", "unreadable", "unconfirmed", "disabled", "unsupported"]) {
-    const view = resolveImageDockView({ supported: true, saved: state !== "disabled", state, tool_registration: "unconfirmed" }, { connected: true, tool_registration: "observed" });
+    const view = resolveImageDockView(
+      { supported: true, saved: state !== "disabled", state, tool_registration: "unconfirmed" },
+      { connected: true, tool_registration: "observed", dock_connected: true, dock_tool_registration: "observed",
+        hosts: [{ id: "11111111-1111-1111-1111-111111111111", pid: process.pid, connected: true, source: "session", threads: ["a".repeat(32)] }] },
+    );
     assert.equal(view.state, state, `must not mask ${state}`);
   }
 
@@ -440,10 +486,13 @@ test("resolveImageDockView upgrades pending_reopen when live host is connected, 
     imageDock: f.dock,
     readPrediction: () => ({ enabled: false }),
   });
-  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "connected" } });
+  await control.action({ action: "image", operation: "report", evidence: { id: "22222222-2222-2222-2222-222222222222", pid: process.pid, event: "connected", source: "ccdx_launch" } });
+  assert.equal(control.snapshot().features.image.runtime.connected, true);
+  assert.equal(control.snapshot().features.image.dock.state, "pending_reopen");
+  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "connected", source: "session" } });
   assert.equal(control.snapshot().features.image.dock.state, "connected");
   assert.equal(control.snapshot().features.image.dock.tool_registration, "unconfirmed");
-  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "registered", thread: "a".repeat(32) } });
+  await control.action({ action: "image", operation: "report", evidence: { id: "11111111-1111-1111-1111-111111111111", pid: process.pid, event: "registered", thread: "a".repeat(32), source: "session" } });
   assert.equal(control.snapshot().features.image.dock.state, "connected");
   assert.equal(control.snapshot().features.image.dock.tool_registration, "observed");
 
@@ -461,18 +510,49 @@ test("resolveImageDockView upgrades pending_reopen when live host is connected, 
   assert.equal(checkResult.dock.state, "connected");
   assert.equal(checkResult.dock.tool_registration, "observed");
 
-  // CLI prints observed registration and paused-image warning when image_enabled is false.
+  // CLI passes detailedErrors: true and prints observed registration and paused-image warning when image_enabled is false.
   let statusText = "";
+  let sawDetailedErrors = false;
   await runImageCommand({
     action: "dock-status",
     home: f.root,
     env: f.env,
     output: { write(chunk) { statusText += chunk; } },
-    request: async ({ body }) => control.action(body),
+    request: async ({ body, detailedErrors }) => {
+      sawDetailedErrors = detailedErrors === true;
+      return control.action(body);
+    },
   });
+  assert.equal(sawDetailedErrors, true);
   assert.match(statusText, /"state": "connected"/);
   assert.match(statusText, /Dock automatic host: connected; chat tool registration observed in a connected host\./);
   assert.match(statusText, /Image requests are currently paused/);
+
+  // CLI dock-status falls back to local inspection when CCDX is stopped (no HTTP statusCode),
+  // while still rethrowing HTTP 4xx/5xx errors from a running service.
+  let offlineText = "";
+  await runImageCommand({
+    action: "dock-status",
+    home: f.root,
+    env: f.env,
+    output: { write(chunk) { offlineText += chunk; } },
+    request: async () => { throw new Error("Start or restart CCDX to use this tool."); },
+    dockControl: () => f.dock,
+  });
+  assert.match(offlineText, /"state": "pending_reopen"/);
+  assert.match(offlineText, /Dock automatic host: pending_reopen/);
+
+  await assert.rejects(
+    runImageCommand({
+      action: "dock-status",
+      home: f.root,
+      env: f.env,
+      output: { write() {} },
+      request: async () => { throw Object.assign(new Error("Custom CODEX_CLI_PATH preserved"), { statusCode: 409 }); },
+      dockControl: () => { throw new Error("must not fall back on HTTP error"); },
+    }),
+    /Custom CODEX_CLI_PATH preserved/,
+  );
 
   // CLI prints last_operation.result JSON for dock-disable including external_value_preserved: true.
   writeServicePreference("image_enabled", true, { home: f.root, env: f.env });
@@ -487,4 +567,77 @@ test("resolveImageDockView upgrades pending_reopen when live host is connected, 
   });
   assert.match(disableText, /"external_value_preserved": true/);
   assert.doesNotMatch(disableText, /Image requests are currently paused/);
+});
+
+test("Dock handles owned orphans, external orphan conflicts, bootout races, and state-first partial disable", async t => {
+  // 1. Owned orphans without dock.json report needs_repair (saved: false), never auto-enable on startup,
+  // and can be cleaned up via disable or adopted via enable.
+  const orphan = dockFixture(t);
+  await orphan.dock.action("enable");
+  fs.rmSync(orphan.paths.state);
+  assert.deepEqual(orphan.dock.snapshot(), { supported: true, saved: false, state: "needs_repair", tool_registration: "unconfirmed" });
+  assert.equal((await orphan.dock.action("status")).state, "needs_repair");
+  const integration = createClientIntegration({ port: 2026, host: "127.0.0.1", home: orphan.root, env: orphan.env, platform: "darwin", imageDock: orphan.dock });
+  assert.equal(await integration.refreshDock(), null);
+
+  const doctorOrphan = await collectDoctorChecks({
+    home: orphan.root,
+    env: orphan.env,
+    platform: "darwin",
+    checkAdapter: false,
+    inspectUpdateEnvironmentFn: () => ({ state: "checked" }),
+    inspectImageHostLauncherFn: () => ({ exists: true, owned: true, valid: true, status: "ready" }),
+    inspectImageDockFn: () => orphan.dock.snapshot(),
+  });
+  assert.equal(doctorOrphan.find(c => c.id === "image-host-dock")?.kind, "warn");
+  assert.equal(doctorOrphan.find(c => c.id === "image-host-dock")?.fix, "ccdx app codex image dock disable");
+
+  const cleaned = await orphan.dock.action("disable");
+  assert.equal(cleaned.saved, false);
+  assert.equal(cleaned.state, "disabled");
+  assert.equal(fs.existsSync(orphan.paths.agent), false);
+  assert.equal(fs.existsSync(orphan.paths.script), false);
+  assert.equal(orphan.getSessionValue(), "");
+
+  // Owned orphan adoption via enable succeeds cleanly.
+  await orphan.dock.action("enable");
+  fs.rmSync(orphan.paths.state);
+  const adopted = await orphan.dock.action("enable");
+  assert.equal(adopted.saved, true);
+  assert.equal(adopted.state, "pending_reopen");
+  assert.equal(fs.existsSync(orphan.paths.state), true);
+
+  // 2. External/modified orphan plist without dock.json reports conflict and is never modified or deleted.
+  const external = dockFixture(t);
+  fs.mkdirSync(path.dirname(external.paths.agent), { recursive: true });
+  fs.writeFileSync(external.paths.agent, "<plist>user-owned</plist>\n", { mode: 0o600 });
+  assert.equal(external.dock.snapshot().state, "conflict");
+  assert.equal((await external.dock.action("status")).state, "conflict");
+  await assert.rejects(() => external.dock.action("disable"), /changed externally/i);
+  await assert.rejects(() => external.dock.action("enable"), /ownership conflict/i);
+  assert.equal(fs.readFileSync(external.paths.agent, "utf8"), "<plist>user-owned</plist>\n");
+
+  // 3. bootout racing with one-shot LaunchAgent exit (code 113 / 3) does not fail disable.
+  for (const code of [113, 3]) {
+    const raced = dockFixture(t, { failBootoutCode: code });
+    await raced.dock.action("enable");
+    raced.setLoaded(true);
+    const result = await raced.dock.action("disable");
+    assert.equal(result.saved, false);
+    assert.equal(result.state, "disabled");
+  }
+
+  // 4. Partial disable deletes dock.json first so a file-removal error leaves saved: false (never re-enabled on startup).
+  const partial = dockFixture(t);
+  await partial.dock.action("enable");
+  const originalRm = fs.rmSync;
+  t.mock.method(fs, "rmSync", (target, opts) => {
+    if (target === partial.paths.agent) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return originalRm.call(fs, target, opts);
+  });
+  await assert.rejects(() => partial.dock.action("disable"), /EACCES/);
+  assert.equal(fs.existsSync(partial.paths.state), false, "dock.json must be removed before agent/script deletion");
+  assert.equal(fs.existsSync(partial.paths.script), false, "remaining owned files should still be cleaned up");
+  assert.equal(fs.existsSync(partial.paths.agent), true);
+  assert.deepEqual(partial.dock.snapshot(), { supported: true, saved: false, state: "needs_repair", tool_registration: "unconfirmed" });
 });

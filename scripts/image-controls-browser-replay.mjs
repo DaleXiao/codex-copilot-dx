@@ -99,8 +99,10 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       await page.locator("#action-confirm-apply").click();
       assert.equal((await reply).status(),200);
       await page.waitForFunction(()=>!document.getElementById("image-dock-enabled").hasAttribute("aria-busy") && document.getElementById("image-dock-enabled").checked && !document.getElementById("image-dock-repair").disabled);
+      // A CCDX-launched host alone does not mark Dock as connected.
+      await controls.action({ action:"image", operation:"report", evidence:{ id:"22222222-2222-2222-2222-222222222222", pid:process.pid, event:"connected", source:"ccdx_launch" } });
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-check").click();assert.equal((await reply).status(),200);
-      await page.waitForFunction(()=>!document.getElementById("image-dock-check").hasAttribute("aria-busy") && !document.getElementById("image-dock-repair").disabled);
+      await page.waitForFunction(()=>!document.getElementById("image-dock-check").hasAttribute("aria-busy") && !document.getElementById("image-dock-repair").disabled && !/connected|已连接/i.test(document.getElementById("image-dock-status").textContent));
       // Dock error renders in #image-dock-note and persists across settings refresh without overwriting #image-dock-status.
       await page.route("**/_ccdx/ui/settings", route => route.request().method() === "POST" && JSON.parse(route.request().postData()).operation === "dock-status"
         ? route.fulfill({ status:409, contentType:"application/json", body:JSON.stringify({error:"Custom CODEX_CLI_PATH preserved"}) }) : route.continue());
@@ -109,10 +111,32 @@ for (const engine of (args.get("--engines") || "chromium,webkit").split(",")) {
       await page.unroute("**/_ccdx/ui/settings");
       await page.locator("#refresh").click();
       await page.waitForFunction(()=>!document.getElementById("image-dock-note").hidden && document.getElementById("image-dock-note").textContent.includes("Custom CODEX_CLI_PATH preserved"));
-      // Connected host updates #image-dock-status to connected, and repair clears #image-dock-note.
-      await controls.action({ action:"image", operation:"report", evidence:{ id:"11111111-1111-1111-1111-111111111111", pid:process.pid, event:"connected" } });
-      reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-repair").click();assert.equal((await reply).status(),200);
-      await page.waitForFunction(()=>!document.getElementById("image-dock-repair").hasAttribute("aria-busy") && document.getElementById("image-dock-note").hidden && /connected|已连接/i.test(document.getElementById("image-dock-status").textContent));
+      // A session-sourced host updates #image-dock-status to connected, repair clears #image-dock-note,
+      // and controls stay disabled until post-save status refresh completes.
+      await controls.action({ action:"image", operation:"report", evidence:{ id:"11111111-1111-1111-1111-111111111111", pid:process.pid, event:"connected", source:"session" } });
+      let releaseStatus, markStatusIntercepted;
+      const statusPaused = new Promise(resolve => { releaseStatus = resolve; });
+      const statusInterceptedPromise = new Promise(resolve => { markStatusIntercepted = resolve; });
+      let statusIntercepted = false;
+      await page.route("**/_ccdx/status*", async route => {
+        if (!statusIntercepted) {
+          statusIntercepted = true;
+          markStatusIntercepted();
+          await statusPaused;
+        }
+        await route.continue();
+      });
+      try {
+        reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-repair").click();assert.equal((await reply).status(),200);
+        await statusInterceptedPromise;
+        await page.waitForFunction(()=>document.getElementById("image-dock-note").hidden && /connected|已连接/i.test(document.getElementById("image-dock-status").textContent));
+        assert.equal(await page.locator("#image-dock-enabled").isDisabled(),true);
+        assert.equal(await page.locator("#image-dock-repair").isDisabled(),true);
+      } finally {
+        releaseStatus?.();
+      }
+      await page.waitForFunction(()=>!document.getElementById("image-dock-repair").hasAttribute("aria-busy") && !document.getElementById("image-dock-enabled").disabled);
+      await page.unroute("**/_ccdx/status*");
       // Disabling when an external CODEX_CLI_PATH was preserved surfaces a localized notice in #image-dock-note.
       preserveExternalOnDisable = true;
       reply=post(r=>r.url().includes("/_ccdx/ui/settings"));await page.locator("#image-dock-enabled").click();assert.equal((await reply).status(),200);

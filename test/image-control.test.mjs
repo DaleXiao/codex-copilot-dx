@@ -14,7 +14,7 @@ test("runtime image evidence distinguishes registration, process exit and invali
   state.report({ ...host, event: "connected" });assert.equal(state.snapshot().connected, true);
   state.report({ ...host, event: "registered", thread: "a".repeat(32) });assert.equal(state.snapshot().tool_registration, "observed");
   state.snapshot().hosts[0].threads.length = 0;assert.equal(state.snapshot().hosts[0].threads.length, 1);
-  for (const bad of [{ ...host, event: "made_up" }, { ...host, event: "connected", prompt: "private" }, { ...host, event: "registered", thread: "raw-chat-id" }]) assert.throws(() => state.report(bad));
+  for (const bad of [{ ...host, event: "made_up" }, { ...host, event: "connected", prompt: "private" }, { ...host, event: "registered", thread: "raw-chat-id" }, { ...host, event: "connected", source: "unknown" }]) assert.throws(() => state.report(bad));
   live = false;assert.equal(state.snapshot().tool_registration, "unconfirmed");
   const resumed = createImageHostState({ alive: () => true });
   resumed.report({ ...host, event: "registered", thread: "b".repeat(32) });
@@ -25,13 +25,16 @@ test("runtime image host state exports and imports live hosts across warm handof
   const livePids = new Set([101, 102]);
   let tick = 100;
   const source = createImageHostState({ alive: pid => livePids.has(pid), now: () => ++tick });
-  const hostA = { id: "11111111-1111-1111-1111-111111111111", pid: 101 };
-  const hostB = { id: "22222222-2222-2222-2222-222222222222", pid: 102 };
+  const hostA = { id: "11111111-1111-1111-1111-111111111111", pid: 101, source: "session" };
+  const hostB = { id: "22222222-2222-2222-2222-222222222222", pid: 102, source: "ccdx_launch" };
   source.report({ ...hostA, event: "connected" });
   source.report({ ...hostA, event: "registered", thread: "a".repeat(32) });
   source.report({ ...hostB, event: "connected" });
+  assert.throws(() => source.report({ ...hostA, source: "ccdx_launch", event: "connected" }), /identity changed/i);
   const exported = source.exportState();
   assert.equal(exported.length, 2);
+  assert.equal(exported[0].source, "session");
+  assert.equal(exported[1].source, "ccdx_launch");
 
   // Dead PIDs and malformed entries are ignored on import; fresher local entries are not clobbered.
   livePids.delete(102);
@@ -45,8 +48,11 @@ test("runtime image host state exports and imports live hosts across warm handof
   const snap = target.snapshot();
   assert.equal(snap.connected, true);
   assert.equal(snap.tool_registration, "observed");
+  assert.equal(snap.dock_connected, true);
+  assert.equal(snap.dock_tool_registration, "observed");
   assert.equal(snap.hosts.length, 1);
   assert.equal(snap.hosts[0].id, hostA.id);
+  assert.equal(snap.hosts[0].source, "session");
   assert.deepEqual(snap.hosts[0].threads, ["a".repeat(32)]);
 
   // A fresher local report with a new thread is not overwritten by an older imported snapshot.

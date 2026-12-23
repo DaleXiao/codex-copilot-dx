@@ -1123,3 +1123,73 @@ test("Claude gateway preserves stalled error-body timeout marker from M365 and r
   assert.equal(probeBody.error.type, "overloaded_error");
   assert.equal(probeBody.error.code, "ccdx_upstream_error_body_timeout");
 });
+
+test("Claude gateway releases request admission before Copilot 429 pre-read and preserves empty 503 diagnostic code across both bridges", async t => {
+  const { createGithubProvider } = await import("../src/providers/github.mjs");
+  const { admittedSource } = await import("../src/source-admission.mjs");
+  const { SOURCE_HTTP_CLIENT } = await import("../src/source-response.mjs");
+  const { sourceTransport } = await import("../src/source-transport.mjs");
+
+  for (const [label, modelId, endpoints] of [
+    ["chat", "claude-opus-5.5", ["/chat/completions"]],
+    ["responses", "mai-code-2.1", ["/responses"]],
+  ]) {
+    let clock = 1_000_000;
+    const scheduler = createSourceAdmission({ initialLimit: 1, now: () => clock });
+    t.after(() => scheduler.close());
+    let mode = "stalled-429";
+    let gatewayRef = null;
+    let activeBytesAtFirstPull = -1;
+    let cancelled = false;
+
+    const sendUpstream = async () => {
+      if (mode === "stalled-429") {
+        return new Response(new ReadableStream({
+          pull() {
+            if (activeBytesAtFirstPull === -1) activeBytesAtFirstPull = gatewayRef.server.snapshot().admission.activeBytes;
+            return new Promise(() => {});
+          },
+          cancel() { cancelled = true; },
+        }, { highWaterMark: 0 }), { status: 429, headers: { "Retry-After": "13" } });
+      }
+      return new Response("", { status: 503, headers: { "Retry-After": "7" } });
+    };
+
+    const rawClient = {
+      [SOURCE_HTTP_CLIENT]: true,
+      getCachedModelEndpoints: () => endpoints,
+      chatCompletions(body, options = {}) {
+        return sourceTransport(options, { send: sendUpstream, args: [], model: body.model, stream: body.stream === true, observe: false });
+      },
+      responses(body, options = {}) {
+        return sourceTransport(options, { send: sendUpstream, args: [], model: body.model, stream: body.stream === true, observe: false });
+      },
+    };
+    const registry = { models: [{ id: modelId, supported_endpoints: endpoints }] };
+    const github = admittedSource(createGithubProvider({ client: rawClient, registry, profileId: `acct-${label}` }), scheduler);
+    gatewayRef = await gateway(t, () => {}, {
+      provider: { id: "github", models: () => [{ id: modelId }], client: github.client },
+      upstreamErrorBodyTimeoutMs: 30,
+    });
+
+    const stalledRes = await gatewayRef.request({ model: modelId, messages: [{ role: "user", content: "hello" }], max_tokens: 16, stream: false });
+    assert.equal(stalledRes.status, 429, label);
+    assert.equal(stalledRes.headers.get("retry-after"), "13", label);
+    assert.equal(activeBytesAtFirstPull, 0, `${label}: admission bytes must be released before 429 pre-read pulls the body`);
+    assert.equal(cancelled, true, label);
+    const stalledBody = await stalledRes.json();
+    assert.equal(stalledBody.error.type, "rate_limit_error", label);
+    assert.equal(stalledBody.error.code, "ccdx_upstream_error_body_timeout", label);
+    assert.equal(scheduler.snapshot()[0].active, 0, label);
+
+    clock += 20_000;
+    mode = "empty-503";
+    const emptyRes = await gatewayRef.request({ model: modelId, messages: [{ role: "user", content: "hello" }], max_tokens: 16, stream: false });
+    assert.equal(emptyRes.status, 503, label);
+    assert.equal(emptyRes.headers.get("retry-after"), "7", label);
+    const emptyBody = await emptyRes.json();
+    assert.equal(emptyBody.error.type, "overloaded_error", label);
+    assert.equal(emptyBody.error.code, "ccdx_upstream_empty_error_body", label);
+    assert.equal(scheduler.snapshot()[0].active, 0, label);
+  }
+});

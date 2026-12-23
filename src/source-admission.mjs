@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDisturbed } from "node:stream";
 import { currentRequestContext } from "./request-context.mjs";
 import { readSafeUpstreamReason } from "./safe-upstream-error.mjs";
-import { trackSourceResponse, sourceResponseFailed, sourceResponseStreamLimit, SOURCE_HTTP_CONTEXT, SOURCE_HTTP_CLIENT } from "./source-response.mjs";
+import { trackSourceResponse, sourceResponseFailed, sourceResponseStreamLimit, notifyUpstreamErrorHeaders, SOURCE_HTTP_CONTEXT, SOURCE_HTTP_CLIENT } from "./source-response.mjs";
 import { parseRetryAfterMs } from "./upstream-headers.mjs";
 
 const MAX_LIMIT = 128;
@@ -32,10 +32,68 @@ export const ADMISSION_STREAM_LIMIT_CODES = new Set([
   "model_quota_exceeded",
   "enforced_spend_limit_reached",
 ]);
+const QUOTA_CODE_RE = /insufficient_quota|credit_balance_exhausted|quota_exceeded|quota_exhausted|enforced_spend_limit_reached|model_.*quota|spend_limit|credit_balance|quota/i;
+const ACCOUNT_QUOTA_CODE_RE = /insufficient_quota|credit_balance_exhausted|enforced_spend_limit_reached/i;
+const CONCURRENCY_CODE_RE = /concurr|too_many_concurrent|parallel_requests/i;
+const RATE_CODE_RE = /rate_limit|ramp_limit/i;
+const SOURCE_SCOPES = new Set(["source", "account", "organization", "project"]);
+const QUOTA_MESSAGE_RE = /\b(?:individual quota reached|exhausted your capacity on this model)\b/i;
+const CONCURRENCY_MESSAGE_RE = /\b(?:concurrent requests|concurrency limit|too many parallel)\b/i;
+
+function limitCodeRank(code) {
+  const raw = typeof code === "string" ? code.trim() : "";
+  if (!raw) return 0;
+  if (QUOTA_CODE_RE.test(raw)) return 3;
+  if (CONCURRENCY_CODE_RE.test(raw)) return 2;
+  if (RATE_CODE_RE.test(raw)) return 1;
+  return 0;
+}
+
+function errorLayersOf(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return [];
+  const out = [];
+  const push = value => {
+    if (value && typeof value === "object" && !Array.isArray(value) && !out.includes(value)) out.push(value);
+  };
+  push(body.response?.error);
+  push(body.error);
+  push(body.response);
+  push(body);
+  return out;
+}
+
+function bestSourceLimitSignal(body) {
+  const layers = errorLayersOf(body);
+  const layerRanks = new Map();
+  let best = null;
+  const consider = (rawCode, layer, scope) => {
+    const code = typeof rawCode === "string" ? rawCode.trim() : "";
+    if (!code) return;
+    const rank = limitCodeRank(code);
+    if (rank <= 0) return;
+    layerRanks.set(layer, Math.max(layerRanks.get(layer) || 0, rank));
+    const exact = ADMISSION_STREAM_LIMIT_CODES.has(code) || ADMISSION_STREAM_LIMIT_CODES.has(code.toLowerCase());
+    if (!best || rank > best.rank || (rank === best.rank && exact && !best.exact)) {
+      best = { code, rank, exact, owner: layer, scope: typeof scope === "string" ? scope : undefined };
+    }
+  };
+  for (const layer of layers) {
+    const detailsScope = typeof layer.details?.scope === "string" ? layer.details.scope : undefined;
+    consider(layer.details?.error_code, layer, detailsScope);
+    consider(layer.upstream_code, layer, detailsScope);
+    consider(layer.code, layer, detailsScope);
+    consider(layer.error_type, layer, detailsScope);
+    consider(layer.type, layer, detailsScope);
+    if (typeof layer.error === "string") consider(layer.error, layer, detailsScope);
+  }
+  return { layers, layerRanks, best };
+}
+
 export function observeSourceStreamFailure(response, error) {
   sourceResponseFailed(response);
-  const code = error?.details?.error_code || error?.upstream_code || error?.code || error?.type;
-  if (ADMISSION_STREAM_LIMIT_CODES.has(code)) {
+  const { best } = bestSourceLimitSignal({ error });
+  const code = best?.code || error?.details?.error_code || error?.upstream_code || error?.code || error?.type;
+  if (ADMISSION_STREAM_LIMIT_CODES.has(code) || (best && best.rank > 0)) {
     if (response?.[SOURCE_STREAM_LIMIT]) response[SOURCE_STREAM_LIMIT](error);
     else sourceResponseStreamLimit(response, error);
   }
@@ -53,28 +111,39 @@ export function admittedSource(source, scheduler) {
 export function sourceLimitFeedback(status, headers, body, now = Date.now()) {
   if (status !== 429) return null;
   let delay = parseRetryAfterMs(headers, now) ?? 0;
-  const error = body?.error;
-  const code = String(error?.details?.error_code || error?.upstream_code || error?.code || error?.type || "");
-  const message = typeof error?.message === "string" ? error.message.slice(0, MAX_ERROR_BYTES) : "";
-  const modelScoped = error?.details?.scope === "model" || error?.param === "model" || /^model_.*quota/.test(code);
-  if (/insufficient_quota|credit_balance_exhausted|quota_exceeded|quota_exhausted|enforced_spend_limit_reached/.test(code)
-    || /\b(?:individual quota reached|exhausted your capacity on this model)\b/i.test(message)) {
-    const reset = /\b(?:quota will reset after|resets in)\s+((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(message)?.[1];
-    if (reset) {
+  const { layers, layerRanks, best } = bestSourceLimitSignal(body);
+  const code = best?.code || "";
+  const eligibleLayers = best
+    ? [best.owner, ...layers.filter(layer => layer !== best.owner && ((layerRanks.get(layer) || 0) === 0 || layerRanks.get(layer) === best.rank))]
+    : layers;
+  const messageOf = layer => (typeof layer?.message === "string" && layer.message.trim() ? layer.message.slice(0, MAX_ERROR_BYTES) : "");
+  const eligibleMessages = eligibleLayers.map(messageOf).filter(Boolean);
+  const allMessages = layers.map(messageOf).filter(Boolean);
+  const scope = eligibleLayers.map(layer => (typeof layer?.details?.scope === "string" ? layer.details.scope : "")).find(Boolean) || "";
+  const param = eligibleLayers.map(layer => (typeof layer?.param === "string" ? layer.param : "")).find(Boolean) || "";
+  const modelScoped = scope === "model" || param === "model" || /^model_.*quota/i.test(code);
+  const quotaMessageMatch = allMessages.some(text => QUOTA_MESSAGE_RE.test(text));
+  if (best?.rank === 3 || quotaMessageMatch) {
+    for (const text of [...eligibleMessages, ...allMessages]) {
+      const reset = /\b(?:quota will reset after|resets in)\s+((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(text)?.[1];
+      if (!reset) continue;
       const duration = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(reset);
-      if (duration) delay = Math.max(delay, (Number(duration[1] || 0) * 3600 + Number(duration[2] || 0) * 60 + Number(duration[3] || 0)) * 1000);
+      if (duration) {
+        delay = Math.max(delay, (Number(duration[1] || 0) * 3600 + Number(duration[2] || 0) * 60 + Number(duration[3] || 0)) * 1000);
+        break;
+      }
     }
-    const accountQuota = /insufficient_quota|credit_balance_exhausted|enforced_spend_limit_reached/.test(code)
-      || ["source", "account", "organization", "project"].includes(error?.details?.scope);
-    return { kind: "quota", scope: modelScoped || /on this model/i.test(message) || !accountQuota ? "model" : "source", delay: delay || 300000 };
+    const scopeMessages = best?.rank === 3 ? eligibleMessages : allMessages;
+    const accountQuota = ACCOUNT_QUOTA_CODE_RE.test(code) || SOURCE_SCOPES.has(scope);
+    return { kind: "quota", scope: modelScoped || scopeMessages.some(text => /on this model/i.test(text)) || !accountQuota ? "model" : "source", delay: delay || 300000 };
   }
-  if (/concurr|parallel_requests/.test(code) || /\b(?:concurrent requests|concurrency limit|too many parallel)\b/i.test(message)) {
-    const limit = error?.limit;
+  if (best?.rank === 2 || allMessages.some(text => CONCURRENCY_MESSAGE_RE.test(text))) {
+    const limit = eligibleLayers.map(layer => layer?.limit).find(value => Number.isSafeInteger(value) && value >= 1 && value <= MAX_LIMIT);
     return { kind: "concurrency", scope: modelScoped ? "model" : "source", delay: delay || 1000,
-      ...(Number.isSafeInteger(limit) && limit >= 1 && limit <= MAX_LIMIT ? { limit } : {}) };
+      ...(limit !== undefined ? { limit } : {}) };
   }
-  const knownRate = /rate_limit|ramp_limit/.test(code);
-  const sourceScoped = ["source", "account", "organization", "project"].includes(error?.details?.scope);
+  const knownRate = best?.rank === 1;
+  const sourceScoped = SOURCE_SCOPES.has(scope);
   return { kind: knownRate ? "rate" : "unknown", scope: sourceScoped ? "source" : "model", delay: delay || 1000 };
 }
 
@@ -249,6 +318,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
     const observedLimit = response[SOURCE_LIMIT_EVIDENCE];let bodyObserved = Boolean(observedLimit);
     if (observedLimit) { lease.limit(observedLimit);lease.release(false); }
     if (!response.body) { lease.release(response.ok);return response; }
+    if (response.status === 429) notifyUpstreamErrorHeaders(response, options.onUpstreamErrorHeaders);
     if (response.status === 429 && !observedLimit) {
       try { await readSafeUpstreamReason(response.clone(), { signal: options.signal, maxBytes: MAX_ERROR_BYTES,
         onSourceLimit: value => { bodyObserved = true;lease.observe(response.status, response.headers, value);lease.release(false); } }); }
@@ -258,6 +328,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
       trackSourceResponse(response, lease, { signal: options.signal, bodyObserved, waitTimeoutMs, captureLimit: response.status === 429 && !bodyObserved ? MAX_ERROR_BYTES : 0 });
       return response;
     }
+    if (response.status >= 500) notifyUpstreamErrorHeaders(response, options.onUpstreamErrorHeaders);
     let state;
     const reader = response.body.getReader();let ended = false, cancelled = false, errorBytes = 0, fragments = [];
     const finish = success => {
@@ -335,6 +406,7 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
           if (options.countTokens) return client[method](...args);
           if (client[SOURCE_HTTP_CLIENT]) { args[index + 1] = { ...options, [SOURCE_HTTP_CONTEXT]: sourceContext };return client[method](...args); }
           return run(descriptor(), perform, { args, signal: options.signal, model: body?.model, sourceBodyManaged: options.sourceBodyManaged === true,
+            onUpstreamErrorHeaders: options.onUpstreamErrorHeaders,
             client: currentRequestContext()?.application || "other", bytes: () => Buffer.byteLength(options.bodyText || JSON.stringify(body || {})) });
         };
       }

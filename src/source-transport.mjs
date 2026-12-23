@@ -31,5 +31,6 @@ export function sourceTransport(options, input) {
   if (!context || options.countTokens) return send(input);
   return context.scheduler.run(context.descriptor(), send, { args: input, signal: options.signal,
     model: input.model, client: currentRequestContext()?.application || "other", bodyText: input.bodyText, bytes: input.bodyBytes,
-    sourceBodyManaged: options.sourceBodyManaged === true });
+    sourceBodyManaged: options.sourceBodyManaged === true,
+    onUpstreamErrorHeaders: options.onUpstreamErrorHeaders });
 }

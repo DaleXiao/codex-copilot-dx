@@ -460,6 +460,7 @@ export async function translateUpstreamErrorResponse(upstream, {
   holdSourceResponse(upstream);
   let raw = "";
   let errorBodyTimedOut = isUpstreamErrorBodyTimedOut(upstream);
+  let bodyReadFailed = false;
   try {
     raw = await readBoundedErrorBodyText(upstream, {
       maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
@@ -474,25 +475,30 @@ export async function translateUpstreamErrorResponse(upstream, {
       settleSourceResponse(upstream, false);
       throw error;
     }
+    bodyReadFailed = true;
     raw = "";
   }
   const statusCode = upstream.status || 502;
-  if (errorBodyTimedOut && !raw.trim()) {
+  const emptyBody = !raw.trim();
+  if (emptyBody && (errorBodyTimedOut || !bodyReadFailed)) {
     await cancelSourceResponse(upstream).catch(() => {});
     settleSourceResponse(upstream, false);
     const { type } = mapAnthropicErrorType(undefined, undefined, statusCode);
     const headers = bridgeResponseHeaders(upstream.headers, "application/json");
-    return markUpstreamErrorBodyTimedOut(tagBridgedUpstreamResponse(
+    const response = tagBridgedUpstreamResponse(
       Response.json({
         type: "error",
         error: {
           type,
-          code: "ccdx_upstream_error_body_timeout",
-          message: `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`,
+          code: errorBodyTimedOut ? "ccdx_upstream_error_body_timeout" : "ccdx_upstream_empty_error_body",
+          message: errorBodyTimedOut
+            ? `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`
+            : `Upstream returned HTTP ${statusCode} with an empty error body.`,
         },
       }, { status: statusCode, headers }),
       { upstreamStatus: statusCode, origin: "upstream_http" },
-    ));
+    );
+    return errorBodyTimedOut ? markUpstreamErrorBodyTimedOut(response) : response;
   }
   let parsed = null;
   try { parsed = raw ? JSON.parse(raw) : null; } catch {}

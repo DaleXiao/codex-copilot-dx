@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
 import { sourceTransport } from "../source-transport.mjs";
-import { SOURCE_HTTP_CLIENT } from "../source-response.mjs";
+import { SOURCE_HTTP_CLIENT, notifyUpstreamErrorHeaders } from "../source-response.mjs";
 import { createM365Auth, m365Error } from "./m365-auth.mjs";
 import { m365Paths, m365AccountKey, readM365Account, readM365Json, writeM365Binding } from "../m365-settings.mjs";
 import { MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, markUpstreamErrorBodyTimedOut, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
@@ -170,7 +170,7 @@ export function createM365Provider({ home, env = process.env, account: accountOv
           response_age_seconds: age !== null && /^\d+$/.test(age) ? Number(age) : null };
       }
       if (response.ok) return response;
-      try { options.onUpstreamErrorHeaders?.(response.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
+      notifyUpstreamErrorHeaders(response, options.onUpstreamErrorHeaders);
       let errorBodyTimedOut = false;
       const raw = await readBoundedErrorBodyText(response, {
         maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,

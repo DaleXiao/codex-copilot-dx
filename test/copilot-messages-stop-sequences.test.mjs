@@ -1366,11 +1366,12 @@ test("extractUpstreamError merges outer diagnostics on nested object errors and 
   assert.equal(sanitizeUpstreamError(bareQuota, { status: 429 }).error.code, "insufficient_quota");
 });
 
-test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, release admission early, and settle source slots", async () => {
-  for (const [mode, status, retryAfter, expectedType, assertOrder] of [
-    ["chat", 503, "7", "overloaded_error", true],
-    ["responses", 503, "8", "overloaded_error", true],
-    ["chat", 429, "14", "rate_limit_error", false],
+test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, release admission early on 429 and 503, and settle source slots", async () => {
+  for (const [mode, status, retryAfter, expectedType] of [
+    ["chat", 503, "7", "overloaded_error"],
+    ["responses", 503, "8", "overloaded_error"],
+    ["chat", 429, "14", "rate_limit_error"],
+    ["responses", 429, "16", "rate_limit_error"],
   ]) {
     let cancelled = false;
     const events = [];
@@ -1411,14 +1412,111 @@ test("GitHub Copilot Chat and Responses bridges time out stalled error bodies, r
     assert.equal(res.headers.get("retry-after"), retryAfter);
     assert.equal(isUpstreamErrorBodyTimedOut(res), true);
     assert.equal(cancelled, true);
-    if (assertOrder) assert.deepEqual(events, [`error_headers:${status}`, "body_pull"]);
-    else assert.ok(events.includes(`error_headers:${status}`));
+    assert.deepEqual(events, [`error_headers:${status}`, "body_pull"]);
     const body = await res.json();
     assert.equal(body.type, "error");
     assert.equal(body.error.type, expectedType);
     assert.equal(body.error.code, "ccdx_upstream_error_body_timeout");
     const snap = admission.snapshot().find(entry => entry.source === "github");
     assert.equal(snap.active, 0);
+    admission.close();
+  }
+
+  // Immediate empty upstream errors stay distinguishable from body timeouts across both bridges.
+  for (const [mode, status, rawBody, retryAfter, expectedType] of [
+    ["chat", 503, "", "9", "overloaded_error"],
+    ["responses", 503, "", "10", "overloaded_error"],
+    ["chat", 429, "   \n ", "12", "rate_limit_error"],
+    ["responses", 429, "", "15", "rate_limit_error"],
+  ]) {
+    const admission = createSourceAdmission({ initialLimit: 1 });
+    const makeEmpty = () => new Response(rawBody, { status, headers: { "Retry-After": retryAfter } });
+    const client = admission.wrap({
+      async chatCompletions() { return makeEmpty(); },
+      async responses() { return makeEmpty(); },
+    }, () => ({ source: "github", account: `acct-empty-${mode}-${status}` }));
+    const res = mode === "chat"
+      ? await copilotMessages(client, {
+        model: "claude-opus-5.5",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, { sourceBodyManaged: true }, "chat")
+      : await copilotResponsesMessages(client, {
+        model: "mai-code-2.1",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, { sourceBodyManaged: true });
+
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get("retry-after"), retryAfter);
+    assert.equal(isUpstreamErrorBodyTimedOut(res), false);
+    const body = await res.json();
+    assert.equal(body.type, "error");
+    assert.equal(body.error.type, expectedType);
+    assert.equal(body.error.code, "ccdx_upstream_empty_error_body");
+    assert.equal(admission.snapshot().find(entry => entry.source === "github").active, 0);
+    admission.close();
+  }
+
+  // Wrapped bridges preserve outer quota precedence on the source scheduler during early 429 reads.
+  for (const [mode, payload] of [
+    ["chat", {
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      error: { code: "rate_limit_exceeded", message: "Too many requests" },
+    }],
+    ["responses", {
+      type: "response.failed",
+      code: "insufficient_quota",
+      message: "Account quota exhausted",
+      response: { error: { code: "rate_limit_exceeded", message: "Too many requests" } },
+    }],
+  ]) {
+    let clock = 2_000_000;
+    let calls = 0;
+    const admission = createSourceAdmission({ initialLimit: 1, now: () => clock });
+    const rawClient = {
+      async chatCompletions() { calls++; return Response.json(payload, { status: 429 }); },
+      async responses() { calls++; return Response.json(payload, { status: 429 }); },
+    };
+    const client = admission.wrap(rawClient, () => ({ source: "github", account: `acct-quota-${mode}` }));
+    const res = mode === "chat"
+      ? await copilotMessages(client, {
+        model: "claude-opus-5.5",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, { sourceBodyManaged: true }, "chat")
+      : await copilotResponsesMessages(client, {
+        model: "mai-code-2.1",
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }, { sourceBodyManaged: true });
+
+    assert.equal(res.status, 429);
+    const body = await res.json();
+    assert.equal(body.error.type, "rate_limit_error");
+    assert.equal(body.error.code, "insufficient_quota");
+    const snap = admission.snapshot().find(entry => entry.source === "github");
+    assert.equal(snap.active, 0);
+    assert.equal(snap.reason, "quota");
+    assert.equal(snap.retry_after_ms, 300000);
+
+    // Cooldown is source-scoped: another model on the same source stays blocked locally without calling upstream.
+    await assert.rejects(
+      mode === "chat"
+        ? copilotMessages(client, {
+          model: "claude-sonnet-4.5",
+          stream: false,
+          messages: [{ role: "user", content: "hi" }],
+        }, { sourceBodyManaged: true }, "chat")
+        : copilotResponsesMessages(client, {
+          model: "gpt-5.4",
+          stream: false,
+          messages: [{ role: "user", content: "hi" }],
+        }, { sourceBodyManaged: true }),
+      error => error.statusCode === 429 && error.code === "ccdx_source_limited" && error.retryAfterMs === 300000,
+    );
+    assert.equal(calls, 1);
     admission.close();
   }
 

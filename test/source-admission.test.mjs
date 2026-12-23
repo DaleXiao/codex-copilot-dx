@@ -243,3 +243,31 @@ test("fractional and all RFC 9110 HTTP-date Retry-After headers align between he
     assert.equal(sourceLimitFeedback(429, invalid, { error: { code: "rate_limit_exceeded" } }, now).delay, 1000, invalidValue);
   }
 });
+
+test("sourceLimitFeedback enforces quota precedence across outer and nested 429 envelopes", () => {
+  const outerQuotaNestedRate = sourceLimitFeedback(429, new Headers(), {
+    code: "insufficient_quota",
+    message: "Account quota exhausted",
+    error: { code: "rate_limit_exceeded", details: { scope: "model" }, message: "Too many requests on this model" },
+  }, 1_000_000);
+  assert.deepEqual(outerQuotaNestedRate, { kind: "quota", scope: "source", delay: 300000 });
+
+  const responsesEnvelope = sourceLimitFeedback(429, new Headers(), {
+    type: "response.failed",
+    code: "insufficient_quota",
+    response: { error: { code: "rate_limit_exceeded", message: "Slow down" } },
+  }, 1_000_000);
+  assert.deepEqual(responsesEnvelope, { kind: "quota", scope: "source", delay: 300000 });
+
+  const outerScopeNestedQuota = sourceLimitFeedback(429, new Headers(), {
+    details: { scope: "account" },
+    error: { code: "quota_exhausted", message: "Quota exhausted" },
+  }, 1_000_000);
+  assert.deepEqual(outerScopeNestedQuota, { kind: "quota", scope: "source", delay: 300000 });
+
+  const bareQuotaString = sourceLimitFeedback(429, new Headers(), {
+    code: "vendor_busy",
+    error: "insufficient_quota",
+  }, 1_000_000);
+  assert.deepEqual(bareQuotaString, { kind: "quota", scope: "source", delay: 300000 });
+});

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { proveUpstreamNotSent, sourceTransport, upstreamProvenNotSent } from "../source-transport.mjs";
-import { SOURCE_HTTP_CLIENT, sourceResponseFeedback, cancelSourceResponse } from "../source-response.mjs";
+import { SOURCE_HTTP_CLIENT, sourceResponseFeedback, cancelSourceResponse, notifyUpstreamErrorHeaders } from "../source-response.mjs";
 import { createRoutePlan } from "../route-plan.mjs";
 import { accessError, supportsClientProtocols } from "../access-settings.mjs";
 import { publicModelCatalog } from "../provider-metadata.mjs";
@@ -129,7 +129,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     const wire = { key, stream, requestModel, headers, serialized };
     if (api === "messages" && options.onClaudeHealthProbe && !options.countTokens && !stream) {
       return healthProbes.run({ url, headers, bodyText: serialized, signal: options.signal, record: options.onClaudeHealthProbe,
-        maxResponseBytes: loadRuntimeConfig(env).maxUpstreamResponsesResponseBytes }, signal => sendRequest(url, body, {
+        maxResponseBytes: loadRuntimeConfig(env).maxUpstreamResponsesResponseBytes, errorBodyTimeoutMs: options.errorBodyTimeoutMs }, signal => sendRequest(url, body, {
         ...options, signal: AbortSignal.any([signal, lifetime.signal]),
         onUpstreamStart() { if (!options.signal?.aborted) options.onUpstreamStart?.(); },
         onUpstreamErrorHeaders(status) { if (!options.signal?.aborted) options.onUpstreamErrorHeaders?.(status); },
@@ -180,7 +180,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
         const typeListCandidate = !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasToolSchemaTypeArray(body);
         const hasRetryCandidate = Boolean(adapted || schemaCandidate || adaptiveThinkingCandidate || budgetCandidate || typeListCandidate);
-        if (!hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
+        if (!hasRetryCandidate) notifyUpstreamErrorHeaders(result, options.onUpstreamErrorHeaders);
         const context = currentRequestContext();
         const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, requestModel, api, result.status, context?.requestId);
         let reason, sourceLimit;
@@ -223,7 +223,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           }
         }
         if (!retryRequest) {
-          if (hasRetryCandidate) try { options.onUpstreamErrorHeaders?.(result.status); } catch { /* Preserve the original upstream failure. */ }
+          if (hasRetryCandidate) notifyUpstreamErrorHeaders(result, options.onUpstreamErrorHeaders);
           const code = `ccdx_api_http_${result.status}`;
           const messagesRateLimit = api === "messages" && result.status === 429;
           const safeHeaders = { "Content-Type": "application/json" };

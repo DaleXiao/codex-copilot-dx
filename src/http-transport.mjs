@@ -28,6 +28,7 @@ export const MAX_DECODED_BODY_BYTES = decodedBodyLimitPreference().bytes;
 export {
   MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_MODEL_CATALOG_BYTES, MAX_UPSTREAM_RETRY_DRAIN_BYTES,
   DEFAULT_UPSTREAM_ERROR_BODY_TIMEOUT_MS, DEFAULT_UPSTREAM_RETRY_DRAIN_TIMEOUT_MS,
+  UPSTREAM_ERROR_BODY_TIMED_OUT, markUpstreamErrorBodyTimedOut, isUpstreamErrorBodyTimedOut,
   readBoundedResponseBuffer, readBoundedResponseText, readBoundedErrorBodyText, discardBoundedResponseBody, readResponseChunk,
 } from "./upstream-body.mjs";
 export const MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES = HTTP_RUNTIME_CONFIG.maxUpstreamChatResponseBytes;

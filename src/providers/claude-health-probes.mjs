@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { createAbortAwareSingleflight } from "../bounded-result-cache.mjs";
-import { MAX_UPSTREAM_ERROR_BODY_BYTES, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
+import { MAX_UPSTREAM_ERROR_BODY_BYTES, isUpstreamErrorBodyTimedOut, markUpstreamErrorBodyTimedOut, readBoundedErrorBodyText, readBoundedResponseText } from "../http-transport.mjs";
 import { safeUpstreamResponseHeaders } from "../upstream-headers.mjs";
 
 const REUSE_MS = 250;
@@ -52,7 +52,7 @@ export function createClaudeHealthProbes({ now = () => performance.now() } = {})
 
   return {
     clear() { for (const key of recent.keys()) remove(key); },
-    async run({ url, headers, bodyText, maxResponseBytes, signal, record }, send) {
+    async run({ url, headers, bodyText, maxResponseBytes, errorBodyTimeoutMs, signal, record }, send) {
       signal?.throwIfAborted();
       // Use the complete prepared request, including the effective credential.
       // Only a short prefix of this provider-instance keyed digest reaches diagnostics.
@@ -64,12 +64,19 @@ export function createClaudeHealthProbes({ now = () => performance.now() } = {})
       const retained = recent.get(key);
       const result = retained || await flights.run(key, async signal => {
         const response = await send(signal);
+        let errorBodyTimedOut = isUpstreamErrorBodyTimedOut(response);
         const text = response.ok
           ? await readBoundedResponseText(response, { signal, label: "Claude health check response", maxBytes: maxResponseBytes })
-          : await readBoundedErrorBodyText(response, { signal, label: "Claude health check response", maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES });
+          : await readBoundedErrorBodyText(response, {
+            signal,
+            label: "Claude health check response",
+            maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+            ...(Number.isFinite(errorBodyTimeoutMs) && errorBodyTimeoutMs > 0 ? { timeoutMs: errorBodyTimeoutMs } : {}),
+            onTimeout() { errorBodyTimedOut = true; },
+          });
         const shape = responseShape(response.status, text);
         const stored = ["text", "empty", "thinking_only"].includes(shape);
-        const result = { owner, status: response.status, headers: responseHeaders(response), text, at: now(), shape, stored, usageRecorded: false };
+        const result = { owner, status: response.status, headers: responseHeaders(response), text, errorBodyTimedOut, at: now(), shape, stored, usageRecorded: false };
         if (stored) {
           remove(key);
           result.expiry = setTimeout(() => remove(key), REUSE_MS);
@@ -92,7 +99,9 @@ export function createClaudeHealthProbes({ now = () => performance.now() } = {})
           return true;
         },
       });
-      return new Response(result.text || null, { status: result.status, headers: result.headers });
+      const out = new Response(result.text || null, { status: result.status, headers: result.headers });
+      if (result.errorBodyTimedOut) markUpstreamErrorBodyTimedOut(out);
+      return out;
     },
   };
 }

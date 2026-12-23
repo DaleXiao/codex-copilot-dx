@@ -2,6 +2,15 @@
 // callbacks. No second stream, reader interception or Response facade is needed.
 const responses = new WeakMap(), readers = new WeakMap();
 export const SOURCE_HTTP_CONTEXT = Symbol("source HTTP admission"), SOURCE_HTTP_CLIENT = Symbol("source HTTP client");
+const UPSTREAM_ERROR_HEADERS_NOTIFIED = Symbol("upstream error headers notified");
+
+export function notifyUpstreamErrorHeaders(response, callback) {
+  if (typeof callback !== "function" || !response || typeof response !== "object") return false;
+  if (response[UPSTREAM_ERROR_HEADERS_NOTIFIED]) return false;
+  response[UPSTREAM_ERROR_HEADERS_NOTIFIED] = true;
+  try { callback(response.status); } catch { /* Optional admission release cannot hide the upstream response. */ }
+  return true;
+}
 
 class SourceResponse {
   constructor(response, lease, signal, bodyObserved, captureLimit, externalObserver, waitTimeoutMs) {

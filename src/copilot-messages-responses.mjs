@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
-import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
+import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
 import { markRequestObservation, markUpstreamHeaders } from "./stream-performance.mjs";
 import {
@@ -641,10 +641,12 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   markUpstreamHeaders(upstream.status);
   if (native.reasoning) markRequestObservation({ reasoning_effort_sent: native.reasoning.effort });
   if (!upstream.ok) {
+    notifyUpstreamErrorHeaders(upstream, options.onUpstreamErrorHeaders);
     return translateUpstreamErrorResponse(upstream, {
       signal: options.signal,
       label: "Copilot Responses error reply",
       fallbackMessage: RESPONSES_UPSTREAM_FAILED_MESSAGE,
+      errorBodyTimeoutMs: options.errorBodyTimeoutMs,
     });
   }
   holdSourceResponse(upstream);

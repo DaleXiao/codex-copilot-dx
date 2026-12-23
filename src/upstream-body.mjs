@@ -7,6 +7,16 @@ export const MAX_UPSTREAM_MODEL_CATALOG_BYTES = 8 * 1024 * 1024;
 export const MAX_UPSTREAM_RETRY_DRAIN_BYTES = 64 * 1024;
 export const DEFAULT_UPSTREAM_ERROR_BODY_TIMEOUT_MS = 10_000;
 export const DEFAULT_UPSTREAM_RETRY_DRAIN_TIMEOUT_MS = 2_000;
+export const UPSTREAM_ERROR_BODY_TIMED_OUT = Symbol("upstream error body timed out");
+
+export function markUpstreamErrorBodyTimedOut(response) {
+  if (response && typeof response === "object") response[UPSTREAM_ERROR_BODY_TIMED_OUT] = true;
+  return response;
+}
+
+export function isUpstreamErrorBodyTimedOut(response) {
+  return Boolean(response && typeof response === "object" && response[UPSTREAM_ERROR_BODY_TIMED_OUT] === true);
+}
 
 function upstreamBodyTooLarge(label, maxBytes) {
   const error = httpError(`${label} exceeds ${maxBytes} bytes`, 502);

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
-import { cancelSourceResponse, holdSourceResponse, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
+import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
 import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
@@ -198,10 +198,12 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
   const upstream = await client.chatCompletions(chatBody(body), { ...options, signal });
   markUpstreamHeaders(upstream.status);
   if (!upstream.ok) {
+    notifyUpstreamErrorHeaders(upstream, options.onUpstreamErrorHeaders);
     return translateUpstreamErrorResponse(upstream, {
       signal: options.signal,
       label: "Copilot Chat error reply",
       fallbackMessage: CHAT_UPSTREAM_FAILED_MESSAGE,
+      errorBodyTimeoutMs: options.errorBodyTimeoutMs,
     });
   }
   holdSourceResponse(upstream);

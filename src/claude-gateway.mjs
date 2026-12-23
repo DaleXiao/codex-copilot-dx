@@ -2,7 +2,7 @@ import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isProviderId } from "./provider-metadata.mjs";
 import { claudeModelEntries, resolveClaudeModel } from "./claude-models.mjs";
-import { createRequestAbort, abortErrorStatusCode, readJsonBody, readBoundedErrorBodyText, readBoundedResponseText, writeOrDrain, MAX_UPSTREAM_ERROR_BODY_BYTES } from "./http-transport.mjs";
+import { createRequestAbort, abortErrorStatusCode, readJsonBody, readBoundedErrorBodyText, readBoundedResponseText, writeOrDrain, MAX_UPSTREAM_ERROR_BODY_BYTES, isUpstreamErrorBodyTimedOut } from "./http-transport.mjs";
 import { createRequestAdmission } from "./request-admission.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
 import { isLoopbackAddress, isLoopbackHostHeader } from "./security.mjs";
@@ -12,7 +12,7 @@ import { upstreamErrorEvidence, requestOptionsEvidence } from "./response-failur
 import { createStreamPerformanceMetrics, isMessagesOutputDelta, markRequestObservation, markToolActivity } from "./stream-performance.mjs";
 import { buildMessagesUsageRecord, recordUsage } from "./usage-store.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
-import { decodedBodyLimitPreference } from "./user-settings.mjs";
+import { decodedBodyLimitPreference, inflightBodyLimitPreference } from "./user-settings.mjs";
 import { operationErrorDetails, transportErrorDetails } from "./operation-error.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { requestApplication } from "./request-application.mjs";
@@ -249,17 +249,19 @@ function validateMessagesRequest(req, res, body, turn) {
   return true;
 }
 
-function anthropicTimeoutErrorType(statusCode) {
+function anthropicErrorTypeForStatus(statusCode) {
   if (statusCode === 429) return "rate_limit_error";
   if (statusCode === 503 || statusCode === 529) return "overloaded_error";
   if (statusCode === 401) return "authentication_error";
   if (statusCode === 403) return "permission_error";
+  if (statusCode === 404) return "not_found_error";
+  if (statusCode === 413) return "request_too_large";
   if (statusCode >= 400 && statusCode < 500) return "invalid_request_error";
   return "api_error";
 }
 
 async function prepareClaudeJsonResponse(upstream, { config, context, abort, countTokens, toolGuard, restoreToolInput, turn, providerStatus = upstream.status, translatedSuccessError = false, headers = null, errorBodyTimeoutMs }) {
-  let errorBodyTimedOut = false;
+  let errorBodyTimedOut = isUpstreamErrorBodyTimedOut(upstream);
   const raw = upstream.ok
     ? await readBoundedResponseText(upstream, {
       maxBytes: config.maxUpstreamResponsesResponseBytes,
@@ -285,12 +287,19 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_response", headers: upstream.headers });
   }
   if (!upstream.ok) {
-    const timedOutWithoutBody = errorBodyTimedOut && !raw;
+    const emptyBody = !raw.trim();
+    const timedOutWithoutBody = errorBodyTimedOut && emptyBody;
+    const emptyErrorBody = !errorBodyTimedOut && emptyBody;
+    const syntheticCode = timedOutWithoutBody
+      ? "ccdx_upstream_error_body_timeout"
+      : emptyErrorBody
+        ? "ccdx_upstream_empty_error_body"
+        : undefined;
     if (translatedSuccessError) {
       const evidence = upstreamErrorEvidence(raw, { status: upstream.status });
       context.onHttpError?.({
         ...evidence,
-        code: timedOutWithoutBody ? "ccdx_upstream_error_body_timeout" : (evidence.code || evidence.error_type || "upstream_error"),
+        code: syntheticCode || (evidence.code || evidence.error_type || "upstream_error"),
         model_error: true,
         origin: "upstream_response",
         upstream_http_status: providerStatus,
@@ -299,13 +308,13 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
     } else {
       context.onHttpError?.({
         ...upstreamErrorEvidence(raw, { status: upstream.status }),
-        ...(timedOutWithoutBody ? { code: "ccdx_upstream_error_body_timeout" } : {}),
+        ...(syntheticCode ? { code: syntheticCode } : {}),
         origin: context.countObservation?.cached ? "capability_cache" : "upstream_http",
         ...(providerStatus !== upstream.status ? { upstream_http_status: providerStatus } : {}),
         headers: upstream.headers,
       });
     }
-    if (timedOutWithoutBody) {
+    if (timedOutWithoutBody || emptyErrorBody) {
       const statusCode = upstream.status || 502;
       if (headers) {
         for (const name of Object.keys(headers)) {
@@ -317,9 +326,11 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
       return JSON.stringify({
         type: "error",
         error: {
-          type: anthropicTimeoutErrorType(statusCode),
-          code: "ccdx_upstream_error_body_timeout",
-          message: `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`,
+          type: anthropicErrorTypeForStatus(statusCode),
+          code: syntheticCode,
+          message: timedOutWithoutBody
+            ? `Upstream returned HTTP ${statusCode} and timed out while sending the error body.`
+            : `Upstream returned HTTP ${statusCode} with an empty error body.`,
         },
       });
     }
@@ -507,17 +518,23 @@ function handleClaudeGatewayError(res, error, { apiKey, requestId, abort, contex
 
 export function createClaudeGatewayHandler({
   provider, apiKey, desktopAliases = false, appContract, messagesSystemMode = "passthrough",
-  log = () => {}, onRequest = () => {}, env = process.env, performance: sharedPerformance, validateConversation,
+  log = () => {}, onRequest = () => {}, env = process.env, home, performance: sharedPerformance, validateConversation,
   resolveRequest, privacy, compaction, privacyClient = "claude", record = recordUsage, keepaliveIntervalMs,
   upstreamErrorBodyTimeoutMs,
-  acquireRequest = createRequestAdmission({ maxBytes: 16 * 1024 * 1024, maxQueued: 8 }),
+  acquireRequest,
 } = {}) {
   if (!provider || !isProviderId(provider.id) || typeof apiKey !== "string" || apiKey.length < 32) {
     throw new Error("Claude gateway requires a provider and private local key");
   }
   const config = loadRuntimeConfig(env);
+  const requestAdmission = acquireRequest || createRequestAdmission({
+    maxBytes: inflightBodyLimitPreference({ env, ...(home ? { home } : {}) }).bytes,
+    maxSupplementalBytes: config.maxInflightBodyBytes,
+    maxQueued: config.maxQueuedRequests,
+    waitTimeoutMs: config.requestQueueTimeoutMs,
+  });
   const performance = sharedPerformance || createStreamPerformanceMetrics({ routeNames: ["messages"] });
-  const decodedLimit = decodedBodyLimitPreference({ env }).bytes;
+  const decodedLimit = decodedBodyLimitPreference({ env, ...(home ? { home } : {}) }).bytes;
   const stats = { total: 0, active: 0, completed: 0, incomplete: 0, failed: 0, cancelled: 0, last_request_at: null, last_model: null };
   const countCoordinators = new WeakMap();
 
@@ -576,11 +593,12 @@ export function createClaudeGatewayHandler({
     if (context.verifiedApplication) tracker?.observeContext({ verified_application: context.verifiedApplication });
     await runWithRequestContext(context, async () => {
       try {
-        release = await acquireRequest(req, { signal: abort.signal, streamingBody: true });
+        release = await requestAdmission(req, { signal: abort.signal, streamingBody: true });
         abort.setTimeout(config.requestBodyTimeoutMs, "request_body_timeout");
         let body = await readJsonBody(req, { admission: release, signal: abort.signal, maxBodyBytes: config.maxBodyBytes, maxDecodedBodyBytes: decodedLimit });
         abort.setTimeout(config.upstreamTimeoutMs, "messages_prepare_timeout");
         observeRequestedModel(body);
+        if (!countTokens && body?.stream === true) turn.streamed = true;
         if (compacting) markRequestObservation({ compaction: 1 });
         context.requestOptions = requestOptionsEvidence(body);
         if (context.requestOptions.client_tool_errors_received) markRequestObservation({ client_tool_errors_received: context.requestOptions.client_tool_errors_received });
@@ -645,6 +663,7 @@ export function createClaudeGatewayHandler({
         let upstreamHeadersObserved = false;
         const callOptions = {
           headers: req.headers, countTokens, signal: abort.signal, sourceBodyManaged: true,
+          ...(Number.isFinite(upstreamErrorBodyTimeoutMs) && upstreamErrorBodyTimeoutMs > 0 ? { errorBodyTimeoutMs: upstreamErrorBodyTimeoutMs } : {}),
           ...(healthProbe ? {
             onClaudeHealthProbe(result) {
               context.claudeHealthProbe = result;
@@ -717,8 +736,9 @@ export function createClaudeGatewayHandler({
         if (!countTokens) {
           stats.active--;
           stats[turn.outcome]++;
+          const reportedModel = turn.configuredModel || turn.model || context.requestedModel;
           const usageRecord = buildMessagesUsageRecord({
-            model: turn.configuredModel || turn.model, responseId: turn.responseId, usage: turn.usage,
+            model: reportedModel, responseId: turn.responseId, usage: turn.usage,
             mode: turn.streamed ? "stream" : "json", client: claudeClientLabel(req.headers), provider: selectedProvider.id,
           });
           markRequestObservation({
@@ -726,7 +746,7 @@ export function createClaudeGatewayHandler({
             output_tokens: usageRecord?.usage?.output_tokens,
             cached_input_tokens: usageRecord?.usage?.cached_input_tokens,
           });
-          tracker?.setModel(turn.configuredModel || turn.model, { configured: Boolean(turn.configuredModel) });
+          if (reportedModel) tracker?.setModel(reportedModel, { configured: Boolean(turn.configuredModel) });
           tracker?.setOutputTokens(turn.usage?.output_tokens);
           tracker?.terminal(turn.outcome, {
             origin: turn.failedEvent ? "upstream_event" : turn.terminalOrigin,
@@ -747,7 +767,7 @@ export function createClaudeGatewayHandler({
     });
   }
   const handler = (req, res) => dispatch(req, res).catch(() => send(res, 500, apiError("ccdx_gateway_error", "Claude gateway request failed")));
-  handler.snapshot = () => ({ ...stats, admission: acquireRequest.stats(), performance: performance.snapshot() });
+  handler.snapshot = () => ({ ...stats, admission: requestAdmission.stats(), performance: performance.snapshot() });
   return handler;
 }
 

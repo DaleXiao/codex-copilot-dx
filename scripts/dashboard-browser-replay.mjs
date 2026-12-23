@@ -788,7 +788,7 @@ try {
         flowRequests = concurrentFlow().slice(0, 1);await refreshStatus();
         assert.equal(await page.locator("#flow-state .state-progress .state-icon circle").count(), 1, "Active requests use circled ellipsis");
         const singlePaths = await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")));
-        assert.equal(singlePaths.length, 2);assert.ok(singlePaths.every(d => !/[QV]/.test(d)), "A single route is straight");
+        assert.equal(singlePaths.length, 2);assert.ok(singlePaths.every(d => new Set(d.match(/-?[\d.]+/g).filter((_, i) => i % 2).map(Number)).size === 1), "A single route is straight");
         assert.equal(await page.locator("#flow-network .flow-count:visible").count(), 0);
         assert.match(await page.locator("#flow-apps").innerText(), /Codex App/);
         assert.equal(await page.locator("#flow-hub small").count(), 0, "Total is not repeated under the logo");
@@ -814,7 +814,7 @@ try {
 
         flowRequests.push({ ...flowRequests[0], request_id: "shared-second", first_output_ms: null });
         await refreshStatus();
-        assert.ok((await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")))).every(d => !/[QV]/.test(d)), "Shared concurrent route stays straight");
+        assert.ok((await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")))).every(d => new Set(d.match(/-?[\d.]+/g).filter((_, i) => i % 2).map(Number)).size === 1), "Shared concurrent route stays straight");
         assert.equal(await page.locator("#flow-network .flow-count:visible").count(), 2);
         assert.match(await page.locator("#flow-models .flow-count").innerText(), language === "zh" ? /2 个请求/ : /2 requests/);
         if (output && language === "zh") await page.screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-${width}-shared-flow.png`), fullPage: true });
@@ -822,7 +822,7 @@ try {
         assert.equal(await page.locator("#request-flow").getAttribute("data-state"), "active");
         assert.equal(await page.locator("#flow-apps .flow-node").count(), 3);
         assert.equal(await page.locator("#flow-models .flow-node").count(), 3);
-        assert.deepEqual(await motionPositions(), motionStart, "Additional apps and models do not move either motion area");
+        assert.ok((await motionPositions())[1] > motionStart[1], "More nodes grow the panel instead of scrolling");
         const gaps = await page.locator("#flow-models .flow-node").evaluateAll(nodes => nodes.slice(1).map((node, i) =>
           node.querySelector(".flow-source").getBoundingClientRect().top - nodes[i].querySelector(".flow-note").getBoundingClientRect().bottom));
         assert.ok(gaps.every(gap => gap >= 16), "A model status is visually separated from the next model source");
@@ -843,33 +843,46 @@ try {
         assert.equal(await page.locator("#flow-active-wires .flow-streaming").evaluateAll(nodes => nodes.every(node => getComputedStyle(node).animationName === "flow-dash")), true);
         assert.equal(await page.locator("#flow-wires .flow-split").evaluateAll(nodes => nodes.every(node => getComputedStyle(node).animationName === "none" && getComputedStyle(node).visibility === "hidden")), true);
         assert.equal(await page.locator("#flow-wires .flow-waiting").count(), 2);
-        assert.ok((await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")))).some(d => d.includes("Q")), "Connections have rounded turns");
-        const balancedWires = () => page.evaluate(() => {
+        assert.ok((await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")))).some(d => d.includes("C")), "Connections have rounded turns");
+        const assertBalancedWires = () => page.evaluate(() => {
           const network = document.getElementById("flow-network").getBoundingClientRect();
           const hub = document.getElementById("flow-hub").getBoundingClientRect();
-          const center = hub.left + hub.width / 2 - network.left;
-          const apps = document.getElementById("flow-apps").children.length;
-          const paths = [...document.querySelectorAll("#flow-wires path")].map(node => node.getAttribute("d"));
-          const startX = path => Number(/^M([\d.]+)/.exec(path)[1]);
-          const endX = path => Number(/H([\d.]+)$/.exec(path)[1]);
-          const left = paths.slice(0, apps), right = paths.slice(apps);
-          const mirrored = (a, b) => Math.abs(a + b - 2 * center) < 1;
-          const symmetricGaps = left.every(a => right.every(b => mirrored(startX(a), endX(b)) && mirrored(endX(a), startX(b))));
-          const leftTangents = left.filter(path => path.includes("Q")).map(path => Number(/Q[^Q]+ ([\d.]+) [\d.\-]+H/.exec(path)[1]));
-          const rightTangents = right.filter(path => path.includes("Q")).map(path => Number(/^M[^H]+H([\d.]+)Q/.exec(path)[1]));
-          return { symmetricGaps, symmetricBends: leftTangents.every(a => rightTangents.every(b => mirrored(a, b))) };
-        });
-        assert.deepEqual(await balancedWires(), { symmetricGaps: true, symmetricBends: true });
+          const centerX = hub.left + hub.width / 2 - network.left;
+          const centerY = hub.top + hub.height / 2 - network.top;
+          const apps = [...document.querySelectorAll("#flow-apps .flow-node")];
+          const models = [...document.querySelectorAll("#flow-models .flow-node")];
+          const paths = [...document.querySelectorAll("#flow-wires path")].map(node => {
+            const values = node.getAttribute("d").match(/-?[\d.]+/g).map(Number);
+            return Array.from({ length: 4 }, (_, index) => values.slice(index * 2, index * 2 + 2));
+          });
+          const left = paths.slice(0, apps.length), right = paths.slice(apps.length).map(points => points.reverse());
+          const near = (a, b) => Math.abs(a - b) < .1;
+          const centered = (nodes, curves, side) => curves.length === nodes.length && curves.every((curve, index) => {
+            const box = nodes[index].getBoundingClientRect();
+            const opposing = curves[curves.length - 1 - index];
+            return near(curve[0][0], (side === "left" ? box.right : box.left) - network.left)
+              && near(curve[0][1], box.top + box.height / 2 - network.top)
+              && curve.every(([x, y], i) => near(x, opposing[i][0]) && near(y + opposing[i][1], 2 * centerY));
+          });
+          const mirror = left.length !== right.length || left.every((curve, index) =>
+            curve.every(([x, y], i) => near(x + right[index][i][0], 2 * centerX) && near(y, right[index][i][1])));
+          const middleStraight = left.length !== 3 || right.length !== 3
+            || [left[1], right[1]].every(curve => curve.every(([, y]) => near(y, centerY)));
+          const viewport = document.querySelector(".flow-viewport");
+          return centered(apps, left, "left") && centered(models, right, "right") && mirror && middleStraight
+            && viewport.scrollWidth <= viewport.clientWidth && viewport.scrollHeight <= viewport.clientHeight;
+        }).then(result => assert.equal(result, true, "Live paths attach at node midpoints, mirror across both axes, and fit without scrollbars"));
+        await assertBalancedWires();
         const asymmetric = concurrentFlow().map(request => ({ ...request, application: "codex_app" }));
         flowRequests = asymmetric;await refreshStatus();
         assert.equal(await page.locator("#flow-apps .flow-node").count(), 1);
         assert.equal(await page.locator("#flow-models .flow-node").count(), 3);
-        assert.deepEqual(await balancedWires(), { symmetricGaps: true, symmetricBends: true });
+        await assertBalancedWires();
         flowRequests = asymmetric.map((request, i) => ({ ...request, application: concurrentFlow()[i].application, model: "mai-code-2-flash", provider: "github" }));
         await refreshStatus();
         assert.equal(await page.locator("#flow-apps .flow-node").count(), 3);
         assert.equal(await page.locator("#flow-models .flow-node").count(), 1);
-        assert.deepEqual(await balancedWires(), { symmetricGaps: true, symmetricBends: true });
+        await assertBalancedWires();
         flowRequests = concurrentFlow();await refreshStatus();
         flowRequests.push({ ...flowRequests[0], request_id: "multi-app-count" });await refreshStatus();
         const countedEdges = await page.locator("#flow-apps .flow-node").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().right));
@@ -889,7 +902,15 @@ try {
         extraRequests = flowRequests.map(row => ({ ...row, at: "2026-10-21T06:51:08Z", outcome: "completed", context: {} }));
         await refreshStatus();
         await assertRequestAppIcons(page, width, palette);
-        assert.deepEqual(await balancedWires(), { symmetricGaps: true, symmetricBends: true }, "App icons keep mirrored flow geometry");
+        await assertBalancedWires();
+        const tallFlow = flowRequests.concat([
+          { ...flowRequests[0], request_id: "flow-cli", application: "codex_cli", model: "long-model-".repeat(12) },
+          { ...flowRequests[0], request_id: "flow-api", application: "api", model: "other-model" },
+        ]);
+        flowRequests = tallFlow;await refreshStatus();
+        assert.equal(await page.locator("#flow-apps .flow-node").count(), 6);
+        assert.equal(await page.locator("#flow-models .flow-node").count(), 6);
+        await assertBalancedWires();
         flowRequests = concurrentFlow();extraRequests = [];await refreshStatus();
         // A status refresh can replace this table between locator resolution and evaluation.
         await page.waitForFunction(() => {

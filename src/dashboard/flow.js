@@ -57,6 +57,7 @@
       let node = cache.get(group.id);
       if (!node) {
         node = entry("div", "flow-node");
+        node.dataset.flowId = group.id;
         const button = entry("button", "flow-choice"), count = entry("span", "flow-count"), note = entry("span", "flow-note");button.type = "button";
         const appIcon = type === "apps" && globalThis.ccdxIcons?.requestApp?.(group.id);
         if (appIcon) button.dataset.requestApp = appIcon;
@@ -72,13 +73,17 @@
       const title = type === "apps" ? appName(group.id) : modelName(group.model, group.pending);
       if (button.textContent !== title) { button.textContent = title;positions = null; }
       button.setAttribute("aria-pressed", String(selected?.type === type && selected.id === group.id));
+      const previousCount = count.hidden ? "" : count.textContent;
       count.hidden = fresh && omitted === 0 && group.rows.length < 2;
       if (fresh && (group.rows.length || total === 0)) label(count, omitted ? "flow_count_lower" : "flow_count", { count: group.rows.length.toLocaleString() });
       else count.textContent = "—";
+      if (previousCount !== (count.hidden ? "" : count.textContent)) positions = null;
       if (type === "models" && node.children[3].textContent !== sourceName(group.provider, group.pending)) { node.children[3].textContent = sourceName(group.provider, group.pending);positions = null; }
       const output = group.rows.filter(responding).length;
       const phases = new Set(group.rows.map(status)), phase = phases.size === 1 ? [...phases][0] : "flow_processing";
+      const previousNote = note.textContent;
       label(note, !fresh || total && !group.rows.length ? "flow_last_observed" : !group.rows.length ? "flow_idle" : output ? group.rows.length === 1 ? "flow_responding" : "flow_group_response" : phase, { count: output });
+      if (previousNote !== note.textContent) positions = null;
       node.dataset.related = String(!selected || group.rows.some(related));fragments.push(node);
     }
     // Keep existing buttons and their focus when counts or phases change.
@@ -151,26 +156,35 @@
     project("models", expanded ? models : models.slice(0, 12));
     draw();
   }
-  function rounded(x0, y0, x1, y1, left) {
-    if (Math.abs(y1 - y0) < 2) return `M${x0} ${y0}H${x1}`;
-    const radius = Math.min(14, (x1 - x0) / 4, Math.abs(y1 - y0) / 2), sign = Math.sign(y1 - y0);
-    // Keep the hub-side tangent fixed even if the two branches use different radii.
-    const middle = (x0 + x1) / 2 + (left ? -radius : radius);
-    return `M${x0} ${y0}H${middle - radius}Q${middle} ${y0} ${middle} ${y0 + sign * radius}V${y1 - sign * radius}Q${middle} ${y1} ${middle + radius} ${y1}H${x1}`;
+  function curve(outerX, outerY, innerX, innerY, left) {
+    const dx = innerX - outerX;
+    const outsideControl = outerX + dx * .46, insideControl = innerX - dx * .36;
+    // Both halves travel left to right so the streaming dashes follow the request.
+    return left
+      ? `M${outerX} ${outerY}C${outsideControl} ${outerY} ${insideControl} ${innerY} ${innerX} ${innerY}`
+      : `M${innerX} ${innerY}C${insideControl} ${innerY} ${outsideControl} ${outerY} ${outerX} ${outerY}`;
   }
   function draw() {
     if (!visible()) return;
     if (!positions) {
-      const network = el("flow-network"), rect = network.getBoundingClientRect(), hub = el("flow-hub").getBoundingClientRect(), edges = [];
-      const inset = rect.width < 500 ? 2 : 6;
-      if (!rect.width) return;
-      for (const type of ["apps", "models"]) for (const [id, node] of nodes[type]) {
-        if (!node.isConnected) continue;
-        const box = node.getBoundingClientRect(), button = node.children[0].getBoundingClientRect(), left = type === "apps";
-        const x0 = (left ? box.right : hub.right) - rect.left + inset, y0 = (left ? button.top + button.height / 2 : hub.top + hub.height / 2) - rect.top;
-        const x1 = (left ? hub.left : box.left) - rect.left - inset, y1 = (left ? hub.top + hub.height / 2 : button.top + button.height / 2) - rect.top;
-        if (x1 <= x0) continue;
-        edges.push({ id, type, node, d: rounded(x0, y0, x1, y1, left), left });
+      const network = el("flow-network"), apps = [...el("flow-apps").children], models = [...el("flow-models").children];
+      // Size every row from the tallest wrapped label on either side.
+      network.style.removeProperty("--flow-row-height");
+      const height = Math.max(0, ...[...apps, ...models].map(node => node.getBoundingClientRect().height));
+      if (height) network.style.setProperty("--flow-row-height", `${height}px`);
+      const rect = network.getBoundingClientRect(), hub = el("flow-hub").getBoundingClientRect(), edges = [];
+      if (!rect.width || !hub.width) return;
+      const centerX = hub.left + hub.width / 2 - rect.left, centerY = hub.top + hub.height / 2 - rect.top;
+      const hubReach = hub.width * .35;
+      for (const [type, group] of [["apps", apps], ["models", models]]) {
+        const left = type === "apps", innerX = centerX + (left ? -hubReach : hubReach);
+        const portStep = Math.min(7, hub.width * .61 / Math.max(1, group.length - 1));
+        for (const [index, node] of group.entries()) {
+          const box = node.getBoundingClientRect();
+          const outerX = (left ? box.right : box.left) - rect.left, outerY = box.top + box.height / 2 - rect.top;
+          const innerY = centerY + (index - (group.length - 1) / 2) * portStep;
+          edges.push({ id: node.dataset.flowId, type, node, d: curve(outerX, outerY, innerX, innerY, left), left });
+        }
       }
       positions = { width: rect.width, height: rect.height, edges };
     }
@@ -206,7 +220,6 @@
   el("flow-hub").addEventListener("click", () => { selected = null;render(); });
   el("flow-more").addEventListener("click", () => { expanded = !expanded;render(); });
   el("flow-active").addEventListener("toggle", details);
-  el("flow-network").parentElement?.addEventListener("scroll", () => { positions = null;draw(); }, { passive: true });
   document.addEventListener("visibilitychange", visibilityChanged);
   globalThis.addEventListener("pagehide", () => { root.dataset.paused = "true"; });
   globalThis.addEventListener("pageshow", visibilityChanged);

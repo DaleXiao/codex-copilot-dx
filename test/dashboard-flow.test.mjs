@@ -14,7 +14,7 @@ test("flow assets use the same loopback-only management boundary", async () => {
 function fixture() {
   const nodes = new Map(), timers = new Map(), listeners = new Map();let now = 0, hidden = false, measurements = 0;
   class Node {
-    constructor(tag = "div") { this.tag = tag;this.children = [];this.dataset = {};this.style = {};this.attributes = {};this.events = {};this.textContent = ""; }
+    constructor(tag = "div") { this.tag = tag;this.children = [];this.dataset = {};this.style = new Map();this.style.setProperty = this.style.set;this.style.removeProperty = this.style.delete;this.attributes = {};this.events = {};this.textContent = ""; }
     setAttribute(key, value) { this.attributes[key] = String(value); }
     removeAttribute(key) { delete this.attributes[key]; }
     addEventListener(key, value) { this.events[key] = value; }

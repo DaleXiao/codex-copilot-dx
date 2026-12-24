@@ -433,7 +433,10 @@ function emptyChatReply(usage) {
   if (validCount(usage?.completion_tokens)) facts.push("output tokens: " + usage.completion_tokens);
   const reasoning = chatReasoningTokens(usage);
   if (reasoning !== undefined) facts.push("reasoning tokens: " + reasoning);
-  return invalid("Copilot reply contained no text or tool calls" + (facts.length ? " (" + facts.join(", ") + ")" : "") + ".", 502);
+  return Object.assign(
+    invalid("Copilot reply contained no text or tool calls" + (facts.length ? " (" + facts.join(", ") + ")" : "") + ".", 502),
+    { emptyReply: true },
+  );
 }
 
 function geminiUsage(usage) {

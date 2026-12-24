@@ -287,6 +287,23 @@ export function createHistoryDigestTape(contents, { cacheKey, cacheGroup = "cano
     return result;
   }
 
+  function digestWithReplacedLast(length, replacement) {
+    if (length <= 0 || length > contents.length) return null;
+    const hash = prefixHash(length - 1);
+    appendHistoryDigest(hash, replacement);
+    return hash.digest("hex");
+  }
+
+  function sliceDigestWithReplacedLast(from, to, replacement) {
+    if (from < 0 || to <= from || to > contents.length) return null;
+    const hash = createHash("sha256");
+    for (let i = from; i < to - 1; i++) {
+      hash.update(itemCanonical(i)).update("\0");
+    }
+    appendHistoryDigest(hash, replacement);
+    return hash.digest("hex");
+  }
+
   return {
     contents,
     length: contents.length,
@@ -294,7 +311,9 @@ export function createHistoryDigestTape(contents, { cacheKey, cacheGroup = "cano
     itemCanonical,
     digests,
     digestAt,
+    digestWithReplacedLast,
     sliceDigest,
+    sliceDigestWithReplacedLast,
     recoveryDigests,
   };
 }
@@ -383,6 +402,91 @@ export function nativeUserRequest(item) {
   return found;
 }
 
+const APPENDED_SYSTEM_MESSAGE_PREAMBLE = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+const SYSTEM_MESSAGE_CLOSE = "</SYSTEM_MESSAGE>";
+
+function isAppendedSystemMessageBlock(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trimEnd();
+  if (!trimmed.startsWith(APPENDED_SYSTEM_MESSAGE_PREAMBLE) || !trimmed.endsWith(SYSTEM_MESSAGE_CLOSE)) return false;
+  let cursor = 0;
+  let blocks = 0;
+  while (cursor < trimmed.length) {
+    while (cursor < trimmed.length && /\s/.test(trimmed[cursor])) cursor++;
+    if (!trimmed.startsWith(APPENDED_SYSTEM_MESSAGE_PREAMBLE, cursor)) return false;
+    let open = cursor + APPENDED_SYSTEM_MESSAGE_PREAMBLE.length;
+    while (open < trimmed.length && /\s/.test(trimmed[open])) open++;
+    if (!trimmed.startsWith("<SYSTEM_MESSAGE>", open)) return false;
+    const nextPreamble = trimmed.indexOf("\n" + APPENDED_SYSTEM_MESSAGE_PREAMBLE, open + "<SYSTEM_MESSAGE>".length);
+    const segmentEnd = nextPreamble >= 0 ? nextPreamble : trimmed.length;
+    if (!trimmed.slice(open, segmentEnd).trimEnd().endsWith(SYSTEM_MESSAGE_CLOSE)) return false;
+    cursor = segmentEnd;
+    blocks++;
+  }
+  return blocks > 0;
+}
+
+export function applySplitSystemMessage(item, spec) {
+  if (!spec || item?.role !== "user" || !Array.isArray(item.parts)) return null;
+  const { partIndex, field, prefixEnd, systemStart } = spec;
+  if (!Number.isSafeInteger(partIndex) || partIndex < 0 || partIndex >= item.parts.length || typeof field !== "string" || !field) return null;
+  const part = item.parts[partIndex];
+  const fr = part?.functionResponse;
+  const response = fr?.response;
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, field)) return null;
+  const value = response[field];
+  if (typeof value !== "string" || !Number.isSafeInteger(prefixEnd) || !Number.isSafeInteger(systemStart)
+    || prefixEnd < 0 || prefixEnd > systemStart || systemStart >= value.length) return null;
+  const systemMessage = value.slice(systemStart);
+  if (!isAppendedSystemMessageBlock(systemMessage)) return null;
+  const parts = item.parts.slice();
+  parts[partIndex] = {
+    ...part,
+    functionResponse: {
+      ...fr,
+      response: { ...response, [field]: value.slice(0, prefixEnd) },
+    },
+  };
+  return {
+    strippedItem: { ...item, parts },
+    systemMessage,
+  };
+}
+
+export function appendedSystemMessageCandidates(item) {
+  if (item?.role !== "user" || !Array.isArray(item.parts) || !item.parts.length) return [];
+  if (!item.parts.every(part => part && typeof part === "object" && part.functionResponse && typeof part.functionResponse === "object")) return [];
+  const results = [];
+  for (let partIndex = item.parts.length - 1; partIndex >= 0; partIndex--) {
+    const response = item.parts[partIndex].functionResponse.response;
+    if (!response || typeof response !== "object" || Array.isArray(response)) continue;
+    for (const field of Object.keys(response)) {
+      const value = response[field];
+      if (typeof value !== "string" || !value.includes(APPENDED_SYSTEM_MESSAGE_PREAMBLE)) continue;
+      let searchFrom = 0;
+      let matches = 0;
+      while (searchFrom < value.length && matches < 8) {
+        const preambleAt = value.indexOf(APPENDED_SYSTEM_MESSAGE_PREAMBLE, searchFrom);
+        if (preambleAt <= 0) break;
+        searchFrom = preambleAt + 1;
+        if (value[preambleAt - 1] !== "\n") continue;
+        if (!isAppendedSystemMessageBlock(value.slice(preambleAt))) continue;
+        matches++;
+        const prefixEnds = [];
+        if (preambleAt >= 2 && value[preambleAt - 2] === "\n") prefixEnds.push(preambleAt - 2);
+        prefixEnds.push(preambleAt - 1);
+        if (preambleAt >= 3 && value[preambleAt - 2] === "\n" && value[preambleAt - 3] === "\n") prefixEnds.push(preambleAt - 3);
+        for (const prefixEnd of prefixEnds) {
+          const spec = { partIndex, field, prefixEnd, systemStart: preambleAt };
+          const applied = applySplitSystemMessage(item, spec);
+          if (applied) results.push({ spec, ...applied });
+        }
+      }
+    }
+  }
+  return results;
+}
+
 export function recoveryHistoryItem(item) {
   if (!isAntigravityUserInput(item)) return item;
   const input = nativeUserRequest(item);
@@ -440,7 +544,12 @@ export function locateRecoveryCut(contents, cut, window, tape = null) {
     const windowDigest = tape ? tape.sliceDigest(from - window.before, through + 1) : historyDigest(contents.slice(from - window.before, through + 1));
     if (windowDigest !== window.digest) continue;
     if (match) throw historyUnverified();
-    match = { from, through, parallel: cut.parallel };
+    match = {
+      from,
+      through,
+      parallel: cut.parallel,
+      ...(cut.splitSystemMessage ? { splitSystemMessage: cut.splitSystemMessage } : {}),
+    };
   }
   return match ?? null;
 }

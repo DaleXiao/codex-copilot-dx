@@ -29,7 +29,9 @@ import {
 } from "./antigravity-continuation-errors.mjs";
 import {
   antigravityHistoryDigests,
+  appendedSystemMessageCandidates,
   appendsAntigravityUserMessage,
+  applySplitSystemMessage,
   checkpointTail,
   compactedBoundary,
   createHistoryDigestTape,
@@ -237,9 +239,10 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
     const legacyPrefixes = legacyLocations.length ? rawDigestTape().digests(legacyLocations) : new Map();
 
     function positions(from, through, proof) {
-      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through, parallel: proof.parallel, coalesced: proof.coalesced };
+      const split = proof.splitSystemMessage ? { splitSystemMessage: proof.splitSystemMessage } : {};
+      if (canonicalPrefixes.get(through) === proof.fingerprint) return { from, through, parallel: proof.parallel, coalesced: proof.coalesced, ...split };
       if (codeAssist && proof.recoveryFingerprint && recoveryPrefix(through) === proof.recoveryFingerprint) {
-        return { from, through, parallel: proof.parallel, coalesced: proof.coalesced };
+        return { from, through, parallel: proof.parallel, coalesced: proof.coalesced, ...split };
       }
       if (!proof.canonical && legacyPrefixes.get(through) === proof.fingerprint) {
         return { from: boundaries[from], through: boundaries[through] };
@@ -271,10 +274,18 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
       let next = contents.length, containingCut;
       for (const cut of cuts.sort((a, b) => b.through - a.through || a.from - b.from)) {
         if (cut.through > next) {
-          if (!cut.parallel && containingCut?.coalesced && cut.from >= next) continue;
+          if (!cut.parallel && !cut.splitSystemMessage && containingCut?.coalesced && cut.from >= next) continue;
           throw historyUnverified();
         }
-        projected.splice(cut.from, cut.through - cut.from, ...projectParallelToolResults(contents, cut.from, cut.parallel));
+        let replacement;
+        if (cut.splitSystemMessage) {
+          const split = applySplitSystemMessage(contents[cut.from], cut.splitSystemMessage);
+          if (!split) throw historyUnverified();
+          replacement = [split.strippedItem, { role: "user", parts: [{ text: split.systemMessage }] }];
+        } else {
+          replacement = projectParallelToolResults(contents, cut.from, cut.parallel);
+        }
+        projected.splice(cut.from, cut.through - cut.from, ...replacement);
         next = cut.from;
         containingCut = cut;
       }
@@ -364,6 +375,52 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         if (fingerprint === waiting.value.fingerprint) {
           boundary = position;
           verifiedBoundary = position;
+        }
+      }
+    }
+    let appendedSystemMessage;
+    if (boundary === undefined && newUserInput && codeAssist && !legacy && noToolIssued && !batch
+      && (manualRecovery || canRecover)) {
+      const verifyStrippedReceipts = strippedItem => store.view(scope, owner, db => {
+        const responses = strippedItem.parts.map(part => part?.functionResponse).filter(Boolean);
+        if (!responses.length || responses.length !== strippedItem.parts.length) return false;
+        const identified = responses.filter(response => typeof response.id === "string" && response.id);
+        if (!identified.length) return true;
+        const ids = identified.map(response => index("submitted-call", response.id));
+        const receipts = db.getMany("submitted", ids);
+        return identified.every((response, n) => {
+          const receipt = receipts.get(ids[n]);
+          return receipt?.state === "sent" && receipt.value.digest === index("tool-result", canonical(response.response));
+        });
+      });
+      const end = waiting.value.checkpoint;
+      if (end > 0 && end <= through) {
+        for (const candidate of appendedSystemMessageCandidates(contents[end - 1])) {
+          if (tape.digestWithReplacedLast(end, candidate.strippedItem) === waiting.value.fingerprint
+            && verifyStrippedReceipts(candidate.strippedItem)) {
+            boundary = end;
+            verifiedBoundary = end;
+            appendedSystemMessage = { at: end - 1, spec: candidate.spec };
+            break;
+          }
+        }
+      }
+      if (boundary === undefined && waiting.value.tail?.count > 0) {
+        const { count, digest: tailDigest } = waiting.value.tail;
+        const matches = [];
+        for (let at = count; at <= through && at < waiting.value.checkpoint; at++) {
+          for (const candidate of appendedSystemMessageCandidates(contents[at - 1])) {
+            if (tape.sliceDigestWithReplacedLast(at - count, at, candidate.strippedItem) === tailDigest
+              && verifyStrippedReceipts(candidate.strippedItem)) {
+              matches.push({ at, spec: candidate.spec });
+              break;
+            }
+          }
+          if (matches.length > 1) break;
+        }
+        if (matches.length === 1) {
+          boundary = matches[0].at;
+          appendedSystemMessage = { at: matches[0].at - 1, spec: matches[0].spec };
         }
       }
     }
@@ -463,10 +520,10 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
         const keep = contents.length >= boundary + known * 2 + 1 ? known : 0;
         // A dispatched text-only recovery proves identity, not a confirmed reply.
         // Keep the existing cut's start only when the whole old request is proved.
-        let from = boundary + keep * 2, coalesced = false, legacyTextOnly = false;
-        if (newRecoveryInput && savedBoundary !== undefined && !keep) {
+        let from = appendedSystemMessage ? appendedSystemMessage.at : boundary + keep * 2, coalesced = false, legacyTextOnly = false;
+        if (!appendedSystemMessage && newRecoveryInput && savedBoundary !== undefined && !keep) {
           const prior = rewrites.find(row => row.id === waiting.id)?.value;
-          if (prior?.canonical && !prior.parallel && prior.through <= previousRecoveryInput.position
+          if (prior?.canonical && !prior.parallel && !prior.splitSystemMessage && prior.through <= previousRecoveryInput.position
             && positions(prior.from, prior.through, prior)
             && contents.slice(prior.through, boundary).every(isAntigravityUserInput)) {
             from = prior.from;
@@ -475,12 +532,13 @@ export function createAntigravityContinuation(store, { allowFamily = false, zero
             // Older writers left only user inputs between a previous cut and this one.
             for (const earlier of [...locateCuts()].sort((a, b) => b.through - a.through)) {
               if (earlier.through > from || earlier.through === earlier.from) continue;
-              if (earlier.parallel || !contents.slice(earlier.through, from).every(isAntigravityUserInput)) break;
+              if (earlier.parallel || earlier.splitSystemMessage || !contents.slice(earlier.through, from).every(isAntigravityUserInput)) break;
               from = earlier.from;
             }
           }
         }
         const cut = recoveryCut(from);
+        if (appendedSystemMessage) cut.splitSystemMessage = appendedSystemMessage.spec;
         if (coalesced) cut.coalesced = true;
         // Explicit generation failures and canonical non-legacy interruptions
         // without issued tool calls never sent a tool to Antigravity. A verified

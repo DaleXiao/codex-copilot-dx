@@ -4598,3 +4598,186 @@ test("Google sign-in mode pre-header failures, upstream 5xx, and zero-output tim
   assert.equal(native503.res.headers["x-should-retry"], "false");
   assert.equal(Object.hasOwn(native503.res.headers, "Retry-After"), false);
 });
+
+test("thinking-only empty Chat replies unwind for bounded retries and recover if SYSTEM_MESSAGE appends after retry exhaustion", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-agy-empty-sysmsg-"));
+  const store = createAntigravityContinuationStore({ home, env: {} });
+  t.after(() => { store.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  const owner = "owner", modelAlias = "ccdx-copilot-gemini-4-carbon-high";
+  const framed = (text, time) => `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n\n<ADDITIONAL_METADATA>\nCurrent local time: ${time}\n</ADDITIONAL_METADATA>`;
+  const tools = [{ functionDeclarations: [{ name: "run_command", parameters: { type: "OBJECT", properties: {} } }] }];
+  const thinkingOnlySse = () => new Response(
+    'data: {"id":"chatcmpl-empty","choices":[{"index":0,"delta":{"reasoning_content":"Waiting for task-501 to finish."}}]}\n\n'
+    + 'data: {"id":"chatcmpl-empty","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":78,"completion_tokens_details":{"reasoning_tokens":51}}}\n\n'
+    + "data: [DONE]\n\n",
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+
+  let calls = 0, behavior = "ok", lastWire = null;
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const { handler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store,
+    continuationOwner: () => owner,
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => modelAlias,
+    client: {
+      async chatCompletions(wire, options) {
+        await options.onUpstreamStart();
+        calls++;
+        lastWire = wire;
+        if (behavior === "emit-tool") {
+          return new Response(
+            `data: {"id":"chatcmpl-tool","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bg_handler_${calls}","type":"function","function":{"name":"run_command","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n`,
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (behavior === "thinking-only") return thinkingOnlySse();
+        if (behavior === "thinking-only-json") {
+          return Response.json({
+            id: "chatcmpl-empty-json",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: null, reasoning_content: "Only thinking." } }],
+            usage: { prompt_tokens: 50, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 18 } },
+          });
+        }
+        if (behavior === "ok-json") {
+          return Response.json({
+            id: "chatcmpl-ok-json",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: `json-ok-${calls}` } }],
+            usage: { prompt_tokens: 50, completion_tokens: 10 },
+          });
+        }
+        return sse(`recovered-${calls}`);
+      },
+    },
+  });
+
+  const gateway = { launch: {}, method: "streamGenerateContent", model: modelAlias };
+
+  // 1) Tool-result turn hitting thinking-only empty reply unwinds receipts so Antigravity's auto-retry succeeds.
+  behavior = "emit-tool";
+  const u1 = framed("run bg task", "09:58");
+  const issued = await invoke(handler, { sessionId: "empty-retry-ok", tools, contents: [{ role: "user", parts: [{ text: u1 }] }] }, { gateway }).done;
+  assert.equal(issued.status, 200, issued.text);
+  const callId1 = `call_bg_handler_${calls}`;
+  const bgOutput = "Tool is running as a background task with task id: task-1\n";
+  const toolReq1 = {
+    sessionId: "empty-retry-ok",
+    tools,
+    contents: [
+      { role: "user", parts: [{ text: u1 }] },
+      { role: "model", parts: [{ functionCall: { id: callId1, name: "run_command", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { id: callId1, name: "run_command", response: { output: bgOutput } } }] },
+    ],
+  };
+  behavior = "thinking-only";
+  const tracker1 = metrics.begin("antigravity", { requestId: "empty-try-1", method: "POST" });
+  const fail1 = await runWithRequestContext(
+    { requestId: "empty-try-1", streamPerformance: tracker1 },
+    () => invoke(handler, toolReq1, { gateway }).done,
+  );
+  tracker1.finish({ statusCode: fail1.status });
+  assert.equal(fail1.res.destroyed, true);
+  assert.equal(metrics.snapshot().recent_requests.at(-1)?.context?.zero_delivery_retry_allowed, 1);
+
+  behavior = "ok";
+  const retry1 = await invoke(handler, toolReq1, { gateway }).done;
+  assert.equal(retry1.status, 200, retry1.text);
+  assert.match(retry1.text, /recovered-3/);
+
+  // 2) Exhausting retry cap (default 2 -> 3 failed attempts) fences retry #4 with 409,
+  //    then appending <SYSTEM_MESSAGE> onto the trailing functionResponse still recovers on a new user turn.
+  behavior = "emit-tool";
+  const u2 = framed("run bg task 2", "09:59");
+  const issued2 = await invoke(handler, { sessionId: "empty-exhaust-sysmsg", tools, contents: [{ role: "user", parts: [{ text: u2 }] }] }, { gateway }).done;
+  assert.equal(issued2.status, 200, issued2.text);
+  const callId2 = `call_bg_handler_${calls}`;
+  const bgOutput2 = "Tool is running as a background task with task id: task-501\nLog output:\nok\r\n";
+  const baseContents = [
+    { role: "user", parts: [{ text: u2 }] },
+    { role: "model", parts: [{ functionCall: { id: callId2, name: "run_command", args: {} } }] },
+    { role: "user", parts: [{ functionResponse: { id: callId2, name: "run_command", response: { output: bgOutput2 } } }] },
+  ];
+  behavior = "thinking-only";
+  for (let i = 0; i < 3; i++) {
+    const failed = await invoke(handler, { sessionId: "empty-exhaust-sysmsg", tools, contents: baseContents }, { gateway }).done;
+    assert.equal(failed.res.destroyed, true, `attempt ${i + 1}`);
+  }
+  const callsAfterExhaust = calls;
+  behavior = "ok";
+  const fenced = await invoke(handler, { sessionId: "empty-exhaust-sysmsg", tools, contents: baseContents }, { gateway }).done;
+  assert.equal(fenced.status, 409, fenced.text);
+  assert.equal(fenced.res.headers["x-should-retry"], "false");
+  assert.equal(calls, callsAfterExhaust);
+
+  const sysMsg = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nTask id \"task-501\" finished with result: exit code 1\n</SYSTEM_MESSAGE>";
+  const mutatedTurn = {
+    role: "user",
+    parts: [{ functionResponse: { id: callId2, name: "run_command", response: { output: `${bgOutput2}\n\n${sysMsg}` } } }],
+  };
+  const userFollowUp = { role: "user", parts: [{ text: framed("这是怎么了", "10:05") }] };
+  const recovered = await invoke(handler, {
+    sessionId: "empty-exhaust-sysmsg",
+    tools,
+    contents: [baseContents[0], baseContents[1], mutatedTurn, userFollowUp],
+  }, { gateway }).done;
+  assert.equal(recovered.status, 200, recovered.text);
+  assert.equal(calls, callsAfterExhaust + 1);
+  assert.equal(JSON.parse(lastWire.messages.find(m => m.role === "tool").content).output, bgOutput2);
+  assert.ok(lastWire.messages.some(m => m.role === "user" && m.content === sysMsg));
+
+  // Subsequent turn after recovery succeeds cleanly too.
+  const nextTurn = await invoke(handler, {
+    sessionId: "empty-exhaust-sysmsg",
+    tools,
+    contents: [
+      baseContents[0],
+      baseContents[1],
+      mutatedTurn,
+      userFollowUp,
+      { role: "model", parts: [{ text: `recovered-${calls}` }] },
+      { role: "user", parts: [{ text: framed("继续", "10:06") }] },
+    ],
+  }, { gateway }).done;
+  assert.equal(nextTurn.status, 200, nextTurn.text);
+
+  // 3) Non-streaming JSON thinking-only reply also unwinds for bounded retry.
+  const jsonGateway = { launch: {}, method: "generateContent", model: modelAlias };
+  const jsonReq = { sessionId: "empty-json-retry", contents: [{ role: "user", parts: [{ text: framed("json turn", "10:10") }] }] };
+  behavior = "thinking-only-json";
+  const jsonFail = await invoke(handler, jsonReq, { gateway: jsonGateway }).done;
+  assert.equal(jsonFail.status, 502, jsonFail.text);
+  assert.equal(jsonFail.res.headers["x-should-retry"], undefined);
+  behavior = "ok-json";
+  const jsonRetry = await invoke(handler, jsonReq, { gateway: jsonGateway }).done;
+  assert.equal(jsonRetry.status, 200, jsonRetry.text);
+  assert.match(jsonRetry.text, /json-ok-/);
+
+  // 4) zeroDeliveryRetries: 0 disables thinking-only empty reply retry immediately.
+  let strictCalls = 0;
+  const { handler: strictHandler } = fixture({
+    models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+    continuationStore: store,
+    continuationOwner: () => owner,
+    sourceProfile: () => "profile",
+    guardSource: () => "profile",
+    resolveCopilotConversationModel: () => modelAlias,
+    zeroDeliveryRetries: 0,
+    client: {
+      async chatCompletions(_wire, options) {
+        await options.onUpstreamStart();
+        strictCalls++;
+        return strictCalls === 1 ? thinkingOnlySse() : sse("should not run");
+      },
+    },
+  });
+  const strictReq = { sessionId: "strict-empty-reply", contents: [{ role: "user", parts: [{ text: framed("strict empty", "10:12") }] }] };
+  const strictFail = await invoke(strictHandler, strictReq, { gateway }).done;
+  assert.equal(strictFail.res.destroyed, true);
+  assert.equal(strictCalls, 1);
+  const strictRetry = await invoke(strictHandler, strictReq, { gateway }).done;
+  assert.equal(strictRetry.status, 409, strictRetry.text);
+  assert.equal(strictRetry.res.headers["x-should-retry"], "false");
+  assert.equal(strictCalls, 1);
+});

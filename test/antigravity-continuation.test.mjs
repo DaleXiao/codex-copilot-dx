@@ -1539,3 +1539,146 @@ test("countStaleRecoveries streams with backlog > 20 and invalidates cache acros
   assert.equal(engine.countStaleRecoveries(owner), 10);
   assert.equal(scans, 6);
 });
+
+test("an interrupted turn after a functionResponse recovers when Antigravity appends a SYSTEM_MESSAGE suffix", t => {
+  const { open } = fixture(t), owner = "owner", scope = "scope-sysmsg";
+  const store = open(), engine = createAntigravityContinuation(store);
+  const tools = [{ functionDeclarations: [{ name: "run_command" }] }];
+  const prepare = contents => engine.prepare(scope, owner, { contents, tools }, [], true, undefined, { codeAssist: true });
+  const convert = attempt => antigravityToChat(attempt.restoreSettledHistory(attempt.request), {
+    model: "fixture-chat", verifyTools: parts => attempt.verifyTools(parts),
+  }).chat;
+  const authored = (text, time = "2026-12-24T10:05:59+08:00") => user(
+    `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${time}.\n</ADDITIONAL_METADATA>`,
+  );
+  const preamble = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+  const sysMsg = `${preamble}\n\n<SYSTEM_MESSAGE>\n[Message] task-501 finished with exit code 1.\n</SYSTEM_MESSAGE>`;
+
+  const prefix = [
+    user("confirmed context 1"),
+    modelText("ack 1"),
+    user("confirmed context 2"),
+    modelText("ack 2"),
+    user("run the background command"),
+  ];
+  const call = { id: "call_bg_501", name: "run_command", args: { CommandLine: "gh auth status" } };
+  const callTurn = { role: "model", parts: [{ functionCall: call }] };
+  const originalOutput = "Tool is running as a background task with task id: task-501\nLog output:\nok\r\n";
+  const resultTurn = { role: "user", parts: [{ functionResponse: { id: call.id, name: call.name, response: { output: originalOutput } } }] };
+
+  const first = prepare(prefix);
+  first.begin(convert(first), undefined, { requestId: "req-1" });
+  first.finish([call]);
+
+  // Turn after background task tool response enters unknown state (no tools issued, no replyNotDelivered).
+  const interrupted = prepare([...prefix, callTurn, resultTurn]);
+  interrupted.begin(convert(interrupted), undefined, { requestId: "req-2" });
+  interrupted.headersReceived();
+  interrupted.end();
+
+  // Antigravity appends <SYSTEM_MESSAGE> directly onto the trailing functionResponse output.
+  const mutatedResult = {
+    role: "user",
+    parts: [{ functionResponse: { id: call.id, name: call.name, response: { output: `${originalOutput}\n\n${sysMsg}` } } }],
+  };
+
+  // 1) Wakeup turn with only the mutated functionResponse still asks for a new user message.
+  assert.throws(() => prepare([...prefix, callTurn, mutatedResult]), {
+    code: "ccdx_antigravity_continuation_outcome_unknown",
+    reconnectRequestId: "req-2",
+  });
+
+  // 2) Tampering with original tool output before <SYSTEM_MESSAGE> is still rejected.
+  const fresh = authored("这是怎么了", "2026-12-24T10:05:59+08:00");
+  const tamperedPrefix = structuredClone(mutatedResult);
+  tamperedPrefix.parts[0].functionResponse.response.output = `TAMPERED\n\n${sysMsg}`;
+  assert.throws(() => prepare([...prefix, callTurn, tamperedPrefix, fresh]), {
+    code: "ccdx_antigravity_continuation_history_unverified",
+  });
+
+  // 3) Arbitrary non-SYSTEM_MESSAGE suffix is still rejected.
+  const nonSysSuffix = structuredClone(resultTurn);
+  nonSysSuffix.parts[0].functionResponse.response.output = `${originalOutput}\n\nArbitrary extra text`;
+  assert.throws(() => prepare([...prefix, callTurn, nonSysSuffix, fresh]), {
+    code: "ccdx_antigravity_continuation_history_unverified",
+  });
+
+  // 4) Unframed user message recovers text-only; framed App turn recovers with full tools.
+  const unframed = prepare([...prefix, callTurn, mutatedResult, user("continue without framing")]);
+  assert.equal(unframed.recovering.id, interrupted.id);
+  assert.equal(unframed.recovering.normalTools, false);
+  assert.equal(unframed.request.toolConfig.functionCallingConfig.mode, "NONE");
+
+  const resumed = prepare([...prefix, callTurn, mutatedResult, authored("earlier failed msg", "2026-12-24T10:05:59+08:00"), fresh]);
+  assert.equal(resumed.recovering.id, interrupted.id);
+  assert.equal(resumed.recovering.normalTools, true);
+  assert.deepEqual(resumed.request.tools, tools);
+  assert.equal(resumed.request.toolConfig, undefined);
+  assert.deepEqual(resumed.request.contents, [
+    ...prefix,
+    callTurn,
+    resultTurn,
+    { role: "user", parts: [{ text: sysMsg }] },
+    fresh,
+  ]);
+  resumed.begin(convert(resumed), undefined, { requestId: "req-3" });
+  resumed.finish([]);
+
+  // 5) Subsequent normal turn keeps projecting the split cleanly without tool_result_conflict.
+  const followUp = authored("继续提交 PR", "2026-12-24T10:06:30+08:00");
+  const next = prepare([...prefix, callTurn, mutatedResult, authored("earlier failed msg", "2026-12-24T10:05:59+08:00"), fresh, modelText("已恢复"), followUp]);
+  assert.deepEqual(next.request.contents, [
+    ...prefix,
+    callTurn,
+    resultTurn,
+    { role: "user", parts: [{ text: sysMsg }] },
+    fresh,
+    modelText("已恢复"),
+    followUp,
+  ]);
+  next.begin(convert(next), undefined, { requestId: "req-4" });
+  next.finish([]);
+
+  // 6) Compaction dropping early turns still locates and applies the splitSystemMessage rewrite.
+  const compacted = prepare([
+    user("compacted summary"),
+    ...prefix.slice(2),
+    callTurn,
+    mutatedResult,
+    authored("earlier failed msg", "2026-12-24T10:05:59+08:00"),
+    fresh,
+    modelText("已恢复"),
+    followUp,
+    modelText("done"),
+    authored("post-compaction check", "2026-12-24T10:07:00+08:00"),
+  ]);
+  assert.equal(compacted.request.contents[5].parts[0].functionResponse.response.output, originalOutput);
+  assert.equal(compacted.request.contents[6].parts[0].text, sysMsg);
+  compacted.begin(convert(compacted), undefined, { requestId: "req-5" });
+  compacted.finish([]);
+
+  // 7) Multiple concatenated <SYSTEM_MESSAGE> blocks + compacted tail recovery before recovery turn.
+  const scope2 = "scope-sysmsg-compacted";
+  const prepare2 = contents => engine.prepare(scope2, owner, { contents, tools }, [], true, undefined, { codeAssist: true });
+  const first2 = prepare2(prefix);
+  first2.begin(convert(first2), undefined, { requestId: "req-c1" });
+  first2.finish([call]);
+  const interrupted2 = prepare2([...prefix, callTurn, resultTurn]);
+  interrupted2.begin(convert(interrupted2), undefined, { requestId: "req-c2" });
+  interrupted2.headersReceived();
+  interrupted2.end();
+  const sysMsg2 = `${preamble}\n\n<SYSTEM_MESSAGE>\n[Message] task-502 finished.\n</SYSTEM_MESSAGE>`;
+  const doubleMutated = {
+    role: "user",
+    parts: [{ functionResponse: { id: call.id, name: call.name, response: { output: `${originalOutput}\n\n${sysMsg}\n\n${sysMsg2}` } } }],
+  };
+  const compactedFresh = authored("compacted recovery", "2026-12-24T10:08:00+08:00");
+  // Drop first 2 turns of prefix so checkpoint(7) no longer matches, forcing tail(3) match.
+  const compactedResumed = prepare2([prefix[2], prefix[3], prefix[4], callTurn, doubleMutated, compactedFresh]);
+  assert.equal(compactedResumed.recovering.id, interrupted2.id);
+  assert.equal(compactedResumed.recovering.normalTools, false);
+  assert.equal(compactedResumed.request.contents[4].parts[0].functionResponse.response.output, originalOutput);
+  assert.equal(compactedResumed.request.contents[5].parts[0].text, `${sysMsg}\n\n${sysMsg2}`);
+  compactedResumed.begin(convert(compactedResumed), undefined, { requestId: "req-c3" });
+  compactedResumed.finish([]);
+});

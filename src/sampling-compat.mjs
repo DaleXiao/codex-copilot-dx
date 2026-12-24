@@ -137,14 +137,24 @@ export function samplingThinkingState(api, body) {
     const tc = isPlainObject(gc?.thinkingConfig) ? gc.thinkingConfig
       : isPlainObject(gc?.thinking_config) ? gc.thinking_config : null;
     if (!tc) return "default";
-    const budget = tc.thinkingBudget ?? tc.thinking_budget;
+    const rawBudget = tc.thinkingBudget ?? tc.thinking_budget;
+    const budget = typeof rawBudget === "number" && Number.isFinite(rawBudget)
+      ? rawBudget
+      : typeof rawBudget === "string" && /^-?\d+$/.test(rawBudget.trim())
+        ? Number(rawBudget.trim())
+        : null;
     if (budget === 0) return "off";
-    const level = tc.thinkingLevel ?? tc.thinking_level;
-    if (typeof level === "string" && level.trim().toLowerCase() === "none") return "off";
-    return "on";
+    const rawLevel = tc.thinkingLevel ?? tc.thinking_level;
+    const level = typeof rawLevel === "string" ? rawLevel.trim().toLowerCase() : "";
+    if (level === "none") return "off";
+    if (level && level !== "thinking_level_unspecified") return "on";
+    if (budget !== null && budget > 0) return "on";
+    return "default";
   }
-  if (typeof body.thinking?.type === "string" && body.thinking.type) {
-    return body.thinking.type === "disabled" ? "off" : "on";
+  if (typeof body.thinking?.type === "string" && body.thinking.type.trim()) {
+    const thinkingType = body.thinking.type.trim().toLowerCase();
+    if (thinkingType === "disabled") return "off";
+    if (thinkingType !== "auto") return "on";
   }
   if (typeof body.enable_thinking === "boolean") {
     return body.enable_thinking ? "on" : "off";

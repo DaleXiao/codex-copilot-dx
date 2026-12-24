@@ -142,6 +142,13 @@ test("samplingThinkingState and applyLearnedSamplingPolicy scope modes and prese
   assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }), "off");
   assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "NONE" } } }), "off");
   assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "HIGH" } } }), "on");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: {} } }), "default");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED" } } }), "default");
+  assert.equal(samplingThinkingState("gemini", { generation_config: { thinking_config: { thinking_level: "thinking_level_unspecified" } } }), "default");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED", includeThoughts: true } } }), "default");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingBudget: -1 } } }), "default");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED", thinkingBudget: 1024 } } }), "on");
+  assert.equal(samplingThinkingState("gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED", thinkingBudget: 0 } } }), "off");
 
   const original = { model: "m", messages: [] };
   const unchanged = applyLearnedSamplingPolicy(original, "chat", { temperature: { kind: "omit" } });
@@ -449,6 +456,83 @@ test("conflicting fixed-value and unsupported sampling refusal surfaces unchange
     assert.equal(calls, 1);
     const body = await res.json();
     assert.notEqual(body.error.upstream_code, "ccdx_sampling_parameter_refused");
+  } finally {
+    await provider.close();
+  }
+});
+
+test("Gemini THINKING_LEVEL_UNSPECIFIED uses default scope and does not inherit HIGH sampling overrides", async () => {
+  const seen = [];
+  const provider = makeProvider(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    seen.push(body);
+    const level = body.generationConfig?.thinkingConfig?.thinkingLevel;
+    if (level === "HIGH" && body.generationConfig?.temperature !== 1) {
+      return Response.json(
+        { error: { message: "Invalid generationConfig.temperature: only 1 is allowed for this model" } },
+        { status: 400 },
+      );
+    }
+    return Response.json({ candidates: [] });
+  });
+
+  try {
+    // 1) Explicit default (THINKING_LEVEL_UNSPECIFIED) with temperature 0.6 succeeds as-is
+    const before = await provider.client.gemini({
+      model: "gemini-2.5-pro",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "default before" }] }],
+        generationConfig: {
+          temperature: 0.6,
+          thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED" },
+        },
+      },
+    });
+    assert.equal(before.status, 200);
+    assert.equal(seen[0].generationConfig.temperature, 0.6);
+
+    // 2) HIGH request learns fixed temperature=1 via single retry
+    const high1 = await provider.client.gemini({
+      model: "gemini-2.5-pro",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "high once" }] }],
+        generationConfig: {
+          temperature: 0.6,
+          thinkingConfig: { thinkingLevel: "HIGH" },
+        },
+      },
+    });
+    assert.equal(high1.status, 200);
+    assert.equal(seen[1].generationConfig.temperature, 0.6);
+    assert.equal(seen[2].generationConfig.temperature, 1);
+
+    // 3) Re-sending THINKING_LEVEL_UNSPECIFIED must keep temperature=0.6 (default scope, not HIGH)
+    const after = await provider.client.gemini({
+      model: "gemini-2.5-pro",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "default after" }] }],
+        generationConfig: {
+          temperature: 0.6,
+          thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED" },
+        },
+      },
+    });
+    assert.equal(after.status, 200);
+    assert.equal(seen[3].generationConfig.temperature, 0.6);
+
+    // 4) Subsequent HIGH request still proactively applies learned temperature=1
+    const high2 = await provider.client.gemini({
+      model: "gemini-2.5-pro",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "high twice" }] }],
+        generationConfig: {
+          temperature: 0.6,
+          thinkingConfig: { thinkingLevel: "HIGH" },
+        },
+      },
+    });
+    assert.equal(high2.status, 200);
+    assert.equal(seen[4].generationConfig.temperature, 1);
   } finally {
     await provider.close();
   }

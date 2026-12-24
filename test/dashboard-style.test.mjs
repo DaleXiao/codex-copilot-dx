@@ -42,7 +42,7 @@ test("sidebar views keep dedicated business capabilities with their clients", ()
     assert.match(html, new RegExp('data-view="' + route + '"'));
   }
   const codex = html.slice(html.indexOf('data-view="codex"'), html.indexOf('data-view="claude"'));
-  for (const id of ["runtime-resources", "prediction-settings", "additional-capabilities"]) assert.ok(codex.includes('id="' + id + '"'));
+  for (const id of ["runtime-resources", "codex-request-limits", "prediction-settings", "additional-capabilities"]) assert.ok(codex.includes('id="' + id + '"'));
   assert.match(html, /SERVICE REQUESTS/);assert.doesNotMatch(html, /CODEX REQUESTS/);
   assert.match(css, /\[hidden\] \{ display: none !important;/);
   assert.match(css, /@media \(max-width: 640px\)/);

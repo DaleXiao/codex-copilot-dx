@@ -42,6 +42,7 @@ import {
   setResponseHistoryPressureRoot,
 } from "./responses-request.mjs";
 import { status } from "./status.mjs";
+import { codexRawBodyLimitPreference } from "./user-settings.mjs";
 import { currentRequestContext, observeRequestedModel, requestPurpose } from "./request-context.mjs";
 import { endStreamWithError } from "./stream-errors.mjs";
 import { createSseKeepalive } from "./sse-keepalive.mjs";
@@ -287,7 +288,12 @@ async function prepareIncomingResponsesRequest(req, res, options, lifecycle, { c
   const releaseRequest = await measureRequestStageAsync("admission", () => options.acquireRequest(req, { signal: abort.signal, streamingBody: true }));
   onReleaseRequest(releaseRequest);
   abort.setTimeout(options.requestBodyTimeoutMs, "request_body_timeout");
-  let parsed = await measureRequestStageAsync("body", () => readJsonBody(req, { admission: releaseRequest, signal: abort.signal }));
+  const codexRawBodyLimit = codexRawBodyLimitPreference(options.responsesPayloadOptions).bytes;
+  let parsed = await measureRequestStageAsync("body", () => readJsonBody(req, {
+    admission: releaseRequest,
+    maxCompressedBodyBytes: codexRawBodyLimit,
+    signal: abort.signal,
+  }));
   if (compaction) markCompactionPurpose(req);
   observeRequestedModel(parsed);
   markRequestObservation({ max_output_tokens_requested: parsed?.max_output_tokens });

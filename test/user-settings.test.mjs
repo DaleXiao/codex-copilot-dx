@@ -380,3 +380,39 @@ test("user settings: Copilot outbound body limit validates bounds, preserves unr
   assert.throws(() => readUserSettings({ env, home, strict: true }), /upstream_body_limit_mib/);
   assert.throws(() => writeUpstreamBodyLimitMib(40, { env, home }), /upstream_body_limit_mib/);
 });
+
+test("user settings: Codex compressed body limit validates bounds, preserves unrelated keys and honors env override", async t => {
+  const { codexRawBodyLimitPreference, writeCodexRawBodyLimitMib, writeAutoReviewModel } = await import("../src/user-settings.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-settings-codex-raw-limit-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const MIB = 1024 * 1024;
+  writeAutoReviewModel("gpt-5.6-sol", { env, home });
+  assert.deepEqual(codexRawBodyLimitPreference({ env, home }), {
+    bytes: 64 * MIB, mib: 64, source: "default",
+  });
+  assert.equal(writeCodexRawBodyLimitMib(128, { env, home }), true);
+  if (process.platform !== "win32") assert.equal(fs.statSync(userSettingsPath({ env, home })).mode & 0o777, 0o600);
+  assert.deepEqual(codexRawBodyLimitPreference({ env, home }), {
+    bytes: 128 * MIB, mib: 128, source: "settings",
+  });
+  assert.equal(writeCodexRawBodyLimitMib(64, { env, home }), true);
+  assert.equal(codexRawBodyLimitPreference({ env, home }).mib, 64);
+  assert.equal(writeCodexRawBodyLimitMib(256, { env, home }), true);
+  assert.equal(codexRawBodyLimitPreference({ env, home }).mib, 256);
+  assert.deepEqual(codexRawBodyLimitPreference({ env: { CCDX_MAX_BODY_BYTES: String(96 * MIB) }, home }), {
+    bytes: 96 * MIB, source: "environment",
+  });
+  for (const invalid of [63, 257, 128.5, "128", 0, -1]) {
+    assert.throws(() => writeCodexRawBodyLimitMib(invalid, { env, home }), /64 to 256 MiB/);
+  }
+  assert.equal(writeCodexRawBodyLimitMib(null, { env, home }), true);
+  assert.equal(writeCodexRawBodyLimitMib(null, { env, home }), false);
+  assert.deepEqual(readUserSettings({ env, home }), { auto_review_model: "gpt-5.6-sol" });
+
+  fs.writeFileSync(userSettingsPath({ env, home }), JSON.stringify({ codex_raw_body_limit_mib: 999, auto_review_model: "gpt-5.6-sol" }));
+  assert.deepEqual(readUserSettings({ env, home }), { auto_review_model: "gpt-5.6-sol" });
+  assert.equal(codexRawBodyLimitPreference({ env, home }).source, "default");
+  assert.throws(() => readUserSettings({ env, home, strict: true }), /codex_raw_body_limit_mib/);
+  assert.throws(() => writeCodexRawBodyLimitMib(128, { env, home }), /codex_raw_body_limit_mib/);
+});

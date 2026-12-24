@@ -821,6 +821,113 @@ test("dashboard exposes Antigravity request-limit link and wires Copilot outboun
   assert.equal(localized.get("upstream-body-limit-note"), "ccdx_upstream_limit_invalid");
 });
 
+test("dashboard Codex request limits panel validates, saves, resets and locks compressed limit controls", async () => {
+  const featuresScript = readFileSync(new URL("../src/dashboard/features.js", import.meta.url), "utf8");
+  const codexSection = html.slice(html.indexOf('data-view="codex"'), html.indexOf('data-view="claude"'));
+  assert.match(codexSection, /id="codex-request-limits"/);
+  assert.match(codexSection, /id="codex-raw-body-limit"[^>]*min="64"[^>]*max="256"/);
+  assert.match(codexSection, /id="codex-raw-body-limit-save"/);
+  assert.match(codexSection, /id="codex-raw-body-limit-default"/);
+  assert.match(codexSection, /id="codex-open-limits"[^>]*data-open-limits="1"/);
+
+  const nodes = new Map();
+  const makeNode = id => ({
+    id,
+    value: "",
+    valueAsNumber: NaN,
+    disabled: false,
+    checked: false,
+    hidden: false,
+    dataset: {},
+    listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    checkValidity() { return Number.isSafeInteger(this.valueAsNumber) && this.valueAsNumber >= 64 && this.valueAsNumber <= 256; },
+    contains() { return false; },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    replaceChildren() {},
+    append() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+  });
+  const el = id => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
+  const calls = [];
+  const context = {
+    document: { activeElement: null, createElement: () => makeNode("dyn") },
+    window: { confirm: () => true },
+    ccdxLanguage: dashboardLanguage,
+    setTimeout,
+  };
+  runInNewContext(featuresScript, context);
+  const localized = new Map();
+  const features = context.ccdxDashboardFeatures.create({
+    element: el,
+    localize(node, key) { localized.set(node.id, key); },
+    async change(body) {
+      calls.push(body);
+      const mib = body.mib === null ? 64 : body.mib;
+      return {
+        decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+        inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+        upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+        codex_raw_body: { bytes: mib * 1048576, mib, source: body.mib === null ? "default" : "settings" },
+      };
+    },
+  });
+
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+    codex_raw_body: { bytes: 64 * 1048576, mib: 64, source: "default" },
+  });
+  assert.equal(el("codex-raw-body-limit").value, 64);
+  assert.equal(el("codex-raw-body-limit").disabled, false);
+  assert.equal(localized.get("codex-raw-body-limit-note"), "codex_raw_body_limit_immediate");
+
+  el("codex-raw-body-limit").value = "257";
+  el("codex-raw-body-limit").valueAsNumber = 257;
+  el("codex-raw-body-limit").listeners.input[0]();
+  el("codex-raw-body-limit-save").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
+  assert.equal(localized.get("codex-raw-body-limit-note"), "ccdx_codex_raw_limit_invalid");
+
+  el("codex-raw-body-limit").value = "128";
+  el("codex-raw-body-limit").valueAsNumber = 128;
+  el("codex-raw-body-limit-save").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual({ ...calls[0] }, { action: "codex_raw_body_limit", mib: 128 });
+  assert.equal(el("codex-raw-body-limit").value, 128);
+
+  el("codex-raw-body-limit-default").listeners.click[0]();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual({ ...calls[1] }, { action: "codex_raw_body_limit", mib: null });
+  assert.equal(el("codex-raw-body-limit").value, 64);
+
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+    codex_raw_body: { bytes: 96 * 1048576, source: "environment" },
+  });
+  assert.equal(el("codex-raw-body-limit").value, 96);
+  assert.equal(el("codex-raw-body-limit").disabled, true);
+  assert.equal(el("codex-raw-body-limit-save").disabled, true);
+  assert.equal(el("codex-raw-body-limit-default").disabled, true);
+  assert.equal(localized.get("codex-raw-body-limit-note"), "controlled_by_environment");
+
+  localized.set("codex-raw-body-limit-note", "ccdx_codex_raw_limit_invalid");
+  features.render({
+    decoded_body: { bytes: 128 * 1048576, mib: 128, source: "default" },
+    inflight_body: { bytes: 32 * 1048576, mib: 32, source: "default" },
+    upstream_body: { bytes: 30 * 1048576, mib: 30, source: "default" },
+    codex_raw_body: { bytes: 64 * 1048576, mib: 64, source: "default" },
+  }, { notes: false });
+  assert.equal(localized.get("codex-raw-body-limit-note"), "ccdx_codex_raw_limit_invalid");
+});
+
 test("language.set skips redundant DOM text and attribute writes while preserving live language switches", () => {
   const attrs = new Map();
   let textWrites = 0, attrWrites = 0, textValue = "";

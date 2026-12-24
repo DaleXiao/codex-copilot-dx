@@ -267,12 +267,16 @@ function parseRequestJson(text) {
 export async function readJsonBody(req, {
   admission,
   maxBodyBytes,
+  maxCompressedBodyBytes,
   maxDecodedBodyBytes = MAX_DECODED_BODY_BYTES,
   signal,
   parse = parseRequestJson,
 } = {}) {
   const hasExplicitMaxBody = maxBodyBytes !== undefined;
   const rawLimit = hasExplicitMaxBody ? maxBodyBytes : MAX_BODY_BYTES;
+  const compressedRawLimit = hasExplicitMaxBody
+    ? rawLimit
+    : (Number.isFinite(maxCompressedBodyBytes) && maxCompressedBodyBytes > 0 ? maxCompressedBodyBytes : rawLimit);
   if (signal?.aborted) throw admissionAbortError(signal);
   const encoding = req.headers?.["content-encoding"];
   if (!encoding || encoding === "identity" || contentEncodings(encoding).every(value => value === "identity")) {
@@ -285,7 +289,7 @@ export async function readJsonBody(req, {
       : Number.POSITIVE_INFINITY;
     return parse(await readIdentityText(req, identityRawLimit, maxDecodedBodyBytes, signal, admission));
   }
-  let buffer = await readRequestBuffer(req, rawLimit, signal, admission?.growUpload);
+  let buffer = await readRequestBuffer(req, compressedRawLimit, signal, admission?.growUpload);
   admission?.resize?.(buffer.length);
   let releaseDecompression = () => {};
   let decodedReservation;

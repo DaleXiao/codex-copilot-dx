@@ -13,7 +13,7 @@ function outputCapture() {
   return { write(chunk) { value += chunk; }, value: () => value };
 }
 
-function statusResponse(decodedBytes = 128 * 1024 * 1024, upstreamBytes = 30 * 1024 * 1024) {
+function statusResponse(decodedBytes = 128 * 1024 * 1024, upstreamBytes = 30 * 1024 * 1024, codexRawBytes = 64 * 1024 * 1024) {
   return Response.json({
     ok: true,
     name: "codex-copilot-dx",
@@ -23,6 +23,7 @@ function statusResponse(decodedBytes = 128 * 1024 * 1024, upstreamBytes = 30 * 1
       max_body_bytes: 64 * 1024 * 1024,
       max_decoded_body_bytes: decodedBytes,
       max_upstream_body_bytes: upstreamBytes,
+      max_codex_raw_body_bytes: codexRawBytes,
     },
   });
 }
@@ -40,6 +41,8 @@ test("limits CLI reads configured and running limits without changing settings",
     assert.match(output.value(), /Running decoded request body: 128 MiB/);
     assert.match(output.value(), /Configured Copilot outbound request body: 30 MiB \(default, applies immediately\)/);
     assert.match(output.value(), /Running Copilot outbound request body: 30 MiB/);
+    assert.match(output.value(), /Configured Codex compressed request body: 64 MiB \(default, applies immediately\)/);
+    assert.match(output.value(), /Running Codex compressed request body: 64 MiB/);
     assert.match(output.value(), /Raw request body: 64 MiB \(running\)/);
     assert.doesNotMatch(output.value(), /Restart ccdx/);
     assert.deepEqual(calls, [{ url: "http://127.0.0.1:2026/_ccdx/status", method: undefined }]);

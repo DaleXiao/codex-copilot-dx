@@ -25,11 +25,15 @@ const RESPONSE_HISTORY_MAX_MIB_KEY = "response_history_max_mib";
 const DECODED_BODY_LIMIT_MIB_KEY = "decoded_body_limit_mib";
 const INFLIGHT_BODY_LIMIT_MIB_KEY = "inflight_body_limit_mib";
 const UPSTREAM_BODY_LIMIT_MIB_KEY = "upstream_body_limit_mib";
+const CODEX_RAW_BODY_LIMIT_MIB_KEY = "codex_raw_body_limit_mib";
 export const INFLIGHT_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxInflightBodyBytes / MIB;
 export const INFLIGHT_BODY_LIMIT_MAX_MIB = 128;
 export const UPSTREAM_BODY_LIMIT_MIN_MIB = 8;
 export const UPSTREAM_BODY_LIMIT_DEFAULT_MIB = 30;
 export const UPSTREAM_BODY_LIMIT_MAX_MIB = 64;
+export const CODEX_RAW_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxBodyBytes / MIB;
+export const CODEX_RAW_BODY_LIMIT_DEFAULT_MIB = RUNTIME_DEFAULTS.maxBodyBytes / MIB;
+export const CODEX_RAW_BODY_LIMIT_MAX_MIB = 256;
 const SERVICE_FLAGS = ["terminal_animation_enabled", "open_webui", "image_enabled", "prediction_enabled", "context_compaction_enabled", "codex_auto_launch", "codex_visualize_enabled"];
 const DECODED_BODY_LIMIT_MIN_MIB = RUNTIME_DEFAULTS.maxDecodedBodyBytes / MIB;
 const DECODED_BODY_LIMIT_MAX_MIB = 512;
@@ -132,6 +136,10 @@ export function readUserSettings({ env = process.env, home = os.homedir(), stric
     if (Object.hasOwn(parsed, UPSTREAM_BODY_LIMIT_MIB_KEY) && !validUpstreamBodyLimit(parsed[UPSTREAM_BODY_LIMIT_MIB_KEY])) {
       if (strict) throw invalidSettings(filePath, `${UPSTREAM_BODY_LIMIT_MIB_KEY} must be an integer from ${UPSTREAM_BODY_LIMIT_MIN_MIB} to ${UPSTREAM_BODY_LIMIT_MAX_MIB}`);
       delete parsed[UPSTREAM_BODY_LIMIT_MIB_KEY];
+    }
+    if (Object.hasOwn(parsed, CODEX_RAW_BODY_LIMIT_MIB_KEY) && !validCodexRawBodyLimit(parsed[CODEX_RAW_BODY_LIMIT_MIB_KEY])) {
+      if (strict) throw invalidSettings(filePath, `${CODEX_RAW_BODY_LIMIT_MIB_KEY} must be an integer from ${CODEX_RAW_BODY_LIMIT_MIN_MIB} to ${CODEX_RAW_BODY_LIMIT_MAX_MIB}`);
+      delete parsed[CODEX_RAW_BODY_LIMIT_MIB_KEY];
     }
     return parsed;
   } catch (error) {
@@ -272,8 +280,11 @@ export function writeInflightBodyLimitMib(mib, options = {}) {
 const validUpstreamBodyLimit = mib => Number.isSafeInteger(mib)
   && mib >= UPSTREAM_BODY_LIMIT_MIN_MIB && mib <= UPSTREAM_BODY_LIMIT_MAX_MIB;
 
-const UPSTREAM_LIMIT_CACHE_MAX = 32;
-const upstreamLimitCache = new Map();
+const validCodexRawBodyLimit = mib => Number.isSafeInteger(mib)
+  && mib >= CODEX_RAW_BODY_LIMIT_MIN_MIB && mib <= CODEX_RAW_BODY_LIMIT_MAX_MIB;
+
+const SETTING_LIMIT_CACHE_MAX = 32;
+const limitSettingsCache = new Map();
 
 function settingsFileVersion(filePath) {
   try {
@@ -285,21 +296,26 @@ function settingsFileVersion(filePath) {
   }
 }
 
-function readCachedUpstreamBodyLimitMib({ env, home }) {
+function readCachedLimitSettings({ env, home }) {
   const filePath = userSettingsPath({ env, home });
   const version = settingsFileVersion(filePath);
   if (version !== null) {
-    const cached = upstreamLimitCache.get(filePath);
-    if (cached && cached.version === version) return cached.mib;
+    const cached = limitSettingsCache.get(filePath);
+    if (cached && cached.version === version) return cached;
   }
-  const mib = version === "ENOENT" ? undefined : readUserSettings({ env, home })[UPSTREAM_BODY_LIMIT_MIB_KEY];
+  const settings = version === "ENOENT" ? {} : readUserSettings({ env, home });
+  const entry = {
+    version,
+    upstreamMib: settings[UPSTREAM_BODY_LIMIT_MIB_KEY],
+    codexRawMib: settings[CODEX_RAW_BODY_LIMIT_MIB_KEY],
+  };
   if (version !== null) {
-    if (upstreamLimitCache.size >= UPSTREAM_LIMIT_CACHE_MAX && !upstreamLimitCache.has(filePath)) {
-      upstreamLimitCache.delete(upstreamLimitCache.keys().next().value);
+    if (limitSettingsCache.size >= SETTING_LIMIT_CACHE_MAX && !limitSettingsCache.has(filePath)) {
+      limitSettingsCache.delete(limitSettingsCache.keys().next().value);
     }
-    upstreamLimitCache.set(filePath, { version, mib });
+    limitSettingsCache.set(filePath, entry);
   }
-  return mib;
+  return entry;
 }
 
 export function upstreamBodyLimitPreference({ env = process.env, home = os.homedir(), useSavedLimit = true } = {}) {
@@ -313,7 +329,7 @@ export function upstreamBodyLimitPreference({ env = process.env, home = os.homed
       source: "environment",
     };
   }
-  const mib = useSavedLimit ? readCachedUpstreamBodyLimitMib({ env, home }) : undefined;
+  const mib = useSavedLimit ? readCachedLimitSettings({ env, home }).upstreamMib : undefined;
   if (mib !== undefined) return { bytes: mib * MIB, mib, source: "settings" };
   return {
     bytes: UPSTREAM_BODY_LIMIT_DEFAULT_MIB * MIB,
@@ -334,7 +350,44 @@ export function writeUpstreamBodyLimitMib(mib, options = {}) {
       delete next[UPSTREAM_BODY_LIMIT_MIB_KEY];
     } else next[UPSTREAM_BODY_LIMIT_MIB_KEY] = mib;
     const changed = atomicWriteFileIfChangedSync(filePath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    upstreamLimitCache.delete(filePath);
+    limitSettingsCache.delete(filePath);
+    return changed;
+  });
+}
+
+export function codexRawBodyLimitPreference({ env = process.env, home = os.homedir() } = {}) {
+  if (String(env.CCDX_MAX_BODY_BYTES || "").trim()) {
+    return {
+      bytes: parsePositiveInteger(
+        env.CCDX_MAX_BODY_BYTES,
+        CODEX_RAW_BODY_LIMIT_DEFAULT_MIB * MIB,
+        Number.MAX_SAFE_INTEGER,
+      ),
+      source: "environment",
+    };
+  }
+  const mib = readCachedLimitSettings({ env, home }).codexRawMib;
+  if (mib !== undefined) return { bytes: mib * MIB, mib, source: "settings" };
+  return {
+    bytes: CODEX_RAW_BODY_LIMIT_DEFAULT_MIB * MIB,
+    mib: CODEX_RAW_BODY_LIMIT_DEFAULT_MIB,
+    source: "default",
+  };
+}
+
+export function writeCodexRawBodyLimitMib(mib, options = {}) {
+  if (mib !== null && !validCodexRawBodyLimit(mib)) {
+    throw new Error(`Codex compressed request limit must be an integer from ${CODEX_RAW_BODY_LIMIT_MIN_MIB} to ${CODEX_RAW_BODY_LIMIT_MAX_MIB} MiB`);
+  }
+  const filePath = userSettingsPath(options);
+  return withFileLockSync(`${filePath}.lock`, () => {
+    const next = readUserSettings({ ...options, strict: true });
+    if (mib === null) {
+      if (!Object.hasOwn(next, CODEX_RAW_BODY_LIMIT_MIB_KEY)) return false;
+      delete next[CODEX_RAW_BODY_LIMIT_MIB_KEY];
+    } else next[CODEX_RAW_BODY_LIMIT_MIB_KEY] = mib;
+    const changed = atomicWriteFileIfChangedSync(filePath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    limitSettingsCache.delete(filePath);
     return changed;
   });
 }

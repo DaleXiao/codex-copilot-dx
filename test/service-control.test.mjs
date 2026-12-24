@@ -78,6 +78,32 @@ test("Copilot outbound request limit is bounded, applies immediately without res
   assert.equal(active.snapshot().limits.max_upstream_body_bytes, 30 * MIB);
 });
 
+test("Codex compressed request limit is bounded, applies immediately without restart and honors the environment", async t => {
+  const f = fixture(t), MIB = 1048576;
+  const active = createAdapterHandler({ env: f.env, dashboardOptions: { home: f.home, serviceControl: f.control } });t.after(() => active.cleanup());
+  const before = f.control.snapshot();
+  assert.deepEqual(before.codex_raw_body, { bytes: 64 * MIB, mib: 64, source: "default" });
+  assert.equal(active.snapshot().limits.max_codex_raw_body_bytes, 64 * MIB);
+  for (const mib of [undefined, "64", 63, 257, 128.5]) {
+    await assert.rejects(f.control.action({ action: "codex_raw_body_limit", mib }), { code: "ccdx_codex_raw_limit_invalid", statusCode: 400 });
+  }
+  assert.deepEqual(readUserSettings(f), {});
+  writeServicePreference("open_webui", false, f);
+  const result = await f.control.action({ action: "codex_raw_body_limit", mib: 128 });
+  assert.deepEqual(result.codex_raw_body, { bytes: 128 * MIB, mib: 128, source: "settings" });
+  assert.deepEqual(result.decoded_body, before.decoded_body);
+  assert.deepEqual(result.inflight_body, before.inflight_body);
+  assert.deepEqual(result.upstream_body, before.upstream_body);
+  assert.equal(active.snapshot().limits.max_codex_raw_body_bytes, 128 * MIB, "Codex compressed limit hot-reloads on the running adapter");
+  assert.equal(readUserSettings(f).open_webui, false);
+  const override = createServiceControl({ home: f.home, env: { CCDX_MAX_BODY_BYTES: String(96 * MIB) } });
+  assert.deepEqual(override.snapshot().codex_raw_body, { bytes: 96 * MIB, source: "environment" });
+  await assert.rejects(override.action({ action: "codex_raw_body_limit", mib: 128 }), { code: "ccdx_codex_raw_limit_environment", statusCode: 409 });
+  const reset = await f.control.action({ action: "codex_raw_body_limit", mib: null });
+  assert.deepEqual(reset.codex_raw_body, { bytes: 64 * MIB, mib: 64, source: "default" });
+  assert.equal(active.snapshot().limits.max_codex_raw_body_bytes, 64 * MIB);
+});
+
 test("invalid controls and environment overrides do not silently mutate runtime", async t => {
   const f = fixture(t, { CCDX_TERMINAL_ANIMATION: "0", CCDX_M365: "0", CCDX_RESPONSE_HISTORY_MAX_BYTES: "67108864" });
   assert.equal(f.control.snapshot().effective.terminal_animation_enabled.locked, true);

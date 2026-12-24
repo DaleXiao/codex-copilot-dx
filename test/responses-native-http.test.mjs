@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import * as zlib from "node:zlib";
+import { writeCodexRawBodyLimitMib } from "../src/user-settings.mjs";
 import {
   createRequestAdmission,
   MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES,
@@ -982,4 +986,87 @@ test("HTTP Responses echoes client previous_response_id and scrubs leaked upstre
   } finally {
     clearResponseHistoryForTests();
   }
+});
+
+test("Codex /v1/responses and /v1/responses/compact hot-reload codex_raw_body_limit_mib and honor CCDX_MAX_BODY_BYTES", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-codex-raw-http-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const MIB = 1024 * 1024;
+  const gzippedResponses = zlib.gzipSync(Buffer.from(JSON.stringify({
+    model: "gpt-6.2-sol",
+    stream: false,
+    input: "hello",
+  }), "utf8"));
+  const gzippedCompact = zlib.gzipSync(Buffer.from(JSON.stringify({
+    model: "gpt-6.2-sol",
+    input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "compact me" }] }],
+  }), "utf8"));
+
+  const handler = createAdapterHandler({
+    env,
+    dashboardOptions: { home },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => Response.json({ id: "resp_codex_raw_ok", model: "gpt-6.2-sol", status: "completed", output: [] }),
+    responsesCompactFn: async () => Response.json({ id: "cmp_codex_raw_ok", object: "response.compaction", output: [{ type: "compaction", encrypted_content: "enc_codex_raw_ok" }] }),
+  });
+  t.after(() => handler.cleanup?.());
+
+  const postCompressed = (url, buffer, advertisedLength) => {
+    const request = Readable.from([buffer]);
+    Object.assign(request, {
+      method: "POST",
+      url,
+      headers: {
+        host: "127.0.0.1:2026",
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": String(advertisedLength),
+      },
+      socket: { remoteAddress: "127.0.0.1" },
+    });
+    return invokeAdapterRequest({}, request, handler);
+  };
+
+  // Default 64 MiB rejects a 65 MiB compressed Codex request on both /v1/responses and /v1/responses/compact.
+  const deniedDefault = await postCompressed("/v1/responses", gzippedResponses, 65 * MIB);
+  assert.equal(deniedDefault.status, 413);
+  assert.equal(JSON.parse(deniedDefault.text).error, `Raw request body exceeds ${64 * MIB} bytes`);
+  const deniedCompactDefault = await postCompressed("/v1/responses/compact", gzippedCompact, 65 * MIB);
+  assert.equal(deniedCompactDefault.status, 413);
+  assert.equal(JSON.parse(deniedCompactDefault.text).error, `Raw request body exceeds ${64 * MIB} bytes`);
+
+  // Raising codex_raw_body_limit_mib to 128 MiB applies immediately without restarting the handler.
+  writeCodexRawBodyLimitMib(128, { env, home });
+  const allowedResponses = await postCompressed("/v1/responses", gzippedResponses, 65 * MIB);
+  assert.equal(allowedResponses.status, 200);
+  const allowedCompact = await postCompressed("/v1/responses/compact", gzippedCompact, 65 * MIB);
+  assert.equal(allowedCompact.status, 200);
+  const deniedOver128 = await postCompressed("/v1/responses", gzippedResponses, 129 * MIB);
+  assert.equal(deniedOver128.status, 413);
+  assert.equal(JSON.parse(deniedOver128.text).error, `Raw request body exceeds ${128 * MIB} bytes`);
+
+  // CCDX_MAX_BODY_BYTES takes precedence over saved codex_raw_body_limit_mib.
+  const envHandler = createAdapterHandler({
+    env: { CCDX_MAX_BODY_BYTES: String(96 * MIB) },
+    dashboardOptions: { home },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => Response.json({ id: "resp_codex_raw_env", model: "gpt-6.2-sol", status: "completed", output: [] }),
+  });
+  t.after(() => envHandler.cleanup?.());
+  const envRequest = Readable.from([gzippedResponses]);
+  Object.assign(envRequest, {
+    method: "POST",
+    url: "/v1/responses",
+    headers: {
+      host: "127.0.0.1:2026",
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      "content-length": String(100 * MIB),
+    },
+    socket: { remoteAddress: "127.0.0.1" },
+  });
+  const deniedByEnv = await invokeAdapterRequest({}, envRequest, envHandler);
+  assert.equal(deniedByEnv.status, 413);
+  assert.equal(JSON.parse(deniedByEnv.text).error, `Raw request body exceeds ${96 * MIB} bytes`);
 });

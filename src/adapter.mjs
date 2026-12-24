@@ -1,6 +1,6 @@
 import { imageModelCatalog } from "./image-models.mjs";
 import http from "node:http";
-import { inflightBodyLimitPreference, readUserSettings, upstreamBodyLimitPreference } from "./user-settings.mjs";
+import { codexRawBodyLimitPreference, inflightBodyLimitPreference, readUserSettings, upstreamBodyLimitPreference } from "./user-settings.mjs";
 import { createNativeImagesHandler } from "./native-images.mjs";
 import { defaultCopilotClient } from "./copilot.mjs";
 import {
@@ -396,6 +396,7 @@ export function createAdapterHandler(options = {}) {
     maxSupplementalBytes: runtimeConfig.maxInflightBodyBytes,
   });
   upstreamBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home });
+  codexRawBodyLimitPreference({ env: options.env, home: options.dashboardOptions?.home });
   const requestMetrics = options.requestMetrics || createRequestMetrics();
   const streamPerformanceMetrics = options.streamPerformanceMetrics || createStreamPerformanceMetrics({ routeNames: ["responses", "responses_compact", "antigravity"] });
   const imagePressure = options.imagePressure || createResponsesImagePressureController();

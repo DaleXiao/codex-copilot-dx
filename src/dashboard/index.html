@@ -172,6 +172,19 @@
           <div class="section-actions"><label><span data-i18n="buffer_limit_mib">Buffer limit (MiB)</span> <input id="history-limit" type="number" min="1" max="65536" step="1"></label><button id="save-history" type="button" data-i18n="apply_limit">Save limit</button><button id="clean-history" type="button" data-i18n="clear_inactive_buffer">Clear conversation buffer</button></div>
           <p id="effect-history" class="hint" role="status"></p>
         </details>
+        <details class="panel dashboard-section" id="codex-request-limits">
+          <summary data-i18n="codex_request_limits">REQUEST LIMITS</summary>
+          <div class="request-limit">
+            <label for="codex-raw-body-limit" data-i18n="codex_raw_body_limit">Compressed request limit (MiB)</label>
+            <div class="section-actions">
+              <input id="codex-raw-body-limit" type="number" min="64" max="256" step="1" required aria-describedby="codex-raw-body-limit-note" disabled>
+              <button id="codex-raw-body-limit-save" type="button" data-i18n="api_save" disabled>Save</button>
+              <button id="codex-raw-body-limit-default" type="button" data-i18n="limit_default" disabled>Use default</button>
+            </div>
+            <p id="codex-raw-body-limit-note" class="hint" role="status"></p>
+          </div>
+          <a class="section-link" href="#system" id="codex-open-limits" data-open-limits="1" data-i18n="codex_open_shared_limits">Adjust shared request limits</a>
+        </details>
         <details class="panel dashboard-section" id="codex-performance">
           <summary data-i18n="request_performance">REQUEST PERFORMANCE</summary>
             <dl class="stats"><div><dt data-i18n="completed">Completed</dt><dd id="completed">—</dd></div><div><dt data-i18n="incomplete">Incomplete</dt><dd id="incomplete">—</dd></div><div><dt data-i18n="failed">Failed</dt><dd id="failed">—</dd></div><div><dt data-i18n="cancelled">Cancelled</dt><dd id="cancelled">—</dd></div></dl>

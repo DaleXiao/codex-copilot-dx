@@ -1,6 +1,6 @@
 (() => {
   function create({ element: el, change, localize }) {
-    let saved = null, limitDirty = false, inflightDirty = false, upstreamDirty = false, imageSignature = "", imageApp = { status: "unknown" }, appInspectionStarted = false;
+    let saved = null, limitDirty = false, inflightDirty = false, upstreamDirty = false, codexRawDirty = false, imageSignature = "", imageApp = { status: "unknown" }, appInspectionStarted = false;
     function renderImageApp() {
       const connected = imageApp.status === "running" && imageApp.host === "connected";
       const restart = imageApp.status === "running" && (imageApp.needs_restart === true || saved?.features?.prediction?.display_pending === true);
@@ -114,6 +114,26 @@
     upstreamField.addEventListener("keydown", event => {
       if (event.key === "Enter") { event.preventDefault();void saveUpstream(false); }
     });
+    const codexRawField = el("codex-raw-body-limit");
+    codexRawField.addEventListener("input", () => { codexRawDirty = true; });
+    const saveCodexRaw = async useDefault => {
+      if (codexRawField.disabled) return;
+      if (!useDefault && !codexRawField.checkValidity()) {
+        localize(el("codex-raw-body-limit-note"), "ccdx_codex_raw_limit_invalid");
+        return;
+      }
+      const data = await change({ action: "codex_raw_body_limit", mib: useDefault ? null : codexRawField.valueAsNumber }, el(useDefault ? "codex-raw-body-limit-default" : "codex-raw-body-limit-save"));
+      if (data?.codex_raw_body) {
+        codexRawDirty = false;
+        codexRawField.value = Number((data.codex_raw_body.bytes / 1048576).toFixed(data.codex_raw_body.bytes % 1048576 === 0 ? 0 : 1));
+        render(data);
+      }
+    };
+    el("codex-raw-body-limit-save").addEventListener("click", () => void saveCodexRaw(false));
+    el("codex-raw-body-limit-default").addEventListener("click", () => void saveCodexRaw(true));
+    codexRawField.addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault();void saveCodexRaw(false); }
+    });
     el("install-update").addEventListener("click", async () => {
       if (await globalThis.ccdxConfirmAction("update_install_now", "update_install_confirm")) void change({ action: "update", confirmed: true }, el("install-update"));
     });
@@ -184,6 +204,12 @@
       }
       upstreamField.disabled = el("upstream-body-limit-save").disabled = el("upstream-body-limit-default").disabled = !upstream || upstream.source === "environment";
       if (notes) localize(el("upstream-body-limit-note"), !upstream ? "feature_unavailable" : upstream.source === "environment" ? "controlled_by_environment" : "upstream_body_limit_immediate");
+      const codexRaw = data.codex_raw_body;
+      if (codexRaw && (!codexRawDirty && document.activeElement !== codexRawField || codexRaw.source === "environment")) {
+        codexRawField.value = Number((codexRaw.bytes / 1048576).toFixed(codexRaw.bytes % 1048576 === 0 ? 0 : 1));
+      }
+      codexRawField.disabled = el("codex-raw-body-limit-save").disabled = el("codex-raw-body-limit-default").disabled = !codexRaw || codexRaw.source === "environment";
+      if (notes) localize(el("codex-raw-body-limit-note"), !codexRaw ? "feature_unavailable" : codexRaw.source === "environment" ? "controlled_by_environment" : "codex_raw_body_limit_immediate");
       el("install-update").disabled = !data.manual_update?.available;
       const update = data.nightly_update;
       if (notes) localize(el("manual-update-note"), !data.manual_update?.available ? "update_external_launch" : update?.manual ? `manual_update_${update.phase}` : "update_idle_switch");

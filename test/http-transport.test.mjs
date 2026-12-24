@@ -557,3 +557,56 @@ test("createRequestAdmission: 503 rejections carry structured overloaded_error c
     leaseC();
   }
 });
+
+test("readJsonBody: maxCompressedBodyBytes bounds compressed requests without shrinking uncompressed decoded limits", async () => {
+  const payload = JSON.stringify({ ok: true, text: "a".repeat(2048) });
+  const gzipped = await gzipAsync(Buffer.from(payload, "utf8"));
+  assert.ok(gzipped.length > 20 && gzipped.length < payload.length);
+
+  await assert.rejects(
+    readJsonBody(jsonRequest(gzipped, "gzip"), {
+      maxCompressedBodyBytes: gzipped.length - 1,
+      maxDecodedBodyBytes: payload.length + 64,
+    }),
+    (error) => error.statusCode === 413 && error.message === `Raw request body exceeds ${gzipped.length - 1} bytes`,
+  );
+
+  const parsedCompressed = await readJsonBody(jsonRequest(gzipped, "gzip"), {
+    maxCompressedBodyBytes: gzipped.length,
+    maxDecodedBodyBytes: payload.length + 64,
+  });
+  assert.equal(parsedCompressed.ok, true);
+
+  // Uncompressed identity requests keep honoring maxDecodedBodyBytes instead of maxCompressedBodyBytes.
+  const parsedIdentity = await readJsonBody(jsonRequest(Buffer.from(payload, "utf8")), {
+    maxCompressedBodyBytes: gzipped.length,
+    maxDecodedBodyBytes: payload.length + 64,
+  });
+  assert.equal(parsedIdentity.ok, true);
+
+  // Explicit maxBodyBytes retains precedence over maxCompressedBodyBytes.
+  await assert.rejects(
+    readJsonBody(jsonRequest(gzipped, "gzip"), {
+      maxBodyBytes: gzipped.length - 1,
+      maxCompressedBodyBytes: gzipped.length + 1024,
+      maxDecodedBodyBytes: payload.length + 64,
+    }),
+    (error) => error.statusCode === 413 && error.message === `Raw request body exceeds ${gzipped.length - 1} bytes`,
+  );
+
+  if (zstdCompressAsync) {
+    const zstdBody = await zstdCompressAsync(Buffer.from(payload, "utf8"));
+    await assert.rejects(
+      readJsonBody(jsonRequest(zstdBody, "zstd"), {
+        maxCompressedBodyBytes: zstdBody.length - 1,
+        maxDecodedBodyBytes: payload.length + 64,
+      }),
+      (error) => error.statusCode === 413 && error.message === `Raw request body exceeds ${zstdBody.length - 1} bytes`,
+    );
+    const parsedZstd = await readJsonBody(jsonRequest(zstdBody, "zstd"), {
+      maxCompressedBodyBytes: zstdBody.length,
+      maxDecodedBodyBytes: payload.length + 64,
+    });
+    assert.equal(parsedZstd.ok, true);
+  }
+});

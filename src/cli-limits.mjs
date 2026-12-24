@@ -1,7 +1,7 @@
 import os from "node:os";
 import { readAdapterStatus } from "./cli-status.mjs";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
-import { MIB, decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference, upstreamBodyLimitPreference } from "./user-settings.mjs";
+import { MIB, codexRawBodyLimitPreference, decodedBodyLimitPreference, writeDecodedBodyLimitMib, inflightBodyLimitPreference, upstreamBodyLimitPreference } from "./user-settings.mjs";
 
 function mib(bytes) {
   const value = Number(bytes);
@@ -38,10 +38,12 @@ export async function runLimitsCommand({
   }
   const inflight = inflightBodyLimitPreference({ env, home });
   const upstream = upstreamBodyLimitPreference({ env, home });
+  const codexRaw = codexRawBodyLimitPreference({ env, home });
   const activeInflight = runtime?.data?.admission?.maxBytes;
   const activeDecoded = Number(runtime?.data?.limits?.max_decoded_body_bytes);
   const activeRaw = Number(runtime?.data?.limits?.max_body_bytes);
   const activeUpstream = Number(runtime?.data?.limits?.max_upstream_body_bytes);
+  const activeCodexRaw = Number(runtime?.data?.limits?.max_codex_raw_body_bytes);
   const lines = [
     "ccdx config limits",
     `Configured decoded request body: ${mib(preference.bytes)} (${preference.source})`,
@@ -53,6 +55,10 @@ export async function runLimitsCommand({
     `Configured Copilot outbound request body: ${mib(upstream.bytes)} (${upstream.source}, applies immediately)`,
     ...(runtime && Number.isFinite(activeUpstream) && activeUpstream > 0
       ? [`Running Copilot outbound request body: ${mib(activeUpstream)}`]
+      : []),
+    `Configured Codex compressed request body: ${mib(codexRaw.bytes)} (${codexRaw.source}, applies immediately)`,
+    ...(runtime && Number.isFinite(activeCodexRaw) && activeCodexRaw > 0
+      ? [`Running Codex compressed request body: ${mib(activeCodexRaw)}`]
       : []),
     `Raw request body: ${mib(runtime && Number.isFinite(activeRaw) && activeRaw > 0 ? activeRaw : loadRuntimeConfig(env).maxBodyBytes)}${runtime ? " (running)" : " (configured)"}`,
   ];

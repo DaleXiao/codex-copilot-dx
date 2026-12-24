@@ -1462,6 +1462,18 @@ try {
           if (output && language === "zh") await page.locator("#prediction-settings").screenshot({ path: path.join(output, `${engine}-prediction-actions-${width}.png`) });
           assert.equal(await page.locator("#image-setup-form").count(), 0);
           assert.equal(await page.locator("#image-models").count(), 1);
+          await page.locator("#codex-request-limits").evaluate(node => { node.open = true; });
+          await page.locator("#codex-raw-body-limit").fill("257");await page.locator("#codex-raw-body-limit-save").click();
+          assert.equal(serviceControl.snapshot().codex_raw_body.bytes, 64 * 1048576);
+          await page.locator("#codex-raw-body-limit").fill("128");await page.locator("#codex-raw-body-limit").blur();
+          await page.locator("#refresh").click();await page.waitForFunction(() => !document.getElementById("refresh").disabled);
+          assert.equal(await page.locator("#codex-raw-body-limit").inputValue(), "128", "Codex compressed limit draft survives refresh");
+          await page.locator("#codex-raw-body-limit").press("Enter");
+          await page.waitForFunction(() => !document.getElementById("codex-raw-body-limit-save").hasAttribute("aria-busy"));
+          assert.equal(serviceControl.snapshot().codex_raw_body.bytes, 128 * 1048576);
+          await page.locator("#codex-raw-body-limit-default").click();
+          await page.waitForFunction(() => !document.getElementById("codex-raw-body-limit-default").hasAttribute("aria-busy"));
+          assert.equal(serviceControl.snapshot().codex_raw_body.bytes, 64 * 1048576);
           await nav("system");
           await page.locator("#request-limits").evaluate(node => { node.open = true; });
           const limitColumns = await page.locator("#request-limits").evaluate(node => [...node.querySelectorAll(".section-actions")].map(row =>

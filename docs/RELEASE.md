@@ -9,5 +9,6 @@
 - Expire old Bark retry records so new notifications can retry.
 - Recover active Claude tool turns after compaction and allow transferable WebSearch results when switching sources.
 - Preserve account-level quota cooldowns and retry hints when an upstream source rejects requests.
+- Adjust the Codex compressed request limit in WebUI and apply it without restarting CCDX.
 
 Unverified: Manual layout checks on physical Windows hardware and native Claude App and Antigravity session replays.

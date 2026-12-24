@@ -341,8 +341,8 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           advertisedEfforts: efforts,
           force: budgetRefusedModels.has(model.id),
         });
-        nativeRequest = flattenGeminiToolTypeLists(nativeRequest);
       }
+      nativeRequest = flattenGeminiToolTypeLists(nativeRequest);
       const payload = options.countTokens ? { generateContentRequest: { ...nativeRequest, model: "models/" + model.id } } : nativeRequest;
       return request(url, payload, { ...options, geminiModel: model.id, geminiStream: operation === "streamGenerateContent" }, "gemini");
     },

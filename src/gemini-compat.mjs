@@ -451,10 +451,8 @@ function protoSchemaToJsonSchema(schema, depth = 0) {
     const { nullable: _nullable, ...rest } = next;
     if (typeof rest.type === "string") {
       next = { ...rest, type: rest.type === "null" ? "null" : [rest.type, "null"] };
-      if (Array.isArray(next.enum) && !next.enum.includes(null)) next.enum = [...next.enum, null];
     } else if (Array.isArray(rest.type)) {
       next = { ...rest, type: rest.type.includes("null") ? rest.type : [...rest.type, "null"] };
-      if (Array.isArray(next.enum) && !next.enum.includes(null)) next.enum = [...next.enum, null];
     } else if (Array.isArray(rest.anyOf)) {
       const hasNull = rest.anyOf.some(item => isPlainObject(item) && (item.type === "null" || Array.isArray(item.type) && item.type.includes("null")));
       next = hasNull ? rest : { ...rest, anyOf: [...rest.anyOf, { type: "null" }] };
@@ -463,6 +461,9 @@ function protoSchemaToJsonSchema(schema, depth = 0) {
       next = hasNull ? rest : { ...rest, oneOf: [...rest.oneOf, { type: "null" }] };
     } else {
       next = rest;
+    }
+    if (Array.isArray(next.enum) && !next.enum.includes(null)) {
+      next = { ...next, enum: [...next.enum, null] };
     }
   } else if (next.nullable === false) {
     const { nullable: _nullable, ...rest } = next;

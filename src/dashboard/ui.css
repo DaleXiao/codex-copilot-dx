@@ -342,7 +342,7 @@ main { align-self: start; }
 .recent-requests-table th:last-child { width:10ch; }
 .recent-request-app { display:block; color:var(--muted); font-size:var(--type-meta); }
 .recent-request-app[data-request-app] { --request-app-icon-size:20px; display:flex; align-items:center; gap:6px; }
-.recent-request-app[data-request-app]::before,.flow-choice[data-request-app]::before {
+.recent-request-app[data-request-app]::before,.flow-app-icon::before {
   content:""; box-sizing:border-box; flex:none; width:var(--request-app-icon-size); height:var(--request-app-icon-size);
   border:1px solid var(--border); border-radius:50%;
   background:color-mix(in srgb,var(--surface) 88%,var(--text)) var(--request-app-mark) center / 72% no-repeat;
@@ -656,22 +656,22 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 .flow-column-title { height:18px;line-height:18px;margin:0 0 14px;color:var(--muted);font-size:11px;text-align:center; }
 .flow-apps,#flow-models { display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:var(--flow-row-height,auto);align-self:center;gap:16px;min-width:0; }
 .flow-hub-column { display:flex;align-items:center;justify-content:center;min-height:calc(var(--flow-heading-height) + 108px);padding-top:var(--flow-heading-height); }
-.flow-node { --flow-inset:9px; position:relative;border-radius:var(--radius-control);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,max-content);grid-template-rows:minmax(14px,1fr) auto minmax(14px,1fr);align-items:center;gap:3px 8px;min-width:0; }
-.flow-choice { grid-area:2/1;justify-self:start;min-width:0;max-width:100%;min-height:calc(var(--request-app-icon-size) + 10px);padding:4px var(--flow-inset);border-color:transparent;background:transparent;color:var(--text);font-size:12px;font-weight:600;text-transform:none;text-align:left;overflow-wrap:anywhere; }
+.flow-node { --flow-inset:9px; position:relative;display:grid;grid-template-columns:minmax(0,1fr);min-width:0;min-height:calc(var(--request-app-icon-size) + 44px); }
+.flow-node-content { display:flex;align-items:center;gap:8px;justify-self:start;width:max-content;min-width:0;max-width:100%;padding:4px var(--flow-inset);border-radius:var(--radius-control); }
+.flow-node-text { display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:2px;min-width:0;text-align:left; }
+.flow-choice { min-width:0;max-width:100%;min-height:0;padding:0;border:0;background:transparent;color:var(--text);font-size:12px;font-weight:600;text-transform:none;text-align:inherit;overflow-wrap:anywhere; }
 .flow-choice::after { content:"";position:absolute;inset:0;border-radius:inherit; }
 .flow-choice:hover { background:transparent; }
-.flow-node:has(.flow-choice:hover) { background:var(--option-hover); }
-.flow-node:has(.flow-choice[aria-pressed="true"]) { background:var(--selected-bg);box-shadow:inset 0 0 0 1px var(--accent); }
-.flow-count { grid-area:2/2;color:var(--muted);font-size:var(--type-dense);font-variant-numeric:tabular-nums;white-space:nowrap; }
-.flow-source,.flow-note { grid-column:1/-1;margin-inline:var(--flow-inset);color:var(--muted);font-size:var(--type-dense);line-height:14px;overflow-wrap:anywhere; }
-.flow-source { grid-row:1; }
-.flow-note { grid-row:3; }
-#flow-apps .flow-node { grid-template-columns:minmax(0,max-content) minmax(0,1fr); }
-#flow-apps .flow-choice { grid-column:2;justify-self:end;text-align:right; }
-#flow-apps .flow-choice[data-request-app] { display:inline-flex;align-items:center;gap:6px; }
-#flow-apps .flow-choice[data-request-app]::before { order:1; }
-#flow-apps .flow-count { grid-column:1; }
-#flow-apps .flow-note { text-align:right; }
+.flow-node-content:has(.flow-choice:hover) { background:var(--option-hover); }
+.flow-node-content:has(.flow-choice[aria-pressed="true"]) { background:var(--selected-bg);box-shadow:inset 0 0 0 1px var(--accent); }
+.flow-count { min-width:0;color:var(--muted);font-size:var(--type-dense);font-variant-numeric:tabular-nums;white-space:nowrap; }
+.flow-source,.flow-note { color:var(--muted);max-width:100%;overflow-wrap:anywhere; }
+.flow-source { font-size:var(--type-dense);line-height:14px; }
+.flow-note { font-size:10px;line-height:13px; }
+.flow-app-icon { display:flex;flex:none;margin-inline-start:-2px; }
+#flow-apps .flow-node-content { justify-self:end; }
+#flow-apps .flow-node-text { justify-items:end;text-align:right; }
+#flow-apps .flow-count { order:-1; }
 .flow-node[data-related="false"] { opacity:.5; }
 #flow-hub { position:relative;display:flex;align-items:center;justify-content:center;width:60px;height:60px;border:0;background:var(--surface);color:var(--text);padding:0;text-transform:none; }
 #flow-hub b { position:absolute;top:calc(100% + 10px);left:50%;transform:translateX(-50%); }
@@ -700,14 +700,18 @@ input[role="switch"]:disabled { opacity: .5; cursor: wait; }
 @media(max-width:760px) {
  .flow-network { --request-app-icon-size:26px;grid-template-columns:minmax(0,1fr) 66px minmax(0,1fr);column-gap:18px; }
  .flow-choice { font-size:11px; }
- .flow-node { --flow-inset:4px;column-gap:4px; }
+ .flow-node { --flow-inset:4px; }
  .flow-count { white-space:normal;overflow-wrap:anywhere; }
 }
 @media(max-width:460px) {
  .flow-network { --request-app-icon-size:24px;grid-template-columns:minmax(0,1fr) 48px minmax(0,1fr);column-gap:12px; }
- .flow-choice { min-height:calc(var(--request-app-icon-size) + 26px); }
- #flow-apps .flow-choice[data-request-app] { flex-direction:column-reverse;align-items:flex-end;justify-content:center;gap:2px; }
- .flow-column-title,.flow-source,.flow-note { font-size: var(--type-dense); }
+ .flow-node { min-height:calc(var(--request-app-icon-size) + 60px); }
+ .flow-node-content { gap:4px; }
+ .flow-app-icon { margin-inline-start:0; }
+ #flow-apps .flow-node-content:has(.flow-count:not([hidden])) { display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr) auto minmax(0,1fr);row-gap:0; }
+ #flow-apps .flow-node-content:has(.flow-count:not([hidden])) .flow-node-text { grid-area:2 / 1; }
+ #flow-apps .flow-node-content:has(.flow-count:not([hidden])) .flow-app-icon { grid-area:2 / 2; }
+ #flow-apps .flow-node-content:has(.flow-count:not([hidden])) .flow-count { grid-area:3 / 1;align-self:start;text-align:right; }
  .flow-logo { width:26px;height:26px; }
  #flow-hub,.flow-halo { width:48px;height:48px; }
 }

@@ -57,7 +57,7 @@ const brandedFlow = () => [...concurrentFlow(), {
 }];
 async function assertRequestAppIcons(page, width, palette) {
   const views = [
-    ["#flow-apps .flow-choice", width <= 460 ? "24px" : width <= 760 ? "26px" : "32px"],
+    ["#flow-apps .flow-app-icon, #flow-apps .flow-node-content:not(:has(.flow-app-icon))", width <= 460 ? "24px" : width <= 760 ? "26px" : "32px"],
     ["#context-body .recent-request-app", "20px"],
   ];
   for (const [selector, size] of views) {
@@ -817,6 +817,28 @@ try {
         assert.ok((await page.locator("#flow-wires path").evaluateAll(nodes => nodes.map(node => node.getAttribute("d")))).every(d => new Set(d.match(/-?[\d.]+/g).filter((_, i) => i % 2).map(Number)).size === 1), "Shared concurrent route stays straight");
         assert.equal(await page.locator("#flow-network .flow-count:visible").count(), 2);
         assert.match(await page.locator("#flow-models .flow-count").innerText(), language === "zh" ? /2 个请求/ : /2 requests/);
+        const compactRows = await page.locator("#flow-network .flow-node").evaluateAll(nodes => nodes.map(node => {
+          const apps = Boolean(node.closest("#flow-apps"));
+          const near = (a, b) => Math.abs(a - b) < .1;
+          const center = box => box.top + box.height / 2;
+          const rect = selector => node.querySelector(selector)?.getBoundingClientRect();
+          const row = node.getBoundingClientRect(), content = rect(".flow-node-content"), text = rect(".flow-node-text");
+          const title = rect(".flow-choice"), note = rect(".flow-note"), count = rect(".flow-count");
+          const icon = rect(".flow-app-icon"), source = rect(".flow-source");
+          const alignment = apps ? "right" : "left";
+          const countGap = apps ? text.left - count.right : count.left - text.right;
+          return {
+            anchored: near(apps ? row.right : row.left, apps ? content.right : content.left),
+            centered: near(center(row), center(text)) && (!icon || near(center(text), center(icon))),
+            aligned: [title, note, source].filter(Boolean).every(box => near(box[alignment], text[alignment])),
+            compact: innerWidth <= 460 ? content.width <= row.width : content.width < row.width,
+            countNear: apps && innerWidth <= 460 ? near(count.right, text.right) && near(count.top, text.bottom) : countGap >= 0 && countGap <= 8.1,
+            noteSize: getComputedStyle(node.querySelector(".flow-note")).fontSize,
+          };
+        }));
+        assert.deepEqual(compactRows, Array.from({ length: 2 }, () => ({
+          anchored: true, centered: true, aligned: true, compact: true, countNear: true, noteSize: "10px",
+        })));
         if (output && language === "zh") await page.screenshot({ path: path.join(output, `${engine}-${palette}-${theme}-${width}-shared-flow.png`), fullPage: true });
         flowRequests = concurrentFlow();await refreshStatus();
         assert.equal(await page.locator("#request-flow").getAttribute("data-state"), "active");
@@ -829,8 +851,12 @@ try {
         // A shared right edge keeps application paths and their bends aligned.
         const appEdges = await page.locator("#flow-apps .flow-node").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().right));
         assert.ok(Math.max(...appEdges) - Math.min(...appEdges) < 1, "Every app uses the same right edge");
-        const notes = await page.locator("#flow-apps .flow-note").evaluateAll(nodes => nodes.map(node => ({ right: node.getBoundingClientRect().right, align: getComputedStyle(node).textAlign })));
-        assert.ok(notes.every(node => node.align === "right") && Math.max(...notes.map(node => node.right)) - Math.min(...notes.map(node => node.right)) < 1, "Application statuses share a right-aligned edge");
+        const notes = await page.locator("#flow-apps .flow-node-text").evaluateAll(nodes => nodes.map(node => ({
+          title: node.querySelector(".flow-choice").getBoundingClientRect().right,
+          note: node.querySelector(".flow-note").getBoundingClientRect().right,
+          align: getComputedStyle(node).textAlign,
+        })));
+        assert.ok(notes.every(node => node.align === "right" && Math.abs(node.title - node.note) < .1), "Each application status aligns to its name");
         const starts = await page.locator("#flow-models .flow-choice").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
         assert.ok(Math.max(...starts) - Math.min(...starts) < 1, "Every model uses the same left edge");
         assert.equal(await page.locator("#flow-wires circle").count(), 0, "Flow uses dashed paths instead of moving dots");

@@ -58,18 +58,27 @@
       if (!node) {
         node = entry("div", "flow-node");
         node.dataset.flowId = group.id;
+        const content = entry("div", "flow-node-content"), text = entry("div", "flow-node-text");
         const button = entry("button", "flow-choice"), count = entry("span", "flow-count"), note = entry("span", "flow-note");button.type = "button";
         const appIcon = type === "apps" && globalThis.ccdxIcons?.requestApp?.(group.id);
-        if (appIcon) button.dataset.requestApp = appIcon;
         button.addEventListener("click", () => {
           selected = selected?.type === type && selected.id === group.id ? null : { type, id: group.id };
           el("flow-active").open = Boolean(selected);lastSignature = "";render();
         });
-        node.append(button, count, note);
-        if (type === "models") node.append(entry("span", "flow-source"));
+        if (type === "models") text.append(entry("span", "flow-source"));
+        text.append(button, note);
+        content.append(text, count);
+        if (appIcon) {
+          const icon = entry("span", "flow-app-icon");
+          icon.dataset.requestApp = appIcon;
+          icon.setAttribute("aria-hidden", "true");
+          content.append(icon);
+        }
+        node.append(content);
         cache.set(group.id, node);resize.observe(node);positions = null;
       }
-      const [button, count, note] = node.children;
+      const [text, count] = node.firstElementChild.children;
+      const button = text.children[type === "apps" ? 0 : 1], note = text.lastElementChild;
       const title = type === "apps" ? appName(group.id) : modelName(group.model, group.pending);
       if (button.textContent !== title) { button.textContent = title;positions = null; }
       button.setAttribute("aria-pressed", String(selected?.type === type && selected.id === group.id));
@@ -78,7 +87,7 @@
       if (fresh && (group.rows.length || total === 0)) label(count, omitted ? "flow_count_lower" : "flow_count", { count: group.rows.length.toLocaleString() });
       else count.textContent = "—";
       if (previousCount !== (count.hidden ? "" : count.textContent)) positions = null;
-      if (type === "models" && node.children[3].textContent !== sourceName(group.provider, group.pending)) { node.children[3].textContent = sourceName(group.provider, group.pending);positions = null; }
+      if (type === "models" && text.firstElementChild.textContent !== sourceName(group.provider, group.pending)) { text.firstElementChild.textContent = sourceName(group.provider, group.pending);positions = null; }
       const output = group.rows.filter(responding).length;
       const phases = new Set(group.rows.map(status)), phase = phases.size === 1 ? [...phases][0] : "flow_processing";
       const previousNote = note.textContent;

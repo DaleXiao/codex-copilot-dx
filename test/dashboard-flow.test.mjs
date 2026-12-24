@@ -49,7 +49,7 @@ const snapshot = rows => ({ stream_performance: { active_requests: rows, active_
 test("Gemini work appears alongside existing clients without becoming unidentified",()=>{
   const f=fixture();f.api.update(snapshot([row("codex_app","gpt-test"),row("gemini_app","gemini-4-carbon",{provider:"github"})]));
   assert.equal(f.el("flow-apps").children.length,2);
-  assert.equal(f.el("flow-apps").children[1].children[0].textContent,"flow_app_gemini_app");
+  assert.equal(f.el("flow-apps").children[1].firstElementChild.firstElementChild.children[0].textContent,"flow_app_gemini_app");
 });
 
 test("elapsed updates reuse flow geometry and nodes without repeated layout reads", () => {
@@ -64,7 +64,7 @@ test("flow groups concurrent work, selects only names and keeps the exact total 
   f.api.update(snapshot(records));
   assert.equal(f.el("request-flow").dataset.state, "active");
   assert.equal(f.el("flow-apps").children.length, 3);
-  const choice = f.el("flow-apps").children[0].children[0];choice.events.click();
+  const choice = f.el("flow-apps").children[0].firstElementChild.firstElementChild.children[0];choice.events.click();
   assert.equal(choice.attributes["aria-pressed"], "true");assert.equal(choice.children.length, 0);
   assert.match(f.el("flow-state").textContent, /"count":3/);
   assert.equal(f.el("flow-active-body").children.length, 1);
@@ -77,30 +77,32 @@ test("flow groups concurrent work, selects only names and keeps the exact total 
   records[0].terminal_outcome = "failed";f.api.update(snapshot(records));
   assert.equal(f.el("flow-active-body").children[0].children[3].firstElementChild.textContent, "flow_finishing");
   f.api.update(snapshot([]));assert.equal(f.el("request-flow").dataset.state, "idle");
-  assert.equal(f.el("flow-apps").children[0].children[1].hidden, true);
+  assert.equal(f.el("flow-apps").children[0].firstElementChild.children[1].hidden, true);
   f.api.update({ stream_performance: { active_requests: [records[0]], active_total: 65 } });
-  assert.match(f.el("flow-apps").children[0].children[1].textContent, /flow_count_lower.*"count":"1"/);
-  assert.equal(f.el("flow-apps").children[0].children[1].hidden, false);
+  assert.match(f.el("flow-apps").children[0].firstElementChild.children[1].textContent, /flow_count_lower.*"count":"1"/);
+  assert.equal(f.el("flow-apps").children[0].firstElementChild.children[1].hidden, false);
   f.api.update({ stream_performance: { active_requests: [], active_total: 64 } });
   assert.equal(f.el("request-flow").dataset.state, "active");
-  assert.equal(f.el("flow-apps").children[0].children[1].textContent, "—");
+  assert.equal(f.el("flow-apps").children[0].firstElementChild.children[1].textContent, "—");
 });
 
 test("single observations hide counts; a shared route names the concurrent count without changing totals", () => {
   const f = fixture(), records = [row("codex", "gpt-test"), row("codex", "gpt-test", { request_id: "second", first_output_ms: 2 })];
   f.api.update(snapshot(records));
-  const node = f.el("flow-apps").children[0];
-  assert.equal(node.children[0].textContent, "flow_app_codex");
-  assert.equal(node.children[1].hidden, false);assert.match(node.children[1].textContent, /flow_count.*"count":"2"/);
-  assert.equal(node.children[0].children.length, 0);
+  const node = f.el("flow-apps").children[0].firstElementChild;
+  const [text, count] = node.children;
+  const [title, note] = text.children;
+  assert.equal(title.textContent, "flow_app_codex");
+  assert.equal(count.hidden, false);assert.match(count.textContent, /flow_count.*"count":"2"/);
+  assert.equal(title.children.length, 0);
   f.api.update(snapshot([records[1]]));
-  assert.equal(node.children[1].hidden, true);assert.match(node.children[2].textContent, /^flow_responding/);
-  f.api.unavailable();assert.equal(node.children[1].hidden, false);assert.equal(node.children[1].textContent, "—");
+  assert.equal(count.hidden, true);assert.match(note.textContent, /^flow_responding/);
+  f.api.unavailable();assert.equal(count.hidden, false);assert.equal(count.textContent, "—");
 });
 
 test("stale, malformed and hidden flow never invent idle or replay work", () => {
   const f = fixture();f.api.update(snapshot([row("claude", "<script>literal</script>")]));
-  assert.ok(f.el("flow-models").children.some(node => node.children[0]?.textContent === "<script>literal</script>"));
+  assert.ok(f.el("flow-models").children.some(node => node.firstElementChild.firstElementChild.children[1]?.textContent === "<script>literal</script>"));
   f.document.visibilityState = "hidden";f.listeners.get("visibilitychange")();
   assert.equal(f.el("request-flow").dataset.paused, "true");
   f.advance(7000);f.document.visibilityState = "visible";f.listeners.get("pageshow")();
@@ -128,14 +130,14 @@ test("flow phase changes preserve wire nodes; hidden pages do not redraw", () =>
 
 test("queued metadata is pending rather than a misidentified model, then resolves to the actual model",()=>{
   const f=fixture(),pending=row("gemini_app","other",{provider:"unknown",phase:"received",upstream_attempts:0});
-  f.api.update(snapshot([pending]));const model=f.el("flow-models").children[0];
-  assert.equal(model.children[0].textContent,"flow_model_pending");assert.equal(model.children[3].textContent,"flow_source_pending");
-  assert.equal(model.children[2].textContent,'flow_preparing{"count":0}');assert.equal(f.el("flow-apps").children[0].children[2].textContent,'flow_preparing{"count":0}');
+  f.api.update(snapshot([pending]));const model=f.el("flow-models").children[0].firstElementChild.firstElementChild;
+  assert.equal(model.children[1].textContent,"flow_model_pending");assert.equal(model.children[0].textContent,"flow_source_pending");
+  assert.equal(model.children[2].textContent,'flow_preparing{"count":0}');assert.equal(f.el("flow-apps").children[0].firstElementChild.firstElementChild.lastElementChild.textContent,'flow_preparing{"count":0}');
   f.api.update(snapshot([{...pending,model:"gemini-4-carbon",provider:"github",phase:"upstream_connection",upstream_attempts:1}]));
-  assert.equal(f.el("flow-models").children[0].children[0].textContent,"gemini-4-carbon");assert.equal(f.el("flow-models").children[0].children[3].textContent,"GitHub Copilot");
+  assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[1].textContent,"gemini-4-carbon");assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[0].textContent,"GitHub Copilot");
   f.api.update(snapshot([pending]));f.api.update(snapshot([]));assert.equal(f.el("flow-models").children.length,0,"Idle state does not retain a pending placeholder as a real model");
 });
 test("unknown metadata after dispatch remains unknown",()=>{
   const f=fixture();f.api.update(snapshot([row("gemini_app","other",{provider:"unknown",phase:"upstream_connection",upstream_attempts:1})]));
-  assert.equal(f.el("flow-models").children[0].children[0].textContent,"flow_model_unknown");assert.equal(f.el("flow-models").children[0].children[3].textContent,"flow_source_unknown");
+  assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[1].textContent,"flow_model_unknown");assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[0].textContent,"flow_source_unknown");
 });

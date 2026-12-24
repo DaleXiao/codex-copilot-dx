@@ -656,3 +656,30 @@ test("Gemini role:function tool responses convert to Chat tool messages while re
     );
   }
 });
+
+test("completeEmptyReply is tagged only on confirmed complete empty replies and never on premature EOF", async () => {
+  const usage = { prompt_tokens: 100, completion_tokens: 51, completion_tokens_details: { reasoning_tokens: 51 } };
+  const thoughtChunk = "data: " + JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "thinking" } }] }) + "\n\n";
+  const usageChunk = "data: " + JSON.stringify({ choices: [], usage }) + "\n\n";
+  const stopChunk = "data: " + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage }) + "\n\n";
+
+  // Confirmed complete JSON and SSE replies tag completeEmptyReply: true.
+  assert.throws(
+    () => chatToAntigravity({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null, reasoning_content: "thinking" } }], usage }, new Map()),
+    err => err.statusCode === 502 && err.completeEmptyReply === true,
+  );
+  await assert.rejects(async () => {
+    for await (const _chunk of chatStreamToAntigravity(new Response(thoughtChunk + stopChunk + "data: [DONE]\n\n"), new Map())) { /* drain */ }
+  }, err => err.statusCode === 502 && err.completeEmptyReply === true);
+
+  // Premature EOF streams after reasoning + usage MUST NOT tag completeEmptyReply.
+  for (const wire of [
+    thoughtChunk + usageChunk,
+    thoughtChunk + usageChunk + "data: [DONE]\n\n",
+    thoughtChunk + stopChunk,
+  ]) {
+    await assert.rejects(async () => {
+      for await (const _chunk of chatStreamToAntigravity(new Response(wire), new Map())) { /* drain */ }
+    }, err => err.statusCode === 502 && err.completeEmptyReply === undefined);
+  }
+});

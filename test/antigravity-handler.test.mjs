@@ -4780,4 +4780,43 @@ test("thinking-only empty Chat replies unwind for bounded retries and recover if
   assert.equal(strictRetry.status, 409, strictRetry.text);
   assert.equal(strictRetry.res.headers["x-should-retry"], "false");
   assert.equal(strictCalls, 1);
+
+  // 5) Premature stream EOF after reasoning + usage (missing finish_reason / [DONE]) keeps the 409 fence.
+  const usageChunk = 'data: {"id":"chatcmpl-trunc","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":78,"completion_tokens_details":{"reasoning_tokens":51}}}\n\n';
+  const thoughtChunk = 'data: {"id":"chatcmpl-trunc","choices":[{"index":0,"delta":{"reasoning_content":"Thinking before abrupt EOF."}}]}\n\n';
+  const stopWithoutDone = 'data: {"id":"chatcmpl-trunc","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":78,"completion_tokens_details":{"reasoning_tokens":51}}}\n\n';
+  const truncatedCases = [
+    ["missing-both", thoughtChunk + usageChunk],
+    ["missing-finish", thoughtChunk + usageChunk + "data: [DONE]\n\n"],
+    ["missing-done", thoughtChunk + stopWithoutDone],
+  ];
+  for (const [label, wire] of truncatedCases) {
+    let truncCalls = 0;
+    const { handler: truncHandler } = fixture({
+      models: () => ({ data: [{ ...catalog.data[0], id: "gemini-4-carbon" }] }),
+      continuationStore: store,
+      continuationOwner: () => owner,
+      sourceProfile: () => "profile",
+      guardSource: () => "profile",
+      resolveCopilotConversationModel: () => modelAlias,
+      client: {
+        async chatCompletions(_wire, options) {
+          await options.onUpstreamStart();
+          truncCalls++;
+          return truncCalls === 1
+            ? new Response(wire, { status: 200, headers: { "content-type": "text/event-stream" } })
+            : sse("should never replay");
+        },
+      },
+    });
+    const req = { sessionId: `truncated-reasoning-${label}`, contents: [{ role: "user", parts: [{ text: framed(`truncated ${label}`, "10:15") }] }] };
+    const first = await invoke(truncHandler, req, { gateway }).done;
+    assert.equal(first.res.destroyed, true, label);
+    assert.match(first.text, /Thinking before abrupt EOF/, label);
+    assert.equal(truncCalls, 1, label);
+    const sameTurnRetry = await invoke(truncHandler, req, { gateway }).done;
+    assert.equal(sameTurnRetry.status, 409, `${label}: ${sameTurnRetry.text}`);
+    assert.equal(sameTurnRetry.res.headers["x-should-retry"], "false", label);
+    assert.equal(truncCalls, 1, label);
+  }
 });

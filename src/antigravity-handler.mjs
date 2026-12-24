@@ -341,7 +341,7 @@ async function handleTurnFailure(runtime, turn, error) {
       /* Leave the outcome unknown if the ledger cannot be updated. */
     }
   }
-  const retryableEmptyReply = error.emptyReply === true
+  const retryableEmptyReply = error.completeEmptyReply === true
     && (state.phase === "upstream_event" || state.phase === "upstream");
   let zeroDeliveryRetryAllowed = false;
   if (

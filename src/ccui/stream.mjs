@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 const header = /^```ccui ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\r?$/;
 const legacyHeader = /^```ccui[ \t]*\r?$/;
 const fence = /^(?: {0,3})(`{3,}|~{3,})/;
@@ -12,6 +14,24 @@ function createReader(claim, publish) {
   let job = null;
   let record = "";
   let oversized = false;
+  let offset = 0;
+  let highSurrogate = false;
+  const hidden = [];
+
+  function advance(text, hide = false) {
+    if (!text) return;
+    // Citation indices count characters. SSE chunks can split a surrogate pair.
+    let size = text.length - (text.match(/[\ud800-\udbff][\udc00-\udfff]/g)?.length || 0);
+    const first = text.charCodeAt(0), last = text.charCodeAt(text.length - 1);
+    if (highSurrogate && first >= 0xdc00 && first <= 0xdfff) size--;
+    highSurrogate = last >= 0xd800 && last <= 0xdbff;
+    if (hide && size) {
+      const previous = hidden.at(-1);
+      if (previous?.end === offset) previous.end += size;
+      else hidden.push({ start: offset, end: offset + size });
+    }
+    offset += size;
+  }
 
   function parse(line) {
     try {
@@ -32,42 +52,91 @@ function createReader(claim, publish) {
     oversized = false;
   }
 
+  function removedBefore(index, exclusiveEnd = false) {
+    if (!Number.isSafeInteger(index) || index < 0 || index > offset) return null;
+    let removed = 0;
+    for (const { start, end } of hidden) {
+      if (index < start || exclusiveEnd && index === start) break;
+      if (index < end) return null;
+      removed += end - start;
+    }
+    return removed;
+  }
+
   return {
+    get filtered() { return hidden.length > 0; },
+    annotation(value) {
+      if (value?.type === "file_citation") {
+        const removed = removedBefore(value.index);
+        return removed === null ? null : removed ? { ...value, index: value.index - removed } : value;
+      }
+      if (value?.type !== "url_citation" && value?.type !== "container_file_citation") return value;
+      const { start_index: start, end_index: end } = value;
+      const removed = removedBefore(start);
+      // Do not relocate a citation that refers to text hidden with the CCUI protocol.
+      if (removed === null || start > end || removedBefore(end, true) !== removed) return null;
+      return removed ? { ...value, start_index: start - removed, end_index: end - removed } : value;
+    },
     push(text, final = false) {
       let output = "";
-      for (let offset = 0; offset < text.length;) {
-        const next = text.indexOf("\n", offset);
+      const emit = value => { advance(value);output += value; };
+      const finishCandidate = newline => {
+        const raw = candidate + record + newline;
+        const value = record.length <= maxRecord ? parse(record) : null;
+        if (value?.job && claim(value.job)) {
+          job = value.job;
+          advance(raw, true);
+          publish?.(job, value);
+        } else {
+          emit(raw);
+          ordinaryFence = record.trimEnd() === "```" ? null : "```";
+        }
+        candidate = "";
+        record = "";
+      };
+      const readLine = (line, newline, complete) => {
+        const raw = line + newline;
+        const token = !ordinaryFence && complete ? header.exec(line)?.[1] : null;
+        if (token && claim(token)) {
+          job = token;
+          advance(raw, true);
+          return;
+        }
+        if (!ordinaryFence && newline && legacyHeader.test(line)) {
+          candidate = raw;
+          return;
+        }
+        const marker = fence.exec(line)?.[1];
+        if (!ordinaryFence) ordinaryFence = marker ?? null;
+        else if (complete && marker?.startsWith(ordinaryFence)
+          && line.trim().length === marker.length) ordinaryFence = null;
+        emit(raw);
+      };
+      for (let cursor = 0; cursor < text.length;) {
+        const next = text.indexOf("\n", cursor);
         const end = next < 0 ? text.length : next;
-        const part = text.slice(offset, end);
-        const lineEnded = next >= 0;
-        const complete = lineEnded || final;
-        offset = lineEnded ? end + 1 : end;
+        const part = text.slice(cursor, end);
+        const newline = next >= 0 ? "\n" : "";
+        const complete = Boolean(newline) || final;
+        cursor = newline ? end + 1 : end;
         if (candidate) {
           record += part;
           if (!complete && record.length <= maxRecord) continue;
-          const value = complete && record.length <= maxRecord ? parse(record) : null;
-          if (value?.job && claim(value.job)) {
-            job = value.job;
-            publish?.(job, value);
-          } else {
-            output += candidate + record + (lineEnded ? "\n" : "");
-            ordinaryFence = record.trimEnd() === "```" ? null : "```";
-          }
-          candidate = "";
-          record = "";
-          atStart = lineEnded;
+          finishCandidate(newline);
+          atStart = Boolean(newline);
           continue;
         }
         if (job) {
+          advance(part + newline, true);
           if (!oversized && record.length + part.length <= maxRecord) record += part;
           else { record = "";oversized = true; }
           if (complete) finishRecord();
-          atStart = lineEnded;
+          atStart = Boolean(newline);
           continue;
         }
         if (!atStart) {
-          output += part + (lineEnded ? "\n" : "");
-          atStart = lineEnded;
+          emit(part + newline);
+          atStart = Boolean(newline);
           continue;
         }
         const line = prefix + part;
@@ -78,28 +147,17 @@ function createReader(claim, publish) {
           continue;
         }
         prefix = "";
-        atStart = lineEnded;
-        const token = !ordinaryFence && complete ? header.exec(line)?.[1] : null;
-        if (token && claim(token)) {
-          job = token;
-          continue;
-        }
-        if (!ordinaryFence && lineEnded && legacyHeader.test(line)) {
-          candidate = line + "\n";
-          continue;
-        }
-        const marker = fence.exec(line)?.[1];
-        if (!ordinaryFence) ordinaryFence = marker ?? null;
-        else if (complete && marker?.startsWith(ordinaryFence)
-          && line.trim().length === marker.length) ordinaryFence = null;
-        output += line + (lineEnded ? "\n" : "");
+        atStart = Boolean(newline);
+        readLine(line, newline, complete);
       }
       if (final) {
+        if (candidate) finishCandidate("");
         if (job && (record || oversized)) finishRecord();
-        output += candidate + (candidate ? record : prefix);
-        candidate = "";
-        record = "";
-        prefix = "";
+        if (prefix) {
+          readLine(prefix, "", true);
+          prefix = "";
+          atStart = false;
+        }
       }
       return output;
     },
@@ -108,54 +166,106 @@ function createReader(claim, publish) {
 
 export function createCcuiProjection({ claim, patch, finish }) {
   const readers = new Map();
-  let sawDelta = false;
-  const snapshot = (value, publish) => {
-    if (typeof value !== "string" || !value.includes("```ccui")) return value;
-    return createReader(claim, publish ? patch : undefined).push(value, true);
+  const readerFor = ({ output_index, item_id, content_index = 0 }, create = true) => {
+    const indexKey = Number.isSafeInteger(output_index) ? `index:${output_index}:${content_index}` : null;
+    const idKey = item_id ? `id:${item_id}:${content_index}` : null;
+    const key = indexKey ?? idKey ?? `index:0:${content_index}`;
+    let state = readers.get(key) ?? readers.get(idKey);
+    if (!state && create) {
+      state = { reader: createReader(claim, patch), hash: createHash("sha256"), received: 0, streamed: false, omittedAnnotations: null };
+    }
+    if (state) {
+      readers.set(key, state);
+      if (idKey) readers.set(idKey, state);
+    }
+    return state;
   };
-  const field = (object, key, publish) => {
-    const text = snapshot(object[key], publish);
-    return text === object[key] ? object : { ...object, [key]: text };
+  const receive = (state, text, final = false) => {
+    state.hash.update(text, "utf16le");
+    state.received += text.length;
+    return state.reader.push(text, final);
   };
-  const item = (entry, publish) => {
+  const reconcile = (position, text, prepend) => {
+    if (typeof text !== "string") return;
+    const state = readerFor(position);
+    // Done and terminal snapshots may repeat already-published rows or deliver
+    // a suffix the source never streamed. Only feed a suffix we can verify.
+    const matches = text.length >= state.received && (state.received === 0
+      || createHash("sha256").update(text.slice(0, state.received), "utf16le").digest("hex") === state.hash.copy().digest("hex"));
+    const delta = receive(state, matches ? text.slice(state.received) : "", true);
+    if (state.streamed && delta) prepend?.({ type: "response.output_text.delta", ...position, delta, logprobs: [] });
+  };
+  const field = (object, key) => {
+    const value = object[key];
+    if (typeof value !== "string" || !value.includes("```ccui")) return object;
+    const reader = createReader(claim);
+    const text = reader.push(value, true);
+    if (!reader.filtered) return object;
+    return {
+      ...object, [key]: text,
+      ...(Array.isArray(object.annotations) ? { annotations: object.annotations.map(reader.annotation).filter(Boolean) } : {}),
+      ...(Array.isArray(object.logprobs) ? { logprobs: [] } : {}),
+    };
+  };
+  const item = (entry, outputIndex, final, prepend) => {
     if (entry?.type !== "message" || entry.role !== "assistant" || !Array.isArray(entry.content)) return entry;
-    const content = entry.content.map(part => part?.type === "output_text" ? field(part, "text", publish) : part);
+    const content = entry.content.map((part, contentIndex) => {
+      if (part?.type !== "output_text") return part;
+      if (final) reconcile({ item_id: entry.id, output_index: outputIndex, content_index: contentIndex }, part.text, prepend);
+      return field(part, "text");
+    });
     return content.some((part, i) => part !== entry.content[i]) ? { ...entry, content } : entry;
   };
-  const response = (value, publish = false) => {
+  const response = (value, final = false, prepend) => {
     if (!Array.isArray(value?.output)) return value;
-    const output = value.output.map(entry => item(entry, publish));
-    const envelope = field(value, "output_text", false);
+    const output = value.output.map((entry, index) => item(entry, index, final, prepend));
+    const envelope = field(value, "output_text");
     return output.some((entry, i) => entry !== value.output[i]) ? { ...envelope, output } : envelope;
   };
   return {
     response,
     finish,
-    event(type, original) {
-      const key = `${original.output_index ?? original.item_id ?? 0}:${original.content_index ?? 0}`;
+    event(type, original, prepend) {
+      const { item_id, output_index, content_index = 0 } = original;
+      const position = { item_id, output_index, content_index };
       if (type === "response.output_text.delta" && typeof original.delta === "string") {
-        sawDelta = true;
-        let reader = readers.get(key);
-        if (!reader) { reader = createReader(claim, patch);readers.set(key, reader); }
-        const delta = reader.push(original.delta);
-        return delta === original.delta ? original : { ...original, delta };
+        const state = readerFor(position);
+        state.streamed = true;
+        const delta = receive(state, original.delta);
+        return delta === original.delta ? original : { ...original, delta, ...(Array.isArray(original.logprobs) ? { logprobs: [] } : {}) };
       }
       if (type === "response.output_text.done") {
-        readers.get(key)?.push("", true);
-        readers.delete(key);
+        reconcile(position, original.text, prepend);
         return field(original, "text");
       }
+      if (type === "response.output_text.annotation.added") {
+        const state = readerFor(position);
+        const annotation = state.reader.annotation(original.annotation);
+        const index = original.annotation_index;
+        if (!annotation) {
+          if (Number.isSafeInteger(index)) (state.omittedAnnotations ??= new Set()).add(index);
+          return null;
+        }
+        let annotation_index = index;
+        if (state.omittedAnnotations && Number.isSafeInteger(index)) {
+          for (const omitted of state.omittedAnnotations) if (omitted < index) annotation_index--;
+        }
+        return annotation === original.annotation && annotation_index === index
+          ? original : { ...original, annotation, annotation_index };
+      }
       if (original.part?.type === "output_text") {
+        if (type === "response.content_part.done") reconcile(position, original.part.text, prepend);
         const part = field(original.part, "text");
         return part === original.part ? original : { ...original, part };
       }
       if (original.item?.type === "message") {
-        const next = item(original.item);
+        const next = item(original.item, output_index, type === "response.output_item.done", prepend);
         return next === original.item ? original : { ...original, item: next };
       }
       if (original.response) {
-        const terminal = type === "response.completed" || type === "response.incomplete";
-        const next = response(original.response, terminal && !sawDelta);
+        const terminal = (type === "response.completed" && original.response.status === "completed"
+          || type === "response.incomplete" && original.response.status === "incomplete") && Boolean(original.response.id);
+        const next = response(original.response, terminal, prepend);
         return next === original.response ? original : { ...original, response: next };
       }
       return original;

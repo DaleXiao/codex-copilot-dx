@@ -395,10 +395,17 @@
       const cycle=Math.floor(time/period),t=time%period;
       ground();
       pile(.39+.56*at(t,.32,1.55)*(1-at(t,2.40,5.60)));
-      // Each queue member finishes exactly at its next assigned position.
-      truck(truckX+23.4*at(t,9.48,12.60),truckY,at(t,7.18,7.94),21+cycle%4);
-      truck(truckX-spacing+spacing*at(t,10.35,12.60),truckY,0,21+(cycle+1)%4);
-      truck(truckX-2*spacing+spacing*at(t,10.61,12.60),truckY,0,21+(cycle+2)%4);
+      // Match the truck slots across cycles and introduce or remove trucks beyond the visible lane.
+      const halfWidth=wide/(2*scale);
+      const exit=Math.max(truckX+23.4,(halfWidth-.84-(truckY-1.6)*azimuth[1])/azimuth[0]+3.6);
+      const rear=truckX-2*spacing;
+      truck(mix(truckX,exit,at(t,9.48,period)),truckY,at(t,7.18,7.94),21+cycle%4);
+      truck(truckX-spacing+spacing*at(t,10.35,period),truckY,0,21+(cycle+1)%4);
+      truck(rear+spacing*at(t,10.61,period),truckY,0,21+(cycle+2)%4);
+      if(t>10.9){
+        const entry=Math.min(rear-spacing,(-halfWidth-.84-(truckY+1.6)*azimuth[1])/azimuth[0]-4.6);
+        truck(mix(entry,rear,at(t,10.9,period)),truckY,0,21+(cycle+3)%4);
+      }
       const pose=loaderAt(t);
       pose.distance+=cycle*distances.at(-1);
       drawLoader(pose);

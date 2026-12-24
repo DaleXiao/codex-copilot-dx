@@ -224,14 +224,14 @@
       }
     }
     function state(t) {
-      const approach=smooth(t,0,1.46),departure=smooth(t,5.53,6.5);
+      const travel=4.8*(smooth(t,0,1.46)-smooth(t,5.53,duration));
       const swing=smooth(t,1.46,1.94)*(1-smooth(t,5.03,5.52));
       const plant=smooth(t,1.94,2.23)*(1-smooth(t,4.91,5.18));
       const lift=smooth(t,2.23,2.78)*(1-smooth(t,4.72,4.91));
       const extension=settle(t,2.82,3.40)*(1-settle(t,4.58,4.98));
       const age=t-fire;
       const recoil=age<0?0:age<.089?smooth(age,0,.089):1-smooth(age,.089,.51);
-      return {x:-4.8+4.8*approach+3.16*departure,travel:4.8*approach+3.16*departure,plant,swing,lift,extension,recoil};
+      return {x:-4.8+travel,travel,plant,swing,lift,extension,recoil};
     }
     function brace(x,side,chassisX,pose,tr) {
       const a=tr([x,side*1.48,1.24]);

@@ -161,16 +161,23 @@ test("motion defaults and removed preferences migrate while valid choices remain
 test("random visits each style during a long round and off collapses while keeping calls accessible", () => {
   const f = fixture("random");
   f.api.update(data([request()]), { live: true });
-  const visited = new Set([f.el("tool-stage").dataset.style]);
-  for (let index = 1; index < 12; index++) {
-    const siege = f.el("tool-stage").dataset.style === "siege-tank";
-    if (siege) {
-      f.advance(1800);assert.equal(f.el("tool-stage").dataset.style, "siege-tank");
-    }
-    f.advance(siege ? 4700 : 1800);
-    visited.add(f.el("tool-stage").dataset.style);
+  const dwell = { arm: 7200, assembly: 2800, clock: 1800, gantry: 2800, loader: 8100, "pit-stop": 11000,
+    production: 2800, robot: 1800, rotary: 2800, "siege-tank": 6500, sorter: 4400, warehouse: 13200 };
+  const stage = f.el("tool-stage");
+  const visited = new Set();
+  for (let index = 0; index < 11; index++) {
+    const style = stage.dataset.style;
+    visited.add(style);
+    f.advance(dwell[style] - 1);
+    assert.equal(stage.dataset.style, style);
+    f.advance(1);
+    assert.notEqual(stage.dataset.style, style);
   }
-  assert.deepEqual([...visited].sort(), ["arm", "assembly", "clock", "gantry", "loader", "pit-stop", "production", "robot", "rotary", "siege-tank", "sorter", "warehouse"]);
+  const finalStyle = stage.dataset.style;
+  visited.add(finalStyle);
+  f.advance(dwell[finalStyle] + 1);
+  assert.equal(stage.dataset.style, finalStyle);
+  assert.deepEqual([...visited].sort(), Object.keys(dwell));
   f.api.update(data(), { live: true });
   assert.equal(f.frames.size, 0);
   f.api.update(data([request()]), { live: true });

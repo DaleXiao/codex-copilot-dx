@@ -144,7 +144,8 @@ export function createApiProvider({ config, secrets, env = process.env, platform
         const sanitized = omitToolChoiceWithoutTools(body, { dropNone: api === "chat" });
         if (sanitized !== body) { body = sanitized;options = { ...options, bodyText: undefined }; }
       }
-      samplingScopeKey = `${api}\0${requestModel || ""}\0${samplingThinkingState(api, body)}`;
+      const samplingOperation = options.samplingOperation || "generate";
+      samplingScopeKey = `${api}:${samplingOperation}\0${requestModel || ""}\0${samplingThinkingState(api, body)}`;
       const learnedSampling = samplingOverrides.get(samplingScopeKey);
       if (learnedSampling) {
         const adaptedSampling = applyLearnedSamplingPolicy(body, api, learnedSampling);
@@ -372,7 +373,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       selected(body.model, "responses");
       const { stream: _stream, ...rest } = body;
       const outgoing = Array.isArray(rest.input) ? { ...rest, input: compactionInputWithoutTrigger(rest.input) } : rest;
-      return request(config.endpoints.responses.replace(/\/+$/, "") + "/compact", outgoing, { ...options, bodyText: undefined, skipCallLessRetry: true });
+      return request(config.endpoints.responses.replace(/\/+$/, "") + "/compact", outgoing, { ...options, bodyText: undefined, skipCallLessRetry: true, samplingOperation: "compact" });
     },
     chatCompletions(body, options = {}) { selected(body.model, "chat");return request(config.endpoints.chat, body, options, "chat"); },
     messages(body, options = {}) {

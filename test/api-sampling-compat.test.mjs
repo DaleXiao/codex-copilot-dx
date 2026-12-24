@@ -102,6 +102,32 @@ test("parseSamplingRefusal extracts fixed-value and omit refusals strictly", () 
   assert.equal(parseSamplingRefusal(400, "top_k: only 1.5 is allowed"), null);
   assert.equal(parseSamplingRefusal(400, "presence_penalty: only 3 is allowed"), null);
   assert.equal(parseSamplingRefusal(400, JSON.stringify({ error: { message: "x".repeat(5000) + " temperature: only 1 is allowed" } })), null);
+
+  // Conflicting fixed-value + unsupported/deprecated/not-allowed directives must fail closed
+  assert.equal(
+    parseSamplingRefusal(400, JSON.stringify({
+      error: { message: "temperature: only 1 is allowed; Unsupported parameter: 'temperature' is not supported with this model." },
+    })),
+    null,
+  );
+  assert.equal(
+    parseSamplingRefusal(400, JSON.stringify({
+      error: { message: "temperature: only 1 is allowed; `temperature` is deprecated for this model" },
+    })),
+    null,
+  );
+  assert.equal(
+    parseSamplingRefusal(400, JSON.stringify({
+      error: { message: "temperature: only 1 is allowed; temperature is not supported for this model" },
+    })),
+    null,
+  );
+  assert.equal(
+    parseSamplingRefusal(400, JSON.stringify({
+      error: { message: "Unsupported parameter: 'temperature' is not supported with this model. Unsupported parameter: 'top_p' is not supported with this model." },
+    })),
+    null,
+  );
 });
 
 test("samplingThinkingState and applyLearnedSamplingPolicy scope modes and preserve untouched bodies", () => {
@@ -334,6 +360,95 @@ test("already-matching fixed sampling value does not futilely retry or leak inte
     assert.equal(body.error.param, "temperature");
     assert.equal(Object.hasOwn(body.error, "sampling_refusal"), false);
     assert.doesNotMatch(JSON.stringify(body), /secret-echo-do-not-leak/);
+  } finally {
+    await provider.close();
+  }
+});
+
+test("ordinary Responses sampling overrides stay isolated from /responses/compact", async () => {
+  const seen = [];
+  const provider = makeProvider(async (url, init) => {
+    const body = JSON.parse(init.body);
+    seen.push({ url, body });
+    if (url.endsWith("/responses/compact")) {
+      if (Object.hasOwn(body, "temperature")) {
+        return Response.json(
+          { error: { message: "Unknown parameter: 'temperature'." } },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "cmp_ok", output: [] });
+    }
+    if (url.endsWith("/responses")) {
+      if (body.temperature !== 1) {
+        return Response.json(
+          { error: { message: "invalid temperature: only 1 is allowed for this model" } },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "resp_ok", output: [] });
+    }
+    return Response.json({ error: { message: "unexpected url" } }, { status: 500 });
+  });
+
+  try {
+    // 1) Baseline /compact without temperature returns 200
+    const compactBefore = await provider.client.responsesCompact({
+      model: "kimi-k2.5",
+      input: [{ role: "user", content: "compact before" }],
+    });
+    assert.equal(compactBefore.status, 200);
+    assert.equal(Object.hasOwn(seen[0].body, "temperature"), false);
+
+    // 2) Ordinary /responses learns fixed temperature=1 via single retry
+    const resp1 = await provider.client.responses({
+      model: "kimi-k2.5",
+      input: [{ role: "user", content: "generate" }],
+    });
+    assert.equal(resp1.status, 200);
+    assert.equal(Object.hasOwn(seen[1].body, "temperature"), false);
+    assert.equal(seen[2].body.temperature, 1);
+
+    // 3) Subsequent /compact without sampling fields must NOT inherit /responses temperature=1
+    const compactAfter = await provider.client.responsesCompact({
+      model: "kimi-k2.5",
+      input: [{ role: "user", content: "compact after" }],
+    });
+    assert.equal(compactAfter.status, 200);
+    assert.equal(Object.hasOwn(seen[3].body, "temperature"), false);
+
+    // 4) Subsequent ordinary /responses still proactively applies learned temperature=1
+    const resp2 = await provider.client.responses({
+      model: "kimi-k2.5",
+      input: [{ role: "user", content: "generate again" }],
+    });
+    assert.equal(resp2.status, 200);
+    assert.equal(seen[4].body.temperature, 1);
+  } finally {
+    await provider.close();
+  }
+});
+
+test("conflicting fixed-value and unsupported sampling refusal surfaces unchanged without retry", async () => {
+  let calls = 0;
+  const provider = makeProvider(async () => {
+    calls++;
+    return Response.json(
+      { error: { message: "temperature: only 1 is allowed; Unsupported parameter: 'temperature' is not supported with this model." } },
+      { status: 400 },
+    );
+  });
+
+  try {
+    const res = await provider.client.chatCompletions({
+      model: "kimi-k2.5",
+      temperature: 0.5,
+      messages: [{ role: "user", content: "conflict" }],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(calls, 1);
+    const body = await res.json();
+    assert.notEqual(body.error.upstream_code, "ccdx_sampling_parameter_refused");
   } finally {
     await provider.close();
   }

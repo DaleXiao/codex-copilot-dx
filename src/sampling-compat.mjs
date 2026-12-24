@@ -20,9 +20,10 @@ const CANONICAL_BY_FLAT = new Map(
 
 const FIXED_SAMPLING_RE = /(?:^|[^\w-])(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)\\?['"`]?\s*:?\s+only\s+(-?(?:0|[1-9]\d*)(?:\.\d+)?)\s+is\s+allowed\b/gi;
 const ONLY_WORD_RE = /\bonly\b/gi;
-const ONLY_DEFAULT_SAMPLING_RE = /['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+does\s+not\s+support\s+[^\r\n]{1,40}\s+with\s+this\s+model\.\s*only\s+the\s+default\s*\([^)\r\n]{1,16}\)\s+value\s+is\s+supported\b/i;
-const UNSUPPORTED_SAMPLING_RE = /unsupported\s+parameter\s*:\s*['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+is\s+not\s+supported(?:\s+with\s+this\s+model)?\b/i;
-const DEPRECATED_SAMPLING_RE = /(?:^|[^\w-])['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+is\s+deprecated\s+for\s+this\s+model\b/i;
+const ONLY_DEFAULT_SAMPLING_RE = /['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+does\s+not\s+support\s+[^\r\n]{1,40}\s+with\s+this\s+model\.\s*only\s+the\s+default\s*\([^)\r\n]{1,16}\)\s+value\s+is\s+supported\b/gi;
+const UNSUPPORTED_SAMPLING_RE = /unsupported\s+parameter\s*:\s*['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+is\s+not\s+supported(?:\s+with\s+this\s+model)?\b/gi;
+const DEPRECATED_SAMPLING_RE = /(?:^|[^\w-])['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+is\s+deprecated\s+for\s+this\s+model\b/gi;
+const UNSUPPORTED_CONFLICT_RE = /(?:^|[^\w-])['"`]?(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)['"`]?\s+(?:is\s+)?(?:not\s+supported|unsupported|deprecated|not\s+allowed)\b/gi;
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -78,7 +79,21 @@ export function parseSamplingRefusal(status, text) {
   if (!message) return null;
 
   const fixedMatches = [...message.matchAll(FIXED_SAMPLING_RE)];
+  const omitFields = new Set();
+  for (const pattern of [ONLY_DEFAULT_SAMPLING_RE, UNSUPPORTED_SAMPLING_RE, DEPRECATED_SAMPLING_RE]) {
+    for (const match of message.matchAll(pattern)) {
+      const field = canonicalSamplingField(match[1]);
+      if (field) omitFields.add(field);
+    }
+  }
+  const conflictFields = new Set();
+  for (const match of message.matchAll(UNSUPPORTED_CONFLICT_RE)) {
+    const field = canonicalSamplingField(match[1]);
+    if (field) conflictFields.add(field);
+  }
+
   if (fixedMatches.length > 0) {
+    if (omitFields.size > 0 || conflictFields.size > 0) return null;
     const onlyMatches = [...message.matchAll(ONLY_WORD_RE)];
     if (fixedMatches.length === onlyMatches.length) {
       let field = null;
@@ -105,12 +120,8 @@ export function parseSamplingRefusal(status, text) {
     return null;
   }
 
-  for (const pattern of [ONLY_DEFAULT_SAMPLING_RE, UNSUPPORTED_SAMPLING_RE, DEPRECATED_SAMPLING_RE]) {
-    const match = pattern.exec(message);
-    if (match) {
-      const field = canonicalSamplingField(match[1]);
-      if (field) return { kind: "omit", field };
-    }
+  if (omitFields.size === 1) {
+    return { kind: "omit", field: [...omitFields][0] };
   }
   return null;
 }

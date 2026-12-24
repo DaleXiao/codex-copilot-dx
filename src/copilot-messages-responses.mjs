@@ -26,6 +26,14 @@ const REASONING_STATE_FORMAT = "ccdx-copilot-reasoning-v1";
 const WEB_SEARCH_TOOL_TYPE = "web_search_20250305";
 const USER_LOCATION_KEYS = new Set(["type", "city", "region", "country", "timezone"]);
 const SERVER_TOOL_ID_PATTERN = /^srvtoolu_[A-Za-z0-9_]{1,120}$/;
+const WEB_SEARCH_ERROR_CODES = new Set([
+  "invalid_tool_input",
+  "unavailable",
+  "max_uses_exceeded",
+  "too_many_requests",
+  "query_too_long",
+  "request_too_large",
+]);
 const DEFAULT_KEEPALIVE_MS = 5000;
 const RESPONSES_UPSTREAM_FAILED_MESSAGE = "Copilot failed to complete the Responses request for Claude App.";
 const invalidReply = () => Object.assign(httpError("Copilot returned an invalid Responses reply for Claude App.", 502),
@@ -436,23 +444,77 @@ function fallbackUrlTitle(href) {
   }
 }
 
-function collectCitationTitles(output) {
-  const titles = new Map();
-  for (const item of output) {
-    if (item?.type !== "message" || !Array.isArray(item.content)) continue;
-    for (const part of item.content) {
-      if (!Array.isArray(part?.annotations)) continue;
-      for (const annotation of part.annotations) {
-        if (annotation?.type !== "url_citation" || typeof annotation.title !== "string" || !annotation.title.trim()) continue;
-        const href = safeHttpUrl(annotation.url);
-        if (href && !titles.has(href)) titles.set(href, annotation.title.trim());
+function webSearchCallOutcome(item, incomplete) {
+  const status = item?.status;
+  if (status === "failed") return "failed";
+  if (status === "completed" || status === undefined) return "completed";
+  if (status === "in_progress" || status === "searching" || status === "incomplete") {
+    if (incomplete) return "skip";
+    if (status === "incomplete") return "failed";
+    throw invalidReply();
+  }
+  throw invalidReply();
+}
+
+function webSearchErrorCode(item) {
+  const raw = typeof item?.error_code === "string"
+    ? item.error_code
+    : typeof item?.error?.code === "string"
+      ? item.error.code
+      : "";
+  return WEB_SEARCH_ERROR_CODES.has(raw) ? raw : "unavailable";
+}
+
+function collectMessageCitations(item) {
+  const citations = new Map();
+  if (item?.type !== "message" || !Array.isArray(item.content)) return citations;
+  for (const part of item.content) {
+    if (!Array.isArray(part?.annotations)) continue;
+    for (const annotation of part.annotations) {
+      if (annotation?.type !== "url_citation") continue;
+      const href = safeHttpUrl(annotation.url);
+      if (!href || citations.has(href)) continue;
+      const title = typeof annotation.title === "string" && annotation.title.trim() ? annotation.title.trim() : "";
+      citations.set(href, title);
+    }
+  }
+  return citations;
+}
+
+function collectWebSearchCitations(output) {
+  const citationTitles = new Map();
+  const attributableCitations = new Map();
+  const completedSearchIndices = [];
+  for (const [index, item] of output.entries()) {
+    if (item?.type === "web_search_call") {
+      if (item.status === undefined || item.status === "completed") completedSearchIndices.push(index);
+      continue;
+    }
+    if (item?.type !== "message") continue;
+    const citations = collectMessageCitations(item);
+    for (const [href, title] of citations) {
+      if (title && !citationTitles.has(href)) citationTitles.set(href, title);
+    }
+    // OpenAI url_citation annotations do not identify which web_search_call produced them.
+    // Only attribute a message's citations to a completed search when it is the sole completed
+    // search preceding that message.
+    if (citations.size && completedSearchIndices.length === 1) {
+      const ownerIndex = completedSearchIndices[0];
+      let target = attributableCitations.get(ownerIndex);
+      if (!target) {
+        target = new Map();
+        attributableCitations.set(ownerIndex, target);
+      }
+      for (const [href, title] of citations) {
+        if (!target.has(href)) target.set(href, title);
+        else if (title && !target.get(href)) target.set(href, title);
       }
     }
   }
-  return titles;
+  return { citationTitles, attributableCitations };
 }
 
-function webSearchBlocks(responseId, index, item, citationTitles, useCitationFallback) {
+function webSearchBlocks(responseId, index, item, citationTitles, fallbackCitations, failed) {
   const srvId = typeof item.id === "string" && SERVER_TOOL_ID_PATTERN.test(item.id)
     ? item.id
     : "srvtoolu_" + createHash("sha256").update(`${responseId || ""}:${index}:${item.id || ""}`).digest("base64url").replace(/-/g, "_");
@@ -464,6 +526,21 @@ function webSearchBlocks(responseId, index, item, citationTitles, useCitationFal
       : typeof action.url === "string"
         ? action.url
         : "";
+  if (failed) {
+    return {
+      srvId,
+      blocks: [
+        { block: { type: "server_tool_use", id: srvId, name: "web_search", input: { query } } },
+        {
+          block: {
+            type: "web_search_tool_result",
+            tool_use_id: srvId,
+            content: { type: "web_search_tool_result_error", error_code: webSearchErrorCode(item) },
+          },
+        },
+      ],
+    };
+  }
   const seenUrls = new Set(), results = [];
   for (const source of Array.isArray(action.sources) ? action.sources : []) {
     const href = safeHttpUrl(source?.url);
@@ -480,13 +557,13 @@ function webSearchBlocks(responseId, index, item, citationTitles, useCitationFal
       page_age: typeof source?.page_age === "string" ? source.page_age : null,
     });
   }
-  if (!results.length && useCitationFallback) {
-    for (const [href, title] of citationTitles) {
+  if (!results.length && fallbackCitations?.size) {
+    for (const [href, title] of fallbackCitations) {
       if (seenUrls.has(href)) continue;
       seenUrls.add(href);
       results.push({
         type: "web_search_result",
-        title,
+        title: title || citationTitles.get(href) || fallbackUrlTitle(href),
         url: href,
         encrypted_content: "",
         page_age: null,
@@ -508,8 +585,8 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
   if (!Array.isArray(response?.output) || (response.status !== "completed" &&
     !(incomplete && ["max_output_tokens", "content_filter"].includes(reason)))) throw invalidReply();
   const result = [], calls = new Set(), serverCalls = new Set(), reasoning = new Set();
-  const citationTitles = allowWebSearch && response.output.some(item => item?.type === "web_search_call")
-    ? collectCitationTitles(response.output)
+  const webSearchCitations = allowWebSearch && response.output.some(item => item?.type === "web_search_call")
+    ? collectWebSearchCitations(response.output)
     : null;
   let refusal = false, webSearchRequests = 0;
   for (const [index, item] of response.output.entries()) {
@@ -521,11 +598,20 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
       }
     } else if (item?.type === "web_search_call") {
       if (!allowWebSearch) throw invalidReply();
-      if (incomplete && item.status && item.status !== "completed") continue;
-      const translated = webSearchBlocks(response.id, index, item, citationTitles, webSearchRequests === 0);
-      if (serverCalls.has(translated.srvId) || previousCalls.has(translated.srvId) || webSearchRequests >= 128) throw invalidReply();
+      const outcome = webSearchCallOutcome(item, incomplete);
+      if (outcome === "skip") continue;
+      const failed = outcome === "failed";
+      const translated = webSearchBlocks(
+        response.id,
+        index,
+        item,
+        webSearchCitations.citationTitles,
+        failed ? null : webSearchCitations.attributableCitations.get(index),
+        failed,
+      );
+      if (serverCalls.has(translated.srvId) || previousCalls.has(translated.srvId) || serverCalls.size >= 128) throw invalidReply();
       serverCalls.add(translated.srvId);
-      webSearchRequests += 1;
+      if (!failed) webSearchRequests += 1;
       result.push(...translated.blocks);
     } else if (item?.type === "message") {
       if (item.role !== "assistant" || !Array.isArray(item.content)) throw invalidReply();

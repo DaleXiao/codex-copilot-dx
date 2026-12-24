@@ -524,6 +524,211 @@ test("copilotResponsesMessages preserves block order around pre-search text, sto
   assert.equal(incompleteBody.usage.server_tool_use, undefined);
 });
 
+test("WebSearch maps failed calls to web_search_tool_result_error and never borrows unattributable citations across JSON and SSE", async () => {
+  // 1. Failed first search followed by succeeded second search (with sources + final citation) across JSON and SSE.
+  const failedThenOk = {
+    id: "resp_fail_then_ok",
+    status: "completed",
+    output: [
+      {
+        type: "web_search_call",
+        id: "ws_failed_1",
+        status: "failed",
+        action: { type: "search", query: "first failing query" },
+      },
+      {
+        type: "web_search_call",
+        id: "ws_ok_2",
+        status: "completed",
+        action: {
+          type: "search",
+          query: "second working query",
+          sources: [{ type: "url", url: "https://second.example/guide" }],
+        },
+      },
+      {
+        type: "message",
+        id: "msg_after_fail",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "Found via the second search.",
+          annotations: [{
+            type: "url_citation",
+            url: "https://second.example/guide",
+            title: "Second Search Guide",
+          }],
+        }],
+      },
+    ],
+    usage: { input_tokens: 40, output_tokens: 18 },
+  };
+  const makeClient = payload => ({
+    async responses(native) {
+      if (!native.stream) return Response.json(payload);
+      const frames = [];
+      for (const [outputIndex, item] of payload.output.entries()) {
+        if (item.type === "web_search_call") {
+          frames.push(sseFrame({ type: "response.output_item.added", output_index: outputIndex, item: { id: item.id, type: "web_search_call", status: "in_progress" } }));
+          frames.push(sseFrame({ type: "response.output_item.done", output_index: outputIndex, item }));
+        } else if (item.type === "message") {
+          frames.push(sseFrame({ type: "response.output_item.added", output_index: outputIndex, item: { id: item.id, type: "message", role: "assistant", content: [] } }));
+          frames.push(sseFrame({ type: "response.output_text.delta", item_id: item.id, output_index: outputIndex, content_index: 0, delta: item.content[0].text }));
+          frames.push(sseFrame({ type: "response.output_item.done", output_index: outputIndex, item }));
+        }
+      }
+      frames.push(sseFrame({ type: "response.completed", response: payload }));
+      return fragmentedStream(frames, 29);
+    },
+  });
+
+  const req = {
+    model: "mai-code-2.1",
+    tools: [{ type: "web_search_20250305", name: "web_search" }],
+    messages: [{ role: "user", content: "search twice" }],
+  };
+
+  const unary1 = await (await copilotResponsesMessages(makeClient(failedThenOk), { ...req, stream: false })).json();
+  const streamed1 = await readSdkStreamMessage(await copilotResponsesMessages(makeClient(failedThenOk), { ...req, stream: true }), "mai-code-2.1");
+  assert.deepEqual(streamed1.content, unary1.content);
+  assert.deepEqual(streamed1.usage, unary1.usage);
+  assert.equal(unary1.content.length, 5);
+  assert.equal(unary1.content[0].type, "server_tool_use");
+  assert.deepEqual(unary1.content[0].input, { query: "first failing query" });
+  assert.deepEqual(unary1.content[1], {
+    type: "web_search_tool_result",
+    tool_use_id: unary1.content[0].id,
+    content: { type: "web_search_tool_result_error", error_code: "unavailable" },
+  });
+  assert.equal(unary1.content[2].type, "server_tool_use");
+  assert.deepEqual(unary1.content[2].input, { query: "second working query" });
+  assert.deepEqual(unary1.content[3], {
+    type: "web_search_tool_result",
+    tool_use_id: unary1.content[2].id,
+    content: [{
+      type: "web_search_result",
+      title: "Second Search Guide",
+      url: "https://second.example/guide",
+      encrypted_content: "",
+      page_age: null,
+    }],
+  });
+  assert.deepEqual(unary1.content[4], { type: "text", text: "Found via the second search." });
+  assert.deepEqual(unary1.usage.server_tool_use, { web_search_requests: 1 });
+
+  // 2. Failed first search (with known error code) + completed second search without action.sources:
+  //    first returns error, second gets the sole-completed-search citation fallback.
+  const failedThenFallback = {
+    id: "resp_fail_then_fallback",
+    status: "completed",
+    output: [
+      {
+        type: "web_search_call",
+        id: "ws_fail_rate",
+        status: "failed",
+        error: { code: "too_many_requests" },
+        action: { type: "search", query: "rate limited query" },
+      },
+      {
+        type: "web_search_call",
+        id: "ws_ok_fallback",
+        status: "completed",
+        action: { type: "search", query: "fallback query", sources: [] },
+      },
+      {
+        type: "message",
+        id: "msg_after_fallback",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "Fallback worked.",
+          annotations: [{
+            type: "url_citation",
+            url: "https://fallback.example/doc",
+            title: "Fallback Doc",
+          }],
+        }],
+      },
+    ],
+    usage: { input_tokens: 30, output_tokens: 10 },
+  };
+  const unary2 = await (await copilotResponsesMessages(makeClient(failedThenFallback), { ...req, stream: false })).json();
+  const streamed2 = await readSdkStreamMessage(await copilotResponsesMessages(makeClient(failedThenFallback), { ...req, stream: true }), "mai-code-2.1");
+  assert.deepEqual(streamed2.content, unary2.content);
+  assert.deepEqual(unary2.content[1].content, { type: "web_search_tool_result_error", error_code: "too_many_requests" });
+  assert.deepEqual(unary2.content[3].content, [{
+    type: "web_search_result",
+    title: "Fallback Doc",
+    url: "https://fallback.example/doc",
+    encrypted_content: "",
+    page_age: null,
+  }]);
+  assert.deepEqual(unary2.usage.server_tool_use, { web_search_requests: 1 });
+
+  // 3. Two completed searches where the first has empty sources and the second provides sources cited later:
+  //    the first must stay empty instead of borrowing unattributable citations from the final message.
+  const twoCompleted = {
+    id: "resp_two_completed",
+    status: "completed",
+    output: [
+      {
+        type: "web_search_call",
+        id: "ws_empty_1",
+        status: "completed",
+        action: { type: "search", query: "no matches", sources: [] },
+      },
+      {
+        type: "web_search_call",
+        id: "ws_sources_2",
+        status: "completed",
+        action: {
+          type: "search",
+          query: "matched query",
+          sources: [{ type: "url", url: "https://second.example/exact" }],
+        },
+      },
+      {
+        type: "message",
+        id: "msg_two",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "Answer citing the second search.",
+          annotations: [{
+            type: "url_citation",
+            url: "https://second.example/exact",
+            title: "Exact Match",
+          }],
+        }],
+      },
+    ],
+    usage: { input_tokens: 45, output_tokens: 12 },
+  };
+  const unary3 = await (await copilotResponsesMessages(makeClient(twoCompleted), { ...req, stream: false })).json();
+  const streamed3 = await readSdkStreamMessage(await copilotResponsesMessages(makeClient(twoCompleted), { ...req, stream: true }), "mai-code-2.1");
+  assert.deepEqual(streamed3.content, unary3.content);
+  assert.deepEqual(unary3.content[1].content, []);
+  assert.deepEqual(unary3.content[3].content, [{
+    type: "web_search_result",
+    title: "Exact Match",
+    url: "https://second.example/exact",
+    encrypted_content: "",
+    page_age: null,
+  }]);
+  assert.deepEqual(unary3.usage.server_tool_use, { web_search_requests: 2 });
+
+  // 4. Non-terminal in_progress web_search_call inside a completed response is rejected with 502 reply_invalid.
+  await assert.rejects(
+    copilotResponsesMessages(makeClient({
+      id: "resp_bad_status",
+      status: "completed",
+      output: [{ type: "web_search_call", id: "ws_stuck", status: "in_progress", action: { query: "stuck" } }],
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }), { ...req, stream: false }),
+    err => err.statusCode === 502 && err.code === "ccdx_copilot_messages_reply_invalid",
+  );
+});
+
 test("WebSearch enforces blocked_domains policy, validates tool parameters, and rejects undeclared upstream web_search_call", async () => {
   const noopResponses = {
     async responses() {

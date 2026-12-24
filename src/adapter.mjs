@@ -529,7 +529,7 @@ export function createAdapterHandler(options = {}) {
     }
     : undefined;
   const ccui = createCcuiPanels();
-  const ccuiMcp = createCcuiMcpHandler(ccui);
+  const ccuiMcp = createCcuiMcpHandler(ccui, options.dashboardOptions?.serviceControl?.codexCcuiEnabled);
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,

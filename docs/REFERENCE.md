@@ -898,18 +898,11 @@ CCUI opens a quantity and price panel as a local MCP App. The existing CCDX
 Responses stream delivers numeric updates to the mounted panel while the
 answer continues. Changes to the slider remain local to the same panel.
 
-Opt in by registering the CCUI MCP endpoint in the Codex profile that uses
-CCDX, then open a Codex Desktop conversation:
-
-```sh
-codex mcp add ccui --url http://127.0.0.1:2026/mcp/ccui
-```
-
-Use the port of the running CCDX service. Remove the registration with
-`codex mcp remove ccui`. The endpoint accepts requests from native loopback
-clients. CCUI panel state is kept in the running gateway and expires after
-30 minutes. Codex App binary and Visualize settings are independent of this
-registration.
+Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
+default. Enabling the switch registers the local MCP endpoint in the Codex
+profile. Start a new Codex Desktop conversation to use the tools.
+Turning the switch off prevents new panels. Mounted panels can finish reading
+their updates. The gateway keeps panel state in memory for up to 30 minutes.
 
 Use CCUI for a quantity and price answer that can be used before its data
 arrives. The panel tool supplies the response format and job key. CCDX keeps
@@ -1013,7 +1006,7 @@ The old external image provider, Qwen-specific generation/editing, `/mcp/image`,
 | `CCDX_IMG_CACHE_MAX_BYTES` | `67108864` | Process-local byte ceiling for cached image transforms; set to `0` to disable the cache |
 | `CCDX_DISABLE_IMG_OPT` | unset | Set to `1` to disable image optimization |
 | `CCDX_AUTO_LAUNCH` | saved preference, off | Explicitly override automatic Codex opening; `1` enables, `0`, `false`, `no`, or `off` disables |
-| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` to enable inline Visualize guidance when the WebUI preference has never been saved. The saved **Codex → Interactive answers** switch takes precedence and applies to subsequent requests without a restart. For a macOS LaunchAgent, set the environment default when running `ccdx service install`. |
+| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` to enable inline Visualize guidance. A previously saved Visualize preference takes precedence. The CCUI switch controls CCUI separately. For a macOS LaunchAgent, set the environment default when running `ccdx service install`. |
 | `CCDX_GITHUB_TOKEN` | unset | Explicit GitHub Copilot OAuth token to validate and import before Device Flow |
 | `CCDX_GITHUB_TOKEN_PATH` | unset | Explicit file containing a GitHub Copilot OAuth token |
 | `CCDX_GITHUB_TOKEN_PATHS` | unset | Multiple token files separated by the platform path delimiter (`:` on macOS, `;` on Windows) |

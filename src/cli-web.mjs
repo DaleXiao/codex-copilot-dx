@@ -21,7 +21,7 @@ export async function runWebCommand({ host = "127.0.0.1", port = 2026, env = pro
   const providers = createProviderRuntime({ home, env, corePort: port, githubClient: defaultCopilotClient,
     refreshGithubCatalog: () => models.refreshCodex({ strict: true }),
     githubRegistry: models.codexRegistry, githubClientConfigured: false, githubCredentialFingerprint: () => profile.codexCredentialFingerprint });
-  const serviceControl = createServiceControl({ home, env, providerRuntime: providers });
+  const serviceControl = createServiceControl({ home, env, providerRuntime: providers, adapterHost: host, adapterPort: port });
   const server = await startAdapter(port, host, { providerRuntime: providers, codexModelRegistry: models.codexRegistry,
     dashboardOptions: { home, env, host, port, serviceControl, credentialsChanged: () => {
       defaultCopilotClient.invalidateCredentials();

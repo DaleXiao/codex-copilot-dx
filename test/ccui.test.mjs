@@ -28,6 +28,7 @@ test("Codex reads CCUI updates mid-stream and the protocol stays out of the repl
   let upstreamStarted;
   const started = new Promise(resolve => { upstreamStarted = resolve; });
   const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
     getCachedModelEndpointsFn: () => ["/responses"],
     responsesFn: async () => new Response(new ReadableStream({ start(controller) {
       upstream = controller;upstreamStarted();

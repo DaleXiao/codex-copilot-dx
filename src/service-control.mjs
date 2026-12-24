@@ -16,6 +16,7 @@ import { createImageDockControl, resolveImageDockView } from "./codex-image-dock
 import { createApplicationControl } from "./application-control.mjs";
 import { openCodex, autoLaunchEnabled } from "./launcher.mjs";
 import { createBarkNotifications } from "./bark-notifications.mjs";
+import { createCcuiConfig } from "./ccui/config.mjs";
 
 export function createServiceControl({ env = process.env, home, platform = process.platform, providerRuntime, clientIntegration, terminal,
   nightlyStatus = () => null, nightlyChanged = () => {},
@@ -24,6 +25,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
   adapterPort = 2026, adapterHost = "127.0.0.1", bark,
   readImages = () => imageSetupSummary({ env, home }).configured, readPrediction = () => readPredictionSettings({ env, home }) } = {}) {
   const options = { env, home, platform };
+  const ccui = createCcuiConfig({ ...options, host: adapterHost, port: adapterPort });
   let codexVisualizeEnabled = readUserSettings(options).codex_visualize_enabled ?? (env.CCDX_CODEX_VISUALIZE === "1");
   const notifications = bark ?? createBarkNotifications(options);
   const imageHostState = createImageHostState();
@@ -66,6 +68,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
         open_webui: { value: saved.open_webui, state: "next_start" },
         codex_auto_launch: { value: env.CCDX_AUTO_LAUNCH ? autoLaunchEnabled(env, options) : saved.codex_auto_launch, state: "next_start", locked: Boolean(env.CCDX_AUTO_LAUNCH) },
         codex_visualize_enabled: { value: codexVisualizeEnabled, state: "next_request" },
+        codex_ccui_enabled: ccui.snapshot(),
         image_enabled: { value: saved.image_enabled && imageConfigured && image.selected_available === true, state: !imageConfigured ? "needs_github_access" : image.selected_available ? "next_call" : "image_model_unavailable", configured: imageConfigured },
         prediction_enabled: { value: prediction?.active === true, state: !predictionConfigured ? "needs_setup"
           : prediction?.environment?.status === "needs_app_relaunch" ? "needs_app_relaunch" : prediction?.bridge !== "running" ? "needs_service_restart" : "next_config_request", configured: predictionConfigured },
@@ -146,6 +149,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
     } else if (input.action === "preference") {
       if (input.key === "codex_auto_launch" && env.CCDX_AUTO_LAUNCH) throw new Error("Automatic Codex launch is controlled by CCDX_AUTO_LAUNCH");
       if (input.key === "prediction_enabled") await predictionControl(input.value ? "enable" : "disable", { ...options, integration: clientIntegration });
+      else if (input.key === "codex_ccui_enabled") ccui.set(input.value);
       else {
         writeServicePreference(input.key, input.value, options);
         if (input.key === "codex_visualize_enabled") codexVisualizeEnabled = input.value;
@@ -175,7 +179,7 @@ export function createServiceControl({ env = process.env, home, platform = proce
     }
     return snapshot();
   }
-  return { snapshot, applicationControl, codexVisualizeEnabled: () => codexVisualizeEnabled,
+  return { snapshot, applicationControl, codexVisualizeEnabled: () => codexVisualizeEnabled, codexCcuiEnabled: ccui.enabled,
     exportImageHostState: () => imageHostState.exportState(),
     importImageHostState: values => { imageHostState.importState(values);terminal?.image?.(imageHostState.snapshot()); },
     closeNotifications: () => notifications.close(), busy: () => pending > 0 || applicationControl.busy?.() === true,

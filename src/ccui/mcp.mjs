@@ -35,7 +35,7 @@ const tools = [
   },
 ];
 
-export function createCcuiMcpHandler(panels) {
+export function createCcuiMcpHandler(panels, enabled = () => false) {
   let html;
   function dispatch(method, params) {
     switch (method) {
@@ -46,7 +46,7 @@ export function createCcuiMcpHandler(panels) {
           serverInfo: { name: "CCDX CCUI", version: "1.0.0" },
         };
       case "ping": return {};
-      case "tools/list": return { tools };
+      case "tools/list": return { tools: enabled() ? tools : [] };
       case "resources/list": return { resources: [{ uri: resourceUri, name: "CCUI quantity panel", mimeType }] };
       case "resources/templates/list": return { resourceTemplates: [] };
       case "resources/read":
@@ -61,6 +61,7 @@ export function createCcuiMcpHandler(panels) {
             return { structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
           }
           if (params?.name !== "open_panel") throw Error("Unknown CCUI tool.");
+          if (!enabled()) throw Error("Enable CCUI in the CCDX Codex settings.");
           const data = panels.open(args);
           const lines = [
             "The panel is ready for data. Continue your work in the same turn. Use the exact opening fence below, then one JSON object per line, and close it with three backticks.",

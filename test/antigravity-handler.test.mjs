@@ -1664,6 +1664,7 @@ test("admission timeout stays local 503 and does not consume the request-body de
     const result=await bounded(runWithRequestContext({streamPerformance:tracker,onHttpError:value=>errors.push(value)},()=>invoke(f.handler,body()).done));
     tracker.finish({statusCode:result.status});
     assert.equal(result.status,503);assert.equal(f.copilot.length+f.google.length,0);
+    assert.equal(result.res.headers["Retry-After"],"1");
     assert.equal(gate.diagnostics().timedOut,1);assert.equal(gate.diagnostics().aborted,0);assert.equal(gate.diagnostics().queued,0);
     assert.equal(errors[0].origin,"transport");assert.equal(errors[0].code,"ccdx_request_admission_unavailable");
     const recent=performance.snapshot().recent_requests[0];assert.ok(recent.timings_ms.admission>=5);assert.equal(recent.upstream_attempts,0);

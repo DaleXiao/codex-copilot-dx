@@ -287,4 +287,36 @@ test("sourceLimitFeedback enforces quota precedence across outer and nested 429 
     error: "insufficient_quota",
   }, 1_000_000);
   assert.deepEqual(bareQuotaString, { kind: "quota", scope: "source", delay: 300000 });
+
+  const outerModelWrapperNestedAccountQuota = sourceLimitFeedback(429, new Headers(), {
+    details: { scope: "model" },
+    message: "Model rate limit resets in 1s on this model",
+    error: { code: "insufficient_quota", message: "Account quota exhausted" },
+  }, 1_000_000);
+  assert.deepEqual(outerModelWrapperNestedAccountQuota, { kind: "quota", scope: "source", delay: 300000 });
+
+  const outerShortResetNestedSpendLimit = sourceLimitFeedback(429, new Headers(), {
+    param: "model",
+    message: "Rate limit resets in 1s",
+    error: { code: "enforced_spend_limit_reached", message: "Spend limit reached" },
+  }, 1_000_000);
+  assert.deepEqual(outerShortResetNestedSpendLimit, { kind: "quota", scope: "source", delay: 300000 });
+});
+
+test("managed 5xx responses invoke onUpstreamErrorHeaders once on response headers", async t => {
+  const scheduler = createSourceAdmission();
+  t.after(() => scheduler.close());
+  const observed = [];
+  const response = await scheduler.run(
+    descriptor("api_a"),
+    async () => new Response(JSON.stringify({ error: "boom" }), { status: 502 }),
+    {
+      sourceBodyManaged: true,
+      onUpstreamErrorHeaders: status => observed.push(status),
+    },
+  );
+  assert.equal(response.status, 502);
+  assert.deepEqual(observed, [502]);
+  await response.text();
+  assert.deepEqual(observed, [502]);
 });

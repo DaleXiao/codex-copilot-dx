@@ -741,3 +741,67 @@ test("Bark keeps retries strictly bounded when failing events exceed retry track
   for (let attempt = 0; recoveredCalls < 1 && attempt < 60; attempt++) await delay(30);
   assert.equal(recoveredCalls, 1);
 });
+
+test("Bark evicts expired retry tracking entries for vanished events so later failures still get full retries", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-retry-ttl-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "e".repeat(32) }));
+  let clock = Date.now();
+  const vanishedFile = path.join(sessions, "rollout-vanished.jsonl");
+  let content = line({ type: "session_meta", payload: { id: "vanished-session" } });
+  for (let i = 1; i <= 512; i++) {
+    content += line({
+      type: "event_msg",
+      timestamp: new Date(clock + i).toISOString(),
+      payload: { type: "task_complete", turn_id: `vanished-${i}`, root_turn_id: `vanished-${i}`, duration_ms: 10, last_agent_message: `msg-${i}` },
+    });
+  }
+  await fs.writeFile(vanishedFile, content);
+  let vanishedPosts = 0;
+  let afterTtlPosts = 0;
+  let phase = "vanished";
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      JSON.parse(init.body);
+      if (phase === "vanished") {
+        vanishedPosts++;
+        if (vanishedPosts === 512) {
+          // Simulate session log rotation/deletion before these 512 events can retry to exhaustion.
+          await fs.rm(vanishedFile, { force: true });
+        }
+      } else {
+        afterTtlPosts++;
+      }
+      return Response.json({ code: 500 }, { status: 503 });
+    },
+  });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  for (let attempt = 0; vanishedPosts < 512 && attempt < 200; attempt++) await delay(20);
+  assert.equal(vanishedPosts, 512, "all 512 events should fail once before their session file vanishes");
+
+  // Advance past the 24h retry-tracking TTL so vanished single-failure entries expire.
+  phase = "after-ttl";
+  clock += 86400000 + 2000;
+  await fs.writeFile(
+    path.join(sessions, "rollout-after-ttl.jsonl"),
+    line({ type: "session_meta", payload: { id: "after-ttl-session" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-after-ttl", root_turn_id: "turn-after-ttl", duration_ms: 10, last_agent_message: "retry-me" },
+    }),
+  );
+
+  for (let attempt = 0; afterTtlPosts < 3 && attempt < 80; attempt++) await delay(30);
+  await delay(120);
+  assert.equal(afterTtlPosts, 3, "new failing event after TTL eviction must receive full 3 retry attempts instead of immediate exhaustion");
+});

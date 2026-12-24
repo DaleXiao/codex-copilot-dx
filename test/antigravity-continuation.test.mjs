@@ -1444,6 +1444,38 @@ test("stale recovery classification, arm/tool-recovery refresh, dismiss canonica
   turnLive.end();
 });
 
+test("fresher scopeAccessed protects an older tool_wait from stale classification and dismissStale pruning", t => {
+  const { open } = fixture(t), owner = "owner";
+  const day = 86_400_000;
+  let clock = 100 * day;
+  const store = open({ now: () => clock });
+  const engine = createAntigravityContinuation(store, { now: () => clock });
+
+  const turnCheckpointed = engine.prepare("scope-checkpointed", owner, { contents: [user("checkpointed tool")] });
+  turnCheckpointed.begin({ messages: [{ role: "user", content: "checkpointed tool" }] });
+  turnCheckpointed.finish([{ id: "call_cp_1", name: "read_file", args: { path: "cp.txt" } }]);
+  turnCheckpointed.end();
+
+  // Write a checkpoint 5 days later: attempt timestamps stay at day 100, while scopes.accessed advances to day 105.
+  clock = 105 * day;
+  store.change("scope-checkpointed", owner, db => {
+    db.put("checkpoint", turnCheckpointed.id, "verified", { marker: "cp-1", messages: [{ role: "user", content: "checkpointed tool" }] });
+  });
+
+  // At day 108: attempt.finishedAt is 8d old (>= 7d), but scopeAccessed is only 3d old (< 7d).
+  clock = 108 * day;
+  assert.equal(engine.recoveryRows(owner).find(r => r.id === turnCheckpointed.id)?.stale, false);
+  assert.equal(engine.countStaleRecoveries(owner), 0);
+  assert.deepEqual(engine.dismissStale(owner), { dismissed: 0 });
+
+  // Once scopeAccessed also crosses the 7d threshold (day 113, 8d after checkpoint), it becomes stale and prunable.
+  clock = 113 * day;
+  assert.equal(engine.recoveryRows(owner).find(r => r.id === turnCheckpointed.id)?.stale, true);
+  assert.equal(engine.countStaleRecoveries(owner), 1);
+  assert.deepEqual(engine.dismissStale(owner), { dismissed: 1 });
+  assert.equal(engine.recoveryRows(owner).some(r => r.id === turnCheckpointed.id), false);
+});
+
 test("countStaleRecoveries streams with backlog > 20 and invalidates cache across local writes, peer writers, and clock transitions", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ag-stale-cache-"));
   const day = 86_400_000;

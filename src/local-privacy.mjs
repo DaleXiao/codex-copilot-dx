@@ -621,7 +621,6 @@ export function createLocalPrivacy(options = {}) {
       }
       if (hasLegacyCache) {
         const current = generation;
-        actionError = null;
         const clearWork = (async () => {
           if (disposed || current !== generation) return;
           await withExclusivePrivacyDirectories(

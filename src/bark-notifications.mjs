@@ -264,6 +264,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   const exhaustedDeliveries = new Map();
   const MAX_DELIVERY_ATTEMPTS = 3;
   const MAX_RETRY_TRACKED = 512;
+  const RETRY_TRACKING_TTL_MS = 86400000;
   const MAX_EXHAUSTED_TRACKED = 4096;
 
   function readSettings() {
@@ -318,6 +319,12 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     } catch { /* Preserve failed status when ledger cleanup cannot write. */ }
   }
 
+  function pruneDeliveryAttempts(cutoff) {
+    for (const [id, entry] of deliveryAttempts) {
+      if (entry.lastAt < cutoff) deliveryAttempts.delete(id);
+    }
+  }
+
   function pruneExhausted(cutoff) {
     for (const [id, recordedAt] of exhaustedDeliveries) {
       if (recordedAt < cutoff) exhaustedDeliveries.delete(id);
@@ -337,11 +344,15 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
   }
 
   function handleFailedDelivery(eventId) {
+    const current = now();
     const existing = deliveryAttempts.get(eventId);
+    if (existing === undefined && deliveryAttempts.size >= MAX_RETRY_TRACKED) {
+      pruneDeliveryAttempts(current - RETRY_TRACKING_TTL_MS);
+    }
     if (existing !== undefined || deliveryAttempts.size < MAX_RETRY_TRACKED) {
-      const next = (existing || 0) + 1;
+      const next = (existing?.count || 0) + 1;
       if (next < MAX_DELIVERY_ATTEMPTS) {
-        deliveryAttempts.set(eventId, next);
+        deliveryAttempts.set(eventId, { count: next, lastAt: current });
         unclaim(eventId);
         return false;
       }
@@ -374,6 +385,9 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         foundSource = await scanSource(source, root, snapshot) || foundSource;
       }
       if (!closed && snapshot === settings) foundSource = await scanAntigravity(snapshot) || foundSource;
+      if (!closed && snapshot === settings && deliveryAttempts.size > 0) {
+        pruneDeliveryAttempts(now() - RETRY_TRACKING_TTL_MS);
+      }
     } finally {
       if (snapshot === settings) watching = foundSource;
       running = false;schedule();

@@ -485,3 +485,67 @@ test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries
   assert.equal(verifyDb.prepare("SELECT body FROM records WHERE id = 'a1'").get().body, "keep-me");
   verifyDb.close();
 });
+
+test("doctor aligns antigravity-stale-recoveries guidance with active running adapter owners", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { accessSettingsPath } = await import("../src/access-settings.mjs");
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
+  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  const oldAccessed = Date.now() - 10 * 86_400_000;
+  db.exec(`
+    PRAGMA auto_vacuum = INCREMENTAL;
+    CREATE TABLE scopes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, accessed INTEGER NOT NULL);
+    CREATE TABLE records (scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(scope, kind, id));
+    CREATE TABLE storage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL);
+    INSERT INTO storage VALUES (1, 1024);
+    INSERT INTO scopes VALUES ('s-old-1', 'o1', ${oldAccessed});
+    INSERT INTO scopes VALUES ('s-old-2', 'o2', ${oldAccessed});
+    INSERT INTO records VALUES ('s-old-1', 'attempt', 'a1', 'tool_wait', 'keep-1');
+    INSERT INTO records VALUES ('s-old-2', 'attempt', 'a2', 'tool_wait', 'keep-2');
+  `);
+  db.close();
+
+  const runDoctor = gemini => collectDoctorChecks({
+    home: f.home,
+    env,
+    checkAdapter: true,
+    checkRunningAdapterFn: async () => ({
+      ok: true,
+      baseUrl: "http://127.0.0.1:4141",
+      data: { version: "1.7.14", gemini },
+    }),
+    inspectCodexClientFn: async () => [],
+    inspectUpdateEnvironmentFn: () => ({ state: "matched" }),
+    inspectCredentialPermissionsFn: () => "private",
+  });
+
+  // 1. Running adapter with Antigravity inactive must warn honestly without advertising a failing fix.
+  const inactiveChecks = await runDoctor({ enabled: false, source_enabled: true, enterprise_gateway_running: false, stale_recoveries: 0 });
+  const inactiveWarn = inactiveChecks.find(check => check.id === "antigravity-stale-recoveries");
+  assert.equal(inactiveWarn?.kind, "warn");
+  assert.match(inactiveWarn?.message || "", /inactive on the running adapter/i);
+  assert.equal(inactiveWarn?.fix, undefined);
+
+  // 2. Running adapter with active Antigravity but 0 stale rows for the active owner must not suggest a no-op prune fix.
+  const foreignOnlyChecks = await runDoctor({ enabled: true, source_enabled: true, enterprise_gateway_running: false, stale_recoveries: 0 });
+  const foreignOnlyWarn = foreignOnlyChecks.find(check => check.id === "antigravity-stale-recoveries");
+  assert.equal(foreignOnlyWarn?.kind, "warn");
+  assert.match(foreignOnlyWarn?.message || "", /inactive or former Antigravity owners/i);
+  assert.equal(foreignOnlyWarn?.fix, undefined);
+
+  // 3. Running adapter with partial active-owner stale rows keeps fix and explains the split.
+  const partialChecks = await runDoctor({ enabled: true, source_enabled: true, enterprise_gateway_running: false, stale_recoveries: 1 });
+  const partialWarn = partialChecks.find(check => check.id === "antigravity-stale-recoveries");
+  assert.equal(partialWarn?.kind, "warn");
+  assert.match(partialWarn?.message || "", /1 under active Antigravity owner\(s\), 1 under inactive or former owners/);
+  assert.equal(partialWarn?.fix, "ccdx app antigravity recover --prune-stale");
+
+  // 4. Running adapter with all stale rows under active owners (or fast capped null) keeps the standard fix.
+  const activeChecks = await runDoctor({ enabled: true, source_enabled: true, enterprise_gateway_running: false, stale_recoveries: 2 });
+  const activeWarn = activeChecks.find(check => check.id === "antigravity-stale-recoveries");
+  assert.equal(activeWarn?.kind, "warn");
+  assert.equal(activeWarn?.fix, "ccdx app antigravity recover --prune-stale");
+});

@@ -37,6 +37,7 @@ import { upstreamRetryAfter } from "../upstream-headers.mjs";
 import { createClaudeHealthProbes } from "./claude-health-probes.mjs";
 import { omitOptionalHostedSearch, omitToolChoiceWithoutTools, responsesBodyUsesCustomTools } from "../responses-bridge.mjs";
 import { compactionInputWithoutTrigger } from "../responses-compaction.mjs";
+import { applyLearnedSamplingPolicy, planSamplingRetry, samplingThinkingState } from "../sampling-compat.mjs";
 
 const paths = { messages: "/v1/messages", responses: "/v1/responses", chat: "/v1/chat/completions", gemini: "/v1beta/models:generateContent" };
 const geminiModelId = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,139}$/.test(id) && !id.includes("..");
@@ -70,10 +71,30 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   const retiring = new Set();
   const budgetRefusedModels = new Set();
   const typeListRefusedModels = new Set();
+  const samplingOverrides = new Map();
   const rememberBounded = (set, key) => {
     if (!key) return;
     if (set.size >= 128 && !set.has(key)) set.delete(set.values().next().value);
     set.add(key);
+  };
+  const rememberSamplingOverride = (scopeKey, field, rule) => {
+    if (!scopeKey || !field || !rule) return;
+    const existing = samplingOverrides.get(scopeKey);
+    if (existing) {
+      samplingOverrides.delete(scopeKey);
+      samplingOverrides.set(scopeKey, { ...existing, [field]: rule });
+      return;
+    }
+    if (samplingOverrides.size >= 128) samplingOverrides.delete(samplingOverrides.keys().next().value);
+    samplingOverrides.set(scopeKey, { [field]: rule });
+  };
+  const forgetSamplingOverrides = (scopeKey, fields) => {
+    const existing = samplingOverrides.get(scopeKey);
+    if (!existing) return;
+    const next = { ...existing };
+    for (const field of fields) delete next[field];
+    if (Object.keys(next).length) samplingOverrides.set(scopeKey, next);
+    else samplingOverrides.delete(scopeKey);
   };
   const codexProtocol = model => model?.protocol_capabilities.responses ? "responses" : model?.protocol_capabilities.chat ? "chat" : null;
   const registry = { models: { data: catalog.filter(codexProtocol) }, source: "configured", generation };
@@ -109,6 +130,8 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       headers["anthropic-version"] = "2023-06-01";
       for (const name of ["anthropic-version", "anthropic-beta"]) { const value = options.headers?.[name];if (typeof value === "string" && value.length < 8192 && !/[\r\n]/.test(value)) headers[name] = value; }
     }
+    let samplingScopeKey = null;
+    let appliedSamplingFields = [];
     if (body && !options.countTokens) {
       const capability = catalog.find(model => model.id === requestModel)?.protocol_capabilities[api];
       if (typeListRefusedModels.has(`${api}\0${requestModel || ""}`)) {
@@ -121,12 +144,22 @@ export function createApiProvider({ config, secrets, env = process.env, platform
         const sanitized = omitToolChoiceWithoutTools(body, { dropNone: api === "chat" });
         if (sanitized !== body) { body = sanitized;options = { ...options, bodyText: undefined }; }
       }
+      samplingScopeKey = `${api}\0${requestModel || ""}\0${samplingThinkingState(api, body)}`;
+      const learnedSampling = samplingOverrides.get(samplingScopeKey);
+      if (learnedSampling) {
+        const adaptedSampling = applyLearnedSamplingPolicy(body, api, learnedSampling);
+        if (adaptedSampling.body !== body) {
+          body = adaptedSampling.body;
+          appliedSamplingFields = adaptedSampling.appliedFields;
+          options = { ...options, bodyText: undefined };
+        }
+      }
       markRequestObservation({ capability_revision: capability?.revision, capability_constraints: constrained.applied.join(",") || "none" });
       markRequestObservation({ context_window_tokens: capability?.values.context_window });
     }
     const serialized = body ? options.bodyText ?? JSON.stringify(body) : undefined;
     if (serialized !== undefined) headers["Content-Length"] = String(Buffer.byteLength(serialized));
-    const wire = { key, stream, requestModel, headers, serialized };
+    const wire = { key, stream, requestModel, headers, serialized, samplingScopeKey, appliedSamplingFields };
     if (api === "messages" && options.onClaudeHealthProbe && !options.countTokens && !stream) {
       return healthProbes.run({ url, headers, bodyText: serialized, signal: options.signal, record: options.onClaudeHealthProbe,
         maxResponseBytes: loadRuntimeConfig(env).maxUpstreamResponsesResponseBytes, errorBodyTimeoutMs: options.errorBodyTimeoutMs }, signal => sendRequest(url, body, {
@@ -137,7 +170,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     }
     return sendRequest(url, body, options, api, wire);
   }
-  async function sendRequest(url, body, options, api, { key, stream, requestModel, headers, serialized }) {
+  async function sendRequest(url, body, options, api, { key, stream, requestModel, headers, serialized, samplingScopeKey, appliedSamplingFields = [] }) {
     const cooldown = body && !options.countTokens ? cooldowns[api] : null;
     const recovery = cooldown?.enter();let observed = false, retryRequest = null;
     try {
@@ -179,7 +212,9 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           && !options.compatibilityRetried && hasGeminiThinkingBudget(body);
         const typeListCandidate = !options.countTokens && [400, 422].includes(result.status)
           && !options.compatibilityRetried && hasToolSchemaTypeArray(body);
-        const hasRetryCandidate = Boolean(adapted || schemaCandidate || adaptiveThinkingCandidate || budgetCandidate || typeListCandidate);
+        const samplingCandidate = Boolean(body) && !options.countTokens && [400, 422].includes(result.status)
+          && !options.compatibilityRetried;
+        const hasRetryCandidate = Boolean(adapted || schemaCandidate || adaptiveThinkingCandidate || budgetCandidate || typeListCandidate || samplingCandidate);
         if (!hasRetryCandidate) notifyUpstreamErrorHeaders(result, options.onUpstreamErrorHeaders);
         const context = currentRequestContext();
         const finishCapture = options.countTokens ? null : errorCapture?.claim(config.id, requestModel, api, result.status, context?.requestId);
@@ -188,6 +223,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           reason = await readSafeUpstreamReason(result, { signal: options.signal, missingCallId: Boolean(adapted), rootToolSchema: schemaCandidate,
             adaptiveThinking: adaptiveThinkingCandidate,
             geminiThinkingBudget: budgetCandidate, geminiTypeList: typeListCandidate,
+            samplingRefusal: samplingCandidate,
             onSourceLimit: value => { sourceLimit = sourceLimitFeedback(result.status, result.headers, value, now());sourceResponseFeedback(result, value); },
             ...(finishCapture ? { diagnosticRedact: text => text.replaceAll(key, "[redacted]") } : {}) });
         } finally {
@@ -220,6 +256,19 @@ export function createApiProvider({ config, secrets, env = process.env, platform
               ...reason,
               message: "The source requires a single type per tool schema node, and one or more tool schema type lists could not be losslessly converted without dropping constraints.",
             };
+          }
+        } else if (samplingCandidate && reason?.code === "ccdx_sampling_parameter_refused" && reason.sampling_refusal) {
+          const planned = planSamplingRetry(body, api, reason.sampling_refusal);
+          if (planned && samplingScopeKey) {
+            rememberSamplingOverride(samplingScopeKey, reason.sampling_refusal.field, planned.rule);
+            retryRequest = { body: planned.body, learnedSampling: { scopeKey: samplingScopeKey, field: reason.sampling_refusal.field } };
+          }
+        }
+        if (!retryRequest && [400, 422].includes(result.status)) {
+          if (options.learnedSampling) {
+            forgetSamplingOverrides(options.learnedSampling.scopeKey, [options.learnedSampling.field]);
+          } else if (samplingScopeKey && appliedSamplingFields.length) {
+            forgetSamplingOverrides(samplingScopeKey, appliedSamplingFields);
           }
         }
         if (!retryRequest) {
@@ -264,7 +313,12 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       if (api === "gemini" && upstreamProvenNotSent(error)) proveUpstreamNotSent(failure);
       throw failure;
     }
-    const recovered = await request(url, retryRequest.body, { ...options, bodyText: undefined, compatibilityRetried: true }, api);
+    const recovered = await request(url, retryRequest.body, {
+      ...options,
+      bodyText: undefined,
+      compatibilityRetried: true,
+      ...(retryRequest.learnedSampling ? { learnedSampling: retryRequest.learnedSampling } : {}),
+    }, api);
     if (recovered.ok && retryRequest.marker) Object.defineProperty(recovered, retryRequest.marker, { value: retryRequest.value });
     return recovered;
   }

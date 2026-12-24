@@ -1,24 +1,36 @@
 import { readFileSync } from "node:fs";
 import { createRequestAbort, readJsonBody, sendJsonError } from "../http-transport.mjs";
+import { CCUI_LABEL_LIMIT, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
 
 export const CCUI_MCP_PATH = "/mcp/ccui";
 const resourceUri = "ui://ccui/panel.html";
 const mimeType = "text/html;profile=mcp-app";
 const versions = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
 
+const label = { type: "string", minLength: 1, maxLength: CCUI_LABEL_LIMIT };
+const number = { type: "number", minimum: -CCUI_VALUE_LIMIT, maximum: CCUI_VALUE_LIMIT };
 const tools = [
   {
     name: "open_panel",
     description: [
-      "Open a live quantity and price panel before doing further analysis when users can start using a slider while real data is being computed.",
+      "Open a live panel before further analysis when the user can benefit from numeric updates or a range control while data is being computed.",
       "Use an ordinary Visualize card when data is already available for one delivery.",
       "After this tool returns, use the job-specific Markdown fence from its result in your visible answer stream. Each complete JSON line in that fence publishes one numeric row.",
     ].join(" "),
     inputSchema: {
       type: "object", properties: {
-        title: { type: "string", minLength: 1, maxLength: 100 },
-        initialQuantity: { type: "integer", minimum: 1, maximum: 12 },
-      }, required: ["title", "initialQuantity"], additionalProperties: false,
+        title: label,
+        range: {
+          type: "object", description: "Optional local numeric input with a label, bounds, step, and starting value.",
+          properties: { label, min: number, max: number, value: number, step: { type: "number", exclusiveMinimum: 0, maximum: CCUI_VALUE_LIMIT } },
+          required: ["label", "min", "max", "step", "value"], additionalProperties: false,
+        },
+        calculation: {
+          type: "object", description: "Optional result that multiplies the range value by a named numeric row. Requires a range.",
+          properties: { label, metricKey: { type: "string", pattern: CCUI_METRIC_KEY.source }, operation: { type: "string", enum: ["multiply"] } },
+          required: ["label", "metricKey", "operation"], additionalProperties: false,
+        },
+      }, required: ["title"], additionalProperties: false,
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: { ui: { resourceUri, visibility: ["model"] } },
@@ -47,7 +59,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
         };
       case "ping": return {};
       case "tools/list": return { tools: enabled() ? tools : [] };
-      case "resources/list": return { resources: [{ uri: resourceUri, name: "CCUI quantity panel", mimeType }] };
+      case "resources/list": return { resources: [{ uri: resourceUri, name: "CCUI live panel", mimeType }] };
       case "resources/templates/list": return { resourceTemplates: [] };
       case "resources/read":
         if (params?.uri !== resourceUri) throw Object.assign(Error("Unknown CCUI resource."), { code: -32602 });
@@ -64,11 +76,10 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
           if (!enabled()) throw Error("Enable CCUI in the CCDX Codex settings.");
           const data = panels.open(args);
           const lines = [
-            "The panel is ready for data. Continue your work in the same turn. Use the exact opening fence below, then one JSON object per line, and close it with three backticks.",
+            "The panel is ready for data. Continue your work in the same turn. Open the update fence with this exact line:",
             "```ccui " + data.job,
-            '{"key":"unit_price","label":"Unit price","value":12.5}',
-            "```",
-            "Use computed values in place of the example. The key unit_price updates the total for the current slider quantity. Other unique keys add or update numeric rows. Write any user-facing explanation outside the fence.",
+            "Emit one JSON object per line with a stable key, a readable label, and a finite numeric value. Reuse a key to update its row. Close with three backticks and write explanations outside the fence.",
+            ...(data.calculation ? [`Publish the input for the declared calculation using the key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
           ];
           return { structuredContent: data, content: [{ type: "text", text: lines.join("\n") }] };
         } catch (error) {

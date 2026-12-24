@@ -20,25 +20,26 @@
 <body>
 <main>
   <h2 id="title">CCUI</h2>
-  <label id="label" for="quantity">Quantity</label> <output id="count" for="quantity">1</output>
-  <input id="quantity" type="range" min="1" max="12" value="1" disabled>
-  <p id="quote" aria-live="polite"></p>
+  <div id="range-editor" hidden>
+    <label id="range-label" for="range-input"></label> <output id="range-value" for="range-input"></output>
+    <input id="range-input" type="range" disabled>
+  </div>
+  <p id="calculation" aria-live="polite" hidden></p>
   <dl id="rows"></dl>
   <small id="status" role="status"></small>
 </main>
 <script>
-  const slider = document.getElementById("quantity");
-  const count = document.getElementById("count");
-  const quote = document.getElementById("quote");
+  const slider = document.getElementById("range-input");
+  const rangeValue = document.getElementById("range-value");
+  const calculation = document.getElementById("calculation");
   const status = document.getElementById("status");
   const rows = document.getElementById("rows");
   const pending = new Map(), metrics = new Map();
   const zh = navigator.language.startsWith("zh");
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-  let nextId = 0, revision = 0, price = null, panel = null;
+  let nextId = 0, revision = 0, panel = null;
   let initialized = false, started = false, stopped = false;
   document.documentElement.lang = zh ? "zh" : "en";
-  document.getElementById("label").textContent = zh ? "数量" : "Quantity";
   status.textContent = zh ? "正在连接" : "Connecting";
 
   const send = msg => parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
@@ -54,27 +55,27 @@
     });
   }
 
-  function renderQuote() {
-    count.value = slider.value;
-    const total = price?.value * slider.valueAsNumber;
-    quote.textContent = price === null ? (zh ? "等待单价" : "Waiting for unit price")
-      : price.label + " " + format.format(price.value) + (zh ? "，合计 " : " · Total ") + format.format(total);
+  function renderControls() {
+    if (panel.range) rangeValue.value = slider.value;
+    const rule = panel.calculation;
+    if (rule?.operation !== "multiply") return;
+    const metric = metrics.get(rule.metricKey)?.amount;
+    calculation.textContent = metric === undefined ? (zh ? "等待计算数据" : "Waiting for input data")
+      : `${rule.label} ${format.format(metric * slider.valueAsNumber)}`;
   }
 
   function apply(patch) {
-    if (patch.key === "unit_price") {
-      price = patch;
-      renderQuote();
-      return;
-    }
     if (!metrics.has(patch.key)) {
       const title = document.createElement("dt"), value = document.createElement("dd");
       rows.append(title, value);
       metrics.set(patch.key, { title, value });
     }
     const row = metrics.get(patch.key);
+    row.amount = patch.value;
     row.title.textContent = patch.label;
     row.value.textContent = format.format(patch.value);
+    status.textContent = "";
+    if (patch.key === panel.calculation?.metricKey) renderControls();
   }
 
   async function follow() {
@@ -91,10 +92,11 @@
         revision = patch.revision;
       }
       if (data.status !== "live") {
-        if (data.status === "complete" && price === null) {
-          quote.textContent = zh ? "本轮未收到单价" : "No unit price received.";
+        if (panel.calculation && !metrics.has(panel.calculation.metricKey)) {
+          calculation.textContent = zh ? "未收到计算所需数据" : "No calculation input received.";
         }
-        status.textContent = data.status === "complete" ? "" : (zh ? "更新已结束" : "Updates ended");
+        status.textContent = data.status === "complete" ? (metrics.size ? "" : (zh ? "未收到更新" : "No updates received."))
+          : (zh ? "更新已结束" : "Updates ended");
         return;
       }
       await new Promise(resolve => setTimeout(resolve, 300));
@@ -108,10 +110,19 @@
     if (!initialized || !panel || started) return;
     started = true;
     document.getElementById("title").textContent = panel.title;
-    slider.value = String(panel.initialQuantity);
-    slider.disabled = false;
-    status.textContent = "";
-    renderQuote();
+    if (panel.range) {
+      const { label, min, max, step, value } = panel.range;
+      document.getElementById("range-label").textContent = label;
+      slider.min = String(min);
+      slider.max = String(max);
+      slider.step = String(step);
+      slider.value = String(value);
+      slider.disabled = false;
+      document.getElementById("range-editor").hidden = false;
+    }
+    calculation.hidden = !panel.calculation;
+    status.textContent = zh ? "等待更新" : "Waiting for updates";
+    renderControls();
     follow().catch(failed);
   }
 
@@ -136,7 +147,7 @@
     }
   });
 
-  slider.addEventListener("input", renderQuote);
+  slider.addEventListener("input", renderControls);
   new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: {
     width: document.documentElement.scrollWidth,
     height: document.querySelector("main").getBoundingClientRect().height,

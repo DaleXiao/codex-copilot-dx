@@ -42,7 +42,12 @@ test("Codex reads CCUI updates mid-stream and the protocol stays out of the repl
     const uri = tools.find(tool => tool.name === "open_panel")._meta.ui.resourceUri;
     const { contents } = await mcp(handler, "resources/read", { uri });
     assert.equal(contents[0].mimeType, "text/html;profile=mcp-app");
-    const { structuredContent: { job } } = await call("open_panel", { title: "报价", initialQuantity: 4 });
+    const range = { label: "数量", min: 1, max: 12, step: 1, value: 4 };
+    const calculation = { label: "合计", metricKey: "unit_price", operation: "multiply" };
+    const { structuredContent, content: instructions } = await call("open_panel", { title: "报价", range, calculation });
+    const { job, ...definition } = structuredContent;
+    assert.deepEqual(definition, { title: "报价", range, calculation });
+    assert.match(instructions[0].text, /"unit_price"/);
     const rendering = invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Compute the quote." },
       { originator: "codex_desktop" });
     await Promise.race([started, rendering]);
@@ -92,7 +97,7 @@ test("CCUI requires a local native origin, and job-qualified code examples in an
     ]) assert.equal((await invoke(handler, CCUI_MCP_PATH, payload, headers, address)).status, 403);
   } finally { handler.cleanup?.(); }
   const panels = createCcuiPanels();
-  const { job } = panels.open({ title: "Example", initialQuantity: 4 });
+  const { job } = panels.open({ title: "Example" });
   const projection = panels.projection();
   const sample = "````md\n```ccui " + job + "\nexample\n```\n````\n";
   const unknown = "```ccui 00000000-0000-0000-0000-000000000000\nexample\n```\n";
@@ -104,7 +109,7 @@ test("CCUI requires a local native origin, and job-qualified code examples in an
 
 test("legacy CCUI rows disappear only when the first row names a live panel", () => {
   const panels = createCcuiPanels();
-  const { job } = panels.open({ title: "报价", initialQuantity: 4 });
+  const { job } = panels.open({ title: "报价" });
   const projection = panels.projection();
   const example = '```ccui\n{"key":"example"}\n```\n';
   const data = "```ccui\n" + JSON.stringify({ job, key: "unit_price", label: "单价", value: 38 }) + "\n```\n";
@@ -128,7 +133,7 @@ async function replayCcui(build) {
   });
   const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
   try {
-    const { structuredContent: { job } } = await call("open_panel", { title: "Quote", initialQuantity: 4 });
+    const { structuredContent: { job } } = await call("open_panel", { title: "Quote" });
     const part = { item_id: "msg_ccui_review", output_index: 0, content_index: 0 };
     const { deltas, text, annotations = [], includeDone = true } = build(job);
     const content = { type: "output_text", text, annotations };
@@ -207,7 +212,7 @@ test("CCUI remaps live and final citation positions after hiding rows", async ()
 
 test("CCUI-only deltas keep the Responses retry boundary after updating a panel", () => {
   const panels = createCcuiPanels();
-  const { job } = panels.open({ title: "Quote", initialQuantity: 4 });
+  const { job } = panels.open({ title: "Quote" });
   const state = { ccui: panels.projection(), response: {}, lastSequence: -1, messageIds: new Map() };
   const frame = createResponseSseTransformer(state).push(sse({
     type: "response.output_text.delta", sequence_number: 0, output_index: 0, content_index: 0, delta: priceFence(job),
@@ -215,4 +220,22 @@ test("CCUI-only deltas keep the Responses retry boundary after updating a panel"
   assert.doesNotMatch(frame.toString(), /unit_price|ccui /);
   assert.equal(panels.read(job, 0).patches[0].value, 38);
   assert.equal(state.sawOutput, true);
+});
+
+test("CCUI panels derive labels, range and calculation from the caller", () => {
+  const panels = createCcuiPanels();
+  const range = { label: "Duration", min: 0.25, max: 3, step: 0.25, value: 1.5 };
+  const calculation = { label: "Energy", metricKey: "power", operation: "multiply" };
+  const { job, ...definition } = panels.open({ title: "Energy estimate", range, calculation });
+  assert.deepEqual(definition, { title: "Energy estimate", range, calculation });
+  const passive = panels.open({ title: "Temperature observations" });
+  assert.deepEqual(Object.keys(passive).sort(), ["job", "title"]);
+  assert.throws(() => panels.open({ title: "Invalid", calculation }), /range/i);
+  assert.throws(() => panels.open({ title: "Invalid", range: { ...range, value: 4 } }), /range/i);
+  assert.throws(() => panels.open({ title: "Invalid", range, calculation: { ...calculation, operation: "execute" } }), /calculation/i);
+  const projection = panels.projection();
+  projection.response({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text",
+    text: "```ccui " + passive.job + '\n{"key":"unit_price","label":"Change","value":-2.5}\n```',
+  }] }] }, true);
+  assert.deepEqual(panels.read(passive.job, 0).patches, [{ revision: 1, key: "unit_price", label: "Change", value: -2.5 }]);
 });

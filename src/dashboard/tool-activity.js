@@ -50,21 +50,21 @@
   };
   const root = document.getElementById("tool-activity");if (!root) return;
   const el = id => document.getElementById(id), canvas = el("tool-canvas"), ctx = canvas.getContext?.("2d");
-  const styles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank"];
+  const styles = ["clock", "vinyl", "production", "assembly", "sorter", "gantry", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank"];
   const videoStyles = ["robot", "pit-stop"];
   const choices = new Set([...styles, "random", "off"]), storageKey = "ccdx.dashboard.toolMotionStyle";
   const randomDefaultMs = 2800;
-  const randomStyleMs = { clock: 1800, sorter: 4400, arm: 7200, warehouse: 13200, loader: 8100, robot: 1800, "pit-stop": 11000, "siege-tank": 6500 };
+  const randomStyleMs = { clock: 1800, vinyl: 22160, sorter: 4400, arm: 7200, warehouse: 13200, loader: 8100, robot: 1800, "pit-stop": 11000, "siege-tank": 6500 };
   const disclosure = el("tool-disclosure"), content = el("tool-activity-content");
   const pending = state => ["preparing", "waiting"].includes(state);
   const phrase = (key, values = {}) => globalThis.ccdxLanguage.format(key, values);
   const text = (id, key, values) => globalThis.ccdxLanguage.set(el(id), key, values);
-  const state = { scene: "idle", style: "production" };
+  const state = { scene: "idle", style: "clock" };
   const dashboardScript = document.currentScript.src;
   const renderers = new Map();
   let order = [], styleIndex = 0;
   const currentStyle = () => state.style === "random" ? order[styleIndex] : state.style;
-  const rendererFactories = { arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", "pit-stop": "ccdxToolPitStop", "siege-tank": "ccdxToolSiegeTank", machines: "ccdxToolMachines" };
+  const rendererFactories = { vinyl: "ccdxToolVinyl", arm: "ccdxToolArm", warehouse: "ccdxToolWarehouse", loader: "ccdxToolLoader", robot: "ccdxToolRobot", "pit-stop": "ccdxToolPitStop", "siege-tank": "ccdxToolSiegeTank", machines: "ccdxToolMachines" };
   const rendererName = () => { const style = currentStyle();return Object.hasOwn(rendererFactories, style) ? style : "machines"; };
   try { const saved = localStorage.getItem(storageKey);if (choices.has(saved)) state.style = saved; } catch {}
   function shuffleStyles() {

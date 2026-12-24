@@ -14,9 +14,9 @@
   }
 
   function renderer(context, width, height, colors, kind) {
-    const scale = Math.min(width / (kind === "clock" ? 208 : 305), height / (kind === "clock" ? 161 : kind === "rotary" ? 190 : 218));
-    const ox = width / 2 + (kind === "rotary" ? 3 : kind === "clock" ? -3 : -5) * scale;
-    const oy = height / 2 + (kind === "rotary" ? 20 : kind === "clock" ? 17 : 7) * scale;
+    const scale = Math.min(width / (kind === "clock" ? 208 : 305), height / (kind === "clock" ? 161 : 218));
+    const ox = width / 2 + (kind === "clock" ? -3 : -5) * scale;
+    const oy = height / 2 + (kind === "clock" ? 17 : 7) * scale;
     context.clearRect(0, 0, width, height);
     context.lineJoin = "round";
     context.lineCap = "round";
@@ -414,48 +414,6 @@
     r.box(station - 6, 43, z, 12, 8, 4.4, "flank");
   }
 
-  function rotary(r, distance) {
-    const { step, phase, advance } = indexCycle(distance);
-    const slot = tau / 6, rotation = (step + advance / pitch) * slot;
-    const bearing = 26, radius = 47, top = 29.8;
-    const angle = -Math.PI / 3, orbit = 34;
-    const axis = [Math.cos(angle) * orbit, Math.sin(angle) * orbit];
-    r.layer("table", r => {
-      platform(r, -57, -62, 114, 116);
-      r.box(11, -59, 4, 20, 13, 3, "paper");
-      for (const x of [14, 28]) r.hole(x, -54, 7.04);
-      r.box(15, -57, 7, 12, 9, 67, "metal");
-      r.line([18, -47.97, 10], [18, -47.97, 71], "soft");
-      r.flange(0, 0, 4, bearing + 7, 4, 0, "metal");
-      r.flange(0, 0, 8, bearing, 15.8, 0, "side");
-      for (let i = 0; i < 10; i++) {
-        const a = -Math.PI / 4 + Math.PI * i / 9;
-        const x = bearing * Math.cos(a), y = bearing * Math.sin(a);
-        r.line([x, y, 8.7], [x, y, 22.9], "soft", 0.61);
-      }
-      r.flange(0, 0, 23.8, radius, 6, 0, "metal");
-    });
-    r.circle(0, 0, top + 0.01, 44, null, "soft", 0.6);
-    const fixtures = [];
-    for (let i = 0; i < 6; i++) {
-      const a = angle + i * slot + rotation;
-      fixtures.push({ x: Math.cos(a) * orbit, y: Math.sin(a) * orbit, i });
-      const mark = a + slot / 2;
-      const direction = [Math.cos(mark), Math.sin(mark)];
-      r.line([...direction.map(v => v * 42), top + 0.02], [...direction.map(v => v * 46), top + 0.02], "soft", 0.7);
-    }
-    r.flange(0, 0, top, 10, 3.1, 2.4, "paper");
-    for (const { x, y, i } of fixtures.sort((a, b) => a.x + a.y - b.x - b.y)) {
-      const arrival = (6 - i) % 6;
-      const seated = step + (phase >= 0.52 ? 1 : 0) > ((arrival + 5) % 6);
-      r.flange(x, y, top, 7.8, 2.5, 0, "paper");
-      workpiece(r, x, y, top + 2.5, seated);
-    }
-    r.box(15, -57, 72, 12, 34, 5, "paper");
-    for (const y of [-53, -26]) r.hole(21, y, 77.04, 1.25);
-    press(r, ...axis, phase, top + 8.3, 67);
-  }
-
   function buildClock() {
     const pressureAngle = Math.PI / 9;
     const involute = angle => Math.tan(angle) - angle;
@@ -838,7 +796,7 @@
   const machines = {
     production: (scene, distance) => singleLine(scene, distance, true),
     assembly: (scene, distance) => singleLine(scene, distance, false),
-    sorter, gantry, rotary, clock: displayClock,
+    sorter, gantry, clock: displayClock,
   };
 
   globalThis.ccdxToolMachines = context => {

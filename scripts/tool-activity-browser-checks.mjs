@@ -12,13 +12,14 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
       }
     });
   });
-  const baselineStyles = ["production", "clock", "assembly", "sorter", "gantry", "rotary", "arm", "warehouse"];
-  const styles = [...baselineStyles, "loader", "robot", "pit-stop", "siege-tank"];
+  const baselineStyles = ["clock", "production", "assembly", "sorter", "gantry", "arm", "warehouse"];
+  const styles = ["clock", "vinyl", ...baselineStyles.slice(1), "loader", "robot", "pit-stop", "siege-tank"];
   const tankScriptRequested = () => performance.getEntriesByType("resource")
     .some(entry => new URL(entry.name).pathname === "/tool-activity-siege-tank.js");
   assert.equal(await page.evaluate(tankScriptRequested), false, "The tank renderer is lazy-loaded");
   assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolArm), "undefined");
-  assert.equal(await page.locator("#tool-style").inputValue(), "production");
+  assert.equal(await page.locator("#tool-style").inputValue(), "clock");
+  assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolVinyl), "undefined", "The turntable renderer is lazy-loaded");
   assert.deepEqual(await page.locator("#tool-style option").evaluateAll(options => options.map(option => option.value)), [...styles, "random", "off"]);
   const tracker = codex.begin("responses", { requestId: "tool-browser", application: "codex_app" });
   const complete = metrics.begin("responses");tracker.setProvider("github");tracker.setModel("tool-model");tracker.observeSession("d".repeat(64));
@@ -92,6 +93,36 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     assert.ok(pairs.every(pair=>pair.production.frames>0), "Visible active style must actually animate throughout the performance sample");
   }
   // Keep the existing paired performance workload ahead of the new modes.
+  await page.selectOption("#tool-style", "vinyl");
+  await page.waitForFunction(() => typeof globalThis.ccdxToolVinyl === "function" &&
+    document.getElementById("tool-stage").dataset.style === "vinyl");
+  assert.equal(await page.locator("#tool-state").textContent(), "Waiting for tool results");
+  const vinylFrames = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");canvas.width = 450;canvas.height = 260;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const draw = globalThis.ccdxToolVinyl(context);
+    function frame(time, ink, surface) {
+      draw("vinyl", { time, width: canvas.width, height: canvas.height, dpr: 1, ink, surface });
+      return context.getImageData(0, 0, canvas.width, canvas.height).data;
+    }
+    function changes(a, b) {
+      let count = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (Math.abs(a[i]-b[i]) + Math.abs(a[i+1]-b[i+1]) + Math.abs(a[i+2]-b[i+2]) > 48) count++;
+      }
+      return count;
+    }
+    const light = ["#176b3a", "#ffffff"], dark = ["#a6f5a8", "#111a13"];
+    const first = frame(0, ...light), track = frame(6, ...light), parked = frame(22.15, ...light);
+    const mono = frame(6, "#dddddd", "#222222");
+    return {
+      followsGroove: changes(track, frame(12, ...light)) > 200,
+      parksBeforeRestart: changes(first, parked) === 0 && changes(parked, frame(22.17, ...light)) === 0,
+      changesTheme: changes(track, frame(6, ...dark)) > 10000,
+      monochrome: mono.every((value, i) => i % 4 !== 0 || value === mono[i+1] && value === mono[i+2]),
+    };
+  });
+  assert.deepEqual(vinylFrames, { followsGroove: true, parksBeforeRestart: true, changesTheme: true, monochrome: true });
   await page.selectOption("#tool-style", "loader");
   await page.waitForFunction(() => typeof globalThis.ccdxToolLoader === "function" &&
     document.getElementById("tool-stage").dataset.style === "loader");
@@ -223,9 +254,18 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     steelBlueArmor: true, deployedBraces: true, telescoping: true, firingFrame: true, reducedMotion: true, themedPlatform: true,
     monochrome: true, invalidFillStyles: 0,
   });
-  await page.selectOption("#tool-style", "random");
-  const firstStyle = await page.locator("#tool-stage").getAttribute("data-style");
-  await page.waitForFunction(style => document.querySelector("#tool-stage").dataset.style !== style, firstStyle);
+  await page.locator("#tool-style").evaluate(select => {
+    // Use the short clock scene for the browser switch check. The unit test
+    // exercises the full dwell time for each style, including vinyl.
+    const random = Math.random;
+    try {
+      Math.random = () => .99999;
+      select.value = "random";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    } finally { Math.random = random; }
+  });
+  assert.equal(await page.locator("#tool-stage").getAttribute("data-style"), "clock");
+  await page.waitForFunction(() => document.querySelector("#tool-stage").dataset.style === "vinyl");
   assert.equal(await page.locator("#tool-style").inputValue(), "random");
   await page.selectOption("#tool-style", "off");
   assert.equal(await page.locator("#tool-disclosure").getAttribute("aria-expanded"), "false");

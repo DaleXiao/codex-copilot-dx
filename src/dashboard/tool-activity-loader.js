@@ -16,9 +16,11 @@
     const identity=p=>p;
     const tilt=(p,a)=>[p[0]*Math.cos(a)-p[2]*Math.sin(a),p[1],p[0]*Math.sin(a)+p[2]*Math.cos(a)];
     const camera=[.46,-.888,.60], azimuth=[.888,.46,0], groundDepth=[.46,-.888,0];
-    const view=unit(camera);
+    const view=unit(camera), light=[-.36,-.38,.83];
     const rows=[];
-    let palette, paletteKey, wide, high, scale, ox, oy, density;
+    const shadowCanvas=document.createElement("canvas");
+    const shadow=shadowCanvas.getContext("2d");
+    let palette, paletteKey, wide, high, scale, ox, oy, density, shadowInk, shadowOpacity;
 
     const palettes={
       light:{paper:"#ffffff",fine:"#d9e3ed",lane:"#e8eef5",line:"#adbed0",edge:"#395165",shade:"#dce6ef",steel:"#abbecd",white:"#d5e0e9",
@@ -36,8 +38,8 @@
       if(fill && points.length>=3&&!flat){
         const normal=cross(sub(points[1],points[0]),sub(points[2],points[0]));
         if(dot(normal,view)<-.000001)return;
-        const light=dot(unit(normal),[-.36,-.38,.83]);
-        if(actorTone[fill])paint=actorTone[fill][light>.65?2:light<.06?0:1];
+        const illumination=dot(unit(normal),light);
+        if(actorTone[fill])paint=actorTone[fill][illumination>.65?2:illumination<.06?0:1];
       }
       rows.push({points,fill:paint,edge,width,depth:points.reduce((sum,p)=>sum+dot(p,view),0)/points.length+bias});
     }
@@ -264,6 +266,28 @@
         rod(tr([x,inboard,z]),tr([x,side*.737,z-.09]),.041,"steel",7);
       }
     }
+    function drawArmShadow(firstFace){
+      if(!shadow)return;
+      const width=Math.round(wide*density),height=Math.round(high*density);
+      if(shadowCanvas.width!==width||shadowCanvas.height!==height){
+        shadowCanvas.width=width;shadowCanvas.height=height;
+      }
+      shadow.setTransform(density,0,0,density,0,0);
+      shadow.clearRect(0,0,wide,high);
+      shadow.fillStyle=shadowInk;
+      for(let j=firstFace;j<rows.length;j++){
+        const {points,fill}=rows[j];
+        if(!fill||points.length<3)continue;
+        shadow.beginPath();
+        points.forEach(([x,y,z],i)=>{
+          const p=project([x-light[0]*z/light[2],y-light[1]*z/light[2],0]);
+          if(i)shadow.lineTo(...p);else shadow.moveTo(...p);
+        });
+        shadow.closePath();shadow.fill();
+      }
+      ctx.save();ctx.globalAlpha=shadowOpacity;ctx.filter=`blur(${Math.max(.7,scale*.055)}px)`;
+      ctx.drawImage(shadowCanvas,0,0,wide,high);ctx.restore();
+    }
     function drawLoader(pose){
       const {front,rear,hinge,scoop}=loaderGeometry(pose);
       const wheel=-pose.distance/.79;
@@ -302,6 +326,7 @@
       panel([[-.31,-.73,2.15],[-.31,.73,2.15],[-.55,.73,3.18],[-.55,-.73,3.18]],"window",rear);
       panel([[-.35,-.65,2.31],[-.35,.67,2.31],[-.53,.67,3.06],[-.53,-.65,3.06]],"glass",rear,null,.05);
       rod(rear([-1.28,-.17,3.45]),rear([-1.39,-.17,3.83]),.022,"black",6);
+      const armStart=rows.length;
       for(const s of [-1,1]){
         const y=s*.74,base=[boomPivot[0],y,boomPivot[2]],tip=[hinge[0],y,hinge[2]],link=blend(base,tip,.61);
         const a=front(base),b=front(tip),dx=tip[0]-base[0],dz=tip[2]-base[2],n=unit([-dz,0,dx]);
@@ -332,6 +357,7 @@
         const y=-1.05+i*.35;
         profile([[1.06,-.42],[1.36,-.42],[1.41,-.38],[1.16,-.33]],y-.08,y+.08,"white",scoop);
       }
+      drawArmShadow(armStart);
       if(pose.load>.014){
         rock(.13,0,-.35,.89,1.12,.72*pose.load,101,scoop);
         for(let i=0;i<Math.floor(pose.load*17);i++){
@@ -394,7 +420,8 @@
       rows.length=0;
       const cycle=Math.floor(time/period),t=time%period;
       ground();
-      pile(.39+.56*at(t,.32,1.55)*(1-at(t,2.40,5.60)));
+      // Each scoop deepens the same cut, up to the deepest modeled face.
+      pile(.39+.56*Math.min(2,cycle+at(t,.32,1.55)));
       // Match the truck slots across cycles and introduce or remove trucks beyond the visible lane.
       const halfWidth=wide/(2*scale);
       const exit=Math.max(truckX+23.4,(halfWidth-.84-(truckY-1.6)*azimuth[1])/azimuth[0]+3.6);
@@ -436,6 +463,8 @@
             palette[name] = `rgb(${gray},${gray},${gray})`;
           }
         }
+        shadowInk = dark ? `rgb(${paper.map(channel=>Math.round(channel*.14)).join(",")})` : palette.deep;
+        shadowOpacity = dark ? .44 : .23;
         paletteKey = key;
       }
       wide = width; high = height; density = dpr;

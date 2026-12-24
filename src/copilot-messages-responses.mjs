@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
@@ -23,6 +23,9 @@ const MAX_TOOL_BYTES = 1024 * 1024;
 const MAX_STOP_SEQUENCES = 256;
 const MAX_STOP_SEQUENCE_LENGTH = 4096;
 const REASONING_STATE_FORMAT = "ccdx-copilot-reasoning-v1";
+const WEB_SEARCH_TOOL_TYPE = "web_search_20250305";
+const USER_LOCATION_KEYS = new Set(["type", "city", "region", "country", "timezone"]);
+const SERVER_TOOL_ID_PATTERN = /^srvtoolu_[A-Za-z0-9_]{1,120}$/;
 const DEFAULT_KEEPALIVE_MS = 5000;
 const RESPONSES_UPSTREAM_FAILED_MESSAGE = "Copilot failed to complete the Responses request for Claude App.";
 const invalidReply = () => Object.assign(httpError("Copilot returned an invalid Responses reply for Claude App.", 502),
@@ -53,7 +56,56 @@ function inputPart(part) {
   if (part?.type === "image") {
     throw unsupportedRequest("ccdx_copilot_messages_image_unsupported", "Only inline base64 PNG, JPEG, GIF and WebP images are supported on this Copilot Responses route.", "messages");
   }
-  throw unsupportedRequest("ccdx_copilot_messages_content_unsupported", "Unsupported content block type for this Copilot Responses model; only text, inline images and client tools are supported.", "messages");
+  throw unsupportedRequest("ccdx_copilot_messages_content_unsupported", "Unsupported content block type for this Copilot Responses model; only text, inline images, client tools and web_search are supported.", "messages");
+}
+
+export function toolReferenceText(part) {
+  if (!hasId(part?.tool_name)) {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "tool_reference blocks must include a non-empty tool_name.", "messages");
+  }
+  return `Tool reference: ${part.tool_name}`;
+}
+
+function toolResultInputPart(part) {
+  if (part?.type === "tool_reference") return textPart(toolReferenceText(part));
+  return inputPart(part);
+}
+
+export function collectLoadedTools(messages) {
+  const loaded = new Set();
+  if (!Array.isArray(messages)) return loaded;
+  for (const message of messages) {
+    const role = message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (role === "user" && part?.type === "tool_result" && Array.isArray(part.content)) {
+        for (const item of part.content) {
+          if (item?.type === "tool_reference" && hasId(item.tool_name)) loaded.add(item.tool_name);
+        }
+      } else if (role === "assistant" && (part?.type === "tool_use" || part?.type === "server_tool_use") && hasId(part.name)) {
+        loaded.add(part.name);
+      }
+    }
+  }
+  return loaded;
+}
+
+export function summarizeWebSearchToolResult(query, content) {
+  const label = query ? ` (${query})` : "";
+  if (object(content) && content.type === "web_search_tool_result_error" && hasId(content.error_code)) {
+    return `[Web search${label} error: ${content.error_code}]`;
+  }
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (!object(item) || item.type !== "web_search_result" || !hasId(item.url)) {
+        throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "web_search_tool_result blocks must contain web_search_result items or a web_search_tool_result_error object.", "messages");
+      }
+    }
+    const lines = content.slice(0, 25).map(item => `- ${typeof item.title === "string" && item.title.trim() ? item.title.trim() : item.url}: ${item.url}`);
+    return lines.length ? `[Web search${label} results:\n${lines.join("\n")}]` : `[Web search${label}: no results]`;
+  }
+  throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "web_search_tool_result blocks must contain web_search_result items or a web_search_tool_result_error object.", "messages");
 }
 
 function redactedThinking(model, item) {
@@ -75,7 +127,7 @@ function copilotReasoning(model, data) {
 }
 
 function responsesInput(messages, model) {
-  const input = [], seen = new Set(), pending = new Set(), reasoning = new Set();
+  const input = [], seen = new Set(), pending = new Set(), pendingServerCalls = new Map(), reasoning = new Set();
   let inAssistantTurn = false;
   for (const message of messages) {
     if (!["user", "assistant", "system"].includes(message?.role)) {
@@ -86,6 +138,7 @@ function responsesInput(messages, model) {
       if (!inAssistantTurn && pending.size) throw invalidTools();
       inAssistantTurn = true;
     } else {
+      if (pendingServerCalls.size) throw invalidTools();
       inAssistantTurn = false;
     }
     let content = [];
@@ -97,7 +150,7 @@ function responsesInput(messages, model) {
     for (const part of blocks(message.content, "messages")) {
       if (part?.type === "tool_result" && role === "user") {
         if (!pending.delete(part.tool_use_id) || content.length) throw invalidTools();
-        const output = blocks(part.content, "messages").map(inputPart);
+        const output = blocks(part.content, "messages").map(toolResultInputPart);
         if (part.is_error) output.unshift(textPart("Tool reported an error."));
         input.push({ type: "function_call_output", call_id: part.tool_use_id, output: output.length ? output : "" });
       } else if (role === "assistant" && part?.type === "tool_use") {
@@ -106,6 +159,15 @@ function responsesInput(messages, model) {
         turnToolCalls.push(part.id);
         flush();
         input.push({ type: "function_call", call_id: part.id, name: part.name, arguments: JSON.stringify(part.input) });
+      } else if (role === "assistant" && part?.type === "server_tool_use") {
+        if (!hasId(part.id) || seen.has(part.id) || part.name !== "web_search" || !object(part.input)) throw invalidTools();
+        seen.add(part.id);
+        pendingServerCalls.set(part.id, typeof part.input.query === "string" ? part.input.query : "");
+      } else if (role === "assistant" && part?.type === "web_search_tool_result") {
+        if (!hasId(part.tool_use_id) || !pendingServerCalls.has(part.tool_use_id)) throw invalidTools();
+        const query = pendingServerCalls.get(part.tool_use_id);
+        pendingServerCalls.delete(part.tool_use_id);
+        content.push({ type: "output_text", text: summarizeWebSearchToolResult(query, part.content), annotations: [] });
       } else if (role === "assistant" && part?.type === "redacted_thinking") {
         const item = copilotReasoning(model, part.data);
         if (reasoning.has(item.id)) throw invalidReasoningState();
@@ -116,7 +178,7 @@ function responsesInput(messages, model) {
         if (role !== "assistant" && pending.size) throw invalidTools();
         if (role === "assistant") {
           if (part?.type !== "text" || typeof part.text !== "string") {
-            throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Responses route support text, tool_use and redacted_thinking blocks.", "messages");
+            throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Responses route support text, tool_use, server_tool_use, web_search_tool_result and redacted_thinking blocks.", "messages");
           }
           content.push({ type: "output_text", text: part.text, annotations: [] });
         } else {
@@ -127,7 +189,7 @@ function responsesInput(messages, model) {
     flush();
     for (const callId of turnToolCalls) pending.add(callId);
   }
-  if (pending.size) throw invalidTools();
+  if (pending.size || pendingServerCalls.size) throw invalidTools();
   return input;
 }
 
@@ -163,6 +225,76 @@ function findStopSequence(text, stopSequences) {
   return best;
 }
 
+function normalizeWebSearchDomains(value, fieldName) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", `${fieldName} on web_search must be an array of domain strings.`, "tools");
+  }
+  const seen = new Set(), domains = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", `${fieldName} on web_search must contain only non-empty domain strings.`, "tools");
+    }
+    const domain = item.trim().toLowerCase();
+    if (!domain || domain.length > 512 || domain.includes("://") || /\s/.test(domain) || !/^[a-z0-9][a-z0-9.-]*(?:\/[^\s]*)?$/i.test(domain)) {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", `${fieldName} on web_search contains an invalid domain entry.`, "tools");
+    }
+    if (!seen.has(domain)) {
+      seen.add(domain);
+      domains.push(domain);
+    }
+  }
+  return domains;
+}
+
+function normalizeWebSearchTool(tool) {
+  if (tool.name !== "web_search") {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", 'Built-in web_search_20250305 tool must use name "web_search".', "tools");
+  }
+  if (tool.defer_loading !== undefined && typeof tool.defer_loading !== "boolean") {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Tool defer_loading must be a boolean when provided.", "tools");
+  }
+  const allowedDomains = normalizeWebSearchDomains(tool.allowed_domains, "allowed_domains");
+  const blockedDomains = normalizeWebSearchDomains(tool.blocked_domains, "blocked_domains");
+  if (allowedDomains.length && blockedDomains.length) {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "web_search cannot specify both allowed_domains and blocked_domains.", "tools");
+  }
+  if (blockedDomains.length) {
+    throw unsupportedRequest("ccdx_copilot_messages_web_search_policy_unsupported", "blocked_domains cannot be enforced on this Copilot Responses route.", "tools");
+  }
+  if (tool.max_uses !== undefined && tool.max_uses !== null && (!Number.isSafeInteger(tool.max_uses) || tool.max_uses < 1)) {
+    throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "web_search max_uses must be a positive integer.", "tools");
+  }
+  let userLocation;
+  if (tool.user_location !== undefined && tool.user_location !== null) {
+    if (!object(tool.user_location) || tool.user_location.type !== "approximate"
+      || Object.keys(tool.user_location).some(key => !USER_LOCATION_KEYS.has(key))) {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "web_search user_location must be an approximate location object.", "tools");
+    }
+    const loc = { type: "approximate" };
+    for (const key of ["city", "region", "country", "timezone"]) {
+      const val = tool.user_location[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val !== "string") {
+        throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", `web_search user_location.${key} must be a string.`, "tools");
+      }
+      if (val.trim()) loc[key] = val.trim();
+    }
+    userLocation = loc;
+  }
+  return {
+    kind: "web_search",
+    name: "web_search",
+    deferLoading: tool.defer_loading === true,
+    maxUses: tool.max_uses ?? undefined,
+    nativeTool: {
+      type: "web_search",
+      ...(allowedDomains.length ? { filters: { allowed_domains: allowedDomains } } : {}),
+      ...(userLocation ? { user_location: userLocation } : {}),
+    },
+  };
+}
+
 function responsesBody(body, reasoningEfforts) {
   const thinking = body.thinking?.type;
   if (thinking && !["adaptive", "disabled"].includes(thinking)) {
@@ -176,7 +308,7 @@ function responsesBody(body, reasoningEfforts) {
     throw unsupportedRequest("ccdx_copilot_messages_top_k_unsupported", "top_k is not supported on this Copilot Responses route.", "top_k");
   }
   if (body.tools !== undefined && !Array.isArray(body.tools)) {
-    throw unsupportedRequest("ccdx_copilot_messages_tools_invalid", "tools must be an array of custom tool definitions.", "tools");
+    throw unsupportedRequest("ccdx_copilot_messages_tools_invalid", "tools must be an array of tool definitions.", "tools");
   }
   // Adaptive thinking alone leaves the upstream default in place.
   const effort = reasoningEfforts.length ? body.output_config?.effort : undefined;
@@ -186,16 +318,52 @@ function responsesBody(body, reasoningEfforts) {
   if (system.some(part => part?.type !== "text" || typeof part.text !== "string")) {
     throw unsupportedRequest("ccdx_copilot_messages_system_unsupported", "System prompts on this Copilot Responses route must contain only text blocks.", "system");
   }
-  const tools = body.tools?.map(tool => {
-    if ((tool?.type && tool.type !== "custom") || !hasId(tool?.name) || !object(tool.input_schema)) {
-      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Only custom client tools with a name and object input_schema are supported on this Copilot Responses route.", "tools");
+  let webSearchCount = 0, customWebSearchNamed = false;
+  const normalizedTools = body.tools?.map(tool => {
+    if (tool?.type === WEB_SEARCH_TOOL_TYPE) {
+      webSearchCount += 1;
+      if (webSearchCount > 1 || customWebSearchNamed) {
+        throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Duplicate web_search tool definitions are not supported.", "tools");
+      }
+      return normalizeWebSearchTool(tool);
     }
-    return { type: "function", name: tool.name, parameters: tool.input_schema, strict: tool.strict === true,
-      ...(typeof tool.description === "string" ? { description: tool.description } : {}) };
+    if ((tool?.type && tool.type !== "custom") || !hasId(tool?.name) || !object(tool.input_schema)
+      || (tool.defer_loading !== undefined && typeof tool.defer_loading !== "boolean")) {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Only custom client tools with a name and object input_schema or web_search_20250305 are supported on this Copilot Responses route.", "tools");
+    }
+    if (tool.name === "web_search") {
+      customWebSearchNamed = true;
+      if (webSearchCount > 0) {
+        throw unsupportedRequest("ccdx_copilot_messages_tool_unsupported", "Duplicate web_search tool definitions are not supported.", "tools");
+      }
+    }
+    return {
+      kind: "function",
+      name: tool.name,
+      deferLoading: tool.defer_loading === true,
+      nativeTool: {
+        type: "function",
+        name: tool.name,
+        parameters: tool.input_schema,
+        strict: tool.strict === true,
+        ...(typeof tool.description === "string" ? { description: tool.description } : {}),
+      },
+    };
   });
+  const loadedTools = normalizedTools?.some(item => item.deferLoading) ? collectLoadedTools(body.messages) : null;
+  const activeDefs = normalizedTools?.filter(item => !item.deferLoading || loadedTools.has(item.name));
+  const tools = activeDefs?.map(item => item.nativeTool);
+  const activeWebSearch = activeDefs?.find(item => item.kind === "web_search") || null;
   const choice = body.tool_choice;
-  if (choice && !(choice.type === "tool" ? tools?.some(tool => tool.name === choice.name) : Object.hasOwn(toolChoices, choice.type))) {
-    throw unsupportedRequest("ccdx_copilot_messages_tool_choice_unsupported", "Unsupported tool_choice for this Copilot Responses route.", "tool_choice");
+  if (choice) {
+    const validChoice = choice.type === "tool"
+      ? Boolean(activeDefs?.some(item => item.name === choice.name))
+      : choice.type === "any"
+        ? Boolean(activeDefs?.length)
+        : Object.hasOwn(toolChoices, choice.type);
+    if (!validChoice) {
+      throw unsupportedRequest("ccdx_copilot_messages_tool_choice_unsupported", "Unsupported tool_choice for this Copilot Responses route.", "tool_choice");
+    }
   }
   const systemText = system.length ? system.map(part => part.text).join("\n\n") : "";
   const promoteDeveloperInstructions = Boolean(systemText)
@@ -205,43 +373,145 @@ function responsesBody(body, reasoningEfforts) {
   if (promoteDeveloperInstructions) {
     input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: systemText }] });
   }
+  const nativeToolChoice = choice
+    ? choice.type === "tool"
+      ? activeWebSearch && choice.name === "web_search"
+        ? { type: "web_search" }
+        : { type: "function", name: choice.name }
+      : toolChoices[choice.type]
+    : undefined;
   const native = { model: body.model, input, store: false, stream: body.stream === true,
-    include: ["reasoning.encrypted_content"],
+    include: activeWebSearch ? ["reasoning.encrypted_content", "web_search_call.action.sources"] : ["reasoning.encrypted_content"],
     ...(effort === undefined ? {} : { reasoning: { effort } }),
     ...(systemText && !promoteDeveloperInstructions ? { instructions: systemText } : {}),
     ...(body.max_tokens === undefined ? {} : { max_output_tokens: body.max_tokens }),
     ...(body.temperature === undefined ? {} : { temperature: body.temperature }),
     ...(body.top_p === undefined ? {} : { top_p: body.top_p }),
+    ...(activeWebSearch?.maxUses !== undefined ? { max_tool_calls: activeWebSearch.maxUses } : {}),
     ...(tools?.length ? { tools, parallel_tool_calls: !choice?.disable_parallel_tool_use,
-      ...(choice ? { tool_choice: choice.type === "tool" ? { type: "function", name: choice.name } : toolChoices[choice.type] } : {}) } : {}),
+      ...(nativeToolChoice !== undefined ? { tool_choice: nativeToolChoice } : {}) } : {}),
   };
-  return { native, stopSequences };
+  return { native, stopSequences, allowWebSearch: Boolean(activeWebSearch) };
 }
 
 const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-function usageFor(value) {
-  if (!object(value)) return {};
-  const input = tokenCount(value.input_tokens);
-  const output = tokenCount(value.output_tokens);
-  const cachedRaw = tokenCount(value.input_tokens_details?.cached_tokens);
-  const cached = input !== undefined && cachedRaw !== undefined ? Math.min(input, cachedRaw) : undefined;
-  return {
-    ...(input !== undefined ? { input_tokens: input - (cached || 0) } : {}),
-    ...(output !== undefined ? { output_tokens: output } : {}),
-    ...(cached !== undefined ? { cache_read_input_tokens: cached } : {}),
-  };
+function usageFor(value, webSearchRequests = 0) {
+  const out = {};
+  if (object(value)) {
+    const input = tokenCount(value.input_tokens);
+    const output = tokenCount(value.output_tokens);
+    const cachedRaw = tokenCount(value.input_tokens_details?.cached_tokens);
+    const cached = input !== undefined && cachedRaw !== undefined ? Math.min(input, cachedRaw) : undefined;
+    if (input !== undefined) out.input_tokens = input - (cached || 0);
+    if (output !== undefined) out.output_tokens = output;
+    if (cached !== undefined) out.cache_read_input_tokens = cached;
+  }
+  if (webSearchRequests > 0) {
+    out.server_tool_use = { web_search_requests: webSearchRequests };
+  }
+  return out;
 }
 const messageHead = (model, id) => ({ id, model, type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null });
 const responseContentKey = (item, contentIndex) => item + ":" + contentIndex;
 const reasoningKey = id => "reasoning:" + id;
 
-function responseResult(response, model, declaredTools, previousCalls, fragments = new Map(), stopSequences = []) {
+function safeHttpUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function fallbackUrlTitle(href) {
+  try {
+    const parsed = new URL(href);
+    const pathname = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : "";
+    return (parsed.hostname + pathname).slice(0, 400) || href;
+  } catch {
+    return href;
+  }
+}
+
+function collectCitationTitles(output) {
+  const titles = new Map();
+  for (const item of output) {
+    if (item?.type !== "message" || !Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (!Array.isArray(part?.annotations)) continue;
+      for (const annotation of part.annotations) {
+        if (annotation?.type !== "url_citation" || typeof annotation.title !== "string" || !annotation.title.trim()) continue;
+        const href = safeHttpUrl(annotation.url);
+        if (href && !titles.has(href)) titles.set(href, annotation.title.trim());
+      }
+    }
+  }
+  return titles;
+}
+
+function webSearchBlocks(responseId, index, item, citationTitles, useCitationFallback) {
+  const srvId = typeof item.id === "string" && SERVER_TOOL_ID_PATTERN.test(item.id)
+    ? item.id
+    : "srvtoolu_" + createHash("sha256").update(`${responseId || ""}:${index}:${item.id || ""}`).digest("base64url").replace(/-/g, "_");
+  const action = object(item.action) ? item.action : {};
+  const query = typeof action.query === "string"
+    ? action.query
+    : Array.isArray(action.queries) && typeof action.queries[0] === "string"
+      ? action.queries[0]
+      : typeof action.url === "string"
+        ? action.url
+        : "";
+  const seenUrls = new Set(), results = [];
+  for (const source of Array.isArray(action.sources) ? action.sources : []) {
+    const href = safeHttpUrl(source?.url);
+    if (!href || seenUrls.has(href)) continue;
+    seenUrls.add(href);
+    const title = (typeof source?.title === "string" && source.title.trim())
+      || citationTitles.get(href)
+      || fallbackUrlTitle(href);
+    results.push({
+      type: "web_search_result",
+      title,
+      url: href,
+      encrypted_content: "",
+      page_age: typeof source?.page_age === "string" ? source.page_age : null,
+    });
+  }
+  if (!results.length && useCitationFallback) {
+    for (const [href, title] of citationTitles) {
+      if (seenUrls.has(href)) continue;
+      seenUrls.add(href);
+      results.push({
+        type: "web_search_result",
+        title,
+        url: href,
+        encrypted_content: "",
+        page_age: null,
+      });
+    }
+  }
+  return {
+    srvId,
+    blocks: [
+      { block: { type: "server_tool_use", id: srvId, name: "web_search", input: { query } } },
+      { block: { type: "web_search_tool_result", tool_use_id: srvId, content: results } },
+    ],
+  };
+}
+
+function responseResult(response, model, declaredTools, previousCalls, fragments = new Map(), stopSequences = [], allowWebSearch = false) {
   const incomplete = response?.status === "incomplete";
   const reason = response?.incomplete_details?.reason;
   if (!Array.isArray(response?.output) || (response.status !== "completed" &&
     !(incomplete && ["max_output_tokens", "content_filter"].includes(reason)))) throw invalidReply();
-  const result = [], calls = new Set(), reasoning = new Set();
-  let refusal = false;
+  const result = [], calls = new Set(), serverCalls = new Set(), reasoning = new Set();
+  const citationTitles = allowWebSearch && response.output.some(item => item?.type === "web_search_call")
+    ? collectCitationTitles(response.output)
+    : null;
+  let refusal = false, webSearchRequests = 0;
   for (const [index, item] of response.output.entries()) {
     if (item?.type === "reasoning") {
       if (item.encrypted_content) {
@@ -249,6 +519,14 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
         reasoning.add(item.id);
         result.push({ key: reasoningKey(item.id), block: redactedThinking(model, item) });
       }
+    } else if (item?.type === "web_search_call") {
+      if (!allowWebSearch) throw invalidReply();
+      if (incomplete && item.status && item.status !== "completed") continue;
+      const translated = webSearchBlocks(response.id, index, item, citationTitles, webSearchRequests === 0);
+      if (serverCalls.has(translated.srvId) || previousCalls.has(translated.srvId) || webSearchRequests >= 128) throw invalidReply();
+      serverCalls.add(translated.srvId);
+      webSearchRequests += 1;
+      result.push(...translated.blocks);
     } else if (item?.type === "message") {
       if (item.role !== "assistant" || !Array.isArray(item.content)) throw invalidReply();
       for (const [partIndex, part] of item.content.entries()) {
@@ -268,7 +546,14 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
             // so the Claude Messages client executes them instead of leaving an unclosed turn.
             const stop = calls.size ? "tool_use" : "stop_sequence";
             const stopSequence = calls.size ? null : match.sequence;
-            return { result, stop, stopSequence, usage: usageFor(response.usage) };
+            return {
+              result,
+              stop,
+              stopSequence,
+              rawUsage: object(response.usage) ? response.usage : null,
+              webSearchRequests,
+              usage: usageFor(response.usage, webSearchRequests),
+            };
           }
         }
         result.push({
@@ -293,10 +578,17 @@ function responseResult(response, model, declaredTools, previousCalls, fragments
   }
   const stop = incomplete ? reason === "max_output_tokens" ? "max_tokens" : "refusal"
     : calls.size ? "tool_use" : refusal ? "refusal" : "end_turn";
-  return { result, stop, stopSequence: null, usage: usageFor(response.usage) };
+  return {
+    result,
+    stop,
+    stopSequence: null,
+    rawUsage: object(response.usage) ? response.usage : null,
+    webSearchRequests,
+    usage: usageFor(response.usage, webSearchRequests),
+  };
 }
 
-async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS, stopSequences = [] } = {}) {
+async function* translateEvents(upstream, model, declaredTools, previousCalls, { signal, now = Date.now, keepaliveMs = DEFAULT_KEEPALIVE_MS, stopSequences = [], allowWebSearch = false } = {}) {
   const encoder = new TextEncoder();
   const holdback = stopSequences.length ? Math.max(...stopSequences.map(seq => seq.length)) - 1 : 0;
   let lastEmitAt = now();
@@ -444,7 +736,7 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
       if (object(eventUsage) && Object.keys(usageFor(eventUsage)).length) observedUsage = eventUsage;
       const type = event.type;
       if (type === "response.completed" || type === "response.incomplete") {
-        final = responseResult(event.response, model, declaredTools, previousCalls, fragments, stopSequences);
+        final = responseResult(event.response, model, declaredTools, previousCalls, fragments, stopSequences, allowWebSearch);
         for (const [key, state] of streamed) {
           const match = final.result.find(item => item.key === key || item.fallbackKey === key);
           if (!match || matchedKeys.has(match.key) || match.block.text !== state.parts.join("") + state.pending) throw invalidReply();
@@ -469,7 +761,11 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
         // Intermediate ciphertext can differ from the final replayable state.
         if (event.item.encrypted_content) deferText = true;
       }
-      if ((type === "response.output_item.added" || type === "response.output_item.done") && event.item?.type === "function_call") {
+      if ((type === "response.output_item.added" || type === "response.output_item.done")
+        && (event.item?.type === "function_call" || event.item?.type === "web_search_call")) {
+        deferText = true;
+      }
+      if (typeof type === "string" && type.startsWith("response.web_search_call.")) {
         deferText = true;
       }
       if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
@@ -599,18 +895,18 @@ async function* translateEvents(upstream, model, declaredTools, previousCalls, {
     else active = null;
     for (const { key, block } of final.result) {
       if (matchedKeys.has(key)) continue;
-      if (block.type === "redacted_thinking") {
+      if (block.type === "redacted_thinking" || block.type === "web_search_tool_result") {
         yield emit("content_block_start", { index, content_block: block });
         yield emit("content_block_stop", { index: index++ });
         continue;
       }
-      const tool = block.type === "tool_use";
+      const tool = block.type === "tool_use" || block.type === "server_tool_use";
       yield emit("content_block_start", { index, content_block: tool ? { ...block, input: {} } : { ...block, text: "" } });
       yield emit("content_block_delta", { index, delta: tool
         ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
       yield emit("content_block_stop", { index: index++ });
     }
-    const finalUsage = Object.keys(final.usage).length ? final.usage : usageFor(observedUsage);
+    const finalUsage = usageFor(final.rawUsage && Object.keys(usageFor(final.rawUsage)).length ? final.rawUsage : observedUsage, final.webSearchRequests);
     yield emit("message_delta", { delta: { stop_reason: final.stop, stop_sequence: final.stopSequence }, usage: finalUsage });
     yield emit("message_stop");
   } catch (error) {
@@ -631,11 +927,11 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
   const cancellation = body.stream ? new AbortController() : null;
   const signal = cancellation && options.signal
     ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation?.signal ?? options.signal;
-  const { native, stopSequences } = responsesBody(body, reasoningEfforts);
+  const { native, stopSequences, allowWebSearch } = responsesBody(body, reasoningEfforts);
   // Claude App's discovery probe is identified by the Messages gateway.
   // Copilot Responses requires at least 16, even for this diagnostic request.
   if (options.onClaudeHealthProbe && typeof native.max_output_tokens === "number" && native.max_output_tokens < 16) native.max_output_tokens = 16;
-  const declaredTools = new Set(native.tools?.map(tool => tool.name));
+  const declaredTools = new Set(native.tools?.filter(tool => tool.type === "function").map(tool => tool.name));
   const previousCalls = new Set(native.input.filter(item => item.type === "function_call").map(item => item.call_id));
   const upstream = await client.responses(native, { ...options, signal });
   markUpstreamHeaders(upstream.status);
@@ -656,6 +952,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
       now: typeof options.now === "function" ? options.now : Date.now,
       keepaliveMs: Number.isFinite(options.keepaliveMs) ? options.keepaliveMs : DEFAULT_KEEPALIVE_MS,
       stopSequences,
+      allowWebSearch,
     });
     return new Response(new ReadableStream({
       async pull(controller) {
@@ -698,7 +995,7 @@ export async function copilotResponsesMessages(client, body, { reasoningEfforts 
     }
     let reply;
     try {
-      reply = responseResult(response, body.model, declaredTools, previousCalls, undefined, stopSequences);
+      reply = responseResult(response, body.model, declaredTools, previousCalls, undefined, stopSequences, allowWebSearch);
     } catch (error) {
       sourceResponseFailed(upstream);
       throw error;

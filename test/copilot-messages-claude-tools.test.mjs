@@ -1,0 +1,884 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import Anthropic from "@anthropic-ai/sdk";
+import { createAdapterHandler } from "../src/adapter.mjs";
+import { startClaudeGateway } from "../src/claude-gateway.mjs";
+import { readClientGatewayKeys } from "../src/client-gateway-keys.mjs";
+import { copilotMessages } from "../src/copilot-messages.mjs";
+import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
+import { createLocalPrivacy } from "../src/local-privacy.mjs";
+import { createProviderRuntime } from "../src/provider-runtime.mjs";
+import { createGithubProvider } from "../src/providers/github.mjs";
+
+const encoder = new TextEncoder();
+
+function sseFrame(data) {
+  return encoder.encode(`data: ${JSON.stringify(data)}\n\n`);
+}
+
+function fragmentedStream(frames, chunkSize = 19) {
+  const full = Buffer.concat(frames.map(frame => Buffer.from(frame)));
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (let offset = 0; offset < full.length; offset += chunkSize) {
+        controller.enqueue(full.subarray(offset, offset + chunkSize));
+      }
+      controller.close();
+    },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+async function readSdkStreamMessage(response, model = "mai-code-2.1") {
+  const sdk = new Anthropic({
+    ["api" + "Key"]: "synthetic-sdk-fixture",
+    maxRetries: 0,
+    fetch: async () => response,
+  });
+  return sdk.messages.stream({
+    model,
+    max_tokens: 64,
+    messages: [{ role: "user", content: "probe" }],
+  }).finalMessage();
+}
+
+test("copilotResponsesMessages and copilotMessages support Claude App ToolSearch defer_loading and tool_reference lifecycle", async () => {
+  const responsesSeen = [];
+  const responsesClient = {
+    async responses(native) {
+      responsesSeen.push(native);
+      return Response.json({
+        id: "resp_ts",
+        status: "completed",
+        output: [{ type: "message", id: "m_1", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 12, output_tokens: 3 },
+      });
+    },
+  };
+
+  const toolSearchDef = {
+    name: "ToolSearch",
+    description: "Fetches full schema definitions for deferred tools.",
+    input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+  };
+  const bashDef = {
+    name: "Bash",
+    description: "Executes shell commands.",
+    input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  };
+  const placeholderDef = {
+    name: "DeferredToolPlaceholder",
+    description: "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
+    defer_loading: true,
+  };
+  const webSearchClientDef = {
+    name: "WebSearch",
+    description: "Search the web.",
+    input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+    defer_loading: true,
+  };
+  const webFetchClientDef = {
+    name: "WebFetch",
+    description: "Fetch a URL.",
+    input_schema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+    defer_loading: true,
+  };
+
+  // Turn 1: Unloaded deferred tools (including DeferredToolPlaceholder) are omitted from upstream tools.
+  const turn1 = await copilotResponsesMessages(responsesClient, {
+    model: "mai-code-2.1",
+    tools: [bashDef, toolSearchDef, placeholderDef],
+    messages: [{ role: "user", content: "Search the latest Copilot CLI docs" }],
+  });
+  assert.equal(turn1.status, 200);
+  assert.deepEqual(responsesSeen[0].tools.map(t => t.name), ["Bash", "ToolSearch"]);
+
+  // Turn 2: tool_reference blocks inside tool_result load WebSearch and WebFetch while keeping placeholder omitted.
+  const turn2Messages = [
+    { role: "user", content: "Search the latest Copilot CLI docs" },
+    {
+      role: "assistant",
+      content: [{ type: "tool_use", id: "call_ts_1", name: "ToolSearch", input: { query: "select:WebSearch,WebFetch" } }],
+    },
+    {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "call_ts_1",
+        content: [
+          { type: "tool_reference", tool_name: "WebSearch" },
+          { type: "tool_reference", tool_name: "WebFetch" },
+        ],
+      }],
+    },
+  ];
+  const turn2 = await copilotResponsesMessages(responsesClient, {
+    model: "mai-code-2.1",
+    tools: [bashDef, toolSearchDef, webSearchClientDef, webFetchClientDef, placeholderDef],
+    messages: turn2Messages,
+  });
+  assert.equal(turn2.status, 200);
+  assert.deepEqual(responsesSeen[1].tools.map(t => t.name), ["Bash", "ToolSearch", "WebSearch", "WebFetch"]);
+  const fnOut = responsesSeen[1].input.find(item => item.type === "function_call_output");
+  assert.deepEqual(fnOut, {
+    type: "function_call_output",
+    call_id: "call_ts_1",
+    output: [
+      { type: "input_text", text: "Tool reference: WebSearch" },
+      { type: "input_text", text: "Tool reference: WebFetch" },
+    ],
+  });
+
+  // Compacted history where earlier ToolSearch tool_result was summarized away, but WebSearch was already used.
+  const compactedTurn = await copilotResponsesMessages(responsesClient, {
+    model: "mai-code-2.1",
+    tools: [bashDef, webSearchClientDef, placeholderDef],
+    messages: [
+      { role: "user", content: "[Summary of earlier turns]" },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_ws_1", name: "WebSearch", input: { query: "Copilot CLI" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_ws_1", content: "Web search results..." }] },
+    ],
+  });
+  assert.equal(compactedTurn.status, 200);
+  assert.deepEqual(responsesSeen[2].tools.map(t => t.name), ["Bash", "WebSearch"]);
+
+  // Chat route also supports defer_loading + tool_reference cleanly.
+  const chatSeen = [];
+  const chatClient = {
+    async chatCompletions(payload) {
+      chatSeen.push(payload);
+      return Response.json({
+        id: "chat_ts",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "done" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      });
+    },
+  };
+  const chatTurn = await copilotMessages(chatClient, {
+    model: "gemini-4-carbon",
+    tools: [bashDef, toolSearchDef, webSearchClientDef, webFetchClientDef, placeholderDef],
+    messages: turn2Messages,
+  }, {}, "chat");
+  assert.equal(chatTurn.status, 200);
+  assert.deepEqual(chatSeen[0].tools.map(t => t.function.name), ["Bash", "ToolSearch", "WebSearch", "WebFetch"]);
+  const toolMsg = chatSeen[0].messages.find(m => m.role === "tool");
+  assert.equal(toolMsg.content, "Tool reference: WebSearch\nTool reference: WebFetch");
+});
+
+test("ToolSearch validates defer_loading, tool_reference placement, and unloaded tool_choice on both routes", async () => {
+  const responsesClient = {
+    async responses() {
+      return Response.json({
+        id: "resp_empty_tools",
+        status: "completed",
+        output: [{ type: "message", id: "m_1", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 4, output_tokens: 1 },
+      });
+    },
+  };
+  const chatClient = {
+    async chatCompletions() {
+      return Response.json({
+        id: "chat_empty_tools",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 4, completion_tokens: 1 },
+      });
+    },
+  };
+
+  const deferredOnly = [{
+    name: "DeferredToolPlaceholder",
+    input_schema: { type: "object", properties: {} },
+    defer_loading: true,
+  }];
+
+  // auto tool_choice with only unloaded deferred tools succeeds and omits tools/tool_choice cleanly.
+  const okAuto = await copilotResponsesMessages(responsesClient, {
+    model: "mai-code-2.1",
+    tools: deferredOnly,
+    tool_choice: { type: "auto" },
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(okAuto.status, 200);
+
+  // Non-boolean defer_loading fails validation.
+  for (const badDefer of ["true", 1, null, {}]) {
+    await assert.rejects(
+      copilotResponsesMessages(responsesClient, {
+        model: "mai-code-2.1",
+        tools: [{ name: "Bash", input_schema: { type: "object" }, defer_loading: badDefer }],
+        messages: [{ role: "user", content: "hi" }],
+      }),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_unsupported",
+    );
+    await assert.rejects(
+      copilotMessages(chatClient, {
+        model: "gemini-4-carbon",
+        tools: [{ name: "Bash", input_schema: { type: "object" }, defer_loading: badDefer }],
+        messages: [{ role: "user", content: "hi" }],
+      }, {}, "chat"),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_unsupported",
+    );
+  }
+
+  // Invalid schema on an unloaded deferred tool still fails fast.
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, {
+      model: "mai-code-2.1",
+      tools: [{ name: "BadDeferred", input_schema: "not-an-object", defer_loading: true }],
+      messages: [{ role: "user", content: "hi" }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_unsupported",
+  );
+
+  // tool_choice targeting an unloaded deferred tool or "any" with zero active tools is rejected.
+  for (const choice of [{ type: "tool", name: "DeferredToolPlaceholder" }, { type: "any" }]) {
+    await assert.rejects(
+      copilotResponsesMessages(responsesClient, {
+        model: "mai-code-2.1",
+        tools: deferredOnly,
+        tool_choice: choice,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_choice_unsupported",
+    );
+    await assert.rejects(
+      copilotMessages(chatClient, {
+        model: "gemini-4-carbon",
+        tools: deferredOnly,
+        tool_choice: choice,
+        messages: [{ role: "user", content: "hi" }],
+      }, {}, "chat"),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_choice_unsupported",
+    );
+  }
+
+  // Malformed tool_reference without tool_name inside tool_result -> 400 content_invalid.
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, {
+      model: "mai-code-2.1",
+      tools: [{ name: "ToolSearch", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "find tools" },
+        { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "ToolSearch", input: { query: "web" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: [{ type: "tool_reference", tool_name: "   " }] }] },
+      ],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+  );
+
+  // Top-level tool_reference outside tool_result -> 400 content_unsupported.
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [{ type: "tool_reference", tool_name: "WebSearch" }] }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_unsupported",
+  );
+});
+
+test("copilotResponsesMessages bridges web_search_20250305 identically across unary JSON and @anthropic-ai/sdk MessageStream", async () => {
+  const longEncryptedSearchId = "I0n4XND2t2ZpyKgTXg4nfk0mMhHehGXYkwfRbkLsk6cYEub0g3/gGKTsCxXxOgs==";
+  const responsePayload = {
+    id: "resp_ws_1",
+    status: "completed",
+    output: [
+      {
+        type: "reasoning",
+        id: "rs_ws_1",
+        encrypted_content: "enc_reasoning_blob_1",
+      },
+      {
+        type: "web_search_call",
+        id: longEncryptedSearchId,
+        status: "completed",
+        action: {
+          type: "search",
+          query: "GitHub Copilot CLI documentation",
+          queries: ["GitHub Copilot CLI documentation"],
+          sources: [
+            { type: "url", url: "https://docs.github.com/en/copilot/how-tos/copilot-cli" },
+            { type: "url", url: "https://docs.github.com/en/copilot/reference/cli-command-reference" },
+            { type: "url", url: "javascript:alert(1)" },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "msg_ws_1",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "See the official GitHub Copilot CLI guide and command reference.",
+          annotations: [{
+            type: "url_citation",
+            url: "https://docs.github.com/en/copilot/how-tos/copilot-cli",
+            title: "Use GitHub Copilot CLI - GitHub Docs",
+            start_index: 8,
+            end_index: 42,
+          }],
+        }],
+      },
+    ],
+    usage: {
+      input_tokens: 150,
+      input_tokens_details: { cached_tokens: 50 },
+      output_tokens: 45,
+    },
+  };
+
+  const seenBodies = [];
+  let clock = 1000;
+  const client = {
+    async responses(native) {
+      seenBodies.push(native);
+      if (!native.stream) return Response.json(responsePayload);
+      return fragmentedStream([
+        sseFrame({ type: "response.output_item.added", output_index: 0, item: { id: "rs_ws_1", type: "reasoning" } }),
+        sseFrame({ type: "response.output_item.done", output_index: 0, item: responsePayload.output[0] }),
+        sseFrame({ type: "response.output_item.added", output_index: 1, item: { id: longEncryptedSearchId, type: "web_search_call", status: "in_progress" } }),
+        sseFrame({ type: "response.web_search_call.in_progress", output_index: 1, item_id: longEncryptedSearchId }),
+        sseFrame({ type: "response.web_search_call.searching", output_index: 1, item_id: longEncryptedSearchId }),
+        sseFrame({ type: "response.web_search_call.completed", output_index: 1, item_id: longEncryptedSearchId }),
+        sseFrame({ type: "response.output_item.done", output_index: 1, item: responsePayload.output[1] }),
+        sseFrame({ type: "response.output_item.added", output_index: 2, item: { id: "msg_ws_1", type: "message", role: "assistant", content: [] } }),
+        sseFrame({ type: "response.output_text.delta", item_id: "msg_ws_1", output_index: 2, content_index: 0, delta: "See the official GitHub Copilot " }),
+        sseFrame({ type: "response.output_text.delta", item_id: "msg_ws_1", output_index: 2, content_index: 0, delta: "CLI guide and command reference." }),
+        sseFrame({ type: "response.output_item.done", output_index: 2, item: responsePayload.output[2] }),
+        sseFrame({ type: "response.completed", response: responsePayload }),
+      ], 23);
+    },
+  };
+
+  const requestBody = {
+    model: "mai-code-2.1",
+    max_tokens: 16000,
+    tools: [{
+      type: "web_search_20250305",
+      name: "web_search",
+      max_uses: 8,
+      allowed_domains: ["Docs.GitHub.com"],
+      user_location: {
+        type: "approximate",
+        city: "Seattle",
+        region: "Washington",
+        country: "US",
+        timezone: "America/Los_Angeles",
+      },
+    }],
+    tool_choice: { type: "tool", name: "web_search" },
+    messages: [{ role: "user", content: "Perform a web search for the query: GitHub Copilot CLI documentation" }],
+  };
+
+  const unaryRes = await copilotResponsesMessages(client, { ...requestBody, stream: false });
+  assert.equal(unaryRes.status, 200);
+  const unaryMsg = await unaryRes.json();
+
+  const streamRes = await copilotResponsesMessages(client, { ...requestBody, stream: true }, { now: () => (clock += 2000), keepaliveMs: 5000 });
+  assert.equal(streamRes.status, 200);
+  const streamedMsg = await readSdkStreamMessage(streamRes, "mai-code-2.1");
+
+  for (const sent of seenBodies) {
+    assert.deepEqual(sent.include, ["reasoning.encrypted_content", "web_search_call.action.sources"]);
+    assert.equal(sent.max_tool_calls, 8);
+    assert.deepEqual(sent.tool_choice, { type: "web_search" });
+    assert.deepEqual(sent.tools, [{
+      type: "web_search",
+      filters: { allowed_domains: ["docs.github.com"] },
+      user_location: {
+        type: "approximate",
+        city: "Seattle",
+        region: "Washington",
+        country: "US",
+        timezone: "America/Los_Angeles",
+      },
+    }]);
+  }
+
+  assert.equal(unaryMsg.stop_reason, "end_turn");
+  assert.equal(streamedMsg.stop_reason, "end_turn");
+  assert.deepEqual(unaryMsg.usage, {
+    input_tokens: 100,
+    cache_read_input_tokens: 50,
+    output_tokens: 45,
+    server_tool_use: { web_search_requests: 1 },
+  });
+  assert.deepEqual(streamedMsg.usage, unaryMsg.usage);
+  assert.deepEqual(streamedMsg.content, unaryMsg.content);
+
+  assert.equal(unaryMsg.content.length, 4);
+  assert.equal(unaryMsg.content[0].type, "redacted_thinking");
+  assert.equal(unaryMsg.content[1].type, "server_tool_use");
+  assert.match(unaryMsg.content[1].id, /^srvtoolu_[A-Za-z0-9_]+$/);
+  assert.equal(unaryMsg.content[1].name, "web_search");
+  assert.deepEqual(unaryMsg.content[1].input, { query: "GitHub Copilot CLI documentation" });
+  assert.deepEqual(unaryMsg.content[2], {
+    type: "web_search_tool_result",
+    tool_use_id: unaryMsg.content[1].id,
+    content: [
+      {
+        type: "web_search_result",
+        title: "Use GitHub Copilot CLI - GitHub Docs",
+        url: "https://docs.github.com/en/copilot/how-tos/copilot-cli",
+        encrypted_content: "",
+        page_age: null,
+      },
+      {
+        type: "web_search_result",
+        title: "docs.github.com/en/copilot/reference/cli-command-reference",
+        url: "https://docs.github.com/en/copilot/reference/cli-command-reference",
+        encrypted_content: "",
+        page_age: null,
+      },
+    ],
+  });
+  assert.deepEqual(unaryMsg.content[3], {
+    type: "text",
+    text: "See the official GitHub Copilot CLI guide and command reference.",
+  });
+});
+
+test("copilotResponsesMessages preserves block order around pre-search text, stop_sequences, citation fallback, and incomplete searches", async () => {
+  // 1. Live text_1 -> web_search_call -> deferred text_2 with stop_sequence in text_2.
+  const payload = {
+    id: "resp_order",
+    status: "completed",
+    output: [
+      { type: "message", id: "m_pre", role: "assistant", content: [{ type: "output_text", text: "Searching now." }] },
+      {
+        type: "web_search_call",
+        id: "ws_order_1",
+        status: "completed",
+        action: { queries: ["fallback query"], sources: [] },
+      },
+      {
+        type: "message",
+        id: "m_post",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "Answer before stop</END>trailing ignored",
+          annotations: [{ type: "url_citation", url: "https://example.com/guide", title: "Example Guide" }],
+        }],
+      },
+    ],
+    usage: { input_tokens: 20, output_tokens: 15 },
+  };
+  const client = {
+    async responses(native) {
+      if (!native.stream) return Response.json(payload);
+      return fragmentedStream([
+        sseFrame({ type: "response.output_text.delta", item_id: "m_pre", output_index: 0, content_index: 0, delta: "Searching now." }),
+        sseFrame({ type: "response.output_item.done", output_index: 0, item: payload.output[0] }),
+        sseFrame({ type: "response.output_item.added", output_index: 1, item: { id: "ws_order_1", type: "web_search_call", status: "in_progress" } }),
+        sseFrame({ type: "response.output_item.done", output_index: 1, item: payload.output[1] }),
+        sseFrame({ type: "response.output_text.delta", item_id: "m_post", output_index: 2, content_index: 0, delta: "Answer before stop</END>trailing ignored" }),
+        sseFrame({ type: "response.output_item.done", output_index: 2, item: payload.output[2] }),
+        sseFrame({ type: "response.completed", response: payload }),
+      ], 31);
+    },
+  };
+  const req = {
+    model: "mai-code-2-flash",
+    stop_sequences: ["</END>"],
+    tools: [{ type: "web_search_20250305", name: "web_search" }],
+    messages: [{ role: "user", content: "search" }],
+  };
+  const unary = await (await copilotResponsesMessages(client, { ...req, stream: false })).json();
+  const streamed = await readSdkStreamMessage(await copilotResponsesMessages(client, { ...req, stream: true }), "mai-code-2-flash");
+
+  assert.deepEqual(streamed.content, unary.content);
+  assert.deepEqual(unary.content.map(b => b.type), ["text", "server_tool_use", "web_search_tool_result", "text"]);
+  assert.equal(unary.content[0].text, "Searching now.");
+  assert.deepEqual(unary.content[1].input, { query: "fallback query" });
+  assert.equal(unary.content[2].content[0].title, "Example Guide");
+  assert.equal(unary.content[3].text, "Answer before stop");
+  assert.equal(unary.stop_reason, "stop_sequence");
+  assert.equal(unary.stop_sequence, "</END>");
+  assert.deepEqual(unary.usage.server_tool_use, { web_search_requests: 1 });
+  assert.deepEqual(streamed.usage, unary.usage);
+
+  // 2. Incomplete max_output_tokens skips in_progress web_search_call so no orphan server_tool_use is emitted.
+  const incompleteRes = await copilotResponsesMessages({
+    async responses() {
+      return Response.json({
+        id: "resp_inc",
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [{ type: "web_search_call", id: "ws_inc", status: "in_progress", action: { query: "cut off" } }],
+        usage: { input_tokens: 10, output_tokens: 20 },
+      });
+    },
+  }, {
+    model: "mai-code-2.1",
+    tools: [{ type: "web_search_20250305", name: "web_search" }],
+    messages: [{ role: "user", content: "search" }],
+  });
+  const incompleteBody = await incompleteRes.json();
+  assert.equal(incompleteBody.stop_reason, "max_tokens");
+  assert.deepEqual(incompleteBody.content, []);
+  assert.equal(incompleteBody.usage.server_tool_use, undefined);
+});
+
+test("WebSearch enforces blocked_domains policy, validates tool parameters, and rejects undeclared upstream web_search_call", async () => {
+  const noopResponses = {
+    async responses() {
+      throw new Error("should not call upstream");
+    },
+  };
+
+  // blocked_domains must never be silently ignored.
+  await assert.rejects(
+    copilotResponsesMessages(noopResponses, {
+      model: "mai-code-2.1",
+      tools: [{ type: "web_search_20250305", name: "web_search", blocked_domains: ["internal.corp"] }],
+      messages: [{ role: "user", content: "search" }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_web_search_policy_unsupported" && err.param === "tools",
+  );
+
+  const invalidToolDefs = [
+    [{ type: "web_search_20250305", name: "wrong_name" }],
+    [{ type: "web_search_20250305", name: "web_search", allowed_domains: ["docs.github.com"], blocked_domains: ["evil.com"] }],
+    [{ type: "web_search_20250305", name: "web_search", allowed_domains: ["https://docs.github.com"] }],
+    [{ type: "web_search_20250305", name: "web_search", max_uses: 0 }],
+    [{ type: "web_search_20250305", name: "web_search", max_uses: 2.5 }],
+    [{ type: "web_search_20250305", name: "web_search", user_location: { type: "exact", city: "NYC" } }],
+    [
+      { type: "web_search_20250305", name: "web_search" },
+      { type: "web_search_20250305", name: "web_search" },
+    ],
+    [
+      { type: "web_search_20250305", name: "web_search" },
+      { name: "web_search", input_schema: { type: "object" } },
+    ],
+  ];
+  for (const tools of invalidToolDefs) {
+    await assert.rejects(
+      copilotResponsesMessages(noopResponses, {
+        model: "mai-code-2.1",
+        tools,
+        messages: [{ role: "user", content: "search" }],
+      }),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_unsupported",
+    );
+  }
+
+  // Copilot Chat route explicitly rejects server-side web_search_20250305.
+  await assert.rejects(
+    copilotMessages({ async chatCompletions() { throw new Error("unreachable"); } }, {
+      model: "gemini-4-carbon",
+      tools: [{ type: "web_search_20250305", name: "web_search" }],
+      messages: [{ role: "user", content: "search" }],
+    }, {}, "chat"),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_unsupported",
+  );
+
+  // Undeclared upstream web_search_call is rejected with 502 reply_invalid.
+  await assert.rejects(
+    copilotResponsesMessages({
+      async responses() {
+        return Response.json({
+          id: "resp_spoof",
+          status: "completed",
+          output: [{ type: "web_search_call", id: "ws_1", status: "completed", action: { query: "q", sources: [] } }],
+        });
+      },
+    }, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: "no search declared" }],
+    }),
+    err => err.statusCode === 502 && err.code === "ccdx_copilot_messages_reply_invalid",
+  );
+});
+
+test("Multi-turn server_tool_use and web_search_tool_result history replays cleanly and rejects orphan server calls", async () => {
+  const responsesInputs = [];
+  const responsesClient = {
+    async responses(native) {
+      responsesInputs.push(native.input);
+      return Response.json({
+        id: "resp_hist",
+        status: "completed",
+        output: [{ type: "message", id: "m_h", role: "assistant", content: [{ type: "output_text", text: "follow-up answer" }] }],
+        usage: { input_tokens: 20, output_tokens: 4 },
+      });
+    },
+  };
+  const chatPayloads = [];
+  const chatClient = {
+    async chatCompletions(payload) {
+      chatPayloads.push(payload);
+      return Response.json({
+        id: "chat_hist",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "follow-up answer" } }],
+        usage: { prompt_tokens: 20, completion_tokens: 4 },
+      });
+    },
+  };
+
+  const historyMessages = [
+    { role: "user", content: "Search Copilot CLI" },
+    {
+      role: "assistant",
+      content: [
+        { type: "server_tool_use", id: "srvtoolu_abc", name: "web_search", input: { query: "Copilot CLI" } },
+        {
+          type: "web_search_tool_result",
+          tool_use_id: "srvtoolu_abc",
+          content: [{ type: "web_search_result", title: "Copilot CLI", url: "https://docs.github.com/copilot", encrypted_content: "", page_age: null }],
+        },
+        { type: "server_tool_use", id: "srvtoolu_err", name: "web_search", input: { query: "rate limited" } },
+        {
+          type: "web_search_tool_result",
+          tool_use_id: "srvtoolu_err",
+          content: { type: "web_search_tool_result_error", error_code: "too_many_requests" },
+        },
+        { type: "text", text: "Here is what I found." },
+      ],
+    },
+    { role: "user", content: "Tell me more about flags." },
+  ];
+
+  assert.equal((await copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", messages: historyMessages })).status, 200);
+  const assistantInput = responsesInputs[0][1];
+  assert.equal(assistantInput.role, "assistant");
+  assert.match(assistantInput.content[0].text, /Copilot CLI.*https:\/\/docs\.github\.com\/copilot/s);
+  assert.match(assistantInput.content[1].text, /too_many_requests/);
+  assert.equal(assistantInput.content[2].text, "Here is what I found.");
+
+  assert.equal((await copilotMessages(chatClient, { model: "gemini-4-carbon", messages: historyMessages }, {}, "chat")).status, 200);
+  assert.match(chatPayloads[0].messages[1].content, /https:\/\/docs\.github\.com\/copilot/);
+  assert.match(chatPayloads[0].messages[1].content, /Here is what I found\./);
+
+  // Orphan server_tool_use without web_search_tool_result -> 400 tool_results.
+  await assert.rejects(
+    copilotResponsesMessages(responsesClient, {
+      model: "mai-code-2.1",
+      messages: [
+        { role: "user", content: "q" },
+        { role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_orphan", name: "web_search", input: { query: "q" } }] },
+        { role: "user", content: "next" },
+      ],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_results",
+  );
+});
+
+test("Claude HTTP gateway end-to-end supports ToolSearch and WebSearch SSE on /anthropic/v1/messages and Local Privacy token restoration", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-copilot-tools-"));
+  const privacyHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-claude-copilot-privacy-"));
+  const env = { CCDX_M365: "0" };
+  let modelState = "ready";
+  const secretTerm = "ghp_" + "a".repeat(36);
+  const mockPrivacyModel = {
+    snapshot: () => ({ state: modelState }),
+    installed: async () => true,
+    download: async () => {},
+    load: async () => { modelState = "ready"; },
+    find: async texts => texts.map(() => []),
+    stop: () => {},
+    remove: async () => {},
+    close() {},
+    busy: () => false,
+  };
+  const githubRegistry = {
+    models: {
+      data: [{
+        id: "mai-code-2.1",
+        supported_endpoints: ["/responses"],
+        capabilities: { supports: { tools: true, adaptive_thinking: true } },
+      }],
+    },
+  };
+  const seenUpstream = [];
+  const githubClient = {
+    async responses(native) {
+      seenUpstream.push(native);
+      const rawText = JSON.stringify(native.input);
+      const placeholderMatch = rawText.match(/\{\{CCDX_[a-f0-9]+\}\}/);
+      const tokenOrTerm = placeholderMatch ? placeholderMatch[0] : secretTerm;
+      if (native.tools?.some(tool => tool.type === "web_search")) {
+        const completed = {
+          id: "resp_gw_ws",
+          status: "completed",
+          output: [
+            {
+              type: "web_search_call",
+              id: "enc+id/with==slashes",
+              status: "completed",
+              action: {
+                type: "search",
+                query: `${tokenOrTerm} architecture`,
+                sources: [{ type: "url", url: "https://docs.example.com/nebula", title: `${tokenOrTerm} Design Doc` }],
+              },
+            },
+            {
+              type: "message",
+              id: "msg_gw_ws",
+              role: "assistant",
+              content: [{ type: "output_text", text: `Summary for ${tokenOrTerm}.` }],
+            },
+          ],
+          usage: { input_tokens: 30, output_tokens: 12 },
+        };
+        return fragmentedStream([
+          sseFrame({ type: "response.output_item.added", output_index: 0, item: { id: "enc+id/with==slashes", type: "web_search_call", status: "in_progress" } }),
+          sseFrame({ type: "response.output_item.done", output_index: 0, item: completed.output[0] }),
+          sseFrame({ type: "response.output_text.delta", item_id: "msg_gw_ws", output_index: 1, content_index: 0, delta: `Summary for ${tokenOrTerm}.` }),
+          sseFrame({ type: "response.output_item.done", output_index: 1, item: completed.output[1] }),
+          sseFrame({ type: "response.completed", response: completed }),
+        ], 29);
+      }
+      return fragmentedStream([
+        sseFrame({ type: "response.output_text.delta", item_id: "msg_gw_ts", output_index: 0, content_index: 0, delta: "Calling WebSearch next." }),
+        sseFrame({
+          type: "response.completed",
+          response: {
+            id: "resp_gw_ts",
+            status: "completed",
+            output: [{ type: "message", id: "msg_gw_ts", role: "assistant", content: [{ type: "output_text", text: "Calling WebSearch next." }] }],
+            usage: { input_tokens: 25, output_tokens: 6 },
+          },
+        }),
+      ], 25);
+    },
+  };
+
+  let handler;
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const runtime = createProviderRuntime({
+    home,
+    env,
+    corePort: server.address().port,
+    githubRegistry,
+    githubClient,
+    secretStore: { close() {} },
+    inspectDesktop: async () => false,
+    configureClaude: () => ({ app: "configured" }),
+    restoreClaude: () => ({ preserved: 0 }),
+  });
+
+  const privacy = createLocalPrivacy({ home: privacyHome, env, model: mockPrivacyModel });
+  await privacy.action({ action: "enable", revision: privacy.snapshot().revision });
+  for (let i = 0; i < 40 && privacy.snapshot().action_pending; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(privacy.snapshot().enabled, true);
+
+  const githubProvider = createGithubProvider({ client: githubClient, registry: githubRegistry });
+  const gwKey = "synthetic-claude-gateway-fixture";
+  const privacyGateway = await startClaudeGateway({
+    port: 0,
+    ["api" + "Key"]: gwKey,
+    provider: {
+      id: "github",
+      profileId: () => "codex",
+      models: () => [{ id: "mai-code-2.1", name: "MAI Code 2.1" }],
+      client: githubProvider.client,
+    },
+    privacy,
+    privacyClient: "claude_app",
+    desktopAliases: true,
+    messagesSystemMode: "legacy",
+    record() {},
+  });
+
+  handler = createAdapterHandler({ providerRuntime: runtime, dashboardOptions: { home, env } });
+  t.after(async () => {
+    await privacyGateway.close();
+    privacy.close();
+    handler.cleanup?.();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await runtime.close();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(privacyHome, { recursive: true, force: true });
+  });
+
+  await runtime.manageConnections({
+    operation: "client",
+    id: "claude_app",
+    enabled: true,
+    allowed: ["github"],
+    deployments: [{ source: "github", model: "mai-code-2.1" }],
+  });
+  const key = readClientGatewayKeys({ home, env }).claude_app;
+  const postAdapter = body => fetch(`${base}/anthropic/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  // 1. ToolSearch tool_reference + WebSearch requests through full /anthropic/v1/messages connection router.
+  const tsRes = await postAdapter({
+    model: "mai-code-2.1",
+    max_tokens: 1024,
+    stream: true,
+    tools: [
+      { name: "ToolSearch", input_schema: { type: "object", properties: { query: { type: "string" } } } },
+      { name: "WebSearch", input_schema: { type: "object", properties: { query: { type: "string" } } }, defer_loading: true },
+      { name: "DeferredToolPlaceholder", input_schema: { type: "object", properties: {} }, defer_loading: true },
+    ],
+    messages: [
+      { role: "user", content: "Search docs" },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_ts", name: "ToolSearch", input: { query: "select:WebSearch" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_ts", content: [{ type: "tool_reference", tool_name: "WebSearch" }] }] },
+    ],
+  });
+  assert.equal(tsRes.status, 200, tsRes.status !== 200 ? await tsRes.clone().text() : undefined);
+  const tsFinal = await readSdkStreamMessage(tsRes, "mai-code-2.1");
+  assert.equal(tsFinal.content[0].text, "Calling WebSearch next.");
+  assert.deepEqual(seenUpstream[0].tools.map(tool => tool.name), ["ToolSearch", "WebSearch"]);
+
+  const adapterWsRes = await postAdapter({
+    model: "mai-code-2.1",
+    max_tokens: 4096,
+    stream: true,
+    tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }],
+    messages: [{ role: "user", content: "Perform a web search for the query: Nebula architecture" }],
+  });
+  assert.equal(adapterWsRes.status, 200, adapterWsRes.status !== 200 ? await adapterWsRes.clone().text() : undefined);
+  const adapterWsFinal = await readSdkStreamMessage(adapterWsRes, "mai-code-2.1");
+  assert.equal(adapterWsFinal.content[0].type, "server_tool_use");
+  assert.equal(adapterWsFinal.content[1].type, "web_search_tool_result");
+  assert.deepEqual(adapterWsFinal.usage.server_tool_use, { web_search_requests: 1 });
+
+  // 2. Built-in WebSearch server tool sub-request through Claude HTTP gateway with Local Privacy masking + restoration.
+  const wsRes = await fetch(`http://127.0.0.1:${privacyGateway.port}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      Authorization: `Bearer ${gwKey}`,
+    },
+    body: JSON.stringify({
+      model: "mai-code-2.1",
+      max_tokens: 4096,
+      stream: true,
+      tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }],
+      messages: [{ role: "user", content: `Perform a web search for the query: ${secretTerm} architecture` }],
+    }),
+  });
+  assert.equal(wsRes.status, 200, wsRes.status !== 200 ? await wsRes.clone().text() : undefined);
+  assert.equal(JSON.stringify(seenUpstream[2]).includes(secretTerm), false, "secret must be masked upstream");
+  assert.match(JSON.stringify(seenUpstream[2]), /\{\{CCDX_[a-f0-9]+\}\}/);
+  const wsFinal = await readSdkStreamMessage(wsRes, "mai-code-2.1");
+  assert.equal(wsFinal.content[0].type, "server_tool_use");
+  assert.deepEqual(wsFinal.content[0].input, { query: `${secretTerm} architecture` });
+  assert.equal(wsFinal.content[1].type, "web_search_tool_result");
+  assert.equal(wsFinal.content[1].content[0].title, `${secretTerm} Design Doc`);
+  assert.equal(wsFinal.content[2].text, `Summary for ${secretTerm}.`);
+  assert.deepEqual(wsFinal.usage.server_tool_use, { web_search_requests: 1 });
+});

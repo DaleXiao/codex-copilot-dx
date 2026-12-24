@@ -341,16 +341,19 @@ async function handleTurnFailure(runtime, turn, error) {
       /* Leave the outcome unknown if the ledger cannot be updated. */
     }
   }
+  const retryableEmptyReply = error.completeEmptyReply === true
+    && (state.phase === "upstream_event" || state.phase === "upstream");
   let zeroDeliveryRetryAllowed = false;
   if (
-    state.phase === "upstream_event"
-    && !state.deliveredChatContent
+    !state.deliveredChatContent
     && !state.deliveredStreamOutput
-    && !state.deliveredReasoning
     && !abort.signal.aborted
     && error.code !== "ccdx_antigravity_upstream_finish_error"
     && !(error.statusCode >= 400 && error.statusCode < 500)
-    && isZeroDeliveryStreamTransportFailure(error)
+    && (
+      (state.phase === "upstream_event" && !state.deliveredReasoning && isZeroDeliveryStreamTransportFailure(error))
+      || retryableEmptyReply
+    )
   ) {
     try {
       if (state.continued?.zeroDeliveryTransportFailed?.() === true) {

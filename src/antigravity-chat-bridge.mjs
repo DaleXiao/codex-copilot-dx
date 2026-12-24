@@ -428,12 +428,15 @@ function chatReasoningTokens(usage) {
   return validCount(reasoning) && (!validCount(usage.completion_tokens) || reasoning <= usage.completion_tokens) ? reasoning : undefined;
 }
 
-function emptyChatReply(usage) {
+function emptyChatReply(usage, { complete = false } = {}) {
   const facts = [];
   if (validCount(usage?.completion_tokens)) facts.push("output tokens: " + usage.completion_tokens);
   const reasoning = chatReasoningTokens(usage);
   if (reasoning !== undefined) facts.push("reasoning tokens: " + reasoning);
-  return invalid("Copilot reply contained no text or tool calls" + (facts.length ? " (" + facts.join(", ") + ")" : "") + ".", 502);
+  return Object.assign(
+    invalid("Copilot reply contained no text or tool calls" + (facts.length ? " (" + facts.join(", ") + ")" : "") + ".", 502),
+    complete ? { completeEmptyReply: true } : {},
+  );
 }
 
 function geminiUsage(usage) {
@@ -474,7 +477,7 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
   // A truncated or filtered turn may have unfinished tool arguments. It did
   // not authorize a tool call, even if some of those arguments are parseable.
   if (reason === "tool_calls") for (const call of tools) parts.push(chatFunctionPart(call, originalNames));
-  if (finish === "STOP" && !parts.some(part => !part.thought)) throw emptyChatReply(usage);
+  if (finish === "STOP" && !parts.some(part => !part.thought)) throw emptyChatReply(usage, { complete: true });
   return { candidates: [{ content: { role: "model", parts }, finishReason: finish, index: 0 }],
     ...geminiUsage(usage) };
 }
@@ -568,7 +571,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     throw invalid(`Upstream Chat stream ended before completion. Missing ${missing}.`, 502);
   }
   const finishReason = geminiChatFinish.get(finish);
-  if (finish === "stop" && !visible && !calls.size) throw emptyChatReply(usage);
+  if (finish === "stop" && !visible && !calls.size) throw emptyChatReply(usage, { complete: true });
   if (!finishReason) throw invalid("Unsupported upstream Chat finish reason", 502);
   if (finish === "tool_calls" && !calls.size || finish === "stop" && calls.size)
     throw invalid("Upstream Chat tool calls conflict with the finish reason", 502);

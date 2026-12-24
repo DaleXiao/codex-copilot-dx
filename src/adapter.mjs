@@ -35,6 +35,8 @@ import { PROVIDER_MANAGEMENT_PATH, handleProviderManagement } from "./provider-m
 import { isLoopbackAddress, isLoopbackHostHeader } from "./security.mjs";
 import { createContextCompactionService } from "./context-compaction.mjs";
 import { readClientGatewayKeys } from "./client-gateway-keys.mjs";
+import { createCcuiPanels } from "./ccui/panels.mjs";
+import { CCUI_MCP_PATH, createCcuiMcpHandler } from "./ccui/mcp.mjs";
 
 export {
   abortErrorStatusCode,
@@ -71,6 +73,7 @@ const NON_TRACKED_PATHS = new Set([
   ADAPTER_CACHE_PATH,
   ADAPTER_PREDICTION_FIX_PATH,
   PROVIDER_MANAGEMENT_PATH,
+  CCUI_MCP_PATH,
 ]);
 const ACTIVE_MODEL_ROUTES = ["responses", "responses_compact", "messages", "search", "antigravity"];
 const TERMINAL_ACTIVITY_ROUTES = new Set([...ACTIVE_MODEL_ROUTES, "images", "image_mcp"]);
@@ -525,9 +528,12 @@ export function createAdapterHandler(options = {}) {
       ...options.responsesPayloadOptions,
     }
     : undefined;
+  const ccui = createCcuiPanels();
+  const ccuiMcp = createCcuiMcpHandler(ccui, options.dashboardOptions?.serviceControl?.codexCcuiEnabled);
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
+    ccuiProjection: req => isNativeLocalRequest(req) ? ccui.projection() : null,
     codexVisualizeEnabled: options.dashboardOptions?.serviceControl?.codexVisualizeEnabled
       || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1"),
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
@@ -588,6 +594,10 @@ export function createAdapterHandler(options = {}) {
       res.setHeader("Retry-After", "1");
       sendJsonError(res, httpError("CCDX is switching versions; retry shortly", 503));
       return;
+    }
+    if (pathname === CCUI_MCP_PATH) {
+      if (!isNativeLocalRequest(req)) return sendJsonError(res, httpError("CCUI requires a native loopback client", 403));
+      return ccuiMcp(req, res);
     }
     if (pathname === "/v1/alpha/search") {
       if (req.method !== "POST") { res.setHeader?.("Allow", "POST"); sendJsonError(res, httpError("Search requires POST", 405)); return; }

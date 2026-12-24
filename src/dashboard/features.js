@@ -154,10 +154,12 @@
       }
       el("effect-prediction_enabled").hidden = !pending;
       if (pending) localize(el("effect-prediction_enabled"), "feature_pending");
-      const visualize = data.effective?.codex_visualize_enabled;
-      el("setting-codex_visualize_enabled").checked = visualize?.value === true;
-      el("setting-codex_visualize_enabled").disabled = !visualize;
-      if (notes) localize(el("effect-codex_visualize_enabled"), !visualize ? "feature_unavailable" : visualize.value ? "codex_visualize_on" : "codex_visualize_off");
+      const ccui = data.effective?.codex_ccui_enabled;
+      const ccuiNote = !ccui ? "feature_unavailable" : ccui.state === "conflict" ? "codex_ccui_conflict"
+        : ccui.state === "unavailable" ? "codex_ccui_unavailable" : ccui.value ? "codex_ccui_on" : "codex_ccui_off";
+      el("setting-codex_ccui_enabled").checked = ccui?.value === true;
+      el("setting-codex_ccui_enabled").disabled = !ccui || ccui.state === "conflict" || ccui.state === "unavailable";
+      if (notes) localize(el("effect-codex_ccui_enabled"), ccuiNote);
       renderImageApp();
       const image = data.features?.image, signature = JSON.stringify(image ? { ...image, runtime: undefined, dock: undefined } : null);
       const docking = image?.dock;

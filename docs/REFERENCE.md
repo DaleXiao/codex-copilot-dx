@@ -892,6 +892,24 @@ For custom APIs using the Node HTTPS agent, idle pooled connections are retired 
 
 Conversation-source admission and Messages checkpoint commits wait asynchronously for the existing cross-process locks. Cancellation ends lock waits. Checkpoint writes retain the primary/marker ordering and rollback behavior; the gateway awaits a successful commit before forwarding corresponding usable JSON or SSE output. Cached source checks keep their synchronous fast path. CLI configuration writers retain their existing synchronous behavior.
 
+## CCUI for Codex Desktop
+
+CCUI opens a quantity and price panel as a local MCP App. The existing CCDX
+Responses stream delivers numeric updates to the mounted panel while the
+answer continues. Changes to the slider remain local to the same panel.
+
+Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
+default. Enabling the switch registers the local MCP endpoint in the Codex
+profile. Start a new Codex Desktop conversation to use the tools.
+Turning the switch off prevents new panels. Mounted panels can finish reading
+their updates. The gateway keeps panel state in memory for up to 30 minutes.
+
+Use CCUI for a quantity and price answer that can be used before its data
+arrives. The panel tool supplies the response format and job key. CCDX keeps
+recognized CCUI data out of both streamed chat text and completed response
+items. Ordinary code examples are forwarded as written. Other interactive
+answers can still use Visualize.
+
 ## Native image generation
 
 The native image host uses the current CCDX address for separate Images API requests. CCDX serves `POST /v1/images/generations` and `POST /v1/images/edits`, reuses the existing GitHub Copilot authentication, and maps the native client’s `gpt-image-2` request to the selected available GHC image model. GPT Image 2.5 Flare is the default when advertised. The `X-CCDX-Image-Model` response header identifies the actual model. Image usage counts toward the GitHub account’s image credits; organization model policies still apply. The image model does not replace the selected conversation model.
@@ -988,7 +1006,7 @@ The old external image provider, Qwen-specific generation/editing, `/mcp/image`,
 | `CCDX_IMG_CACHE_MAX_BYTES` | `67108864` | Process-local byte ceiling for cached image transforms; set to `0` to disable the cache |
 | `CCDX_DISABLE_IMG_OPT` | unset | Set to `1` to disable image optimization |
 | `CCDX_AUTO_LAUNCH` | saved preference, off | Explicitly override automatic Codex opening; `1` enables, `0`, `false`, `no`, or `off` disables |
-| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` to enable inline Visualize guidance when the WebUI preference has never been saved. The saved **Codex → Interactive answers** switch takes precedence and applies to subsequent requests without a restart. For a macOS LaunchAgent, set the environment default when running `ccdx service install`. |
+| `CCDX_CODEX_VISUALIZE` | unset | Set to `1` to enable inline Visualize guidance. A previously saved Visualize preference takes precedence. The CCUI switch controls CCUI separately. For a macOS LaunchAgent, set the environment default when running `ccdx service install`. |
 | `CCDX_GITHUB_TOKEN` | unset | Explicit GitHub Copilot OAuth token to validate and import before Device Flow |
 | `CCDX_GITHUB_TOKEN_PATH` | unset | Explicit file containing a GitHub Copilot OAuth token |
 | `CCDX_GITHUB_TOKEN_PATHS` | unset | Multiple token files separated by the platform path delimiter (`:` on macOS, `;` on Windows) |

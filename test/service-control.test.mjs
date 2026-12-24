@@ -10,6 +10,8 @@ import { createAdapterHandler } from "../src/adapter.mjs";
 import { invokeAdapter, invokeAdapterRequest } from "../test-support/adapter.mjs";
 import { controlPrediction } from "../src/prediction-control.mjs";
 import { handlePredictionOperation } from "../src/prediction-operations.mjs";
+import { parseCodexToml } from "../src/config-toml.mjs";
+import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 
 function fixture(t, env = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-control-"));t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -164,6 +166,66 @@ test("the Codex Visualize switch persists and takes effect on the running gatewa
   assert.doesNotMatch(received.at(-1), rule);
   const restarted = createServiceControl({ home, env: { ...env, CCDX_CODEX_VISUALIZE: "1" } });
   assert.equal(restarted.codexVisualizeEnabled(), false, "Saved off wins over the launch default");
+});
+
+test("the WebUI keeps CCUI off by default, registers Codex on enable, and blocks new panels on disable", async t => {
+  const { home, env } = fixture(t);
+  const config = path.join(home, ".codex", "config.toml");
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const original = 'model = "gpt-6.2-sol" # Keep this comment\n\n[mcp_servers.other]\ncommand = "other"\n';
+  fs.writeFileSync(config, original);
+  writeServicePreference("codex_visualize_enabled", true, { home, env });
+  const control = createServiceControl({ home, env, adapterPort: 2077 });
+  const handler = createAdapterHandler({ env, dashboardOptions: { home, serviceControl: control } });
+  t.after(() => handler.cleanup());
+  const host = "127.0.0.1:2077";
+  async function post(url, body, headers = {}) {
+    const req = Readable.from([JSON.stringify(body)]);
+    Object.assign(req, { url, method: "POST", headers: { host, "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });
+    const reply = await invokeAdapterRequest({}, req, handler);
+    assert.equal(reply.status, 200, reply.text);
+    return JSON.parse(reply.text);
+  }
+  const set = value => post("/_ccdx/ui/settings", { action: "preference", key: "codex_ccui_enabled", value },
+    { origin: `http://${host}`, "x-ccdx-dashboard": "1" });
+  const mcp = (method, params) => post(CCUI_MCP_PATH, { jsonrpc: "2.0", id: 1, method, params });
+  const open = () => mcp("tools/call", { name: "open_panel", arguments: { title: "报价", initialQuantity: 4 } });
+
+  assert.equal(control.snapshot().effective.codex_ccui_enabled.value, false);
+  assert.equal(control.codexVisualizeEnabled(), true);
+  assert.deepEqual((await mcp("tools/list")).result.tools, []);
+  assert.equal((await open()).result.isError, true);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+  assert.equal((await set(true)).effective.codex_ccui_enabled.value, true);
+  const enabled = fs.readFileSync(config, "utf8");
+  assert.ok(enabled.startsWith(original));
+  assert.equal(parseCodexToml(enabled).mcp_servers.ccui.url, "http://127.0.0.1:2077/mcp/ccui");
+  assert.equal(createServiceControl({ home, env, adapterPort: 2077 }).codexCcuiEnabled(), true);
+  assert.equal((await mcp("tools/list")).result.tools.length, 2);
+  const { job } = (await open()).result.structuredContent;
+  assert.ok(job);
+  assert.equal((await set(false)).effective.codex_ccui_enabled.value, false);
+  assert.equal(parseCodexToml(fs.readFileSync(config, "utf8")).mcp_servers.ccui.enabled, false);
+  assert.equal(createServiceControl({ home, env, adapterPort: 2077 }).codexCcuiEnabled(), false);
+  assert.deepEqual((await mcp("tools/list")).result.tools, []);
+  assert.equal((await open()).result.isError, true);
+  assert.deepEqual((await mcp("tools/call", { name: "read_updates", arguments: { job, since: 0 } })).result.structuredContent,
+    { patches: [], status: "live" });
+  assert.equal((await set(true)).effective.codex_ccui_enabled.value, true);
+  assert.equal(parseCodexToml(fs.readFileSync(config, "utf8")).mcp_servers.ccui.enabled, true);
+  assert.equal(readUserSettings({ home, env }).codex_visualize_enabled, true);
+});
+
+test("CCUI preserves an unrelated MCP server with the same name", async t => {
+  const { home, env, control } = fixture(t);
+  const config = path.join(home, ".codex", "config.toml");
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const original = '[mcp_servers.ccui]\ncommand = "another-server"\n';
+  fs.writeFileSync(config, original);
+  assert.deepEqual(control.snapshot().effective.codex_ccui_enabled, { value: false, state: "conflict" });
+  await assert.rejects(control.action({ action: "preference", key: "codex_ccui_enabled", value: true }),
+    { code: "ccdx_ccui_config_conflict" });
+  assert.equal(fs.readFileSync(config, "utf8"), original);
 });
 
 test("settings diagnostics expose process-local state and preserve the same-origin boundary", async t => {

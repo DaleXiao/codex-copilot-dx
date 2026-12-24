@@ -231,13 +231,27 @@ export function createResponseSseTransformer(state) {
   };
 
   const forwardEvent = (frame, contentLength, chunk, eventName, event, changed = false) => {
+    let prefix;
+    if (state.ccui) {
+      // Hiding CCUI text must not reopen the pre-output retry window.
+      if (!state.sawOutput && isResponsesOutputEvent(event, event.type || eventName)) state.sawOutput = true;
+      const visible = state.ccui.event(event.type || eventName, event, delta => {
+        reorder = true;
+        delta.sequence_number = state.lastSequence + 1;
+        const output = inspectResponseSseEvent(state, delta.type, delta) || delta;
+        (prefix ??= []).push(Buffer.from(`event: ${delta.type}\ndata: ${JSON.stringify(output)}\n\n`));
+      });
+      if (!visible) return null;
+      changed ||= visible !== event;
+      event = visible;
+    }
     if (reorder && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0
       && event.sequence_number <= state.lastSequence) {
       event.sequence_number = state.lastSequence + 1;
       changed = true;
     }
     const output = inspectResponseSseEvent(state, eventName, event) || (changed ? event : null);
-    if (!output) return frame;
+    if (!output) return prefix ? Buffer.concat([...prefix, frame]) : frame;
     const lines = bareCR ? chunk.split(/\r\n|\r|\n/) : chunk.split(/\r?\n/);
     let wroteData = false;
     const rewritten = lines.filter(line => {
@@ -249,7 +263,8 @@ export function createResponseSseTransformer(state) {
       : output.type === "response.failed" && line.startsWith("event:") ? "event: response.failed" : line);
     if (output.type === "response.failed" && !eventName) rewritten.unshift("event: response.failed");
     const newline = bareCR ? chunk.match(/\r\n|\r|\n/)?.[0] || "\n" : chunk.includes("\r\n") ? "\r\n" : "\n";
-    return Buffer.from(rewritten.join(newline) + frame.subarray(contentLength).toString("ascii"));
+    const rewrittenFrame = Buffer.from(rewritten.join(newline) + frame.subarray(contentLength).toString("ascii"));
+    return prefix ? Buffer.concat([...prefix, rewrittenFrame]) : rewrittenFrame;
   };
 
   const inspectEvent = (frame, delimiterLength) => {
@@ -313,7 +328,8 @@ export function createResponseSseTransformer(state) {
         return forward(Boolean(value));
       });
       held = undefined; retainedBytes = 0;
-      frames.push(forwardEvent(frame, contentLength, chunk, eventName, event, responseChanged));
+      const forwarded = forwardEvent(frame, contentLength, chunk, eventName, event, responseChanged);
+      if (forwarded) frames.push(forwarded);
       return Buffer.concat(frames);
     } catch (error) {
       state.lastSequence = savedSequence;

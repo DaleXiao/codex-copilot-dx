@@ -219,6 +219,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       messageIds: new Map(),
       previousResponseId: reqContext.historyParentId ?? null,
       protectCompactionResult: reqContext.protectCompactionResult,
+      ccui: options.ccuiProjection?.(),
     };
     const transformer = createResponseSseTransformer(streamState);
     let holdPrelude = streamRetryEligible;
@@ -399,6 +400,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       }
       return { successful: false, compacted: false };
     } finally {
+      streamState.ccui?.finish(streamState.completed ? "complete" : "interrupted");
       keepalive.stop();
       await closeReader();
     }
@@ -501,6 +503,13 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         response = { ...response, previous_response_id: clientPreviousId };
       } else if (clientPreviousId === null && typeof response.previous_response_id === "string" && response.previous_response_id) {
         response = { ...response, previous_response_id: null };
+      }
+      if (response.status === "completed" || response.status === "incomplete") {
+        const ccui = options.ccuiProjection?.();
+        if (ccui) {
+          response = ccui.response(response, true);
+          ccui.finish(response.status === "completed" ? "complete" : "interrupted");
+        }
       }
       markToolActivity(response);
       rememberResponseHistory(reqContext, reqContext.privacyRestore?.(response) || response);

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CCUI</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    body { margin: 0; color: CanvasText; background: transparent; }
+    main { padding: .875rem; max-width: 34rem; }
+    h2 { font-size: 1.0625rem; margin: 0 0 .75rem; }
+    input { display: block; width: min(100%, 24rem); margin: .5rem 0; }
+    output, dd { font-variant-numeric: tabular-nums; }
+    p { margin: .5rem 0; }
+    dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem 1rem; }
+    dt { overflow-wrap: anywhere; }
+    dd { margin: 0; }
+  </style>
+</head>
+<body>
+<main>
+  <h2 id="title">CCUI</h2>
+  <label id="label" for="quantity">Quantity</label> <output id="count" for="quantity">1</output>
+  <input id="quantity" type="range" min="1" max="12" value="1" disabled>
+  <p id="quote" aria-live="polite"></p>
+  <dl id="rows"></dl>
+  <small id="status" role="status"></small>
+</main>
+<script>
+  const slider = document.getElementById("quantity");
+  const count = document.getElementById("count");
+  const quote = document.getElementById("quote");
+  const status = document.getElementById("status");
+  const rows = document.getElementById("rows");
+  const pending = new Map(), metrics = new Map();
+  const zh = navigator.language.startsWith("zh");
+  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+  let nextId = 0, revision = 0, price = null, panel = null;
+  let initialized = false, started = false, stopped = false;
+  document.documentElement.lang = zh ? "zh" : "en";
+  document.getElementById("label").textContent = zh ? "数量" : "Quantity";
+  status.textContent = zh ? "正在连接" : "Connecting";
+
+  const send = msg => parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  function request(method, params) {
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(Error("CCUI connection timed out."));
+      }, 8000);
+      pending.set(id, { resolve, reject, timer });
+      send({ id, method, params });
+    });
+  }
+
+  function renderQuote() {
+    count.value = slider.value;
+    const total = price?.value * slider.valueAsNumber;
+    quote.textContent = price === null ? (zh ? "等待单价" : "Waiting for unit price")
+      : price.label + " " + format.format(price.value) + (zh ? "，合计 " : " · Total ") + format.format(total);
+  }
+
+  function apply(patch) {
+    if (patch.key === "unit_price") {
+      price = patch;
+      renderQuote();
+      return;
+    }
+    if (!metrics.has(patch.key)) {
+      const title = document.createElement("dt"), value = document.createElement("dd");
+      rows.append(title, value);
+      metrics.set(patch.key, { title, value });
+    }
+    const row = metrics.get(patch.key);
+    row.title.textContent = patch.label;
+    row.value.textContent = format.format(patch.value);
+  }
+
+  async function follow() {
+    while (!stopped) {
+      const result = await request("tools/call", {
+        name: "read_updates", arguments: { job: panel.job, since: revision },
+      });
+      if (stopped) return;
+      const data = result.structuredContent;
+      if (result.isError || !data || !Array.isArray(data.patches)) throw Error("CCUI updates are unavailable.");
+      for (const patch of data.patches) {
+        if (patch.revision <= revision) continue;
+        apply(patch);
+        revision = patch.revision;
+      }
+      if (data.status !== "live") {
+        if (data.status === "complete" && price === null) {
+          quote.textContent = zh ? "本轮未收到单价" : "No unit price received.";
+        }
+        status.textContent = data.status === "complete" ? "" : (zh ? "更新已结束" : "Updates ended");
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  }
+
+  function failed() {
+    status.textContent = zh ? "无法读取 CCUI 更新" : "CCUI updates are unavailable.";
+  }
+  function start() {
+    if (!initialized || !panel || started) return;
+    started = true;
+    document.getElementById("title").textContent = panel.title;
+    slider.value = String(panel.initialQuantity);
+    slider.disabled = false;
+    status.textContent = "";
+    renderQuote();
+    follow().catch(failed);
+  }
+
+  addEventListener("message", event => {
+    if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+    const msg = event.data;
+    if (pending.has(msg.id) && ("result" in msg || "error" in msg)) {
+      const call = pending.get(msg.id);
+      clearTimeout(call.timer);
+      pending.delete(msg.id);
+      if (msg.error) call.reject(Error(msg.error.message));
+      else call.resolve(msg.result);
+    } else if (msg.method === "ui/notifications/tool-result" && !panel) {
+      if (!msg.params?.structuredContent?.job) { failed();return; }
+      panel = msg.params.structuredContent;
+      start();
+    } else if (msg.method === "ping" && "id" in msg) {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "ui/resource-teardown" && "id" in msg) {
+      stopped = true;
+      send({ id: msg.id, result: {} });
+    }
+  });
+
+  slider.addEventListener("input", renderQuote);
+  new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: {
+    width: document.documentElement.scrollWidth,
+    height: document.querySelector("main").getBoundingClientRect().height,
+  } })).observe(document.querySelector("main"));
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "CCDX CCUI", version: "1.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  }).then(() => {
+    initialized = true;
+    send({ method: "ui/notifications/initialized" });
+    start();
+  }).catch(failed);
+</script>
+</body>
+</html>

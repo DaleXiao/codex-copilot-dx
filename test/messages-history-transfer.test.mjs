@@ -229,3 +229,258 @@ test("stripping a thinking-only assistant turn merges adjacent user turns", asyn
   await plan.commit();
   plan.release();
 });
+
+test("same-source compaction mid-tool-loop succeeds when trailing tool_use IDs are owner-proven, across restarts and user text merge", async t => {
+  const f = await fixture(t), original = body();
+  const initial = await f.prepare("source-two", structuredClone(original));
+  await initial.commit();
+  await initial.noteToolCalls(["toolu_owned_1", "toolu_owned_2"]);
+  initial.release();
+
+  // Verify tool proof file exists and never stores plaintext tool IDs or source names.
+  const toolFile = path.join(path.dirname(f.file), "conversation-transfer-tools.json");
+  assert.equal(fs.existsSync(toolFile), true);
+  const savedTools = fs.readFileSync(toolFile, "utf8");
+  assert.doesNotMatch(savedTools, /toolu_owned_1|toolu_owned_2|source-two/);
+  // Existing conversation-transfers.json schema remains unchanged for rollback safety.
+  for (const record of Object.values(JSON.parse(fs.readFileSync(f.file, "utf8")).records)) {
+    assert.deepEqual(Object.keys(record).sort(), ["count", "owner", "prefix"]);
+  }
+
+  // Restart CCDX, then simulate Claude auto-compaction replacing prefix with a compact summary
+  // while preserving the current active tool turn (redacted_thinking + tool_use + tool_result + merged user text).
+  f.restart();
+  const compacted = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      user("Compact summary of prior turns"),
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-encrypted-reasoning" },
+          { type: "tool_use", id: "toolu_owned_1", name: "read", input: { path: "a" } },
+          { type: "tool_use", id: "toolu_owned_2", name: "read", input: { path: "b" } },
+        ],
+      },
+      user([
+        { type: "tool_result", tool_use_id: "toolu_owned_1", content: "A" },
+        { type: "tool_result", tool_use_id: "toolu_owned_2", content: "B" },
+        { type: "text", text: "Continue with the summary." },
+      ]),
+    ],
+  };
+  const resumed = await f.prepare("source-two", compacted);
+  assert.equal(compacted.messages[1].content[0].type, "redacted_thinking");
+  assert.equal(compacted.messages[1].content[0].data, "own-encrypted-reasoning");
+  await resumed.commit();
+  resumed.release();
+
+  // Subsequent tool continuation on the compacted history matches the new checkpoint prefix directly.
+  const followUp = structuredClone(compacted);
+  followUp.messages.push(
+    { role: "assistant", content: [{ type: "thinking", thinking: "next", signature: "sig-2" }, { type: "tool_use", id: "toolu_next", name: "read", input: {} }] },
+    user([{ type: "tool_result", tool_use_id: "toolu_next", content: "C" }]),
+  );
+  const continued = await f.prepare("source-two", followUp);
+  assert.equal(followUp.messages[1].content[0].data, "own-encrypted-reasoning");
+  assert.equal(followUp.messages[3].content[0].signature, "sig-2");
+  await continued.commit();
+  continued.release();
+
+  // Cross-source switch during the same active tool turn is still rejected.
+  await assert.rejects(
+    async () => f.prepare("source-one", structuredClone(compacted)),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "source_changed_active_tool_turn",
+  );
+});
+
+test("same-source microcompaction strips earlier thinking while preserving a proven multi-step active tool loop, and rejects unproven calls", async t => {
+  const f = await fixture(t), original = body();
+  const first = await f.prepare("source-two", structuredClone(original));
+  await first.commit();
+  await first.noteToolCalls(["step_1", "step_2"]);
+  first.release();
+
+  const microCompacted = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      user("Remember PRIVATE-ALPHA [cleared]"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "OLD-THOUGHT", signature: "OLD-SIG" }, { type: "text", text: "ALPHA" }] },
+      user("Start task"),
+      { role: "assistant", content: [{ type: "thinking", thinking: "STEP-1", signature: "SIG-1" }, { type: "tool_use", id: "step_1", name: "read", input: {} }] },
+      user([{ type: "tool_result", tool_use_id: "step_1", content: "R1" }]),
+      { role: "assistant", content: [{ type: "thinking", thinking: "STEP-2", signature: "SIG-2" }, { type: "tool_use", id: "step_2", name: "read", input: {} }] },
+      user([{ type: "tool_result", tool_use_id: "step_2", content: "R2" }]),
+    ],
+  };
+  const plan = await f.prepare("source-two", microCompacted);
+  assert.deepEqual(microCompacted.messages[1].content, [{ type: "text", text: "ALPHA" }], "earlier foreign thinking must still be stripped");
+  assert.equal(microCompacted.messages[3].content[0].signature, "SIG-1");
+  assert.equal(microCompacted.messages[5].content[0].signature, "SIG-2");
+  await plan.commit();
+  plan.release();
+
+  // Mixing in an unproven tool_use ID after a prefix edit is still rejected.
+  const tampered = structuredClone(microCompacted);
+  tampered.messages[0] = user("Mutated again");
+  tampered.messages[5].content[1].id = "unproven_call";
+  tampered.messages[6].content[0].tool_use_id = "unproven_call";
+  await assert.rejects(
+    async () => f.prepare("source-two", tampered),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_active_tool_turn",
+  );
+});
+
+test("owner switch invalidates prior owner tool proofs across round-trips", async t => {
+  const f = await fixture(t), original = body();
+  const toTwo = await f.prepare("source-two", structuredClone(original));
+  await toTwo.commit();
+  await toTwo.noteToolCalls(["old_epoch_call"]);
+  toTwo.release();
+
+  const backToOne = await f.prepare("source-one", structuredClone(original));
+  await backToOne.commit();
+  backToOne.release();
+
+  const returnToTwo = await f.prepare("source-two", structuredClone(original));
+  await returnToTwo.commit();
+  returnToTwo.release();
+
+  f.restart();
+  const compacted = {
+    model: "model-two",
+    messages: [
+      user("Compact summary"),
+      { role: "assistant", content: [{ type: "tool_use", id: "old_epoch_call", name: "read", input: {} }] },
+      user([{ type: "tool_result", tool_use_id: "old_epoch_call", content: "stale" }]),
+    ],
+  };
+  await assert.rejects(
+    async () => f.prepare("source-two", compacted),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_active_tool_turn",
+  );
+});
+
+test("history transfer accepts Copilot WebSearch blocks with empty encrypted_content and rejects opaque encrypted_content", async t => {
+  const f = await fixture(t);
+  const copilotWebSearch = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      user("Search the web"),
+      {
+        role: "assistant",
+        content: [
+          { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "ccdx" } },
+          {
+            type: "web_search_tool_result",
+            tool_use_id: "srvtoolu_1",
+            content: [{ type: "web_search_result", title: "Example", url: "https://example.com", encrypted_content: "", page_age: null }],
+          },
+          { type: "text", text: "Found it." },
+        ],
+      },
+      user("Follow up"),
+    ],
+  };
+  const plan = await f.prepare("source-two", structuredClone(copilotWebSearch));
+  await plan.commit();
+  plan.release();
+
+  const opaqueWebSearch = structuredClone(copilotWebSearch);
+  opaqueWebSearch.messages[1].content[1].content[0].encrypted_content = "opaque-anthropic-ciphertext";
+  await assert.rejects(
+    async () => f.prepare("source-one", opaqueWebSearch),
+    { code: "ccdx_history_transfer_rebuild_required" },
+  );
+});
+
+test("Claude gateway records streamed tool_use IDs after redacted_thinking and marks deterministic transfer 409 non-retryable", async t => {
+  const key = "b".repeat(64), f = await fixture(t);
+  let turnNumber = 0;
+  const server = await startClaudeGateway({
+    port: 0,
+    apiKey: key,
+    record() {},
+    validateConversation: async value => f.prepare(value.model, value),
+    provider: {
+      id: "m365",
+      models: () => [],
+      client: {
+        messages: async () => {
+          turnNumber += 1;
+          if (turnNumber === 1) {
+            const events = [
+              { type: "message_start", message: { type: "message", id: "msg_1", model: "source-two", content: [] } },
+              { type: "content_block_start", index: 0, content_block: { type: "redacted_thinking", data: "own-thinking" } },
+              { type: "content_block_stop", index: 0 },
+              { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_stream_1", name: "read", input: {} } },
+              { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+              { type: "content_block_stop", index: 1 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+              { type: "message_stop" },
+            ];
+            return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          }
+          return Response.json({
+            type: "message",
+            id: "msg_2",
+            model: "source-two",
+            content: [{ type: "text", text: "Compacted turn succeeded" }],
+            stop_reason: "end_turn",
+          });
+        },
+      },
+    },
+  });
+  t.after(() => server.close());
+
+  const post = payload => fetch(`http://127.0.0.1:${server.port}/v1/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  // Turn 1: transfers to source-two and streams redacted_thinking followed by tool_use.
+  const firstRes = await post({ ...body(), model: "source-two", stream: true });
+  assert.equal(firstRes.status, 200);
+  await firstRes.text();
+
+  // Turn 2: simulates auto-compaction mid-tool-loop after restart; must succeed (200) instead of 409 deadlock.
+  f.restart();
+  const compactedRes = await post({
+    model: "source-two",
+    max_tokens: 32,
+    messages: [
+      user("Auto-compact summary"),
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-thinking" },
+          { type: "tool_use", id: "toolu_stream_1", name: "read", input: {} },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: "toolu_stream_1", content: "ok" }]),
+    ],
+  });
+  assert.equal(compactedRes.status, 200);
+  await compactedRes.text();
+
+  // Deterministic 409 transfer rejection must set x-should-retry: false to prevent retry storms.
+  const rejectedRes = await post({
+    model: "source-one",
+    max_tokens: 32,
+    messages: [
+      user("Auto-compact summary"),
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_stream_1", name: "read", input: {} }] },
+      user([{ type: "tool_result", tool_use_id: "toolu_stream_1", content: "ok" }]),
+    ],
+  });
+  assert.equal(rejectedRes.status, 409);
+  assert.equal(rejectedRes.headers.get("x-should-retry"), "false");
+  await rejectedRes.text();
+});

@@ -337,7 +337,11 @@ async function prepareClaudeJsonResponse(upstream, { config, context, abort, cou
   }
   if (!countTokens && upstream.ok && value?.type === "message" && Array.isArray(value.content)) {
     markToolActivity(value, "messages");
-    if (value.content.some(hasMessageState)) await turn.conversation?.commit?.({ tool: value.content.some(block => block?.type === "tool_use") });
+    const toolIds = value.content
+      .filter(block => block?.type === "tool_use" && typeof block.id === "string" && block.id.length > 0)
+      .map(block => block.id);
+    if (value.content.some(hasMessageState)) await turn.conversation?.commit?.({ tool: toolIds.length > 0 });
+    if (toolIds.length > 0) await turn.conversation?.noteToolCalls?.(toolIds);
     abort.signal.throwIfAborted();
     turn.model = value.model || turn.model;
     turn.responseId = value.id;
@@ -358,7 +362,7 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
   }
   abort.setTimeout(config.streamIdleTimeoutMs, "stream_idle_timeout");
   res.writeHead(upstream.status, { ...headers, "Cache-Control": "no-cache" });
-  let commitState = null, conversationCommitted = false, firstOutputRecorded = false, writingFrames = false;
+  let commitState = null, pendingToolIds = [], conversationCommitted = false, firstOutputRecorded = false, writingFrames = false;
   const keepalive = createSseKeepalive({
     res,
     signal: abort.signal,
@@ -381,6 +385,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
       abort.signal.throwIfAborted();
     }
     commitState = null;
+    if (pendingToolIds.length > 0 && turn.conversation?.noteToolCalls) {
+      const ids = pendingToolIds;
+      pendingToolIds = [];
+      await turn.conversation.noteToolCalls(ids);
+      abort.signal.throwIfAborted();
+    }
   };
   const observe = event => {
     if (turn.sawStop || turn.failedEvent) return;
@@ -392,7 +402,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
       context.onHttpError?.({ ...evidence, code: evidence.code || evidence.error_type || "upstream_error", model_error: true, origin: "upstream_event", headers: upstream.headers });
       return;
     }
-    if (event.type === "content_block_start") markToolActivity(event, "messages");
+    if (event.type === "content_block_start") {
+      markToolActivity(event, "messages");
+      if (event.content_block?.type === "tool_use" && typeof event.content_block.id === "string" && event.content_block.id.length > 0) {
+        pendingToolIds.push(event.content_block.id);
+      }
+    }
     if (event.type === "content_block_start" && hasMessageState(event.content_block)
       || event.type === "content_block_delta" && (isMessagesOutputDelta(event.delta) || event.delta?.type === "signature_delta" && event.delta.signature)) {
       if (!conversationCommitted) commitState = { tool: commitState?.tool === true || event.content_block?.type === "tool_use" };
@@ -429,12 +444,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
         frames = observer.write(value);
       } catch (error) {
         if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
-          if (commitState) await commitOutput();
+          if (commitState || pendingToolIds.length > 0) await commitOutput();
           await writeFrames(error.partialFrames).catch(() => {});
         }
         throw error;
       }
-      if (commitState) await commitOutput();
+      if (commitState || pendingToolIds.length > 0) await commitOutput();
       if (!await writeFrames(frames)) { downstreamClosed = true; break; }
       if (turn.sawStop || turn.failedEvent) break;
     }
@@ -444,12 +459,12 @@ async function pumpClaudeStreamResponse(res, upstream, headers, { config, contex
         tail = observer.finish();
       } catch (error) {
         if (Array.isArray(error?.partialFrames) && error.partialFrames.length) {
-          if (commitState) await commitOutput();
+          if (commitState || pendingToolIds.length > 0) await commitOutput();
           await writeFrames(error.partialFrames).catch(() => {});
         }
         throw error;
       }
-      if (commitState) await commitOutput();
+      if (commitState || pendingToolIds.length > 0) await commitOutput();
       if (!await writeFrames(tail)) downstreamClosed = true;
     }
     if (downstreamClosed) {
@@ -503,7 +518,10 @@ function handleClaudeGatewayError(res, error, { apiKey, requestId, abort, contex
   if (turn.deliveryCancelled) return;
   if (!res.headersSent) {
     if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) res.setHeader("Retry-After", String(Math.ceil(error.retryAfterMs / 1000)));
-    if (typeof error.code === "string" && error.code.startsWith("ccdx_compaction_")) res.setHeader("x-should-retry", "false");
+    if (typeof error.code === "string" && (error.code.startsWith("ccdx_compaction_")
+      || (error.code.startsWith("ccdx_history_transfer_") && error.code !== "ccdx_history_transfer_busy"))) {
+      res.setHeader("x-should-retry", "false");
+    }
     if (error.origin === "privacy" && Number.isInteger(error.retryAfter) && error.retryAfter > 0) res.setHeader("Retry-After", String(error.retryAfter));
     const value = apiError(errorCode, message, { type: error.errorType || "api_error", param: safeParam });
     if (turn.rejectionReason) value.error.reason = turn.rejectionReason;

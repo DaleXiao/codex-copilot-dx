@@ -15,6 +15,7 @@ import {
   gemini4SmallOutputEffort,
   validateAntigravityChatHistory,
 } from "./antigravity-chat-bridge.mjs";
+import { normalizeGeminiThinkingLevel } from "./gemini-compat.mjs";
 import { normalizeCarbonToolSchemas } from "./carbon-tool-schema.mjs";
 import {
   antigravityForkSourceId,
@@ -225,8 +226,10 @@ export async function executeCopilotGeneration(runtime, turn, {
     : Promise.resolve(null);
   let selectedId = turn.body.model;
   if (!direct && turn.body.model.startsWith(ANTIGRAVITY_MODEL_PREFIX)) {
-    const effort = turn.body.request?.generationConfig?.thinkingConfig?.thinkingLevel;
-    if (effort === undefined) {
+    const rawEffort = turn.body.request?.generationConfig?.thinkingConfig?.thinkingLevel;
+    const unspecifiedEffort = rawEffort === undefined
+      || (typeof rawEffort === "string" && rawEffort.trim().toLowerCase() === "thinking_level_unspecified");
+    if (unspecifiedEffort) {
       const previous = !gateway && hasConversation && turn.body.requestType === "agent" ? await previousCopilotModel() : null;
       if (isAntigravityGroupVariant(turn.body.model, previous)) {
         if (!copilotModels.some(row => row.id === previous) || (selection !== null && !selection.includes(previous))) {
@@ -239,8 +242,8 @@ export async function executeCopilotGeneration(runtime, turn, {
     } else {
       const group = copilotPickerGroups(copilotModels, copilotCatalog).find(group => group.id === turn.body.model);
       if (group) {
-        const level = typeof effort === "string" ? effort.toLowerCase() : null;
-        selectedId = group.rows.find(row => row.effort === level)?.id;
+        const level = normalizeGeminiThinkingLevel(rawEffort);
+        selectedId = level ? group.rows.find(row => row.effort === level)?.id : undefined;
         if (!selectedId) throw httpError("Unsupported Antigravity reasoning level", 400);
       }
     }

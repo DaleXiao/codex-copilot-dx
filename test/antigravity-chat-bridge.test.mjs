@@ -683,3 +683,54 @@ test("completeEmptyReply is tagged only on confirmed complete empty replies and 
     }, err => err.statusCode === 502 && err.completeEmptyReply === undefined);
   }
 });
+
+test("Gemini thinkingLevel EXTRA_HIGH, MAX, and THINKING_LEVEL_UNSPECIFIED normalize cleanly in antigravityToChat", () => {
+  const base = { contents: [{ role: "user", parts: [{ text: "hello" }] }] };
+  assert.equal(
+    antigravityToChat({ ...base, generationConfig: { thinkingConfig: { thinkingLevel: "EXTRA_HIGH" } } }, { model: "gemini-4-carbon" }).chat.reasoning_effort,
+    "xhigh",
+  );
+  assert.equal(
+    antigravityToChat({ ...base, generationConfig: { thinkingConfig: { thinkingLevel: "MAX" } } }, { model: "gemini-4-carbon" }).chat.reasoning_effort,
+    "max",
+  );
+  assert.equal(
+    antigravityToChat({ ...base, generationConfig: { thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED" } } }, { model: "gemini-4-carbon" }).chat.reasoning_effort,
+    undefined,
+  );
+  // THINKING_LEVEL_UNSPECIFIED does not count as explicitThinking for small output budget capping.
+  assert.equal(
+    antigravityToChat({
+      ...base,
+      generationConfig: { maxOutputTokens: 256, thinkingConfig: { thinkingLevel: "THINKING_LEVEL_UNSPECIFIED" } },
+    }, { model: "gemini-4-carbon", background: true }).chat.reasoning_effort,
+    "low",
+  );
+  for (const bad of ["", "   ", 123, "TURBO"]) {
+    assert.throws(
+      () => antigravityToChat({ ...base, generationConfig: { thinkingConfig: { thinkingLevel: bad } } }, { model: "gemini-4-carbon" }),
+      { statusCode: 400, message: /Unsupported Gemini reasoning level/ },
+    );
+  }
+});
+
+test("Gemini role:model accepts dedicated functionResponse contents and rejects mixed functionResponse turns", () => {
+  const callTurn = { role: "model", parts: [{ functionCall: { id: "call-m-1", name: "view_file", args: { AbsolutePath: "/tmp/a" } } }] };
+  const dedicatedResult = { role: "model", parts: [{ functionResponse: { id: "call-m-1", name: "view_file", response: { output: "ok" } } }] };
+  const user = { role: "user", parts: [{ text: "read a" }] };
+
+  const ok = antigravityToChat({ contents: [user, callTurn, dedicatedResult] }, { model: "gemini-4-carbon" }).chat;
+  assert.equal(ok.messages[2].role, "tool");
+  assert.equal(ok.messages[2].tool_call_id, "call-m-1");
+
+  for (const mixedParts of [
+    [{ functionCall: { id: "call-m-2", name: "view_file", args: {} } }, { functionResponse: { id: "call-m-1", name: "view_file", response: { output: "ok" } } }],
+    [{ text: "note" }, { functionResponse: { id: "call-m-1", name: "view_file", response: { output: "ok" } } }],
+    [{ functionResponse: null }],
+  ]) {
+    assert.throws(
+      () => antigravityToChat({ contents: [user, callTurn, { role: "model", parts: mixedParts }] }, { model: "gemini-4-carbon" }),
+      { statusCode: 400, message: /Invalid Gemini message/ },
+    );
+  }
+});

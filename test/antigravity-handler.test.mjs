@@ -4821,3 +4821,49 @@ test("thinking-only empty Chat replies unwind for bounded retries and recover if
     assert.equal(truncCalls, 1, label);
   }
 });
+
+test("grouped Antigravity requests normalize EXTRA_HIGH to xhigh and treat THINKING_LEVEL_UNSPECIFIED as default", async () => {
+  const hydrogen = {
+    ...catalog.data[0],
+    id: "gemini-4-hydrogen",
+    capabilities: { ...catalog.data[0].capabilities, supports: { vision: true, reasoning_effort: ["low", "medium", "high", "xhigh"] } },
+  };
+  const parent = "ccdx-copilot-gemini-4-hydrogen";
+  const native = {
+    models: { native: { model: "NATIVE" }, "native-low": { model: "NATIVE_LOW" }, "native-high": { model: "NATIVE_HIGH" } },
+    groupedModels: {
+      native: {
+        displayName: "Native",
+        defaultThinkingSuffix: "low",
+        supportedThinkingLevels: [
+          { thinkingSuffix: "low", thinkingDisplayName: "Low" },
+          { thinkingSuffix: "high", thinkingDisplayName: "High" },
+        ],
+      },
+    },
+    defaultAgentModelId: "native",
+    agentModelSorts: [{ groups: [{ modelIds: ["native"] }] }],
+  };
+  const f = fixture({
+    models: () => ({ data: [...catalog.data, hydrogen] }),
+    defaultModel: () => `${parent}-medium`,
+    fetchGoogle: async () => Response.json(native),
+  });
+  assert.equal((await invoke(f.handler, {}, { url: "/antigravity/v1internal:fetchAvailableModels" }).done).status, 200);
+
+  const extraHigh = body(parent);
+  extraHigh.request.generationConfig.thinkingConfig.thinkingLevel = "EXTRA_HIGH";
+  assert.equal((await invoke(f.handler, extraHigh).done).status, 200);
+  assert.equal(f.copilot[0].value.model, "gemini-4-hydrogen");
+  assert.equal(f.copilot[0].value.reasoning_effort, "xhigh");
+
+  const unspecified = body(parent);
+  unspecified.request.generationConfig.thinkingConfig.thinkingLevel = "THINKING_LEVEL_UNSPECIFIED";
+  assert.equal((await invoke(f.handler, unspecified).done).status, 200);
+  assert.equal(f.copilot[1].value.model, "gemini-4-hydrogen");
+  assert.equal(f.copilot[1].value.reasoning_effort, "medium");
+
+  const emptyLevel = body(parent);
+  emptyLevel.request.generationConfig.thinkingConfig.thinkingLevel = "";
+  assert.equal((await invoke(f.handler, emptyLevel).done).status, 400);
+});

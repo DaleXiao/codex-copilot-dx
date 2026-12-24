@@ -139,7 +139,10 @@ const CLAUDE_CODE_TURN_ORIGINS = new Set([
 const CLAUDE_CODE_VERSION_RE = /^\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?$/;
 const CLAUDE_CODE_CCH_RE = /^[0-9a-f]{5}$/;
 const CLAUDE_CODE_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-const CLAUDE_CODE_COUNTER_RE = /^\d{1,6}$/;
+const CLAUDE_CODE_COUNTER_RE = /^[0-9]{1,8}$/;
+const CLAUDE_CODE_PREV_REQ_RE = /^req_(?:(?:vrtx|bdrk)_)?01[0-9A-Za-z]{20,24}$/;
+const CLAUDE_CODE_PREV_MSG_RE = /^msg_(?:(?:vrtx|bdrk)_)?01[0-9A-Za-z]{20,24}$/;
+const CLAUDE_CODE_PROJECT_RE = /^claude_proj_01[0-9A-Za-z]{20,24}$/;
 
 function endsWithTokenInsensitive(text, end) {
   if (end < 5) return false;
@@ -236,7 +239,7 @@ function isCursorTokenAt(text, start) {
 }
 
 export function isStrictClaudeCodeBillingHeader(text) {
-  if (typeof text !== "string" || text.length < CLAUDE_CODE_BILLING_PREFIX.length || text.length > 512) return false;
+  if (typeof text !== "string" || text.length < CLAUDE_CODE_BILLING_PREFIX.length || text.length > 640) return false;
   if (text.includes("\n") || text.includes("\r")) return false;
   const trimmed = text.trim();
   if (!trimmed.toLowerCase().startsWith(CLAUDE_CODE_BILLING_PREFIX)) return false;
@@ -264,8 +267,14 @@ export function isStrictClaudeCodeBillingHeader(text) {
       case "cc_prompt_id": valid = CLAUDE_CODE_UUID_RE.test(value); break;
       case "cc_turn_origin": valid = CLAUDE_CODE_TURN_ORIGINS.has(value); break;
       case "cc_prompt_index":
-      case "cc_turn_index": valid = CLAUDE_CODE_COUNTER_RE.test(value); break;
+      case "cc_turn_index":
+      case "cc_prev_prompt_index":
+      case "cc_prev_turn_index":
+      case "cc_expect_cached": valid = CLAUDE_CODE_COUNTER_RE.test(value); break;
       case "cc_gateway": valid = value === "1" || value === "env"; break;
+      case "cc_prev_req": valid = CLAUDE_CODE_PREV_REQ_RE.test(value); break;
+      case "cc_prev_msg": valid = CLAUDE_CODE_PREV_MSG_RE.test(value); break;
+      case "cc_project": valid = CLAUDE_CODE_PROJECT_RE.test(value); break;
       default: return false;
     }
     if (!valid) return false;

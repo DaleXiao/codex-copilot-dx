@@ -8,6 +8,7 @@ import { chatOutputParts } from "./chat-output-parts.mjs";
 import { MAX_OPAQUE_LENGTH } from "./antigravity-opaque-reasoning.mjs";
 import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
 import { isGemini4OrLaterModelId } from "./models.mjs";
+import { normalizeGeminiThinkingLevel } from "./gemini-compat.mjs";
 
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const names = /^[A-Za-z0-9_-]{1,64}$/;
@@ -221,10 +222,19 @@ function walkAntigravityChatHistory(contents, { verifyTools, allowsUnansweredToo
   let recoveredPending;
   for (let i = 0; i < contents.length; i++) {
     const item = contents[i];
-    const functionResponseOnly = item?.role === "function" && Array.isArray(item.parts)
-      && item.parts.length > 0 && item.parts.every(part => object(part) && object(part.functionResponse));
-    const role = item?.role === "model" ? "assistant" : item?.role === "user" || functionResponseOnly ? "user" : null;
-    if (!role || !Array.isArray(item.parts)) throw invalid("Invalid Gemini message");
+    const hasParts = Array.isArray(item?.parts);
+    const hasFunctionResponse = hasParts && item.parts.some(part => object(part) && Object.hasOwn(part, "functionResponse"));
+    const functionResponseOnly = hasParts && item.parts.length > 0
+      && item.parts.every(part => object(part) && object(part.functionResponse));
+    if (item?.role === "model" && hasFunctionResponse && !functionResponseOnly) {
+      throw invalid("Invalid Gemini message");
+    }
+    const role = item?.role === "model"
+      ? (functionResponseOnly ? "user" : "assistant")
+      : item?.role === "user" || (item?.role === "function" && functionResponseOnly)
+        ? "user"
+        : null;
+    if (!role || !hasParts) throw invalid("Invalid Gemini message");
     const toolHistory = role === "assistant" && verifyTools && item.parts.some(part => part?.functionCall);
     const trustedToolTurn = toolHistory ? verifyTools(item.parts) : null;
     if (toolHistory && !trustedToolTurn)
@@ -383,9 +393,18 @@ export function antigravityToChat(request, { model, effort, stream = true, reaso
     throw invalid("Unsupported Gemini reasoning configuration");
   // A CCDX model alias advertises the Copilot effort selected in the App.
   // Its explicit effort takes precedence over Google's internal token budget.
-  const explicitThinking = typeof generation.thinkingConfig?.thinkingLevel === "string" && generation.thinkingConfig.thinkingLevel.length > 0;
+  const rawThinkingLevel = generation.thinkingConfig?.thinkingLevel;
+  if (rawThinkingLevel !== undefined && typeof rawThinkingLevel !== "string") {
+    throw invalid("Unsupported Gemini reasoning level");
+  }
+  const normalizedThinkingLevel = normalizeGeminiThinkingLevel(rawThinkingLevel);
+  if (typeof rawThinkingLevel === "string" && normalizedThinkingLevel === undefined
+    && rawThinkingLevel.trim().toLowerCase() !== "thinking_level_unspecified") {
+    throw invalid("Unsupported Gemini reasoning level");
+  }
+  const explicitThinking = normalizedThinkingLevel !== undefined;
   const level = gemini4SmallOutputEffort(model, maxTokens, {
-    effort: effort || generation.thinkingConfig?.thinkingLevel?.toLowerCase(),
+    effort: effort || normalizedThinkingLevel,
     explicitThinking, background, reasoningEfforts,
   });
   if (level && !reasoningEfforts.includes(level)) throw invalid("Unsupported Gemini reasoning level");

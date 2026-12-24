@@ -19,8 +19,17 @@ const SCHEMA_VALUES = new Set([
 ]);
 const DYNAMIC_REF_KEYS = new Set(["$dynamicRef", "$recursiveRef"]);
 const EFFORT_RANK = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const PROTO_SCHEMA_TYPES = new Set(["OBJECT", "ARRAY", "STRING", "NUMBER", "INTEGER", "BOOLEAN", "NULL"]);
 const BUDGET_REFUSAL_RE = /thinking[\s_]?budget\s+is\s+not\s+supported/i;
 const TYPE_LIST_REFUSAL_RE = /proto field is not repeating,\s*cannot start list/i;
+
+export function normalizeGeminiThinkingLevel(value) {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || normalized === "thinking_level_unspecified") return undefined;
+  if (normalized === "extra_high") return "xhigh";
+  return normalized;
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -395,9 +404,92 @@ export function isGeminiTypeListError(status, text) {
   return TYPE_LIST_REFUSAL_RE.test(text);
 }
 
+function schemaHasNonStringEnum(schema, depth = 0) {
+  if (!isPlainObject(schema) || depth > 128) return false;
+  if (Array.isArray(schema.enum) && schema.enum.some(value => typeof value !== "string")) {
+    return true;
+  }
+  for (const [key, value] of Object.entries(schema)) {
+    if (SCHEMA_MAPS.has(key) && isPlainObject(value)) {
+      if (Object.values(value).some(child => schemaHasNonStringEnum(child, depth + 1))) return true;
+    } else if ((SCHEMA_LISTS.has(key) || key === "items") && Array.isArray(value)) {
+      if (value.some(child => schemaHasNonStringEnum(child, depth + 1))) return true;
+    } else if (SCHEMA_VALUES.has(key) || key === "items") {
+      if (schemaHasNonStringEnum(value, depth + 1)) return true;
+    } else if (key === "dependencies" && isPlainObject(value)) {
+      if (Object.values(value).some(child => !Array.isArray(child) && schemaHasNonStringEnum(child, depth + 1))) return true;
+    }
+  }
+  return false;
+}
+
+function normalizeProtoTypeForJsonSchema(value) {
+  if (typeof value === "string") return PROTO_SCHEMA_TYPES.has(value) ? value.toLowerCase() : value;
+  if (Array.isArray(value)) return value.map(item => typeof item === "string" && PROTO_SCHEMA_TYPES.has(item) ? item.toLowerCase() : item);
+  return value;
+}
+
+function protoSchemaToJsonSchema(schema, depth = 0) {
+  if (!isPlainObject(schema) || depth > 128) return schema;
+  let next = mapChangedObject(schema, (value, key) => {
+    if (key === "type") return normalizeProtoTypeForJsonSchema(value);
+    if (SCHEMA_MAPS.has(key) && isPlainObject(value)) {
+      return mapChangedObject(value, child => protoSchemaToJsonSchema(child, depth + 1));
+    }
+    if ((SCHEMA_LISTS.has(key) || key === "items") && Array.isArray(value)) {
+      return mapChangedArray(value, child => protoSchemaToJsonSchema(child, depth + 1));
+    }
+    if (SCHEMA_VALUES.has(key) || key === "items") {
+      return protoSchemaToJsonSchema(value, depth + 1);
+    }
+    if (key === "dependencies" && isPlainObject(value)) {
+      return mapChangedObject(value, item => Array.isArray(item) ? item : protoSchemaToJsonSchema(item, depth + 1));
+    }
+    return value;
+  });
+  if (next.nullable === true) {
+    const { nullable: _nullable, ...rest } = next;
+    if (typeof rest.type === "string") {
+      next = { ...rest, type: rest.type === "null" ? "null" : [rest.type, "null"] };
+    } else if (Array.isArray(rest.type)) {
+      next = { ...rest, type: rest.type.includes("null") ? rest.type : [...rest.type, "null"] };
+    } else if (Array.isArray(rest.anyOf)) {
+      const hasNull = rest.anyOf.some(item => isPlainObject(item) && (item.type === "null" || Array.isArray(item.type) && item.type.includes("null")));
+      next = hasNull ? rest : { ...rest, anyOf: [...rest.anyOf, { type: "null" }] };
+    } else if (Array.isArray(rest.oneOf)) {
+      const hasNull = rest.oneOf.some(item => isPlainObject(item) && (item.type === "null" || Array.isArray(item.type) && item.type.includes("null")));
+      next = hasNull ? rest : { ...rest, oneOf: [...rest.oneOf, { type: "null" }] };
+    } else {
+      next = rest;
+    }
+    if (Array.isArray(next.enum) && !next.enum.includes(null)) {
+      next = { ...next, enum: [...next.enum, null] };
+    }
+  } else if (next.nullable === false) {
+    const { nullable: _nullable, ...rest } = next;
+    next = rest;
+  }
+  return next;
+}
+
+export function hasGeminiNonStringEnumTool(body) {
+  if (!Array.isArray(body?.tools)) return false;
+  return body.tools.some(tool => {
+    const decls = Array.isArray(tool?.functionDeclarations) ? tool.functionDeclarations
+      : Array.isArray(tool?.function_declarations) ? tool.function_declarations : null;
+    if (!decls) return false;
+    return decls.some(decl => isPlainObject(decl?.parameters)
+      && !Object.hasOwn(decl, "parametersJsonSchema")
+      && !Object.hasOwn(decl, "parameters_json_schema")
+      && schemaHasNonStringEnum(decl.parameters));
+  });
+}
+
 // Google's Proto Schema accepts a single string `type` per node (with `nullable: true`
-// for nullability and `anyOf` for multi-type unions). Tool roots stay single-object so
-// unrepresentable multi-type roots are preserved rather than silently downgraded.
+// for nullability and `anyOf` for multi-type unions) and string-only `enum` values.
+// Tool roots stay single-object so unrepresentable multi-type roots are preserved
+// rather than silently downgraded; Gemini declarations with non-string `enum` values
+// are promoted to `parametersJsonSchema` so numeric/boolean enums stay intact.
 export function flattenGeminiToolTypeLists(body) {
   if (!Array.isArray(body?.tools)) return body;
   const rootOpts = { preserveRootMultiType: true };
@@ -416,10 +508,19 @@ export function flattenGeminiToolTypeLists(body) {
       const input_schema = flattenGeminiTypeListSchema(tool.input_schema, rootOpts);
       if (input_schema !== tool.input_schema) next = { ...next, input_schema };
     }
-    for (const key of ["functionDeclarations", "function_declarations"]) {
+    for (const [key, jsonSchemaKey] of [
+      ["functionDeclarations", "parametersJsonSchema"],
+      ["function_declarations", "parameters_json_schema"],
+    ]) {
       if (Array.isArray(tool[key])) {
         const decls = mapChangedArray(tool[key], decl => {
           if (!isPlainObject(decl?.parameters)) return decl;
+          if (!Object.hasOwn(decl, "parametersJsonSchema")
+            && !Object.hasOwn(decl, "parameters_json_schema")
+            && schemaHasNonStringEnum(decl.parameters)) {
+            const { parameters, ...rest } = decl;
+            return { ...rest, [jsonSchemaKey]: protoSchemaToJsonSchema(parameters) };
+          }
           const parameters = flattenGeminiTypeListSchema(decl.parameters, rootOpts);
           return parameters === decl.parameters ? decl : { ...decl, parameters };
         });

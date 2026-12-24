@@ -7,6 +7,8 @@ import {
   adaptGeminiThinkingBudget,
   flattenGeminiToolTypeLists,
   flattenGeminiTypeListSchema,
+  hasGeminiNonStringEnumTool,
+  normalizeGeminiThinkingLevel,
   prepareChatToolSchemaEnvelope,
   unwrapEnvelopedToolArguments,
 } from "../src/gemini-compat.mjs";
@@ -692,4 +694,255 @@ test("Carbon tool bridge composes with enveloped additionalProperties:false root
   assert.equal(output[1].namespace, "workiq");
   assert.equal(output[1].name, "retrieve");
   assert.equal(output[1].arguments, plainNestedArgs);
+});
+
+test("normalizeGeminiThinkingLevel maps EXTRA_HIGH to xhigh, MAX to max, and treats THINKING_LEVEL_UNSPECIFIED as unset", () => {
+  assert.equal(normalizeGeminiThinkingLevel("EXTRA_HIGH"), "xhigh");
+  assert.equal(normalizeGeminiThinkingLevel("extra_high"), "xhigh");
+  assert.equal(normalizeGeminiThinkingLevel("XHIGH"), "xhigh");
+  assert.equal(normalizeGeminiThinkingLevel("MAX"), "max");
+  assert.equal(normalizeGeminiThinkingLevel("HIGH"), "high");
+  assert.equal(normalizeGeminiThinkingLevel("MINIMAL"), "minimal");
+  assert.equal(normalizeGeminiThinkingLevel("THINKING_LEVEL_UNSPECIFIED"), undefined);
+  assert.equal(normalizeGeminiThinkingLevel("thinking_level_unspecified"), undefined);
+  assert.equal(normalizeGeminiThinkingLevel(""), undefined);
+  assert.equal(normalizeGeminiThinkingLevel("   "), undefined);
+  assert.equal(normalizeGeminiThinkingLevel(undefined), undefined);
+  assert.equal(normalizeGeminiThinkingLevel(42), undefined);
+});
+
+test("flattenGeminiToolTypeLists promotes Gemini function declarations with non-string enums to parametersJsonSchema while keeping string enums in parameters", () => {
+  const stringOnly = {
+    tools: [{
+      functionDeclarations: [{
+        name: "weather",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            unit: { type: "STRING", enum: ["c", "f"] },
+            note: { type: "STRING", default: { enum: [1, 2] } },
+          },
+        },
+      }],
+    }],
+  };
+  assert.equal(hasGeminiNonStringEnumTool(stringOnly), false);
+  assert.equal(flattenGeminiToolTypeLists(stringOnly), stringOnly);
+
+  for (const property of [
+    { type: "INTEGER", enum: [1, 2, 3] },
+    { type: "BOOLEAN", enum: [true, false] },
+    { type: "ARRAY", items: { type: "NUMBER", enum: [0.5, 1.5] } },
+    { anyOf: [{ type: "INTEGER", enum: [0] }, { type: "STRING" }] },
+    { type: "INTEGER", enum: [1, 2], nullable: true },
+  ]) {
+    const req = {
+      tools: [{
+        functionDeclarations: [{
+          name: "configure",
+          description: "Configure level",
+          parameters: {
+            type: "OBJECT",
+            properties: { level: property },
+            required: ["level"],
+          },
+        }],
+      }],
+    };
+    assert.equal(hasGeminiNonStringEnumTool(req), true);
+    const out = flattenGeminiToolTypeLists(req);
+    const decl = out.tools[0].functionDeclarations[0];
+    assert.equal(decl.parameters, undefined);
+    assert.equal(decl.parametersJsonSchema.type, "object");
+    assert.deepEqual(decl.parametersJsonSchema.required, ["level"]);
+    if (property.nullable) {
+      assert.deepEqual(decl.parametersJsonSchema.properties.level, {
+        type: ["integer", "null"],
+        enum: [1, 2, null],
+      });
+    } else if (property.type === "ARRAY") {
+      assert.deepEqual(decl.parametersJsonSchema.properties.level, {
+        type: "array",
+        items: { type: "number", enum: [0.5, 1.5] },
+      });
+    } else if (property.anyOf) {
+      assert.deepEqual(decl.parametersJsonSchema.properties.level, {
+        anyOf: [{ type: "integer", enum: [0] }, { type: "string" }],
+      });
+    } else {
+      assert.deepEqual(decl.parametersJsonSchema.properties.level, {
+        type: property.type.toLowerCase(),
+        enum: property.enum,
+      });
+    }
+  }
+
+  // Snake-case function_declarations promotes to parameters_json_schema; existing parametersJsonSchema stays untouched.
+  const snakeReq = {
+    tools: [{
+      function_declarations: [{
+        name: "retry_count",
+        parameters: { type: "OBJECT", properties: { count: { type: "INTEGER", enum: [1, 2] } } },
+      }],
+    }],
+  };
+  const snakeOut = flattenGeminiToolTypeLists(snakeReq);
+  assert.equal(snakeOut.tools[0].function_declarations[0].parameters, undefined);
+  assert.deepEqual(snakeOut.tools[0].function_declarations[0].parameters_json_schema, {
+    type: "object",
+    properties: { count: { type: "integer", enum: [1, 2] } },
+  });
+
+  const existingJsonSchema = {
+    tools: [{
+      functionDeclarations: [{
+        name: "already_json",
+        parameters: { type: "OBJECT", properties: { n: { type: "INTEGER", enum: [1] } } },
+        parametersJsonSchema: { type: "object", properties: { n: { type: "integer", enum: [1] } } },
+      }],
+    }],
+  };
+  assert.equal(hasGeminiNonStringEnumTool(existingJsonSchema), false);
+  assert.equal(flattenGeminiToolTypeLists(existingJsonSchema), existingJsonSchema);
+});
+
+test("nullable union and bare non-string enums preserve nullability under JSON Schema validation", () => {
+  const cases = [
+    {
+      label: "nullable anyOf + numeric enum",
+      prop: { anyOf: [{ type: "INTEGER" }, { type: "STRING" }], enum: [1, 2], nullable: true },
+      accept: [1, 2, null],
+      reject: [3, "1", false],
+    },
+    {
+      label: "nullable oneOf + mixed enum",
+      prop: { oneOf: [{ type: "INTEGER" }, { type: "STRING" }], enum: [1, "a"], nullable: true },
+      accept: [1, "a", null],
+      reject: [2, "b", false],
+    },
+    {
+      label: "nullable bare numeric enum",
+      prop: { enum: [10, 20], nullable: true },
+      accept: [10, 20, null],
+      reject: [30, "10"],
+    },
+  ];
+
+  for (const { label, prop, accept, reject } of cases) {
+    const out = flattenGeminiToolTypeLists({
+      tools: [{
+        functionDeclarations: [{
+          name: "check_nullable_enum",
+          parameters: {
+            type: "OBJECT",
+            properties: { value: prop },
+            required: ["value"],
+          },
+        }],
+      }],
+    });
+    const jsonSchema = out.tools[0].functionDeclarations[0].parametersJsonSchema;
+    assert.equal(out.tools[0].functionDeclarations[0].parameters, undefined, label);
+    assert.equal(jsonSchema.properties.value.nullable, undefined, label);
+    assert.ok(jsonSchema.properties.value.enum.includes(null), label);
+    const validate = compile7(jsonSchema);
+    for (const value of accept) {
+      assert.equal(validate({ value }), true, `${label}: should accept ${JSON.stringify(value)}`);
+    }
+    for (const value of reject) {
+      assert.equal(validate({ value }), false, `${label}: should reject ${JSON.stringify(value)}`);
+    }
+  }
+});
+
+test("custom API Gemini generateContent and countTokens both promote non-string enum tool schemas", async () => {
+  const seen = [];
+  const hasProtoNonStringEnum = decl => {
+    const visit = node => {
+      if (!node || typeof node !== "object") return false;
+      if (Array.isArray(node.enum) && node.enum.some(item => typeof item !== "string")) return true;
+      return Object.values(node).some(child => typeof child === "object" && visit(child));
+    };
+    return Boolean(decl?.parameters && visit(decl.parameters));
+  };
+
+  const provider = createApiProvider({
+    config: {
+      id: "api_gemini_enum",
+      name: "Gemini Enum Fixture",
+      base_url: "https://example.test/v1",
+      endpoints: { gemini: "https://example.test/v1beta/models" },
+      secret_ref: "a".repeat(32),
+      auth_header: "bearer",
+      models: [{ id: "gemini-2.5-pro", protocols: ["gemini"] }],
+    },
+    env: {},
+    secrets: { get: async () => "synthetic-key" },
+    networkFactory: async () => ({
+      close() {},
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        seen.push({ url, body });
+        const req = url.includes(":countTokens") ? body.generateContentRequest : body;
+        const decl = req?.tools?.[0]?.functionDeclarations?.[0];
+        if (hasProtoNonStringEnum(decl)) {
+          return Response.json(
+            { error: { code: 400, message: "Invalid value at 'tools[0].function_declarations[0].parameters': enum requires string" } },
+            { status: 400 },
+          );
+        }
+        return url.includes(":countTokens")
+          ? Response.json({ totalTokens: 42 })
+          : Response.json({ candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }] });
+      },
+    }),
+  });
+
+  const toolRequest = {
+    model: "gemini-2.5-pro",
+    request: {
+      contents: [{ role: "user", parts: [{ text: "set level" }] }],
+      tools: [{
+        functionDeclarations: [{
+          name: "set_level",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              level: { anyOf: [{ type: "INTEGER" }, { type: "STRING" }], enum: [1, 2], nullable: true },
+            },
+            required: ["level"],
+          },
+        }],
+      }],
+    },
+  };
+
+  try {
+    const generated = await provider.client.gemini(toolRequest);
+    assert.equal(generated.status, 200);
+    const counted = await provider.client.gemini(toolRequest, { countTokens: true });
+    assert.equal(counted.status, 200);
+
+    assert.equal(seen.length, 2);
+    assert.match(seen[0].url, /:generateContent$/);
+    assert.match(seen[1].url, /:countTokens$/);
+
+    const genDecl = seen[0].body.tools[0].functionDeclarations[0];
+    const countDecl = seen[1].body.generateContentRequest.tools[0].functionDeclarations[0];
+    for (const decl of [genDecl, countDecl]) {
+      assert.equal(decl.parameters, undefined);
+      assert.deepEqual(decl.parametersJsonSchema, {
+        type: "object",
+        properties: {
+          level: {
+            anyOf: [{ type: "integer" }, { type: "string" }, { type: "null" }],
+            enum: [1, 2, null],
+          },
+        },
+        required: ["level"],
+      });
+    }
+  } finally {
+    await provider.close();
+  }
 });

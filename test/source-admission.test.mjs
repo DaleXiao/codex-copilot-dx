@@ -301,6 +301,18 @@ test("sourceLimitFeedback enforces quota precedence across outer and nested 429 
     error: { code: "enforced_spend_limit_reached", message: "Spend limit reached" },
   }, 1_000_000);
   assert.deepEqual(outerShortResetNestedSpendLimit, { kind: "quota", scope: "source", delay: 300000 });
+
+  const outerModelWrapperNestedQuotaExhausted = sourceLimitFeedback(429, new Headers(), {
+    details: { scope: "model" },
+    message: "Model rate limit resets in 1s on this model",
+    error: { code: "quota_exhausted", message: "Account quota exhausted" },
+  }, 1_000_000);
+  assert.deepEqual(outerModelWrapperNestedQuotaExhausted, { kind: "quota", scope: "source", delay: 300000 });
+
+  const modelQuotaExhausted = sourceLimitFeedback(429, new Headers(), {
+    error: { code: "model_quota_exhausted", message: "Model quota exhausted. Resets in 10s" },
+  }, 1_000_000);
+  assert.deepEqual(modelQuotaExhausted, { kind: "quota", scope: "model", delay: 10000 });
 });
 
 test("managed 5xx responses invoke onUpstreamErrorHeaders once on response headers", async t => {
@@ -319,4 +331,17 @@ test("managed 5xx responses invoke onUpstreamErrorHeaders once on response heade
   assert.deepEqual(observed, [502]);
   await response.text();
   assert.deepEqual(observed, [502]);
+
+  const emptyObserved = [];
+  const empty503 = await scheduler.run(
+    descriptor("api_a"),
+    async () => new Response(null, { status: 503, headers: { "retry-after": "5" } }),
+    {
+      sourceBodyManaged: true,
+      onUpstreamErrorHeaders: status => emptyObserved.push(status),
+    },
+  );
+  assert.equal(empty503.status, 503);
+  assert.equal(empty503.body, null);
+  assert.deepEqual(emptyObserved, [503]);
 });

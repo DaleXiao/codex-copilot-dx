@@ -33,7 +33,7 @@ export const ADMISSION_STREAM_LIMIT_CODES = new Set([
   "enforced_spend_limit_reached",
 ]);
 const QUOTA_CODE_RE = /insufficient_quota|credit_balance_exhausted|quota_exceeded|quota_exhausted|enforced_spend_limit_reached|model_.*quota|spend_limit|credit_balance|quota/i;
-const ACCOUNT_QUOTA_CODE_RE = /insufficient_quota|credit_balance_exhausted|enforced_spend_limit_reached/i;
+const ACCOUNT_QUOTA_CODE_RE = /insufficient_quota|credit_balance_exhausted|quota_exhausted|enforced_spend_limit_reached/i;
 const CONCURRENCY_CODE_RE = /concurr|too_many_concurrent|parallel_requests/i;
 const RATE_CODE_RE = /rate_limit|ramp_limit/i;
 const SOURCE_SCOPES = new Set(["source", "account", "organization", "project"]);
@@ -144,7 +144,7 @@ export function sourceLimitFeedback(status, headers, body, now = Date.now()) {
     const authParam = authoritativeQuotaLayers.map(layer => (typeof layer?.param === "string" ? layer.param : "")).find(Boolean) || "";
     const wrapperScope = wrapperQuotaLayers.map(layer => (typeof layer?.details?.scope === "string" ? layer.details.scope : "")).find(Boolean) || "";
     const wrapperParam = wrapperQuotaLayers.map(layer => (typeof layer?.param === "string" ? layer.param : "")).find(Boolean) || "";
-    const accountQuotaCode = ACCOUNT_QUOTA_CODE_RE.test(code);
+    const accountQuotaCode = !/^model_.*quota/i.test(code) && ACCOUNT_QUOTA_CODE_RE.test(code);
     const quotaScope = authScope || (accountQuotaCode && wrapperScope === "model" ? "" : wrapperScope);
     const quotaParam = authParam || (accountQuotaCode && wrapperParam === "model" ? "" : wrapperParam);
     const quotaModelScoped = quotaScope === "model" || quotaParam === "model" || /^model_.*quota/i.test(code);
@@ -344,8 +344,8 @@ export function createSourceAdmission({ now = Date.now, initialLimit = MAX_LIMIT
     lease.observe(response.status, response.headers);
     const observedLimit = response[SOURCE_LIMIT_EVIDENCE];let bodyObserved = Boolean(observedLimit);
     if (observedLimit) { lease.limit(observedLimit);lease.release(false); }
-    if (!response.body) { lease.release(response.ok);return response; }
     if (response.status === 429 || response.status >= 500) notifyUpstreamErrorHeaders(response, options.onUpstreamErrorHeaders);
+    if (!response.body) { lease.release(response.ok);return response; }
     if (response.status === 429 && !observedLimit) {
       try { await readSafeUpstreamReason(response.clone(), { signal: options.signal, maxBytes: MAX_ERROR_BYTES,
         onSourceLimit: value => { bodyObserved = true;lease.observe(response.status, response.headers, value);lease.release(false); } }); }

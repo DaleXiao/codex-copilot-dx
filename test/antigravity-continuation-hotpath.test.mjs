@@ -811,6 +811,27 @@ test("physical >100% overflow tier reclaims <24h inactive scopes while preservin
       "current scope must stay untouched");
     const protectedProof = store.view("protected-ov", owner, db => db.list("tools", ["verified"])[0]?.value?.value);
     assert.equal(protectedProof, opaque, "unsettled active scope must never be trimmed");
+
+    // Repeated physical >100% overflow within 1 hour of a successful tier-1 reclaim must NOT be blocked
+    // by tier-0's exhaustion backoff; tier-1 should reclaim the next oldest <24h inactive scope immediately.
+    clock += 5 * 60_000;
+    store.change("recent-inactive-2", owner, db => {
+      for (let i = 0; i < 45; i++) db.put("tools", `ri2-${i}`, "verified", recentProof);
+    });
+    clock += 5 * 60_000;
+    store.change("current-ov-2", owner, db => {
+      for (let i = 0; i < 25; i++) db.put("tools", `co2-${i}`, "verified", recentProof);
+    });
+    const secondDeadline = performance.now() + 4000;
+    while (store.view("current-ov", owner, db => db.get("tools", "co-0")?.value?.value) !== null && performance.now() < secondDeadline) {
+      await delay(20);
+    }
+    assert.equal(store.view("current-ov", owner, db => db.get("tools", "co-0")?.value?.value), null,
+      "a second physical >100% overflow within 1 hour must immediately trigger tier-1 reclaim");
+    assert.equal(store.view("current-ov-2", owner, db => db.get("tools", "co2-0")?.value?.value), recentProof.value,
+      "the active write scope on the second overflow must stay untouched");
+    assert.equal(store.view("protected-ov", owner, db => db.list("tools", ["verified"])[0]?.value?.value), opaque,
+      "unsettled active scope must remain protected across repeated tier-1 passes");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

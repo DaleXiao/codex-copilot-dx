@@ -90,13 +90,13 @@ function recoveryActivityAt(record, scopeAccessed = null) {
     record?.value?.toolRecoveryRequestedAt,
     record?.value?.finishedAt,
     record?.value?.at,
+    scopeAccessed,
   ]) {
     if (typeof candidate === "number" && Number.isFinite(candidate) && (latest === null || candidate > latest)) {
       latest = candidate;
     }
   }
-  if (latest !== null) return latest;
-  return typeof scopeAccessed === "number" && Number.isFinite(scopeAccessed) ? scopeAccessed : null;
+  return latest;
 }
 
 function canonicalToolResultContent(content) {

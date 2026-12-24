@@ -67,7 +67,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
   let findScopeOwnerStmt, updateScopeOwnerStmt, wireModelsStmt, findArmAttemptStmt, updateRecordStateBodyStmt;
   let pruneOldScopesStmt, dataVersionStmt, pageCountStmt, freelistCountStmt, walCheckpointPassiveStmt;
   let opaqueCandidateScopesStmt, opaqueCandidatesByScopeStmt, opaqueCandidatesSelfStmt;
-  let reclaimTimer, reclaimJob = null, reclaimExhaustedAt = null, vacuumStalledAt = null;
+  let reclaimTimer, reclaimJob = null, reclaimExhaustedAt = null, physicalReclaimExhaustedAt = null, vacuumStalledAt = null;
   const recordQueries = new Map();
   const listStateQueries = new Map();
   const recentProofs = new Map();
@@ -442,10 +442,15 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
     const target = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TARGET_RATIO);
     const physicalOverflowTarget = Math.floor(maxBytes * OPAQUE_TRIM_PHYSICAL_OVERFLOW_TARGET_RATIO);
-    const canTrim = !vacuumOnly
+    const canTrimTier0 = !vacuumOnly
       && (force || reclaimExhaustedAt === null || time - reclaimExhaustedAt >= OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS);
-    const initialEffective = canTrim ? effectiveStorageBytes() : 0;
-    const needsTrim = canTrim && (!force ? initialEffective > trigger : initialEffective > target);
+    const canTrimTier1 = !vacuumOnly
+      && (force || physicalReclaimExhaustedAt === null || time - physicalReclaimExhaustedAt >= OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS);
+    const initialEffective = canTrimTier0 ? effectiveStorageBytes() : 0;
+    const needsTier0 = canTrimTier0 && (!force ? initialEffective > trigger : initialEffective > target);
+    const needsTier1 = !needsTier0 && canTrimTier1 && livePhysicalDataBytes() > maxBytes;
+    const needsTrim = needsTier0 || needsTier1;
+    const initialTier = needsTier0 ? 0 : 1;
     if (reclaimTimer && reclaimJob) {
       const scopeChanged = reclaimJob.scope !== scope;
       reclaimJob.scope = scope;
@@ -453,12 +458,12 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       if (needsTrim) {
         if (reclaimJob.vacuuming) {
           reclaimJob.vacuuming = false;
-          reclaimJob.tier = 0;
+          reclaimJob.tier = initialTier;
           reclaimJob.cursor = undefined;
           reclaimJob.tier0MaxAccessed = null;
           reclaimJob.restart = false;
         } else if (!reclaimJob.started) {
-          reclaimJob.tier = 0;
+          reclaimJob.tier = initialTier;
           reclaimJob.cursor = undefined;
           reclaimJob.tier0MaxAccessed = null;
         } else if (scopeChanged || force) {
@@ -475,7 +480,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
     reclaimJob = {
       scope,
       force,
-      tier: 0,
+      tier: initialTier,
       cursor: undefined,
       tier0MaxAccessed: null,
       reclaimed: false,
@@ -517,20 +522,31 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           }
           if (!outcome.reachedTarget && job.restart) {
             job.restart = false;
-            job.tier = 0;
+            const restartTier0 = job.force || reclaimExhaustedAt === null
+              || stepTime - reclaimExhaustedAt >= OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS;
+            job.tier = restartTier0 ? 0 : 1;
             job.cursor = undefined;
             job.tier0MaxAccessed = null;
             schedule();
             return;
           }
           if (job.tier === 0 && !outcome.reachedTarget && livePhysicalDataBytes() > maxBytes) {
-            job.tier = 1;
-            const boundary = job.tier0MaxAccessed ?? (stepTime - OPAQUE_TRIM_PROACTIVE_GRACE_MS);
-            job.cursor = { accessed: boundary, scopeRowid: Number.MAX_SAFE_INTEGER, rowid: 0 };
-            schedule();
-            return;
+            reclaimExhaustedAt = stepTime;
+            const tier1Ready = job.force || physicalReclaimExhaustedAt === null
+              || stepTime - physicalReclaimExhaustedAt >= OPAQUE_TRIM_EXHAUSTED_BACKOFF_MS;
+            if (tier1Ready) {
+              job.tier = 1;
+              const boundary = job.tier0MaxAccessed ?? (stepTime - OPAQUE_TRIM_PROACTIVE_GRACE_MS);
+              job.cursor = { accessed: boundary, scopeRowid: Number.MAX_SAFE_INTEGER, rowid: 0 };
+              schedule();
+              return;
+            }
           }
-          reclaimExhaustedAt = job.tier === 0 && outcome.reachedTarget ? null : stepTime;
+          if (job.tier === 0) {
+            reclaimExhaustedAt = outcome.reachedTarget ? null : stepTime;
+          } else {
+            physicalReclaimExhaustedAt = outcome.reachedTarget ? null : stepTime;
+          }
           if (!job.reclaimed && freelistPages() < VACUUM_IDLE_THRESHOLD_PAGES) {
             reclaimJob = null;
             return;
@@ -937,6 +953,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
           clearReadCaches();
         });
         reclaimExhaustedAt = null;
+        physicalReclaimExhaustedAt = null;
         maintainStorage({ truncateWal: true });
         const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
         if (effectiveStorageBytes() > trigger) {
@@ -965,6 +982,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
         });
         if (dismissed > 0) {
           reclaimExhaustedAt = null;
+          physicalReclaimExhaustedAt = null;
           maintainStorage({ truncateWal: true });
           const trigger = Math.floor(maxBytes * OPAQUE_TRIM_PROACTIVE_TRIGGER_RATIO);
           if (effectiveStorageBytes() > trigger) {
@@ -982,6 +1000,7 @@ export function createAntigravityContinuationStore(options, { now = Date.now, ma
       reclaimTimer = undefined;
       reclaimJob = null;
       reclaimExhaustedAt = null;
+      physicalReclaimExhaustedAt = null;
       vacuumStalledAt = null;
       db?.close();
       db = key = findRecord = findAlias = insertAlias = toolScopes = accountLinks = recoveryQuery = staleAttemptCandidatesStmt = undefined;

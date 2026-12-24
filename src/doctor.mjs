@@ -445,12 +445,46 @@ export async function collectDoctorChecks({
       }
       if (continuationStorage.staleRecoveryCount > 0) {
         const n = continuationStorage.staleRecoveryCount;
-        checks.push({
-          id: "antigravity-stale-recoveries",
-          kind: "warn",
-          message: `Antigravity continuation storage has ${n} stale recovery ${n === 1 ? "record" : "records"} older than 7 days pinning old conversation scopes; run ccdx app antigravity recover --prune-stale`,
-          fix: "ccdx app antigravity recover --prune-stale",
-        });
+        const gemini = running?.ok && running.data?.gemini && typeof running.data.gemini === "object"
+          ? running.data.gemini
+          : null;
+        const runtimeLoaded = Boolean(gemini && ("enterprise_gateway_running" in gemini || "source_enabled" in gemini));
+        const activeRecoveryAvailable = !gemini
+          ? true
+          : runtimeLoaded
+            ? Boolean((gemini.enabled === true && gemini.source_enabled === true) || gemini.enterprise_gateway_running === true)
+            : gemini.enabled === true;
+        const activeStaleCount = runtimeLoaded && gemini.continuation_unavailable !== true && Number.isInteger(gemini.stale_recoveries)
+          ? gemini.stale_recoveries
+          : null;
+        const recordWord = count => (count === 1 ? "record" : "records");
+        if (!activeRecoveryAvailable) {
+          checks.push({
+            id: "antigravity-stale-recoveries",
+            kind: "warn",
+            message: `Antigravity continuation storage has ${n} stale recovery ${recordWord(n)} older than 7 days pinning old conversation scopes, but Antigravity recovery is inactive on the running adapter (enable Antigravity or open its gateway before running ccdx app antigravity recover --prune-stale)`,
+          });
+        } else if (activeStaleCount === 0) {
+          checks.push({
+            id: "antigravity-stale-recoveries",
+            kind: "warn",
+            message: `Antigravity continuation storage has ${n} stale recovery ${recordWord(n)} older than 7 days belonging to inactive or former Antigravity owners (0 under the active owner, so ccdx app antigravity recover --prune-stale will not remove them)`,
+          });
+        } else if (activeStaleCount !== null && activeStaleCount < n) {
+          checks.push({
+            id: "antigravity-stale-recoveries",
+            kind: "warn",
+            message: `Antigravity continuation storage has ${n} stale recovery ${recordWord(n)} older than 7 days (${activeStaleCount} under active Antigravity owner(s), ${n - activeStaleCount} under inactive or former owners); run ccdx app antigravity recover --prune-stale to prune active-owner records`,
+            fix: "ccdx app antigravity recover --prune-stale",
+          });
+        } else {
+          checks.push({
+            id: "antigravity-stale-recoveries",
+            kind: "warn",
+            message: `Antigravity continuation storage has ${n} stale recovery ${recordWord(n)} older than 7 days pinning old conversation scopes; run ccdx app antigravity recover --prune-stale`,
+            fix: "ccdx app antigravity recover --prune-stale",
+          });
+        }
       }
     }
   } catch { /* Read-only SQLite storage inspection is best-effort. */ }

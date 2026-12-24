@@ -9,6 +9,7 @@ import { createClaudeGatewayHandler } from "../src/claude-gateway.mjs";
 import { createFailureHistory } from "../src/failure-history.mjs";
 import { createRequestAdmission, REQUEST_ADMISSION_ERROR_CODES } from "../src/request-admission.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
+import { classifyUpstreamError } from "../src/safe-upstream-error.mjs";
 import {
   createResponseFailureDiagnostics,
   formatResponseFailureLog,
@@ -225,6 +226,37 @@ test("model catalog availability failures use explicit local messages distinct f
     origin: "client_validation", upstream_attempts: 0,
   });
   assert.equal(singleModel.message, "The selected model is not currently available in its source catalog.");
+});
+
+test("failure history preserves specialized quota reason codes from upstream 429 responses", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-quota-codes-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  let at = Date.parse("2026-11-20T05:00:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+  for (const upstreamCode of ["model_quota_exceeded", "quota_exhausted", "enforced_spend_limit_reached"]) {
+    const classified = classifyUpstreamError({ error: { code: upstreamCode, message: "quota reached" } }, 429);
+    assert.equal(classified?.code, upstreamCode);
+    const details = buildHttpFailureDetails({
+      statusCode: 429,
+      route: "messages",
+      requestId: `req-${upstreamCode}`,
+      model: `claude-${upstreamCode}`,
+      application: "claude_app",
+      code: upstreamCode,
+      upstream_code: upstreamCode,
+      error_type: "rate_limit_error",
+      origin: "upstream_http",
+      upstream_attempts: 1,
+    });
+    assert.equal(details.upstream_code, upstreamCode);
+    history.record(details);
+    at += 1000;
+  }
+  await history.flush();
+  const snap = history.snapshot();
+  const reasons = snap.groups.map(group => group.last?.reason).sort();
+  assert.deepEqual(reasons, ["enforced_spend_limit_reached", "model_quota_exceeded", "quota_exhausted"]);
 });
 
 test("failure history requeues pending writes after a transient I/O error and bounds flush on permanently unwritable paths", async t => {

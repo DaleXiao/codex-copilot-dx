@@ -379,7 +379,13 @@ async function handleTurnFailure(runtime, turn, error) {
     }
   }
   if (abort.reason) error = Object.assign(httpError(error.message, abortErrorStatusCode(abort.reason)), { code: abort.reason });
-  else if (state.phase === "admission") error = Object.assign(httpError(error.message, error.statusCode || 503), { code: "ccdx_request_admission_unavailable" });
+  else if (state.phase === "admission") error = Object.assign(
+    httpError(error.message, error.statusCode || 503),
+    {
+      code: "ccdx_request_admission_unavailable",
+      ...(Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? { retryAfterMs: error.retryAfterMs } : {}),
+    },
+  );
   counts.failed++;
   const cancelled = abort.signal.aborted && ["client_closed", "client_aborted"].includes(abort.reason);
   if (cancelled) markRequestObservation({ delivery_cancelled: 1 });

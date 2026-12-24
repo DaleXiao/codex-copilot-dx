@@ -189,7 +189,7 @@ test("the WebUI keeps CCUI off by default, registers Codex on enable, and blocks
   const set = value => post("/_ccdx/ui/settings", { action: "preference", key: "codex_ccui_enabled", value },
     { origin: `http://${host}`, "x-ccdx-dashboard": "1" });
   const mcp = (method, params) => post(CCUI_MCP_PATH, { jsonrpc: "2.0", id: 1, method, params });
-  const open = () => mcp("tools/call", { name: "open_panel", arguments: { title: "报价", initialQuantity: 4 } });
+  const open = () => mcp("tools/call", { name: "open_panel", arguments: { title: "Quote" } });
 
   assert.equal(control.snapshot().effective.codex_ccui_enabled.value, false);
   assert.equal(control.codexVisualizeEnabled(), true);

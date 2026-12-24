@@ -894,9 +894,11 @@ Conversation-source admission and Messages checkpoint commits wait asynchronousl
 
 ## CCUI for Codex Desktop
 
-CCUI opens a quantity and price panel as a local MCP App. The existing CCDX
-Responses stream delivers numeric updates to the mounted panel while the
-answer continues. Changes to the slider remain local to the same panel.
+CCUI opens a live numeric panel as a local MCP App. The existing CCDX
+Responses stream delivers updates to the mounted panel while the answer
+continues. At open time, the caller declares any range control and optional
+calculation that multiplies the control value by a named numeric row. Changes
+to the control remain local to the same panel.
 
 Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
 default. Enabling the switch registers the local MCP endpoint in the Codex
@@ -904,7 +906,7 @@ profile. Start a new Codex Desktop conversation to use the tools.
 Turning the switch off prevents new panels. Mounted panels can finish reading
 their updates. The gateway keeps panel state in memory for up to 30 minutes.
 
-Use CCUI for a quantity and price answer that can be used before its data
+Use CCUI for interactive numeric answers that can be opened before their data
 arrives. The panel tool supplies the response format and job key. CCDX keeps
 recognized CCUI data out of both streamed chat text and completed response
 items. Ordinary code examples are forwarded as written. Other interactive

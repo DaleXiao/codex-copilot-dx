@@ -358,8 +358,8 @@ test("strict Claude Code billing header system block is skipped while spoofed or
 
   // Spoofed/malformed headers MUST fail strict validation and be scanned normally.
   for (const invalidHeader of [
-    // 7+ digit counter (litellm #60112 / b06824c)
-    "x-anthropic-billing-header: cc_version=2.1.112; cc_entrypoint=cli; cc_prompt_index=1234567;",
+    // 9+ digit counter (SSN / payment card length; litellm #60947 + #60836)
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prompt_index=123456789;",
     // Extra unknown field smuggling a secret
     "x-anthropic-billing-header: cc_version=2.1.112; cc_entrypoint=cli; secret=sk-proj-12345678901234567890;",
     // Duplicate key
@@ -410,4 +410,76 @@ test("strict Claude Code billing header system block is skipped while spoofed or
     find: async (texts) => texts.map(() => []),
   });
   assert.equal(spoofedSession.body.system[0].text.includes("sk-proj-secret1234567890"), false);
+});
+
+test("Claude Code 2.1.357 /compact billing header fields bypass privacy scanning while rejecting 9+ digit counters and off-shape IDs", async () => {
+  const compactHeader = [
+    "x-anthropic-billing-header: cc_version=2.1.357.9ad",
+    "cc_entrypoint=cli",
+    "cch=a1b2c",
+    "cc_prompt_index=12345678",
+    "cc_turn_index=4",
+    "cc_prev_prompt_index=1234567",
+    "cc_prev_turn_index=3",
+    "cc_expect_cached=10485760",
+    "cc_prev_req=req_01AbCdEfGhIjKlMnOpQrStUv",
+    "cc_prev_msg=msg_01ZyXwVuTsRqPoNmLkJiHgFe",
+    "cc_project=claude_proj_01AbCdEfGhIjKlMnOpQrStUv",
+    "cc_gateway=env;",
+  ].join("; ");
+  assert.equal(isStrictClaudeCodeBillingHeader(compactHeader), true);
+  assert.equal(
+    isStrictClaudeCodeBillingHeader(
+      "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_req=req_vrtx_01AbCdEfGhIjKlMnOpQrStUv; cc_prev_msg=msg_bdrk_01AbCdEfGhIjKlMnOpQrStUv;",
+    ),
+    true,
+  );
+
+  const syntheticCredential = "ghp_" + "a".repeat(36);
+  for (const invalidHeader of [
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_expect_cached=123456789;",
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_prompt_index=4111111111111111;",
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_turn_index=\u0661\u0662\u0663;",
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_expect_cached=tokens;",
+    `x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_msg=${syntheticCredential};`,
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_req=req_short;",
+    "x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_project=custom_tag;",
+  ]) {
+    assert.equal(isStrictClaudeCodeBillingHeader(invalidHeader), false, `expected invalid: ${invalidHeader}`);
+  }
+
+  const seen = [];
+  const validSession = await maskPrivacyRequest({
+    model: "claude-sonnet-4-6",
+    system: [
+      { type: "text", text: compactHeader },
+      { type: "text", text: `System prompt with ${syntheticCredential}` },
+    ],
+    messages: [{ role: "user", content: "hi" }],
+  }, {
+    protocol: "messages",
+    secret: SECRET,
+    find: async (texts) => {
+      seen.push(...texts);
+      return texts.map(() => []);
+    },
+  });
+  assert.equal(seen.includes(compactHeader), false);
+  assert.equal(validSession.body.system[0].text, compactHeader);
+  assert.equal(validSession.body.system[1].text.includes(syntheticCredential), false);
+  validSession.release();
+
+  const smuggledSession = await maskPrivacyRequest({
+    model: "claude-sonnet-4-6",
+    system: [
+      { type: "text", text: `x-anthropic-billing-header: cc_version=2.1.357; cc_entrypoint=cli; cc_prev_msg=${syntheticCredential};` },
+    ],
+    messages: [{ role: "user", content: "hi" }],
+  }, {
+    protocol: "messages",
+    secret: SECRET,
+    find: async (texts) => texts.map(() => []),
+  });
+  assert.equal(smuggledSession.body.system[0].text.includes(syntheticCredential), false);
+  smuggledSession.release();
 });

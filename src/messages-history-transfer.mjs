@@ -6,7 +6,7 @@ import { readBoundedFile } from "./bounded-file.mjs";
 import { atomicWriteFile, atomicWriteFilePair } from "./atomic-file.mjs";
 import { withFileLock } from "./lock.mjs";
 
-const grants = new WeakMap(), HASH = /^[a-f0-9]{64}$/, LIMIT = 1024, TOOL_LIMIT = 64;
+const grants = new WeakMap(), HASH = /^[a-f0-9]{64}$/, LIMIT = 1024, TOOL_LIMIT = 64, MAX_TOOLS_BYTES = 512 * 1024;
 const toolHash = (owner, id) => createHash("sha256").update(owner + "\0" + id).digest("hex");
 const digest = value => createHash("sha256").update(JSON.stringify(value, (key, entry) => key === "cache_control" ? undefined : entry)).digest("hex");
 const semanticDigest = value => createHash("sha256").update(JSON.stringify(value, (_key, entry) => entry && typeof entry === "object" && !Array.isArray(entry)
@@ -49,6 +49,27 @@ function checkedToolRecords(value) {
     clean[key] = { owner: record.owner, tools: [...record.tools] };
   }
   return clean;
+}
+function pruneAndSerializeToolRecords(records) {
+  const entries = Object.entries(records);
+  if (entries.length > LIMIT) entries.splice(0, entries.length - LIMIT);
+  const baseBytes = Buffer.byteLength("{\"version\":1,\"records\":{}}\n", "utf8");
+  const sizes = entries.map(([key, value]) => Buffer.byteLength(`${JSON.stringify(key)}:${JSON.stringify(value)}`, "utf8"));
+  let totalBytes = baseBytes + sizes.reduce((sum, size) => sum + size, 0) + Math.max(0, entries.length - 1);
+  let start = 0;
+  while (start < entries.length && totalBytes > MAX_TOOLS_BYTES) {
+    totalBytes -= sizes[start] + (entries.length - start > 1 ? 1 : 0);
+    start++;
+  }
+  const pruned = Object.fromEntries(start > 0 ? entries.slice(start) : entries);
+  let payload = JSON.stringify({ version: 1, records: pruned }) + "\n";
+  while (Buffer.byteLength(payload, "utf8") > MAX_TOOLS_BYTES) {
+    const oldest = Object.keys(pruned)[0];
+    if (oldest === undefined) break;
+    delete pruned[oldest];
+    payload = JSON.stringify({ version: 1, records: pruned }) + "\n";
+  }
+  return { records: pruned, payload };
 }
 function canonicalBlock(block) {
   if (!block || typeof block !== "object") return block;
@@ -208,7 +229,7 @@ export function createMessagesHistoryTransfer(options = {}) {
   }
   async function readTools() {
     try {
-      const parsed = checkedToolRecords(JSON.parse(await readBoundedFile(toolFile, { encoding: "utf8", maxBytes: 512 * 1024 })));
+      const parsed = checkedToolRecords(JSON.parse(await readBoundedFile(toolFile, { encoding: "utf8", maxBytes: MAX_TOOLS_BYTES })));
       return parsed || {};
     } catch { return {}; }
   }
@@ -226,8 +247,9 @@ export function createMessagesHistoryTransfer(options = {}) {
         const current = await readTools();
         if (!current[key] || current[key].owner === owner) return;
         delete current[key];
-        await atomicWriteFile(toolFile, JSON.stringify({ version: 1, records: current }) + "\n", { mode: 0o600 });
-        toolRecords = current;
+        const { records: pruned, payload } = pruneAndSerializeToolRecords(current);
+        await atomicWriteFile(toolFile, payload, { mode: 0o600 });
+        toolRecords = pruned;
       }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
     } catch { /* Best-effort cleanup of stale tool proofs after owner switch. */ }
   }
@@ -265,7 +287,7 @@ export function createMessagesHistoryTransfer(options = {}) {
     const updatedMemory = mergeToolHashes(toolRecords[key], owner, hashes);
     delete toolRecords[key];
     toolRecords[key] = updatedMemory;
-    while (Object.keys(toolRecords).length > LIMIT) delete toolRecords[Object.keys(toolRecords)[0]];
+    toolRecords = pruneAndSerializeToolRecords(toolRecords).records;
     try {
       await fs.mkdir(path.dirname(toolFile), { recursive: true, mode: 0o700 });
       await withFileLock(`${toolFile}.lock`, async () => {
@@ -273,9 +295,9 @@ export function createMessagesHistoryTransfer(options = {}) {
         const merged = mergeToolHashes(disk[key], owner, hashes);
         delete disk[key];
         disk[key] = merged;
-        while (Object.keys(disk).length > LIMIT) delete disk[Object.keys(disk)[0]];
-        await atomicWriteFile(toolFile, JSON.stringify({ version: 1, records: disk }) + "\n", { mode: 0o600 });
-        toolRecords = disk;
+        const { records: pruned, payload } = pruneAndSerializeToolRecords(disk);
+        await atomicWriteFile(toolFile, payload, { mode: 0o600 });
+        toolRecords = pruned;
       }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
     } catch { /* Keep in-memory proof intact if optional tool-proof persistence fails. */ }
     return true;

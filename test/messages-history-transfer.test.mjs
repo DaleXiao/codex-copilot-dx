@@ -484,3 +484,83 @@ test("Claude gateway records streamed tool_use IDs after redacted_thinking and m
   assert.equal(rejectedRes.headers.get("x-should-retry"), "false");
   await rejectedRes.text();
 });
+
+test("conversation-transfer-tools.json enforces 512 KiB write cap by evicting oldest sessions and survives restart and subsequent writes", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-messages-tools-cap-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const toolFile = path.join(path.dirname(messagesTransferPath(options)), "conversation-transfer-tools.json");
+  const ownerOne = "1".repeat(64), ownerTwo = "2".repeat(64);
+  const keyFor = index => index.toString(16).padStart(64, "0");
+  const idsFor = index => Array.from({ length: 64 }, (_, i) => `toolu_${index}_${i}`);
+
+  let transfer = createMessagesHistoryTransfer(options);
+  async function recordSession(index) {
+    const key = keyFor(index);
+    const plan = await transfer.prepare({
+      key,
+      owner: ownerTwo,
+      previousOwner: ownerOne,
+      profile: "source-two",
+      body: structuredClone(body()),
+    });
+    await plan.commit();
+    await plan.noteToolCalls(idsFor(index));
+    plan.release();
+  }
+
+  // Record 120 sessions x 64 tool calls each (~533 KiB unbounded -> must evict oldest to stay <= 512 KiB).
+  for (let i = 0; i < 120; i++) await recordSession(i);
+
+  const bytesAfter120 = fs.statSync(toolFile).size;
+  assert.ok(bytesAfter120 <= 512 * 1024, `tool file (${bytesAfter120} bytes) must not exceed 512 KiB read limit`);
+  const parsed120 = JSON.parse(fs.readFileSync(toolFile, "utf8"));
+  assert.equal(Object.hasOwn(parsed120.records, keyFor(0)), false, "oldest session must be evicted when exceeding byte limit");
+  assert.equal(Object.hasOwn(parsed120.records, keyFor(119)), true, "newest session must be retained");
+  const retainedBeforeNextWrite = Object.keys(parsed120.records).length;
+  assert.ok(retainedBeforeNextWrite >= 110 && retainedBeforeNextWrite < 120, `expected bounded retained sessions, got ${retainedBeforeNextWrite}`);
+
+  // Restart with a fresh instance: retained session must recover same-owner compaction; evicted session must fail closed.
+  transfer = createMessagesHistoryTransfer(options);
+  const compactedFor = index => ({
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      user("Auto-compact summary"),
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-thinking" },
+          { type: "tool_use", id: `toolu_${index}_63`, name: "read", input: {} },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: `toolu_${index}_63`, content: "ok" }]),
+    ],
+  });
+
+  const retainedBody = compactedFor(119);
+  const resumed = await transfer.prepare({ key: keyFor(119), owner: ownerTwo, profile: "source-two", body: retainedBody });
+  assert.equal(retainedBody.messages[1].content[0].type, "redacted_thinking");
+  resumed.release();
+
+  await assert.rejects(
+    () => transfer.prepare({ key: keyFor(0), owner: ownerTwo, profile: "source-two", body: compactedFor(0) }),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_active_tool_turn",
+  );
+
+  // Next write must merge with retained records (NOT wipe them via an empty fallback read).
+  await recordSession(120);
+  const bytesAfter121 = fs.statSync(toolFile).size;
+  assert.ok(bytesAfter121 <= 512 * 1024, `tool file (${bytesAfter121} bytes) must remain <= 512 KiB after next write`);
+  const parsed121 = JSON.parse(fs.readFileSync(toolFile, "utf8"));
+  assert.equal(Object.hasOwn(parsed121.records, keyFor(119)), true, "previously retained session must survive subsequent writes");
+  assert.equal(Object.hasOwn(parsed121.records, keyFor(120)), true, "newly written session must be present");
+  assert.ok(Object.keys(parsed121.records).length >= 110, "subsequent write must not wipe retained sessions");
+
+  // Confirm both previously retained and newly written sessions recover after another restart.
+  transfer = createMessagesHistoryTransfer(options);
+  for (const idx of [119, 120]) {
+    const plan = await transfer.prepare({ key: keyFor(idx), owner: ownerTwo, profile: "source-two", body: compactedFor(idx) });
+    plan.release();
+  }
+});

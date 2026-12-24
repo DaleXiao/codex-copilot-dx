@@ -231,6 +231,11 @@ export function createResponseSseTransformer(state) {
   };
 
   const forwardEvent = (frame, contentLength, chunk, eventName, event, changed = false) => {
+    if (state.ccui) {
+      const visible = state.ccui.event(event.type || eventName, event);
+      changed ||= visible !== event;
+      event = visible;
+    }
     if (reorder && Number.isSafeInteger(event.sequence_number) && event.sequence_number >= 0
       && event.sequence_number <= state.lastSequence) {
       event.sequence_number = state.lastSequence + 1;

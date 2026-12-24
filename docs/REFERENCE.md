@@ -892,6 +892,31 @@ For custom APIs using the Node HTTPS agent, idle pooled connections are retired 
 
 Conversation-source admission and Messages checkpoint commits wait asynchronously for the existing cross-process locks. Cancellation ends lock waits. Checkpoint writes retain the primary/marker ordering and rollback behavior; the gateway awaits a successful commit before forwarding corresponding usable JSON or SSE output. Cached source checks keep their synchronous fast path. CLI configuration writers retain their existing synchronous behavior.
 
+## CCUI for Codex Desktop
+
+CCUI opens a quantity and price panel as a local MCP App. The existing CCDX
+Responses stream delivers numeric updates to the mounted panel while the
+answer continues. Changes to the slider remain local to the same panel.
+
+Opt in by registering the CCUI MCP endpoint in the Codex profile that uses
+CCDX, then open a Codex Desktop conversation:
+
+```sh
+codex mcp add ccui --url http://127.0.0.1:2026/mcp/ccui
+```
+
+Use the port of the running CCDX service. Remove the registration with
+`codex mcp remove ccui`. The endpoint accepts requests from native loopback
+clients. CCUI panel state is kept in the running gateway and expires after
+30 minutes. Codex App binary and Visualize settings are independent of this
+registration.
+
+Use CCUI for a quantity and price answer that can be used before its data
+arrives. The panel tool supplies the response format and job key. CCDX keeps
+recognized CCUI data out of both streamed chat text and completed response
+items. Ordinary code examples are forwarded as written. Other interactive
+answers can still use Visualize.
+
 ## Native image generation
 
 The native image host uses the current CCDX address for separate Images API requests. CCDX serves `POST /v1/images/generations` and `POST /v1/images/edits`, reuses the existing GitHub Copilot authentication, and maps the native client’s `gpt-image-2` request to the selected available GHC image model. GPT Image 2.5 Flare is the default when advertised. The `X-CCDX-Image-Model` response header identifies the actual model. Image usage counts toward the GitHub account’s image credits; organization model policies still apply. The image model does not replace the selected conversation model.

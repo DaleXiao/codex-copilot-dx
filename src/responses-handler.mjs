@@ -711,6 +711,10 @@ export function createResponsesHandler(options) {
             signal: abort.signal, assertActive: assertPrepareActive, reserveHistory, maxBytes: MAX_DECODED_BODY_BYTES });
         };
         const result = await proxyCopilotResponses(prepared, req, res, responsesFn, {
+          ccuiProjection: !inlineCompacting && currentRequestContext()?.purpose === "conversation"
+            && requestApplication(req.headers) === "codex_app"
+            && (!prepared.body.text?.format || prepared.body.text.format.type === "text")
+            ? () => options.ccuiProjection?.(req) : undefined,
           compatibility: provider.compatibility, acquireRetryPreparation, assertPrepareActive, signal: abort.signal, abort,
           onUpstreamStart: startUpstreamTimeout, onStreamStart: startStream, releaseRequest: releaseUpstreamPayload,
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,

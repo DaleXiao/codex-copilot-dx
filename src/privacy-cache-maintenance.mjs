@@ -505,12 +505,42 @@ function isRealDirectory(dirPath) {
   }
 }
 
+function canonicalizePath(target) {
+  if (typeof target !== "string" || !target) return null;
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    let current = resolved;
+    const tail = [];
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+      try {
+        const realParent = fs.realpathSync(current);
+        return path.join(realParent, ...tail.reverse());
+      } catch {}
+    }
+  }
+}
+
+function pathsOverlap(first, second) {
+  if (typeof first !== "string" || !first || typeof second !== "string" || !second) return false;
+  const a = path.resolve(first);
+  const b = path.resolve(second);
+  if (isSubpath(a, b) || isSubpath(b, a)) return true;
+  const realA = canonicalizePath(a);
+  const realB = canonicalizePath(b);
+  return Boolean(realA && realB && (isSubpath(realA, realB) || isSubpath(realB, realA)));
+}
+
 function isManagedPrivacyPath(target, paths) {
   if (typeof target !== "string" || !target || !paths || typeof paths !== "object") return false;
-  const resolved = path.resolve(target);
-  if (typeof paths.root === "string" && paths.root && isSubpath(paths.root, resolved)) return true;
-  if (typeof paths.coremlCache === "string" && paths.coremlCache && resolved === path.resolve(paths.coremlCache)) return true;
-  if (typeof paths.e5rtCache === "string" && paths.e5rtCache && resolved === path.resolve(paths.e5rtCache)) return true;
+  if (pathsOverlap(paths.root, target)) return true;
+  if (pathsOverlap(paths.coremlCache, target)) return true;
+  if (pathsOverlap(paths.e5rtCache, target)) return true;
   return false;
 }
 
@@ -558,7 +588,7 @@ export async function clearLegacyCompiledPrivacyCaches(paths) {
 
 export function hasLegacyPrivacyInstall(paths) {
   if (!paths || typeof paths !== "object" || typeof paths.legacyRoot !== "string" || !paths.legacyRoot) return false;
-  if (paths.root && path.resolve(paths.legacyRoot) === path.resolve(paths.root)) return false;
+  if (paths.root && pathsOverlap(paths.legacyRoot, paths.root)) return false;
   let rootStat;
   try {
     rootStat = fs.lstatSync(paths.legacyRoot, { throwIfNoEntry: false });

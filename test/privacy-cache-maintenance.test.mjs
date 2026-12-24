@@ -12,7 +12,7 @@ import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { acquireSharedPrivacyLease, measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
+import { acquireSharedPrivacyLease, clearLegacyCompiledPrivacyCaches, hasLegacyCompiledPrivacyCache, measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
 import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
@@ -1293,4 +1293,111 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
     assert.equal(fs.lstatSync(symPaths.legacyCoremlCache).isSymbolicLink(), true, "symlinked legacyCoremlCache must not be removed");
     assert.equal(fs.lstatSync(symPaths.legacyE5rtCache).isSymbolicLink(), true, "symlinked legacyE5rtCache must not be removed");
   }
+});
+
+test("legacy cache protection rejects active privacy-v2 root nested inside or symlink-aliased to legacy cache", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-nested-xdg-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const basePaths = privacyPaths({
+    home,
+    env: { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache"), CFFIXED_USER_HOME: home },
+    platform: "darwin",
+    arch: "arm64",
+  });
+
+  // Case 1: XDG_CACHE_HOME points directly inside legacyE5rtCache, nesting paths.root under legacyE5rtCache.
+  const nestedPaths = privacyPaths({
+    home,
+    env: { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: basePaths.legacyE5rtCache, CFFIXED_USER_HOME: home },
+    platform: "darwin",
+    arch: "arm64",
+  });
+  const activeWeight = path.join(nestedPaths.model, "model.onnx");
+  writeFileSized(activeWeight, Buffer.alloc(2048, 5));
+  assert.equal(hasLegacyCompiledPrivacyCache(nestedPaths), false);
+  assert.equal(await clearLegacyCompiledPrivacyCaches(nestedPaths), false);
+  assert.equal(fs.existsSync(activeWeight), true, "active privacy-v2 root nested inside legacyE5rtCache must never be deleted");
+
+  // Case 2: Symlink ancestor aliases XDG_CACHE_HOME to legacyE5rtCache (lexically distinct, realpath overlapping).
+  if (process.platform !== "win32") {
+    const aliasHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-alias-xdg-"));
+    t.after(() => fs.rmSync(aliasHome, { recursive: true, force: true }));
+    const realLegacyE5rt = privacyPaths({
+      home: aliasHome,
+      env: { XDG_CONFIG_HOME: path.join(aliasHome, "cfg"), XDG_CACHE_HOME: path.join(aliasHome, "cache"), CFFIXED_USER_HOME: aliasHome },
+      platform: "darwin",
+      arch: "arm64",
+    }).legacyE5rtCache;
+    fs.mkdirSync(realLegacyE5rt, { recursive: true });
+    const symlinkedXdg = path.join(aliasHome, "xdg-link");
+    fs.symlinkSync(realLegacyE5rt, symlinkedXdg, "dir");
+    const aliasedPaths = privacyPaths({
+      home: aliasHome,
+      env: { XDG_CONFIG_HOME: path.join(aliasHome, "cfg"), XDG_CACHE_HOME: symlinkedXdg, CFFIXED_USER_HOME: aliasHome },
+      platform: "darwin",
+      arch: "arm64",
+    });
+    const aliasedWeight = path.join(aliasedPaths.model, "model.onnx");
+    writeFileSized(aliasedWeight, Buffer.alloc(2048, 6));
+    assert.equal(hasLegacyCompiledPrivacyCache(aliasedPaths), false);
+    assert.equal(await clearLegacyCompiledPrivacyCaches(aliasedPaths), false);
+    assert.equal(fs.existsSync(aliasedWeight), true, "symlink-aliased active privacy-v2 root must never be deleted");
+  }
+});
+
+test("clear_legacy_cache preserves unrelated privacy actionError on both failure and success", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-preserve-err-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {
+    XDG_CONFIG_HOME: path.join(home, "cfg"),
+    XDG_CACHE_HOME: path.join(home, "cache"),
+    CFFIXED_USER_HOME: home,
+  };
+  const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
+  writeFileSized(path.join(paths.legacyE5rtCache, "bundle.e5"), Buffer.alloc(4096, 3));
+  // Write a corrupted privacy-key so enable fails with ccdx_privacy_key_invalid and sets actionError.
+  const keyFile = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx", "privacy-key");
+  writeFileSized(keyFile, Buffer.from("short"));
+
+  const privacy = createLocalPrivacy({
+    home,
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    model: {
+      snapshot: () => ({ state: "ready", pending_checks: 0 }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => texts.map(() => []),
+      stop: () => {},
+      stopAndWait: async () => ({ drained: true }),
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    },
+  });
+  t.after(() => privacy.close());
+
+  await privacy.action({ action: "enable", revision: privacy.snapshot().revision });
+  await waitPendingDone(privacy);
+  const initialError = privacy.snapshot().error;
+  assert.equal(initialError, "ccdx_privacy_key_invalid", "enable failure must populate snapshot.error");
+
+  // 1. Failed clear_legacy_cache (foreign active lease) must keep the unrelated enable error intact.
+  const foreignLease = await acquireSharedPrivacyLease(paths, { pid: process.pid, workerPid: process.pid });
+  try {
+    await assert.rejects(
+      () => privacy.action({ action: "clear_legacy_cache", revision: privacy.snapshot().revision, confirm_legacy: true }),
+      { code: "ccdx_privacy_shared_cache_busy" },
+    );
+    assert.deepEqual(privacy.snapshot().error, initialError);
+  } finally {
+    foreignLease.release();
+  }
+
+  // 2. Successful clear_legacy_cache must also preserve the unrelated enable error.
+  const cleared = await privacy.action({ action: "clear_legacy_cache", revision: privacy.snapshot().revision, confirm_legacy: true });
+  assert.equal(cleared.cache.legacy_shared_bytes, 0);
+  assert.deepEqual(cleared.error, initialError);
 });

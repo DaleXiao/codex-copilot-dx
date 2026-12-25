@@ -193,3 +193,29 @@ test("Responses compaction input rejection matches vague param:input and Codex i
     assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", `must not emit ccdx_compaction_input_rejected for ${status} ${text}`);
   }
 });
+
+test("explicit structured rejection categories take priority over compaction-compatibility text inference on HTTP 400/422", async () => {
+  const structuredRejections = [
+    [422, { error: { type: "content_policy_violation", message: "Unsupported parameter: compaction_trigger" } }, "content_policy_violation"],
+    [422, { error: { type: "content_policy_violation", param: "input[0].type", message: "Invalid value: 'compaction_trigger'" } }, "content_policy_violation"],
+    [422, { error: { code: "content_policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "content_policy_violation"],
+    [422, { error: { code: "invalid_request_error", type: "content_policy_violation", message: "compaction is unavailable for restricted content" } }, "content_policy_violation"],
+    [400, { error: { code: "ccdx_api_http_400", upstream_code: "content_policy_violation", message: "Unsupported input item type: compaction_trigger" } }, "content_policy_violation"],
+    [422, { error: { code: "context_length_exceeded", message: "compaction is not supported beyond context limit" } }, "context_length_exceeded"],
+    [422, { error: { code: "policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "invalid_request_error"],
+    [422, { error: { code: "model_not_found", message: "compaction is not supported on this model" } }, null],
+    [422, { error: { type: "invalid_request_error", message: "Output blocked by content filtering policy: /responses/compact is unavailable" } }, "content_policy_violation"],
+  ];
+
+  for (const [status, body, expectedCode] of structuredRejections) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    const classified = classifyUpstreamError(body, status);
+    assert.equal(classified?.code ?? null, expectedCode, label);
+    assert.notEqual(classified?.code, "compaction_unavailable", label);
+    assert.equal(isResponsesCompactionInputRejection(status, JSON.stringify(body)), false, label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code ?? null, expectedCode, label);
+    assert.notEqual(reason?.code, "compaction_unavailable", label);
+    assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", label);
+  }
+});

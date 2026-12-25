@@ -164,44 +164,55 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
   return Boolean(matchResponsesInputItemRejection(message));
 }
 
+const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
+
 export function classifyUpstreamError(value,status){
   const error=value?.error??value,text=typeof error==="string"?error:typeof error?.message==="string"?error.message:"";
   if(text.length>65536)return null;
   const param=safeUpstreamParameter(error?.param||error?.parameter);
   const range = /^Range of input length should be\s*\[\s*1\s*,\s*(\d{1,9})\s*\]\.?\s*$/i.exec(text.trim());
   const rawCodes=[error?.code,error?.upstream_code,error?.type].filter(item=>typeof item==="string").map(item=>item.toLowerCase());
-  const nonFallbackCode=rawCodes.some(item=>COMPACTION_NON_FALLBACK_CODES.has(item));
+  const structuredReasons=[error?.code,error?.upstream_code,error?.type].map(item=>safeUpstreamReason(item,status)).filter(Boolean);
+  const explicitStructured=structuredReasons.find(reason=>!GENERIC_STRUCTURED_CODES.has(reason.code))||null;
+  const genericStructured=structuredReasons[0]||null;
+  const nonFallbackCode=Boolean(explicitStructured&&explicitStructured.code!=="compaction_unavailable")
+    ||rawCodes.some(item=>COMPACTION_NON_FALLBACK_CODES.has(item));
   let code;
-  if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
-  else if([400,404,405,422,501].includes(status)&&(["unsupported_compaction","compaction_not_supported"].includes(error?.code)
-    || /^(?:unsupported|unknown|unrecognized) (?:input item(?: type)?|parameter|type)\s*[:=]?\s*["']?compaction_trigger["']?\.?$/i.test(text.trim())
-    || !nonFallbackCode&&!NON_FALLBACK_ERROR_TEXT.test(text)&&COMPACTION_TRIGGER_REJECTION.test(text)
-    || param?.endsWith(".type")&&/compaction_trigger/i.test(text)&&/unsupported|not supported|supported values|unknown type|invalid|must be one of/i.test(text)
-    || /invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)))code="compaction_unavailable";
-  else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
-  else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
-  else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
-  else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
-  else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
-  else if([400,403,422].includes(status)&&/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text))code="content_policy_violation";
+  if(!explicitStructured){
+    if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
+    else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
+    else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
+    else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
+    else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
+    else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
+    else if([400,403,422].includes(status)&&/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text))code="content_policy_violation";
+    else if(!nonFallbackCode&&[400,404,405,422,501].includes(status)&&(
+      ["unsupported_compaction","compaction_not_supported"].includes(error?.code)
+      ||!NON_FALLBACK_ERROR_TEXT.test(text)&&(
+        /^(?:unsupported|unknown|unrecognized) (?:input item(?: type)?|parameter|type)\s*[:=]?\s*["']?compaction_trigger["']?\.?$/i.test(text.trim())
+        ||COMPACTION_TRIGGER_REJECTION.test(text)
+        ||param?.endsWith(".type")&&/compaction_trigger/i.test(text)&&/unsupported|not supported|supported values|unknown type|invalid|must be one of/i.test(text)
+        ||/invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)
+      )
+    ))code="compaction_unavailable";
+  }
   const rawParam=typeof error?.param==="string"?error.param.trim():typeof error?.parameter==="string"?error.parameter.trim():"";
-  const detail = !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;
+  const detail = !explicitStructured && !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;
   const candidateText = text || detail?.text || "";
-  const inputSchemaParam = !code && [400, 422].includes(status)
+  const inputSchemaParam = !explicitStructured && !code && [400, 422].includes(status)
     && !nonFallbackCode
     && !NON_FALLBACK_ERROR_TEXT.test(candidateText)
     && (!rawParam || RESPONSES_INPUT_PARAM.test(rawParam))
     ? (matchResponsesInputItemRejection(candidateText) || (detail?.param && detail.param !== "input" ? detail.param : null))
     : null;
-  const structured=safeUpstreamReason(error?.code,status)||safeUpstreamReason(error?.upstream_code,status)||safeUpstreamReason(error?.type,status);
-  const selected=safeUpstreamReason(code,status)||structured||(inputSchemaParam?safeUpstreamReason("invalid_request_error",status):null);
+  const selected=explicitStructured||safeUpstreamReason(code,status)||genericStructured||(inputSchemaParam?safeUpstreamReason("invalid_request_error",status):null);
   if(!selected)return null;
-  const inferred = code === "output_limit_invalid" ? /\b(max_(?:completion_)?tokens|max_output_tokens)\b/i.exec(text)?.[1]?.toLowerCase()
-    : code === "tool_limit_exceeded" ? "tools"
+  const inferred = selected.code === "output_limit_invalid" ? /\b(max_(?:completion_)?tokens|max_output_tokens)\b/i.exec(text)?.[1]?.toLowerCase()
+    : selected.code === "tool_limit_exceeded" ? "tools"
       : !param && inputSchemaParam && ["invalid_request_error", "unsupported_parameter"].includes(selected.code) ? inputSchemaParam
         : undefined;
   const bounds = {};
-  if (code === "input_length_invalid") bounds.maximum = Number(range[1]);
+  if (selected.code === "input_length_invalid" && range && Number(range[1]) > 0 && Number(range[1]) <= 100000000) bounds.maximum = Number(range[1]);
   if (["input_length_invalid", "output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)
     && Number.isSafeInteger(error?.maximum) && error.maximum > 0 && error.maximum <= 100000000) bounds.maximum = error.maximum;
   if (!bounds.maximum && ["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)) {
@@ -211,7 +222,7 @@ export function classifyUpstreamError(value,status){
     if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) bounds.maximum = n;
   }
   return { ...selected, ...(param || inferred ? { parameter: param || inferred } : {}), ...bounds,
-    message: code === "input_length_invalid" ? `Range of input length should be [1, ${bounds.maximum}].`
+    message: selected.code === "input_length_invalid" && bounds.maximum ? `Range of input length should be [1, ${bounds.maximum}].`
       : selected.message + (param ? " Parameter: " + param + "." : "") + (bounds.maximum ? " Reported maximum: " + bounds.maximum + "." : "") };
 }
 

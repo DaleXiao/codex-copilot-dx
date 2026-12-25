@@ -132,6 +132,23 @@ function statelessSessionPressureRoot(req, body) {
   return null;
 }
 
+// Explicit session credentials only: request cache grouping keys (prompt_cache_key)
+// are shared across conversations for caching and must never authorize CCUI continuation.
+function ccuiContinuationSession(req, body) {
+  const candidates = [
+    req?.headers?.session_id,
+    req?.headers?.["session-id"],
+    req?.headers?.["x-conversation-id"],
+    body?.metadata?.session_id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (trimmed && trimmed.length <= 256 && !/[\u0000-\u001f\u007f]/.test(trimmed)) return `session:${trimmed}`;
+  }
+  return null;
+}
+
 function formatVisualTimeoutError(error, surfaceLabel) {
   error.statusCode = 504;
   error.jsonBody = {
@@ -750,7 +767,7 @@ export function createResponsesHandler(options) {
         : prepared.body?.input;
       const requestContinuation = extractCcuiRequestContinuation({
         sourceScope: ccuiSourceScope,
-        sessionId: statelessSessionPressureRoot(req, prepared.body),
+        sessionId: ccuiContinuationSession(req, prepared.body),
         previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
         input: continuationInput,
       });

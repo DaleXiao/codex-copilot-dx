@@ -135,7 +135,7 @@ function createReader(claim, publish, warn) {
     push(text, final = false) {
       let output = "";
       const emit = value => { advance(value); output += value; };
-      const finishCandidate = newline => {
+      const finishCandidate = (newline, complete = true) => {
         const raw = candidate + record + newline;
         const value = record.length <= maxRecord ? parse(record) : null;
         if (value?.job && claim(value.job)) {
@@ -145,7 +145,12 @@ function createReader(claim, publish, warn) {
           publish?.(job, value);
         } else {
           emit(raw);
-          ordinaryFence = isClosingFence(record, candidateFence) ? null : candidateFence;
+          if (complete) {
+            ordinaryFence = isClosingFence(record, candidateFence) ? null : candidateFence;
+          } else {
+            ordinaryFence = candidateFence;
+            pendingClose = startPendingClose(record, ordinaryFence);
+          }
         }
         candidate = "";
         candidateFence = null;
@@ -153,14 +158,14 @@ function createReader(claim, publish, warn) {
       };
       const readLine = (line, newline, complete) => {
         const raw = line + newline;
-        const match = !ordinaryFence && complete ? header.exec(line) : null;
+        const match = !ordinaryFence && complete && line.length <= maxMarker ? header.exec(line) : null;
         if (match && claim(match[2])) {
           job = match[2];
           ccuiFence = match[1];
           advance(raw, true);
           return;
         }
-        const legacy = !ordinaryFence && newline ? legacyHeader.exec(line) : null;
+        const legacy = !ordinaryFence && newline && line.length <= maxMarker ? legacyHeader.exec(line) : null;
         if (legacy) {
           candidate = raw;
           candidateFence = legacy[1];
@@ -189,7 +194,7 @@ function createReader(claim, publish, warn) {
         if (candidate) {
           record += part;
           if (!complete && record.length <= maxRecord) continue;
-          finishCandidate(newline);
+          finishCandidate(newline, complete);
           atStart = Boolean(newline);
           continue;
         }
@@ -227,9 +232,7 @@ function createReader(claim, publish, warn) {
           continue;
         }
         const line = prefix + part;
-        const trimmed = line.trimStart();
-        if (!complete && line.length <= maxMarker
-          && (trimmed === "" ? line.length <= 3 : /^[`~]/.test(trimmed) && line.length - trimmed.length <= 3)) {
+        if (!complete && line.length <= maxMarker && (/^ {0,3}$/.test(line) || /^ {0,3}[`~]/.test(line))) {
           prefix = line;
           continue;
         }
@@ -243,17 +246,17 @@ function createReader(claim, publish, warn) {
           pendingClose = null;
         }
         pendingOpen = null;
-        if (candidate) finishCandidate("");
+        if (prefix) {
+          readLine(prefix, "", true);
+          prefix = "";
+          atStart = false;
+        }
+        if (candidate) finishCandidate("", true);
         if (job && (record || oversized)) finishRecord();
         if (job) {
           warn?.(job, "unclosed_fence");
           job = null;
           ccuiFence = null;
-        }
-        if (prefix) {
-          readLine(prefix, "", true);
-          prefix = "";
-          atStart = false;
         }
       }
       return output;

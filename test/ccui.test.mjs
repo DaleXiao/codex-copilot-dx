@@ -326,6 +326,58 @@ test("CCUI does not let inline backtick spans trap a following fence, is chunk-b
     });
   }
 
+  // Long CCUI opening fences: exact maxMarker (96) is always parsed; > maxMarker is consistently treated as ordinary Markdown regardless of chunk splits.
+  const longHeaderSplits = [
+    raw => [raw],
+    raw => [raw.slice(0, 44), raw.slice(44)],
+    raw => [raw.slice(0, 50), raw.slice(50)],
+    raw => [raw.slice(0, 96), raw.slice(96)],
+    raw => [raw.slice(0, 97), raw.slice(97)],
+    raw => raw.match(/[\s\S]{1,5}/g),
+    raw => [...raw],
+  ];
+  for (const split of longHeaderSplits) {
+    // Exactly 96 chars: 8 ("```ccui ") + 36 (uuid) + 52 spaces = 96.
+    const exact96 = await replayCcui(job => {
+      const raw = `\`\`\`ccui ${job}${" ".repeat(52)}\n{"key":"b96","label":"B96","value":96}\n\`\`\`\nok\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    assert.equal(exact96.text, "ok\n");
+    assert.equal(exact96.output.text, "ok\n");
+    assert.deepEqual(exact96.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "b96", label: "B96", value: 96 }],
+    });
+
+    // Over 96 chars via trailing spaces (104 chars) and via long backtick fence (101 chars): stream, snapshot, and panel must stay identical.
+    for (const makeRaw of [
+      job => `\`\`\`ccui ${job}${" ".repeat(60)}\n{"key":"over","label":"Over","value":97}\n\`\`\`\nend\n`,
+      job => `${"`".repeat(60)}ccui ${job}\n{"key":"over","label":"Over","value":97}\n${"`".repeat(60)}\nend\n`,
+      job => `\`\`\`ccui${" ".repeat(95)}\n{"job":"${job}","key":"over","label":"Over","value":97}\n\`\`\`\nend\n`,
+    ]) {
+      let rawText;
+      const over = await replayCcui(job => {
+        rawText = makeRaw(job);
+        return { deltas: split(rawText), text: rawText };
+      });
+      assert.equal(over.text, rawText);
+      assert.equal(over.output.text, rawText);
+      assert.deepEqual(over.updates, { status: "live", patches: [] });
+    }
+  }
+
+  // Unclosed CCUI opening header at EOF (no trailing newline) must warn identically whether whole or split.
+  for (const split of [raw => [raw], raw => [raw.slice(0, 12), raw.slice(12)]]) {
+    const eofOpen = await replayCcui(job => {
+      const raw = "```ccui " + job;
+      return { deltas: split(raw), text: raw };
+    });
+    assert.equal(eofOpen.text, "");
+    assert.equal(eofOpen.output.text, "");
+    assert.equal(eofOpen.updates.status, "incomplete");
+    assert.equal(eofOpen.updates.unclosed, true);
+  }
+
   // 4-space indentation is not a CommonMark closing fence, leaving the block unclosed.
   const unclosed = await replayCcui(job => {
     const raw = "before\n```ccui " + job + '\n{"key":"a","label":"A","value":3}\n    ```\nafter\n';
@@ -769,6 +821,53 @@ test("CCUI isolates tool call_id continuation by verified session and source acr
       input: [{ type: "function_call_output", call_id: "call_shared", output: "matched" }],
     }, { originator: "codex_desktop" });
     assert.equal((await call("read_updates", { job: jobAnon, since: 1 })).structuredContent.status, "complete");
+
+    // Shared prompt_cache_key is a cache grouping hint, never a session credential: two sessions sharing prompt_cache_key and call_id stay isolated.
+    const { structuredContent: { job: jobCache } } = await call("open_panel", { title: "Shared cache key" });
+    const cacheRaw = "```ccui " + jobCache + '\n{"key":"c","label":"C","value":5}\n```\n';
+    const cacheMsg = { id: "msg_c1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: cacheRaw }] };
+    const cacheCall = { id: "fc_c1", type: "function_call", call_id: "call_cache_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_c1", output_index: 0, content_index: 0, delta: cacheRaw },
+      { type: "response.completed", response: { id: "resp_cache_a1", status: "completed", output: [cacheMsg, cacheCall] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      input: "Cache session A",
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 0 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_cache_b2", status: "completed", output: [bDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      input: [{ type: "function_call_output", call_id: "call_cache_1", output: "session b result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 1 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_cache_a2", status: "completed", output: [aDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      previous_response_id: "resp_cache_a1",
+      input: [{ type: "function_call_output", call_id: "call_cache_1", output: "session a result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 1 })).structuredContent.status, "complete");
+
+    // Empty/unverified sourceScope never auto-claims a live panel via bare call_id even with matching sessionId.
+    const isolated = createCcuiPanels();
+    const { job: unitJob } = isolated.open({ title: "Unverified source" });
+    const p1 = isolated.projection({ sourceScope: "", sessionId: "session:s1", previousResponseId: null, answeredCallIds: null });
+    p1.event("response.output_text.delta", { delta: "```ccui " + unitJob + '\n{"key":"x","label":"X","value":1}\n```\n' });
+    p1.finish("live", { responseId: "resp_u1", pendingCallIds: new Set(["call_u1"]) });
+    const p2 = isolated.projection({ sourceScope: "", sessionId: "session:s1", previousResponseId: null, answeredCallIds: new Set(["call_u1"]) });
+    p2.finish("complete");
+    assert.equal(isolated.read(unitJob, 0).status, "live");
+
     assert.equal(turns.length, 0);
   } finally { handler.cleanup?.(); }
 });

@@ -222,10 +222,10 @@ export function createCcuiPanels(now = Date.now) {
       if (![...panels.values()].some(panel => panel.status === "live" && !panel.owner)) return null;
       const owner = {};
       const claimed = new Map();
-      const reqSource = typeof requestContext?.sourceScope === "string" ? requestContext.sourceScope : "";
+      const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
       const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
       const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
-      if (requestContext) {
+      if (requestContext && reqSource !== null) {
         for (const [job, panel] of panels) {
           if (panel.status !== "live" || panel.owner || !panel.continuation) continue;
           if (!scopeMatches(panel.continuation)) continue;

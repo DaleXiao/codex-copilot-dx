@@ -5,42 +5,208 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CCUI</title>
   <style>
-    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    :root {
+      color-scheme: light dark;
+      font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --surface: color-mix(in srgb, CanvasText 4.5%, transparent);
+      --surface-strong: color-mix(in srgb, CanvasText 8%, transparent);
+      --border: color-mix(in srgb, CanvasText 13%, transparent);
+      --muted: color-mix(in srgb, CanvasText 62%, transparent);
+      --accent: AccentColor;
+      --warn-bg: color-mix(in srgb, #d97706 14%, transparent);
+      --warn-border: color-mix(in srgb, #d97706 42%, transparent);
+    }
+    * { box-sizing: border-box; }
     body { margin: 0; color: CanvasText; background: transparent; }
-    main { padding: .875rem; max-width: 34rem; }
-    h2 { font-size: 1.0625rem; margin: 0 0 .75rem; }
-    input { display: block; width: min(100%, 24rem); margin: .5rem 0; }
-    output, dd { font-variant-numeric: tabular-nums; }
-    p { margin: .5rem 0; }
-    dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem 1rem; }
-    dt { overflow-wrap: anywhere; }
-    dd { margin: 0; }
+    main { padding: .875rem; max-width: 36rem; display: grid; gap: .75rem; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+    h2 { font-size: 1rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+    .badge {
+      display: inline-flex; align-items: center; gap: .375rem; flex-shrink: 0;
+      padding: .15rem .55rem; border-radius: 999px; font-size: .75rem; font-weight: 500;
+      color: var(--muted); background: var(--surface); border: 1px solid var(--border);
+    }
+    .badge[data-state="live"]::before {
+      content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: var(--accent);
+    }
+    .badge[data-state="warn"] { background: var(--warn-bg); border-color: var(--warn-border); color: CanvasText; }
+    .control {
+      display: grid; gap: .35rem; padding: .65rem .75rem; border-radius: .6rem;
+      background: var(--surface); border: 1px solid var(--border);
+    }
+    .control-head { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; }
+    .control-head label { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+    .control-head output { font-size: .95rem; font-weight: 600; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+    input[type="range"] { display: block; width: 100%; margin: .15rem 0; accent-color: var(--accent); }
+    .bounds { display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .hero {
+      margin: 0; padding: .7rem .85rem; border-radius: .6rem;
+      background: var(--surface-strong); border: 1px solid var(--border);
+      display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; flex-wrap: wrap;
+    }
+    .hero-label { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+    .hero-value { font-size: 1.3rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+    dl {
+      margin: 0; display: grid; gap: .5rem;
+      grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+    }
+    dl:empty { display: none; }
+    .metric {
+      padding: .55rem .7rem; border-radius: .55rem;
+      background: var(--surface); border: 1px solid var(--border);
+      display: grid; gap: .15rem; align-content: start;
+    }
+    dt { font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+    dd { margin: 0; font-size: 1rem; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .status {
+      font-size: .8rem; color: var(--muted); display: block;
+    }
+    .status:empty { display: none; }
+    .status[data-tone="warn"] {
+      color: CanvasText; background: var(--warn-bg); border: 1px solid var(--warn-border);
+      border-radius: .5rem; padding: .45rem .65rem;
+    }
   </style>
 </head>
 <body>
 <main>
-  <h2 id="title">CCUI</h2>
-  <div id="range-editor" hidden>
-    <label id="range-label" for="range-input"></label> <output id="range-value" for="range-input"></output>
+  <header>
+    <h2 id="title">CCUI</h2>
+    <span id="live-badge" class="badge" data-state="idle"></span>
+  </header>
+  <div id="range-editor" class="control" hidden>
+    <div class="control-head">
+      <label id="range-label" for="range-input"></label>
+      <output id="range-value" for="range-input"></output>
+    </div>
     <input id="range-input" type="range" disabled>
+    <div class="bounds">
+      <span id="range-min"></span>
+      <span id="range-max"></span>
+    </div>
   </div>
-  <p id="calculation" aria-live="polite" hidden></p>
+  <div id="calculation" class="hero" aria-live="polite" hidden>
+    <span id="calc-label" class="hero-label"></span>
+    <strong id="calc-value" class="hero-value"></strong>
+  </div>
   <dl id="rows"></dl>
-  <small id="status" role="status"></small>
+  <small id="status" class="status" role="status"></small>
 </main>
 <script>
   const slider = document.getElementById("range-input");
   const rangeValue = document.getElementById("range-value");
+  const rangeMin = document.getElementById("range-min");
+  const rangeMax = document.getElementById("range-max");
   const calculation = document.getElementById("calculation");
+  const calcLabel = document.getElementById("calc-label");
+  const calcValue = document.getElementById("calc-value");
+  const badge = document.getElementById("live-badge");
   const status = document.getElementById("status");
   const rows = document.getElementById("rows");
   const pending = new Map(), metrics = new Map();
   const zh = navigator.language.startsWith("zh");
-  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-  let nextId = 0, revision = 0, panel = null;
+  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
+  let nextId = 0, revision = 0, panel = null, stepDecimals = 0;
   let initialized = false, started = false, stopped = false;
+  let currentStatus = "connecting";
+  const warnings = { truncated: false, dropped: 0, ignored: 0, unclosed: false };
   document.documentElement.lang = zh ? "zh" : "en";
-  status.textContent = zh ? "正在连接" : "Connecting";
+
+  function decimalPlaces(value) {
+    const str = String(value).toLowerCase();
+    const [mantissa, expPart] = str.split("e");
+    const exp = expPart ? Number(expPart) : 0;
+    const dot = mantissa.indexOf(".");
+    const frac = dot < 0 ? 0 : mantissa.length - dot - 1;
+    return Math.max(0, Math.min(8, frac - exp));
+  }
+
+  function formatControlValue(value) {
+    if (!Number.isFinite(value)) return "";
+    if (stepDecimals > 0) {
+      return new Intl.NumberFormat(undefined, {
+        minimumFractionDigits: 0,
+        maximumFractionDigits: Math.max(stepDecimals, 6),
+      }).format(Number(value.toFixed(stepDecimals)));
+    }
+    return format.format(value);
+  }
+
+  function hasWarnings() {
+    return warnings.unclosed || warnings.truncated || warnings.dropped > 0 || warnings.ignored > 0;
+  }
+
+  function renderStatus() {
+    const notes = [];
+    if (warnings.unclosed) {
+      notes.push(zh ? "数据围栏未正常闭合，结果可能不完整。" : "Update fence did not close cleanly; results may be incomplete.");
+    }
+    if (warnings.dropped > 0) {
+      notes.push(zh
+        ? `超出面板上限，已丢弃 ${warnings.dropped} 条更新。`
+        : `Panel limit reached (${warnings.dropped} ${warnings.dropped === 1 ? "update" : "updates"} dropped).`);
+    }
+    if (warnings.ignored > 0) {
+      notes.push(zh
+        ? `已忽略 ${warnings.ignored} 条格式无效的更新。`
+        : `Ignored ${warnings.ignored} invalid ${warnings.ignored === 1 ? "update" : "updates"}.`);
+    }
+    let warnTone = hasWarnings();
+    if (currentStatus === "connecting") {
+      badge.dataset.state = "idle";
+      badge.textContent = zh ? "连接中" : "Connecting";
+      status.textContent = zh ? "正在连接" : "Connecting";
+      status.dataset.tone = "";
+      return;
+    }
+    if (currentStatus === "failed") {
+      badge.dataset.state = "warn";
+      badge.textContent = zh ? "不可用" : "Unavailable";
+      status.textContent = zh ? "无法读取 CCUI 更新" : "CCUI updates are unavailable.";
+      status.dataset.tone = "warn";
+      return;
+    }
+    if (currentStatus === "live") {
+      badge.dataset.state = warnTone ? "warn" : "live";
+      badge.textContent = zh ? "实时更新" : "Live";
+      status.textContent = notes.length ? notes.join(" ") : (metrics.size ? "" : (zh ? "等待更新" : "Waiting for updates"));
+      status.dataset.tone = warnTone ? "warn" : "";
+      return;
+    }
+    if (currentStatus === "complete") {
+      badge.dataset.state = warnTone ? "warn" : "idle";
+      badge.textContent = warnTone ? (zh ? "部分完成" : "Partial") : (zh ? "已完成" : "Complete");
+      if (notes.length) {
+        status.textContent = notes.join(" ");
+        status.dataset.tone = "warn";
+      } else if (!metrics.size) {
+        status.textContent = zh ? "未收到更新" : "No updates received.";
+        status.dataset.tone = "";
+      } else {
+        status.textContent = "";
+        status.dataset.tone = "";
+      }
+      return;
+    }
+    warnTone = true;
+    badge.dataset.state = "warn";
+    badge.textContent = currentStatus === "expired"
+      ? (zh ? "已过期" : "Expired")
+      : currentStatus === "incomplete"
+        ? (zh ? "不完整" : "Incomplete")
+        : (zh ? "已中断" : "Interrupted");
+    if (!notes.length) {
+      notes.push(currentStatus === "expired"
+        ? (zh ? "面板会话已过期。" : "Panel session expired.")
+        : currentStatus === "incomplete"
+          ? (zh ? "更新未完整结束。" : "Updates did not complete cleanly.")
+          : (zh ? "更新已中断。" : "Updates interrupted."));
+    }
+    status.textContent = notes.join(" ");
+    status.dataset.tone = "warn";
+  }
+
+  renderStatus();
 
   const send = msg => parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
   function request(method, params) {
@@ -56,26 +222,44 @@
   }
 
   function renderControls() {
-    if (panel.range) rangeValue.value = slider.value;
+    if (panel.range) rangeValue.value = formatControlValue(slider.valueAsNumber);
     const rule = panel.calculation;
     if (rule?.operation !== "multiply") return;
+    calcLabel.textContent = rule.label;
     const metric = metrics.get(rule.metricKey)?.amount;
-    calculation.textContent = metric === undefined ? (zh ? "等待计算数据" : "Waiting for input data")
-      : `${rule.label} ${format.format(metric * slider.valueAsNumber)}`;
+    if (metric === undefined) {
+      calcValue.textContent = currentStatus === "live" || currentStatus === "connecting"
+        ? (zh ? "等待计算数据" : "Waiting for input data")
+        : (zh ? "未收到计算所需数据" : "No calculation input received.");
+      return;
+    }
+    const product = metric * slider.valueAsNumber;
+    calcValue.textContent = Number.isFinite(product)
+      ? format.format(product)
+      : (zh ? "结果超出显示范围" : "Result out of range");
   }
 
   function apply(patch) {
     if (!metrics.has(patch.key)) {
+      const tile = document.createElement("div");
+      tile.className = "metric";
       const title = document.createElement("dt"), value = document.createElement("dd");
-      rows.append(title, value);
+      tile.append(title, value);
+      rows.append(tile);
       metrics.set(patch.key, { title, value });
     }
     const row = metrics.get(patch.key);
     row.amount = patch.value;
     row.title.textContent = patch.label;
     row.value.textContent = format.format(patch.value);
-    status.textContent = "";
     if (patch.key === panel.calculation?.metricKey) renderControls();
+  }
+
+  function syncDiagnostics(data) {
+    if (data.truncated) warnings.truncated = true;
+    if (Number.isInteger(data.dropped) && data.dropped > warnings.dropped) warnings.dropped = data.dropped;
+    if (Number.isInteger(data.ignored) && data.ignored > warnings.ignored) warnings.ignored = data.ignored;
+    if (data.unclosed) warnings.unclosed = true;
   }
 
   async function follow() {
@@ -91,38 +275,41 @@
         apply(patch);
         revision = patch.revision;
       }
-      if (data.status !== "live") {
-        if (panel.calculation && !metrics.has(panel.calculation.metricKey)) {
-          calculation.textContent = zh ? "未收到计算所需数据" : "No calculation input received.";
-        }
-        status.textContent = data.status === "complete" ? (metrics.size ? "" : (zh ? "未收到更新" : "No updates received."))
-          : (zh ? "更新已结束" : "Updates ended");
-        return;
-      }
+      syncDiagnostics(data);
+      currentStatus = data.status;
+      renderControls();
+      renderStatus();
+      if (data.status !== "live") return;
       await new Promise(resolve => setTimeout(resolve, 300));
     }
   }
 
   function failed() {
-    status.textContent = zh ? "无法读取 CCUI 更新" : "CCUI updates are unavailable.";
+    currentStatus = "failed";
+    renderStatus();
   }
+
   function start() {
     if (!initialized || !panel || started) return;
     started = true;
     document.getElementById("title").textContent = panel.title;
     if (panel.range) {
       const { label, min, max, step, value } = panel.range;
+      stepDecimals = Math.max(decimalPlaces(step), decimalPlaces(min));
       document.getElementById("range-label").textContent = label;
       slider.min = String(min);
       slider.max = String(max);
       slider.step = String(step);
       slider.value = String(value);
       slider.disabled = false;
+      rangeMin.textContent = format.format(min);
+      rangeMax.textContent = format.format(max);
       document.getElementById("range-editor").hidden = false;
     }
     calculation.hidden = !panel.calculation;
-    status.textContent = zh ? "等待更新" : "Waiting for updates";
+    currentStatus = "live";
     renderControls();
+    renderStatus();
     follow().catch(failed);
   }
 
@@ -136,7 +323,7 @@
       if (msg.error) call.reject(Error(msg.error.message));
       else call.resolve(msg.result);
     } else if (msg.method === "ui/notifications/tool-result" && !panel) {
-      if (!msg.params?.structuredContent?.job) { failed();return; }
+      if (!msg.params?.structuredContent?.job) { failed(); return; }
       panel = msg.params.structuredContent;
       start();
     } else if (msg.method === "ping" && "id" in msg) {

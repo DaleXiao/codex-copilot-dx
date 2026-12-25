@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequestAbort, readJsonBody, sendJsonError } from "../http-transport.mjs";
-import { CCUI_LABEL_LIMIT, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
+import { CCUI_LABEL_LIMIT, CCUI_MAX_KEYS, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
 
 export const CCUI_MCP_PATH = "/mcp/ccui";
 const resourceUri = "ui://ccui/panel.html";
@@ -13,20 +13,20 @@ const tools = [
   {
     name: "open_panel",
     description: [
-      "Open a live panel before further analysis when the user can benefit from numeric updates or a range control while data is being computed.",
-      "Use an ordinary Visualize card when data is already available for one delivery.",
-      "After this tool returns, use the job-specific Markdown fence from its result in your visible answer stream. Each complete JSON line in that fence publishes one numeric row.",
+      "Open a live interactive numeric panel early—before further analysis or tool calls—when the user benefits from streaming metric updates or a local range control while results are being computed.",
+      "Use an ordinary Visualize card when all data is already ready for a single static delivery.",
+      "After this tool returns, stream updates in your visible assistant reply using the exact job-specific Markdown fence from the tool result. Reusing a key updates that row in place while keeping the user's local control state intact; updates can continue across intermediate tool calls until the final answer.",
     ].join(" "),
     inputSchema: {
       type: "object", properties: {
         title: label,
         range: {
-          type: "object", description: "Optional local numeric input with a label, bounds, step, and starting value.",
+          type: "object", description: "Optional local numeric slider with a label, bounds, positive step, and starting value (aligned to the slider's step grid if needed).",
           properties: { label, min: number, max: number, value: number, step: { type: "number", exclusiveMinimum: 0, maximum: CCUI_VALUE_LIMIT } },
           required: ["label", "min", "max", "step", "value"], additionalProperties: false,
         },
         calculation: {
-          type: "object", description: "Optional result that multiplies the range value by a named numeric row. Requires a range.",
+          type: "object", description: "Optional highlighted result that multiplies the range value by a named numeric row. Requires a range.",
           properties: { label, metricKey: { type: "string", pattern: CCUI_METRIC_KEY.source }, operation: { type: "string", enum: ["multiply"] } },
           required: ["label", "metricKey", "operation"], additionalProperties: false,
         },
@@ -74,12 +74,22 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
           }
           if (params?.name !== "open_panel") throw Error("Unknown CCUI tool.");
           if (!enabled()) throw Error("Enable CCUI in the CCDX Codex settings.");
-          const data = panels.open(args);
+          const { data, adjustments } = typeof panels.openDetailed === "function"
+            ? panels.openDetailed(args)
+            : { data: panels.open(args), adjustments: null };
           const lines = [
-            "The panel is ready for data. Continue your work in the same turn. Open the update fence with this exact line:",
+            "The panel is ready for live updates. Open the update fence with this exact line:",
             "```ccui " + data.job,
-            "Emit one JSON object per line with a stable key, a readable label, and a finite numeric value. Reuse a key to update its row. Close with three backticks and write explanations outside the fence.",
-            ...(data.calculation ? [`Publish the input for the declared calculation using the key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
+            `Emit one JSON object per line with fields "key", "label", and "value".`,
+            `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
+            "Close with matching backticks (```) on its own line and keep prose explanations outside the fence. Updates stay live across intermediate tool calls until the final answer. Never claim local slider changes modified external data.",
+            ...(data.calculation ? [`Publish the input for the declared calculation using the exact key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
+            ...(adjustments?.snappedValueFrom !== undefined
+              ? [`Initial range value was aligned from ${adjustments.snappedValueFrom} to ${data.range.value} to match min ${data.range.min} and step ${data.range.step}. Use ${data.range.value} in your prose.`]
+              : []),
+            ...(adjustments?.effectiveMax !== undefined
+              ? [`Maximum selectable slider value is ${adjustments.effectiveMax} for min ${data.range.min} and step ${data.range.step}.`]
+              : []),
           ];
           return { structuredContent: data, content: [{ type: "text", text: lines.join("\n") }] };
         } catch (error) {
@@ -91,10 +101,10 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
   }
   return async (req, res) => {
     if (req.method !== "POST") {
-      res.writeHead(405, { Allow: "POST" });res.end();return;
+      res.writeHead(405, { Allow: "POST" }); res.end(); return;
     }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
-      res.writeHead(415);res.end();return;
+      res.writeHead(415); res.end(); return;
     }
     const abort = createRequestAbort(req, res);
     abort.setTimeout(5000);
@@ -106,7 +116,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
         res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request." } }));
         return;
       }
-      if (msg.id === undefined) { res.writeHead(202);res.end();return; }
+      if (msg.id === undefined) { res.writeHead(202); res.end(); return; }
       let payload;
       try { payload = { result: dispatch(msg.method, msg.params) }; }
       catch (error) { payload = { error: { code: error.code ?? -32603, message: error.code ? error.message : "CCUI request failed." } }; }

@@ -239,3 +239,635 @@ test("CCUI panels derive labels, range and calculation from the caller", () => {
   }] }] }, true);
   assert.deepEqual(panels.read(passive.job, 0).patches, [{ revision: 1, key: "unit_price", label: "Change", value: -2.5 }]);
 });
+
+test("CCUI accepts CommonMark indented, longer, and tilde closing fences without hiding trailing prose", async () => {
+  for (const [open, close] of [
+    ["```ccui ", "  ```"],
+    ["```ccui ", "   ```   "],
+    ["```ccui ", "````"],
+    ["  ````ccui ", "  `````"],
+    ["~~~ccui ", "  ~~~~ "],
+  ]) {
+    const reply = await replayCcui(job => {
+      const raw = `before\n${open}${job}\n{"key":"a","label":"A","value":1}\n${close}\nafter\n`;
+      return { deltas: raw.match(/[\s\S]{1,5}/g), text: raw };
+    });
+    assert.equal(reply.text, "before\nafter\n");
+    assert.equal(reply.output.text, "before\nafter\n");
+    assert.deepEqual(reply.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "a", label: "A", value: 1 }],
+    });
+  }
+});
+
+test("CCUI does not let inline backtick spans trap a following fence, is chunk-boundary invariant, and flags unclosed fences as incomplete", async () => {
+  const inlineOk = await replayCcui(job => {
+    const raw = "```inline```\n```ccui " + job + '\n{"key":"a","label":"A","value":2}\n```\nafter\n';
+    return { deltas: [raw], text: raw };
+  });
+  assert.equal(inlineOk.text, "```inline```\nafter\n");
+  assert.deepEqual(inlineOk.updates, {
+    status: "complete",
+    patches: [{ revision: 1, key: "a", label: "A", value: 2 }],
+  });
+
+  // Reviewer repro: inline code exceeding maxMarker (96) split before its closing backticks must match whole-string parsing.
+  const longInlineHead = "```" + "a".repeat(120);
+  const longInlineSplitModes = [
+    raw => [raw],
+    raw => [longInlineHead, raw.slice(longInlineHead.length)],
+    raw => [longInlineHead, "```\n", raw.slice(longInlineHead.length + 4)],
+    raw => raw.match(/[\s\S]{1,5}/g),
+    raw => [...raw],
+  ];
+  for (const split of longInlineSplitModes) {
+    const reply = await replayCcui(job => {
+      const raw = `${longInlineHead}\`\`\`\n\`\`\`ccui ${job}\n{"key":"a","label":"A","value":9}\n\`\`\`\nafter\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expectedText = `${longInlineHead}\`\`\`\nafter\n`;
+    assert.equal(reply.text, expectedText);
+    assert.equal(reply.output.text, expectedText);
+    assert.deepEqual(reply.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "a", label: "A", value: 9 }],
+    });
+  }
+
+  // Long (> maxMarker) ordinary backtick fence opening & closing, plus closing fence with > maxMarker trailing spaces.
+  const longFence = "`".repeat(100);
+  for (const split of [raw => [raw], raw => [raw.slice(0, 97), raw.slice(97)], raw => raw.match(/[\s\S]{1,13}/g)]) {
+    let nestedJob;
+    const nested = await replayCcui(job => {
+      nestedJob = job;
+      const raw = `${longFence}md\n\`\`\`ccui ${job}\n{"key":"ignored","label":"Ignored","value":1}\n\`\`\`\n${longFence}\n\`\`\`ccui ${job}\n{"key":"real","label":"Real","value":4}\n\`\`\`\ndone\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expected = `${longFence}md\n\`\`\`ccui ${nestedJob}\n{"key":"ignored","label":"Ignored","value":1}\n\`\`\`\n${longFence}\ndone\n`;
+    assert.equal(nested.text, expected);
+    assert.equal(nested.output.text, expected);
+    assert.deepEqual(nested.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "real", label: "Real", value: 4 }],
+    });
+
+    const trailingSpaces = " ".repeat(110);
+    const spacedClose = await replayCcui(job => {
+      const raw = `\`\`\`md\nexample\n\`\`\`${trailingSpaces}\n\`\`\`ccui ${job}\n{"key":"after_space","label":"After space","value":6}\n\`\`\`\nend\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expectedSpaced = `\`\`\`md\nexample\n\`\`\`${trailingSpaces}\nend\n`;
+    assert.equal(spacedClose.text, expectedSpaced);
+    assert.equal(spacedClose.output.text, expectedSpaced);
+    assert.deepEqual(spacedClose.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "after_space", label: "After space", value: 6 }],
+    });
+  }
+
+  // Long CCUI opening fences: exact maxMarker (96) is always parsed; > maxMarker is consistently treated as ordinary Markdown regardless of chunk splits.
+  const longHeaderSplits = [
+    raw => [raw],
+    raw => [raw.slice(0, 44), raw.slice(44)],
+    raw => [raw.slice(0, 50), raw.slice(50)],
+    raw => [raw.slice(0, 96), raw.slice(96)],
+    raw => [raw.slice(0, 97), raw.slice(97)],
+    raw => raw.match(/[\s\S]{1,5}/g),
+    raw => [...raw],
+  ];
+  for (const split of longHeaderSplits) {
+    // Exactly 96 chars: 8 ("```ccui ") + 36 (uuid) + 52 spaces = 96.
+    const exact96 = await replayCcui(job => {
+      const raw = `\`\`\`ccui ${job}${" ".repeat(52)}\n{"key":"b96","label":"B96","value":96}\n\`\`\`\nok\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    assert.equal(exact96.text, "ok\n");
+    assert.equal(exact96.output.text, "ok\n");
+    assert.deepEqual(exact96.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "b96", label: "B96", value: 96 }],
+    });
+
+    // Over 96 chars via trailing spaces (104 chars) and via long backtick fence (101 chars): stream, snapshot, and panel must stay identical.
+    for (const makeRaw of [
+      job => `\`\`\`ccui ${job}${" ".repeat(60)}\n{"key":"over","label":"Over","value":97}\n\`\`\`\nend\n`,
+      job => `${"`".repeat(60)}ccui ${job}\n{"key":"over","label":"Over","value":97}\n${"`".repeat(60)}\nend\n`,
+      job => `\`\`\`ccui${" ".repeat(95)}\n{"job":"${job}","key":"over","label":"Over","value":97}\n\`\`\`\nend\n`,
+    ]) {
+      let rawText;
+      const over = await replayCcui(job => {
+        rawText = makeRaw(job);
+        return { deltas: split(rawText), text: rawText };
+      });
+      assert.equal(over.text, rawText);
+      assert.equal(over.output.text, rawText);
+      assert.deepEqual(over.updates, { status: "live", patches: [] });
+    }
+  }
+
+  // Unclosed CCUI opening header at EOF (no trailing newline) must warn identically whether whole or split.
+  for (const split of [raw => [raw], raw => [raw.slice(0, 12), raw.slice(12)]]) {
+    const eofOpen = await replayCcui(job => {
+      const raw = "```ccui " + job;
+      return { deltas: split(raw), text: raw };
+    });
+    assert.equal(eofOpen.text, "");
+    assert.equal(eofOpen.output.text, "");
+    assert.equal(eofOpen.updates.status, "incomplete");
+    assert.equal(eofOpen.updates.unclosed, true);
+  }
+
+  // 4-space indentation is not a CommonMark closing fence, leaving the block unclosed.
+  const unclosed = await replayCcui(job => {
+    const raw = "before\n```ccui " + job + '\n{"key":"a","label":"A","value":3}\n    ```\nafter\n';
+    return { deltas: raw.match(/[\s\S]{1,7}/g), text: raw };
+  });
+  assert.equal(unclosed.text, "before\n");
+  assert.equal(unclosed.updates.status, "incomplete");
+  assert.equal(unclosed.updates.unclosed, true);
+  assert.equal(unclosed.updates.patches[0].value, 3);
+  assert.ok(unclosed.updates.ignored >= 1);
+});
+
+test("CCUI keeps latest values when reusing a key over 64 times and reports truncation past 64 unique keys", () => {
+  const panels = createCcuiPanels();
+  const { job } = panels.open({ title: "Progress" });
+  const projection = panels.projection();
+  const lines = Array.from({ length: 70 }, (_, i) => JSON.stringify({ key: "progress", label: "Progress", value: i })).join("\n");
+  const raw = "```ccui " + job + "\n" + lines + "\n```\nDone.";
+  assert.equal(projection.event("response.output_text.delta", { delta: raw }).delta, "Done.");
+  projection.finish("complete");
+  assert.deepEqual(panels.read(job, 0), {
+    status: "complete",
+    patches: [{ revision: 70, key: "progress", label: "Progress", value: 69 }],
+  });
+  assert.deepEqual(panels.read(job, 70), { status: "complete", patches: [] });
+
+  const { job: wideJob } = panels.open({ title: "Many rows" });
+  const wideProjection = panels.projection();
+  const wideLines = Array.from({ length: 65 }, (_, i) => JSON.stringify({ key: `metric_${i}`, label: `M${i}`, value: i })).join("\n");
+  wideProjection.event("response.output_text.delta", { delta: "```ccui " + wideJob + "\n" + wideLines + "\n```\n" });
+  wideProjection.finish("complete");
+  const wideState = panels.read(wideJob, 0);
+  assert.equal(wideState.status, "complete");
+  assert.equal(wideState.patches.length, 64);
+  assert.equal(wideState.truncated, true);
+  assert.equal(wideState.dropped, 1);
+});
+
+test("CCUI accepts realistic keys and large numbers, discloses generic rules without hardcoded examples, and reports ignored lines", async () => {
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+  });
+  try {
+    const res = await mcp(handler, "tools/call", { name: "open_panel", arguments: { title: "Budget" } });
+    assert.match(res.content[0].text, /"key", "label", and "value"/);
+    assert.match(res.content[0].text, /64 unique keys/);
+    assert.match(res.content[0].text, /1000000000000/);
+    assert.doesNotMatch(res.content[0].text, /unit_price|\b38\b/);
+
+    const calcRes = await mcp(handler, "tools/call", {
+      name: "open_panel",
+      arguments: {
+        title: "Annualized cost",
+        range: { label: "Months", min: 1, max: 12, step: 1, value: 6 },
+        calculation: { label: "Annual spend", metricKey: "monthly_cost", operation: "multiply" },
+      },
+    });
+    assert.match(calcRes.content[0].text, /"monthly_cost"/);
+    assert.doesNotMatch(calcRes.content[0].text, /unit_price|\b38\b/);
+  } finally { handler.cleanup?.(); }
+
+  const panels = createCcuiPanels();
+  const { job } = panels.open({ title: "Revenue" });
+  const projection = panels.projection();
+  const raw = [
+    "```ccui " + job,
+    '{"key":"unit-price","label":"  Unit Price  ","value":1000001}',
+    "",
+    "not-json",
+    '{"key":"bad key","label":"Bad","value":1}',
+    '{"key":"huge","label":"Too big","value":1000000000001}',
+    '{"job":"00000000-0000-0000-0000-000000000000","key":"other","label":"Other","value":5}',
+    "```",
+  ].join("\n") + "\n";
+  projection.event("response.output_text.delta", { delta: raw });
+  projection.finish("complete");
+  assert.deepEqual(panels.read(job, 0), {
+    status: "complete",
+    ignored: 4,
+    patches: [{ revision: 1, key: "unit-price", label: "Unit Price", value: 1000001 }],
+  });
+});
+
+test("CCUI aligns non-stepped range initial values using exact decimal math and notifies the caller", async () => {
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    const aligned = await call("open_panel", {
+      title: "Aligned",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 4 },
+    });
+    assert.equal(aligned.structuredContent.range.value, 3);
+    assert.match(aligned.content[0].text, /aligned from 4 to 3/i);
+    assert.match(aligned.content[0].text, /Maximum selectable slider value is 9/i);
+
+    const tieUp = await call("open_panel", {
+      title: "Halfway tie",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 4.5 },
+    });
+    assert.equal(tieUp.structuredContent.range.value, 6);
+
+    const clampedMax = await call("open_panel", {
+      title: "Clamped max",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 10 },
+    });
+    assert.equal(clampedMax.structuredContent.range.value, 9);
+
+    const neg = await call("open_panel", {
+      title: "Negative",
+      range: { label: "Delta", min: -10, max: 10, step: 3, value: -2 },
+    });
+    assert.equal(neg.structuredContent.range.value, -1);
+
+    const exactDecimal = await call("open_panel", {
+      title: "Decimal",
+      range: { label: "Rate", min: 0.1, max: 1, step: 0.1, value: 0.3 },
+    });
+    assert.equal(exactDecimal.structuredContent.range.value, 0.3);
+    assert.doesNotMatch(exactDecimal.content[0].text, /aligned from/i);
+    assert.doesNotMatch(exactDecimal.content[0].text, /Maximum selectable/i);
+
+    const offsetDecimal = await call("open_panel", {
+      title: "Offset decimal",
+      range: { label: "Offset", min: 0.05, max: 0.95, step: 0.1, value: 0.25 },
+    });
+    assert.equal(offsetDecimal.structuredContent.range.value, 0.25);
+    assert.doesNotMatch(offsetDecimal.content[0].text, /aligned from/i);
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI streams and filters updates on Chat Completions-bridged Codex routes (streaming and JSON)", async () => {
+  const chatChunk = payload => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+  const doneChunk = new TextEncoder().encode("data: [DONE]\n\n");
+  let mode = "stream";
+  let rawText = "";
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => {
+      if (mode === "json") {
+        return new Response(JSON.stringify({
+          id: "chatcmpl_ccui_json",
+          model: "gpt-4o",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: rawText } }],
+        }), { headers: { "content-type": "application/json" } });
+      }
+      const chunks = rawText.match(/[\s\S]{1,7}/g) || [];
+      return new Response(new ReadableStream({
+        start(controller) {
+          for (const content of chunks) {
+            controller.enqueue(chatChunk({
+              id: "chatcmpl_ccui_stream",
+              model: "gpt-4o",
+              choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+            }));
+          }
+          controller.enqueue(chatChunk({
+            id: "chatcmpl_ccui_stream",
+            model: "gpt-4o",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          }));
+          controller.enqueue(doneChunk);
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    const { structuredContent: { job: streamJob } } = await call("open_panel", { title: "Chat stream" });
+    rawText = "Intro.\n```ccui " + streamJob + '\n{"key":"unit-price","label":"Unit price","value":42}\n  ```\n`npm test`';
+    mode = "stream";
+    const streamReply = await invoke(handler, "/v1/responses", { model: "gpt-4o", stream: true, input: "Quote?" },
+      { originator: "codex_desktop" });
+    assert.equal(streamReply.status, 200);
+    const wire = streamReply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(wire.filter(e => e.type === "response.output_text.delta").map(e => e.delta).join(""), "Intro.\n`npm test`");
+    assert.equal(wire.find(e => e.type === "response.completed").response.output[0].content[0].text, "Intro.\n`npm test`");
+    assert.ok(wire.every((event, index) => !index || event.sequence_number > wire[index - 1].sequence_number));
+    assert.deepEqual((await call("read_updates", { job: streamJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "unit-price", label: "Unit price", value: 42 }],
+    });
+
+    const { structuredContent: { job: jsonJob } } = await call("open_panel", { title: "Chat JSON" });
+    rawText = "Before.\n```ccui " + jsonJob + '\n{"key":"tax","label":"Tax","value":7.5}\n```\nAfter.';
+    mode = "json";
+    const jsonReply = await invoke(handler, "/v1/responses", { model: "gpt-4o", stream: false, input: "Tax?" },
+      { originator: "codex_desktop" });
+    assert.equal(jsonReply.status, 200);
+    const parsed = JSON.parse(jsonReply.text);
+    assert.equal(parsed.output[0].content[0].text, "Before.\nAfter.");
+    assert.deepEqual((await call("read_updates", { job: jsonJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "tax", label: "Tax", value: 7.5 }],
+    });
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI stays live across intermediate client tool calls and closes cleanly on the final answer", async () => {
+  const turns = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      const events = turns.shift();
+      return new Response(new ReadableStream({
+        start(controller) {
+          events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    // Scenario 1: Turn 1 updates panel + calls a tool; unrelated chat finishes; Turn 2 updates panel + finishes.
+    const { structuredContent: { job } } = await call("open_panel", { title: "Multi-step" });
+    const msg1Raw = "Checking data...\n```ccui " + job + '\n{"key":"estimate","label":"Estimate","value":50}\n```\n';
+    const msg1Item = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: msg1Raw }] };
+    const call1Item = { id: "fc_1", type: "function_call", call_id: "call_step_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: msg1Raw },
+      { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text: msg1Raw },
+      { type: "response.output_item.done", output_index: 0, item: msg1Item },
+      { type: "response.output_item.done", output_index: 1, item: call1Item },
+      { type: "response.completed", response: { id: "resp_turn_1", status: "completed", output: [msg1Item, call1Item] } },
+    ]);
+
+    const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Analyze" },
+      { originator: "codex_desktop", session_id: "sess_s1" });
+    assert.equal(r1.status, 200);
+    assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "estimate", label: "Estimate", value: 50 }],
+    });
+
+    // Unrelated conversation finishes without touching the active panel.
+    const otherItem = { id: "msg_other", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hi" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_other", output_index: 0, content_index: 0, delta: "Hi" },
+      { type: "response.completed", response: { id: "resp_other", status: "completed", output: [otherItem] } },
+    ]);
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Unrelated" },
+      { originator: "codex_desktop", session_id: "sess_other" });
+    assert.equal((await call("read_updates", { job, since: 1 })).structuredContent.status, "live");
+
+    // Continuation turn sends tool output in the same session, updates the same key, and finishes.
+    const msg2Raw = "```ccui " + job + '\n{"key":"estimate","label":"Final Estimate","value":75}\n```\nDone.';
+    const msg2Item = { id: "msg_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: msg2Raw }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_2", output_index: 0, content_index: 0, delta: msg2Raw },
+      { type: "response.output_text.done", item_id: "msg_2", output_index: 0, content_index: 0, text: msg2Raw },
+      { type: "response.output_item.done", output_index: 0, item: msg2Item },
+      { type: "response.completed", response: { id: "resp_turn_2", status: "completed", output: [msg2Item] } },
+    ]);
+    const r2 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_step_1", output: "{\"ok\":true}" }],
+    }, { originator: "codex_desktop", session_id: "sess_s1" });
+    assert.equal(r2.status, 200);
+    assert.doesNotMatch(r2.text, /ccui |Final Estimate/);
+    assert.deepEqual((await call("read_updates", { job, since: 1 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "estimate", label: "Final Estimate", value: 75 }],
+    });
+
+    // Scenario 2: Continuation turn emits prose only (no second ccui fence) and still closes the panel.
+    const { structuredContent: { job: job2 } } = await call("open_panel", { title: "Prose finish" });
+    const j2Raw = "```ccui " + job2 + '\n{"key":"v","label":"V","value":10}\n```\n';
+    const j2Msg = { id: "msg_j2_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: j2Raw }] };
+    const j2Call = { id: "fc_j2", type: "function_call", call_id: "call_j2_1", name: "verify", arguments: "{}", status: "completed" };
+    const j2Final = { id: "msg_j2_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Verified." }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_j2_1", output_index: 0, content_index: 0, delta: j2Raw },
+      { type: "response.completed", response: { id: "resp_j2_1", status: "completed", output: [j2Msg, j2Call] } },
+    ]);
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_j2_2", output_index: 0, content_index: 0, delta: "Verified." },
+      { type: "response.completed", response: { id: "resp_j2_2", status: "completed", output: [j2Final] } },
+    ]);
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start" },
+      { originator: "codex_desktop", session_id: "sess_s2" });
+    assert.equal((await call("read_updates", { job: job2, since: 0 })).structuredContent.status, "live");
+    await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_j2_1", output: "ok" }],
+    }, { originator: "codex_desktop", session_id: "sess_s2" });
+    assert.equal((await call("read_updates", { job: job2, since: 1 })).structuredContent.status, "complete");
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI isolates tool call_id continuation by verified session and source across interleaved conversations", async () => {
+  const turns = [];
+  const nextSse = () => {
+    const events = turns.shift();
+    return new Response(new ReadableStream({
+      start(controller) {
+        events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const makeProvider = (id, profile) => ({
+    id,
+    profileId: () => profile,
+    compatibility: {},
+    selectModel: (_body, { upstreamModel }) => ({ upstreamModel, forceResponses: true }),
+    route: () => ({ protocol: "openai-responses", profile }),
+    applyRequestPolicies: () => {},
+    registry: { models: [] },
+    client: {
+      responses: async () => nextSse(),
+      responsesCompact: async () => nextSse(),
+      chatCompletions: async () => nextSse(),
+      getCachedModelEndpoints: () => ["/responses"],
+    },
+  });
+  const providerA = makeProvider("github", "github:codex:acct-a");
+  const providerB = makeProvider("m365", "m365:codex:acct-b");
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    providerRuntime: {
+      current: req => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      resolveCodex: (_body, req) => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      selection: () => ({ m365: {} }),
+      validateConversation: () => {},
+      snapshot: () => ({ codex_provider: "github", connections: { providers: [] } }),
+      busy: () => false,
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  const send = async (body, headers) => {
+    const reply = await invoke(handler, "/v1/responses", body, headers);
+    assert.equal(reply.status, 200);
+    return reply;
+  };
+  try {
+    // Session A on provider A opens a panel and pauses waiting for call_1.
+    const { structuredContent: { job: jobA } } = await call("open_panel", { title: "Session A panel" });
+    const aRaw = "```ccui " + jobA + '\n{"key":"step","label":"Step","value":1}\n```\n';
+    const aMsg1 = { id: "msg_a1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: aRaw }] };
+    const aCall = { id: "fc_a1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_a1", output_index: 0, content_index: 0, delta: aRaw },
+      { type: "response.completed", response: { id: "resp_a1", status: "completed", output: [aMsg1, aCall] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Start A" },
+      { originator: "codex_desktop", session_id: "sess_a" });
+    assert.deepEqual((await call("read_updates", { job: jobA, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "step", label: "Step", value: 1 }],
+    });
+
+    // Session B (different session_id, same provider A) also receives call_1, submits output for call_1, and finishes.
+    const bCall = { id: "fc_b1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}", status: "completed" };
+    const bDone = { id: "msg_b2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "B done" }] };
+    turns.push([{ type: "response.completed", response: { id: "resp_b1", status: "completed", output: [bCall] } }]);
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_b2", output_index: 0, content_index: 0, delta: "B done" },
+      { type: "response.completed", response: { id: "resp_b2", status: "completed", output: [bDone] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Start B" },
+      { originator: "codex_desktop", session_id: "sess_b" });
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "b result" }],
+    }, { originator: "codex_desktop", session_id: "sess_b" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Anonymous request (no session_id) with call_1 also cannot hijack Session A's panel.
+    const anonDone = { id: "msg_anon", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Anon" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_anon", output_index: 0, content_index: 0, delta: "Anon" },
+      { type: "response.completed", response: { id: "resp_anon", status: "completed", output: [anonDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "anon result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Same session_id on a different provider/source (provider B) with call_1 also cannot hijack Session A's panel.
+    const otherSourceDone = { id: "msg_pb", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Provider B" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_pb", output_index: 0, content_index: 0, delta: "Provider B" },
+      { type: "response.completed", response: { id: "resp_pb", status: "completed", output: [otherSourceDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "other source result" }],
+    }, { originator: "codex_desktop", session_id: "sess_a", "x-test-provider": "b" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Only Session A on provider A answering call_1 closes Panel A cleanly.
+    const aDone = { id: "msg_a2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "A done" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_a2", output_index: 0, content_index: 0, delta: "A done" },
+      { type: "response.completed", response: { id: "resp_a2", status: "completed", output: [aDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "a result" }],
+    }, { originator: "codex_desktop", session_id: "sess_a" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "complete");
+
+    // Without a session_id, bare call_id never auto-claims another anonymous request, whereas explicit previous_response_id on the same source does.
+    const { structuredContent: { job: jobAnon } } = await call("open_panel", { title: "Anonymous stateful" });
+    const anonRaw = "```ccui " + jobAnon + '\n{"key":"k","label":"K","value":2}\n```\n';
+    const anonMsg = { id: "msg_an1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: anonRaw }] };
+    const anonCall = { id: "fc_an1", type: "function_call", call_id: "call_shared", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_an1", output_index: 0, content_index: 0, delta: anonRaw },
+      { type: "response.completed", response: { id: "resp_an1", status: "completed", output: [anonMsg, anonCall] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Anon start" },
+      { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 0 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_an_other", status: "completed", output: [anonDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_shared", output: "collision" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 1 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_an2", status: "completed", output: [anonDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_an1",
+      input: [{ type: "function_call_output", call_id: "call_shared", output: "matched" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 1 })).structuredContent.status, "complete");
+
+    // Shared prompt_cache_key is a cache grouping hint, never a session credential: two sessions sharing prompt_cache_key and call_id stay isolated.
+    const { structuredContent: { job: jobCache } } = await call("open_panel", { title: "Shared cache key" });
+    const cacheRaw = "```ccui " + jobCache + '\n{"key":"c","label":"C","value":5}\n```\n';
+    const cacheMsg = { id: "msg_c1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: cacheRaw }] };
+    const cacheCall = { id: "fc_c1", type: "function_call", call_id: "call_cache_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_c1", output_index: 0, content_index: 0, delta: cacheRaw },
+      { type: "response.completed", response: { id: "resp_cache_a1", status: "completed", output: [cacheMsg, cacheCall] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      input: "Cache session A",
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 0 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_cache_b2", status: "completed", output: [bDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      input: [{ type: "function_call_output", call_id: "call_cache_1", output: "session b result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 1 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_cache_a2", status: "completed", output: [aDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      prompt_cache_key: "shared_workspace_cache",
+      previous_response_id: "resp_cache_a1",
+      input: [{ type: "function_call_output", call_id: "call_cache_1", output: "session a result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobCache, since: 1 })).structuredContent.status, "complete");
+
+    // Empty/unverified sourceScope never auto-claims a live panel via bare call_id even with matching sessionId.
+    const isolated = createCcuiPanels();
+    const { job: unitJob } = isolated.open({ title: "Unverified source" });
+    const p1 = isolated.projection({ sourceScope: "", sessionId: "session:s1", previousResponseId: null, answeredCallIds: null });
+    p1.event("response.output_text.delta", { delta: "```ccui " + unitJob + '\n{"key":"x","label":"X","value":1}\n```\n' });
+    p1.finish("live", { responseId: "resp_u1", pendingCallIds: new Set(["call_u1"]) });
+    const p2 = isolated.projection({ sourceScope: "", sessionId: "session:s1", previousResponseId: null, answeredCallIds: new Set(["call_u1"]) });
+    p2.finish("complete");
+    assert.equal(isolated.read(unitJob, 0).status, "live");
+
+    assert.equal(turns.length, 0);
+  } finally { handler.cleanup?.(); }
+});

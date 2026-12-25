@@ -51,6 +51,7 @@ import {
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
 import { recordResponsesUsage } from "./usage-store.mjs";
 import { COMPACTION_USAGE_RECORDED } from "./context-compaction.mjs";
+import { ccuiResponseOutcome } from "./ccui/panels.mjs";
 import { status } from "./status.mjs";
 
 const SSE_WRITE_BATCH_BYTES = 64 * 1024;
@@ -222,6 +223,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       ccui: options.ccuiProjection?.(),
     };
     const transformer = createResponseSseTransformer(streamState);
+    let retrying = false;
     let holdPrelude = streamRetryEligible;
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     const prelude = [];
@@ -318,6 +320,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         });
       }
       if (retry) {
+        retrying = true;
         prelude.length = 0;
         preludeBytes = 0;
         preludeHasTerminal = false;
@@ -400,7 +403,13 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       }
       return { successful: false, compacted: false };
     } finally {
-      streamState.ccui?.finish(streamState.completed ? "complete" : "interrupted");
+      if (streamState.ccui) {
+        if (retrying) streamState.ccui.finish("retry");
+        else {
+          const outcome = ccuiResponseOutcome(streamState.completed?.response);
+          streamState.ccui.finish(outcome.status, outcome.continuation);
+        }
+      }
       keepalive.stop();
       await closeReader();
     }
@@ -508,7 +517,8 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         const ccui = options.ccuiProjection?.();
         if (ccui) {
           response = ccui.response(response, true);
-          ccui.finish(response.status === "completed" ? "complete" : "interrupted");
+          const outcome = ccuiResponseOutcome(response);
+          ccui.finish(outcome.status, outcome.continuation);
         }
       }
       markToolActivity(response);

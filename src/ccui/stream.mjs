@@ -1,17 +1,68 @@
 import { createHash } from "node:crypto";
 
-const header = /^```ccui ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\r?$/;
-const legacyHeader = /^```ccui[ \t]*\r?$/;
+const header = /^(?: {0,3})(`{3,}|~{3,})ccui ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})[ \t]*\r?$/;
+const legacyHeader = /^(?: {0,3})(`{3,}|~{3,})ccui[ \t]*\r?$/;
 const fence = /^(?: {0,3})(`{3,}|~{3,})/;
-const maxMarker = 80;
+const ccuiMarkerPattern = /[`~]{3}ccui/;
+const maxMarker = 96;
 const maxRecord = 2048;
 
-function createReader(claim, publish) {
+function openingFence(line) {
+  const match = fence.exec(line);
+  if (!match) return null;
+  const marker = match[1];
+  // CommonMark: backtick code fence info strings cannot contain backticks.
+  if (marker[0] === "`" && line.slice(match[0].length).includes("`")) return null;
+  return marker;
+}
+
+function isClosingFence(line, opening) {
+  if (!opening) return false;
+  const match = fence.exec(line);
+  if (!match) return false;
+  const closing = match[1];
+  return closing[0] === opening[0]
+    && closing.length >= opening.length
+    && /^[ \t]*\r?$/.test(line.slice(match[0].length));
+}
+
+function startPendingClose(line, opening) {
+  const match = fence.exec(line);
+  if (!match || match[1][0] !== opening[0]) return null;
+  const count = match[1].length;
+  const rest = line.slice(match[0].length);
+  if (rest === "") return { mode: "fence", count };
+  if (count < opening.length || !/^[ \t]*\r?$/.test(rest)) return null;
+  return { mode: rest.endsWith("\r") ? "cr" : "space", count };
+}
+
+function advancePendingClose(state, part, fenceChar) {
+  let i = 0;
+  let { mode, count } = state;
+  if (mode === "fence") {
+    while (i < part.length && part[i] === fenceChar) { i++; count++; }
+    if (i < part.length) mode = "space";
+  }
+  if (mode === "space") {
+    while (i < part.length && (part[i] === " " || part[i] === "\t")) i++;
+    if (i === part.length) return { mode: "space", count };
+    if (part[i] === "\r" && i === part.length - 1) return { mode: "cr", count };
+    return null;
+  }
+  if (mode === "cr") return part.length === 0 ? { mode: "cr", count } : null;
+  return { mode, count };
+}
+
+function createReader(claim, publish, warn) {
   let atStart = true;
   let prefix = "";
   let ordinaryFence = null;
+  let pendingOpen = null;
+  let pendingClose = null;
   let candidate = "";
+  let candidateFence = null;
   let job = null;
+  let ccuiFence = null;
   let record = "";
   let oversized = false;
   let offset = 0;
@@ -41,12 +92,16 @@ function createReader(claim, publish) {
   }
 
   function finishRecord() {
-    if (!oversized) {
-      if (record.trimEnd() === "```") job = null;
-      else if (publish) {
-        const value = parse(record);
-        if (value && (value.job === undefined || value.job === job)) publish(job, value);
-      }
+    if (oversized) {
+      warn?.(job, "oversized_record");
+    } else if (isClosingFence(record, ccuiFence)) {
+      job = null;
+      ccuiFence = null;
+    } else if (record.trim() !== "" && publish) {
+      const value = parse(record);
+      if (!value) warn?.(job, "invalid_json");
+      else if (value.job !== undefined && value.job !== job) warn?.(job, "job_mismatch");
+      else publish(job, value);
     }
     record = "";
     oversized = false;
@@ -79,37 +134,54 @@ function createReader(claim, publish) {
     },
     push(text, final = false) {
       let output = "";
-      const emit = value => { advance(value);output += value; };
-      const finishCandidate = newline => {
+      const emit = value => { advance(value); output += value; };
+      const finishCandidate = (newline, complete = true) => {
         const raw = candidate + record + newline;
         const value = record.length <= maxRecord ? parse(record) : null;
         if (value?.job && claim(value.job)) {
           job = value.job;
+          ccuiFence = candidateFence;
           advance(raw, true);
           publish?.(job, value);
         } else {
           emit(raw);
-          ordinaryFence = record.trimEnd() === "```" ? null : "```";
+          if (complete) {
+            ordinaryFence = isClosingFence(record, candidateFence) ? null : candidateFence;
+          } else {
+            ordinaryFence = candidateFence;
+            pendingClose = startPendingClose(record, ordinaryFence);
+          }
         }
         candidate = "";
+        candidateFence = null;
         record = "";
       };
       const readLine = (line, newline, complete) => {
         const raw = line + newline;
-        const token = !ordinaryFence && complete ? header.exec(line)?.[1] : null;
-        if (token && claim(token)) {
-          job = token;
+        const match = !ordinaryFence && complete && line.length <= maxMarker ? header.exec(line) : null;
+        if (match && claim(match[2])) {
+          job = match[2];
+          ccuiFence = match[1];
           advance(raw, true);
           return;
         }
-        if (!ordinaryFence && newline && legacyHeader.test(line)) {
+        const legacy = !ordinaryFence && newline && line.length <= maxMarker ? legacyHeader.exec(line) : null;
+        if (legacy) {
           candidate = raw;
+          candidateFence = legacy[1];
           return;
         }
-        const marker = fence.exec(line)?.[1];
-        if (!ordinaryFence) ordinaryFence = marker ?? null;
-        else if (complete && marker?.startsWith(ordinaryFence)
-          && line.trim().length === marker.length) ordinaryFence = null;
+        if (!ordinaryFence) {
+          const open = fence.exec(line);
+          ordinaryFence = openingFence(line);
+          if (!complete && ordinaryFence) {
+            pendingOpen = open[0].length === line.length ? "fence" : ordinaryFence[0] === "`" ? "info" : null;
+          }
+        } else if (complete) {
+          if (isClosingFence(line, ordinaryFence)) ordinaryFence = null;
+        } else {
+          pendingClose = startPendingClose(line, ordinaryFence);
+        }
         emit(raw);
       };
       for (let cursor = 0; cursor < text.length;) {
@@ -122,27 +194,45 @@ function createReader(claim, publish) {
         if (candidate) {
           record += part;
           if (!complete && record.length <= maxRecord) continue;
-          finishCandidate(newline);
+          finishCandidate(newline, complete);
           atStart = Boolean(newline);
           continue;
         }
         if (job) {
           advance(part + newline, true);
           if (!oversized && record.length + part.length <= maxRecord) record += part;
-          else { record = "";oversized = true; }
+          else { record = ""; oversized = true; }
           if (complete) finishRecord();
           atStart = Boolean(newline);
           continue;
         }
         if (!atStart) {
+          if (pendingOpen) {
+            let idx = 0;
+            if (pendingOpen === "fence") {
+              while (idx < part.length && part[idx] === ordinaryFence[0]) idx++;
+              if (idx > 0) ordinaryFence += part.slice(0, idx);
+              if (idx < part.length) pendingOpen = ordinaryFence[0] === "`" ? "info" : null;
+            }
+            if (pendingOpen === "info" && part.slice(idx).includes("`")) {
+              ordinaryFence = null;
+              pendingOpen = null;
+            }
+            if (complete) pendingOpen = null;
+          }
+          if (pendingClose) {
+            pendingClose = advancePendingClose(pendingClose, part, ordinaryFence[0]);
+            if (complete && pendingClose) {
+              if (pendingClose.count >= ordinaryFence.length) ordinaryFence = null;
+              pendingClose = null;
+            }
+          }
           emit(part + newline);
           atStart = Boolean(newline);
           continue;
         }
         const line = prefix + part;
-        const trimmed = line.trimStart();
-        if (!complete && line.length <= maxMarker
-          && (trimmed === "" ? line.length <= 3 : /^[`~]/.test(trimmed) && line.length - trimmed.length <= 3)) {
+        if (!complete && line.length <= maxMarker && (/^ {0,3}$/.test(line) || /^ {0,3}[`~]/.test(line))) {
           prefix = line;
           continue;
         }
@@ -151,12 +241,22 @@ function createReader(claim, publish) {
         readLine(line, newline, complete);
       }
       if (final) {
-        if (candidate) finishCandidate("");
-        if (job && (record || oversized)) finishRecord();
+        if (pendingClose) {
+          if (pendingClose.count >= ordinaryFence.length) ordinaryFence = null;
+          pendingClose = null;
+        }
+        pendingOpen = null;
         if (prefix) {
           readLine(prefix, "", true);
           prefix = "";
           atStart = false;
+        }
+        if (candidate) finishCandidate("", true);
+        if (job && (record || oversized)) finishRecord();
+        if (job) {
+          warn?.(job, "unclosed_fence");
+          job = null;
+          ccuiFence = null;
         }
       }
       return output;
@@ -164,7 +264,7 @@ function createReader(claim, publish) {
   };
 }
 
-export function createCcuiProjection({ claim, patch, finish }) {
+export function createCcuiProjection({ claim, patch, warn, finish }) {
   const readers = new Map();
   const readerFor = ({ output_index, item_id, content_index = 0 }, create = true) => {
     const indexKey = Number.isSafeInteger(output_index) ? `index:${output_index}:${content_index}` : null;
@@ -172,7 +272,7 @@ export function createCcuiProjection({ claim, patch, finish }) {
     const key = indexKey ?? idKey ?? `index:0:${content_index}`;
     let state = readers.get(key) ?? readers.get(idKey);
     if (!state && create) {
-      state = { reader: createReader(claim, patch), hash: createHash("sha256"), received: 0, streamed: false, omittedAnnotations: null };
+      state = { reader: createReader(claim, patch, warn), hash: createHash("sha256"), received: 0, streamed: false, omittedAnnotations: null };
     }
     if (state) {
       readers.set(key, state);
@@ -197,7 +297,7 @@ export function createCcuiProjection({ claim, patch, finish }) {
   };
   const field = (object, key) => {
     const value = object[key];
-    if (typeof value !== "string" || !value.includes("```ccui")) return object;
+    if (typeof value !== "string" || !ccuiMarkerPattern.test(value)) return object;
     const reader = createReader(claim);
     const text = reader.push(value, true);
     if (!reader.filtered) return object;

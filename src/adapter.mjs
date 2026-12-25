@@ -21,7 +21,7 @@ import { ADAPTER_HEALTH_PATH, ADAPTER_PREDICTION_FIX_PATH, adapterHealthPayload 
 import { ACTIVITY_EVENTS_PATH, createActivityEvents } from "./activity-events.mjs";
 import { runtimeUsageSnapshot } from "./usage-store.mjs";
 import { createManagementHandler, isManagementRoute } from "./management-routes.mjs";
-import { createOptionalRoutes, isOptionalRoute, DASHBOARD_PATHS, DASHBOARD_API_PATHS } from "./optional-routes.mjs";
+import { createOptionalRoutes, isOptionalRoute, isWellKnownDiscoveryRoute, DASHBOARD_PATHS, DASHBOARD_API_PATHS } from "./optional-routes.mjs";
 import { createResponsesCompactHandler, createResponsesHandler } from "./responses-handler.mjs";
 import { createResponsesImagePressureController } from "./responses-image-pressure.mjs";
 import { createResponseFailureDiagnostics, createHttpFailureDiagnostics, buildHttpFailureDetails, isDiscoveryRequest } from "./response-failures.mjs";
@@ -255,7 +255,8 @@ function createRequestLifecycle(req, res, pathname, requestId, options, { reques
   const trackRequest = routeName !== "antigravity_control"
     && !NON_TRACKED_PATHS.has(pathname)
     && !DASHBOARD_API_PATHS.has(pathname)
-    && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname));
+    && !((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname))
+    && !isWellKnownDiscoveryRoute(req.method, pathname);
   const complete = trackRequest ? requestMetrics.begin(routeName) : () => {};
   const purpose = requestPurpose(req.headers["x-ccdx-purpose"]);
   const attribution = routeName === "responses" || routeName === "responses_compact" ? hostedCodexAttribution(req.headers) : undefined;

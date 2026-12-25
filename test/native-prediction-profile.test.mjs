@@ -6,9 +6,9 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
-import { predictionPaths, readPredictionSettings, writePredictionSettings, assertPredictionProxyCompatible,
-  createPredictionCertificate, readPredictionCertificate, updatePredictionTrust, predictionTrustMetadata,
-  assertCodexClosed } from "../src/native-prediction-profile.mjs";
+import { PREDICTION_CERT_RENEW_WINDOW_DAYS, predictionPaths, readPredictionSettings, writePredictionSettings,
+  assertPredictionProxyCompatible, createPredictionCertificate, readPredictionCertificate, updatePredictionTrust,
+  predictionTrustMetadata, assertCodexClosed } from "../src/native-prediction-profile.mjs";
 import { runPredictionCommand, startNativePrediction } from "../src/native-prediction.mjs";
 import { parseCliArgs, cliHelp } from "../src/cli-options.mjs";
 
@@ -315,4 +315,224 @@ test("a first-start preference conflict closes its uncommitted listener rather t
   });
   await assert.rejects(startNativePrediction(run), /Prediction setup changed during startup/);
   assert.equal(readPredictionSettings(opts).bridgePort, undefined);
+});
+
+test("readPredictionCertificate reports expiry metadata, enforces renewWithinDays, and distinguishes expired vs expiringSoon", async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const created = createPredictionCertificate(paths.directory);
+  const fresh = readPredictionCertificate(paths.directory);
+  assert.equal(fresh.hash, created.hash);
+  assert.equal(fresh.expired, false);
+  assert.equal(fresh.expiringSoon, false);
+  assert.ok(Number.isFinite(Date.parse(fresh.validTo)));
+  assert.ok(Number.isFinite(Date.parse(fresh.caValidTo)));
+  const expiresAtMs = Math.min(Date.parse(fresh.validTo), Date.parse(fresh.caValidTo));
+  assert.equal(fresh.expiresAt, new Date(expiresAtMs).toISOString());
+  assert.ok(fresh.daysRemaining > PREDICTION_CERT_RENEW_WINDOW_DAYS);
+  assert.equal(readPredictionCertificate(paths.directory, { renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS }).hash, created.hash);
+
+  const dayMs = 86_400_000;
+  const justOutside = readPredictionCertificate(paths.directory, {
+    now: expiresAtMs - (PREDICTION_CERT_RENEW_WINDOW_DAYS * dayMs + 1),
+    renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS,
+  });
+  assert.equal(justOutside.expired, false);
+  assert.equal(justOutside.expiringSoon, false);
+
+  const onBoundaryNow = expiresAtMs - PREDICTION_CERT_RENEW_WINDOW_DAYS * dayMs;
+  const onBoundary = readPredictionCertificate(paths.directory, { now: onBoundaryNow });
+  assert.equal(onBoundary.expired, false);
+  assert.equal(onBoundary.expiringSoon, true);
+  assert.equal(onBoundary.daysRemaining, PREDICTION_CERT_RENEW_WINDOW_DAYS);
+  assert.throws(() => readPredictionCertificate(paths.directory, {
+    now: onBoundaryNow,
+    renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS,
+  }), /needs renewal/);
+  assert.equal(readPredictionCertificate(paths.directory, {
+    now: onBoundaryNow,
+    renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS,
+    allowExpired: true,
+  }).expiringSoon, true);
+
+  const subDay = readPredictionCertificate(paths.directory, { now: expiresAtMs - 12 * 3_600_000 });
+  assert.equal(subDay.expired, false);
+  assert.equal(subDay.expiringSoon, true);
+  assert.equal(subDay.daysRemaining, 0);
+
+  assert.throws(() => readPredictionCertificate(paths.directory, { now: expiresAtMs }), /needs renewal/);
+  const exactExpired = readPredictionCertificate(paths.directory, { now: expiresAtMs, allowExpired: true });
+  assert.equal(exactExpired.expired, true);
+  assert.equal(exactExpired.expiringSoon, false);
+  assert.equal(exactExpired.daysRemaining, 0);
+
+  const pastExpired = readPredictionCertificate(paths.directory, { now: expiresAtMs + 2 * dayMs, allowExpired: true });
+  assert.equal(pastExpired.expired, true);
+  assert.equal(pastExpired.expiringSoon, false);
+  assert.equal(pastExpired.daysRemaining, -2);
+});
+
+test("readPredictionCertificate checks CA expiry when the CA expires before the leaf certificate", { skip: process.platform === "win32" && "macOS/POSIX OpenSSL certificate fixtures" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const shortCa = (command, args, options) => {
+    if (args[0] === "req" && args[1] === "-x509") {
+      const next = [...args];
+      const idx = next.indexOf("-days");
+      if (idx !== -1) next[idx + 1] = "7";
+      return execFileSync(command, next, options);
+    }
+    return execFileSync(command, args, options);
+  };
+  const cert = createPredictionCertificate(paths.directory, { exec: shortCa });
+  assert.ok(Date.parse(cert.caValidTo) < Date.parse(cert.validTo));
+  assert.equal(cert.expiresAt, cert.caValidTo);
+  assert.equal(cert.expired, false);
+  assert.equal(cert.expiringSoon, true);
+  assert.ok(cert.daysRemaining >= 5 && cert.daysRemaining <= 7);
+  assert.throws(() => readPredictionCertificate(paths.directory, { renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS }), /needs renewal/);
+
+  const afterCaExpiry = Date.parse(cert.caValidTo) + 60_000;
+  assert.ok(afterCaExpiry < Date.parse(cert.validTo), "leaf certificate must still be valid when testing CA expiry");
+  assert.throws(() => readPredictionCertificate(paths.directory, { now: afterCaExpiry }), /needs renewal/);
+  const allowed = readPredictionCertificate(paths.directory, { now: afterCaExpiry, allowExpired: true });
+  assert.equal(allowed.expired, true);
+  assert.equal(allowed.expiringSoon, false);
+  assert.equal(allowed.expiresAt, cert.caValidTo);
+});
+
+test("prediction status reports certificate expiry and warns on expiring-soon, expired, corrupt, or missing certificates", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app };
+  await runPredictionCommand({ ...run, action: "on", output() {} });
+  const settings = readPredictionSettings(opts);
+  const cert = readPredictionCertificate(settings.credentialsDirectory, { platform: "darwin" });
+  const expiresAtMs = Date.parse(cert.expiresAt);
+  const expiryDate = cert.expiresAt.slice(0, 10);
+
+  const statusText = async (extra = {}) => {
+    const lines = [];
+    await runPredictionCommand({ ...run, action: "status", output: line => lines.push(line), ...extra });
+    return lines.join("\n");
+  };
+
+  const healthy = await statusText();
+  assert.match(healthy, new RegExp(`Prediction certificate: valid until ${expiryDate} \\(\\d+ days remaining\\)`));
+  assert.doesNotMatch(healthy, /Warning: Prediction certificate/);
+
+  const expiringSoon = await statusText({ now: expiresAtMs - 5 * 86_400_000 });
+  assert.match(expiringSoon, new RegExp(`Warning: Prediction certificate expires on ${expiryDate} \\(5 days remaining\\)`));
+  assert.match(expiringSoon, /Quit Codex and run ccdx app codex prediction setup/);
+
+  const expiringSubDay = await statusText({ now: expiresAtMs - 6 * 3_600_000 });
+  assert.match(expiringSubDay, new RegExp(`Warning: Prediction certificate expires on ${expiryDate} \\(less than 1 day remaining\\)`));
+  assert.match(expiringSubDay, /Quit Codex and run ccdx app codex prediction setup/);
+
+  const expired = await statusText({ now: expiresAtMs + 86_400_000 });
+  assert.match(expired, new RegExp(`Warning: Prediction certificate expired on ${expiryDate}`));
+  assert.match(expired, /Quit Codex and run ccdx app codex prediction setup/);
+
+  const certFile = path.join(settings.credentialsDirectory, "bridge.pem");
+  fs.writeFileSync(certFile, "corrupt pem data");
+  const corrupt = await statusText();
+  assert.match(corrupt, /Warning: Prediction certificate could not be read/);
+  assert.match(corrupt, /Quit Codex and run ccdx app codex prediction setup/);
+
+  fs.unlinkSync(certFile);
+  const missing = await statusText();
+  assert.match(missing, /Warning: Prediction certificate files are missing/);
+  assert.match(missing, /Quit Codex and run ccdx app codex prediction setup/);
+});
+
+test("prediction setup proactively rotates certificates within 14 days while keeping fresh certificates unchanged", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  writePredictionSettings({ ...initial, bridgePort: 43210 }, opts);
+  const db = new DatabaseSync(paths.store);
+  db.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  db.close();
+
+  // Fresh certificate: repeated setup keeps existing credentials and trust intact.
+  await runPredictionCommand({ ...run, action: "on" });
+  const unchanged = readPredictionSettings(opts);
+  assert.equal(unchanged.certificateHash, initial.certificateHash);
+  assert.equal(unchanged.credentialsDirectory, initial.credentialsDirectory);
+
+  const initialCert = readPredictionCertificate(initial.credentialsDirectory, { platform: "darwin" });
+  const withinWindowNow = Date.parse(initialCert.expiresAt) - 10 * 86_400_000;
+
+  // Running Codex App still blocks rotation without modifying trust or files.
+  await assert.rejects(runPredictionCommand({ ...run, action: "on", now: withinWindowNow, exec() { return "42"; } }), /Quit Codex/);
+  assert.equal(readPredictionSettings(opts).certificateHash, initial.certificateHash);
+  assert.equal(fs.existsSync(initial.credentialsDirectory), true);
+
+  // With Codex closed, setup proactively rotates credentials and atomically updates trust.
+  await runPredictionCommand({ ...run, action: "on", now: withinWindowNow });
+  const rotated = readPredictionSettings(opts);
+  assert.notEqual(rotated.certificateHash, initial.certificateHash);
+  assert.notEqual(rotated.credentialsDirectory, initial.credentialsDirectory);
+  assert.equal(rotated.bridgePort, 43210);
+  assert.equal(fs.existsSync(initial.credentialsDirectory), false);
+  const afterDb = new DatabaseSync(paths.store, { readOnly: true });
+  const hashes = afterDb.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex);
+  afterDb.close();
+  assert.deepEqual(hashes, [rotated.certificateHash, "UNRELATED"].sort());
+
+  // Also verify real wall-clock rotation of a short-lived (7-day) leaf certificate.
+  const shortDir = path.join(paths.directory, "credentials-short7d");
+  const shortLeaf = (command, args, options) => {
+    if (args[0] === "x509") {
+      const next = [...args];
+      const idx = next.indexOf("-days");
+      if (idx !== -1) next[idx + 1] = "7";
+      return execFileSync(command, next, options);
+    }
+    return execFileSync(command, args, options);
+  };
+  const shortCert = createPredictionCertificate(shortDir, { exec: shortLeaf });
+  assert.equal(shortCert.expiringSoon, true);
+  const rotatedCert = readPredictionCertificate(rotated.credentialsDirectory, { platform: "darwin" });
+  await updatePredictionTrust(paths.store, rotatedCert, { remove: true });
+  await updatePredictionTrust(paths.store, shortCert);
+  writePredictionSettings({ ...rotated, certificateHash: shortCert.hash, credentialsDirectory: shortDir }, opts);
+  await runPredictionCommand({ ...run, action: "on" });
+  const renewed = readPredictionSettings(opts);
+  assert.notEqual(renewed.certificateHash, shortCert.hash);
+  assert.equal(fs.existsSync(shortDir), false);
+  const renewedCert = readPredictionCertificate(renewed.credentialsDirectory, { platform: "darwin" });
+  assert.equal(renewedCert.expiringSoon, false);
+  assert.ok(renewedCert.daysRemaining > 80);
+});
+
+test("startNativePrediction emits a warning when the prediction certificate is expiring soon", { skip: process.platform === "win32" }, async t => {
+  const opts = fixture(t), archive = path.join(opts.root, "app.asar");
+  fs.writeFileSync(archive, "synthetic App identity");
+  const stat = fs.statSync(archive), verified = { ...app, archive, size: stat.size, mtimeMs: stat.mtimeMs };
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => verified, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const settings = readPredictionSettings(opts);
+  const cert = readPredictionCertificate(settings.credentialsDirectory, { platform: "darwin" });
+  const expiresAtMs = Date.parse(cert.expiresAt);
+  const expiryDate = cert.expiresAt.slice(0, 10);
+
+  const freshWarnings = [];
+  const freshBridge = await startNativePrediction({ ...run, warning: msg => freshWarnings.push(msg) });
+  t.after(async () => freshBridge?.close());
+  await freshBridge.close();
+  assert.equal(freshWarnings.some(msg => /Prediction certificate expires/.test(msg)), false);
+
+  const soonWarnings = [];
+  const soonBridge = await startNativePrediction({
+    ...run,
+    now: expiresAtMs - 6 * 86_400_000,
+    warning: msg => soonWarnings.push(msg),
+  });
+  t.after(async () => soonBridge?.close());
+  await soonBridge.close();
+  const certWarnings = soonWarnings.filter(msg => /Prediction certificate expires/.test(msg));
+  assert.equal(certWarnings.length, 1);
+  assert.match(certWarnings[0], new RegExp(`Prediction certificate expires on ${expiryDate} \\(6 days remaining\\)`));
+  assert.match(certWarnings[0], /Quit Codex and run ccdx app codex prediction setup/);
+
+  await assert.rejects(startNativePrediction({ ...run, now: expiresAtMs + 1000 }), /needs renewal/);
 });

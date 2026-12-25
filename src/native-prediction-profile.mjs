@@ -12,6 +12,9 @@ import { assertWindowsCodexClosed, windowsPrivatePredictionPath } from "./native
 import { windowsPredictionCertificate } from "./windows-prediction-certificate.mjs";
 export { installedPredictionApp, predictionAppMatches } from "./native-prediction-app.mjs";
 
+export const PREDICTION_CERT_RENEW_WINDOW_DAYS = 14;
+const PREDICTION_CERT_DAY_MS = 86_400_000;
+
 export function predictionPaths({ env = process.env, home = os.homedir(), platform = process.platform, app } = {}) {
   const directory = path.join(path.dirname(userSettingsPath({ env, home })), "native-prediction");
   let { profile, certificateStore } = codexPaths({ env, home });
@@ -23,6 +26,15 @@ export function predictionPaths({ env = process.env, home = os.homedir(), platfo
   }
   return { directory, settings: path.join(directory, "settings.json"), profile,
     store: certificateStore };
+}
+
+export function predictionCertificateDirectory(settings, paths) {
+  if (!settings?.credentialsDirectory) return paths.directory;
+  const directory = path.resolve(settings.credentialsDirectory);
+  if (path.dirname(directory) !== path.resolve(paths.directory) || !/^credentials-[A-Za-z0-9]+$/.test(path.basename(directory))) {
+    throw new Error("Unexpected prediction key directory; it was not changed");
+  }
+  return directory;
 }
 
 export function readPredictionSettings(options = {}) {
@@ -70,7 +82,24 @@ function privateDirectory(directory, { platform = process.platform, ...options }
   if (platform === "win32") windowsPrivatePredictionPath(directory, { ...options, create: fs.readdirSync(directory).length === 0 });
 }
 
-export function readPredictionCertificate(directory, { allowExpired = false, platform = process.platform, ...options } = {}) {
+function resolveNowMs(now) {
+  if (typeof now === "function") {
+    const value = now();
+    const ms = typeof value === "number" ? value : Date.parse(value);
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  if (now instanceof Date) {
+    const ms = now.getTime();
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  if (typeof now === "string") {
+    const ms = Date.parse(now);
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  return Number.isFinite(now) ? now : Date.now();
+}
+
+export function readPredictionCertificate(directory, { allowExpired = false, renewWithinDays = 0, now = Date.now(), platform = process.platform, ...options } = {}) {
   const cert = fs.readFileSync(path.join(directory, "bridge.pem"));
   const ca = new X509Certificate(fs.readFileSync(path.join(directory, "ca.pem")));
   const keyFile = path.join(directory, "bridge.key");
@@ -80,15 +109,40 @@ export function readPredictionCertificate(directory, { allowExpired = false, pla
   const key = fs.readFileSync(keyFile);
   const x509 = new X509Certificate(cert);
   const publicKey = createPublicKey(createPrivateKey(key)).export({ type: "spki", format: "der" });
+  const currentMs = resolveNowMs(now);
+  const leafValidTo = Date.parse(x509.validTo);
+  const caValidTo = Date.parse(ca.validTo);
+  const hasValidExpiry = Number.isFinite(leafValidTo) && Number.isFinite(caValidTo);
+  const expiresAtMs = hasValidExpiry ? Math.min(leafValidTo, caValidTo) : NaN;
+  const renewWindowMs = Number.isFinite(renewWithinDays) && renewWithinDays > 0
+    ? renewWithinDays * PREDICTION_CERT_DAY_MS
+    : 0;
   if (!x509.publicKey.export({ type: "spki", format: "der" }).equals(publicKey)
-    || (!allowExpired && Date.parse(x509.validTo) <= Date.now()) || !x509.checkHost("chatgpt.com") || !x509.checkHost("ab.chatgpt.com")
+    || !hasValidExpiry || (!allowExpired && expiresAtMs <= currentMs + renewWindowMs)
+    || !x509.checkHost("chatgpt.com") || !x509.checkHost("ab.chatgpt.com")
     || !x509.verify(ca.publicKey) || !ca.ca || x509.ca) {
     throw new Error("Prediction certificate needs renewal; quit Codex and run ccdx app codex prediction setup");
   }
-  return { cert, key, ca: ca.toString(), hash: createHash("sha256").update(ca.raw).digest("hex").toUpperCase(), der: ca.raw };
+  const remainingMs = expiresAtMs - currentMs;
+  const expired = remainingMs <= 0;
+  const expiringSoon = !expired && remainingMs <= PREDICTION_CERT_RENEW_WINDOW_DAYS * PREDICTION_CERT_DAY_MS;
+  const daysRemaining = Math.floor(remainingMs / PREDICTION_CERT_DAY_MS);
+  return {
+    cert,
+    key,
+    ca: ca.toString(),
+    hash: createHash("sha256").update(ca.raw).digest("hex").toUpperCase(),
+    der: ca.raw,
+    validTo: new Date(leafValidTo).toISOString(),
+    caValidTo: new Date(caValidTo).toISOString(),
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    daysRemaining,
+    expired,
+    expiringSoon,
+  };
 }
 
-export function createPredictionCertificate(directory, { exec = execFileSync, platform = process.platform, ...options } = {}) {
+export function createPredictionCertificate(directory, { exec = execFileSync, platform = process.platform, now: _now, renewWithinDays: _renewWithinDays, ...options } = {}) {
   privateDirectory(directory, { ...options, exec, platform });
   if (platform === "win32") {
     const { cert, key, ca } = windowsPredictionCertificate({ ...options, exec });

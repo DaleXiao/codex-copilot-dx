@@ -219,12 +219,13 @@ export function createCcuiPanels(now = Date.now) {
     projection(requestContext = null) {
       if (!panels.size) return null;
       prune();
-      if (![...panels.values()].some(panel => panel.status === "live" && !panel.owner)) return null;
-      const owner = {};
-      const claimed = new Map();
       const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
       const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
       const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
+      const isSuppressibleTerminal = panel => panel.status !== "live" && panel.scope !== null && scopeMatches(panel.scope);
+      if (![...panels.values()].some(panel => (panel.status === "live" && !panel.owner) || isSuppressibleTerminal(panel))) return null;
+      const owner = {};
+      const claimed = new Map();
       if (requestContext && reqSource !== null) {
         for (const [job, panel] of panels) {
           if (panel.status !== "live" || panel.owner || !panel.continuation) continue;
@@ -249,7 +250,10 @@ export function createCcuiPanels(now = Date.now) {
         claim(job) {
           if (claimed.has(job)) return true;
           const panel = get(job);
-          if (!panel || panel.status !== "live" || panel.owner) return false;
+          if (!panel) return false;
+          // Suppress protocol fences for same-scope terminal panels without mutating them (e.g. client retry after 503).
+          if (isSuppressibleTerminal(panel)) return true;
+          if (panel.status !== "live" || panel.owner) return false;
           if (panel.scope && !scopeMatches(panel.scope)) return false;
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
@@ -295,6 +299,7 @@ export function createCcuiPanels(now = Date.now) {
             panel.continuation = null;
             panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
           }
+          claimed.clear();
         },
       });
     },

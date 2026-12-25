@@ -172,8 +172,8 @@ function recordResponseFailure(options, reqContext, resp, failure, {
   console.warn(status("warn", formatResponseFailureLog(details)));
 }
 
-async function proxyStreamingResponses(opened, res, upstream, options) {
-  let activeCcui = null;
+async function proxyStreamingResponses(opened, res, upstream, options, initialCcui = null) {
+  let activeCcui = initialCcui;
   let retrying = false;
   try { while (true) {
     let {
@@ -225,7 +225,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       activeCcui = null;
       retrying = false;
     }
-    activeCcui = options.ccuiProjection?.() || null;
+    activeCcui ||= options.ccuiProjection?.() || null;
     const streamState = {
       sourceResponse: resp,
       completed: null,
@@ -452,23 +452,32 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
 }
 
 export async function proxyCopilotResponses(reqContext, req, res, upstream = copilotResponses, options = {}) {
+  let activeCcui = options.ccuiProjection?.() || null;
   let opened;
   try {
-    opened = await (options.compatibility?.openResponse || openCopilotResponse)(reqContext, upstream, options);
-    opened.streamRetryEligible = opened.reqContext.body.stream === true
-      && hasEncryptedResponseState(opened.reqContext.body?.input);
-  } finally {
-    options.releaseRequest?.(opened?.reqContext);
+    try {
+      opened = await (options.compatibility?.openResponse || openCopilotResponse)(reqContext, upstream, options);
+      opened.streamRetryEligible = opened.reqContext.body.stream === true
+        && hasEncryptedResponseState(opened.reqContext.body?.input);
+    } finally {
+      options.releaseRequest?.(opened?.reqContext);
+    }
+  } catch (error) {
+    activeCcui?.finish("interrupted");
+    activeCcui = null;
+    throw error;
   }
   reqContext = opened.reqContext;
   if (reqContext.body.stream) {
-    const streaming = proxyStreamingResponses(opened, res, upstream, options);
+    const ccui = activeCcui;
+    activeCcui = null;
+    const streaming = proxyStreamingResponses(opened, res, upstream, options, ccui);
     opened = undefined;
     reqContext = undefined;
     return streaming;
   }
 
-  while (true) {
+  try { while (true) {
     const { resp, errorText, usedRetryPolicies = new Set() } = opened;
     reqContext = opened.reqContext;
     if (errorText !== undefined) {
@@ -552,11 +561,12 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         response = { ...response, previous_response_id: null };
       }
       if (response.status === "completed" || response.status === "incomplete") {
-        const ccui = options.ccuiProjection?.();
-        if (ccui) {
-          response = ccui.response(response, true);
+        activeCcui ||= options.ccuiProjection?.() || null;
+        if (activeCcui) {
+          response = activeCcui.response(response, true);
           const outcome = ccuiResponseOutcome(response);
-          ccui.finish(outcome.status, outcome.continuation);
+          activeCcui.finish(outcome.status, outcome.continuation);
+          activeCcui = null;
         }
       }
       markToolActivity(response);
@@ -611,5 +621,10 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
     markResponseErrorOrigin("upstream_http");
     res.end(data);
     return { successful: false, compacted: false };
+  } } finally {
+    if (activeCcui) {
+      activeCcui.finish("interrupted");
+      activeCcui = null;
+    }
   }
 }

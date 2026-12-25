@@ -1235,3 +1235,730 @@ test("CCUI finishes pre-output Responses failure retries cleanly on retry succes
     clearResponseHistoryForTests();
   }
 });
+
+test("CCUI continuation fails cleanly to interrupted on pre-open Native Responses streaming and non-streaming failures", async () => {
+  clearResponseHistoryForTests();
+  const sseResponse = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const jsonResponse = (body, status = 200) => new Response(typeof body === "string" ? body : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+  const script = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      const next = script.shift();
+      return typeof next === "function" ? next() : next;
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  const startLiveContinuation = async ({ title, session, parentId, callId, stream = true, withEncrypted = false }) => {
+    const { structuredContent: { job } } = await call("open_panel", { title });
+    const raw = "Step 1.\n```ccui " + job + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const msg = { id: `msg_${callId}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: raw }] };
+    const toolCall = { id: `fc_${callId}`, type: "function_call", call_id: callId, name: "lookup", arguments: "{}", status: "completed" };
+    const output = [
+      ...(withEncrypted ? [{ type: "reasoning", encrypted_content: `enc_${callId}`, summary: [] }] : []),
+      msg,
+      toolCall,
+    ];
+    if (stream) {
+      script.push(sseResponse([
+        { type: "response.output_text.delta", item_id: msg.id, output_index: 0, content_index: 0, delta: raw },
+        { type: "response.completed", response: { id: parentId, status: "completed", output } },
+      ]));
+    } else {
+      script.push(jsonResponse({ id: parentId, status: "completed", output }));
+    }
+    const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream, input: `Start ${title}` },
+      { originator: "codex_desktop", session_id: session });
+    assert.equal(r1.status, 200);
+    assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+    return job;
+  };
+
+  try {
+    // 1. Native Responses streaming pre-open failures: throw, HTTP 503, HTTP 200 non-SSE, HTTP 200 missing body.
+    const streamPreopenCases = [
+      {
+        label: "stream open throw",
+        session: "sess_preopen_throw",
+        parentId: "resp_preopen_throw",
+        callId: "call_preopen_throw",
+        failReply: () => { throw new Error("upstream connection refused"); },
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream connection refused/);
+        },
+      },
+      {
+        label: "stream HTTP 503",
+        session: "sess_preopen_503",
+        parentId: "resp_preopen_503",
+        callId: "call_preopen_503",
+        failReply: () => jsonResponse({ error: { message: "service unavailable" } }, 503),
+        assertReply: reply => {
+          assert.equal(reply.status, 503);
+          assert.match(reply.text, /service unavailable/);
+        },
+      },
+      {
+        label: "stream HTTP 200 non-SSE",
+        session: "sess_preopen_nonsse",
+        parentId: "resp_preopen_nonsse",
+        callId: "call_preopen_nonsse",
+        failReply: () => jsonResponse({ id: "not_sse", status: "completed", output: [] }, 200),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream_stream_content_type_invalid/);
+        },
+      },
+      {
+        label: "stream HTTP 200 missing body",
+        session: "sess_preopen_nobody",
+        parentId: "resp_preopen_nobody",
+        callId: "call_preopen_nobody",
+        failReply: () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream_stream_body_missing/);
+        },
+      },
+    ];
+
+    for (const entry of streamPreopenCases) {
+      const job = await startLiveContinuation({ ...entry, title: entry.label, stream: true });
+      script.push(entry.failReply);
+      const reply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: entry.parentId,
+        input: [{ type: "function_call_output", call_id: entry.callId, output: '{"ok":true}' }],
+      }, { originator: "codex_desktop", session_id: entry.session });
+      entry.assertReply(reply);
+      assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+        status: "interrupted",
+        patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+      }, entry.label);
+    }
+
+    // 2. Native Responses non-streaming continuation failures: throw, HTTP 503, invalid JSON, and response.status === "failed".
+    const nonStreamFailCases = [
+      {
+        label: "json open throw",
+        session: "sess_json_throw",
+        parentId: "resp_json_throw",
+        callId: "call_json_throw",
+        failReply: () => { throw new Error("json upstream timeout"); },
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /json upstream timeout/);
+        },
+      },
+      {
+        label: "json HTTP 503",
+        session: "sess_json_503",
+        parentId: "resp_json_503",
+        callId: "call_json_503",
+        failReply: () => jsonResponse({ error: { message: "json 503 unavailable" } }, 503),
+        assertReply: reply => {
+          assert.equal(reply.status, 503);
+          assert.match(reply.text, /json 503 unavailable/);
+        },
+      },
+      {
+        label: "json invalid JSON",
+        session: "sess_json_bad",
+        parentId: "resp_json_bad",
+        callId: "call_json_bad",
+        failReply: () => jsonResponse("{broken json", 200),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /ccdx_invalid_responses_response/);
+        },
+      },
+      {
+        label: "json status failed",
+        session: "sess_json_failed",
+        parentId: "resp_json_failed",
+        callId: "call_json_failed",
+        failReply: () => jsonResponse({
+          id: "resp_json_failed_turn2",
+          status: "failed",
+          output: [],
+          error: { message: "upstream generation failed" },
+        }, 200),
+        assertReply: reply => {
+          assert.equal(reply.status, 200);
+          assert.equal(JSON.parse(reply.text).status, "failed");
+        },
+      },
+    ];
+
+    for (const entry of nonStreamFailCases) {
+      const job = await startLiveContinuation({ ...entry, title: entry.label, stream: false });
+      script.push(entry.failReply);
+      const reply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: false,
+        previous_response_id: entry.parentId,
+        input: [{ type: "function_call_output", call_id: entry.callId, output: '{"ok":true}' }],
+      }, { originator: "codex_desktop", session_id: entry.session });
+      entry.assertReply(reply);
+      assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+        status: "interrupted",
+        patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+      }, entry.label);
+    }
+
+    // 3. Non-streaming internal failure retry (status === "failed" -> retry succeeds) must NOT prematurely interrupt the panel.
+    const jsonRetryJob = await startLiveContinuation({
+      title: "json retry ok",
+      session: "sess_json_retry_ok",
+      parentId: "resp_json_retry_parent",
+      callId: "call_json_retry_ok",
+      stream: false,
+      withEncrypted: true,
+    });
+    script.push(jsonResponse({
+      id: "resp_json_retry_fail",
+      status: "failed",
+      output: [],
+      error: { message: "Encrypted function output content could not be decrypted or decoded." },
+    }, 200));
+    const jsonRecoveredRaw = "```ccui " + jsonRetryJob + '\n{"key":"stage","label":"Recovered","value":2}\n```\nJSON recovered.';
+    script.push(jsonResponse({
+      id: "resp_json_retry_ok",
+      status: "completed",
+      output: [{ id: "msg_jr2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: jsonRecoveredRaw }] }],
+    }, 200));
+    const jsonRetryReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_json_retry_parent",
+      input: [{ type: "function_call_output", call_id: "call_json_retry_ok", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_json_retry_ok" });
+    assert.equal(jsonRetryReply.status, 200);
+    assert.equal(JSON.parse(jsonRetryReply.text).output[0].content[0].text, "JSON recovered.");
+    assert.deepEqual((await call("read_updates", { job: jsonRetryJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "stage", label: "Recovered", value: 2 }],
+    });
+
+    assert.equal(script.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+});
+
+test("CCUI continuation fails cleanly to interrupted on Chat Completions fallback streaming and non-streaming failures", async () => {
+  clearResponseHistoryForTests();
+  const chatChunk = payload => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+  const doneChunk = new TextEncoder().encode("data: [DONE]\n\n");
+  const chatStreamResponse = (id, { content, toolCallId }) => new Response(new ReadableStream({
+    start(controller) {
+      if (content) {
+        controller.enqueue(chatChunk({
+          id,
+          model: "gpt-4o",
+          choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+        }));
+      }
+      if (toolCallId) {
+        controller.enqueue(chatChunk({
+          id,
+          model: "gpt-4o",
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, id: toolCallId, type: "function", function: { name: "lookup", arguments: "{}" } }] },
+            finish_reason: null,
+          }],
+        }));
+        controller.enqueue(chatChunk({
+          id,
+          model: "gpt-4o",
+          choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+        }));
+      } else {
+        controller.enqueue(chatChunk({
+          id,
+          model: "gpt-4o",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        }));
+      }
+      controller.enqueue(doneChunk);
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const chatJsonResponse = (body, status = 200) => new Response(typeof body === "string" ? body : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+  const script = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => {
+      const next = script.shift();
+      return typeof next === "function" ? next() : next;
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  const startLiveChatContinuation = async ({ title, session, callId, stream }) => {
+    const { structuredContent: { job } } = await call("open_panel", { title });
+    const raw = "Checking...\n```ccui " + job + '\n{"key":"step","label":"Step","value":1}\n```\n';
+    if (stream) {
+      script.push(chatStreamResponse(`chatcmpl_${callId}`, { content: raw, toolCallId: callId }));
+    } else {
+      script.push(chatJsonResponse({
+        id: `chatcmpl_${callId}`,
+        model: "gpt-4o",
+        choices: [{
+          index: 0,
+          finish_reason: "tool_calls",
+          message: {
+            role: "assistant",
+            content: raw,
+            tool_calls: [{ id: callId, type: "function", function: { name: "lookup", arguments: "{}" } }],
+          },
+        }],
+      }));
+    }
+    const r1 = await invoke(handler, "/v1/responses", { model: "gpt-4o", stream, input: `Start ${title}` },
+      { originator: "codex_desktop", session_id: session });
+    assert.equal(r1.status, 200);
+    assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "step", label: "Step", value: 1 }],
+    });
+    return job;
+  };
+
+  try {
+    const chatFailureCases = [
+      {
+        label: "chat stream throw",
+        stream: true,
+        session: "sess_chat_stream_throw",
+        callId: "call_chat_st_throw",
+        failReply: () => { throw new Error("chat stream upstream down"); },
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /chat stream upstream down/);
+        },
+      },
+      {
+        label: "chat stream HTTP 503",
+        stream: true,
+        session: "sess_chat_stream_503",
+        callId: "call_chat_st_503",
+        failReply: () => chatJsonResponse({ error: { message: "chat stream 503" } }, 503),
+        assertReply: reply => {
+          assert.equal(reply.status, 503);
+          assert.match(reply.text, /chat stream 503/);
+        },
+      },
+      {
+        label: "chat stream HTTP 200 missing body",
+        stream: true,
+        session: "sess_chat_stream_nobody",
+        callId: "call_chat_st_nobody",
+        failReply: () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream_stream_body_missing/);
+        },
+      },
+      {
+        label: "chat json throw",
+        stream: false,
+        session: "sess_chat_json_throw",
+        callId: "call_chat_js_throw",
+        failReply: () => { throw new Error("chat json upstream down"); },
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /chat json upstream down/);
+        },
+      },
+      {
+        label: "chat json HTTP 503",
+        stream: false,
+        session: "sess_chat_json_503",
+        callId: "call_chat_js_503",
+        failReply: () => chatJsonResponse({ error: { message: "chat json 503" } }, 503),
+        assertReply: reply => {
+          assert.equal(reply.status, 503);
+          assert.match(reply.text, /chat json 503/);
+        },
+      },
+      {
+        label: "chat json invalid JSON",
+        stream: false,
+        session: "sess_chat_json_bad",
+        callId: "call_chat_js_bad",
+        failReply: () => chatJsonResponse("{not-json", 200),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /invalid JSON/i);
+        },
+      },
+    ];
+
+    for (const entry of chatFailureCases) {
+      const job = await startLiveChatContinuation({ ...entry, title: entry.label });
+      script.push(entry.failReply);
+      const reply = await invoke(handler, "/v1/responses", {
+        model: "gpt-4o",
+        stream: entry.stream,
+        input: [{ type: "function_call_output", call_id: entry.callId, output: '{"ok":true}' }],
+      }, { originator: "codex_desktop", session_id: entry.session });
+      entry.assertReply(reply);
+      assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+        status: "interrupted",
+        patches: [{ revision: 1, key: "step", label: "Step", value: 1 }],
+      }, entry.label);
+    }
+
+    // Normal non-streaming Chat continuation still updates and closes cleanly.
+    const okJob = await startLiveChatContinuation({
+      title: "chat json ok",
+      stream: false,
+      session: "sess_chat_json_ok",
+      callId: "call_chat_js_ok",
+    });
+    script.push(chatJsonResponse({
+      id: "chatcmpl_js_ok_2",
+      model: "gpt-4o",
+      choices: [{
+        index: 0,
+        finish_reason: "stop",
+        message: { role: "assistant", content: "```ccui " + okJob + '\n{"key":"step","label":"Done","value":2}\n```\nComplete.' },
+      }],
+    }));
+    const okReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-4o",
+      stream: false,
+      input: [{ type: "function_call_output", call_id: "call_chat_js_ok", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_chat_json_ok" });
+    assert.equal(okReply.status, 200);
+    assert.equal(JSON.parse(okReply.text).output[0].content[0].text, "Complete.");
+    assert.deepEqual((await call("read_updates", { job: okJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "step", label: "Done", value: 2 }],
+    });
+
+    // Client auto-retry after 503 on Chat fallback strips the terminal panel fence without extra patches.
+    const chatRetryJob = await startLiveChatContinuation({
+      title: "chat 503 retry",
+      stream: true,
+      session: "sess_chat_retry_503",
+      callId: "call_chat_retry_503",
+    });
+    script.push(() => chatJsonResponse({ error: { message: "chat transient 503" } }, 503));
+    const chat503Reply = await invoke(handler, "/v1/responses", {
+      model: "gpt-4o",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_chat_retry_503", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_chat_retry_503" });
+    assert.equal(chat503Reply.status, 503);
+    assert.equal((await call("read_updates", { job: chatRetryJob, since: 0 })).structuredContent.status, "interrupted");
+
+    script.push(chatStreamResponse("chatcmpl_retry_after_503", {
+      content: "Chat retried.\n```ccui " + chatRetryJob + '\n{"key":"step","label":"Ignored","value":9}\n```\nDone.',
+    }));
+    const chatRetryReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-4o",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_chat_retry_503", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_chat_retry_503" });
+    assert.equal(chatRetryReply.status, 200);
+    const chatWire = chatRetryReply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(chatWire.filter(e => e.type === "response.output_text.delta").map(e => e.delta).join(""), "Chat retried.\nDone.");
+    assert.equal(chatWire.find(e => e.type === "response.completed").response.output[0].content[0].text, "Chat retried.\nDone.");
+    assert.deepEqual((await call("read_updates", { job: chatRetryJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "step", label: "Step", value: 1 }],
+    });
+
+    assert.equal(script.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+});
+
+test("CCUI pre-open failures stay isolated across sessions/sources and suppress terminal fences on client retry without patching", async () => {
+  clearResponseHistoryForTests();
+  const sseResponse = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const scriptA = [];
+  const scriptB = [];
+  const nextFrom = queue => {
+    const next = queue.shift();
+    return typeof next === "function" ? next() : next;
+  };
+  const makeProvider = (id, profile, queue) => ({
+    id,
+    profileId: () => profile,
+    compatibility: {},
+    selectModel: (_body, { upstreamModel }) => ({ upstreamModel, forceResponses: true }),
+    route: () => ({ protocol: "openai-responses", profile }),
+    applyRequestPolicies: () => {},
+    registry: { models: [] },
+    client: {
+      responses: async () => nextFrom(queue),
+      responsesCompact: async () => nextFrom(queue),
+      chatCompletions: async () => nextFrom(queue),
+      getCachedModelEndpoints: () => ["/responses"],
+    },
+  });
+  const providerA = makeProvider("github", "github:codex:acct-a", scriptA);
+  const providerB = makeProvider("m365", "m365:codex:acct-b", scriptB);
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    providerRuntime: {
+      current: req => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      resolveCodex: (_body, req) => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      selection: () => ({ m365: {} }),
+      validateConversation: () => {},
+      snapshot: () => ({ codex_provider: "github", connections: { providers: [] } }),
+      busy: () => false,
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+
+  try {
+    // 1. Session A opens a live continuation panel waiting for call_iso_1.
+    const { structuredContent: { job: jobA } } = await call("open_panel", { title: "Session A panel" });
+    const rawA1 = "Step 1.\n```ccui " + jobA + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const msgA1 = { id: "msg_iso_a1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: rawA1 }] };
+    const callA1 = { id: "fc_iso_a1", type: "function_call", call_id: "call_iso_1", name: "lookup", arguments: "{}", status: "completed" };
+    scriptA.push(sseResponse([
+      { type: "response.output_text.delta", item_id: msgA1.id, output_index: 0, content_index: 0, delta: rawA1 },
+      { type: "response.completed", response: { id: "resp_iso_a1", status: "completed", output: [msgA1, callA1] } },
+    ]));
+    const rA1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start A" },
+      { originator: "codex_desktop", session_id: "sess_iso_a" });
+    assert.equal(rA1.status, 200);
+    assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "live");
+
+    // 2. Brand-new panel opened via MCP (unclaimed) must NOT be interrupted by an unrelated failing request.
+    const { structuredContent: { job: freshJob } } = await call("open_panel", { title: "Fresh MCP panel" });
+
+    // Unrelated session B failing (503 and throw) must NOT interrupt jobA or freshJob.
+    scriptA.push(() => Response.json({ error: { message: "other session 503" } }, { status: 503 }));
+    const rOther503 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_iso_1", output: "other" }],
+    }, { originator: "codex_desktop", session_id: "sess_iso_b" });
+    assert.equal(rOther503.status, 503);
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+    assert.equal((await call("read_updates", { job: freshJob, since: 0 })).structuredContent.status, "live");
+
+    scriptA.push(() => { throw new Error("other session network fail"); });
+    const rOtherThrow = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: "Unrelated request",
+    }, { originator: "codex_desktop", session_id: "sess_iso_b" });
+    assert.equal(rOtherThrow.status, 502);
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+    assert.equal((await call("read_updates", { job: freshJob, since: 0 })).structuredContent.status, "live");
+
+    // Same session_id on a different provider/source (provider B) failing with 503 must NOT interrupt jobA.
+    scriptB.push(() => Response.json({ error: { message: "provider B 503" } }, { status: 503 }));
+    const rOtherProvider = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_iso_1", output: "other provider" }],
+    }, { originator: "codex_desktop", session_id: "sess_iso_a", "x-test-provider": "b" });
+    assert.equal(rOtherProvider.status, 503);
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // 3. Session A continuation hits HTTP 503 -> jobA transitions to "interrupted" (while freshJob stays "live").
+    scriptA.push(() => Response.json({ error: { message: "transient 503" } }, { status: 503 }));
+    const rA503 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_iso_a1",
+      input: [{ type: "function_call_output", call_id: "call_iso_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_iso_a" });
+    assert.equal(rA503.status, 503);
+    assert.deepEqual((await call("read_updates", { job: jobA, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+    assert.equal((await call("read_updates", { job: freshJob, since: 0 })).structuredContent.status, "live");
+
+    // 4. Client auto-retry after 503 (streaming): emits a fence for interrupted jobA alongside an outer-fenced example,
+    // an unknown UUID fence, and a legacy example. Only jobA's protocol fence is suppressed, and jobA receives zero extra patches.
+    const outerExample = "````md\n```ccui " + jobA + "\nexample\n```\n````\n";
+    const unknownFence = "```ccui 00000000-0000-0000-0000-000000000000\nexample\n```\n";
+    const legacyExample = '```ccui\n{"key":"example"}\n```\n';
+    const retryRaw = "Retried reply.\n"
+      + "```ccui " + jobA + '\n{"key":"stage","label":"Should Not Patch","value":99}\nnot-json\n```\n'
+      + outerExample + unknownFence + legacyExample
+      + "End.";
+    const expectedVisible = "Retried reply.\n" + outerExample + unknownFence + legacyExample + "End.";
+    const retryPart = { type: "output_text", text: retryRaw, annotations: [] };
+    const retryItem = { id: "msg_iso_retry", type: "message", role: "assistant", status: "completed", content: [retryPart] };
+    const retryContent = { item_id: retryItem.id, output_index: 0, content_index: 0 };
+    const retryChunks = retryRaw.match(/[\s\S]{1,11}/g);
+    scriptA.push(sseResponse([
+      ...retryChunks.map(delta => ({ type: "response.output_text.delta", ...retryContent, delta })),
+      { type: "response.output_text.done", ...retryContent, text: retryRaw },
+      { type: "response.content_part.done", ...retryContent, part: retryPart },
+      { type: "response.output_item.done", output_index: 0, item: retryItem },
+      { type: "response.completed", response: { id: "resp_iso_a2", status: "completed", output: [retryItem] } },
+    ]));
+    const rARetry = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_iso_a1",
+      input: [{ type: "function_call_output", call_id: "call_iso_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_iso_a" });
+    assert.equal(rARetry.status, 200);
+    const wire = rARetry.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(wire.filter(e => e.type === "response.output_text.delta").map(e => e.delta).join(""), expectedVisible);
+    assert.equal(wire.find(e => e.type === "response.output_text.done").text, expectedVisible);
+    assert.equal(wire.at(-1).response.output[0].content[0].text, expectedVisible);
+    assert.doesNotMatch(expectedVisible, /Should Not Patch/);
+    assert.deepEqual((await call("read_updates", { job: jobA, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+
+    // 5. Client auto-retry (non-streaming) also suppresses terminal panel fence without mutating jobA,
+    // while a brand-new panel opened via MCP before/during a turn can still be claimed and completed cleanly.
+    const nonStreamRetryRaw = "Before.\n```ccui " + jobA + '\n{"key":"stage","label":"Ignored","value":100}\n```\n'
+      + "```ccui " + freshJob + '\n{"key":"fresh","label":"Fresh","value":7}\n```\nAfter.';
+    scriptA.push(Response.json({
+      id: "resp_iso_a3",
+      status: "completed",
+      output: [{ id: "msg_iso_a3", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: nonStreamRetryRaw }] }],
+    }));
+    const rANonStream = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      input: "Follow-up",
+    }, { originator: "codex_desktop", session_id: "sess_iso_a" });
+    assert.equal(rANonStream.status, 200);
+    assert.equal(JSON.parse(rANonStream.text).output[0].content[0].text, "Before.\nAfter.");
+    assert.deepEqual((await call("read_updates", { job: jobA, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+    assert.deepEqual((await call("read_updates", { job: freshJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "fresh", label: "Fresh", value: 7 }],
+    });
+
+    // 6. Another session cannot suppress Session A's terminal panel fence (scope isolation).
+    const crossSessionRaw = "Cross.\n```ccui " + jobA + '\n{"key":"stage","label":"Other","value":5}\n```\nEnd.';
+    scriptA.push(Response.json({
+      id: "resp_iso_cross",
+      status: "completed",
+      output: [{ id: "msg_iso_cross", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: crossSessionRaw }] }],
+    }));
+    const rCross = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      input: "Other session",
+    }, { originator: "codex_desktop", session_id: "sess_iso_b" });
+    assert.equal(rCross.status, 200);
+    assert.equal(JSON.parse(rCross.text).output[0].content[0].text, crossSessionRaw);
+
+    // 7. Internal HTTP 400 compatibility retry inside openCopilotResponse does NOT prematurely interrupt a live continuation panel.
+    const { structuredContent: { job: compatJob } } = await call("open_panel", { title: "Compat 400 retry" });
+    const c1Raw = "Step 1.\n```ccui " + compatJob + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const c1Msg = { id: "msg_compat_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: c1Raw }] };
+    const c1Reason = { type: "reasoning", encrypted_content: "stale_compat_enc", summary: [] };
+    const c1Call = { id: "fc_compat_1", type: "function_call", call_id: "call_compat_1", name: "lookup", arguments: "{}", status: "completed" };
+    scriptA.push(sseResponse([
+      { type: "response.output_text.delta", item_id: c1Msg.id, output_index: 0, content_index: 0, delta: c1Raw },
+      { type: "response.completed", response: { id: "resp_compat_parent", status: "completed", output: [c1Reason, c1Msg, c1Call] } },
+    ]));
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start compat" },
+      { originator: "codex_desktop", session_id: "sess_compat_400" });
+    assert.equal((await call("read_updates", { job: compatJob, since: 0 })).structuredContent.status, "live");
+
+    const c2Raw = "```ccui " + compatJob + '\n{"key":"stage","label":"Recovered","value":2}\n```\nCompat ok.';
+    const c2Msg = { id: "msg_compat_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: c2Raw }] };
+    scriptA.push(Response.json({
+      error: { message: "Encrypted function output content could not be decrypted or decoded." },
+    }, { status: 400 }));
+    scriptA.push(sseResponse([
+      { type: "response.output_text.delta", item_id: c2Msg.id, output_index: 0, content_index: 0, delta: c2Raw },
+      { type: "response.completed", response: { id: "resp_compat_2", status: "completed", output: [c2Msg] } },
+    ]));
+    const rCompat = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_compat_parent",
+      input: [{ type: "function_call_output", call_id: "call_compat_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_compat_400" });
+    assert.equal(rCompat.status, 200);
+    assert.match(rCompat.text, /Compat ok\./);
+    assert.doesNotMatch(rCompat.text, /ccui |Recovered/);
+    assert.deepEqual((await call("read_updates", { job: compatJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "stage", label: "Recovered", value: 2 }],
+    });
+
+    assert.equal(scriptA.length, 0);
+    assert.equal(scriptB.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+
+  // 8. Brand-new panel opened via MCP during upstream open (when zero panels existed initially) is still claimable.
+  let lateJob;
+  const freshHandler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      const opened = await mcp(freshHandler, "tools/call", { name: "open_panel", arguments: { title: "Late MCP panel" } });
+      lateJob = opened.structuredContent.job;
+      const raw = "```ccui " + lateJob + '\n{"key":"late","label":"Late","value":42}\n```\nLate done.';
+      const msg = { id: "msg_late", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: raw }] };
+      return sseResponse([
+        { type: "response.output_text.delta", item_id: msg.id, output_index: 0, content_index: 0, delta: raw },
+        { type: "response.completed", response: { id: "resp_late", status: "completed", output: [msg] } },
+      ]);
+    },
+  });
+  try {
+    const rLate = await invoke(freshHandler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Open late" },
+      { originator: "codex_desktop", session_id: "sess_late" });
+    assert.equal(rLate.status, 200);
+    assert.match(rLate.text, /Late done\./);
+    assert.doesNotMatch(rLate.text, /ccui /);
+    assert.deepEqual((await mcp(freshHandler, "tools/call", { name: "read_updates", arguments: { job: lateJob, since: 0 } })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "late", label: "Late", value: 42 }],
+    });
+  } finally {
+    freshHandler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+});

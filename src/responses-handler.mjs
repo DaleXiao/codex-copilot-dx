@@ -734,11 +734,27 @@ export function createResponsesHandler(options) {
         primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body), requestOptions) : upstreamResponses,
         wrapChat: true,
       });
+      const resolvedCcuiProtocol = routePlan.protocol === "openai-chat-completions" ? "chat" : "responses";
+      const ccuiContext = currentRequestContext();
+      const ccuiSourceScope = JSON.stringify([
+        ccuiContext?.verifiedApplication || "",
+        active.provider?.id || "unknown",
+        (typeof routePlan?.profile === "string" && routePlan.profile)
+          || (typeof active.provider?.profileId === "function" && active.provider.profileId(resolvedCcuiProtocol))
+          || "",
+        ccuiContext?.historyNamespace || "",
+      ]);
+      const continuationInput = Array.isArray(prepared.body?.input)
+        && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
+        ? prepared.body.input.slice(prepared.currentInputStart)
+        : prepared.body?.input;
       const requestContinuation = extractCcuiRequestContinuation({
+        sourceScope: ccuiSourceScope,
+        sessionId: statelessSessionPressureRoot(req, prepared.body),
         previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
-        input: prepared.body?.input,
+        input: continuationInput,
       });
-      const ccuiProjection = !inlineCompacting && currentRequestContext()?.purpose === "conversation"
+      const ccuiProjection = !inlineCompacting && ccuiContext?.purpose === "conversation"
         && requestApplication(req.headers) === "codex_app"
         && (!prepared.body.text?.format || prepared.body.text.format.type === "text")
         ? () => options.ccuiProjection?.(req, requestContinuation) : undefined;

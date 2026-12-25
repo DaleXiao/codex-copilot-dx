@@ -261,7 +261,7 @@ test("CCUI accepts CommonMark indented, longer, and tilde closing fences without
   }
 });
 
-test("CCUI does not let inline backtick spans trap a following fence, and flags unclosed fences as incomplete", async () => {
+test("CCUI does not let inline backtick spans trap a following fence, is chunk-boundary invariant, and flags unclosed fences as incomplete", async () => {
   const inlineOk = await replayCcui(job => {
     const raw = "```inline```\n```ccui " + job + '\n{"key":"a","label":"A","value":2}\n```\nafter\n';
     return { deltas: [raw], text: raw };
@@ -271,6 +271,60 @@ test("CCUI does not let inline backtick spans trap a following fence, and flags 
     status: "complete",
     patches: [{ revision: 1, key: "a", label: "A", value: 2 }],
   });
+
+  // Reviewer repro: inline code exceeding maxMarker (96) split before its closing backticks must match whole-string parsing.
+  const longInlineHead = "```" + "a".repeat(120);
+  const longInlineSplitModes = [
+    raw => [raw],
+    raw => [longInlineHead, raw.slice(longInlineHead.length)],
+    raw => [longInlineHead, "```\n", raw.slice(longInlineHead.length + 4)],
+    raw => raw.match(/[\s\S]{1,5}/g),
+    raw => [...raw],
+  ];
+  for (const split of longInlineSplitModes) {
+    const reply = await replayCcui(job => {
+      const raw = `${longInlineHead}\`\`\`\n\`\`\`ccui ${job}\n{"key":"a","label":"A","value":9}\n\`\`\`\nafter\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expectedText = `${longInlineHead}\`\`\`\nafter\n`;
+    assert.equal(reply.text, expectedText);
+    assert.equal(reply.output.text, expectedText);
+    assert.deepEqual(reply.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "a", label: "A", value: 9 }],
+    });
+  }
+
+  // Long (> maxMarker) ordinary backtick fence opening & closing, plus closing fence with > maxMarker trailing spaces.
+  const longFence = "`".repeat(100);
+  for (const split of [raw => [raw], raw => [raw.slice(0, 97), raw.slice(97)], raw => raw.match(/[\s\S]{1,13}/g)]) {
+    let nestedJob;
+    const nested = await replayCcui(job => {
+      nestedJob = job;
+      const raw = `${longFence}md\n\`\`\`ccui ${job}\n{"key":"ignored","label":"Ignored","value":1}\n\`\`\`\n${longFence}\n\`\`\`ccui ${job}\n{"key":"real","label":"Real","value":4}\n\`\`\`\ndone\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expected = `${longFence}md\n\`\`\`ccui ${nestedJob}\n{"key":"ignored","label":"Ignored","value":1}\n\`\`\`\n${longFence}\ndone\n`;
+    assert.equal(nested.text, expected);
+    assert.equal(nested.output.text, expected);
+    assert.deepEqual(nested.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "real", label: "Real", value: 4 }],
+    });
+
+    const trailingSpaces = " ".repeat(110);
+    const spacedClose = await replayCcui(job => {
+      const raw = `\`\`\`md\nexample\n\`\`\`${trailingSpaces}\n\`\`\`ccui ${job}\n{"key":"after_space","label":"After space","value":6}\n\`\`\`\nend\n`;
+      return { deltas: split(raw), text: raw };
+    });
+    const expectedSpaced = `\`\`\`md\nexample\n\`\`\`${trailingSpaces}\nend\n`;
+    assert.equal(spacedClose.text, expectedSpaced);
+    assert.equal(spacedClose.output.text, expectedSpaced);
+    assert.deepEqual(spacedClose.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "after_space", label: "After space", value: 6 }],
+    });
+  }
 
   // 4-space indentation is not a CommonMark closing fence, leaving the block unclosed.
   const unclosed = await replayCcui(job => {
@@ -310,14 +364,27 @@ test("CCUI keeps latest values when reusing a key over 64 times and reports trun
   assert.equal(wideState.dropped, 1);
 });
 
-test("CCUI accepts realistic keys and large numbers, discloses rules, and reports ignored lines", async () => {
+test("CCUI accepts realistic keys and large numbers, discloses generic rules without hardcoded examples, and reports ignored lines", async () => {
   const handler = createAdapterHandler({
     dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
   });
   try {
     const res = await mcp(handler, "tools/call", { name: "open_panel", arguments: { title: "Budget" } });
+    assert.match(res.content[0].text, /"key", "label", and "value"/);
     assert.match(res.content[0].text, /64 unique keys/);
     assert.match(res.content[0].text, /1000000000000/);
+    assert.doesNotMatch(res.content[0].text, /unit_price|\b38\b/);
+
+    const calcRes = await mcp(handler, "tools/call", {
+      name: "open_panel",
+      arguments: {
+        title: "Annualized cost",
+        range: { label: "Months", min: 1, max: 12, step: 1, value: 6 },
+        calculation: { label: "Annual spend", metricKey: "monthly_cost", operation: "multiply" },
+      },
+    });
+    assert.match(calcRes.content[0].text, /"monthly_cost"/);
+    assert.doesNotMatch(calcRes.content[0].text, /unit_price|\b38\b/);
   } finally { handler.cleanup?.(); }
 
   const panels = createCcuiPanels();
@@ -491,7 +558,7 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
     ]);
 
     const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Analyze" },
-      { originator: "codex_desktop" });
+      { originator: "codex_desktop", session_id: "sess_s1" });
     assert.equal(r1.status, 200);
     assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
       status: "live",
@@ -505,10 +572,10 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
       { type: "response.completed", response: { id: "resp_other", status: "completed", output: [otherItem] } },
     ]);
     await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Unrelated" },
-      { originator: "codex_desktop" });
+      { originator: "codex_desktop", session_id: "sess_other" });
     assert.equal((await call("read_updates", { job, since: 1 })).structuredContent.status, "live");
 
-    // Continuation turn sends tool output, updates the same key, and finishes.
+    // Continuation turn sends tool output in the same session, updates the same key, and finishes.
     const msg2Raw = "```ccui " + job + '\n{"key":"estimate","label":"Final Estimate","value":75}\n```\nDone.';
     const msg2Item = { id: "msg_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: msg2Raw }] };
     turns.push([
@@ -521,7 +588,7 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
       model: "gpt-6.2-sol",
       stream: true,
       input: [{ type: "function_call_output", call_id: "call_step_1", output: "{\"ok\":true}" }],
-    }, { originator: "codex_desktop" });
+    }, { originator: "codex_desktop", session_id: "sess_s1" });
     assert.equal(r2.status, 200);
     assert.doesNotMatch(r2.text, /ccui |Final Estimate/);
     assert.deepEqual((await call("read_updates", { job, since: 1 })).structuredContent, {
@@ -543,13 +610,165 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
       { type: "response.output_text.delta", item_id: "msg_j2_2", output_index: 0, content_index: 0, delta: "Verified." },
       { type: "response.completed", response: { id: "resp_j2_2", status: "completed", output: [j2Final] } },
     ]);
-    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start" }, { originator: "codex_desktop" });
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start" },
+      { originator: "codex_desktop", session_id: "sess_s2" });
     assert.equal((await call("read_updates", { job: job2, since: 0 })).structuredContent.status, "live");
     await invoke(handler, "/v1/responses", {
       model: "gpt-6.2-sol",
       stream: true,
       input: [{ type: "function_call_output", call_id: "call_j2_1", output: "ok" }],
-    }, { originator: "codex_desktop" });
+    }, { originator: "codex_desktop", session_id: "sess_s2" });
     assert.equal((await call("read_updates", { job: job2, since: 1 })).structuredContent.status, "complete");
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI isolates tool call_id continuation by verified session and source across interleaved conversations", async () => {
+  const turns = [];
+  const nextSse = () => {
+    const events = turns.shift();
+    return new Response(new ReadableStream({
+      start(controller) {
+        events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const makeProvider = (id, profile) => ({
+    id,
+    profileId: () => profile,
+    compatibility: {},
+    selectModel: (_body, { upstreamModel }) => ({ upstreamModel, forceResponses: true }),
+    route: () => ({ protocol: "openai-responses", profile }),
+    applyRequestPolicies: () => {},
+    registry: { models: [] },
+    client: {
+      responses: async () => nextSse(),
+      responsesCompact: async () => nextSse(),
+      chatCompletions: async () => nextSse(),
+      getCachedModelEndpoints: () => ["/responses"],
+    },
+  });
+  const providerA = makeProvider("github", "github:codex:acct-a");
+  const providerB = makeProvider("m365", "m365:codex:acct-b");
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    providerRuntime: {
+      current: req => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      resolveCodex: (_body, req) => req.headers["x-test-provider"] === "b" ? providerB : providerA,
+      selection: () => ({ m365: {} }),
+      validateConversation: () => {},
+      snapshot: () => ({ codex_provider: "github", connections: { providers: [] } }),
+      busy: () => false,
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  const send = async (body, headers) => {
+    const reply = await invoke(handler, "/v1/responses", body, headers);
+    assert.equal(reply.status, 200);
+    return reply;
+  };
+  try {
+    // Session A on provider A opens a panel and pauses waiting for call_1.
+    const { structuredContent: { job: jobA } } = await call("open_panel", { title: "Session A panel" });
+    const aRaw = "```ccui " + jobA + '\n{"key":"step","label":"Step","value":1}\n```\n';
+    const aMsg1 = { id: "msg_a1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: aRaw }] };
+    const aCall = { id: "fc_a1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_a1", output_index: 0, content_index: 0, delta: aRaw },
+      { type: "response.completed", response: { id: "resp_a1", status: "completed", output: [aMsg1, aCall] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Start A" },
+      { originator: "codex_desktop", session_id: "sess_a" });
+    assert.deepEqual((await call("read_updates", { job: jobA, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "step", label: "Step", value: 1 }],
+    });
+
+    // Session B (different session_id, same provider A) also receives call_1, submits output for call_1, and finishes.
+    const bCall = { id: "fc_b1", type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}", status: "completed" };
+    const bDone = { id: "msg_b2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "B done" }] };
+    turns.push([{ type: "response.completed", response: { id: "resp_b1", status: "completed", output: [bCall] } }]);
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_b2", output_index: 0, content_index: 0, delta: "B done" },
+      { type: "response.completed", response: { id: "resp_b2", status: "completed", output: [bDone] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Start B" },
+      { originator: "codex_desktop", session_id: "sess_b" });
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "b result" }],
+    }, { originator: "codex_desktop", session_id: "sess_b" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Anonymous request (no session_id) with call_1 also cannot hijack Session A's panel.
+    const anonDone = { id: "msg_anon", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Anon" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_anon", output_index: 0, content_index: 0, delta: "Anon" },
+      { type: "response.completed", response: { id: "resp_anon", status: "completed", output: [anonDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "anon result" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Same session_id on a different provider/source (provider B) with call_1 also cannot hijack Session A's panel.
+    const otherSourceDone = { id: "msg_pb", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Provider B" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_pb", output_index: 0, content_index: 0, delta: "Provider B" },
+      { type: "response.completed", response: { id: "resp_pb", status: "completed", output: [otherSourceDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "other source result" }],
+    }, { originator: "codex_desktop", session_id: "sess_a", "x-test-provider": "b" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "live");
+
+    // Only Session A on provider A answering call_1 closes Panel A cleanly.
+    const aDone = { id: "msg_a2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "A done" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_a2", output_index: 0, content_index: 0, delta: "A done" },
+      { type: "response.completed", response: { id: "resp_a2", status: "completed", output: [aDone] } },
+    ]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_1", output: "a result" }],
+    }, { originator: "codex_desktop", session_id: "sess_a" });
+    assert.equal((await call("read_updates", { job: jobA, since: 1 })).structuredContent.status, "complete");
+
+    // Without a session_id, bare call_id never auto-claims another anonymous request, whereas explicit previous_response_id on the same source does.
+    const { structuredContent: { job: jobAnon } } = await call("open_panel", { title: "Anonymous stateful" });
+    const anonRaw = "```ccui " + jobAnon + '\n{"key":"k","label":"K","value":2}\n```\n';
+    const anonMsg = { id: "msg_an1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: anonRaw }] };
+    const anonCall = { id: "fc_an1", type: "function_call", call_id: "call_shared", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_an1", output_index: 0, content_index: 0, delta: anonRaw },
+      { type: "response.completed", response: { id: "resp_an1", status: "completed", output: [anonMsg, anonCall] } },
+    ]);
+    await send({ model: "gpt-6.2-sol", stream: true, input: "Anon start" },
+      { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 0 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_an_other", status: "completed", output: [anonDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_shared", output: "collision" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 1 })).structuredContent.status, "live");
+
+    turns.push([{ type: "response.completed", response: { id: "resp_an2", status: "completed", output: [anonDone] } }]);
+    await send({
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_an1",
+      input: [{ type: "function_call_output", call_id: "call_shared", output: "matched" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: jobAnon, since: 1 })).structuredContent.status, "complete");
+    assert.equal(turns.length, 0);
   } finally { handler.cleanup?.(); }
 });

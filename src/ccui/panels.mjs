@@ -120,8 +120,11 @@ function panelDefinition({ title, range, calculation } = {}) {
   return { definition, adjustments };
 }
 
-export function extractCcuiRequestContinuation({ previousResponseId, input } = {}) {
+export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
+  const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  const session = trimmedSession && trimmedSession.length <= 264 && !/[\u0000-\u001f\u007f]/.test(trimmedSession)
+    ? trimmedSession : null;
   let answeredCallIds = null;
   if (Array.isArray(input)) {
     for (const item of input) {
@@ -130,7 +133,12 @@ export function extractCcuiRequestContinuation({ previousResponseId, input } = {
       if (typeof id === "string" && id) (answeredCallIds ??= new Set()).add(id);
     }
   }
-  return prevId || answeredCallIds ? { previousResponseId: prevId, answeredCallIds } : null;
+  return {
+    sourceScope: typeof sourceScope === "string" ? sourceScope : "",
+    sessionId: session,
+    previousResponseId: prevId,
+    answeredCallIds,
+  };
 }
 
 export function ccuiResponseOutcome(response) {
@@ -178,8 +186,8 @@ export function createCcuiPanels(now = Date.now) {
       ignored: 0,
       dropped: 0,
       unclosed: false,
-      continuationResponseId: null,
-      pendingCallIds: null,
+      scope: null,
+      continuation: null,
     });
     return { data: { job, ...definition }, adjustments };
   }
@@ -208,22 +216,27 @@ export function createCcuiPanels(now = Date.now) {
         ...(panel.unclosed ? { unclosed: true } : {}),
       };
     },
-    projection(requestContinuation = null) {
+    projection(requestContext = null) {
       if (!panels.size) return null;
       prune();
       if (![...panels.values()].some(panel => panel.status === "live" && !panel.owner)) return null;
       const owner = {};
       const claimed = new Map();
-      if (requestContinuation) {
+      const reqSource = typeof requestContext?.sourceScope === "string" ? requestContext.sourceScope : "";
+      const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
+      const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
+      if (requestContext) {
         for (const [job, panel] of panels) {
-          if (panel.status !== "live" || panel.owner) continue;
-          const prevMatch = Boolean(requestContinuation.previousResponseId
-            && panel.continuationResponseId
-            && requestContinuation.previousResponseId === panel.continuationResponseId);
+          if (panel.status !== "live" || panel.owner || !panel.continuation) continue;
+          if (!scopeMatches(panel.continuation)) continue;
+          const prevMatch = Boolean(requestContext.previousResponseId
+            && panel.continuation.responseId
+            && requestContext.previousResponseId === panel.continuation.responseId);
+          // Bare call_id matching is only safe when bound to an explicit session and verified source.
           let callMatch = false;
-          if (!prevMatch && requestContinuation.answeredCallIds && panel.pendingCallIds) {
-            for (const id of requestContinuation.answeredCallIds) {
-              if (panel.pendingCallIds.has(id)) { callMatch = true; break; }
+          if (!prevMatch && reqSession !== null && requestContext.answeredCallIds && panel.continuation.pendingCallIds) {
+            for (const id of requestContext.answeredCallIds) {
+              if (panel.continuation.pendingCallIds.has(id)) { callMatch = true; break; }
             }
           }
           if (prevMatch || callMatch) {
@@ -237,6 +250,8 @@ export function createCcuiPanels(now = Date.now) {
           if (claimed.has(job)) return true;
           const panel = get(job);
           if (!panel || panel.status !== "live" || panel.owner) return false;
+          if (panel.scope && !scopeMatches(panel.scope)) return false;
+          panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
           claimed.set(job, panel);
           return true;
@@ -269,12 +284,15 @@ export function createCcuiPanels(now = Date.now) {
             if (panel.status !== "live") continue;
             if (status === "retry") continue;
             if (status === "live") {
-              panel.continuationResponseId = continuation?.responseId ?? null;
-              panel.pendingCallIds = continuation?.pendingCallIds ?? null;
+              panel.continuation = {
+                sourceScope: reqSource,
+                sessionId: reqSession,
+                responseId: continuation?.responseId ?? null,
+                pendingCallIds: continuation?.pendingCallIds ?? null,
+              };
               continue;
             }
-            panel.continuationResponseId = null;
-            panel.pendingCallIds = null;
+            panel.continuation = null;
             panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
           }
         },

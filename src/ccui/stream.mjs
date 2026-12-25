@@ -26,10 +26,39 @@ function isClosingFence(line, opening) {
     && /^[ \t]*\r?$/.test(line.slice(match[0].length));
 }
 
+function startPendingClose(line, opening) {
+  const match = fence.exec(line);
+  if (!match || match[1][0] !== opening[0]) return null;
+  const count = match[1].length;
+  const rest = line.slice(match[0].length);
+  if (rest === "") return { mode: "fence", count };
+  if (count < opening.length || !/^[ \t]*\r?$/.test(rest)) return null;
+  return { mode: rest.endsWith("\r") ? "cr" : "space", count };
+}
+
+function advancePendingClose(state, part, fenceChar) {
+  let i = 0;
+  let { mode, count } = state;
+  if (mode === "fence") {
+    while (i < part.length && part[i] === fenceChar) { i++; count++; }
+    if (i < part.length) mode = "space";
+  }
+  if (mode === "space") {
+    while (i < part.length && (part[i] === " " || part[i] === "\t")) i++;
+    if (i === part.length) return { mode: "space", count };
+    if (part[i] === "\r" && i === part.length - 1) return { mode: "cr", count };
+    return null;
+  }
+  if (mode === "cr") return part.length === 0 ? { mode: "cr", count } : null;
+  return { mode, count };
+}
+
 function createReader(claim, publish, warn) {
   let atStart = true;
   let prefix = "";
   let ordinaryFence = null;
+  let pendingOpen = null;
+  let pendingClose = null;
   let candidate = "";
   let candidateFence = null;
   let job = null;
@@ -137,8 +166,17 @@ function createReader(claim, publish, warn) {
           candidateFence = legacy[1];
           return;
         }
-        if (!ordinaryFence) ordinaryFence = openingFence(line);
-        else if (complete && isClosingFence(line, ordinaryFence)) ordinaryFence = null;
+        if (!ordinaryFence) {
+          const open = fence.exec(line);
+          ordinaryFence = openingFence(line);
+          if (!complete && ordinaryFence) {
+            pendingOpen = open[0].length === line.length ? "fence" : ordinaryFence[0] === "`" ? "info" : null;
+          }
+        } else if (complete) {
+          if (isClosingFence(line, ordinaryFence)) ordinaryFence = null;
+        } else {
+          pendingClose = startPendingClose(line, ordinaryFence);
+        }
         emit(raw);
       };
       for (let cursor = 0; cursor < text.length;) {
@@ -164,6 +202,26 @@ function createReader(claim, publish, warn) {
           continue;
         }
         if (!atStart) {
+          if (pendingOpen) {
+            let idx = 0;
+            if (pendingOpen === "fence") {
+              while (idx < part.length && part[idx] === ordinaryFence[0]) idx++;
+              if (idx > 0) ordinaryFence += part.slice(0, idx);
+              if (idx < part.length) pendingOpen = ordinaryFence[0] === "`" ? "info" : null;
+            }
+            if (pendingOpen === "info" && part.slice(idx).includes("`")) {
+              ordinaryFence = null;
+              pendingOpen = null;
+            }
+            if (complete) pendingOpen = null;
+          }
+          if (pendingClose) {
+            pendingClose = advancePendingClose(pendingClose, part, ordinaryFence[0]);
+            if (complete && pendingClose) {
+              if (pendingClose.count >= ordinaryFence.length) ordinaryFence = null;
+              pendingClose = null;
+            }
+          }
           emit(part + newline);
           atStart = Boolean(newline);
           continue;
@@ -180,6 +238,11 @@ function createReader(claim, publish, warn) {
         readLine(line, newline, complete);
       }
       if (final) {
+        if (pendingClose) {
+          if (pendingClose.count >= ordinaryFence.length) ordinaryFence = null;
+          pendingClose = null;
+        }
+        pendingOpen = null;
         if (candidate) finishCandidate("");
         if (job && (record || oversized)) finishRecord();
         if (job) {

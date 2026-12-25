@@ -4,7 +4,8 @@ import { createCcuiProjection } from "./stream.mjs";
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
 export const CCUI_MAX_KEYS = 64;
-const maxTotalUpdates = 2048;
+export const CCUI_MAX_TOTAL_UPDATES = 2048;
+const maxTotalUpdates = CCUI_MAX_TOTAL_UPDATES;
 export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
 export const CCUI_METRIC_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
@@ -101,11 +102,11 @@ function panelDefinition({ title, range, calculation } = {}) {
     }
     const aligned = alignRange(min, max, step, value);
     if (!aligned) throw Error("Provide a valid range label, bounds, step, and initial value.");
-    definition.range = { label: name.trim(), min, max, step, value: aligned.value };
+    definition.range = { label: name.trim(), min, max: aligned.effectiveMax, step, value: aligned.value };
     if (aligned.adjustedFrom !== null || !aligned.maxReachable) {
       adjustments = {
         ...(aligned.adjustedFrom !== null ? { snappedValueFrom: aligned.adjustedFrom } : {}),
-        ...(!aligned.maxReachable ? { effectiveMax: aligned.effectiveMax } : {}),
+        ...(!aligned.maxReachable ? { adjustedMaxFrom: max, effectiveMax: aligned.effectiveMax } : {}),
       };
     }
   }

@@ -5,14 +5,132 @@ import { readSafeUpstreamReason } from "./safe-upstream-error.mjs";
 import { currentRequestContext, runWithRequestContext } from "./request-context.mjs";
 import { recordUsage } from "./usage-store.mjs";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
-import { cancelSourceResponse, cloneSourceResponse, whenSourceReleased } from "./source-response.mjs";
+import { cancelSourceReader, cancelSourceResponse, cloneSourceResponse, failSourceRead, observeSourceRead, releaseSourceReader, sourceResponseReader, whenSourceReleased } from "./source-response.mjs";
 
 export const COMPACTION_USAGE_RECORDED = Symbol("ccdx-compaction-usage-recorded");
 export const compactionScope = (provider, client, protocol) => JSON.stringify([client, provider.id, provider.profileId?.(protocol) || provider.id]);
 const MAX_ACTIVE = 2, MAX_SUPPORT = 128, RECOVERY_MS = 5 * 60 * 1000;
+const COMPACTION_404_MAX_BYTES = 64 * 1024, COMPACTION_404_TIMEOUT_MS = 200;
+const COMPACTION_404_INSPECTABLE_CONTENT_TYPE = /^(?:(?:application|text)\/(?:[a-z0-9._-]+\+)?json|text\/plain)(?:$|[\s;])/;
+const COMPACTION_404_ROUTE_UNSUPPORTED = /\/responses\/compact|\bcompaction\b|\binvalid\s+url\b|\bunknown\s+url\b|\bunknown\s+endpoint\b|\broute\s+not\s+found\b|\bendpoint\s+not\s+found\b/i;
+const COMPACTION_404_NON_FALLBACK_CODES = new Set([
+  "model_not_found", "invalid_model", "deployment_not_found",
+  "authentication_error", "invalid_api_key", "unauthorized",
+  "permission_denied", "access_denied",
+]);
+const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\b(?:model|deployment)\b.{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b.{0,24}\b(?:model|deployment)\b)/i;
 const fail = (code, message, statusCode = 422) => Object.assign(new Error(message), { code, statusCode });
 const cancel = response => { try { void cancelSourceResponse(response).catch(() => {}); } catch {} };
 const inputFailure = reason => ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
+
+function readCloneChunk(reader, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => { if (settled) return;settled = true;signal.removeEventListener("abort", onAbort);fn(value); };
+    const onAbort = () => finish(reject, signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    let pending;
+    try { pending = reader.read(); }
+    catch (error) { failSourceRead(reader);finish(reject, error);return; }
+    Promise.resolve(pending).then(
+      value => { observeSourceRead(reader, value);finish(resolve, value); },
+      error => { failSourceRead(reader);finish(reject, error); },
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
+async function readBounded404Text(response, { signal, timeoutMs = COMPACTION_404_TIMEOUT_MS, maxBytes = COMPACTION_404_MAX_BYTES } = {}) {
+  if (signal?.aborted) signal.throwIfAborted();
+  if (!response?.body || typeof response?.clone !== "function") return null;
+  // Only clone/inspect 404 bodies that declare JSON (or text/plain); untyped/HTML 404 streams stay uncloned so fallback cancellation preserves source-admission ownership.
+  const rawContentType = response.headers?.get?.("content-type") ?? response.headers?.["content-type"] ?? response.headers?.["Content-Type"];
+  const contentType = typeof rawContentType === "string" ? rawContentType.trim().toLowerCase() : "";
+  if (!contentType || !COMPACTION_404_INSPECTABLE_CONTENT_TYPE.test(contentType)) return null;
+  const rawLength = response.headers?.get?.("content-length") ?? response.headers?.["content-length"] ?? response.headers?.["Content-Length"];
+  const length = rawLength !== null && rawLength !== undefined && rawLength !== "" ? Number(rawLength) : NaN;
+  if (Number.isFinite(length) && length > maxBytes) return null;
+  let clone;
+  try { clone = cloneSourceResponse(response); } catch { return null; }
+  const controller = new AbortController();
+  let timer = null, reader, finished = false;
+  try {
+    if (!clone?.body) return null;
+    const deadline = performance.now() + timeoutMs;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    reader = sourceResponseReader(clone);
+    if (!reader) return null;
+    const chunks = [];
+    let bytes = 0, bomStage = 0, sawJsonStart = false;
+    while (true) {
+      if (performance.now() >= deadline) controller.abort();
+      const { done, value } = await readCloneChunk(reader, readSignal);
+      if (done) { finished = true;break; }
+      if (value == null) continue;
+      if (Number.isFinite(value.byteLength) && bytes + value.byteLength > maxBytes) return null;
+      const chunk = Buffer.isBuffer(value) ? value
+        : ArrayBuffer.isView(value) ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          : Buffer.from(value);
+      bytes += chunk.length;
+      if (bytes > maxBytes) return null;
+      if (!sawJsonStart) {
+        for (let i = 0; i < chunk.length; i++) {
+          const byte = chunk[i];
+          if (bomStage === 0) {
+            if (byte === 0xef) { bomStage = 1;continue; }
+            bomStage = 3;
+          } else if (bomStage === 1) {
+            if (byte === 0xbb) { bomStage = 2;continue; }
+            return null;
+          } else if (bomStage === 2) {
+            if (byte === 0xbf) { bomStage = 3;continue; }
+            return null;
+          }
+          if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue;
+          if (byte === 0x7b) { sawJsonStart = true;break; }
+          return null;
+        }
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, bytes).toString("utf8");
+  } catch {
+    if (signal?.aborted) signal.throwIfAborted();
+    return null;
+  } finally {
+    clearTimeout(timer);
+    if (!finished) {
+      try { void (reader ? cancelSourceReader(reader) : cancelSourceResponse(clone)).catch(() => {}); } catch {}
+    }
+    try { releaseSourceReader(reader); } catch {}
+  }
+}
+
+function isResponsesCompaction404NonFallbackBody(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) return false;
+  let parsed;
+  try { parsed = JSON.parse(trimmed); } catch { return false; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const error = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error) ? parsed.error : parsed;
+  const message = typeof error.message === "string" ? error.message
+    : typeof parsed.message === "string" ? parsed.message
+      : typeof parsed.error === "string" ? parsed.error : "";
+  if (message && COMPACTION_404_ROUTE_UNSUPPORTED.test(message)) return false;
+  for (const field of [error.code, error.upstream_code, error.type]) {
+    if (typeof field === "string" && COMPACTION_404_NON_FALLBACK_CODES.has(field.trim().toLowerCase())) return true;
+  }
+  return Boolean(message && COMPACTION_404_MODEL_MISSING_TEXT.test(message));
+}
+
+async function isResponsesCompaction404NonFallback(response, options) {
+  const text = await readBounded404Text(response, options);
+  return isResponsesCompaction404NonFallbackBody(text);
+}
 
 export function isCompactionRequest(protocol, body, headers = {}) {
   return protocol === "messages" ? headers["x-claude-code-request-class"] === "compaction"
@@ -70,7 +188,8 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
           if (nativeResponse.ok) { remember(owner, { source, model: modelLabel, protocol, native: "http_accepted", at: now() });return nativeResponse; }
         }
         if (!allowFallback) { forwardError();return nativeResponse; }
-        let unsupported = protocol === "responses" && (skipNative || [404, 405, 501].includes(nativeResponse.status));
+        let unsupported = protocol === "responses" && (skipNative || [405, 501].includes(nativeResponse.status)
+          || nativeResponse.status === 404 && !(await isResponsesCompaction404NonFallback(nativeResponse, { signal: options.signal })));
         const reason = !unsupported && [400, 413, 422].includes(nativeResponse?.status)
           ? await readSafeUpstreamReason(cloneSourceResponse(nativeResponse), { signal: options.signal, compactionFallback: protocol === "responses" }) : null;
         unsupported ||= protocol === "responses" && reason?.code === "compaction_unavailable";

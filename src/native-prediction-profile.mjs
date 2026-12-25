@@ -180,7 +180,14 @@ export function predictionTrustMetadata() {
   return Buffer.concat([Buffer.from([10, 2, 8, 3, 18, constraints.length]), constraints]);
 }
 
-export async function updatePredictionTrust(store, certificate, { remove = false, priorHash = null } = {}) {
+export async function updatePredictionTrust(store, certificate, { remove = false, priorHash = null, preservePrior = false } = {}) {
+  const hashOnlyRemove = remove && !certificate;
+  if (hashOnlyRemove && (typeof priorHash !== "string" || !priorHash)) {
+    throw new Error("Prediction certificate hash is required to remove trust; skipped");
+  }
+  if (!remove && (!certificate?.hash || !certificate?.der)) {
+    throw new Error("Prediction certificate is required to update trust; skipped");
+  }
   if (remove && !fs.existsSync(store)) return false;
   if (fs.existsSync(store) && !fs.lstatSync(store).isFile()) throw new Error("Unexpected certificate-store file; skipped");
   fs.mkdirSync(path.dirname(store), { recursive: true, mode: 0o700 });
@@ -198,15 +205,21 @@ export async function updatePredictionTrust(store, certificate, { remove = false
     const columns = db.prepare("PRAGMA table_info(certificates)").all().map((item) => item.name);
     if (String(meta?.value) !== "1" || columns.join(",") !== "sha256hash_hex,der_cert,trust_settings") throw new Error("Unknown certificate-store schema; skipped");
     const metadata = predictionTrustMetadata();
-    const existing = db.prepare("SELECT der_cert,trust_settings FROM certificates WHERE sha256hash_hex=?").get(certificate.hash);
-    if (existing && (!Buffer.from(existing.der_cert).equals(certificate.der) || !Buffer.from(existing.trust_settings).equals(metadata))) throw new Error("Prediction trust was modified; it was preserved");
+    const targetHash = hashOnlyRemove ? priorHash : certificate.hash;
+    const existing = db.prepare("SELECT der_cert,trust_settings FROM certificates WHERE sha256hash_hex=?").get(targetHash);
+    if (existing && (
+      (!hashOnlyRemove && !Buffer.from(existing.der_cert).equals(certificate.der))
+      || !Buffer.from(existing.trust_settings).equals(metadata)
+    )) {
+      throw new Error("Prediction trust was modified; it was preserved");
+    }
     if (remove) {
-      if (existing) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(certificate.hash);
+      if (existing) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(targetHash);
     } else {
       if (priorHash && priorHash !== certificate.hash) {
         const previous = db.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(priorHash);
         if (previous && !Buffer.from(previous.trust_settings).equals(metadata)) throw new Error("Previous prediction trust was modified; it was preserved");
-        db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(priorHash);
+        if (!preservePrior) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(priorHash);
       }
       if (!existing) db.prepare("INSERT INTO certificates VALUES(?,?,?)").run(certificate.hash, certificate.der, metadata);
     }

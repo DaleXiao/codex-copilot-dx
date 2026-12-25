@@ -71,8 +71,8 @@ export function createNativeImagesHandler({ client, acquireRequest, privacy, env
     let release = () => {}, admitted = false, processingSlot = false;
     metrics.total++;
     try {
-      if (!isLoopbackAddress(req.socket?.remoteAddress) || req.headers.host !== undefined && !isLoopbackHostHeader(req.headers.host)
-        || Object.hasOwn(req.headers, "origin")) throw httpError("Images require a native local Codex client", 403);
+      if (!isLoopbackAddress(req.socket?.remoteAddress) || !isLoopbackHostHeader(req.headers?.host)
+        || Object.hasOwn(req.headers || {}, "origin")) throw httpError("Images require a native local Codex client", 403);
       if (String(req.headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase() !== "application/json") throw httpError("Images require application/json", 415);
       if (!allowed()) throw httpError("GitHub Copilot access is disabled for Codex", 403);
       if (!enabled()) throw httpError("Image requests are paused", 503);

@@ -46,9 +46,18 @@ test("invalid image requests are refused before any upstream dispatch", async ()
 test("native routes enforce pause, local access, content type and method; the MCP is permanently retired", async () => {
   for (const [extra, patch, status] of [[{ imagesEnabled: () => false }, {}, 503], [{ imagesAllowed: () => false }, {}, 403],
     [{}, { headers: { origin: "https://example.test" } }, 403], [{}, { headers: { host: "evil.test" } }, 403],
+    [{}, { headers: { host: undefined } }, 403], [{}, { headers: { host: "" } }, 403],
     [{}, { headers: { "content-type": "text/plain" } }, 415], [{}, { method: "GET" }, 405]]) {
     const f = fixture(extra), r = await invokeAdapter(f.options, { url: "/v1/images/generations", body: request, ...patch });
     assert.equal(r.status, status, r.text);assert.equal(f.calls.length, 0);
+  }
+  {
+    const f = fixture();
+    const bytes = Buffer.from(JSON.stringify(request)), req = Readable.from([bytes]);
+    req.headers = { "content-type": "application/json", "content-length": String(bytes.length) };
+    req.method = "POST";req.url = "/v1/images/generations";req.socket = { remoteAddress: "127.0.0.1" };
+    const missingHost = await invokeAdapterRequest(f.options, req);
+    assert.equal(missingHost.status, 403, missingHost.text);assert.equal(f.calls.length, 0);
   }
   const f = fixture();
   const old = await invokeAdapter(f.options, { url: "/mcp/image", body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });
@@ -134,7 +143,7 @@ test("the retained image failure contains the safe source code, not vendor text"
   const f = fixture({ codexClient: { images: async () => Response.json({ error: { code: "credit_balance_exhausted", message: "private-prompt fixture-secret" } }, { status: 429 }) } });
   const handler = createAdapterHandler(f.options);t.after(() => handler.cleanup?.());
   const bytes = Buffer.from(JSON.stringify(request)), req = Readable.from([bytes]);
-  req.headers = { "content-type": "application/json", "content-length": String(bytes.length) };
+  req.headers = { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(bytes.length) };
   req.method = "POST";req.url = "/v1/images/generations";req.socket = { remoteAddress: "127.0.0.1" };
   const response = await invokeAdapterRequest({}, req, handler);assert.equal(response.status, 429);
   const issue = handler.snapshot().http_errors.actionable_recent.at(-1);
@@ -151,7 +160,7 @@ test("slow upstream error bodies do not occupy the two image generation slots", 
   const handler = createAdapterHandler(f.options);t.after(() => handler.cleanup?.());
   const call = prompt => {
     const bytes = Buffer.from(JSON.stringify({ ...request, prompt })), req = Readable.from([bytes]);
-    req.headers = { "content-type": "application/json", "content-length": String(bytes.length) };
+    req.headers = { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(bytes.length) };
     req.method = "POST";req.url = "/v1/images/generations";req.socket = { remoteAddress: "127.0.0.1" };
     return invokeAdapterRequest({}, req, handler);
   };

@@ -23,7 +23,7 @@ test("cancelled Responses and compact requests stop waiting on a contended sourc
       validateConversation(body, headers, source, signal) { enter();return guard("codex", "profile", body, headers, "test-salt", undefined, signal).catch(error => { failure = error;throw error; }).finally(settled); } };
     const handler = createAdapterHandler({ providerRuntime: runtime, env, dashboardOptions: { home, env } });
     const req = Readable.from([Buffer.from(JSON.stringify({ model: "fixture", input: "synthetic", stream: false }))]);
-    Object.assign(req, { method: "POST", url, headers: { "content-type": "application/json", session_id: `session-${providerId}-${url}` }, socket: { remoteAddress: "127.0.0.1" } });
+    Object.assign(req, { method: "POST", url, headers: { host: "127.0.0.1:2026", "content-type": "application/json", session_id: `session-${providerId}-${url}` }, socket: { remoteAddress: "127.0.0.1" } });
     const res = new EventEmitter();Object.assign(res, { destroyed: false, writableEnded: false, headersSent: false });
     res.writeHead = () => { res.headersSent = true; };res.write = () => true;res.end = () => { res.writableEnded = true;res.emit("finish"); };
     const pending = handler(req, res);await entered;await new Promise(resolve => setTimeout(resolve, 30));

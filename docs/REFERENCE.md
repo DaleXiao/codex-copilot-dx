@@ -75,6 +75,8 @@ Choose **Follow conversation model** to use an observed model from the same Code
 
 ## Client setup and verification
 
+Copilot-backed Claude routes accept inline text documents and text search results in Messages history, including in tool results. Compatible Copilot Responses models also accept inline base64 PDF documents. Use inline content for these document types. When changing source, completed tool turns can carry text search results along with the rest of the transferable history.
+
 The app header distinguishes a detected installation, a running process and an observed gateway connection. An installed version identifies the build. Feature checks verify the local contract separately, and connection status requires accepted protocol traffic. A read-only check does not launch a client or send an inference request.
 
 On macOS, CCDX recognizes applications in the system and user Applications directories. On Windows, it reads registered Codex and Claude packages, the standalone Claude installation, and the official Antigravity installation records. Claude Code detection follows PATH and reads known native or npm metadata without running the command. In a multiple-installation conflict, check which installation is active before reopening.
@@ -303,7 +305,7 @@ Applications retain their native compression triggers. Codex uses `/v1/responses
 
 Codex also reduces large Responses uploads by optimizing screenshots and managing materialized history. That path is specific to the Responses contract. Claude and Antigravity use the shared summary recovery described here; they do not have their tool results or signed state stripped by Codex's upload optimization.
 
-Native compression is tried first. A missing Responses compact operation or a confirmed source input-length rejection can enter bounded recovery using the same authorized source, model and reasoning controls. Authentication, quota and unrelated parameter failures do not trigger recovery. Actual unsupported-endpoint observations are scoped to the source connection and model and expire after one minute. Unknown input windows remain unknown; a source-reported limit bounds a stale larger declaration. No paid discovery probes run.
+Native compression is tried first. A missing Responses compact operation, a confirmed Codex input-item rejection or a confirmed source input-length rejection can enter bounded plain-text recovery using the same authorized source, model and reasoning controls. Explicit authentication, quota, content-policy and unrelated parameter failures stay on the original error path. Actual unsupported-endpoint observations are scoped to the source connection and model and expire after one minute. Unknown input windows remain unknown; a source-reported limit bounds a stale larger declaration. No paid discovery probes run.
 
 Recovery preserves human messages, system instructions, tool declarations, signed/opaque state, and unfinished tool pairs. Only completed eligible historical assistant/tool records are summarized. Up to four UTF-8-sized segments and one merge job are allowed, followed by at most one retry of the original Messages/Chat/Gemini compression request. Segment sizing is a byte-based work bound, not a claimed exact token count. Recovery has a five-minute deadline and at most two concurrent gateway recoveries. An unknown window, protected-only history, oversized workload, incomplete summary or repeated rejection fails explicitly while keeping the original conversation. There is no recursive recovery or automatic source/account/model switch. Gateway recovery handles pre-output HTTP rejections; an already-started source stream is never replayed.
 
@@ -598,6 +600,8 @@ unknown payloads keep their existing forwarding behavior. No configuration traff
 means unverified availability, not a confirmed incompatibility. Visible suggestions
 still require an App-side check. The bridge accepts headers up to 64 KiB; larger
 headers fail with bounded stage diagnostics and are not retried.
+
+The prediction status command, `ccdx doctor` and bridge startup warn when the bridge certificate or its issuing CA expires within 14 days. Quit Codex and run `ccdx app codex prediction setup` to renew it. Setup replaces credentials within the renewal window and keeps using valid credentials outside that window.
 
 The `0.9.40` routing revision uses the stable local PAC URL
 `/proxy.pac?v=2`, independent of the package version. The primary proxy remains

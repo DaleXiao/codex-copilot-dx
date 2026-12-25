@@ -141,3 +141,17 @@ test("unknown metadata after dispatch remains unknown",()=>{
   const f=fixture();f.api.update(snapshot([row("gemini_app","other",{provider:"unknown",phase:"upstream_connection",upstream_attempts:1})]));
   assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[1].textContent,"flow_model_unknown");assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[0].textContent,"flow_source_unknown");
 });
+test("failed pre-resolve placeholders clear on idle while normal resolved models remain",()=>{
+  const f=fixture();
+  const real=row("claude_app","claude-opus-4-6",{provider:"m365",phase:"upstream_stream",upstream_attempts:1});
+  const failedUnknown=row("claude_app","other",{request_id:"fail-1",provider:"unknown",phase:"body",upstream_attempts:0,terminal_outcome:"failed"});
+  const failedConnections=row("claude","ccdx/claude-compatible-1",{request_id:"fail-2",provider:"connections",phase:"body",upstream_attempts:0,terminal_outcome:"failed"});
+  f.api.update(snapshot([real,failedUnknown,failedConnections]));
+  assert.equal(f.el("flow-models").children.length,3,"Active view keeps live rows");
+  f.api.update(snapshot([]));
+  assert.equal(f.el("flow-models").children.length,1,"Idle clears failed unresolved placeholders without dropping real models");
+  assert.equal(f.el("flow-models").children[0].firstElementChild.firstElementChild.children[1].textContent,"claude-opus-4-6");
+  f.api.update(snapshot([failedUnknown]));
+  f.api.update(snapshot([]));
+  assert.equal(f.el("flow-models").children.length,0,"Idle clears standalone failed pre-resolve placeholder");
+});

@@ -27,6 +27,17 @@ test("Gemini activity keeps its own terminal row and contributes to totals",()=>
   assert.equal(view.clients.some(x=>x.id==="other"),false);
 });
 
+test("Unspecified Claude activity and failures map to Claude instead of Other clients or Unidentified client",()=>{
+  const view=projectTerminalState({
+    requests:{by_route:{messages:{active:1,total:2}}},
+    providers:{claude:{requests:{performance:{active_requests:[{route:"messages",request_id:"claude-1",application:"claude"}]}}}},
+    http_errors:{actionable_recent:[{request_id:"claude-err",application:"claude",provider:"m365",http_status:401,code:"ccdx_client_credential_required"}]},
+  });
+  assert.deepEqual(view.clients.find(x=>x.id==="claude"),{id:"claude",name:"Claude",setup:"App unspecified",active:1,observed_at:null});
+  assert.equal(view.clients.some(x=>x.id==="other"),false);
+  assert.equal(view.issue.label,"Claude / Microsoft 365: Sign-in was rejected");
+});
+
 test("live cache hit keeps zero, partial and unknown evidence aligned with cache-write evidence", () => {
   for (const columns of [40, 80, 120]) for (const [rate, partial, expected] of [[0, false, "0.0%"], [2 / 3, true, "~66.7%"], [1, false, "100.0%"], [null, false, "—"], [undefined, true, "—"], [1.1, false, "—"]]) {
     const writes = [];

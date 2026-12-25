@@ -17,6 +17,11 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const appName = id => format(`flow_app_${id}`);
   const awaitingMetadata = row => !row.terminal_outcome && row.upstream_attempts === 0 && ["received", "admission", "body", "history", "images", "serialization"].includes(row.phase);
+  const unresolvedProvider = id => !id || id === "unknown" || id === "connections";
+  const unresolvedModel = id => !id || id === "other";
+  const unresolvedPlaceholder = group =>
+    (unresolvedModel(group.model) && (group.pending || unresolvedProvider(group.provider)))
+    || (unresolvedProvider(group.provider) && group.preResolve);
   const sourceName = (id, pending = false) => id === "github" ? "GitHub Copilot" : id === "m365" ? "Microsoft 365" : id === "google" ? "Google" : globalThis.ccdxConnectionNames?.[id] || format(pending ? "flow_source_pending" : "flow_source_unknown");
   const modelName = (id, pending = false) => !id || id === "other" ? format(pending ? "flow_model_pending" : "flow_model_unknown") : id;
   const modelKey = row => JSON.stringify([row.provider, row.model]);
@@ -43,8 +48,8 @@
     const map = new Map();
     for (const row of rows) {
       const id = type === "apps" ? row.application : modelKey(row);
-      if (!map.has(id)) map.set(id, { id, provider: row.provider, model: row.model, rows: [], pending: true });
-      map.get(id).rows.push(row);map.get(id).pending &&= awaitingMetadata(row);
+      if (!map.has(id)) map.set(id, { id, provider: row.provider, model: row.model, rows: [], pending: true, preResolve: true });
+      map.get(id).rows.push(row);map.get(id).pending &&= awaitingMetadata(row);map.get(id).preResolve &&= row.upstream_attempts === 0;
     }
     const order = ["codex_app", "codex_cli", "codex", "claude_code", "claude_app", "claude", "gemini_app", "api"];
     return [...map.values()].sort((a, b) => type === "apps" ? order.indexOf(a.id) - order.indexOf(b.id) : a.id.localeCompare(b.id));
@@ -145,7 +150,7 @@
     root.dataset.paused = "false";
     const apps = group("apps"), allModels = group("models");
     if (fresh && rows.length) { lastApps = apps;lastModels = allModels; }
-    if (fresh && !rows.length) { lastModels = lastModels.filter(group => !(group.pending && (!group.model || group.model === "other")));for (const groups of [lastApps, lastModels]) for (const group of groups) group.rows = []; }
+    if (fresh && !rows.length) { lastModels = lastModels.filter(group => !unresolvedPlaceholder(group));for (const groups of [lastApps, lastModels]) for (const group of groups) group.rows = []; }
     const shownApps = apps.length ? apps : lastApps, models = allModels.length ? allModels : lastModels;
     if (selected && !rows.some(related)) selected = null;
     const signature = JSON.stringify([fresh, total, omitted, selected, expanded, rows.map(row => [row.request_id, row.application, row.provider, row.model, row.phase, row.upstream_attempts, row.first_output_ms !== null, row.terminal_outcome])]);
@@ -243,7 +248,7 @@
         session_id: typeof row.session_id === "string" && /^[a-f0-9]{16}$/.test(row.session_id) ? row.session_id : null,
         previous_request: row.previous_request && Number.isFinite(row.previous_request.elapsed_ms) ? { elapsed_ms: row.previous_request.elapsed_ms, stop_reason: row.previous_request.stop_reason, outcome: row.previous_request.outcome } : null,
         request_id: typeof row.request_id === "string" ? row.request_id.slice(0, 80) : null,
-        application: clients.has(row.application) ? row.application : "api", provider: typeof row.provider === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(row.provider) ? row.provider : "unknown",
+        application: clients.has(row.application) ? row.application : "api", provider: typeof row.provider === "string" && row.provider !== "connections" && /^[a-z][a-z0-9_-]{0,63}$/.test(row.provider) ? row.provider : "unknown",
         model: row.model.slice(0, 160), phase: String(row.phase || "").slice(0, 40), elapsed_ms: row.elapsed_ms,
         upstream_attempts: row.upstream_attempts, first_output_ms: Number.isFinite(row.first_output_ms) && row.first_output_ms >= 0 ? row.first_output_ms : null,
         terminal_outcome: ["completed", "incomplete", "failed", "cancelled", "unknown"].includes(row.terminal_outcome) ? row.terminal_outcome : null,

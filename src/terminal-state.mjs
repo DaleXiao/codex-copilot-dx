@@ -1,8 +1,8 @@
 import { terminalCell } from "./terminal-text.mjs";
 
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const appIds = { codex_app: "codex", codex_cli: "codex", codex: "codex", claude_app: "claude_app", claude_code: "claude_code", gemini_app: "antigravity" };
-export const TERMINAL_CLIENT_NAMES = Object.freeze({ codex: "Codex", claude_app: "Claude App", claude_code: "Claude Code", gemini: "Antigravity", antigravity: "Antigravity" });
+const appIds = { codex_app: "codex", codex_cli: "codex", codex: "codex", claude_app: "claude_app", claude_code: "claude_code", claude: "claude", gemini_app: "antigravity" };
+export const TERMINAL_CLIENT_NAMES = Object.freeze({ codex: "Codex", claude_app: "Claude App", claude_code: "Claude Code", claude: "Claude", gemini: "Antigravity", antigravity: "Antigravity" });
 export function terminalRequestState(row) {
   if (!row.active) {
     if (row.state === "incomplete" && row.stop_reason === "max_tokens") return "Output limit";
@@ -52,6 +52,7 @@ export function projectTerminalState(data = {}) {
     ...[["app", "claude_app"], ["code", "claude_code"]].map(([key, id]) => ({ id, setup: data.providers?.m365?.claude?.clients?.[key] })),
   ]).map(client => ({ id: client.id, name: TERMINAL_CLIENT_NAMES[client.id] || terminalCell(client.name || client.id),
     setup: clientSetup(client.id === "codex" && !connection?.managed && !client.setup && data.client_integrations?.codex?.setup ? { ...client, setup: data.client_integrations.codex.setup } : client), active: running.length || active === 0 ? byApp.get(client.id) || 0 : null, observed_at: client.observed_at || null }));
+  if (byApp.has("claude")) clients.push({ id: "claude", name: TERMINAL_CLIENT_NAMES.claude, setup: "App unspecified", active: byApp.get("claude") || 0, observed_at: null });
   if(data.gemini||byApp.has("antigravity"))clients.push({id:"antigravity",name:TERMINAL_CLIENT_NAMES.antigravity,setup:data.gemini?.enabled?"Configured":"Paused",active:byApp.get("antigravity")||0,observed_at:data.gemini?.activity?.observed_at||null});
   if (integer(active) && active > running.length) unidentified += active - running.length;
   if (unidentified) clients.push({ id: "other", name: "Other clients", setup: "Not identified", active: unidentified });

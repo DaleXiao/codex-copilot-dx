@@ -133,7 +133,7 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
       }
       changes.changed();
       const assignProvider = value => {
-        if (finished || sourceStats || !isProviderId(value)) return;
+        if (finished || sourceStats || !isProviderId(value) || value === "connections") return;
         provider = value;
         const label = route.providers.has(value) || route.providers.size < MAX_PROVIDER_LABELS ? value : "other";
         if (!route.providers.has(label)) {
@@ -264,11 +264,14 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
         fail() {
           failed = true;
         },
-        finish({ failed: finishFailed = false, aborted = false, statusCode = 0, rejectionReason } = {}) {
+        finish({ failed: finishFailed = false, aborted = false, statusCode = 0, rejectionReason, preResolve = false } = {}) {
           if (finished) return;
           if (context.usage_state === "pending") context.usage_state = "missing";
           if (context.output_tokens === null && Number.isSafeInteger(outputTokens) && outputTokens >= 0) context.output_tokens = outputTokens;
-          if (!sourceStats) assignProvider("unknown");
+          const origin = terminalOrigin || errorOrigin || (aborted ? "client_disconnect" : "unclassified");
+          const preResolveRejected = preResolve
+            || (!sourceStats && attempts === 0 && (origin === "client_validation" || Boolean(rejectionReason)));
+          if (!sourceStats && !preResolveRejected) assignProvider("unknown");
           finished = true;
           activeTotal--;
           activeRequests.delete(activeId);
@@ -279,7 +282,6 @@ export function createStreamPerformanceMetrics({ now = () => performance.now(), 
           const emptyStreamCompletion = outcome === "completed" && upstreamStartedAt !== null
             && firstOutputAt === null && outputTokens === 0;
           if (emptyStreamCompletion) route.empty_stream_completions += 1;
-          const origin = terminalOrigin || errorOrigin || (aborted ? "client_disconnect" : "unclassified");
           const localReplay = context.gateway_tool_batch_replay === 1 || origin === "local_replay";
           if (!localReplay) {
             route.terminalTotals[outcome] += 1;

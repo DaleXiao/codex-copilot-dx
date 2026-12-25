@@ -294,7 +294,7 @@ function createRequestLifecycle(req, res, pathname, requestId, options, { reques
           target: routeName === "antigravity" || KNOWN_FAILURE_TARGETS.has(pathname) ? pathname : "unrecognized_path",
           request_options: context?.requestOptions, upstream_attempts: requestPerformance?.attemptCount?.() ?? context?.upstreamAttempts ?? 0,
           attempt_timings: requestPerformance?.attemptTimings?.(),
-          requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || requestApplication(req.headers),
+          requested_model: context?.requestedModel, provider: context?.provider, application: context?.application || context?.verifiedApplication || requestApplication(req.headers, pathname),
           verified_application: context?.verifiedApplication,
           capability_cached: context?.countObservation?.cached, shared_upstream: context?.countObservation?.shared || context?.claudeHealthProbe?.reused,
         }));
@@ -605,12 +605,60 @@ export function createAdapterHandler(options = {}) {
       return (await carbonSearchHandler())(req, res);
     }
     if (pathname.startsWith("/anthropic/")) {
-      if (!isNativeLocalRequest(req)) { sendJsonError(res, httpError("Claude requires native local clients", 403)); return; }
-      if (!options.providerRuntime?.handleClaude) { sendJsonError(res, httpError("Claude is not configured", 503)); return; }
+      const anthropicErrorTypeForStatus = statusCode => {
+        if (statusCode === 429) return "rate_limit_error";
+        if (statusCode === 503 || statusCode === 529) return "overloaded_error";
+        if (statusCode === 401) return "authentication_error";
+        if (statusCode === 403) return "permission_error";
+        if (statusCode === 404) return "not_found_error";
+        if (statusCode === 413) return "request_too_large";
+        if (statusCode >= 400 && statusCode < 500) return "invalid_request_error";
+        return "api_error";
+      };
+      const sendAnthropicError = (err, fallbackStatus = 502) => {
+        if (res.destroyed || res.writableEnded) return;
+        if (res.headersSent) { res.end(); return; }
+        const statusCode = err?.statusCode || fallbackStatus;
+        const source = err?.jsonBody?.error && typeof err.jsonBody.error === "object" ? err.jsonBody.error : null;
+        const code = err?.code || source?.code;
+        const reason = source?.reason;
+        const message = typeof source?.message === "string" && source.message
+          ? source.message
+          : err?.message || "Request failed";
+        const activeContext = currentRequestContext();
+        activeContext?.onHttpError?.({
+          code,
+          ...(typeof reason === "string" && reason ? { reason } : {}),
+          origin: activeContext.errorOrigin || (statusCode < 500 ? "client_validation" : "local_transport"),
+          ...(typeof err?.reconnectRequestId === "string" ? { reconnect_request_id: err.reconnectRequestId } : {}),
+        });
+        const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
+        if (Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0) headers["Retry-After"] = String(Math.ceil(err.retryAfterMs / 1000));
+        if (err?.origin === "privacy" && Number.isInteger(err.retryAfter) && err.retryAfter > 0) headers["Retry-After"] = String(err.retryAfter);
+        if (statusCode === 408 || statusCode === 413) headers.Connection = "close";
+        res.writeHead(statusCode, headers);
+        res.end(JSON.stringify({
+          type: "error",
+          error: {
+            type: anthropicErrorTypeForStatus(statusCode),
+            ...(typeof code === "string" && code ? { code } : {}),
+            ...(typeof reason === "string" && reason ? { reason } : {}),
+            message,
+          },
+        }));
+      };
+      if (!isNativeLocalRequest(req)) {
+        sendAnthropicError(Object.assign(httpError("Claude requires native local clients", 403), { code: "ccdx_local_only" }), 403);
+        return;
+      }
+      if (!options.providerRuntime?.handleClaude) {
+        sendAnthropicError(Object.assign(httpError("Claude is not configured", 503), { code: "ccdx_client_source_disabled" }), 503);
+        return;
+      }
       const original = req.url;
       req.url = pathname.slice("/anthropic".length) + new URL(req.url, "http://localhost").search;
       try { return await options.providerRuntime.handleClaude(req, res); }
-      catch (error) { return sendJsonError(res, error, error.statusCode || 502); }
+      catch (error) { return sendAnthropicError(error, error?.statusCode || 502); }
       finally { req.url = original; }
     }
     if (HOST_GUARDED_PATHS.has(pathname)

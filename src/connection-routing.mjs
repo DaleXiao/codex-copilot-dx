@@ -6,6 +6,7 @@ import { claudeAppContractKey } from "./claude-app-contract.mjs";
 import { createClaudeGatewayHandler } from "./claude-gateway.mjs";
 import { codexClientCatalog, codexSourceCatalog } from "./clients/codex-models.mjs";
 import { currentRequestContext } from "./request-context.mjs";
+import { requestApplication } from "./request-application.mjs";
 import { markUpstreamStarted } from "./stream-performance.mjs";
 
 const EMPTY_CATALOG_REFRESH_COOLDOWN_MS = 30_000;
@@ -250,6 +251,8 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       return { historyNamespace: target.profileId() };
     },
     async handleClaude(req, res) {
+      const caller = currentRequestContext();
+      if (caller && !caller.application) caller.application = requestApplication(req.headers, "claude");
       const catalogRequest = req.method === "GET" && /^\/v1\/models(?:\?|$)/.test(req.url);
       if (!isManaged()) {
         if (catalogRequest) applicationEvidence?.notice(req, res, "claude_app", "catalog");
@@ -264,8 +267,10 @@ export function createConnectionRouting({ legacy, legacyClaudeAccess, isManaged,
       }
       const id = gatewayClient(req.headers, identities());
       if (!id || id === "codex") throw accessError("ccdx_client_credential_required", 401);
-      const caller = currentRequestContext();
-      if (caller) caller.verifiedApplication = id;
+      if (caller) {
+        caller.verifiedApplication = id;
+        caller.application = id;
+      }
       if (id === "claude_app" && catalogRequest) applicationEvidence?.notice(req, res, id, "catalog");
       const compiled = plan(id);
       if (!binding(id).enabled || !compiled.models.length)

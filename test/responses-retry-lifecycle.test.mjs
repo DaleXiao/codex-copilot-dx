@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import {
@@ -9,6 +10,8 @@ import {
   prepareResponsesRequest,
   rememberResponseHistory,
 } from "../src/adapter.mjs";
+import { materializeResponseHistory } from "../src/response-history.mjs";
+import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
 
@@ -383,4 +386,254 @@ test("failed stream retry preparation flushes buffered valid prefix and original
   } finally {
     clearResponseHistoryForTests();
   }
+});
+
+test("streaming proxy releases request body once retries close while preserving holdPrelude and rememberResponseHistory", async () => {
+  clearResponseHistoryForTests();
+  try {
+    // 1. Non-retryable stream (no encrypted state): releases body immediately before first output chunk.
+    const directContext = prepareResponsesRequest({
+      model: "gpt-5.6-sol",
+      stream: true,
+      instructions: "system prompt payload",
+      tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }],
+      input: "direct turn input",
+    }, { copilotBoundary: false });
+    directContext.surface = "responses";
+    directContext.inputItems = [...directContext.body.input];
+    directContext.historyRouteMetadata = [{ affinity: null }];
+
+    let directController;
+    const directStream = new ReadableStream({
+      start(controller) { directController = controller; },
+    });
+    const directChunks = [];
+    const directRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      write(chunk) { directChunks.push(Buffer.from(chunk)); return true; },
+      end(chunk) { if (chunk !== undefined) directChunks.push(Buffer.from(chunk)); this.writableEnded = true; },
+    });
+    const directPending = proxyCopilotResponses(directContext, {}, directRes, async () => new Response(directStream, {
+      headers: { "content-type": "text/event-stream" },
+    }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(directContext.body, null, "non-retryable stream must release reqContext.body immediately");
+    assert.equal(directContext.historyRouteMetadata, null);
+    assert.equal(directContext.inputItems, null);
+    assert.ok(Array.isArray(directContext.historyInputItems));
+
+    directController.enqueue(new TextEncoder().encode(
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", output_index: 0, delta: "ok" })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: {
+          id: "resp_direct_released",
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        },
+      })}\n\n`,
+    ));
+    directController.close();
+    assert.deepEqual(await directPending, { successful: true, compacted: false });
+    const directHistory = materializeResponseHistory("resp_direct_released");
+    assert.equal(directHistory.length, 2);
+    assert.equal(directHistory[0].content[0].text, "direct turn input");
+    assert.equal(directHistory[1].content[0].text, "ok");
+
+    // 2. Retry-eligible stream (encrypted state): holds reqContext.body during prelude, releases upon first output.
+    rememberParent();
+    const retryableContext = prepareResponsesRequest({
+      model: "gpt-5.6-sol",
+      stream: true,
+      previous_response_id: "resp_retry_parent",
+      instructions: "system prompt for encrypted turn",
+      tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }],
+      input: "encrypted continuation input",
+    }, { copilotBoundary: false });
+    retryableContext.surface = "responses";
+
+    let retryController;
+    const retryStream = new ReadableStream({
+      start(controller) { retryController = controller; },
+    });
+    let firstWriteSeen;
+    const firstWrite = new Promise((resolve) => { firstWriteSeen = resolve; });
+    const retryRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      write() { firstWriteSeen(); return true; },
+      end() { this.writableEnded = true; },
+    });
+    const retryPending = proxyCopilotResponses(retryableContext, {}, retryRes, async () => new Response(retryStream, {
+      headers: { "content-type": "text/event-stream" },
+    }));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Prelude-only event keeps holdPrelude active so retry still has reqContext.body.
+    retryController.enqueue(new TextEncoder().encode(
+      `event: response.created\ndata: ${JSON.stringify({
+        type: "response.created",
+        sequence_number: 0,
+        response: { id: "resp_retryable_released", status: "in_progress", output: [] },
+      })}\n\n`,
+    ));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.notEqual(retryableContext.body, null, "reqContext.body must remain pinned while holdPrelude is active");
+
+    // First output event closes retries and flushes prelude -> reqContext.body must be released mid-stream.
+    retryController.enqueue(new TextEncoder().encode(
+      `event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: "response.output_text.delta",
+        sequence_number: 1,
+        output_index: 0,
+        delta: "hello",
+      })}\n\n`,
+    ));
+    await firstWrite;
+    assert.equal(retryableContext.body, null, "reqContext.body must be released once first output closes retries");
+    assert.equal(retryableContext.historyRouteMetadata, null);
+    assert.equal(retryableContext.inputItems, null);
+    assert.ok(Array.isArray(retryableContext.historyInputItems));
+
+    retryController.enqueue(new TextEncoder().encode(
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        sequence_number: 2,
+        response: {
+          id: "resp_retryable_released",
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "hello" }] }],
+        },
+      })}\n\n`,
+    ));
+    retryController.close();
+    assert.deepEqual(await retryPending, { successful: true, compacted: false });
+    const retryHistory = materializeResponseHistory("resp_retryable_released");
+    assert.equal(retryHistory.at(-2).content[0].text, "encrypted continuation input");
+    assert.equal(retryHistory.at(-1).content[0].text, "hello");
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});
+
+test("mid-stream GC collects released request body on both native Responses and Chat fallback streams", () => {
+  const proxyUrl = new URL("../src/responses-proxy.mjs", import.meta.url).href;
+  const requestUrl = new URL("../src/responses-request.mjs", import.meta.url).href;
+  const historyUrl = new URL("../src/response-history.mjs", import.meta.url).href;
+  const adapterUrl = new URL("../src/adapter.mjs", import.meta.url).href;
+  execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { EventEmitter } from "node:events";
+    import { Readable } from "node:stream";
+    import { proxyCopilotResponses } from ${JSON.stringify(proxyUrl)};
+    import { prepareResponsesRequest } from ${JSON.stringify(requestUrl)};
+    import { clearResponseHistoryForTests, materializeResponseHistory } from ${JSON.stringify(historyUrl)};
+    import { createAdapterHandler } from ${JSON.stringify(adapterUrl)};
+
+    // Native Responses stream: release encrypted body right after first output while stream stays open.
+    clearResponseHistoryForTests();
+    let bodyRef, toolsRef, controller, firstWriteSeen;
+    const firstWrite = new Promise((resolve) => { firstWriteSeen = resolve; });
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false, writableEnded: false, headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      write() { firstWriteSeen(); return true; },
+      end() { this.writableEnded = true; },
+    });
+    const pendingNative = (() => {
+      const ctx = prepareResponsesRequest({
+        model: "gpt-5.6-sol",
+        stream: true,
+        instructions: "I".repeat(2 * 1024 * 1024),
+        tools: [{ type: "function", name: "big_tool", description: "T".repeat(2 * 1024 * 1024), parameters: { type: "object" } }],
+        input: [
+          { type: "reasoning", encrypted_content: "opaque", summary: [] },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "gc check native" }] },
+        ],
+      }, { copilotBoundary: false });
+      ctx.surface = "responses";
+      bodyRef = new WeakRef(ctx.body);
+      toolsRef = new WeakRef(ctx.body.tools);
+      const stream = new ReadableStream({ start(c) { controller = c; } });
+      return proxyCopilotResponses(ctx, {}, res, async () => new Response(stream, {
+        headers: { "content-type": "text/event-stream" },
+      }));
+    })();
+
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.enqueue(new TextEncoder().encode(
+      "event: response.output_text.delta\\ndata: " + JSON.stringify({ type: "response.output_text.delta", output_index: 0, delta: "hi" }) + "\\n\\n",
+    ));
+    await firstWrite;
+    for (let i = 0; i < 30; i++) { await new Promise(setImmediate); global.gc(); }
+    assert.equal(bodyRef.deref(), undefined, "native stream retained reqContext.body after first output");
+    assert.equal(toolsRef.deref(), undefined, "native stream retained reqContext.body.tools after first output");
+
+    controller.enqueue(new TextEncoder().encode(
+      "event: response.completed\\ndata: " + JSON.stringify({
+        type: "response.completed",
+        response: { id: "resp_gc_native", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] }] },
+      }) + "\\n\\n",
+    ));
+    controller.close();
+    assert.deepEqual(await pendingNative, { successful: true, compacted: false });
+    assert.equal(materializeResponseHistory("resp_gc_native").at(-1).content[0].text, "hi");
+
+    // Chat-fallback Responses stream (with CCUI enabled): release chatReq once upstream headers arrive while SSE stays open.
+    clearResponseHistoryForTests();
+    let chatController, chatReqRef, chatFirstWriteSeen;
+    const chatFirstWrite = new Promise((resolve) => { chatFirstWriteSeen = resolve; });
+    const handler = createAdapterHandler({
+      dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+      chatCompletionsFn: async (chatReq) => {
+        chatReqRef = new WeakRef(chatReq);
+        const stream = new ReadableStream({ start(c) { chatController = c; } });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      const chatRes = Object.assign(new EventEmitter(), {
+        destroyed: false, writableEnded: false, headersSent: false, statusCode: 200,
+        writeHead(code) { this.statusCode = code; this.headersSent = true; return this; },
+        write() { chatFirstWriteSeen(); return true; },
+        end() { this.writableEnded = true; },
+      });
+      const pendingChat = (() => {
+        const wire = Buffer.from(JSON.stringify({
+          model: "gpt-4o",
+          stream: true,
+          instructions: "C".repeat(2 * 1024 * 1024),
+          input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "gc check chat " + "U".repeat(2 * 1024 * 1024) }] }],
+        }));
+        const req = Readable.from([wire]);
+        Object.assign(req, {
+          method: "POST", url: "/v1/responses",
+          headers: { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(wire.length), originator: "codex_desktop", session_id: "chat-gc-session" },
+          socket: { remoteAddress: "127.0.0.1" },
+        });
+        return handler(req, chatRes);
+      })();
+
+      await chatFirstWrite;
+      for (let i = 0; i < 30; i++) { await new Promise(setImmediate); global.gc(); }
+      assert.equal(chatReqRef.deref(), undefined, "chat-routed Responses stream retained chatReq while open");
+
+      chatController.enqueue(new TextEncoder().encode(
+        "data: " + JSON.stringify({ id: "chatcmpl_gc", model: "gpt-4o", choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: null }] }) + "\\n\\n"
+        + "data: " + JSON.stringify({ id: "chatcmpl_gc", model: "gpt-4o", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\\n\\n"
+        + "data: [DONE]\\n\\n",
+      ));
+      chatController.close();
+      await pendingChat;
+      assert.equal(chatRes.writableEnded, true);
+    } finally {
+      handler.cleanup?.();
+      clearResponseHistoryForTests();
+    }
+  `], { timeout: 20_000, stdio: "pipe" });
 });

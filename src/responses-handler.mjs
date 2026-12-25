@@ -399,7 +399,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
   const chatSupport = chatAudio ? { ...rawSupport, audio: true }
     : rawSupport?.audio ? { ...rawSupport, audio: false } : rawSupport;
   const geminiTools = provider.id === "github" && isGeminiModelId(upstreamModel);
-  const chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
+  let chatBody = geminiTools ? omitOptionalHostedSearch(prepared.body) : prepared.body;
   let carbonBridge = null, carbonStream = null;
   if (geminiTools && responsesBodyUsesCustomTools(chatBody)) {
     const { prepareCarbonToolBridge, createCarbonStreamAdapter } = await import("./carbon-tool-bridge.mjs");
@@ -410,6 +410,8 @@ async function handleResponsesChatRoute(res, options, ctx) {
   let chatContext = carbonBridge
     ? { ...prepared, body: carbonBridge.body, currentInputStart: carbonBridge.currentInputStart }
     : chatBody === prepared.body ? prepared : { ...prepared, body: chatBody };
+  if (carbonBridge && Object.hasOwn(carbonBridge, "body")) carbonBridge.body = null;
+  chatBody = undefined;
   if (hasRootCombinatorTool(chatContext.body)) {
     const enveloped = prepareChatToolSchemaEnvelope(chatContext.body, carbonBridge, carbonStream);
     if (enveloped) {
@@ -425,7 +427,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
   const ceilingRootId = pressureRootBaseId || responseHistoryPressureRootId(prepared);
   const payloadCeilingKey = chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRootId: ceilingRootId });
   const learnedCeiling = imagePressure?.payloadCeiling?.(payloadCeilingKey) || null;
-  const prepareChatAttempt = ({ adaptiveTargetBytes, skipBaseOptimization = false } = {}) => prepareResponsesChatPayload(chatContext, {
+  let prepareChatAttempt = ({ adaptiveTargetBytes, skipBaseOptimization = false } = {}) => prepareResponsesChatPayload(chatContext, {
     adaptiveTargetBytes,
     assertActive: assertPrepareActive,
     onHistoryMutate: (snapshotInput) => {
@@ -447,7 +449,20 @@ async function handleResponsesChatRoute(res, options, ctx) {
     imagePressure?.recordPayloadAdaptation?.({ imagesOmitted: payload.imagesOmitted });
   }
   let { chatReq, bodyText } = payload;
-  const releaseChatPayload = () => { payload = undefined; chatReq = undefined; bodyText = undefined; releaseUpstreamPayload(); };
+  const releaseChatPayload = () => {
+    payload = undefined;
+    chatReq = undefined;
+    bodyText = undefined;
+    chatContext = undefined;
+    prepareChatAttempt = undefined;
+    if (streaming) carbonBridge = null;
+    releaseUpstreamPayload();
+    if (prepared) {
+      prepared.body = null;
+      prepared.historyRouteMetadata = null;
+      if (Array.isArray(prepared.historyInputItems)) prepared.inputItems = null;
+    }
+  };
   const openChatUpstream = async () => {
     let lastRejectedBytes = 0;
     let totalRecoveredImagesOmitted = 0;
@@ -548,7 +563,22 @@ async function handleResponsesChatRoute(res, options, ctx) {
         return;
       }
       ccui = ccuiProjection?.();
-      successful = await forwardToChat(opened.chatReq, async (event, data) => {
+      let { upstream, errorText, chatReq: openedChatReq } = opened;
+      opened = undefined;
+      // Pass only stream metadata into forwardToChat when the upstream Response is
+      // already open so V8 does not pin chatReq.messages / schemas in its async frame.
+      const streamChatReq = upstream ? {
+        model: openedChatReq.model,
+        ...(Array.isArray(openedChatReq.tools)
+          ? { tools: openedChatReq.tools.map((tool) => tool?.function?.name ? { function: { name: tool.function.name } } : null).filter(Boolean) }
+          : {}),
+        ...(openedChatReq.tool_choice !== undefined ? { tool_choice: openedChatReq.tool_choice } : {}),
+        stream: true,
+        ...(openedChatReq.stream_options ? { stream_options: openedChatReq.stream_options } : {}),
+      } : openedChatReq;
+      openedChatReq = undefined;
+      if (upstream) releaseChatPayload();
+      const forwarding = forwardToChat(streamChatReq, async (event, data) => {
         if (!res.headersSent) res.writeHead(200, { ...streamResponseHeaders, "Cache-Control": "no-cache", Connection: "keep-alive" });
         keepalive.activity();
         let wireData = { type: event, sequence_number: streamMetadata.sequenceNumber, ...data };
@@ -579,13 +609,16 @@ async function handleResponsesChatRoute(res, options, ctx) {
       }, () => { if (!res.writableEnded) res.end(); }, onStreamError, {
         signal: abort.signal, abort, onUpstreamStart: startUpstreamTimeout, streamIdleTimeoutMs,
         chatCompletionsFn, releaseRequest: releaseChatPayload, bodyText,
-        upstreamResponse: opened.upstream, upstreamErrorText: opened.errorText,
+        upstreamResponse: upstream, upstreamErrorText: errorText,
         previousResponseId: prepared.historyParentId ?? null,
         ...(carbonStream ? { toolAdapter: carbonStream } : {}),
         onUpstreamResponse: (upstreamResponse) => {
           streamResponseHeaders = safeUpstreamResponseHeaders(upstreamResponse.headers, { contentType: "text/event-stream" });
         },
       });
+      upstream = undefined;
+      errorText = undefined;
+      successful = await forwarding;
     } finally {
       if (ccui) {
         const outcome = ccuiResponseOutcome(completedResponse);
@@ -597,11 +630,12 @@ async function handleResponsesChatRoute(res, options, ctx) {
     return;
   }
 
-  const opened = await openChatUpstream();
-  const { upstream } = opened;
+  let opened = await openChatUpstream();
+  const { upstream, errorText } = opened;
   const toolChoice = opened.chatReq.tool_choice;
+  opened = undefined;
   releaseChatPayload();
-  const data = opened.errorText ?? (upstream.ok
+  const data = errorText ?? (upstream.ok
     ? await readBoundedResponseText(upstream, { maxBytes: MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES, label: "Copilot Chat success body", signal: abort.signal })
     : await readBoundedErrorBodyText(upstream, { maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES, label: "Copilot Chat error body", signal: abort.signal }));
   if (!upstream.ok) {
@@ -646,13 +680,14 @@ export function createResponsesHandler(options) {
     const { abort, assertPrepareActive, releaseHistorySnapshot } = lifecycle;
     let releaseRequest = () => {};
     let prepared = null;
+    let requestStreaming = false;
     let statelessSessionRoot = null;
     let imagePressureResult = null;
     let upstreamPayloadReleased = false;
     const pressureRootBaseId = () => statelessSessionRoot || prepared?.historyRootId || null;
     const startUpstreamTimeout = () => {
       assertPrepareActive();
-      const streaming = prepared?.body?.stream === true;
+      const streaming = requestStreaming || prepared?.body?.stream === true;
       lifecycle.setDeadline(streaming ? streamHandshakeTimeoutMs : upstreamTimeoutMs, streaming ? "stream_handshake_timeout" : "upstream_timeout");
     };
     const startStream = () => {
@@ -697,19 +732,29 @@ export function createResponsesHandler(options) {
       upstreamPayloadReleased = true;
       if (finalContext?.historyParentId === null) releaseHistorySnapshot();
       clearPreparedPayloadCaches(prepared, finalContext);
-      if (finalContext && finalContext !== prepared) dropMaterializedResponseHistory(finalContext);
+      if (finalContext && finalContext !== prepared) {
+        dropMaterializedResponseHistory(finalContext);
+        if (prepared) {
+          prepared.body = null;
+          prepared.inputItems = null;
+          prepared.historyInputItems = null;
+          prepared.historyRouteMetadata = null;
+        }
+      }
       dropMaterializedResponseHistory(prepared);
       releaseRequest();
     };
     try {
-      const incoming = await prepareIncomingResponsesRequest(req, res, options, lifecycle, { onReleaseRequest(fn) { releaseRequest = fn; } });
+      let incoming = await prepareIncomingResponsesRequest(req, res, options, lifecycle, { onReleaseRequest(fn) { releaseRequest = fn; } });
       const { active, compactionContext } = incoming;
       const { provider, modelRegistry, getCachedModelEndpointsFn, openAIModelEnv } = active;
       prepared = incoming.prepared;
       statelessSessionRoot = incoming.statelessSessionRoot;
+      incoming = null;
       assertPrepareActive();
       prepared.surface = "responses";
       const streaming = prepared.body.stream === true;
+      requestStreaming = streaming;
       const { requestedModel, upstreamModel, forceResponses, upstreamLog } = selectNormalizedModel(prepared, active, prepared.body.model || "unknown");
       const inlineCompacting = options.compaction && prepared.body.input?.at(-1)?.type === "compaction_trigger";
       if (inlineCompacting) markCompactionPurpose(req);
@@ -728,11 +773,12 @@ export function createResponsesHandler(options) {
       imagePressureResult = imagePressure?.apply?.(prepared, { assertActive: assertPrepareActive }) || null;
       assertPrepareActive();
       logVisualHistoryAdaptation("responses", imagePressureResult?.mode, imagePressureResult);
-      const selected = applySelectedRoute(prepared, routePlan, {
+      let selected = applySelectedRoute(prepared, routePlan, {
         req, env: openAIModelEnv, signal: abort.signal,
         assertActive: assertPrepareActive, reserveHistory: releaseRequest.reserveResponseHistory,
       });
       prepared = selected instanceof Promise ? await selected : selected;
+      selected = null;
       if (prepared.historyParentId === null) releaseHistorySnapshot();
       const modelImageLimit = modelMaxPromptImages(modelRegistry?.models, upstreamModel);
       if (modelImageLimit) {
@@ -761,15 +807,14 @@ export function createResponsesHandler(options) {
           || "",
         ccuiContext?.historyNamespace || "",
       ]);
-      const continuationInput = Array.isArray(prepared.body?.input)
-        && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
-        ? prepared.body.input.slice(prepared.currentInputStart)
-        : prepared.body?.input;
       const requestContinuation = extractCcuiRequestContinuation({
         sourceScope: ccuiSourceScope,
         sessionId: ccuiContinuationSession(req, prepared.body),
         previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
-        input: continuationInput,
+        input: Array.isArray(prepared.body?.input)
+          && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
+          ? prepared.body.input.slice(prepared.currentInputStart)
+          : prepared.body?.input,
       });
       const ccuiProjection = !inlineCompacting && ccuiContext?.purpose === "conversation"
         && requestApplication(req.headers) === "codex_app"

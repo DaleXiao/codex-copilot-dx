@@ -87,16 +87,26 @@ function parseSuccessfulResponsesResult(text) {
   return response;
 }
 
-function storeCompletedResponse(reqContext, completed) {
+function storeCompletedResponse(reqContext, completed, requestModel = reqContext.body?.model) {
   if (!completed) return;
   rememberResponseHistory(reqContext, reqContext.privacyRestore?.(completed.response) || completed.response);
   if (!reqContext.compactionUsageRecorded) recordResponsesUsage({
     surface: reqContext.surface,
     mode: "stream",
-    model: reqContext.body?.model,
+    model: requestModel,
     response: completed.response,
     event: completed.event,
   });
+}
+
+function releaseStreamingRequestPayload(reqContext) {
+  if (!reqContext || typeof reqContext !== "object") return;
+  dropMaterializedResponseHistory(reqContext);
+  reqContext.body = null;
+  reqContext.historyRouteMetadata = null;
+  if (Array.isArray(reqContext.historyInputItems)) {
+    reqContext.inputItems = null;
+  }
 }
 
 function streamHeaders(resp, reasoningIncluded = false) {
@@ -143,13 +153,14 @@ async function selectStreamFailureRetry(reqContext, failure, usedRetryPolicies, 
 }
 
 function recordResponseFailure(options, reqContext, resp, failure, {
+  model = reqContext.body?.model,
   retry,
   retrySkipped,
   recovery,
 } = {}) {
   if (!failure) return;
   const details = responseFailureDetails(failure.event, failure.eventType, {
-    model: reqContext.body?.model,
+    model,
     headers: resp.headers,
     retried: Boolean(retry),
     retryPolicy: retry?.policyId,
@@ -162,7 +173,9 @@ function recordResponseFailure(options, reqContext, resp, failure, {
 }
 
 async function proxyStreamingResponses(opened, res, upstream, options) {
-  while (true) {
+  let activeCcui = null;
+  let retrying = false;
+  try { while (true) {
     let {
       resp,
       errorText,
@@ -170,6 +183,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       streamRetryEligible = false,
       usedRetryPolicies = new Set(),
     } = opened;
+    opened = null;
     if (errorText !== undefined) {
       markResponseErrorOrigin("upstream_http");
       sendUpstreamError(res, resp, errorText);
@@ -178,6 +192,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
     await requireUpstreamEventStream(resp);
     options.onStreamStart?.();
     options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
+    const requestModel = reqContext.body?.model;
     const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
     const reasoningScope = options.reasoningIncluded || null;
     const inheritedReasoning = Boolean(reasoningScope) && reasoningCache.shouldInfer({
@@ -205,6 +220,12 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       await cancelSourceReader(reader).catch(() => {});
       releaseSourceReader(reader);
     };
+    if (retrying) {
+      activeCcui?.finish("retry");
+      activeCcui = null;
+      retrying = false;
+    }
+    activeCcui = options.ccuiProjection?.() || null;
     const streamState = {
       sourceResponse: resp,
       completed: null,
@@ -213,19 +234,19 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       sawTerminal: false,
       sawOutput: false,
       response: {},
-      model: reqContext.body?.model,
+      model: requestModel,
       lastSequence: -1,
       forwardedSequence: -1,
       toolArgumentGuard: new ToolArgumentDeltaGuard(),
       messageIds: new Map(),
       previousResponseId: reqContext.historyParentId ?? null,
       protectCompactionResult: reqContext.protectCompactionResult,
-      ccui: options.ccuiProjection?.(),
+      ccui: activeCcui,
     };
     const transformer = createResponseSseTransformer(streamState);
-    let retrying = false;
     let holdPrelude = streamRetryEligible;
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
+    if (!holdPrelude) releaseStreamingRequestPayload(reqContext);
     const prelude = [];
     let preludeBytes = 0;
     let preludeHasTerminal = false;
@@ -265,6 +286,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       if (!streamState.sawOutput && preludeBytes <= STREAM_RETRY_PRELUDE_MAX_BYTES) return true;
       retryDisabledReason = streamState.sawOutput ? "output_started" : "prelude_limit";
       holdPrelude = false;
+      releaseStreamingRequestPayload(reqContext);
       return flushPrelude();
     };
 
@@ -305,6 +327,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
           selected = await selectStreamFailureRetry(reqContext, streamState.failure, usedRetryPolicies, options);
         } catch (error) {
           recordResponseFailure(options, reqContext, resp, streamState.failure, {
+            model: requestModel,
             retrySkipped: error.code === "ccdx_history_rebuild_required" ? error.code : "retry_preparation_failed",
             recovery: error.jsonBody?.error?.recovery,
           });
@@ -315,12 +338,12 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       }
       if (streamState.failure) {
         recordResponseFailure(options, reqContext, resp, streamState.failure, {
+          model: requestModel,
           retry,
           retrySkipped: retry ? null : retryDisabledReason,
         });
       }
       if (retry) {
-        retrying = true;
         prelude.length = 0;
         preludeBytes = 0;
         preludeHasTerminal = false;
@@ -337,23 +360,28 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         } finally {
           retry.releasePreparation?.();
         }
+        retrying = true;
         continue;
       }
-      if (holdPrelude && !await flushPrelude()) return { successful: false, compacted: false };
+      if (holdPrelude) {
+        holdPrelude = false;
+        releaseStreamingRequestPayload(reqContext);
+        if (!await flushPrelude()) return { successful: false, compacted: false };
+      }
       if (streamState.completed) {
         markResponseTerminal("completed", {
-          model: streamState.completed.response.model || reqContext.body?.model,
+          model: streamState.completed.response.model || requestModel,
           origin: "upstream_response",
         });
       } else if (streamState.incomplete) {
         markResponseTerminal("incomplete", {
-          model: streamState.incomplete.response.model || reqContext.body?.model,
+          model: streamState.incomplete.response.model || requestModel,
           origin: "upstream_response",
           reason: streamState.incomplete.response.incomplete_details?.reason,
         });
       } else if (streamState.failure) {
         markStreamFailure();
-        markResponseTerminal("failed", { model: reqContext.body?.model, origin: "upstream_event" });
+        markResponseTerminal("failed", { model: requestModel, origin: "upstream_event" });
       }
       if (reasoningScope && !streamState.failure) {
         reasoningCache.recordTurn({
@@ -365,7 +393,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
           inherited: inheritedReasoning,
         });
       }
-      storeCompletedResponse(reqContext, streamState.completed);
+      storeCompletedResponse(reqContext, streamState.completed, requestModel);
       if (!res.writableEnded) res.end();
       return { successful: Boolean(streamState.completed), compacted: false };
     } catch (error) {
@@ -390,6 +418,7 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
         } else {
           if (holdPrelude && !options.signal?.aborted && !isAbortLikeError(error)) {
             holdPrelude = false;
+            releaseStreamingRequestPayload(reqContext);
             await flushPrelude().catch(() => {});
           }
           if (terminalWritten) {
@@ -403,15 +432,21 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       }
       return { successful: false, compacted: false };
     } finally {
-      if (streamState.ccui) {
-        if (retrying) streamState.ccui.finish("retry");
-        else {
-          const outcome = ccuiResponseOutcome(streamState.completed?.response);
-          streamState.ccui.finish(outcome.status, outcome.continuation);
-        }
+      prelude.length = 0;
+      preludeBytes = 0;
+      preludeHasTerminal = false;
+      if (!retrying && activeCcui) {
+        const outcome = ccuiResponseOutcome(streamState.completed?.response);
+        activeCcui.finish(outcome.status, outcome.continuation);
+        activeCcui = null;
       }
       keepalive.stop();
       await closeReader();
+    }
+  } } finally {
+    if (activeCcui) {
+      activeCcui.finish("interrupted");
+      activeCcui = null;
     }
   }
 }
@@ -427,7 +462,10 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
   }
   reqContext = opened.reqContext;
   if (reqContext.body.stream) {
-    return proxyStreamingResponses(opened, res, upstream, options);
+    const streaming = proxyStreamingResponses(opened, res, upstream, options);
+    opened = undefined;
+    reqContext = undefined;
+    return streaming;
   }
 
   while (true) {

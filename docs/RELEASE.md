@@ -10,5 +10,6 @@
 - Require an explicit loopback Host header on protected local routes.
 - Support documents and search results on compatible Copilot routes, including Claude history transfer with search results.
 - Fall back to a plain-text summary when native Codex compaction rejects unsupported input items.
+- Release temporary request data earlier on streaming routes to reduce memory use and close CCUI cards when an upstream retry cannot start streaming.
 
 Unverified: The native Codex Desktop card and physical Windows hardware.

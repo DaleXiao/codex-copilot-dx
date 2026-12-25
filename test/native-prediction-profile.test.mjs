@@ -838,3 +838,102 @@ test("missing-credential recovery retains old trust record paired with old setti
   );
   db.close();
 });
+
+test("post-commit SQLite lock during prior trust cleanup stays retryable via setup or remove", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+
+  const seed = new DatabaseSync(paths.store);
+  seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  seed.close();
+
+  // Case 1: missing-cert setup commits new settings, then hits a real SQLite write lock before deleting old trust.
+  fs.unlinkSync(path.join(initial.credentialsDirectory, "bridge.key"));
+  let lockDb = null;
+  try {
+    await assert.rejects(
+      runPredictionCommand({
+        ...run,
+        action: "on",
+        writeSettings(value, writeOpts) {
+          writePredictionSettings(value, writeOpts);
+          if (!lockDb) {
+            lockDb = new DatabaseSync(paths.store);
+            lockDb.exec("BEGIN IMMEDIATE");
+          }
+        },
+      }),
+      /database is locked/i,
+    );
+  } finally {
+    if (lockDb) {
+      try { lockDb.exec("ROLLBACK"); } catch {}
+      lockDb.close();
+      lockDb = null;
+    }
+  }
+
+  const afterLock = readPredictionSettings(opts);
+  assert.equal(afterLock.enabled, true);
+  assert.notEqual(afterLock.certificateHash, initial.certificateHash);
+  assert.deepEqual(afterLock.retiredCertificateHashes, [initial.certificateHash]);
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(
+    db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex),
+    [initial.certificateHash, afterLock.certificateHash, "UNRELATED"].sort(),
+  );
+  db.close();
+
+  // Retrying setup after the SQLite lock clears deletes the retired trust record without rotating again.
+  await runPredictionCommand({ ...run, action: "on" });
+  const retried = readPredictionSettings(opts);
+  assert.equal(retried.certificateHash, afterLock.certificateHash);
+  assert.equal(retried.credentialsDirectory, afterLock.credentialsDirectory);
+  assert.equal(retried.retiredCertificateHashes, undefined);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(
+    db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex),
+    [afterLock.certificateHash, "UNRELATED"].sort(),
+  );
+  db.close();
+
+  // Case 2: if remove runs instead of retrying setup after a post-commit lock, both active and retired trust rows are cleaned up.
+  fs.unlinkSync(path.join(retried.credentialsDirectory, "bridge.pem"));
+  try {
+    await assert.rejects(
+      runPredictionCommand({
+        ...run,
+        action: "on",
+        writeSettings(value, writeOpts) {
+          writePredictionSettings(value, writeOpts);
+          if (!lockDb) {
+            lockDb = new DatabaseSync(paths.store);
+            lockDb.exec("BEGIN IMMEDIATE");
+          }
+        },
+      }),
+      /database is locked/i,
+    );
+  } finally {
+    if (lockDb) {
+      try { lockDb.exec("ROLLBACK"); } catch {}
+      lockDb.close();
+      lockDb = null;
+    }
+  }
+  const lockedSecond = readPredictionSettings(opts);
+  assert.deepEqual(lockedSecond.retiredCertificateHashes, [retried.certificateHash]);
+
+  const removed = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.cleanupPending, undefined);
+  assert.equal(removed.retiredCertificateHashes, undefined);
+  const disabled = readPredictionSettings(opts);
+  assert.equal(disabled.certificateHash, undefined);
+  assert.equal(disabled.retiredCertificateHashes, undefined);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+});

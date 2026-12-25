@@ -14,6 +14,12 @@ import { servicePreferences, userSettingsPath, writeServicePreference } from "./
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
+function retiredCertificateHashes(value) {
+  return Array.isArray(value?.retiredCertificateHashes)
+    ? [...new Set(value.retiredCertificateHashes.filter((item) => typeof item === "string" && item.length > 0))]
+    : [];
+}
+
 function formatRemainingDays(daysRemaining) {
   if (daysRemaining < 1) return "less than 1 day";
   return `${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`;
@@ -108,30 +114,37 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   if (action === "off") {
     // Disable the response overlay first, even when App-owned trust is busy.
     if (settings.enabled) writeSettings({ ...settings, enabled: false }, opts);
+    const pendingRetired = retiredCertificateHashes(settings);
     let missingCertificate = false;
-    if (settings.certificateHash && settings.store) {
+    if ((settings.certificateHash || pendingRetired.length) && settings.store) {
       try {
         assertCodexClosed(opts);
         await updatePredictionRoute({ ...paths, remove: true, assertClosed: () => assertCodexClosed(opts) });
-        let certificate = null;
-        try {
-          certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
-        } catch (error) {
-          if (error?.code !== "ENOENT") throw error;
-          missingCertificate = true;
+        if (settings.certificateHash) {
+          let certificate = null;
+          try {
+            certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
+          } catch (error) {
+            if (error?.code !== "ENOENT") throw error;
+            missingCertificate = true;
+          }
+          if (certificate) {
+            if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; trust cleanup was skipped");
+            await updatePredictionTrust(settings.store, certificate, { remove: true });
+          } else {
+            await updatePredictionTrust(settings.store, null, { remove: true, priorHash: settings.certificateHash });
+          }
         }
-        if (certificate) {
-          if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; trust cleanup was skipped");
-          await updatePredictionTrust(settings.store, certificate, { remove: true });
-        } else {
-          await updatePredictionTrust(settings.store, null, { remove: true, priorHash: settings.certificateHash });
+        for (const priorHash of pendingRetired) {
+          if (priorHash === settings.certificateHash) continue;
+          await updatePredictionTrust(settings.store, null, { remove: true, priorHash });
         }
       } catch (error) {
         output(`Predictions disabled. ${error.message}. Quit Codex and run ccdx app codex prediction remove again to finish cleanup.`);
         return { ...settings, enabled: false, cleanupPending: true };
       }
     }
-    const { store, certificateHash, app, credentialsDirectory, ...disabled } = settings;
+    const { store, certificateHash, app, credentialsDirectory, retiredCertificateHashes: retired, ...disabled } = settings;
     const clearCredentialsDirectory = missingCertificate && Boolean(credentialsDirectory);
     const next = {
       ...disabled,
@@ -141,7 +154,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     };
     // Retain the verified Windows profile binding, not its certificate trust.
     // An earlier direct launch can have created a second initialized profile.
-    if (store || certificateHash || clearCredentialsDirectory || (app && platform !== "win32")) {
+    if (store || certificateHash || retired || clearCredentialsDirectory || (app && platform !== "win32")) {
       writeSettings(next, opts);
     }
     try { retirePredictionIntegration(opts); }
@@ -182,8 +195,20 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     try { certificate = createPredictionCertificate(credentialsDirectory, opts); }
     catch (failure) { fs.rmSync(credentialsDirectory, { recursive: true, force: true }); throw failure; }
   }
-  const next = { version: 1, enabled: true, app, store: paths.store, certificateHash: certificate.hash, credentialsDirectory,
+  const supersededHash = previous && previous.hash !== certificate.hash ? previous.hash
+    : missingPriorHash && missingPriorHash !== certificate.hash ? missingPriorHash
+      : null;
+  const pendingRetired = [
+    ...new Set([
+      ...retiredCertificateHashes(settings).filter((hash) => hash !== certificate.hash),
+      ...(supersededHash ? [supersededHash] : []),
+    ]),
+  ];
+  const committed = { version: 1, enabled: true, app, store: paths.store, certificateHash: certificate.hash, credentialsDirectory,
     ...(Number.isInteger(settings.bridgePort) ? { bridgePort: settings.bridgePort } : {}) };
+  const staged = pendingRetired.length
+    ? { ...committed, retiredCertificateHashes: pendingRetired }
+    : committed;
   let trustAdded = false;
   const previousSettings = fs.existsSync(paths.settings) ? fs.readFileSync(paths.settings) : null;
   try {
@@ -194,7 +219,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
       certificate,
       missingPriorHash ? { priorHash: missingPriorHash, preservePrior: true } : undefined,
     );
-    writeSettings(next, opts);
+    writeSettings(staged, opts);
     writePredictionDisplayPreference(true, opts);
   }
   catch (error) {
@@ -204,17 +229,30 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     else if (fs.existsSync(paths.settings)) fs.unlinkSync(paths.settings);
     throw error;
   }
-  if (previous && previous.hash !== certificate.hash) {
-    await updatePredictionTrust(paths.store, previous, { remove: true });
-    const previousDirectory = predictionCertificateDirectory(settings, paths);
-    if (previousDirectory !== paths.directory) fs.rmSync(previousDirectory, { recursive: true, force: true });
-  } else if (missingPriorHash) {
-    if (missingPriorHash !== certificate.hash) {
-      await updatePredictionTrust(paths.store, null, { remove: true, priorHash: missingPriorHash });
-    }
+  if (supersededHash) {
     const previousDirectory = predictionCertificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory && previousDirectory !== credentialsDirectory) {
       fs.rmSync(previousDirectory, { recursive: true, force: true });
+    }
+  }
+  if (pendingRetired.length) {
+    const remaining = [...pendingRetired];
+    try {
+      while (remaining.length) {
+        const hash = remaining[0];
+        if (previous && hash === previous.hash) {
+          await updatePredictionTrust(paths.store, previous, { remove: true });
+        } else {
+          await updatePredictionTrust(paths.store, null, { remove: true, priorHash: hash });
+        }
+        remaining.shift();
+      }
+      writeSettings(committed, opts);
+    } catch (error) {
+      if (remaining.length !== pendingRetired.length) {
+        try { writeSettings({ ...committed, retiredCertificateHashes: remaining }, opts); } catch {}
+      }
+      throw error;
     }
   }
   try { retirePredictionIntegration(opts); }
@@ -223,7 +261,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   output("Native predictions on. Restart ccdx to launch Codex with the local bridge.");
   output("Only chatgpt.com and ab.chatgpt.com use the App-only route. Their HTTPS traffic is decrypted locally; only prediction configuration is changed. No credentials are stored, no system certificate is installed, and client program files are unchanged.");
   output("Existing official prediction configuration is preserved. The conversation's model generates predictions through your configured CCDX API.");
-  return next;
+  return committed;
 }
 
 export async function startNativePrediction({ env = process.env, platform = process.platform,

@@ -61,7 +61,9 @@ export async function invokeAdapterRequest(options, req, sharedHandler) {
 }
 
 export async function invokeAdapter(options, { method = "POST", url = "/v1/responses", body, headers = {} } = {}) {
-  const req = jsonRequest(Buffer.from(JSON.stringify(body ?? {})), undefined, { "content-type": "application/json", ...headers });
+  const normalizedHeaders = { host: "127.0.0.1:2026", "content-type": "application/json", ...headers };
+  if (normalizedHeaders.host === undefined) delete normalizedHeaders.host;
+  const req = jsonRequest(Buffer.from(JSON.stringify(body ?? {})), undefined, normalizedHeaders);
   req.method = method;
   req.url = url;
   req.socket = { remoteAddress: "127.0.0.1" };

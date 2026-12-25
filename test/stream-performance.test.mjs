@@ -730,3 +730,28 @@ test("upstreamHeaders preserves captured provider status on an attempt while rec
   assert.equal(rec.attempts[1].http_status, 503);
   assert.equal(rec.attempts[1].headers_ms, 65);
 });
+
+test("stream performance preserves CCDX Claude aliases, ignores synthetic connections provider, and avoids poisoning unknown on pre-resolve rejection", () => {
+  const metrics = createStreamPerformanceMetrics({ routeNames: ["messages"] });
+  for (const [raw, expected] of [
+    ["ccdx/claude-compatible-1234567890", "ccdx/claude-compatible-1234567890"],
+    ["mythos-ccdx-42", "mythos-ccdx-42"],
+    ["ccdx-99.anthropic.claude-opus-4-6", "ccdx-99.anthropic.claude-opus-4-6"],
+    ["ccdx/model-777", "ccdx/model-777"],
+    ["ccdx/claude-compatible-notdigits", "other"],
+    ["ccdx-1.anthropic.bad/slash", "other"],
+    ["sk-ant-secret-token", "other"],
+  ]) {
+    const req = metrics.begin("messages", { application: "claude_app" });
+    req.setProvider("connections");
+    req.setModel(raw, { configured: false });
+    req.terminal("failed", { origin: "client_validation" });
+    req.finish({ failed: true, statusCode: 400, rejectionReason: "ccdx_model_not_selected" });
+    const latest = metrics.snapshot().recent_requests.at(-1);
+    assert.equal(latest.model, expected, raw);
+    assert.equal(latest.provider, undefined, raw);
+  }
+  const byProvider = metrics.snapshot().by_route.messages.by_provider;
+  assert.equal(byProvider.connections, undefined);
+  assert.equal(byProvider.unknown, undefined);
+});

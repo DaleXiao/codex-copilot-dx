@@ -22,7 +22,7 @@ test("HTTP diagnostics distinguish upstream refusal and local validation without
     { status: 429, headers: { "content-type": "application/json", "x-request-id": "upstream-fixture" } }) });
   t.after(() => handler.cleanup?.());
   const call = (url, body, method = "POST") => {
-    const req = jsonRequest(Buffer.from(body), undefined, { "content-type": "application/json" });
+    const req = jsonRequest(Buffer.from(body), undefined, { host: "127.0.0.1:2026", "content-type": "application/json" });
     req.method = method;req.url = url;req.socket = { remoteAddress: "127.0.0.1" };
     return invokeAdapterRequest({}, req, handler);
   };
@@ -55,11 +55,11 @@ test("HTTP parameter diagnostics preserve upstream errors and opt into bounded p
   const body = JSON.stringify({ error: { code: "unsupported_value", type: "invalid_request_error", param: "reasoning.effort", message: 'Wrong value. prompt="private prompt" Bearer private-token' } });
   for (const includeHttpErrorDetails of [false, true]) {
     const handler = createAdapterHandler({ includeHttpErrorDetails, getCachedModelEndpointsFn: () => ["/responses"], responsesFn: async () => new Response(body, { status: 400 }) });
-    const request = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-luna", stream: false, input: "private input" })));
+    const request = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-luna", stream: false, input: "private input" })), undefined, { host: "127.0.0.1:2026" });
     Object.assign(request, { url: "/v1/responses", method: "POST", socket: { remoteAddress: "127.0.0.1" } });
     const result = await invokeAdapterRequest({}, request, handler);
     assert.equal(result.status, 400); assert.equal(result.text, body);
-    const statusRequest = jsonRequest(Buffer.alloc(0));
+    const statusRequest = jsonRequest(Buffer.alloc(0), undefined, { host: "127.0.0.1:2026" });
     Object.assign(statusRequest, { url: "/_ccdx/status", method: "GET", socket: { remoteAddress: "127.0.0.1" } });
     const state = JSON.parse((await invokeAdapterRequest({}, statusRequest, handler)).text);
     const error = state.http_errors.actionable_recent[0];
@@ -74,7 +74,7 @@ test("HTTP parameter diagnostics preserve upstream errors and opt into bounded p
 test("retired image route cannot block the following inference or management request", async () => {
   const handler = createAdapterHandler({ getCachedModelEndpointsFn: () => ["/responses"], responsesFn: async () => Response.json({ id: "resp_healthy", status: "completed", output: [] }) });
   for (const [url, expected] of [["/mcp/image", 410], ["/v1/responses", 200], ["/_ccdx/status", 200]]) {
-    const req = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-sol", input: "fixture", stream: false })));
+    const req = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-sol", input: "fixture", stream: false })), undefined, { host: "127.0.0.1:2026" });
     Object.assign(req, { url, method: url === "/_ccdx/status" ? "GET" : "POST", socket: { remoteAddress: "127.0.0.1" } });
     const result = await invokeAdapterRequest({}, req, handler);
     assert.equal(result.status, expected);
@@ -100,13 +100,15 @@ test("inference rejects browser origins before reading bodies while native and L
   for (const url of ["/v1/responses", "/v1/responses/compact"]) {
     for (const origin of ["https://untrusted.invalid", "null", "http://127.0.0.1:2026", ""]) {
       const req = Readable.from((async function* () { assert.fail("rejected browser body must not be read"); })());
-      Object.assign(req, { method: "POST", url, headers: { origin, "content-type": "text/plain" }, socket: { remoteAddress: "127.0.0.1" } });
+      Object.assign(req, { method: "POST", url, headers: { host: "127.0.0.1:2026", origin, "content-type": "text/plain" }, socket: { remoteAddress: "127.0.0.1" } });
       const response = await invokeAdapterRequest({ responsesFn: () => assert.fail("must not dispatch") }, req);
       assert.equal(response.status, 403);
       assert.equal(JSON.parse(response.text).error.code, "ccdx_browser_origin_forbidden");
     }
     for (const remoteAddress of ["127.0.0.1", "::1", "192.168.1.2"]) {
-      const req = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-sol", input: "native", stream: false })));
+      const req = jsonRequest(Buffer.from(JSON.stringify({ model: "gpt-5.6-sol", input: "native", stream: false })), undefined, {
+        host: remoteAddress === "192.168.1.2" ? "192.168.1.1:2026" : "127.0.0.1:2026",
+      });
       Object.assign(req, { method: "POST", url, socket: { remoteAddress } });
       const response = await invokeAdapterRequest({ responsesFn: async () => Response.json({ id: "resp_native", status: "completed", output: [] }),
         responsesCompactFn: async () => Response.json({ id: "resp_compact_native", object: "response.compaction", output: [{ type: "compaction", encrypted_content: "fixture" }] }) }, req);
@@ -206,8 +208,8 @@ test("loopback cache control reports, resizes, and explicitly clears runtime his
 
 test("cache control rejects browser and non-loopback mutation before reading a body", async () => {
   for (const [remoteAddress, headers] of [
-    ["192.168.1.5", { "content-type": "application/json" }],
-    ["127.0.0.1", { "content-type": "application/json", origin: "https://untrusted.example" }],
+    ["192.168.1.5", { host: "127.0.0.1:2026", "content-type": "application/json" }],
+    ["127.0.0.1", { host: "127.0.0.1:2026", "content-type": "application/json", origin: "https://untrusted.example" }],
   ]) {
     const req = jsonRequest(Buffer.from(JSON.stringify({ action: "clean", history: true })), undefined, headers);
     req.method = "POST";
@@ -479,7 +481,7 @@ test("accepted Codex evidence uses request completion once and excludes rejected
   t.after(() => handler.cleanup?.());
   for (const status of [200, 400]) {
     const req = jsonRequest(Buffer.alloc(0));
-    Object.assign(req, { url: "/v1/responses", method: "POST", headers: { "fixture-status": status }, socket: { remoteAddress: "127.0.0.1", localPort: 2026, remotePort: 10000 } });
+    Object.assign(req, { url: "/v1/responses", method: "POST", headers: { host: "127.0.0.1:2026", "fixture-status": status }, socket: { remoteAddress: "127.0.0.1", localPort: 2026, remotePort: 10000 } });
     assert.equal((await invokeAdapterRequest({}, req, handler)).status, status);
   }
   assert.equal(observed.length, 1);assert.equal(observed[0][1], "codex");assert.equal(observed[0][2], "inference");assert.ok(Number.isFinite(observed[0][3]));
@@ -518,7 +520,7 @@ test("pre-header client abort records status 0 and handler.busy reflects active 
   providerBusy = false;
   assert.equal(handler.busy(), false);
 
-  const req = jsonRequest(Buffer.alloc(0));
+  const req = jsonRequest(Buffer.alloc(0), undefined, { host: "127.0.0.1:2026" });
   Object.assign(req, { url: "/v1/responses", method: "POST", socket: { remoteAddress: "127.0.0.1" } });
   const res = new EventEmitter();
   Object.assign(res, { destroyed: false, writableEnded: false, writableFinished: false, headersSent: false, statusCode: 200,

@@ -1,8 +1,12 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import http from "node:http";
+import net from "node:net";
 import { Readable } from "node:stream";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAdapterHandler } from "../src/adapter.mjs";
+import { createManagementHandler } from "../src/management-routes.mjs";
+import { ACTIVITY_EVENTS_PATH } from "../src/activity-events.mjs";
 
 test("client catalog runtime metadata excludes executable paths, arbitrary fields and internal-cache claims", () => {
   const payload = runtimeStatusPayload({ codexModelCatalog: { snapshot: () => ({
@@ -146,7 +150,7 @@ test("Antigravity generation metrics recognize both service path forms", () => {
 });
 
 test("native image status reports local zero counters without an upstream request", async () => {
-  const result = await invoke(createAdapterHandler(), { url: ADAPTER_STATUS_PATH });
+  const result = await invoke(createAdapterHandler(), { url: ADAPTER_STATUS_PATH, headers: { host: "127.0.0.1:2026" } });
   const payload = JSON.parse(result.body);
   assert.equal(payload.image_generation.native, true);assert.equal(payload.image_generation.total, 0);
   assert.equal(payload.requests.by_route.image_mcp.total, 0);
@@ -161,6 +165,9 @@ test("loopback checks do not trust non-loopback or malformed addresses", () => {
   assert.equal(isLoopbackAddress("127.999.0.1"), false);
   assert.equal(isLoopbackAddress("10.0.0.5"), false);
   assert.equal(isLoopbackAddress(""), false);
+  assert.equal(isLoopbackHostHeader(undefined), false);
+  assert.equal(isLoopbackHostHeader(null), false);
+  assert.equal(isLoopbackHostHeader(""), false);
   assert.equal(isLoopbackHostHeader("127.0.0.1:2026"), true);
   assert.equal(isLoopbackHostHeader("[::1]:2026"), true);
   assert.equal(isLoopbackHostHeader("localhost:2026"), true);
@@ -316,7 +323,7 @@ test("runtime status is loopback-only, owns request ids, and excludes its probes
   assert.match(missing.headers["X-Request-Id"], /^[a-f0-9-]{36}$/);
   assert.notEqual(missing.headers["X-Request-Id"], "caller-value-is-not-trusted");
 
-  const local = await invoke(handler, { url: ADAPTER_STATUS_PATH });
+  const local = await invoke(handler, { url: ADAPTER_STATUS_PATH, headers: { host: "127.0.0.1:2026" } });
   assert.equal(local.statusCode, 200);
   assert.equal(local.headers["Cache-Control"], "no-store");
   const payload = JSON.parse(local.body);
@@ -331,7 +338,7 @@ test("runtime status is loopback-only, owns request ids, and excludes its probes
   const remote = await invoke(handler, {
     url: ADAPTER_STATUS_PATH,
     remoteAddress: "10.0.0.5",
-    headers: { "x-forwarded-for": "127.0.0.1" },
+    headers: { host: "127.0.0.1:2026", "x-forwarded-for": "127.0.0.1" },
   });
   assert.equal(remote.statusCode, 403);
   assert.deepEqual(JSON.parse(remote.body), { error: "Runtime status is available only from loopback" });
@@ -358,4 +365,85 @@ test("summary status bypasses provider and stream diagnostics while matching the
   } finally {
     finish();handler.cleanup?.();
   }
+});
+
+async function rawHttp10Request(port, rawRequest) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+      socket.end(rawRequest);
+    });
+    const chunks = [];
+    socket.on("data", chunk => chunks.push(chunk));
+    socket.on("error", reject);
+    socket.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const splitIndex = text.indexOf("\r\n\r\n");
+      const head = splitIndex === -1 ? text : text.slice(0, splitIndex);
+      const body = splitIndex === -1 ? "" : text.slice(splitIndex + 4);
+      const statusLine = head.split("\r\n")[0] || "";
+      const match = /^HTTP\/\d\.\d\s+(\d{3})\b/.exec(statusLine);
+      resolve({ statusCode: match ? Number(match[1]) : 0, statusLine, head, body });
+    });
+  });
+}
+
+test("HTTP/1.0 loopback requests without a Host header are rejected across management, inference, image, and health routes", async t => {
+  const pacUrl = "http://127.0.0.1:23456/proxy.pac";
+  const handler = createAdapterHandler({
+    nativePredictionPac: () => pacUrl,
+    listModelsFn: async () => ({ status: 200, body: JSON.stringify({ data: [{ id: "gpt-fixture" }] }) }),
+    imagesEnabled: () => true,
+    imagesAllowed: () => true,
+    imageModels: () => [{ id: "gpt-image-1.5", editing: true }],
+  });
+  const server = http.createServer(handler);
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    handler.cleanup?.();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+
+  for (const [label, raw] of [
+    ["GET /_ccdx/status", "GET /_ccdx/status HTTP/1.0\r\n\r\n"],
+    [`GET ${ACTIVITY_EVENTS_PATH}`, `GET ${ACTIVITY_EVENTS_PATH} HTTP/1.0\r\n\r\n`],
+    ["GET /_ccdx/cache", "GET /_ccdx/cache HTTP/1.0\r\n\r\n"],
+    ["POST /_ccdx/cache", "POST /_ccdx/cache HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"action\":\"clean\"}"],
+    ["GET /", "GET / HTTP/1.0\r\n\r\n"],
+    ["GET /_ccdx/ui/context", "GET /_ccdx/ui/context HTTP/1.0\r\nX-CCDX-Dashboard: 1\r\n\r\n"],
+    ["GET /v1/models", "GET /v1/models HTTP/1.0\r\n\r\n"],
+    ["POST /v1/responses", "POST /v1/responses HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"],
+    ["POST /v1/responses/compact", "POST /v1/responses/compact HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"],
+    ["POST /v1/images/generations", "POST /v1/images/generations HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"],
+  ]) {
+    const response = await rawHttp10Request(port, raw);
+    assert.equal(response.statusCode, 403, `${label}: expected 403, got ${response.statusLine} ${response.body}`);
+  }
+
+  const healthNoHost = await rawHttp10Request(port, "GET /_ccdx/health HTTP/1.0\r\n\r\n");
+  assert.equal(healthNoHost.statusCode, 403, healthNoHost.body);
+  assert.equal(healthNoHost.body.includes("native_prediction_pac"), false);
+  assert.equal(healthNoHost.body.includes(pacUrl), false);
+
+  const healthWithHost = await rawHttp10Request(port, `GET /_ccdx/health HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+  assert.equal(healthWithHost.statusCode, 200, healthWithHost.body);
+  assert.equal(JSON.parse(healthWithHost.body).native_prediction_pac, pacUrl);
+
+  const statusWithHost = await rawHttp10Request(port, `GET /_ccdx/status HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+  assert.equal(statusWithHost.statusCode, 200, statusWithHost.body);
+
+  const cacheWithHost = await rawHttp10Request(port, `GET /_ccdx/cache HTTP/1.0\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+  assert.equal(cacheWithHost.statusCode, 200, cacheWithHost.body);
+
+  // Also verify createManagementHandler directly omits native_prediction_pac on /_ccdx/health without a loopback Host header.
+  const management = createManagementHandler({ nativePredictionPac: () => pacUrl });
+  const directNoHost = await invoke((req, res) => management(req, res, "/_ccdx/health"), { url: "/_ccdx/health", headers: {} });
+  assert.equal(directNoHost.statusCode, 200);
+  const directNoHostBody = JSON.parse(directNoHost.body);
+  assert.equal(Object.hasOwn(directNoHostBody, "native_prediction_pac"), false);
+  const directWithHost = await invoke((req, res) => management(req, res, "/_ccdx/health"), { url: "/_ccdx/health", headers: { host: "127.0.0.1:2026" } });
+  assert.equal(directWithHost.statusCode, 200);
+  assert.equal(JSON.parse(directWithHost.body).native_prediction_pac, pacUrl);
 });

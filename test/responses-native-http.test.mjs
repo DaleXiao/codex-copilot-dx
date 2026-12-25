@@ -353,7 +353,7 @@ test("HTTP responses body timeout aborts a stalled read and releases admission",
     await new Promise((resolve) => setTimeout(resolve, 50));
     yield body.subarray(1);
   })());
-  req.headers = { "content-length": String(body.length), "content-type": "application/json" };
+  req.headers = { host: "127.0.0.1:2026", "content-length": String(body.length), "content-type": "application/json" };
   req.method = "POST";
   req.url = "/v1/responses";
   req.socket = { remoteAddress: "127.0.0.1" };

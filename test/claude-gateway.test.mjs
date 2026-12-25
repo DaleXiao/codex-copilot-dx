@@ -1193,3 +1193,86 @@ test("Claude gateway releases request admission before Copilot 429 pre-read and 
     assert.equal(scheduler.snapshot()[0].active, 0, label);
   }
 });
+
+test("Claude gateway attributes early returns, avoids synthetic connections/unknown providers, and preserves Claude model aliases", async () => {
+  const { Readable } = await import("node:stream");
+  const { createClaudeGatewayHandler } = await import("../src/claude-gateway.mjs");
+  const { runWithRequestContext } = await import("../src/request-context.mjs");
+
+  const performance = createStreamPerformanceMetrics({ routeNames: ["messages"] });
+  const handler = createClaudeGatewayHandler({
+    apiKey: key,
+    performance,
+    provider: { id: "connections", configuredModels: true, models: () => { throw Object.assign(new Error("catalog down"), { code: "ccdx_catalog_unavailable" }); } },
+    resolveRequest(body) {
+      if (body.model === "ccdx/claude-compatible-12345" || body.model === "mythos-ccdx-98765" || body.model === "ccdx-42.anthropic.claude-opus-4-6" || body.model === "sk-secret-value") {
+        throw Object.assign(new Error("Model not selected"), {
+          statusCode: 400,
+          code: "ccdx_api_model_unavailable",
+          jsonBody: { error: { reason: "ccdx_model_not_selected" } },
+        });
+      }
+      throw Object.assign(new Error("Source paused"), { statusCode: 503, code: "ccdx_client_source_disabled" });
+    },
+  });
+
+  const invoke = async ({ url = "/v1/messages", method = "POST", headers = {}, body = null, remoteAddress = "127.0.0.1", context = {} } = {}) => {
+    const req = Readable.from(body === null ? [] : [Buffer.from(typeof body === "string" ? body : JSON.stringify(body))]);
+    Object.assign(req, {
+      url,
+      method,
+      headers: { host: "127.0.0.1:2026", authorization: `Bearer ${key}`, "content-type": "application/json", ...headers },
+      socket: { remoteAddress },
+    });
+    let statusCode = 0, payload = "";
+    const res = {
+      statusCode: 0, headersSent: false, writableEnded: false, destroyed: false,
+      setHeader() {},
+      writeHead(code) { statusCode = code; this.statusCode = code; this.headersSent = true; },
+      end(chunk = "") { payload += chunk; this.writableEnded = true; },
+      on() {}, off() {}, once() {},
+    };
+    await runWithRequestContext(context, () => handler(req, res));
+    return { statusCode, body: payload ? JSON.parse(payload) : null, context };
+  };
+
+  for (const [label, opts, expectedStatus, expectedApp] of [
+    ["403 origin", { headers: { origin: "https://evil.example" } }, 403, "claude"],
+    ["401 auth", { headers: { authorization: "Bearer wrong" } }, 401, "claude"],
+    ["400 bad path", { url: "http://[::1" }, 400, "claude"],
+    ["503 models", { url: "/v1/models", method: "GET", context: { verifiedApplication: "claude_app" } }, 503, "claude_app"],
+    ["404 not found", { url: "/v1/unknown", context: { verifiedApplication: "claude_code" } }, 404, "claude_code"],
+    ["405 method", { method: "GET" }, 405, "claude"],
+    ["415 media type", { headers: { "content-type": "text/plain" }, context: { verifiedApplication: "claude_app" } }, 415, "claude_app"],
+  ]) {
+    const res = await invoke(opts);
+    assert.equal(res.statusCode, expectedStatus, label);
+    assert.equal(res.context.application, expectedApp, label);
+    assert.equal(res.context.provider, undefined, label);
+  }
+
+  for (const [model, expectedModel] of [
+    ["ccdx/claude-compatible-12345", "ccdx/claude-compatible-12345"],
+    ["mythos-ccdx-98765", "mythos-ccdx-98765"],
+    ["ccdx-42.anthropic.claude-opus-4-6", "ccdx-42.anthropic.claude-opus-4-6"],
+    ["sk-secret-value", "other"],
+  ]) {
+    const ctx = { verifiedApplication: "claude_app" };
+    const res = await invoke({ body: { model, messages: [{ role: "user", content: "hi" }], max_tokens: 8 }, context: ctx });
+    assert.equal(res.statusCode, 400, model);
+    assert.equal(ctx.application, "claude_app", model);
+    assert.equal(ctx.provider, undefined, model);
+    const recent = performance.snapshot().recent_requests.at(-1);
+    assert.equal(recent.application, "claude_app", model);
+    assert.equal(recent.model, expectedModel, model);
+    assert.equal(recent.provider, undefined, model);
+  }
+
+  const paused = await invoke({ body: { model: "claude-opus-4-6", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }, context: { verifiedApplication: "claude_app" } });
+  assert.equal(paused.statusCode, 503);
+  assert.equal(paused.context.provider, undefined);
+
+  const byProvider = performance.snapshot().by_route.messages.by_provider;
+  assert.equal(byProvider.connections, undefined);
+  assert.equal(byProvider.unknown, undefined);
+});

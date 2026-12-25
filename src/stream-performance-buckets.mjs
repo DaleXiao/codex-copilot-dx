@@ -209,10 +209,12 @@ export function emptyOutcomes() {
   return Object.fromEntries(TERMINAL_OUTCOMES.map(outcome => [outcome, 0]));
 }
 
+const RECOGNIZED_UNCONFIGURED_MODEL = /^(?:(?:gpt|claude|gemini|mai)-[A-Za-z0-9._-]{1,72}|ccdx\/(?:claude-compatible|model)-\d{1,40}|mythos-ccdx-\d{1,40}|ccdx-\d{1,40}\.anthropic\.[A-Za-z0-9._-]{1,72})$/;
+
 export function modelLabel(value, configured = false) {
   const model = String(value || "").trim();
   if (configured && /^[\w][\w./:@+-]{0,159}$/.test(model)) return model;
-  return model === "codex-auto-review" || /^(?:gpt|claude|gemini|mai)-[A-Za-z0-9._-]{1,72}$/.test(model)
+  return model === "codex-auto-review" || RECOGNIZED_UNCONFIGURED_MODEL.test(model)
     ? model : "other";
 }
 

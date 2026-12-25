@@ -16,7 +16,7 @@ import { inspectCredentialPermissions } from "./credential-permissions.mjs";
 import { terminalCell } from "./terminal-text.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 import { inspectWindowsCommand } from "./windows-command.mjs";
-import { readPredictionSettings } from "./native-prediction-profile.mjs";
+import { predictionCertificateDirectory, predictionPaths, readPredictionCertificate, readPredictionSettings } from "./native-prediction-profile.mjs";
 import { inspectPredictionEnvironment } from "./native-prediction-environment.mjs";
 import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
@@ -205,6 +205,7 @@ export async function collectDoctorChecks({
   inspectWindowsCommandFn = inspectWindowsCommand,
   readPredictionSettingsFn = readPredictionSettings,
   inspectPredictionEnvironmentFn = inspectPredictionEnvironment,
+  readPredictionCertificateFn = readPredictionCertificate,
   readImageProviderConfigFn = imageSetupSummary,
   inspectImageHostLauncherFn = inspectImageHostLauncher,
   inspectImageDockFn = opts => createImageDockControl(opts).snapshot(),
@@ -243,6 +244,43 @@ export async function collectDoctorChecks({
           message: `Prediction proxy (${environment.summary.network.source}/${environment.summary.network.type}) preserves Codex Preferences without persistent PAC and Codex auto-launch is off; open Codex via CCDX so it receives --proxy-pac-url`,
           fix: "ccdx app codex prediction open",
         });
+      }
+      try {
+        const paths = predictionPaths({ home, env, platform, app: prediction.app });
+        const certDirectory = predictionCertificateDirectory(prediction, paths);
+        const certificate = readPredictionCertificateFn(certDirectory, { env, platform, allowExpired: true });
+        if (certificate?.expired) {
+          const expiryDate = typeof certificate.expiresAt === "string" ? certificate.expiresAt.slice(0, 10) : "unknown date";
+          checks.push({
+            id: "prediction-certificate",
+            kind: "warn",
+            message: `Prediction certificate expired on ${expiryDate}; quit Codex and run ccdx app codex prediction setup`,
+            fix: "ccdx app codex prediction setup",
+          });
+        } else if (certificate?.expiringSoon) {
+          const expiryDate = typeof certificate.expiresAt === "string" ? certificate.expiresAt.slice(0, 10) : "unknown date";
+          const remaining = certificate.daysRemaining < 1
+            ? "less than 1 day"
+            : `${certificate.daysRemaining} day${certificate.daysRemaining === 1 ? "" : "s"}`;
+          checks.push({
+            id: "prediction-certificate",
+            kind: "warn",
+            message: `Prediction certificate expires on ${expiryDate} (${remaining} remaining); quit Codex and run ccdx app codex prediction setup`,
+            fix: "ccdx app codex prediction setup",
+          });
+        }
+      } catch (error) {
+        if (error?.code !== "ENOENT" || prediction.certificateHash || prediction.credentialsDirectory) {
+          const reason = error?.code === "ENOENT" ? "missing certificate files" : (error?.message || "unreadable");
+          checks.push({
+            id: "prediction-certificate",
+            kind: "warn",
+            message: /ccdx app codex prediction setup/i.test(reason)
+              ? reason
+              : `Prediction certificate could not be verified (${reason}); quit Codex and run ccdx app codex prediction setup`,
+            fix: "ccdx app codex prediction setup",
+          });
+        }
       }
     } else checks.push({ kind: "warn", message: "Native predictions require macOS or Windows; existing settings preserved" });
   } catch { checks.push({ kind: "warn", message: "Prediction environment could not be verified; existing routing and trust settings preserved", fix: "ccdx app codex prediction status" }); }

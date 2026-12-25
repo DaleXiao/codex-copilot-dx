@@ -13,7 +13,9 @@ import {
   hasAntigravityAgentDefault,
   mergeAntigravityModels,
 } from "./antigravity-models.mjs";
-import { createGoogleResponseObserver, googleUsageEvent } from "./antigravity-usage.mjs";
+import { createGoogleResponseObserver, googleStreamErrorEvent, googleUsageEvent } from "./antigravity-usage.mjs";
+import { currentRequestContext } from "./request-context.mjs";
+import { classifyUpstreamError, safeUpstreamReason } from "./safe-upstream-error.mjs";
 import {
   markUpstreamStarted,
   markUpstreamHeaders,
@@ -45,6 +47,7 @@ import {
   emptyNativeReply,
   geminiFinish,
   geminiPromptBlocked,
+  geminiStreamFailureDetails,
   geminiTerminalDetails,
   nativeHeaders,
   passthroughPrivacySession,
@@ -52,6 +55,64 @@ import {
   visibleGeminiPart,
   writeInformationalFrame,
 } from "./antigravity-handler-helpers.mjs";
+
+function googleStreamErrorUpstreamCode(streamError) {
+  if (!streamError) return undefined;
+  const httpStatus = streamError.code >= 400 && streamError.code <= 599 ? streamError.code : undefined;
+  const direct = safeUpstreamReason(streamError.status, httpStatus ?? 200, { stream: true })
+    || safeUpstreamReason(streamError.status?.toLowerCase(), httpStatus ?? 200, { stream: true });
+  if (direct) return direct.code;
+  if (httpStatus && streamError.message) {
+    const classified = classifyUpstreamError({ error: { code: streamError.status, message: streamError.message } }, httpStatus);
+    if (classified) return classified.code;
+  }
+  const normalizedStatus = streamError.status?.toUpperCase();
+  if (normalizedStatus === "RESOURCE_EXHAUSTED") {
+    return streamError.message && /\bquota\b/i.test(streamError.message) ? "quota_exhausted" : "rate_limit_exceeded";
+  }
+  if (normalizedStatus === "PERMISSION_DENIED") return "permission_denied";
+  if (normalizedStatus === "UNAUTHENTICATED") return "authentication_error";
+  if (normalizedStatus === "INVALID_ARGUMENT") return "invalid_request_error";
+  if (streamError.code === 429 || streamError.code === 8) return "rate_limit_exceeded";
+  if (streamError.code === 401 || streamError.code === 16) return "authentication_error";
+  if (streamError.code === 403 || streamError.code === 7) return "permission_denied";
+  if (streamError.code === 400 || streamError.code === 3) return "invalid_request_error";
+  return undefined;
+}
+
+function reportGoogleStreamError(context, upstream, streamError) {
+  const requestContext = context || currentRequestContext();
+  if (!requestContext?.onHttpError) return;
+  const httpStatus = streamError?.code >= 400 && streamError?.code <= 599 ? streamError.code : undefined;
+  const upstreamCode = googleStreamErrorUpstreamCode(streamError);
+  requestContext.onHttpError({
+    code: "ccdx_antigravity_stream_failed",
+    origin: "upstream_event",
+    model_error: true,
+    error_body: "structured",
+    headers: upstream.headers,
+    ...(httpStatus !== undefined ? { upstream_http_status: httpStatus } : {}),
+    ...(streamError?.status ? { error_type: streamError.status } : {}),
+    ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
+    ...(requestContext.includeHttpErrorDetails === true && streamError?.message ? { diagnostic_message: streamError.message } : {}),
+  });
+}
+
+function createGoogleStreamFailureError(streamError, baseMessage) {
+  const suffix = [
+    streamError?.code !== undefined ? String(streamError.code) : null,
+    streamError?.status || null,
+  ].filter(Boolean).join(" ");
+  return Object.assign(
+    httpError(suffix ? `${baseMessage} (${suffix})` : baseMessage, 502),
+    {
+      code: "ccdx_antigravity_stream_failed",
+      origin: "upstream_event",
+      ...(streamError?.code !== undefined ? { upstreamCode: streamError.code } : {}),
+      ...(streamError?.status ? { upstreamStatus: streamError.status } : {}),
+    },
+  );
+}
 
 async function publishGoogleCatalog(runtime, turn, upstream) {
   const { counts, catalog, nativeWindows, configDeps } = runtime;
@@ -201,7 +262,8 @@ export async function executeGooglePassthrough(runtime, turn) {
   let nativeEmittedState = false;
   let nativeTerminalObserved = false;
   let nativePromptBlocked = false;
-  let nativeErrorMessage = null;
+  let nativeStreamError = null;
+  let reportedStreamError = false;
   const seenCandidates = new Set();
   const finishedCandidates = new Map();
   const observer = generation && upstream.ok
@@ -212,19 +274,22 @@ export async function executeGooglePassthrough(runtime, turn) {
         const response = value?.response || value;
         const event = googleUsageEvent(value);
         if (event) captureUsage(event);
+        const streamError = googleStreamErrorEvent(value);
         const candidates = response?.candidates || [];
         if (candidates.some(carriesGeminiState)) nativeEmittedState = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall))) nativeHasToolCalls = true;
         if (candidates.some(candidate => candidate.content?.parts?.some(part => part.functionCall || !part.thought && typeof part.text === "string" && part.text))) {
           markFirstOutput("delta");
         }
-        if (response?.error) {
+        if (streamError) {
           state.outcome = "failed";
-          nativeErrorMessage = typeof response.error?.message === "string" && response.error.message
-            ? response.error.message
-            : "Upstream Gemini stream failed";
+          nativeStreamError ??= streamError;
           markResponseErrorOrigin("upstream_event");
           sourceResponseFailed(upstream);
+          if (!reportedStreamError) {
+            reportedStreamError = true;
+            reportGoogleStreamError(context, upstream, streamError);
+          }
         } else if (state.outcome !== "failed" && geminiPromptBlocked(response)) {
           sourceResponseAccepted(upstream);
           nativePromptBlocked = true;
@@ -265,7 +330,9 @@ export async function executeGooglePassthrough(runtime, turn) {
     const result = observer?.finish();
     unavailable = result?.unavailable === true;
     observationOverflow = result?.overflow === true;
-    if (unavailable && !state.usageEvent) markRequestObservation({ usage_state: "unavailable" });
+    if (!generation || state.usageEvent) return;
+    if (unavailable) markRequestObservation({ usage_state: "unavailable" });
+    else if (observedEof) markRequestObservation({ usage_state: "missing" });
   };
   try {
     if (upstream.body) {
@@ -304,7 +371,8 @@ export async function executeGooglePassthrough(runtime, turn) {
   if (nativeStreaming && generation && upstream.ok) {
     if (state.outcome === "failed" && (nativeEmittedState || compacting)) {
       state.interruptedGatewayStream = true;
-      throw Object.assign(httpError(nativeErrorMessage || "Upstream Gemini stream failed", 502), { origin: "upstream_event" });
+      recordTerminal("failed", geminiStreamFailureDetails(nativeStreamError, { origin: "upstream_event" }));
+      throw createGoogleStreamFailureError(nativeStreamError, "Upstream Gemini stream failed");
     }
     if (!nativeTerminalObserved && !observationOverflow && (nativeEmittedState || compacting)) {
       state.interruptedGatewayStream = true;
@@ -319,7 +387,7 @@ export async function executeGooglePassthrough(runtime, turn) {
     recordTerminal(
       state.outcome,
       state.outcome === "failed"
-        ? { origin: upstream.ok ? "upstream_event" : "upstream_http" }
+        ? geminiStreamFailureDetails(nativeStreamError, { origin: upstream.ok ? "upstream_event" : "upstream_http" })
         : geminiTerminalDetails(state.finish, { hasToolCalls: nativeHasToolCalls, origin: "upstream_response" }),
     );
   }
@@ -416,10 +484,10 @@ function createNativeStreamRestorer(session, stream) {
 }
 
 function createNativeReplyEmitter(runtime, turn, {
-  stream, upstream, nativeKey, nativeTurn, boundedTrailer, candidateCount, candidateTerminals,
+  stream, upstream, nativeKey, nativeTurn, boundedTrailer, candidateCount, candidateTerminals, observeUnavailable,
 }) {
   const { streamIdleTimeoutMs } = runtime;
-  const { res, state, handoff, abort, generationReply, captureUsage, confirmBinding, recordTerminal } = turn;
+  const { res, state, context, handoff, abort, generationReply, captureUsage, confirmBinding, recordTerminal } = turn;
   const restoreStreamReply = createNativeStreamRestorer(state.session, stream);
   const progress = {
     nativeOutputStarted: false,
@@ -433,15 +501,22 @@ function createNativeReplyEmitter(runtime, turn, {
     if (!progress.terminalDelivered) abort.signal.throwIfAborted();
     const event = googleUsageEvent(value);
     if (event) captureUsage(event);
+    const streamError = googleStreamErrorEvent(value);
     if (progress.terminalDelivered) {
       // Optional usage after the delivered terminal must not keep the
       // client blocked on a second write or extend the trailer deadline.
-      if (event && !value?.error && !value.candidates?.length && !res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
+      if (event && !streamError && !value.candidates?.length && !res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
         res.write("data: " + JSON.stringify(generationReply(state.session.restoreValue(value))) + "\n\n");
       }
       return;
     }
-    if (value?.error) throw httpError("Gemini stream ended with an upstream error", 502);
+    if (streamError) {
+      if (!state.usageEvent) markRequestObservation({ usage_state: observeUnavailable?.() ? "unavailable" : "missing" });
+      reportGoogleStreamError(context, upstream, streamError);
+      recordTerminal("failed", geminiStreamFailureDetails(streamError, { origin: "upstream_event" }));
+      throw createGoogleStreamFailureError(streamError, "Gemini stream ended with an upstream error");
+    }
+    if (!stream && !state.usageEvent) markRequestObservation({ usage_state: "missing" });
     const reply = restoreStreamReply(value);
     const candidates = reply?.candidates || [];
     if (candidates.some(candidate => candidate.content?.parts?.some(part => part?.functionCall))) progress.hasToolCalls = true;
@@ -687,6 +762,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
   const observe = createGoogleResponseObserver({ streaming: stream, onEvent: value => events.push(value), parseJSON: parseAntigravityJSON });
   const { emit, progress } = createNativeReplyEmitter(runtime, turn, {
     stream, upstream, nativeKey, nativeTurn, boundedTrailer, candidateCount, candidateTerminals,
+    observeUnavailable: () => observe.unavailable,
   });
   try {
     if (!upstream.body || stream && !/^text\/event-stream/i.test(upstream.headers.get("content-type") || "")) {
@@ -705,7 +781,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
       const reader = sourceResponseReader(upstream);
       const stopReading = () => { void cancelSourceReader(reader, abort.signal.reason).catch(() => {}); };
       abort.signal.addEventListener("abort", stopReading, { once: true });
-      let trailerTimer;
+      let trailerTimer, streamObservedEof = false, streamUnavailable = false;
       try {
         abort.signal.throwIfAborted();
         while (true) {
@@ -717,8 +793,18 @@ export async function executeCustomNativeGemini(runtime, turn) {
             throw error;
           }
           if (next.done) {
-            if (observe.finish().unavailable && !progress.terminalDelivered) throw httpError("Invalid Gemini stream", 502);
-            for (const value of events.splice(0)) await emit(value);
+            streamObservedEof = true;
+            const observed = observe.finish();
+            streamUnavailable = observed.unavailable === true;
+            if (streamUnavailable && !progress.terminalDelivered) {
+              if (!state.usageEvent) markRequestObservation({ usage_state: "unavailable" });
+              throw httpError("Invalid Gemini stream", 502);
+            }
+            try {
+              for (const value of events.splice(0)) await emit(value);
+            } finally {
+              if (!state.usageEvent) markRequestObservation({ usage_state: streamUnavailable ? "unavailable" : "missing" });
+            }
             if (candidateTerminals && !state.outcome) sourceResponseFailed(upstream);
             observeSourceRead(reader, next);
             break;
@@ -730,6 +816,11 @@ export async function executeCustomNativeGemini(runtime, turn) {
           for (const value of events.splice(0)) await emit(value);
           if (progress.terminalDelivered && !trailerTimer) trailerTimer = setTimeout(stopReading, NATIVE_USAGE_TRAILER_MS);
         }
+        if (!streamObservedEof && progress.terminalDelivered) {
+          const observed = observe.finish();
+          streamUnavailable = observed.unavailable === true;
+          if (!state.usageEvent) markRequestObservation({ usage_state: streamUnavailable ? "unavailable" : "missing" });
+        }
         if (!progress.terminalDelivered) abort.signal.throwIfAborted();
       } finally {
         clearTimeout(trailerTimer);
@@ -739,13 +830,31 @@ export async function executeCustomNativeGemini(runtime, turn) {
       }
     } else {
       abort.setTimeout(upstreamTimeoutMs, "upstream_timeout");
-      const value = parseAntigravityJSON(await readBoundedResponseText(upstream, {
-        maxBytes: MAX_REPLY,
-        signal: abort.signal,
-        label: "Gemini response",
-        onFirstChunk: observeBytes,
-      }));
-      if (value?.error || !geminiPromptBlocked(value) && (!Array.isArray(value?.candidates) || !value.candidates.some(candidate => candidate.finishReason))) {
+      let value;
+      try {
+        value = parseAntigravityJSON(await readBoundedResponseText(upstream, {
+          maxBytes: MAX_REPLY,
+          signal: abort.signal,
+          label: "Gemini response",
+          onFirstChunk: observeBytes,
+        }));
+      } catch (error) {
+        if ((error instanceof SyntaxError || error?.code === "ccdx_upstream_response_too_large") && !state.usageEvent) {
+          markRequestObservation({ usage_state: "unavailable" });
+        }
+        throw error;
+      }
+      const streamError = googleStreamErrorEvent(value);
+      if (streamError) {
+        const event = googleUsageEvent(value);
+        if (event) captureUsage(event);
+        if (!state.usageEvent) markRequestObservation({ usage_state: "missing" });
+        reportGoogleStreamError(context, upstream, streamError);
+        recordTerminal("failed", geminiStreamFailureDetails(streamError, { origin: "upstream_event" }));
+        throw createGoogleStreamFailureError(streamError, "Invalid Gemini response");
+      }
+      if (!geminiPromptBlocked(value) && (!Array.isArray(value?.candidates) || !value.candidates.some(candidate => candidate.finishReason))) {
+        if (!state.usageEvent) markRequestObservation({ usage_state: "missing" });
         throw httpError("Invalid Gemini response", 502);
       }
       await emit(value);

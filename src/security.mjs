@@ -8,7 +8,6 @@ export function isLoopbackAddress(address) {
 }
 
 export function isLoopbackHostHeader(host) {
-  if (host === undefined) return true; // HTTP/1.0 and in-process callers may omit Host.
   if (typeof host !== "string" || !host || host.includes(",")) return false;
   try {
     const url = new URL(`http://${host}`);

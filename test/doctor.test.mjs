@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { githubTokenPath } from "../src/auth.mjs";
+import { createPredictionCertificate, predictionPaths, readPredictionCertificate, writePredictionSettings } from "../src/native-prediction-profile.mjs";
 import {
   collectDoctorChecks as collectActualChecks,
   inspectAdapterCompatibility,
@@ -343,4 +345,163 @@ test("collectDoctorChecks reports stale image host launcher, stale runtimes, and
   assert.equal(runtimeCheck?.kind, "warn");
   assert.equal(runtimeCheck?.fix, "ccdx doctor --fix");
   assert.match(runtimeCheck?.message, /Legacy unowned runtime snapshots older than 24h: 2/);
+});
+
+test("collectDoctorChecks warns when prediction certificate is expiring soon, expired, or unreadable", async () => {
+  const home = configuredHome();
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+  const directEnv = {
+    summary: { status: "ready", network: { source: "direct", type: "direct", bypass_rules: 0, cidr_rules: 0 }, tls: { extra_ca: "not_set" } },
+  };
+  const base = {
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: false,
+    readPredictionSettingsFn: () => ({ enabled: true, certificateHash: "ABC123" }),
+    inspectPredictionEnvironmentFn: () => directEnv,
+  };
+
+  const healthy = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => ({
+      expiresAt: "2027-03-30T00:00:00.000Z",
+      daysRemaining: 80,
+      expired: false,
+      expiringSoon: false,
+    }),
+  });
+  assert.equal(healthy.some(check => check.id === "prediction-certificate"), false);
+
+  const expiringSoon = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => ({
+      expiresAt: "2027-01-30T00:00:00.000Z",
+      daysRemaining: 7,
+      expired: false,
+      expiringSoon: true,
+    }),
+  });
+  const soonCheck = expiringSoon.find(check => check.id === "prediction-certificate");
+  assert.equal(soonCheck?.kind, "warn");
+  assert.equal(soonCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(soonCheck?.message, /2027-01-30/);
+  assert.match(soonCheck?.message, /7 days remaining/);
+  assert.match(soonCheck?.message, /ccdx app codex prediction setup/);
+
+  const expiringSubDay = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => ({
+      expiresAt: "2027-01-30T00:00:00.000Z",
+      daysRemaining: 0,
+      expired: false,
+      expiringSoon: true,
+    }),
+  });
+  const subDayCheck = expiringSubDay.find(check => check.id === "prediction-certificate");
+  assert.equal(subDayCheck?.kind, "warn");
+  assert.match(subDayCheck?.message, /less than 1 day remaining/);
+
+  const expired = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => ({
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      daysRemaining: -24,
+      expired: true,
+      expiringSoon: false,
+    }),
+  });
+  const expiredCheck = expired.find(check => check.id === "prediction-certificate");
+  assert.equal(expiredCheck?.kind, "warn");
+  assert.equal(expiredCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(expiredCheck?.message, /expired on 2026-12-01/);
+  assert.match(expiredCheck?.message, /ccdx app codex prediction setup/);
+
+  const missingConfigured = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => { throw Object.assign(new Error("no file"), { code: "ENOENT" }); },
+  });
+  const missingCheck = missingConfigured.find(check => check.id === "prediction-certificate");
+  assert.equal(missingCheck?.kind, "warn");
+  assert.equal(missingCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(missingCheck?.message, /missing certificate files/);
+
+  const corrupt = await collectDoctorChecks({
+    ...base,
+    readPredictionCertificateFn: () => { throw new Error("Invalid X.509 certificate"); },
+  });
+  const corruptCheck = corrupt.find(check => check.id === "prediction-certificate");
+  assert.equal(corruptCheck?.kind, "warn");
+  assert.equal(corruptCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(corruptCheck?.message, /Invalid X\.509 certificate/);
+
+  const mockedMinimal = await collectDoctorChecks({
+    ...base,
+    readPredictionSettingsFn: () => ({ enabled: true }),
+    readPredictionCertificateFn: () => { throw Object.assign(new Error("no file"), { code: "ENOENT" }); },
+  });
+  assert.equal(mockedMinimal.some(check => check.id === "prediction-certificate"), false);
+});
+
+test("collectDoctorChecks inspects real prediction certificates on disk for expiring-soon and expired states", { skip: process.platform === "win32" && "macOS/POSIX OpenSSL certificate fixtures" }, async () => {
+  const home = configuredHome();
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+  const paths = predictionPaths({ home, env, platform: "darwin" });
+  const directEnv = {
+    summary: { status: "ready", network: { source: "direct", type: "direct", bypass_rules: 0, cidr_rules: 0 }, tls: { extra_ca: "not_set" } },
+  };
+
+  // Real 7-day leaf cert on disk -> expiringSoon warning.
+  const soonDir = path.join(paths.directory, "credentials-soon7d");
+  const shortLeaf = (command, args, options) => {
+    if (args[0] === "x509") {
+      const next = [...args];
+      const idx = next.indexOf("-days");
+      if (idx !== -1) next[idx + 1] = "7";
+      return execFileSync(command, next, options);
+    }
+    return execFileSync(command, args, options);
+  };
+  const soonCert = createPredictionCertificate(soonDir, { exec: shortLeaf });
+  writePredictionSettings({ version: 1, enabled: true, certificateHash: soonCert.hash, credentialsDirectory: soonDir }, { home, env });
+  const soonChecks = await collectDoctorChecks({
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: false,
+    inspectPredictionEnvironmentFn: () => directEnv,
+  });
+  const soonCheck = soonChecks.find(check => check.id === "prediction-certificate");
+  assert.equal(soonCheck?.kind, "warn");
+  assert.equal(soonCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(soonCheck?.message, new RegExp(soonCert.expiresAt.slice(0, 10)));
+  assert.match(soonCheck?.message, /days? remaining/);
+
+  // Real expired leaf cert on disk -> expired warning.
+  const expiredDir = path.join(paths.directory, "credentials-expired1");
+  const expireLeaf = (command, args, options) => {
+    if (args[0] !== "x509") return execFileSync(command, args, options);
+    const value = flag => args[args.indexOf(flag) + 1];
+    const temporary = path.dirname(value("-in"));
+    const index = path.join(temporary, "index.txt"), serial = path.join(temporary, "serial");
+    const config = path.join(temporary, "expired-ca.cnf");
+    fs.writeFileSync(index, ""); fs.writeFileSync(serial, "01\n");
+    fs.writeFileSync(config, `[ca]\ndefault_ca=fixture\n[fixture]\ndatabase=${index}\nserial=${serial}\nnew_certs_dir=${temporary}\ncertificate=${value("-CA")}\nprivate_key=${value("-CAkey")}\ndefault_md=sha256\npolicy=subject\n[subject]\ncommonName=supplied\n`);
+    return execFileSync(command, ["ca", "-batch", "-config", config, "-in", value("-in"), "-out", value("-out"),
+      "-startdate", "20200101000000Z", "-enddate", "20210101000000Z", "-extfile", value("-extfile"), "-notext"], options);
+  };
+  assert.throws(() => createPredictionCertificate(expiredDir, { exec: expireLeaf }), /needs renewal/);
+  const expiredCert = readPredictionCertificate(expiredDir, { allowExpired: true });
+  writePredictionSettings({ version: 1, enabled: true, certificateHash: expiredCert.hash, credentialsDirectory: expiredDir }, { home, env });
+  const expiredChecks = await collectDoctorChecks({
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: false,
+    inspectPredictionEnvironmentFn: () => directEnv,
+  });
+  const expiredCheck = expiredChecks.find(check => check.id === "prediction-certificate");
+  assert.equal(expiredCheck?.kind, "warn");
+  assert.equal(expiredCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(expiredCheck?.message, /expired on 2021-01-01/);
 });

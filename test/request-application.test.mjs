@@ -25,3 +25,24 @@ test("application hints recognize real desktop spelling and only known versioned
     assert.equal(requestApplication({ "user-agent": agent }), "api");
   }
 });
+
+test("application hints fall back safely to claude for Anthropic headers and /anthropic paths", () => {
+  assert.equal(requestApplication({ "anthropic-version": "2023-06-01" }), "claude");
+  assert.equal(requestApplication({ "anthropic-beta": "interleaved-thinking-2025-05-14,context-1m-2025-08-07" }), "claude");
+  assert.equal(requestApplication({}, "/anthropic/v1/messages"), "claude");
+  assert.equal(requestApplication({}, "/anthropic/v1/models"), "claude");
+  assert.equal(requestApplication({}, "/anthropic"), "claude");
+  assert.equal(requestApplication({}, "/anthropic-other/v1/messages"), "api");
+  assert.equal(requestApplication({}, "/v1/responses"), "api");
+  assert.equal(requestApplication({ "x-ccdx-client": "claude-app", "anthropic-version": "2023-06-01" }, "/anthropic/v1/messages"), "claude_app");
+  assert.equal(requestApplication({ "x-ccdx-client": "claude-code", "anthropic-version": "2023-06-01" }, "/anthropic/v1/messages"), "claude_code");
+  assert.equal(requestApplication({ originator: "codex_cli_rs", "anthropic-version": "2023-06-01" }, "/anthropic/v1/messages"), "codex_cli");
+  assert.equal(requestApplication({ "anthropic-version": "2023-06-01" }, "claude_app"), "claude_app");
+  assert.equal(requestApplication({ "anthropic-version": "2023-06-01" }, "claude_code"), "claude_code");
+  for (const bad of ["", "   ", "2023-06-01\r\n", "x".repeat(81), ["2023-06-01"], null]) {
+    assert.equal(requestApplication({ "anthropic-version": bad }), "api");
+  }
+  for (const bad of ["", "   ", "beta\u0000flag", "x".repeat(4097), {}, null]) {
+    assert.equal(requestApplication({ "anthropic-beta": bad }), "api");
+  }
+});

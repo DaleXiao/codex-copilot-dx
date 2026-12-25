@@ -50,23 +50,47 @@ function checkedToolRecords(value) {
   }
   return clean;
 }
-function pruneAndSerializeToolRecords(records) {
+function selectEvictionKey(keys, priority) {
+  let victim = null, lowest = Infinity;
+  for (const key of keys) {
+    const score = priority(key);
+    if (score < lowest) {
+      lowest = score;
+      victim = key;
+      if (lowest === 0) break;
+    }
+  }
+  return victim;
+}
+function pruneAndSerializeToolRecords(records, { protectKey, activeKeys, pendingKeys } = {}) {
   const entries = Object.entries(records);
-  if (entries.length > LIMIT) entries.splice(0, entries.length - LIMIT);
+  const priority = key => {
+    if (key === protectKey) return 3;
+    if (activeKeys?.has(key)) return 2;
+    if (pendingKeys?.has(key)) return 1;
+    return 0;
+  };
   const baseBytes = Buffer.byteLength("{\"version\":1,\"records\":{}}\n", "utf8");
   const sizes = entries.map(([key, value]) => Buffer.byteLength(`${JSON.stringify(key)}:${JSON.stringify(value)}`, "utf8"));
   let totalBytes = baseBytes + sizes.reduce((sum, size) => sum + size, 0) + Math.max(0, entries.length - 1);
-  let start = 0;
-  while (start < entries.length && totalBytes > MAX_TOOLS_BYTES) {
-    totalBytes -= sizes[start] + (entries.length - start > 1 ? 1 : 0);
-    start++;
+  let remaining = entries.length;
+  const evicted = new Array(entries.length).fill(false);
+  if (remaining > LIMIT || totalBytes > MAX_TOOLS_BYTES) {
+    const order = entries.map(([key], index) => ({ index, priority: priority(key) }));
+    order.sort((a, b) => a.priority - b.priority || a.index - b.index);
+    for (const { index } of order) {
+      if (remaining <= LIMIT && totalBytes <= MAX_TOOLS_BYTES) break;
+      evicted[index] = true;
+      totalBytes -= sizes[index] + (remaining > 1 ? 1 : 0);
+      remaining--;
+    }
   }
-  const pruned = Object.fromEntries(start > 0 ? entries.slice(start) : entries);
+  const pruned = Object.fromEntries(entries.filter((_, index) => !evicted[index]));
   let payload = JSON.stringify({ version: 1, records: pruned }) + "\n";
   while (Buffer.byteLength(payload, "utf8") > MAX_TOOLS_BYTES) {
-    const oldest = Object.keys(pruned)[0];
-    if (oldest === undefined) break;
-    delete pruned[oldest];
+    const victim = selectEvictionKey(Object.keys(pruned), priority);
+    if (victim === null) break;
+    delete pruned[victim];
     payload = JSON.stringify({ version: 1, records: pruned }) + "\n";
   }
   return { records: pruned, payload };
@@ -161,27 +185,31 @@ function checkHistory(body, counting) {
 function trailingOwnedToolLoopPrefix(messages, owner, ownedTools) {
   if (!ownedTools || !ownedTools.size) return null;
   const hist = historyMessages(messages);
-  if (hist.length < 3) return null;
+  if (hist.length < 2) return null;
   let index = hist.length - 1;
   const loopToolIds = [];
-  while (index >= 2) {
+  while (index >= 1) {
     const userMsg = hist[index];
     const assistantMsg = hist[index - 1];
     if (userMsg?.role !== "user" || assistantMsg?.role !== "assistant") break;
     const userParts = parts(userMsg);
     const assistantParts = parts(assistantMsg);
-    if (!userParts.some(part => part?.type === "tool_result")) break;
+    const resultIds = new Set(userParts
+      .filter(part => part?.type === "tool_result" && typeof part.tool_use_id === "string" && part.tool_use_id.length > 0)
+      .map(part => part.tool_use_id));
+    if (!resultIds.size) break;
     const callIds = assistantParts
       .filter(part => part?.type === "tool_use" && typeof part.id === "string" && part.id.length > 0)
       .map(part => part.id);
-    if (!callIds.length) break;
+    if (!callIds.length || !callIds.every(id => resultIds.has(id))) break;
     loopToolIds.push(...callIds);
     index -= 2;
-    if (index < 2 || hist[index]?.role !== "user" || !parts(hist[index]).some(part => part?.type === "tool_result")) break;
+    if (index < 1 || hist[index]?.role !== "user" || !parts(hist[index]).some(part => part?.type === "tool_result")) break;
   }
   const loopStart = index + 1;
-  if (!loopToolIds.length || loopStart <= 0 || loopStart >= hist.length) return null;
+  if (!loopToolIds.length || loopStart < 0 || loopStart >= hist.length) return null;
   if (!loopToolIds.every(id => ownedTools.has(toolHash(owner, id)))) return null;
+  if (loopStart === 0) return { prefixMessages: [], count: 0 };
   const prefixMessages = hist.slice(0, loopStart);
   const prefixItems = canonicalItems(prefixMessages);
   if (!prefixItems.length) return null;
@@ -221,7 +249,12 @@ function project(body, count) {
 // fingerprints; it neither changes routing nor stores conversation contents.
 export function createMessagesHistoryTransfer(options = {}) {
   const file = messagesTransferPath(options), canonicalFile = path.join(path.dirname(file), "conversation-prefixes.json");
-  const toolFile = path.join(path.dirname(file), "conversation-transfer-tools.json"), active = new Map();
+  const toolFile = path.join(path.dirname(file), "conversation-transfer-tools.json"), active = new Map(), pendingToolTurns = new Set();
+  const markPendingToolTurn = key => {
+    pendingToolTurns.delete(key);
+    pendingToolTurns.add(key);
+    while (pendingToolTurns.size > LIMIT) pendingToolTurns.delete(pendingToolTurns.values().next().value);
+  };
   let records, toolRecords;
   async function readFile(target, canonical = false) {
     try { return checkedRecords(JSON.parse(await readBoundedFile(target, { encoding: "utf8", maxBytes: 512 * 1024 })), canonical); }
@@ -247,26 +280,46 @@ export function createMessagesHistoryTransfer(options = {}) {
         const current = await readTools();
         if (!current[key] || current[key].owner === owner) return;
         delete current[key];
-        const { records: pruned, payload } = pruneAndSerializeToolRecords(current);
+        const { records: pruned, payload } = pruneAndSerializeToolRecords(current, {
+          activeKeys: active,
+          pendingKeys: pendingToolTurns,
+        });
         await atomicWriteFile(toolFile, payload, { mode: 0o600 });
         toolRecords = pruned;
       }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
     } catch { /* Best-effort cleanup of stale tool proofs after owner switch. */ }
   }
-  async function save(key, record, signal) {
+  async function save(key, record, signal, { ownerSwitched = false } = {}) {
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     let ownerChanged = false;
     await withFileLock(`${file}.lock`, async () => {
       const next = await read();
       ownerChanged = Boolean(next[key] && next[key].owner !== record.raw.owner);
       delete next[key];next[key] = { ...record.raw, canonical: record.canonical };
-      while (Object.keys(next).length > LIMIT) delete next[Object.keys(next)[0]];
+      if (Object.keys(next).length > LIMIT) {
+        const diskTools = await readTools();
+        const priority = candidateKey => {
+          if (candidateKey === key) return 4;
+          if (active.has(candidateKey)) return 3;
+          if (pendingToolTurns.has(candidateKey)) return 2;
+          const proof = diskTools[candidateKey];
+          if (proof?.owner === next[candidateKey]?.owner && proof.tools.length > 0) return 1;
+          return 0;
+        };
+        while (Object.keys(next).length > LIMIT) {
+          const victim = selectEvictionKey(Object.keys(next), priority);
+          if (victim === null) break;
+          delete next[victim];
+        }
+      }
       const raw = Object.fromEntries(Object.entries(next).map(([key, { canonical, ...value }]) => [key, value]));
       const canonical = Object.fromEntries(Object.entries(next).filter(([, value]) => value.canonical).map(([key, value]) => [key, value.canonical]));
       checkedRecords({ version: 1, records: raw });checkedRecords({ version: 1, records: canonical }, true);
       await atomicWriteFilePair(file, JSON.stringify({ version: 1, records: raw }) + "\n", canonicalFile, JSON.stringify({ version: 1, records: canonical }) + "\n");records = next;
     }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
-    if (ownerChanged) await clearToolCalls(key, record.raw.owner, signal);
+    if (ownerChanged || ownerSwitched || (toolRecords?.[key] && toolRecords[key].owner !== record.raw.owner)) {
+      await clearToolCalls(key, record.raw.owner, signal);
+    }
   }
   function mergeToolHashes(existing, owner, hashes) {
     const prior = existing?.owner === owner ? existing.tools : [];
@@ -287,7 +340,12 @@ export function createMessagesHistoryTransfer(options = {}) {
     const updatedMemory = mergeToolHashes(toolRecords[key], owner, hashes);
     delete toolRecords[key];
     toolRecords[key] = updatedMemory;
-    toolRecords = pruneAndSerializeToolRecords(toolRecords).records;
+    markPendingToolTurn(key);
+    toolRecords = pruneAndSerializeToolRecords(toolRecords, {
+      protectKey: key,
+      activeKeys: active,
+      pendingKeys: pendingToolTurns,
+    }).records;
     try {
       await fs.mkdir(path.dirname(toolFile), { recursive: true, mode: 0o700 });
       await withFileLock(`${toolFile}.lock`, async () => {
@@ -295,7 +353,11 @@ export function createMessagesHistoryTransfer(options = {}) {
         const merged = mergeToolHashes(disk[key], owner, hashes);
         delete disk[key];
         disk[key] = merged;
-        const { records: pruned, payload } = pruneAndSerializeToolRecords(disk);
+        const { records: pruned, payload } = pruneAndSerializeToolRecords(disk, {
+          protectKey: key,
+          activeKeys: active,
+          pendingKeys: pendingToolTurns,
+        });
         await atomicWriteFile(toolFile, payload, { mode: 0o600 });
         toolRecords = pruned;
       }, { timeoutMs: 1000, staleMs: 60_000, pollMs: 10, signal });
@@ -329,12 +391,16 @@ export function createMessagesHistoryTransfer(options = {}) {
         const lease = active.get(key);
         if (lease && lease.owner !== owner) fail("ccdx_history_transfer_busy", "Wait for the current response to finish before switching sources.");
         toolLease = lease || { owner, count: 0 };toolLease.count++;active.set(key, toolLease);
-        committing = save(key, nextCheckpoint, signal).then(() => { committed = true;return true; });
+        committing = save(key, nextCheckpoint, signal, { ownerSwitched: changed }).then(() => {
+          committed = true;
+          markPendingToolTurn(key);
+          return true;
+        });
         return committing;
       }, async noteToolCalls(ids) {
         if (countTokens || released) return false;
         if (committing) await committing;
-        if (!committed || released) return false;
+        if (released || (changed && !committed)) return false;
         return saveToolCalls(key, owner, ids, signal);
       }, release() {
         released = true;grant.active = false;if (toolLease && --toolLease.count === 0) active.delete(key);toolLease = null;
@@ -362,7 +428,7 @@ export function createMessagesHistoryTransfer(options = {}) {
         }
         if (sameOwnerCompacted) {
           count = sameOwnerCompacted.count;
-          candidate = checkpoint(owner, sameOwnerCompacted.prefixMessages);
+          candidate = sameOwnerCompacted.prefixMessages.length ? checkpoint(owner, sameOwnerCompacted.prefixMessages) : null;
         } else {
           try { checkHistory(body, false); } catch (error) {
             if (error.jsonBody?.error?.reason) error.jsonBody.error.reason = `${changed ? "source_changed" : "prefix_changed"}_${error.jsonBody.error.reason}`;
@@ -375,19 +441,21 @@ export function createMessagesHistoryTransfer(options = {}) {
     }
     const current = lease || { owner, count: 0 };current.count++;active.set(key, current);
     let released = false, committed = false, committing;
-    const trackTools = Boolean(changed || entry);
-    return { handled: trackTools, async commit() {
+    const handled = Boolean(changed || entry);
+    return { handled, async commit(state) {
       if (committing) return committing;
       if (committed || released) return committed;
       committing = (async () => {
-        if (candidate) await save(key, candidate, signal);
+        if (candidate) await save(key, candidate, signal, { ownerSwitched: changed });
         committed = true;
+        if (state?.tool === true) markPendingToolTurn(key);
+        else pendingToolTurns.delete(key);
         if (candidate && changed) options.onTransfer?.({ removed_thinking: removed });
         return true;
       })();
       return committing;
     }, async noteToolCalls(ids) {
-      if (!trackTools || released) return false;
+      if (released) return false;
       if (committing) await committing;
       if (released || (changed && !committed)) return false;
       return saveToolCalls(key, owner, ids, signal);

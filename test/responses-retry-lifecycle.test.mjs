@@ -49,7 +49,7 @@ async function invoke(options, body, onRequest = () => {}) {
   Object.assign(req, {
     method: "POST",
     url: "/v1/responses",
-    headers: { "content-type": "application/json", "content-length": String(wire.length) },
+    headers: { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(wire.length) },
     socket: { remoteAddress: "127.0.0.1" },
   });
   const chunks = [];

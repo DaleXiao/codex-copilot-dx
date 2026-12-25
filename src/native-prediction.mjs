@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { predictionPaths, readPredictionSettings, writePredictionSettings, assertPredictionProxyCompatible,
-  assertCodexClosed, installedPredictionApp, predictionAppMatches, readPredictionCertificate,
-  createPredictionCertificate, updatePredictionTrust } from "./native-prediction-profile.mjs";
+import { PREDICTION_CERT_RENEW_WINDOW_DAYS, predictionPaths, predictionCertificateDirectory, readPredictionSettings,
+  writePredictionSettings, assertPredictionProxyCompatible, assertCodexClosed, installedPredictionApp,
+  predictionAppMatches, readPredictionCertificate, createPredictionCertificate, updatePredictionTrust } from "./native-prediction-profile.mjs";
 import { retirePredictionIntegration } from "./prediction-retirement.mjs";
 import { networkRouteSnapshot } from "./network-route.mjs";
 import { withFileLock } from "./lock.mjs";
@@ -14,13 +14,15 @@ import { servicePreferences, userSettingsPath, writeServicePreference } from "./
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
-function certificateDirectory(settings, paths) {
-  if (!settings.credentialsDirectory) return paths.directory;
-  const directory = path.resolve(settings.credentialsDirectory);
-  if (path.dirname(directory) !== paths.directory || !/^credentials-[A-Za-z0-9]+$/.test(path.basename(directory))) {
-    throw new Error("Unexpected prediction key directory; it was not changed");
-  }
-  return directory;
+function formatRemainingDays(daysRemaining) {
+  if (daysRemaining < 1) return "less than 1 day";
+  return `${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`;
+}
+
+function environmentOptions(opts) {
+  if (opts.now === undefined || typeof opts.now === "function") return opts;
+  const timestamp = Number.isFinite(opts.now) ? new Date(opts.now).toISOString() : String(opts.now);
+  return { ...opts, now: () => timestamp };
 }
 
 export async function runPredictionCommand(options = {}) {
@@ -62,6 +64,29 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     if (settings.enabled && !servicePreferences(opts).prediction_enabled) output("Prediction configuration adaptation: paused by the WebUI preference; trust and route are retained.");
     output("Uses the conversation's model.");
     if (settings.enabled && !predictionAppMatches(settings.app)) output("Codex App changed; bridge startup will recheck compatibility. Unsupported changes still require explicit setup.");
+    if (settings.enabled && ["darwin", "win32"].includes(platform)) {
+      try {
+        const paths = predictionPaths({ ...opts, app: settings.app });
+        const certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
+        const expiryDate = certificate.expiresAt.slice(0, 10);
+        if (certificate.expired) {
+          output(`Warning: Prediction certificate expired on ${expiryDate}. Quit Codex and run ccdx app codex prediction setup.`);
+        } else if (certificate.expiringSoon) {
+          output(`Warning: Prediction certificate expires on ${expiryDate} (${formatRemainingDays(certificate.daysRemaining)} remaining). Quit Codex and run ccdx app codex prediction setup.`);
+        } else {
+          output(`Prediction certificate: valid until ${expiryDate} (${formatRemainingDays(certificate.daysRemaining)} remaining).`);
+        }
+      } catch (error) {
+        if (error?.code === "ENOENT") {
+          output("Warning: Prediction certificate files are missing. Quit Codex and run ccdx app codex prediction setup.");
+        } else {
+          const reason = error?.message || "could not be read";
+          output(/ccdx app codex prediction setup/i.test(reason)
+            ? `Warning: ${reason}`
+            : `Warning: Prediction certificate could not be read (${reason}). Quit Codex and run ccdx app codex prediction setup.`);
+        }
+      }
+    }
     if (runtimeSnapshot) {
       try {
         const runtime = (await runtimeSnapshot())?.client_integrations?.prediction;
@@ -87,7 +112,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
       try {
         assertCodexClosed(opts);
         await updatePredictionRoute({ ...paths, remove: true, assertClosed: () => assertCodexClosed(opts) });
-        const certificate = readPredictionCertificate(certificateDirectory(settings, paths), { ...opts, allowExpired: true });
+        const certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
         if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; trust cleanup was skipped");
         await updatePredictionTrust(settings.store, certificate, { remove: true });
       } catch (error) {
@@ -107,13 +132,13 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     return { ...settings, enabled: false };
   }
   assertCodexClosed(opts);
-  inspectPredictionEnvironment(opts);
+  inspectPredictionEnvironment(environmentOptions(opts));
   const app = await resolveApp({ ...opts, ...(platform === "win32" && settings.app?.profile ? { preferredProfile: settings.app.profile } : {}) });
   paths = predictionPaths({ ...opts, app });
   if (settings.store && settings.store !== paths.store) throw new Error("Codex profile changed; disable the previous profile before enabling another");
   let certificate, previous, generated = false;
-  let credentialsDirectory = certificateDirectory(settings, paths);
-  try { certificate = readPredictionCertificate(credentialsDirectory, opts); }
+  let credentialsDirectory = predictionCertificateDirectory(settings, paths);
+  try { certificate = readPredictionCertificate(credentialsDirectory, { ...opts, renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS }); }
   catch (error) {
     if (error.code !== "ENOENT" && !error.message.includes("needs renewal")) throw error;
     if (settings.certificateHash) {
@@ -146,7 +171,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   }
   if (previous && previous.hash !== certificate.hash) {
     await updatePredictionTrust(paths.store, previous, { remove: true });
-    const previousDirectory = certificateDirectory(settings, paths);
+    const previousDirectory = predictionCertificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory) fs.rmSync(previousDirectory, { recursive: true, force: true });
   }
   try { retirePredictionIntegration(opts); }
@@ -175,7 +200,7 @@ export async function startNativePrediction({ env = process.env, platform = proc
   state?.configure(settings.enabled);
   if (!settings.enabled) return null;
   if (!["darwin", "win32"].includes(platform)) throw new Error("Native predictions were skipped: unsupported platform");
-  const environment = options.environment || inspectPredictionEnvironment(opts);
+  const environment = options.environment || inspectPredictionEnvironment(environmentOptions(opts));
   state?.environment(environment.summary);
   const network = environment.network;
   let networkRoute = network.networkRoute;
@@ -202,8 +227,11 @@ export async function startNativePrediction({ env = process.env, platform = proc
   }
   const paths = predictionPaths({ ...opts, app: settings.app });
   if (settings.store !== paths.store || !fs.existsSync(paths.store)) throw new Error("Prediction profile trust is unavailable; run ccdx app codex prediction setup after quitting Codex");
-  const certificate = readPredictionCertificate(certificateDirectory(settings, paths), opts);
+  const certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), opts);
   if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; setup must be checked again");
+  if (certificate.expiringSoon) {
+    warning(`Prediction certificate expires on ${certificate.expiresAt.slice(0, 10)} (${formatRemainingDays(certificate.daysRemaining)} remaining). Quit Codex and run ccdx app codex prediction setup.`);
+  }
   const [{ startPredictionTransport }, { applyNativePredictionOverlay, normalizeStatsigRequest }, { createProxyAgent }] = await Promise.all([
     import("./native-prediction-transport.mjs"), import("./native-prediction-overlay.mjs"),
     import("./proxy-tunnel.mjs"),
@@ -298,7 +326,7 @@ export async function startNativePrediction({ env = process.env, platform = proc
     setActive(value) { enabled = value === true && readPredictionSettings(opts).enabled;return enabled; },
     appCurrent() { return predictionAppMatches(settings.app); },
     inspectEnvironment() {
-      const next = inspectPredictionEnvironment(opts);
+      const next = inspectPredictionEnvironment(environmentOptions(opts));
       return { changed: next.networkKey !== environment.networkKey, requiresServiceRestart: next.trustKey !== environment.trustKey, next };
     },
     routeProcessId() { return routeProcessId; },

@@ -564,3 +564,450 @@ test("conversation-transfer-tools.json enforces 512 KiB write cap by evicting ol
     plan.release();
   }
 });
+
+test("same-source 2-message compacted active tool turn tail recovers cleanly across multi-step loops while rejecting cross-owner and unproven calls", async t => {
+  const f = await fixture(t), original = body();
+  const initial = await f.prepare("source-two", structuredClone(original));
+  await initial.commit({ tool: true });
+  await initial.noteToolCalls(["toolu_tail_1"]);
+  initial.release();
+
+  f.restart();
+  const compactedTwoMsg = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-encrypted-tail-1" },
+          { type: "tool_use", id: "toolu_tail_1", name: "read", input: { path: "a" } },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: "toolu_tail_1", content: "A" }]),
+    ],
+  };
+
+  // Cross-owner switch on the exact same 2-message compacted active tool turn is strictly rejected.
+  await assert.rejects(
+    async () => f.prepare("source-one", structuredClone(compactedTwoMsg)),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "source_changed_active_tool_turn",
+  );
+
+  // Same owner recovers the 2-message compacted tail cleanly without 409 and keeps its thinking block.
+  const resumed = await f.prepare("source-two", compactedTwoMsg);
+  assert.equal(compactedTwoMsg.messages[0].content[0].type, "redacted_thinking");
+  assert.equal(compactedTwoMsg.messages[0].content[0].data, "own-encrypted-tail-1");
+  await resumed.commit({ tool: true });
+  await resumed.noteToolCalls(["toolu_tail_2"]);
+  resumed.release();
+
+  // Multi-step 4-message compacted tail (still starting at assistant tool_use) also recovers and keeps all own thinking.
+  const compactedFourMsg = structuredClone(compactedTwoMsg);
+  compactedFourMsg.messages.push(
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "step 2", signature: "own-sig-2" },
+        { type: "tool_use", id: "toolu_tail_2", name: "read", input: { path: "b" } },
+      ],
+    },
+    user([{ type: "tool_result", tool_use_id: "toolu_tail_2", content: "B" }]),
+  );
+  const stepTwo = await f.prepare("source-two", compactedFourMsg);
+  assert.equal(compactedFourMsg.messages[0].content[0].data, "own-encrypted-tail-1");
+  assert.equal(compactedFourMsg.messages[2].content[0].signature, "own-sig-2");
+  await stepTwo.commit({ tool: false });
+  stepTwo.release();
+
+  // Unproven tool call on a 2-message compacted tail for the same owner is rejected.
+  const unprovenTwoMsg = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_unproven", name: "read", input: {} }] },
+      user([{ type: "tool_result", tool_use_id: "toolu_unproven", content: "forged" }]),
+    ],
+  };
+  await assert.rejects(
+    async () => f.prepare("source-two", unprovenTwoMsg),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_active_tool_turn",
+  );
+
+  // Partial tool_result missing one of two proven parallel tool_use IDs is rejected as tool_call_pending.
+  const partialResults = {
+    model: "model-two",
+    max_tokens: 32,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_tail_1", name: "read", input: {} },
+          { type: "tool_use", id: "toolu_tail_2", name: "read", input: {} },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: "toolu_tail_1", content: "only-one" }]),
+    ],
+  };
+  await assert.rejects(
+    async () => f.prepare("source-two", partialResults),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_tool_call_pending",
+  );
+
+  // Once the tool loop completes with a normal text turn, the post-compaction checkpoint persists cleanly.
+  const completedOriginal = structuredClone(compactedFourMsg);
+  completedOriginal.messages.push({ role: "assistant", content: [{ type: "text", text: "Done" }] }, user("Next question"));
+  const settled = await f.prepare("source-two", structuredClone(completedOriginal));
+  await settled.commit({ tool: false });
+  settled.release();
+  f.restart();
+  const afterSettled = structuredClone(completedOriginal);
+  afterSettled.messages.push(
+    { role: "assistant", content: [{ type: "thinking", thinking: "fresh", signature: "fresh-sig" }, { type: "tool_use", id: "toolu_after", name: "read", input: {} }] },
+    user([{ type: "tool_result", tool_use_id: "toolu_after", content: "C" }]),
+  );
+  const next = await f.prepare("source-two", afterSettled);
+  assert.equal(afterSettled.messages.at(-2).content[0].signature, "fresh-sig");
+  next.release();
+});
+
+test("first-turn tool proof recorded before any transfer entry enables later compacted same-owner recovery and invalidates across owner switches", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-messages-first-turn-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const transferFile = messagesTransferPath(options);
+  const toolFile = path.join(path.dirname(transferFile), "conversation-transfer-tools.json");
+  const headers = { "x-conversation-id": "brand-new-session" };
+  const salt = "c".repeat(64);
+  let guard, transfer;
+  const restart = () => {
+    guard = createConversationSourceGuard(options);
+    transfer = createMessagesHistoryTransfer(options);
+  };
+  restart();
+  const prepare = (profile, value) => guard("claude_app", profile, value, headers, salt, {
+    profiles: ["source-one", "source-two"],
+    prepare: input => transfer.prepare(input),
+  });
+
+  // Brand-new conversation on source-one: no entry in conversation-transfers.json exists yet.
+  const firstTurn = await prepare("source-one", { model: "one", max_tokens: 32, messages: [user("Start work")] });
+  assert.equal(firstTurn.handled, false);
+  await firstTurn.commit({ tool: true });
+  const recorded = await firstTurn.noteToolCalls(["toolu_first_turn"]);
+  firstTurn.release();
+
+  assert.equal(recorded, true, "first turn without an existing transfer entry must record tool proof");
+  assert.equal(fs.existsSync(transferFile), false, "single-source first turn must not spuriously create conversation-transfers.json");
+  assert.equal(fs.existsSync(toolFile), true, "conversation-transfer-tools.json must be written for first-turn tool calls");
+  const toolPayload = fs.readFileSync(toolFile, "utf8");
+  assert.doesNotMatch(toolPayload, /toolu_first_turn|source-one|brand-new-session/);
+
+  // Cross-owner attempt with that active tool turn is still strictly rejected.
+  const compactedTwoMsg = {
+    model: "one",
+    max_tokens: 32,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-first-turn" },
+          { type: "tool_use", id: "toolu_first_turn", name: "read", input: {} },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: "toolu_first_turn", content: "ok" }]),
+    ],
+  };
+  await assert.rejects(
+    async () => prepare("source-two", structuredClone(compactedTwoMsg)),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "source_changed_active_tool_turn",
+  );
+
+  // Even if a same-owner checkpoint entry now exists in conversation-transfers.json with a different prefix,
+  // the first-turn tool proof recorded before entry existed allows compacted same-owner recovery after restart.
+  const parsedTools = JSON.parse(toolPayload);
+  const [sessionKey, toolRecord] = Object.entries(parsedTools.records)[0];
+  fs.writeFileSync(
+    transferFile,
+    JSON.stringify({ version: 1, records: { [sessionKey]: { owner: toolRecord.owner, count: 1, prefix: "d".repeat(64) } } }) + "\n",
+  );
+  restart();
+
+  const resumedTwo = await prepare("source-one", structuredClone(compactedTwoMsg));
+  await resumedTwo.commit({ tool: false });
+  resumedTwo.release();
+
+  const compactedThreeMsg = {
+    model: "one",
+    max_tokens: 32,
+    messages: [
+      user("Auto-compact summary"),
+      ...structuredClone(compactedTwoMsg.messages),
+    ],
+  };
+  const resumedThree = await prepare("source-one", compactedThreeMsg);
+  assert.equal(compactedThreeMsg.messages[1].content[0].data, "own-first-turn");
+  await resumedThree.commit({ tool: false });
+  resumedThree.release();
+
+  // Security check: switching from source-one (with pre-entry tool proof) to source-two on a non-tool turn
+  // must clear source-one's first-turn proof so it cannot be replayed after switching back to source-one.
+  fs.rmSync(transferFile, { force: true });
+  fs.rmSync(path.join(path.dirname(transferFile), "conversation-prefixes.json"), { force: true });
+  restart();
+  const switchToTwo = await prepare("source-two", body());
+  await switchToTwo.commit({ tool: false });
+  switchToTwo.release();
+  const switchBackToOne = await prepare("source-one", body());
+  await switchBackToOne.commit({ tool: false });
+  switchBackToOne.release();
+  restart();
+  await assert.rejects(
+    async () => prepare("source-one", structuredClone(compactedTwoMsg)),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "prefix_changed_active_tool_turn",
+  );
+});
+
+test("switching before a first prompt records tool proof and recovers from an immediate 2-message compacted tail", async t => {
+  const f = await fixture(t), input = { model: "two", max_tokens: 32, messages: [user("Initial prompt")] };
+  const first = await f.prepare("source-two", input);
+  await first.commit({ tool: true });
+  assert.equal(await first.noteToolCalls(["toolu_switch_first"]), true);
+  first.release();
+
+  f.restart();
+  const compacted = {
+    model: "two",
+    max_tokens: 32,
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "own-first" },
+          { type: "tool_use", id: "toolu_switch_first", name: "read", input: {} },
+        ],
+      },
+      user([{ type: "tool_result", tool_use_id: "toolu_switch_first", content: "ok" }]),
+    ],
+  };
+  const resumed = await f.prepare("source-two", compacted);
+  assert.equal(compacted.messages[0].content[0].data, "own-first");
+  resumed.release();
+
+  await assert.rejects(
+    async () => f.prepare("source-one", structuredClone(compacted)),
+    error => error.statusCode === 409 && error.jsonBody?.error?.reason === "source_changed_active_tool_turn",
+  );
+});
+
+test("conversation-transfers.json 1024-entry cap protects active and pending tool turns over older idle entries and falls back to oldest when all are active", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-messages-transfers-cap-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const transferFile = messagesTransferPath(options);
+  const canonicalFile = path.join(path.dirname(transferFile), "conversation-prefixes.json");
+  const toolFile = path.join(path.dirname(transferFile), "conversation-transfer-tools.json");
+  const ownerOne = "1".repeat(64), ownerTwo = "2".repeat(64);
+  const keyFor = index => index.toString(16).padStart(64, "0");
+
+  let transfer = createMessagesHistoryTransfer(options);
+
+  // Entry 0: pending tool turn (released after noteToolCalls, waiting on client tool_result).
+  const pendingPlan = await transfer.prepare({
+    key: keyFor(0),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await pendingPlan.commit({ tool: true });
+  await pendingPlan.noteToolCalls(["toolu_cap_pending"]);
+  pendingPlan.release();
+
+  // Entry 1: in-flight active lease (not released yet).
+  const activePlan = await transfer.prepare({
+    key: keyFor(1),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await activePlan.commit({ tool: false });
+
+  // Fill remaining slots (entries 2..1023) with idle entries so the store is at the 1024 cap.
+  const rawDisk = JSON.parse(fs.readFileSync(transferFile, "utf8"));
+  const canonicalDisk = JSON.parse(fs.readFileSync(canonicalFile, "utf8"));
+  const templateRaw = rawDisk.records[keyFor(0)];
+  const templateCanonical = canonicalDisk.records[keyFor(0)];
+  for (let i = 2; i < 1024; i++) {
+    rawDisk.records[keyFor(i)] = { ...templateRaw };
+    canonicalDisk.records[keyFor(i)] = { ...templateCanonical };
+  }
+  fs.writeFileSync(transferFile, JSON.stringify(rawDisk) + "\n");
+  fs.writeFileSync(canonicalFile, JSON.stringify(canonicalDisk) + "\n");
+
+  // Entry 1024 triggers eviction at the 1024 cap: must evict oldest idle entry (2), NOT active (1) or pending tool turn (0).
+  const overflow1 = await transfer.prepare({
+    key: keyFor(1024),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await overflow1.commit({ tool: false });
+  overflow1.release();
+
+  const afterOverflow1 = JSON.parse(fs.readFileSync(transferFile, "utf8"));
+  const canonicalAfterOverflow1 = JSON.parse(fs.readFileSync(canonicalFile, "utf8"));
+  assert.equal(Object.keys(afterOverflow1.records).length, 1024);
+  assert.equal(Object.keys(canonicalAfterOverflow1.records).length, 1024);
+  assert.equal(Object.hasOwn(afterOverflow1.records, keyFor(0)), true, "pending tool turn entry must be protected from eviction");
+  assert.equal(Object.hasOwn(afterOverflow1.records, keyFor(1)), true, "in-flight active entry must be protected from eviction");
+  assert.equal(Object.hasOwn(afterOverflow1.records, keyFor(2)), false, "oldest idle entry must be evicted first");
+  assert.equal(Object.hasOwn(afterOverflow1.records, keyFor(1024)), true, "newly saved entry must be retained");
+
+  activePlan.release();
+
+  // After restart, in-memory state is cleared, yet persisted tool proofs still protect entry 0 over now-idle entry 1.
+  transfer = createMessagesHistoryTransfer(options);
+  const overflow2 = await transfer.prepare({
+    key: keyFor(1025),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await overflow2.commit({ tool: false });
+  overflow2.release();
+
+  const afterOverflow2 = JSON.parse(fs.readFileSync(transferFile, "utf8"));
+  assert.equal(Object.keys(afterOverflow2.records).length, 1024);
+  assert.equal(Object.hasOwn(afterOverflow2.records, keyFor(0)), true, "entry with persisted tool proofs must survive cap eviction across restart");
+  assert.equal(Object.hasOwn(afterOverflow2.records, keyFor(1)), false, "released non-tool entry becomes oldest idle and is evicted");
+  assert.equal(Object.hasOwn(afterOverflow2.records, keyFor(1025)), true);
+
+  // Protected entry 0 still recovers its compacted 2-message active tool turn cleanly without 409.
+  const recovered = await transfer.prepare({
+    key: keyFor(0),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: {
+      model: "model-two",
+      max_tokens: 32,
+      messages: [
+        { role: "assistant", content: [{ type: "redacted_thinking", data: "own-cap" }, { type: "tool_use", id: "toolu_cap_pending", name: "read", input: {} }] },
+        user([{ type: "tool_result", tool_use_id: "toolu_cap_pending", content: "ok" }]),
+      ],
+    },
+  });
+  recovered.release();
+
+  // Fallback check: when every entry at the 1024 cap has persisted tool proofs, oldest entry is evicted to enforce cap.
+  const allActiveRaw = { version: 1, records: {} };
+  const allActiveCanonical = { version: 1, records: {} };
+  const allActiveTools = { version: 1, records: {} };
+  const proofHash = JSON.parse(fs.readFileSync(toolFile, "utf8")).records[keyFor(0)].tools[0];
+  for (let i = 0; i < 1024; i++) {
+    allActiveRaw.records[keyFor(i)] = { ...templateRaw };
+    allActiveCanonical.records[keyFor(i)] = { ...templateCanonical };
+    allActiveTools.records[keyFor(i)] = { owner: ownerTwo, tools: [proofHash] };
+  }
+  fs.writeFileSync(transferFile, JSON.stringify(allActiveRaw) + "\n");
+  fs.writeFileSync(canonicalFile, JSON.stringify(allActiveCanonical) + "\n");
+  fs.writeFileSync(toolFile, JSON.stringify(allActiveTools) + "\n");
+  transfer = createMessagesHistoryTransfer(options);
+
+  const overflowAllActive = await transfer.prepare({
+    key: keyFor(1024),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await overflowAllActive.commit({ tool: false });
+  overflowAllActive.release();
+
+  const afterAllActive = JSON.parse(fs.readFileSync(transferFile, "utf8"));
+  assert.equal(Object.keys(afterAllActive.records).length, 1024);
+  assert.equal(Object.hasOwn(afterAllActive.records, keyFor(0)), false, "fallback must evict oldest entry when every entry is active");
+  assert.equal(Object.hasOwn(afterAllActive.records, keyFor(1024)), true);
+});
+
+test("conversation-transfer-tools.json 512 KiB cap protects sessions with pending tool turns over older idle sessions", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-messages-tools-active-cap-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const toolFile = path.join(path.dirname(messagesTransferPath(options)), "conversation-transfer-tools.json");
+  const ownerOne = "1".repeat(64), ownerTwo = "2".repeat(64);
+  const keyFor = index => index.toString(16).padStart(64, "0");
+  const idsFor = index => Array.from({ length: 64 }, (_, i) => `toolu_active_${index}_${i}`);
+
+  const transfer = createMessagesHistoryTransfer(options);
+
+  // Record session 0 as the oldest session and leave it in a pending tool turn.
+  const oldestActive = await transfer.prepare({
+    key: keyFor(0),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await oldestActive.commit({ tool: true });
+  await oldestActive.noteToolCalls(idsFor(0));
+  oldestActive.release();
+
+  // Populate 116 idle historical tool-proof sessions after session 0 (~520 KiB total on disk).
+  const diskTools = JSON.parse(fs.readFileSync(toolFile, "utf8"));
+  const sampleHashes = diskTools.records[keyFor(0)].tools;
+  for (let i = 1; i <= 116; i++) {
+    diskTools.records[keyFor(i)] = { owner: ownerTwo, tools: [...sampleHashes] };
+  }
+  fs.writeFileSync(toolFile, JSON.stringify(diskTools) + "\n");
+
+  // Writing sessions 117..119 pushes past the 512 KiB cap (~533 KiB unbounded):
+  // oldest idle sessions (1, 2, ...) must be evicted while pending session 0 survives.
+  for (const idx of [117, 118, 119]) {
+    const plan = await transfer.prepare({
+      key: keyFor(idx),
+      owner: ownerTwo,
+      previousOwner: ownerOne,
+      profile: "source-two",
+      body: structuredClone(body()),
+    });
+    await plan.commit({ tool: true });
+    await plan.noteToolCalls(idsFor(idx));
+    plan.release();
+  }
+
+  assert.ok(fs.statSync(toolFile).size <= 512 * 1024, "tool file must stay within 512 KiB cap");
+  const parsed = JSON.parse(fs.readFileSync(toolFile, "utf8"));
+  assert.equal(Object.hasOwn(parsed.records, keyFor(0)), true, "oldest session with pending tool turn must be protected from byte-cap eviction");
+  assert.equal(Object.hasOwn(parsed.records, keyFor(1)), false, "oldest idle session must be evicted instead of active pending session");
+  assert.equal(Object.hasOwn(parsed.records, keyFor(119)), true, "newest session must be retained");
+
+  // Once session 0 finishes its tool loop with a non-tool turn, it becomes idle and is evicted oldest-first on subsequent overflow.
+  const finishZero = await transfer.prepare({
+    key: keyFor(0),
+    owner: ownerTwo,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await finishZero.commit({ tool: false });
+  finishZero.release();
+
+  const nextOverflow = await transfer.prepare({
+    key: keyFor(120),
+    owner: ownerTwo,
+    previousOwner: ownerOne,
+    profile: "source-two",
+    body: structuredClone(body()),
+  });
+  await nextOverflow.commit({ tool: true });
+  await nextOverflow.noteToolCalls(idsFor(120));
+  nextOverflow.release();
+
+  const parsedAfterIdle = JSON.parse(fs.readFileSync(toolFile, "utf8"));
+  assert.equal(Object.hasOwn(parsedAfterIdle.records, keyFor(0)), false, "completed session becomes idle and is evicted oldest-first on next overflow");
+  assert.equal(Object.hasOwn(parsedAfterIdle.records, keyFor(120)), true);
+});

@@ -145,7 +145,7 @@ test('a successful conversation is admitted while another API error body is dela
   t.after(() => { handler.cleanup?.();provider.close(); });
   const call = input => {
     const bytes = Buffer.from(JSON.stringify({ model: 'test', input, stream: false })), req = Readable.from([bytes]);
-    req.headers = { 'content-type': 'application/json', 'content-length': String(bytes.length) };
+    req.headers = { host: '127.0.0.1:2026', 'content-type': 'application/json', 'content-length': String(bytes.length) };
     req.method = 'POST';req.url = '/v1/responses';req.socket = { remoteAddress: '127.0.0.1' };
     return invokeAdapterRequest({}, req, handler);
   };

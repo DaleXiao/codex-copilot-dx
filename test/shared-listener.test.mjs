@@ -44,3 +44,49 @@ test("one dispatcher separates catalogs, accounts once, retains local access gat
   assert.equal((await request("/v1/models")).status, 200);assert.equal((await request("/_ccdx/status")).status, 200);
   state = handler.snapshot();assert.equal(state.http_errors.by_category.inference >= 1, true);
 });
+
+test("/anthropic/* adapter error responses use Anthropic envelopes and attribute missing x-ccdx-client to claude", async () => {
+  const send = async (handler, url, { method = "POST", headers = {}, address = "127.0.0.1" } = {}) => {
+    const req = Readable.from([]);
+    Object.assign(req, { url, method, headers: { host: "127.0.0.1:2026", "anthropic-version": "2023-06-01", ...headers }, socket: { remoteAddress: address } });
+    return invokeAdapterRequest({}, req, handler);
+  };
+
+  const unconfigured = createAdapterHandler({ providerRuntime: { snapshot: () => ({}) } });
+  const forbidden = await send(unconfigured, "/anthropic/v1/messages", { headers: { origin: "https://evil.example" } });
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.headers["Cache-Control"], "no-store");
+  assert.deepEqual(JSON.parse(forbidden.text), {
+    type: "error",
+    error: { type: "permission_error", code: "ccdx_local_only", message: "Claude requires native local clients" },
+  });
+
+  const unavailable = await send(unconfigured, "/anthropic/v1/messages");
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers["Cache-Control"], "no-store");
+  assert.deepEqual(JSON.parse(unavailable.text), {
+    type: "error",
+    error: { type: "overloaded_error", code: "ccdx_client_source_disabled", message: "Claude is not configured" },
+  });
+
+  const errors = unconfigured.snapshot().http_errors.recent;
+  assert.ok(errors.length >= 2);
+  assert.ok(errors.every(entry => entry.application === "claude"));
+
+  const failing = createAdapterHandler({
+    providerRuntime: {
+      snapshot: () => ({}),
+      async handleClaude() {
+        throw Object.assign(new Error("Synthetic auth failure"), { statusCode: 401, code: "ccdx_client_credential_required" });
+      },
+    },
+  });
+  const unauth = await send(failing, "/anthropic/v1/messages");
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers["Cache-Control"], "no-store");
+  assert.deepEqual(JSON.parse(unauth.text), {
+    type: "error",
+    error: { type: "authentication_error", code: "ccdx_client_credential_required", message: "Synthetic auth failure" },
+  });
+  assert.equal(failing.snapshot().http_errors.recent.at(-1).application, "claude");
+});

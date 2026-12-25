@@ -197,3 +197,44 @@ test('manual Messages preserve declared budget adjustments, stop reason and safe
  fail=true;const failed=await send();assert.equal(failed.status,502);const error=await failed.json();assert.equal(error.error.diagnostic.code,'ECONNRESET');
  const issue=handler.snapshot().http_errors.actionable_recent.at(-1);assert.deepEqual(issue.transport,{code:'ECONNRESET',phase:'tls',reused_socket:true});assert.doesNotMatch(JSON.stringify(issue),/private-content/);
 });
+
+test('Claude App attribution survives req.headers restoration and early 401/503 rejections without synthetic provider noise',async t=>{
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'ccdx-claude-attribution-')),env={CCDX_M365:'0'};
+ const runtime=createProviderRuntime({home,env,githubClient:{},githubRegistry:{models:{data:[]}},secretStore:{set:async()=>{},get:async()=> 'synthetic-key',close(){}},inspectDesktop:async()=>false,
+  createApi:options=>createApiProvider({...options,networkFactory:async()=>({close(){},fetch:async()=>Response.json({data:[{id:'allowed-model',supported_endpoints:['/v1/messages']}]})})})});
+ const saved=await runtime.manageConnections({operation:'save_api',config:{name:'Example',base_url:'https://example.test/v1',endpoints:{messages:'https://example.test/v1/messages'},auth_header:'bearer',models:[{id:'allowed-model',protocols:['messages']}]},key:'synthetic-key',allowed:['claude_app']});
+ const sourceId=saved.providers.find(x=>!x.builtin).id;
+ await runtime.manageConnections({operation:'client',id:'claude_app',enabled:true,allowed:[sourceId],deployments:[{source:sourceId,model:'allowed-model'}]});
+ const handler=createAdapterHandler({providerRuntime:runtime}),server=http.createServer(handler);await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ t.after(async()=>{handler.dispose?.();server.closeAllConnections();await new Promise(r=>server.close(r));await runtime.close();fs.rmSync(home,{recursive:true,force:true});});
+ const key=readClientGatewayKeys({home,env}).claude_app,url=`http://127.0.0.1:${server.address().port}/anthropic/v1/messages`;
+
+ // 1. Unauthenticated /anthropic/v1/messages without x-ccdx-client -> Anthropic 401 envelope + application="claude"
+ const unauth=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','anthropic-version':'2023-06-01','x-api-key':'invalid'},body:JSON.stringify({model:'ccdx/claude-compatible-123456',messages:[],max_tokens:4})});
+ assert.equal(unauth.status,401);
+ const unauthBody=await unauth.json();
+ assert.equal(unauthBody.type,'error');assert.equal(unauthBody.error.type,'authentication_error');assert.equal(unauthBody.error.code,'ccdx_client_credential_required');
+ const unauthIssue=handler.snapshot().http_errors.recent.at(-1);
+ assert.equal(unauthIssue.application,'claude');assert.equal(unauthIssue.provider,undefined);
+
+ // 2. Verified Claude App without x-ccdx-client fails pre-resolve on unselected alias -> survives header restore, keeps alias, no connections/unknown provider
+ const unselected=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','anthropic-version':'2023-06-01','x-api-key':key},body:JSON.stringify({model:'ccdx/claude-compatible-123456',messages:[{role:'user',content:'hello'}],max_tokens:4})});
+ assert.equal(unselected.status,400);
+ const unselectedBody=await unselected.json();
+ assert.equal(unselectedBody.type,'error');assert.equal(unselectedBody.error.reason,'ccdx_model_not_selected');
+ const unselectedIssue=handler.snapshot().http_errors.capability_recent.at(-1);
+ assert.equal(unselectedIssue.application,'claude_app');assert.equal(unselectedIssue.verified_application,'claude_app');assert.equal(unselectedIssue.provider,undefined);
+ const perf=runtime.snapshot().claude.requests.performance;
+ const latestPerf=perf.recent_requests.at(-1);
+ assert.equal(latestPerf.application,'claude_app');assert.equal(latestPerf.model,'ccdx/claude-compatible-123456');assert.equal(latestPerf.provider,undefined);
+ assert.equal(perf.by_route.messages.by_provider.connections,undefined);assert.equal(perf.by_route.messages.by_provider.unknown,undefined);
+
+ // 3. Disabled Claude App throws 503 before handler runs -> Anthropic 503 envelope + verified claude_app attribution
+ await runtime.manageConnections({operation:'client',id:'claude_app',enabled:false,allowed:[sourceId]});
+ const paused=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','anthropic-version':'2023-06-01','x-api-key':key},body:JSON.stringify({model:'allowed-model',messages:[],max_tokens:4})});
+ assert.equal(paused.status,503);
+ const pausedBody=await paused.json();
+ assert.equal(pausedBody.type,'error');assert.equal(pausedBody.error.type,'overloaded_error');assert.equal(pausedBody.error.code,'ccdx_client_source_disabled');
+ const pausedIssue=handler.snapshot().http_errors.capability_recent.at(-1);
+ assert.equal(pausedIssue.application,'claude_app');assert.equal(pausedIssue.verified_application,'claude_app');assert.equal(pausedIssue.provider,undefined);
+});

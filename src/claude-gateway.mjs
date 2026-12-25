@@ -112,7 +112,8 @@ export function applyMessagesSystemPolicy(body, mode = "passthrough") {
   return { ...body, system: combined, messages };
 }
 
-function claudeClientLabel(headers) {
+function claudeClientLabel(headers, application) {
+  if (application === "claude_app" || application === "claude_code") return application;
   const value = headers["x-ccdx-client"];
   return value === "claude-app" ? "claude_app" : value === "claude-code" ? "claude_code" : "claude";
 }
@@ -558,6 +559,9 @@ export function createClaudeGatewayHandler({
 
   async function dispatch(req, res) {
     let selectedProvider = provider, finishProvider = () => {};
+    const parent = currentRequestContext();
+    const application = parent?.verifiedApplication || requestApplication(req.headers, "claude");
+    if (parent) parent.application = application;
     if (!isLoopbackAddress(req.socket?.remoteAddress) || req.headers.host === undefined || !isLoopbackHostHeader(req.headers.host)
       || Object.hasOwn(req.headers, "origin")) {
       send(res, 403, apiError("ccdx_local_only", "The Claude gateway accepts native local clients only"));
@@ -585,14 +589,14 @@ export function createClaudeGatewayHandler({
     if (!["/v1/messages", "/v1/messages/count_tokens"].includes(pathname)) { send(res, 404, apiError("ccdx_not_found", "Not found")); return; }
     if (req.method !== "POST") { send(res, 405, apiError("ccdx_method", "Use POST")); return; }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) { send(res, 415, apiError("ccdx_media_type", "Expected application/json")); return; }
-    const parent = currentRequestContext();
-    if (parent) parent.provider = provider.id;
+    const initialProvider = !resolveRequest && provider?.id && provider.id !== "connections" ? provider.id : undefined;
+    if (parent && initialProvider) parent.provider = initialProvider;
     const countTokens = pathname.endsWith("/count_tokens");
     const requestId = parent?.requestId || randomUUID();
     const compacting = !countTokens && isCompactionRequest("messages", null, req.headers);
     const purpose = requestPurpose(req.headers["x-ccdx-purpose"], compacting ? "compaction" : "conversation");
-    const tracker = countTokens ? parent?.streamPerformance : performance.begin("messages", { requestId, purpose, application: requestApplication(req.headers, "claude") });
-    if (!resolveRequest) tracker?.setProvider(provider.id);
+    const tracker = countTokens ? parent?.streamPerformance : performance.begin("messages", { requestId, purpose, application });
+    if (initialProvider) tracker?.setProvider(initialProvider);
     const abort = createRequestAbort(req, res);
     let release = () => {}, countDeadline = null;
     const turn = {
@@ -604,8 +608,9 @@ export function createClaudeGatewayHandler({
     if (!countTokens) { stats.total++; stats.active++; stats.last_request_at = new Date().toISOString(); }
     const context = parent || { requestId, purpose: req.headers["x-ccdx-purpose"] };
     if (!countTokens) context.purpose = purpose;
-    context.provider = selectedProvider.id;
-    context.application = requestApplication(req.headers, "claude");
+    if (initialProvider) context.provider = initialProvider;
+    else if (context.provider === "connections") delete context.provider;
+    context.application = application;
     context.streamPerformance = tracker;
     context.route = countTokens ? "messages_count_tokens" : "messages";
     if (context.verifiedApplication) tracker?.observeContext({ verified_application: context.verifiedApplication });
@@ -636,9 +641,11 @@ export function createClaudeGatewayHandler({
           selectedCapability = resolved.capability;
           selectedEffortDefault = resolved.effortDefault;
           body = { ...body, model: turn.configuredModel };
-          tracker?.setProvider(selectedProvider.id);
-          const activeContext = currentRequestContext();
-          if (activeContext) activeContext.provider = selectedProvider.id;
+          if (selectedProvider?.id && selectedProvider.id !== "connections") {
+            tracker?.setProvider(selectedProvider.id);
+            const activeContext = currentRequestContext();
+            if (activeContext) activeContext.provider = selectedProvider.id;
+          }
         }
         const inlineSystem = selectedCapability?.values?.mid_conversation_system;
         body = applyMessagesSystemPolicy(body, inlineSystem === true ? "native" : inlineSystem === false ? "legacy" : selectedProvider.messagesSystemMode ?? messagesSystemMode);
@@ -728,7 +735,7 @@ export function createClaudeGatewayHandler({
         if (!upstreamHeadersObserved && trackedAttemptStatus === null) tracker?.upstreamHeaders(providerStatus);
         release();
         release = () => {};
-        try { onRequest({ client: claudeClientLabel(req.headers) }, req); } catch {}
+        try { onRequest({ client: claudeClientLabel(req.headers, application) }, req); } catch {}
         const headers = safeUpstreamResponseHeaders(upstream.headers);
         for (const [name, value] of upstream.headers) if (/^anthropic-ratelimit-[a-z0-9-]+$/.test(name)) headers[name] = value;
         if (!upstream.ok || !turn.streamed) {
@@ -755,9 +762,12 @@ export function createClaudeGatewayHandler({
           stats.active--;
           stats[turn.outcome]++;
           const reportedModel = turn.configuredModel || turn.model || context.requestedModel;
+          const resolvedProvider = selectedProvider?.id && selectedProvider.id !== "connections" && (!resolveRequest || selectedProvider !== provider)
+            ? selectedProvider.id
+            : undefined;
           const usageRecord = buildMessagesUsageRecord({
             model: reportedModel, responseId: turn.responseId, usage: turn.usage,
-            mode: turn.streamed ? "stream" : "json", client: claudeClientLabel(req.headers), provider: selectedProvider.id,
+            mode: turn.streamed ? "stream" : "json", client: claudeClientLabel(req.headers, application), provider: resolvedProvider,
           });
           markRequestObservation({
             input_tokens: usageRecord?.usage?.input_tokens,
@@ -776,6 +786,7 @@ export function createClaudeGatewayHandler({
             aborted: turn.deliveryCancelled || turn.outcome === "cancelled",
             statusCode: turn.failureStatus || res.statusCode,
             rejectionReason: turn.rejectionReason,
+            preResolve: !resolvedProvider,
           });
           if (!context.claudeHealthProbe || usageRecord && context.claudeHealthProbe.claimUsage()) {
             try { void Promise.resolve(record(usageRecord)).catch(() => {}); } catch {}

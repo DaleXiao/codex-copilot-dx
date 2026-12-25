@@ -12,7 +12,8 @@ import {antigravityCopilotModels,mergeAntigravityModels} from "../src/antigravit
 import {summarizeUsage} from "../src/usage-store.mjs";
 import {runWithRequestContext} from "../src/request-context.mjs";
 import {createStreamPerformanceMetrics,markUpstreamStarted} from "../src/stream-performance.mjs";
-import {createGoogleResponseObserver} from "../src/antigravity-usage.mjs";
+import {createGoogleResponseObserver,googleStreamErrorEvent} from "../src/antigravity-usage.mjs";
+import {RUNTIME_DEFAULTS} from "../src/runtime-config.mjs";
 import {createContextCompactionService} from "../src/context-compaction.mjs";
 import {createRequestAdmission} from "../src/request-admission.mjs";
 import {createSourceAdmission} from "../src/source-admission.mjs";
@@ -4866,4 +4867,490 @@ test("grouped Antigravity requests normalize EXTRA_HIGH to xhigh and treat THINK
   const emptyLevel = body(parent);
   emptyLevel.request.generationConfig.thinkingConfig.thinkingLevel = "";
   assert.equal((await invoke(f.handler, emptyLevel).done).status, 400);
+});
+
+test("googleStreamErrorEvent extracts bounded safe diagnostics and observer detects wrapped rawTail errors", () => {
+  assert.equal(googleStreamErrorEvent(null), null);
+  assert.equal(googleStreamErrorEvent([]), null);
+  assert.equal(googleStreamErrorEvent({ candidates: [{ finishReason: "STOP" }] }), null);
+  assert.equal(googleStreamErrorEvent({ error: null }), null);
+  assert.equal(googleStreamErrorEvent({ error: [] }), null);
+  assert.equal(googleStreamErrorEvent({ error: "   " }), null);
+
+  assert.deepEqual(
+    googleStreamErrorEvent({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded for model" } }),
+    { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded for model" },
+  );
+  assert.deepEqual(
+    googleStreamErrorEvent({ response: { error: { code: 503, status: "UNAVAILABLE", message: "Backend busy" } } }),
+    { code: 503, status: "UNAVAILABLE", message: "Backend busy" },
+  );
+  assert.deepEqual(
+    googleStreamErrorEvent({ error: { code: 8, status: "RESOURCE_EXHAUSTED", message: "Rate limit" } }),
+    { code: 8, status: "RESOURCE_EXHAUSTED", message: "Rate limit" },
+  );
+
+  for (const invalidCode of [0, 200, -1, 9999, 429.5, "429"]) {
+    assert.equal(googleStreamErrorEvent({ error: { code: invalidCode, status: "UNAVAILABLE" } }).code, undefined, String(invalidCode));
+  }
+  for (const invalidStatus of ["Bearer sk-secret", "ghp_1234567890", "A".repeat(100), "has spaces", "非ASCII"]) {
+    assert.equal(googleStreamErrorEvent({ error: { code: 429, status: invalidStatus } }).status, undefined, invalidStatus);
+  }
+
+  const redacted = googleStreamErrorEvent({
+    error: {
+      code: 429,
+      status: "RESOURCE_EXHAUSTED",
+      message: "\x1b[31mDenied\x1b[0m Bearer sk-live-secret-token12345 api_key=abc123 用户隐私 prompt: private user input",
+    },
+  });
+  assert.equal(redacted.code, 429);
+  assert.equal(redacted.status, "RESOURCE_EXHAUSTED");
+  assert.doesNotMatch(redacted.message, /sk-live-secret|abc123|用户隐私|private user input|\x1b/);
+  assert.match(redacted.message, /^[\x20-\x7e]+$/);
+
+  const longMessage = googleStreamErrorEvent({ error: { code: 503, message: "quota retry ".repeat(40) } }).message;
+  assert.ok(longMessage.length <= 200);
+  assert.equal(googleStreamErrorEvent({ error: { code: 503, message: "x ".repeat(10_000) } }).message, undefined);
+
+  const wrappedTail = [];
+  const wrappedObserver = createGoogleResponseObserver({ streaming: true, onEvent: event => wrappedTail.push(event) });
+  for (const chunk of ['{\r\n  "response": {\r\n    "er', 'ror": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}\r\n  }\r\n}']) {
+    wrappedObserver.push(Buffer.from(chunk));
+  }
+  assert.deepEqual(wrappedObserver.finish(), { unavailable: false, overflow: false });
+  assert.equal(wrappedTail.length, 1);
+  assert.deepEqual(googleStreamErrorEvent(wrappedTail[0]), {
+    code: 429,
+    status: "RESOURCE_EXHAUSTED",
+    message: "Quota exceeded",
+  });
+
+  const nonErrorTail = [];
+  const nonErrorObserver = createGoogleResponseObserver({ streaming: true, onEvent: event => nonErrorTail.push(event) });
+  nonErrorObserver.push(Buffer.from('{"candidates":[{"finishReason":"STOP"}]}'));
+  assert.deepEqual(nonErrorObserver.finish(), { unavailable: false, overflow: false });
+  assert.equal(nonErrorTail.length, 0);
+
+  const overflowObserver = createGoogleResponseObserver({ streaming: true, maxBytes: 40, onEvent: () => {} });
+  overflowObserver.push(Buffer.from('data: {"text":"' + "a".repeat(80) + '"}\n\n'));
+  assert.equal(overflowObserver.unavailable, true);
+  assert.deepEqual(overflowObserver.finish(), { unavailable: true, overflow: true });
+});
+
+test("native Google passthrough HTTP 200 SSE errors preserve wire bytes and record safe diagnostics on first-frame and mid-stream failures", async () => {
+  const spyTracker = (metrics, id) => {
+    const tracker = metrics.begin("antigravity", { requestId: id, application: "gemini_app" });
+    const observations = [], terminals = [];
+    const observeContext = tracker.observeContext.bind(tracker);
+    tracker.observeContext = values => { observations.push(values); return observeContext(values); };
+    const terminal = tracker.terminal.bind(tracker);
+    tracker.terminal = (outcome, details) => { terminals.push({ outcome, details }); return terminal(outcome, details); };
+    return { tracker, observations, terminals };
+  };
+
+  const firstFrameCases = [
+    {
+      name: "top_level_sse_429",
+      wire: 'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for Bearer sk-secret-token12345"}}\n\n',
+      expectedUpstreamCode: "quota_exhausted",
+    },
+    {
+      name: "wrapped_sse_429",
+      wire: 'data: {"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Too many requests"}}}\n\n',
+      expectedUpstreamCode: "rate_limit_exceeded",
+    },
+    {
+      name: "wrapped_raw_tail_429",
+      wire: '{\r\n  "response": {\r\n    "error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}\r\n  }\r\n}',
+      expectedUpstreamCode: "quota_exhausted",
+    },
+  ];
+
+  for (const scenario of firstFrameCases) {
+    let confirmed = 0;
+    const observed = [];
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, observations, terminals } = spyTracker(metrics, `passthrough-${scenario.name}`);
+    const f = fixture({
+      prepareConversationBinding: () => () => { confirmed++; },
+      fetchGoogle: async () => new Response(scenario.wire, {
+        status: 200,
+        headers: { "content-type": "text/event-stream", "retry-after": "7", "x-request-id": `req-${scenario.name}` },
+      }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: `passthrough-${scenario.name}`, streamPerformance: tracker, onHttpError: value => observed.push(value) },
+      () => invoke(f.handler, body("gemini-native")).done,
+    );
+    assert.equal(observations.at(-1)?.usage_state, "missing", `${scenario.name} must transition usage_state before tracker.finish()`);
+    tracker.finish({ statusCode: result.status });
+
+    assert.equal(result.status, 200, scenario.name);
+    assert.equal(result.text, scenario.wire, scenario.name);
+    assert.equal(result.res.writableEnded, true, scenario.name);
+    assert.equal(result.res.destroyed, false, scenario.name);
+    assert.equal(confirmed, 0, scenario.name);
+    assert.equal(f.handler.snapshot().failed, 1, scenario.name);
+    assert.deepEqual(terminals, [{
+      outcome: "failed",
+      details: { origin: "upstream_event", upstreamCode: 429, upstreamStatus: "RESOURCE_EXHAUSTED" },
+    }], scenario.name);
+    assert.equal(observed.length, 1, scenario.name);
+    assert.equal(observed[0].origin, "upstream_event", scenario.name);
+    assert.equal(observed[0].model_error, true, scenario.name);
+    assert.equal(observed[0].error_body, "structured", scenario.name);
+    assert.equal(observed[0].upstream_http_status, 429, scenario.name);
+    assert.equal(observed[0].error_type, "RESOURCE_EXHAUSTED", scenario.name);
+    assert.equal(observed[0].upstream_code, scenario.expectedUpstreamCode, scenario.name);
+    assert.equal(observed[0].headers.get("retry-after"), "7", scenario.name);
+    assert.equal(observed[0].diagnostic_message, undefined, scenario.name);
+
+    const row = metrics.snapshot().recent_requests[0];
+    assert.equal(row.outcome, "failed", scenario.name);
+    assert.equal(row.origin, "upstream_event", scenario.name);
+    assert.equal(row.context.usage_state, "missing", scenario.name);
+  }
+
+  // Opt-in diagnostic_message retains only redacted ASCII text, never secrets.
+  const optInObserved = [];
+  const optInFixture = fixture({
+    fetchGoogle: async () => new Response(
+      'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for Bearer sk-secret-token12345"}}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  await runWithRequestContext(
+    { includeHttpErrorDetails: true, onHttpError: value => optInObserved.push(value) },
+    () => invoke(optInFixture.handler, body("gemini-native")).done,
+  );
+  assert.match(optInObserved[0].diagnostic_message, /Quota exceeded/);
+  assert.doesNotMatch(optInObserved[0].diagnostic_message, /sk-secret-token12345/);
+
+  // Mid-stream SSE 429 after partial output forwards raw bytes, destroys the stream, and keeps safe SSE diagnostics.
+  const partialFrame = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"partial output"}]}}]}}\n\n';
+  const errorFrame = 'data: {"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Too many requests for Bearer sk-mid-secret"}}}\n\n';
+  const midMetrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const midSpy = spyTracker(midMetrics, "passthrough-mid-429");
+  let midEvidence = {};
+  const midFixture = fixture({
+    fetchGoogle: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(partialFrame));
+        controller.enqueue(Buffer.from(errorFrame));
+        controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "11" } }),
+  });
+  const midResult = await runWithRequestContext(
+    {
+      requestId: "passthrough-mid-429",
+      streamPerformance: midSpy.tracker,
+      onHttpError: value => { midEvidence = { ...midEvidence, ...value }; },
+    },
+    () => invoke(midFixture.handler, body("gemini-native")).done,
+  );
+  assert.equal(midSpy.observations.at(-1)?.usage_state, "missing");
+  midSpy.tracker.finish({ statusCode: midResult.status });
+  assert.equal(midResult.status, 200);
+  assert.equal(midResult.text, partialFrame + errorFrame);
+  assert.equal(midResult.res.destroyed, true);
+  assert.equal(midResult.res.writableEnded, false);
+  assert.equal(midFixture.handler.snapshot().failed, 1);
+  assert.deepEqual(midSpy.terminals[0], {
+    outcome: "failed",
+    details: { origin: "upstream_event", upstreamCode: 429, upstreamStatus: "RESOURCE_EXHAUSTED" },
+  });
+  assert.equal(midEvidence.origin, "upstream_event");
+  assert.equal(midEvidence.model_error, true);
+  assert.equal(midEvidence.upstream_http_status, 429);
+  assert.equal(midEvidence.error_type, "RESOURCE_EXHAUSTED");
+  assert.equal(midEvidence.upstream_code, "rate_limit_exceeded");
+  assert.equal(midEvidence.headers.get("retry-after"), "11");
+  assert.equal(midEvidence.diagnostic_message, undefined);
+  assert.equal(midMetrics.snapshot().recent_requests[0].context.usage_state, "missing");
+});
+
+test("custom native Gemini HTTP 200 SSE and JSON errors preserve safe diagnostics and 502 error semantics", async t => {
+  const spyTracker = (metrics, id) => {
+    const tracker = metrics.begin("antigravity", { requestId: id, application: "gemini_app" });
+    const observations = [], terminals = [];
+    const observeContext = tracker.observeContext.bind(tracker);
+    tracker.observeContext = values => { observations.push(values); return observeContext(values); };
+    const terminal = tracker.terminal.bind(tracker);
+    tracker.terminal = (outcome, details) => { terminals.push({ outcome, details }); return terminal(outcome, details); };
+    return { tracker, observations, terminals };
+  };
+
+  // 1) Direct streaming first-frame SSE 429 preserves HTTP 502 error semantics without leaking secrets.
+  let directEvidence = {};
+  const directMetrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const directSpy = spyTracker(directMetrics, "custom-direct-429");
+  const directFixture = fixture({
+    resolveNativeModel: () => ({
+      source: "api_fixture",
+      model: "gemini-custom",
+      maxTokens: 1_000_000,
+      transport: {
+        profileId: () => "native-owner",
+        client: {
+          async gemini(_body, options) {
+            options.onUpstreamStart();
+            return new Response(
+              'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for Bearer sk-custom-secret"}}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream", "retry-after": "15", "x-request-id": "custom-req-1" } },
+            );
+          },
+        },
+      },
+    }),
+  });
+  const directResult = await runWithRequestContext(
+    {
+      requestId: "custom-direct-429",
+      streamPerformance: directSpy.tracker,
+      onHttpError: value => { directEvidence = { ...directEvidence, ...value }; },
+    },
+    () => invoke(directFixture.handler, body("ccdx-gemini-api_fixture-native")).done,
+  );
+  assert.equal(directSpy.observations.at(-1)?.usage_state, "missing");
+  directSpy.tracker.finish({ statusCode: directResult.status });
+  assert.equal(directResult.status, 200);
+  assert.match(directResult.text, /"code":502/);
+  assert.match(directResult.text, /Gemini stream ended with an upstream error \(429 RESOURCE_EXHAUSTED\)/);
+  assert.doesNotMatch(directResult.text, /sk-custom-secret/);
+  assert.equal(directFixture.handler.snapshot().failed, 1);
+  assert.deepEqual(directSpy.terminals[0], {
+    outcome: "failed",
+    details: { origin: "upstream_event", upstreamCode: 429, upstreamStatus: "RESOURCE_EXHAUSTED" },
+  });
+  assert.equal(directEvidence.origin, "upstream_event");
+  assert.equal(directEvidence.model_error, true);
+  assert.equal(directEvidence.upstream_http_status, 429);
+  assert.equal(directEvidence.error_type, "RESOURCE_EXHAUSTED");
+  assert.equal(directEvidence.upstream_code, "quota_exhausted");
+  assert.equal(directEvidence.headers.get("retry-after"), "15");
+  assert.equal(directEvidence.diagnostic_message, undefined);
+
+  // 2) Gateway streaming wrapped { response: { error } } destroys stream and records safe diagnostics.
+  let gwEvidence = {};
+  const gwMetrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const gwSpy = spyTracker(gwMetrics, "custom-gw-wrapped-429");
+  const { handler: gwHandler, gateway } = nativeGatewayFixture(t, async (_body, options) => {
+    options.onUpstreamStart();
+    return new Response(
+      geminiFrame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "partial" }] } }] })
+      + 'data: {"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Too many requests"}}}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream", "x-request-id": "custom-gw-req" } },
+    );
+  });
+  const gwResult = await runWithRequestContext(
+    {
+      requestId: "custom-gw-wrapped-429",
+      streamPerformance: gwSpy.tracker,
+      onHttpError: value => { gwEvidence = { ...gwEvidence, ...value }; },
+    },
+    () => invoke(gwHandler, nativeInput("custom-gw-wrapped-429"), { gateway }).done,
+  );
+  assert.equal(gwSpy.observations.at(-1)?.usage_state, "missing");
+  gwSpy.tracker.finish({ statusCode: gwResult.status });
+  assert.equal(gwResult.status, 200);
+  assert.equal(gwResult.res.destroyed, true);
+  assert.equal(gwResult.res.writableEnded, false);
+  assert.equal(gwHandler.snapshot().failed, 1);
+  assert.deepEqual(gwSpy.terminals[0], {
+    outcome: "failed",
+    details: { origin: "upstream_event", upstreamCode: 429, upstreamStatus: "RESOURCE_EXHAUSTED" },
+  });
+  assert.equal(gwEvidence.origin, "upstream_event");
+  assert.equal(gwEvidence.model_error, true);
+  assert.equal(gwEvidence.upstream_http_status, 429);
+  assert.equal(gwEvidence.error_type, "RESOURCE_EXHAUSTED");
+  assert.equal(gwEvidence.upstream_code, "rate_limit_exceeded");
+
+  // 3) Non-streaming generateContent HTTP 200 wrapped error keeps HTTP 502 and records safe diagnostics.
+  let jsonEvidence = {};
+  const jsonMetrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+  const jsonSpy = spyTracker(jsonMetrics, "custom-json-429");
+  const jsonFixture = fixture({
+    resolveNativeModel: () => ({
+      source: "api_fixture",
+      model: "gemini-custom",
+      maxTokens: 1_000_000,
+      transport: {
+        profileId: () => "native-owner",
+        client: {
+          async gemini(_body, options) {
+            options.onUpstreamStart();
+            return Response.json(
+              { response: { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded sk-json-secret" } } },
+              { status: 200, headers: { "retry-after": "3" } },
+            );
+          },
+        },
+      },
+    }),
+  });
+  const jsonResult = await runWithRequestContext(
+    {
+      requestId: "custom-json-429",
+      streamPerformance: jsonSpy.tracker,
+      onHttpError: value => { jsonEvidence = { ...jsonEvidence, ...value }; },
+    },
+    () => invoke(jsonFixture.handler, body("ccdx-gemini-api_fixture-native"), { url: "/antigravity/v1internal:generateContent" }).done,
+  );
+  assert.equal(jsonSpy.observations.at(-1)?.usage_state, "missing");
+  jsonSpy.tracker.finish({ statusCode: jsonResult.status });
+  assert.equal(jsonResult.status, 502);
+  assert.match(jsonResult.text, /Invalid Gemini response \(429 RESOURCE_EXHAUSTED\)/);
+  assert.doesNotMatch(jsonResult.text, /sk-json-secret/);
+  assert.equal(jsonEvidence.origin, "upstream_event");
+  assert.equal(jsonEvidence.model_error, true);
+  assert.equal(jsonEvidence.upstream_http_status, 429);
+  assert.equal(jsonEvidence.error_type, "RESOURCE_EXHAUSTED");
+  assert.equal(jsonEvidence.upstream_code, "quota_exhausted");
+});
+
+test("Google passthrough and custom native Gemini transition usage_state to missing on clean EOF and unavailable on parse error or overflow", async t => {
+  const spyObservations = (metrics, id) => {
+    const tracker = metrics.begin("antigravity", { requestId: id, application: "gemini_app" });
+    const states = [];
+    const observeContext = tracker.observeContext.bind(tracker);
+    tracker.observeContext = values => {
+      if (values?.usage_state) states.push(values.usage_state);
+      return observeContext(values);
+    };
+    return { tracker, states };
+  };
+
+  // 1) Google passthrough SSE & JSON without usageMetadata -> pending -> missing (before tracker.finish()).
+  for (const [mode, url, response] of [
+    ["passthrough-sse", "/antigravity/v1internal:streamGenerateContent?alt=sse",
+      () => new Response('data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n', { headers: { "content-type": "text/event-stream" } })],
+    ["passthrough-json", "/antigravity/v1internal:generateContent",
+      () => Response.json({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } })],
+  ]) {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, states } = spyObservations(metrics, mode);
+    const f = fixture({ fetchGoogle: async () => response() });
+    const result = await runWithRequestContext(
+      { requestId: mode, streamPerformance: tracker },
+      () => invoke(f.handler, body("gemini-native"), { url }).done,
+    );
+    assert.deepEqual(states, ["pending", "missing"], mode);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, mode);
+    assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "missing", mode);
+  }
+
+  // 2) Google passthrough SSE parse-overflow (> maxSseBufferBytes) without usageMetadata -> unavailable.
+  {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, states } = spyObservations(metrics, "passthrough-overflow");
+    const oversize = Buffer.concat([
+      Buffer.from('data: {"response":{"text":"'),
+      Buffer.alloc(RUNTIME_DEFAULTS.maxSseBufferBytes + 16, 0x61),
+      Buffer.from('"}}\n\ndata: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n'),
+    ]);
+    const f = fixture({ fetchGoogle: async () => new Response(oversize, { headers: { "content-type": "text/event-stream" } }) });
+    const result = await runWithRequestContext(
+      { requestId: "passthrough-overflow", streamPerformance: tracker },
+      () => invoke(f.handler, body("gemini-native")).done,
+    );
+    assert.deepEqual(states, ["pending", "unavailable"]);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200);
+    assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "unavailable");
+  }
+
+  // 3) Custom native Gemini SSE & JSON without usageMetadata -> pending -> missing (before tracker.finish()).
+  for (const [mode, url, response] of [
+    ["custom-sse", "/antigravity/v1internal:streamGenerateContent?alt=sse",
+      () => nativeEventStream(geminiFrame(geminiEvent({ text: "custom ok" })))],
+    ["custom-json", "/antigravity/v1internal:generateContent",
+      () => Response.json(geminiEvent({ text: "custom json ok" }))],
+  ]) {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, states } = spyObservations(metrics, mode);
+    const f = fixture({
+      resolveNativeModel: () => ({
+        source: "api_fixture",
+        model: "gemini-custom",
+        maxTokens: 1_000_000,
+        transport: {
+          profileId: () => "native-owner",
+          client: {
+            async gemini(_body, options) {
+              options.onUpstreamStart();
+              return response();
+            },
+          },
+        },
+      }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: mode, streamPerformance: tracker },
+      () => invoke(f.handler, body("ccdx-gemini-api_fixture-native"), { url }).done,
+    );
+    assert.deepEqual(states, ["pending", "missing"], mode);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, mode);
+    assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "missing", mode);
+  }
+
+  // 4) Custom native Gemini malformed trailer (after delivered STOP) AND parse-overflow both keep usage_state unavailable.
+  for (const [mode, wire] of [
+    ["custom-malformed-trailer", geminiFrame(geminiEvent({ text: "finished reply" })) + "data: malformed trailer\n\n"],
+    ["custom-overflow-trailer", Buffer.concat([
+      Buffer.from(geminiFrame(geminiEvent({ text: "finished reply" }))),
+      Buffer.from('data: {"padding":"'),
+      Buffer.alloc(RUNTIME_DEFAULTS.maxSseBufferBytes + 16, 0x61),
+      Buffer.from('"}\n\n'),
+    ])],
+  ]) {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, states } = spyObservations(metrics, mode);
+    const { handler: gwHandler, gateway } = nativeGatewayFixture(t, async (_body, options) => {
+      options.onUpstreamStart();
+      return nativeEventStream(wire);
+    });
+    const result = await runWithRequestContext(
+      { requestId: mode, streamPerformance: tracker },
+      () => invoke(gwHandler, nativeInput(mode), { gateway }).done,
+    );
+    assert.deepEqual(states, ["pending", "unavailable"], mode);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(result.status, 200, mode);
+    assert.equal(result.res.writableEnded, true, mode);
+    assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "unavailable", mode);
+  }
+
+  // 5) Custom native Gemini malformed SSE frame before STOP transitions usage_state to unavailable.
+  {
+    const metrics = createStreamPerformanceMetrics({ routeNames: ["antigravity"] });
+    const { tracker, states } = spyObservations(metrics, "custom-malformed-pre-stop");
+    const f = fixture({
+      resolveNativeModel: () => ({
+        source: "api_fixture",
+        model: "gemini-custom",
+        maxTokens: 1_000_000,
+        transport: {
+          profileId: () => "native-owner",
+          client: {
+            async gemini(_body, options) {
+              options.onUpstreamStart();
+              return nativeEventStream("data: {broken json\n\n");
+            },
+          },
+        },
+      }),
+    });
+    const result = await runWithRequestContext(
+      { requestId: "custom-malformed-pre-stop", streamPerformance: tracker },
+      () => invoke(f.handler, body("ccdx-gemini-api_fixture-native")).done,
+    );
+    assert.deepEqual(states, ["pending", "unavailable"]);
+    tracker.finish({ statusCode: result.status });
+    assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "unavailable");
+  }
 });

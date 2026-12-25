@@ -98,7 +98,9 @@ function pruneAndSerializeToolRecords(records, { protectKey, activeKeys, pending
 function canonicalBlock(block) {
   if (!block || typeof block !== "object") return block;
   const { cache_control, ...value } = block;
-  if (block.type === "tool_result" && Array.isArray(block.content)) value.content = block.content.map(canonicalBlock);
+  if ((block.type === "tool_result" || block.type === "search_result") && Array.isArray(block.content)) {
+    value.content = block.content.map(canonicalBlock);
+  }
   return value;
 }
 function canonicalItems(messages) {
@@ -139,7 +141,7 @@ function knownPrefix(entry, messages, items) {
 function checkBlocks(blocks) {
   for (const part of blocks) {
     if (thinking(part)) continue;
-    if (!part || !["text", "image", "document", "tool_use", "tool_result", "tool_reference", "server_tool_use", "web_search_tool_result"].includes(part.type)) {
+    if (!part || !["text", "image", "document", "search_result", "tool_use", "tool_result", "tool_reference", "server_tool_use", "web_search_tool_result"].includes(part.type)) {
       fail("ccdx_history_transfer_content_unsupported", "This content cannot be transferred safely. The original conversation was kept.");
     }
     const stack = [part];
@@ -155,6 +157,15 @@ function checkBlocks(blocks) {
       for (const [key, child] of Object.entries(value)) if (key !== "input") stack.push(child);
     }
     if (part.type === "tool_result" && Array.isArray(part.content)) checkBlocks(part.content);
+    if (part.type === "search_result") {
+      const validSearch = Array.isArray(part.content)
+        && (part.title === undefined || part.title === null || typeof part.title === "string")
+        && (part.source === undefined || part.source === null || typeof part.source === "string")
+        && part.content.every(item => item?.type === "text" && typeof item.text === "string");
+      if (!validSearch) {
+        fail("ccdx_history_transfer_content_unsupported", "This content cannot be transferred safely. The original conversation was kept.");
+      }
+    }
   }
 }
 function checkHistory(body, counting) {

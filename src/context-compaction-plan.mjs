@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 const MAX_CHUNKS = 4;
 const MAX_CHUNK_BYTES = 1024 * 1024;
 const fail = (code, message) => Object.assign(new Error(message), { code, statusCode: 422 });
-const textParts = parts => Array.isArray(parts) && parts.every(part => ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string");
+const textParts = parts => Array.isArray(parts) && parts.every(part => ["text", "input_text", "output_text"].includes(part?.type) && typeof part.text === "string" && part.encrypted_content == null && part.signature == null);
 
 function describe(item, protocol, index, pendingNames) {
   const calls = [], results = [];let human = false, opaque = false, record = item;
@@ -18,7 +18,10 @@ function describe(item, protocol, index, pendingNames) {
     } else if (item.type === "reasoning") {
       opaque = Boolean(item.encrypted_content) || !Array.isArray(item.summary);
     } else if (item.type === "compaction" || item.type === "compaction_trigger") opaque = true;
-    else if (item.type !== "message" && item.type !== undefined) opaque = true;
+    else if (item.type === "agent_message") {
+      if (item.encrypted_content != null || item.signature != null || item.data != null || item.file_id != null || item.image_url != null) opaque = true;
+      else if (typeof item.content !== "string") opaque = !textParts(item.content);
+    } else if (item.type !== "message" && item.type !== undefined) opaque = true;
     else if (typeof item.content !== "string") opaque = !textParts(item.content);
   } else if (protocol === "messages") {
     human = ["system", "developer"].includes(item.role) || item.role === "user" && (typeof item.content === "string" || !Array.isArray(item.content)

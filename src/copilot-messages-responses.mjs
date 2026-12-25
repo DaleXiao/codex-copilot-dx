@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { redactDiagnosticText } from "./diagnostic-text.mjs";
 import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
@@ -20,6 +21,16 @@ import {
 
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_BYTES = 1024 * 1024;
+const MAX_DOCUMENT_PDF_BYTES = 32 * 1024 * 1024;
+const MAX_DOCUMENT_TEXT_BYTES = 16 * 1024 * 1024;
+const MAX_DOCUMENT_NESTING_DEPTH = 4;
+const MAX_PDF_FILENAME_STEM_LENGTH = 120;
+const SAFE_BLOCK_TYPE_TOKEN = /^[a-zA-Z0-9_.-]{1,48}$/;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASE64_PAD2_LAST = new Set([..."AQgw"]);
+const BASE64_PAD1_LAST = new Set([..."AEIMQUYcgkosw048"]);
+const UTF8_CHARSETS = new Set(["utf-8", "utf8", "us-ascii", "ascii"]);
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const MAX_STOP_SEQUENCES = 256;
 const MAX_STOP_SEQUENCE_LENGTH = 4096;
 const REASONING_STATE_FORMAT = "ccdx-copilot-reasoning-v1";
@@ -54,17 +65,277 @@ function blocks(value, param = "messages") {
   throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Message content must be text or an array of content blocks.", param);
 }
 
-function inputPart(part) {
-  if (part?.type === "text" && typeof part.text === "string") return textPart(part.text);
+export function safeBlockTypeToken(value) {
+  if (typeof value !== "string" || !SAFE_BLOCK_TYPE_TOKEN.test(value)) return "unknown";
+  return redactDiagnosticText(value) === value ? value : "unknown";
+}
+
+export function unsupportedContentBlock(part, routeLabel, supportedSummary) {
+  const blockType = safeBlockTypeToken(part?.type);
+  return Object.assign(
+    unsupportedRequest(
+      "ccdx_copilot_messages_content_unsupported",
+      `Unsupported content block type (${blockType}) for this Copilot ${routeLabel} model; only ${supportedSummary} are supported.`,
+      "messages",
+    ),
+    { blockType },
+  );
+}
+
+function parseMediaType(value) {
+  if (typeof value !== "string") return null;
+  const segments = value.split(";");
+  const essence = segments[0].trim().toLowerCase();
+  if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(essence)) return null;
+  let charset = null;
+  for (let i = 1; i < segments.length; i++) {
+    const param = segments[i].trim();
+    if (!param) continue;
+    const eq = param.indexOf("=");
+    if (eq <= 0) return null;
+    const key = param.slice(0, eq).trim().toLowerCase();
+    const rawVal = param.slice(eq + 1).trim().replace(/^"(.*)"$/, "$1").toLowerCase();
+    if (key === "charset") charset = rawVal;
+  }
+  return { essence, charset };
+}
+
+function validateBase64Data(data, maxDecodedBytes, { allowEmpty = false } = {}) {
+  if (typeof data !== "string") return { error: "invalid" };
+  if (data.length === 0) return allowEmpty ? { data: "", decodedBytes: 0 } : { error: "invalid" };
+  const maxChars = 4 * Math.ceil(maxDecodedBytes / 3);
+  if (data.length > maxChars) return { error: "too_large" };
+  if (data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) return { error: "invalid" };
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  if (padding === 2 && !BASE64_PAD2_LAST.has(data[data.length - 3])) return { error: "invalid" };
+  if (padding === 1 && !BASE64_PAD1_LAST.has(data[data.length - 2])) return { error: "invalid" };
+  const decodedBytes = (data.length / 4) * 3 - padding;
+  if (decodedBytes <= 0) return { error: "invalid" };
+  if (decodedBytes > maxDecodedBytes) return { error: "too_large" };
+  return { data, decodedBytes };
+}
+
+export function safePdfFilename(rawTitle) {
+  if (typeof rawTitle !== "string") return "document.pdf";
+  const stripped = rawTitle.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
+  if (!stripped || /^\.+pdf$/i.test(stripped)) return "document.pdf";
+  const hasPdfExt = /\.pdf$/i.test(stripped);
+  const rawStem = hasPdfExt ? stripped.slice(0, -4) : stripped;
+  const cleanedStem = rawStem
+    .replace(/[/\\]+/g, "_")
+    .replace(/[^A-Za-z0-9._ -]/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[._ -]+|[._ -]+$/g, "")
+    .slice(0, MAX_PDF_FILENAME_STEM_LENGTH)
+    .replace(/[._ -]+$/g, "");
+  return cleanedStem ? `${cleanedStem}.pdf` : "document.pdf";
+}
+
+function formatDocumentHeader(title, context) {
+  const cleanTitle = typeof title === "string" ? title.trim() : "";
+  const cleanContext = typeof context === "string" ? context.trim() : "";
+  const lines = [];
+  if (cleanTitle) lines.push(`Document: ${cleanTitle}`);
+  if (cleanContext) lines.push(cleanTitle ? `Context: ${cleanContext}` : `Document context: ${cleanContext}`);
+  return lines.join("\n");
+}
+
+function formatDocumentText(data, title, context) {
+  const header = formatDocumentHeader(title, context);
+  if (!header) return data;
+  return data ? `${header}\n\n${data}` : header;
+}
+
+export function formatSearchResultBlock(part) {
+  if (!object(part) || !Array.isArray(part.content)
+    || (part.title !== undefined && part.title !== null && typeof part.title !== "string")
+    || (part.source !== undefined && part.source !== null && typeof part.source !== "string")) {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "search_result blocks must include a content array of text blocks and string title/source fields.", "messages");
+  }
+  const texts = [];
+  for (const item of part.content) {
+    if (item?.type !== "text" || typeof item.text !== "string") {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "search_result content items must be text blocks.", "messages");
+    }
+    if (item.text) texts.push(item.text);
+  }
+  const title = typeof part.title === "string" ? part.title.trim() : "";
+  const source = typeof part.source === "string" ? part.source.trim() : "";
+  const headerLines = [title ? `Search result: ${title}` : "Search result"];
+  if (source) headerLines.push(`Source: ${source}`);
+  const body = texts.join("\n\n");
+  return body ? `${headerLines.join("\n")}\n\n${body}` : headerLines.join("\n");
+}
+
+export function convertDocumentParts(part, { allowPdf, routeLabel, makeTextPart, convertNestedPart, depth = 0 }) {
+  if (depth > MAX_DOCUMENT_NESTING_DEPTH) {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Nested document content blocks exceed the maximum supported depth.", "messages");
+  }
+  if (part.title !== undefined && part.title !== null && typeof part.title !== "string") {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "document title must be a string when provided.", "messages");
+  }
+  if (part.context !== undefined && part.context !== null && typeof part.context !== "string") {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "document context must be a string when provided.", "messages");
+  }
+  const source = part?.source;
+  if (!object(source) || typeof source.type !== "string" || !source.type.trim()) {
+    throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "document blocks must include a source object with a valid type.", "messages");
+  }
+  if (source.type === "text") {
+    if (typeof source.data !== "string") {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text document blocks must include a string source.data.", "messages");
+    }
+    if (source.media_type !== undefined && source.media_type !== null) {
+      const media = parseMediaType(source.media_type);
+      if (!media) {
+        throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text document blocks must include a valid source.media_type.", "messages");
+      }
+      if (!media.essence.startsWith("text/")) {
+        throw Object.assign(
+          unsupportedRequest("ccdx_copilot_messages_content_unsupported", `Unsupported text document media_type on this Copilot ${routeLabel} route; only text/* media types are supported.`, "messages"),
+          { blockType: "document" },
+        );
+      }
+    }
+    return [makeTextPart(formatDocumentText(source.data, part.title, part.context))];
+  }
+  if (source.type === "content") {
+    if (typeof source.content === "string") {
+      return [makeTextPart(formatDocumentText(source.content, part.title, part.context))];
+    }
+    if (!Array.isArray(source.content)) {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Content document blocks must include a string or array source.content.", "messages");
+    }
+    const converted = [];
+    const header = formatDocumentHeader(part.title, part.context);
+    if (header) converted.push(makeTextPart(header));
+    for (const child of source.content) {
+      converted.push(...convertNestedPart(child, depth + 1));
+    }
+    return converted;
+  }
+  if (source.type === "base64") {
+    const media = parseMediaType(source.media_type);
+    if (!media) {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 document blocks must include a valid source.media_type.", "messages");
+    }
+    if (media.essence === "application/pdf") {
+      if (!allowPdf) {
+        throw Object.assign(
+          unsupportedRequest("ccdx_copilot_messages_content_unsupported", "PDF document blocks are not supported on this Copilot Chat route; use a Copilot Responses model or provide plain-text document content.", "messages"),
+          { blockType: "document" },
+        );
+      }
+      const checked = validateBase64Data(source.data, MAX_DOCUMENT_PDF_BYTES, { allowEmpty: false });
+      if (checked.error === "too_large") {
+        throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 PDF document exceeds the 32 MiB decoded size limit.", "messages");
+      }
+      if (checked.error) {
+        throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 PDF document source.data must be a non-empty valid base64 string.", "messages");
+      }
+      const nameCandidate = typeof part.title === "string" && part.title.trim()
+        ? part.title
+        : typeof part.filename === "string" ? part.filename : undefined;
+      const parts = [];
+      if (typeof part.context === "string" && part.context.trim()) {
+        parts.push(makeTextPart(formatDocumentHeader(part.title, part.context)));
+      }
+      parts.push({
+        type: "input_file",
+        filename: safePdfFilename(nameCandidate),
+        file_data: `data:application/pdf;base64,${checked.data}`,
+      });
+      return parts;
+    }
+    if (media.essence.startsWith("text/")) {
+      if (media.charset !== null && !UTF8_CHARSETS.has(media.charset)) {
+        throw Object.assign(
+          unsupportedRequest("ccdx_copilot_messages_content_unsupported", `Unsupported text document charset on this Copilot ${routeLabel} route; only UTF-8 or ASCII text/* base64 documents are supported.`, "messages"),
+          { blockType: "document" },
+        );
+      }
+      const checked = validateBase64Data(source.data, MAX_DOCUMENT_TEXT_BYTES, { allowEmpty: true });
+      if (checked.error === "too_large") {
+        throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 text document exceeds the 16 MiB decoded size limit.", "messages");
+      }
+      if (checked.error) {
+        throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 text document source.data must be a valid base64 string.", "messages");
+      }
+      let decoded = "";
+      if (checked.data.length > 0) {
+        try {
+          decoded = UTF8_DECODER.decode(Buffer.from(checked.data, "base64"));
+        } catch {
+          throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Base64 text document source.data is not valid UTF-8 text.", "messages");
+        }
+      }
+      return [makeTextPart(formatDocumentText(decoded, part.title, part.context))];
+    }
+    throw Object.assign(
+      unsupportedRequest(
+        "ccdx_copilot_messages_content_unsupported",
+        allowPdf
+          ? "Unsupported base64 document media_type on this Copilot Responses route; only application/pdf and UTF-8 text/* documents are supported."
+          : "Unsupported base64 document media_type on this Copilot Chat route; only UTF-8 text/* documents are supported.",
+        "messages",
+      ),
+      { blockType: "document" },
+    );
+  }
+  if (source.type === "url") {
+    throw Object.assign(
+      unsupportedRequest(
+        "ccdx_copilot_messages_content_unsupported",
+        allowPdf
+          ? "Remote URL document sources are not supported on this Copilot Responses route; use inline text, content, or base64 documents."
+          : "Remote URL document sources are not supported on this Copilot Chat route; use inline text, content, or UTF-8 base64 text documents.",
+        "messages",
+      ),
+      { blockType: "document" },
+    );
+  }
+  const sourceType = safeBlockTypeToken(source.type);
+  throw Object.assign(
+    unsupportedRequest(
+      "ccdx_copilot_messages_content_unsupported",
+      allowPdf
+        ? `Unsupported document source type (${sourceType}) on this Copilot Responses route; only text, content and base64 sources are supported.`
+        : `Unsupported document source type (${sourceType}) on this Copilot Chat route; only text, content and UTF-8 base64 text sources are supported.`,
+      "messages",
+    ),
+    { blockType: "document", sourceType },
+  );
+}
+
+function inputParts(part, depth = 0) {
+  if (part?.type === "text") {
+    if (typeof part.text !== "string") {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text content blocks must include a string text field.", "messages");
+    }
+    return [textPart(part.text)];
+  }
   const source = part?.source;
   if (part?.type === "image" && source?.type === "base64" && typeof source.data === "string" && source.data
     && /^image\/(png|jpeg|gif|webp)$/.test(source.media_type)) {
-    return { type: "input_image", image_url: `data:${source.media_type};base64,${source.data}`, detail: "auto" };
+    return [{ type: "input_image", image_url: `data:${source.media_type};base64,${source.data}`, detail: "auto" }];
   }
   if (part?.type === "image") {
     throw unsupportedRequest("ccdx_copilot_messages_image_unsupported", "Only inline base64 PNG, JPEG, GIF and WebP images are supported on this Copilot Responses route.", "messages");
   }
-  throw unsupportedRequest("ccdx_copilot_messages_content_unsupported", "Unsupported content block type for this Copilot Responses model; only text, inline images, client tools and web_search are supported.", "messages");
+  if (part?.type === "document") {
+    return convertDocumentParts(part, {
+      allowPdf: true,
+      routeLabel: "Responses",
+      makeTextPart: textPart,
+      convertNestedPart: inputParts,
+      depth,
+    });
+  }
+  if (part?.type === "search_result") {
+    return [textPart(formatSearchResultBlock(part))];
+  }
+  throw unsupportedContentBlock(part, "Responses", "text, inline images, documents, search_result, client tools and web_search");
 }
 
 export function toolReferenceText(part) {
@@ -74,9 +345,9 @@ export function toolReferenceText(part) {
   return `Tool reference: ${part.tool_name}`;
 }
 
-function toolResultInputPart(part) {
-  if (part?.type === "tool_reference") return textPart(toolReferenceText(part));
-  return inputPart(part);
+function toolResultInputParts(part) {
+  if (part?.type === "tool_reference") return [textPart(toolReferenceText(part))];
+  return inputParts(part);
 }
 
 export function collectLoadedTools(messages) {
@@ -158,7 +429,7 @@ function responsesInput(messages, model) {
     for (const part of blocks(message.content, "messages")) {
       if (part?.type === "tool_result" && role === "user") {
         if (!pending.delete(part.tool_use_id) || content.length) throw invalidTools();
-        const output = blocks(part.content, "messages").map(toolResultInputPart);
+        const output = blocks(part.content, "messages").flatMap(toolResultInputParts);
         if (part.is_error) output.unshift(textPart("Tool reported an error."));
         input.push({ type: "function_call_output", call_id: part.tool_use_id, output: output.length ? output : "" });
       } else if (role === "assistant" && part?.type === "tool_use") {
@@ -185,12 +456,24 @@ function responsesInput(messages, model) {
       } else {
         if (role !== "assistant" && pending.size) throw invalidTools();
         if (role === "assistant") {
-          if (part?.type !== "text" || typeof part.text !== "string") {
-            throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Responses route support text, tool_use, server_tool_use, web_search_tool_result and redacted_thinking blocks.", "messages");
+          if (part?.type === "text") {
+            if (typeof part.text !== "string") {
+              throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text content blocks must include a string text field.", "messages");
+            }
+            content.push({ type: "output_text", text: part.text, annotations: [] });
+          } else {
+            const blockType = safeBlockTypeToken(part?.type);
+            throw Object.assign(
+              unsupportedRequest(
+                "ccdx_copilot_messages_assistant_content_unsupported",
+                `Unsupported assistant block type (${blockType}) on this Copilot Responses route; only text, tool_use, server_tool_use, web_search_tool_result and redacted_thinking are supported.`,
+                "messages",
+              ),
+              { blockType },
+            );
           }
-          content.push({ type: "output_text", text: part.text, annotations: [] });
         } else {
-          content.push(inputPart(part));
+          content.push(...inputParts(part));
         }
       }
     }

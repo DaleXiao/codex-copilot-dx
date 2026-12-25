@@ -8,5 +8,7 @@
 - Improve Antigravity diagnostics for upstream stream errors and missing token usage.
 - Warn when the native prediction bridge certificate is about to expire and renew it during setup.
 - Require an explicit loopback Host header on protected local routes.
+- Support documents and search results on compatible Copilot routes, including Claude history transfer with search results.
+- Fall back to a plain-text summary when native Codex compaction rejects unsupported input items.
 
 Unverified: The native Codex Desktop card and physical Windows hardware.

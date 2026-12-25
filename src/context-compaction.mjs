@@ -71,9 +71,11 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
         }
         if (!allowFallback) { forwardError();return nativeResponse; }
         let unsupported = protocol === "responses" && (skipNative || [404, 405, 501].includes(nativeResponse.status));
-        const reason = !unsupported && [400, 413, 422].includes(nativeResponse?.status) ? await readSafeUpstreamReason(cloneSourceResponse(nativeResponse), { signal: options.signal }) : null;
+        const reason = !unsupported && [400, 413, 422].includes(nativeResponse?.status)
+          ? await readSafeUpstreamReason(cloneSourceResponse(nativeResponse), { signal: options.signal, compactionFallback: protocol === "responses" }) : null;
         unsupported ||= protocol === "responses" && reason?.code === "compaction_unavailable";
-        if (!unsupported && !inputFailure(reason)) { stats.failed++;forwardError();return nativeResponse; }
+        const inputRejected = protocol === "responses" && reason?.code === "ccdx_compaction_input_rejected";
+        if (!unsupported && !inputRejected && !inputFailure(reason)) { stats.failed++;forwardError();return nativeResponse; }
         if (unsupported) remember(owner, { source, model: modelLabel, protocol, native: "unavailable", at: now() });
         if (stats.active >= MAX_ACTIVE) throw fail("ccdx_compaction_busy", "Compression is busy; the original conversation was kept.", 429);
         const limits = [inputLimit, reason?.maximum].filter(value => Number.isSafeInteger(value) && value > 0);

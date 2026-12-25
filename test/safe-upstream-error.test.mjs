@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readSafeUpstreamReason, classifyUpstreamError } from "../src/safe-upstream-error.mjs";
+import {
+  readSafeUpstreamReason,
+  classifyUpstreamError,
+  isResponsesCompactionInputRejection,
+} from "../src/safe-upstream-error.mjs";
 
 test("explicit diagnostic consent retains a bounded message without changing the default reason", async () => {
   const body = { error: { type: "invalid_request_error", message: "field invalid; key is private-literal; authorization=Bearer token-value; content: user echo" } };
@@ -102,4 +106,116 @@ test("thinking_binding_mismatch requires thinking or signature context and does 
 
   const signature = { error: { message: "Block signature is bound to a different conversation." } };
   assert.equal(classifyUpstreamError(signature, 422)?.code, "thinking_binding_mismatch");
+});
+
+test("Responses compaction input rejection matches vague param:input and Codex item schema 400/422 errors without loosening general classification", async () => {
+  const vagueInput = { error: { type: "invalid_request_error", param: "input", message: "Invalid input" } };
+  // General non-compaction classification must NOT treat vague param:input as compaction_unavailable.
+  assert.equal(classifyUpstreamError(vagueInput, 400)?.code, "invalid_request_error");
+  assert.equal(classifyUpstreamError(vagueInput, 400)?.parameter, "input");
+  assert.equal(classifyUpstreamError({ error: { param: "input", message: "Invalid input" } }, 400), null);
+  const withoutOptIn = await readSafeUpstreamReason(Response.json(vagueInput, { status: 400 }));
+  assert.equal(withoutOptIn?.code, "invalid_request_error");
+
+  // With opt-in compactionFallback, vague param:input and Codex item type rejections map to ccdx_compaction_input_rejected.
+  const withOptIn = await readSafeUpstreamReason(Response.json(vagueInput, { status: 400 }), { compactionFallback: true });
+  assert.equal(withOptIn?.code, "ccdx_compaction_input_rejected");
+  assert.equal(withOptIn?.parameter, "input");
+
+  const positiveCases = [
+    [400, vagueInput],
+    [422, { error: { code: "invalid_value", param: "input[1]", message: "Invalid value" } }],
+    [400, { error: { param: "input[3].type", message: "Invalid value: 'agent_message'" } }],
+    [422, { error: { param: "input.3.type", message: "Input should be 'message'" } }],
+    [400, { error: { message: "input[2].type must be one of 'message', 'function_call', 'function_call_output'" } }],
+    [422, { error: { message: "input.2.type\n  Input should be 'message', 'function_call'" } }],
+    [400, { error: { message: "Invalid value: 'agent_message'" } }],
+    [422, { error: { message: "Unknown variant 'agent_message', expected one of 'message', 'function_call'" } }],
+    [400, { error: { message: "Invalid value: 'custom_tool_call'" } }],
+    [422, { error: { message: "Invalid value: 'custom_tool_call_output'" } }],
+    [400, { error: { message: "Invalid value: 'compaction'" } }],
+    [400, { error: { message: "Unsupported input item type" } }],
+    [422, { detail: [{ loc: ["body", "input", 2, "type"], msg: "Input should be 'message'" }] }],
+    [400, {
+      type: "error",
+      error: {
+        type: "api_error",
+        code: "ccdx_api_http_400",
+        upstream_code: "invalid_request_error",
+        param: "input",
+        message: "The source rejected the request parameters. Parameter: input. Source: Billing Proxy. Model: gpt-5. API: responses.",
+      },
+    }],
+  ];
+  for (const [status, body] of positiveCases) {
+    const text = JSON.stringify(body);
+    assert.equal(isResponsesCompactionInputRejection(status, text), true, `expected match for ${status} ${text}`);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code, "ccdx_compaction_input_rejected", `expected ccdx_compaction_input_rejected for ${status} ${text}`);
+    // General classifyUpstreamError must never misclassify these as compaction_unavailable.
+    assert.notEqual(classifyUpstreamError(body, status)?.code, "compaction_unavailable");
+  }
+
+  // Explicit compaction_trigger / endpoint unsupported still classify as endpoint-level compaction_unavailable (including 422).
+  for (const [status, body] of [
+    [400, { error: { message: "Invalid value: 'compaction_trigger'" } }],
+    [422, { error: { message: "Unsupported input item type: compaction_trigger" } }],
+    [400, { error: { message: "Invalid URL (POST /v1/responses/compact)" } }],
+  ]) {
+    assert.equal(classifyUpstreamError(body, status)?.code, "compaction_unavailable");
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code, "compaction_unavailable");
+  }
+
+  // Non-matching statuses and error categories must NEVER trigger compaction input rejection.
+  const negativeCases = [
+    [401, vagueInput],
+    [403, vagueInput],
+    [429, vagueInput],
+    [500, vagueInput],
+    [400, { error: { type: "invalid_request_error", param: "model", message: "The model 'gpt-99' does not exist" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Output blocked by content filtering policy" } }],
+    [400, { error: { code: "content_policy_violation", param: "input", message: "Blocked" } }],
+    [400, { error: { type: "authentication_error", param: "input", message: "Invalid API key" } }],
+    [400, { error: { type: "permission_denied", param: "input", message: "Access denied" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Range of input length should be [1, 16000]" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Input tokens exceed maximum context window of 128000" } }],
+    [400, { error: { type: "invalid_request_error", param: "max_output_tokens", message: "max_output_tokens invalid; at most 4096" } }],
+    [400, { error: { type: "invalid_request_error", message: "Too many tools; maximum number of tools is 128" } }],
+    [400, { error: { type: "invalid_request_error", message: "The compaction block is bound to a different conversation." } }],
+    [400, { error: { type: "invalid_request_error", message: "Unknown error occurred during compaction" } }],
+    [422, { detail: [{ loc: ["body", "model"], msg: "Field required" }] }],
+  ];
+  for (const [status, body] of negativeCases) {
+    const text = JSON.stringify(body);
+    assert.equal(isResponsesCompactionInputRejection(status, text), false, `expected no match for ${status} ${text}`);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", `must not emit ccdx_compaction_input_rejected for ${status} ${text}`);
+  }
+});
+
+test("explicit structured rejection categories take priority over compaction-compatibility text inference on HTTP 400/422", async () => {
+  const structuredRejections = [
+    [422, { error: { type: "content_policy_violation", message: "Unsupported parameter: compaction_trigger" } }, "content_policy_violation"],
+    [422, { error: { type: "content_policy_violation", param: "input[0].type", message: "Invalid value: 'compaction_trigger'" } }, "content_policy_violation"],
+    [422, { error: { code: "content_policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "content_policy_violation"],
+    [422, { error: { code: "invalid_request_error", type: "content_policy_violation", message: "compaction is unavailable for restricted content" } }, "content_policy_violation"],
+    [400, { error: { code: "ccdx_api_http_400", upstream_code: "content_policy_violation", message: "Unsupported input item type: compaction_trigger" } }, "content_policy_violation"],
+    [422, { error: { code: "context_length_exceeded", message: "compaction is not supported beyond context limit" } }, "context_length_exceeded"],
+    [422, { error: { code: "policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "invalid_request_error"],
+    [422, { error: { code: "model_not_found", message: "compaction is not supported on this model" } }, null],
+    [422, { error: { type: "invalid_request_error", message: "Output blocked by content filtering policy: /responses/compact is unavailable" } }, "content_policy_violation"],
+  ];
+
+  for (const [status, body, expectedCode] of structuredRejections) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    const classified = classifyUpstreamError(body, status);
+    assert.equal(classified?.code ?? null, expectedCode, label);
+    assert.notEqual(classified?.code, "compaction_unavailable", label);
+    assert.equal(isResponsesCompactionInputRejection(status, JSON.stringify(body)), false, label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code ?? null, expectedCode, label);
+    assert.notEqual(reason?.code, "compaction_unavailable", label);
+    assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", label);
+  }
 });

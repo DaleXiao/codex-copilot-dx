@@ -21,7 +21,7 @@ const reasons = new Map([
   ["content_policy_violation", { statuses: [400, 403, 422], message: "The source rejected the request under its content policy." }],
   ["invalid_request_error", { statuses: [400, 422], message: "The source rejected the request parameters." }],
   ["input_length_invalid", { statuses: [400, 413, 422], message: "The source rejected the input length." }],
-  ["compaction_unavailable", { statuses: [400, 404, 405, 501], message: "The source does not support this compression operation." }],
+  ["compaction_unavailable", { statuses: [400, 404, 405, 422, 501], message: "The source does not support this compression operation." }],
   ["unsupported_parameter", { statuses: [400, 422], message: "The source does not support a requested parameter." }],
   ["output_limit_invalid", { statuses: [400, 422], message: "The source rejected the output token limit." }],
   ["tool_limit_exceeded", { statuses: [400, 422], message: "The source rejected the number of tool definitions." }],
@@ -42,7 +42,7 @@ export function safeUpstreamReason(code, status, { stream = false } = {}) {
 }
 
 function safeUpstreamParameter(value){
-  return typeof value==="string"&&value.length<=160&&/^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|response_format|text|stream|stream_options|stop|stop_sequences)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(value)&&redactDiagnosticText(value)===value?value:undefined;
+  return typeof value==="string"&&value.length<=160&&/^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|response_format|text|stream|stream_options|stop|stop_sequences)(?:\.(?:[a-z_][a-z\d_]*|\d+)|\[\d+\])*$/i.test(value)&&redactDiagnosticText(value)===value?value:undefined;
 }
 
 function extractUpstreamErrorMessage(text) {
@@ -78,28 +78,141 @@ export function isAnthropicAdaptiveThinkingRequiredError(status, text) {
       && (lower.includes("not allowed") || requiresAdaptive));
 }
 
+const RESPONSES_INPUT_PARAM = /^input(?:(?:\[\d+\]|\.\d+)(?:\.(?:[a-z_][a-z\d_]*|\d+)|\[\d+\])*)?$/i;
+const COMPACTION_NON_FALLBACK_CODES = new Set([
+  "credit_balance_exhausted", "insufficient_quota", "quota_exceeded", "quota_exhausted", "model_quota_exceeded",
+  "enforced_spend_limit_reached", "billing_hard_limit_reached", "rate_limit_exceeded", "rate_limit_error",
+  "context_length_exceeded", "context_window_exceeded", "model_max_prompt_tokens_exceeded", "input_length_invalid",
+  "content_policy_violation", "content_filter", "policy_violation", "safety",
+  "output_limit_invalid", "tool_limit_exceeded", "reasoning_parameter_unsupported", "thinking_binding_mismatch",
+  "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated",
+  "permission_denied", "permission_error", "forbidden", "access_denied",
+  "model_not_found", "invalid_model",
+]);
+const COMPACTION_FALLBACK_PARAM_CODES = new Set([
+  "invalid_request_error", "invalid_value", "unsupported_parameter", "invalid_parameter", "validation_error", "unprocessable_entity",
+]);
+const NON_FALLBACK_ERROR_TEXT = /(?:\b(?:content[_\s-]?policy|safety[_\s-]?filter|usage[_\s-]?policy|safety[_\s-]?policy|invalid\s+api\s+key|authentication|unauthorized|unauthenticated|permission\s+denied|access\s+denied|forbidden|insufficient\s+quota|quota\s+exceeded|rate\s+limit|billing|spend\s+limit|credit\s+balance|bound\s+to\s+a\s+different\s+conversation)\b|\b(?:insufficient|exceeded|exhausted)\b.{0,30}\bquota\b|\bquota\b.{0,30}\b(?:exceeded|exhausted|insufficient)\b|\bmodel\b.{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b)/i;
+const GENERIC_INPUT_VALIDATION_TEXT = /\b(?:invalid|unsupported|not supported|unknown|unrecognized|must be|expected|should be|schema|validat(?:e|ion)|malformed|bad request|rejected|illegal|unexpected|missing|required|cannot|unable|failed)\b/i;
+const COMPACTION_TRIGGER_REJECTION = /(?:\b(?:invalid|unsupported|unknown|unrecognized|not supported|must be one of|supported values)\b[\s\S]{0,80}\bcompaction_trigger\b|\bcompaction_trigger\b[\s\S]{0,80}\b(?:invalid|unsupported|unknown|unrecognized|not supported|must be one of|supported values)\b)/i;
+const INPUT_INDEX_TYPE_REJECTION = /(?:(?<pathA>\binput(?:\[\d+\]|\.\d+)\.type\b)[\s\S]{0,120}\b(?:must be one of|invalid|unsupported|not supported|expected|should be|unknown|unrecognized|supported values)\b|\b(?:must be one of|invalid|unsupported|not supported|expected|should be|unknown|unrecognized|supported values)\b[\s\S]{0,120}(?<pathB>\binput(?:\[\d+\]|\.\d+)\.type\b))/i;
+const INPUT_ITEM_TYPE_REJECTION = /(?:\b(?:invalid|unsupported|unknown|unrecognized)\s+input[\s_-]+item(?:\s+type)?\b|\binput[\s_-]+item(?:\s+type)?\b[\s\S]{0,60}\b(?:invalid|unsupported|not supported|unknown|unrecognized|must be one of|supported values)\b)/i;
+const CODEX_SPECIFIC_ITEM_TYPE_REJECTION = /(?:\b(?:invalid|unsupported|unknown|unrecognized)\b[\s\S]{0,80}\b(?:agent_message|custom_tool_call|custom_tool_call_output|compaction_trigger)\b|\b(?:agent_message|custom_tool_call|custom_tool_call_output|compaction_trigger)\b[\s\S]{0,80}\b(?:invalid|unsupported|unknown|unrecognized|not supported|must be one of|supported values|should be)\b)/i;
+const COMPACTION_ITEM_TYPE_REJECTION = /(?:\b(?:invalid|unsupported|unknown|unrecognized)\s+(?:value|variant|type|item(?:\s+type)?|input[\s_-]+item(?:\s+type)?)\s*[:=]?\s*['"`]?compaction['"`]?\b|\b(?:type|variant|value)\s*[:=]?\s*['"`]compaction['"`][\s\S]{0,60}\b(?:invalid|unsupported|unknown|unrecognized|not supported|must be one of|supported values)\b|['"`]compaction['"`]\s+(?:is\s+)?(?:invalid|unsupported|unknown|unrecognized|not supported|must be one of))/i;
+
+function extractDetailValidation(value) {
+  if (typeof value?.detail === "string") return { param: undefined, text: value.detail };
+  if (!Array.isArray(value?.detail)) return null;
+  for (const entry of value.detail) {
+    if (!entry || typeof entry !== "object") continue;
+    const loc = Array.isArray(entry.loc) ? entry.loc : [];
+    const inputAt = loc.indexOf("input");
+    if (inputAt < 0) continue;
+    let param = "input", valid = true;
+    for (const seg of loc.slice(inputAt + 1)) {
+      if (typeof seg === "number" && Number.isInteger(seg) && seg >= 0 || typeof seg === "string" && /^\d+$/.test(seg)) param += `[${seg}]`;
+      else if (typeof seg === "string" && /^[a-z_][a-z\d_]*$/i.test(seg)) param += `.${seg}`;
+      else { valid = false; break; }
+    }
+    if (valid && RESPONSES_INPUT_PARAM.test(param)) {
+      return { param: safeUpstreamParameter(param), text: typeof entry.msg === "string" ? entry.msg : "" };
+    }
+  }
+  return null;
+}
+
+function matchResponsesInputItemRejection(text) {
+  if (typeof text !== "string" || !text || text.length > 65536) return null;
+  const indexed = INPUT_INDEX_TYPE_REJECTION.exec(text);
+  if (indexed) return safeUpstreamParameter(indexed.groups.pathA || indexed.groups.pathB) || "input";
+  if (INPUT_ITEM_TYPE_REJECTION.test(text) || CODEX_SPECIFIC_ITEM_TYPE_REJECTION.test(text) || COMPACTION_ITEM_TYPE_REJECTION.test(text)) {
+    return "input";
+  }
+  return null;
+}
+
+export function isResponsesCompactionInputRejection(status, text, { value, classified } = {}) {
+  if (![400, 422].includes(status)) return false;
+  let parsed = value;
+  if (parsed === undefined) {
+    if (typeof text !== "string" || !text || text.length > 65536) return false;
+    try { parsed = JSON.parse(text); } catch { parsed = text; }
+  }
+  const error = parsed?.error ?? parsed;
+  const detail = parsed && typeof parsed === "object" && !parsed.error ? extractDetailValidation(parsed) : null;
+  const message = typeof error === "string" ? error
+    : typeof error?.message === "string" ? error.message
+      : detail?.text || "";
+  if (message.length > 65536) return false;
+  const resolved = classified !== undefined ? classified : classifyUpstreamError(parsed, status);
+  if (resolved && !["invalid_request_error", "unsupported_parameter", "compaction_unavailable"].includes(resolved.code)) return false;
+  const rawCodes = [error?.code, error?.upstream_code, error?.type]
+    .filter(item => typeof item === "string")
+    .map(item => item.toLowerCase());
+  if (rawCodes.some(item => COMPACTION_NON_FALLBACK_CODES.has(item))) return false;
+  const isApiSanitized = /^ccdx_api_http_(?:400|422)$/.test(error?.code || "") && typeof error?.upstream_code === "string";
+  if (!isApiSanitized && message && NON_FALLBACK_ERROR_TEXT.test(message)) return false;
+  const rawParam = typeof error?.param === "string" ? error.param.trim()
+    : typeof error?.parameter === "string" ? error.parameter.trim()
+      : detail?.param || "";
+  if (rawParam) {
+    if (!RESPONSES_INPUT_PARAM.test(rawParam)) return false;
+    if (rawCodes.some(item => COMPACTION_FALLBACK_PARAM_CODES.has(item))) return true;
+    if (detail?.param) return true;
+    return !message.trim() || GENERIC_INPUT_VALIDATION_TEXT.test(message);
+  }
+  return Boolean(matchResponsesInputItemRejection(message));
+}
+
+const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
+
 export function classifyUpstreamError(value,status){
   const error=value?.error??value,text=typeof error==="string"?error:typeof error?.message==="string"?error.message:"";
   if(text.length>65536)return null;
   const param=safeUpstreamParameter(error?.param||error?.parameter);
   const range = /^Range of input length should be\s*\[\s*1\s*,\s*(\d{1,9})\s*\]\.?\s*$/i.exec(text.trim());
+  const rawCodes=[error?.code,error?.upstream_code,error?.type].filter(item=>typeof item==="string").map(item=>item.toLowerCase());
+  const structuredReasons=[error?.code,error?.upstream_code,error?.type].map(item=>safeUpstreamReason(item,status)).filter(Boolean);
+  const explicitStructured=structuredReasons.find(reason=>!GENERIC_STRUCTURED_CODES.has(reason.code))||null;
+  const genericStructured=structuredReasons[0]||null;
+  const nonFallbackCode=Boolean(explicitStructured&&explicitStructured.code!=="compaction_unavailable")
+    ||rawCodes.some(item=>COMPACTION_NON_FALLBACK_CODES.has(item));
   let code;
-  if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
-  else if([400,404,405,501].includes(status)&&(["unsupported_compaction","compaction_not_supported"].includes(error?.code)
-    || /^(?:unsupported|unknown|unrecognized) (?:input item(?: type)?|parameter|type)\s*[:=]?\s*["']?compaction_trigger["']?\.?$/i.test(text.trim())
-    || param?.endsWith(".type")&&/compaction_trigger/i.test(text)&&/unsupported|not supported|supported values|unknown type/i.test(text)
-    || /invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)))code="compaction_unavailable";
-  else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
-  else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
-  else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
-  else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
-  else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
-  else if([400,403,422].includes(status)&&/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text))code="content_policy_violation";
-  const selected=safeUpstreamReason(code,status)||safeUpstreamReason(error?.code,status)||safeUpstreamReason(error?.upstream_code,status)||safeUpstreamReason(error?.type,status);
+  if(!explicitStructured){
+    if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
+    else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
+    else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
+    else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
+    else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
+    else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
+    else if([400,403,422].includes(status)&&/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text))code="content_policy_violation";
+    else if(!nonFallbackCode&&[400,404,405,422,501].includes(status)&&(
+      ["unsupported_compaction","compaction_not_supported"].includes(error?.code)
+      ||!NON_FALLBACK_ERROR_TEXT.test(text)&&(
+        /^(?:unsupported|unknown|unrecognized) (?:input item(?: type)?|parameter|type)\s*[:=]?\s*["']?compaction_trigger["']?\.?$/i.test(text.trim())
+        ||COMPACTION_TRIGGER_REJECTION.test(text)
+        ||param?.endsWith(".type")&&/compaction_trigger/i.test(text)&&/unsupported|not supported|supported values|unknown type|invalid|must be one of/i.test(text)
+        ||/invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)
+      )
+    ))code="compaction_unavailable";
+  }
+  const rawParam=typeof error?.param==="string"?error.param.trim():typeof error?.parameter==="string"?error.parameter.trim():"";
+  const detail = !explicitStructured && !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;
+  const candidateText = text || detail?.text || "";
+  const inputSchemaParam = !explicitStructured && !code && [400, 422].includes(status)
+    && !nonFallbackCode
+    && !NON_FALLBACK_ERROR_TEXT.test(candidateText)
+    && (!rawParam || RESPONSES_INPUT_PARAM.test(rawParam))
+    ? (matchResponsesInputItemRejection(candidateText) || (detail?.param && detail.param !== "input" ? detail.param : null))
+    : null;
+  const selected=explicitStructured||safeUpstreamReason(code,status)||genericStructured||(inputSchemaParam?safeUpstreamReason("invalid_request_error",status):null);
   if(!selected)return null;
-  const inferred = code === "output_limit_invalid" ? /\b(max_(?:completion_)?tokens|max_output_tokens)\b/i.exec(text)?.[1]?.toLowerCase() : code === "tool_limit_exceeded" ? "tools" : undefined;
+  const inferred = selected.code === "output_limit_invalid" ? /\b(max_(?:completion_)?tokens|max_output_tokens)\b/i.exec(text)?.[1]?.toLowerCase()
+    : selected.code === "tool_limit_exceeded" ? "tools"
+      : !param && inputSchemaParam && ["invalid_request_error", "unsupported_parameter"].includes(selected.code) ? inputSchemaParam
+        : undefined;
   const bounds = {};
-  if (code === "input_length_invalid") bounds.maximum = Number(range[1]);
+  if (selected.code === "input_length_invalid" && range && Number(range[1]) > 0 && Number(range[1]) <= 100000000) bounds.maximum = Number(range[1]);
   if (["input_length_invalid", "output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)
     && Number.isSafeInteger(error?.maximum) && error.maximum > 0 && error.maximum <= 100000000) bounds.maximum = error.maximum;
   if (!bounds.maximum && ["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)) {
@@ -109,7 +222,7 @@ export function classifyUpstreamError(value,status){
     if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) bounds.maximum = n;
   }
   return { ...selected, ...(param || inferred ? { parameter: param || inferred } : {}), ...bounds,
-    message: code === "input_length_invalid" ? `Range of input length should be [1, ${bounds.maximum}].`
+    message: selected.code === "input_length_invalid" && bounds.maximum ? `Range of input length should be [1, ${bounds.maximum}].`
       : selected.message + (param ? " Parameter: " + param + "." : "") + (bounds.maximum ? " Reported maximum: " + bounds.maximum + "." : "") };
 }
 
@@ -127,7 +240,7 @@ function readChunk(reader, signal) {
 
 // Failure responses only. A stalled body or a stalled cancellation cannot delay
 // the caller beyond the budget. The original request's cancellation wins.
-export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, geminiThinkingBudget = false, geminiTypeList = false, adaptiveThinking = false, samplingRefusal = false, diagnosticRedact, onSourceLimit } = {}) {
+export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200, maxBytes = 64 * 1024, missingCallId = false, rootToolSchema = false, geminiThinkingBudget = false, geminiTypeList = false, adaptiveThinking = false, samplingRefusal = false, compactionFallback = false, diagnosticRedact, onSourceLimit } = {}) {
   if (signal?.aborted) {
     void cancelSourceResponse(response).catch(() => {});
     signal.throwIfAborted();
@@ -160,6 +273,8 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
     let value;try { value = JSON.parse(text); } catch { value=text; }
     if (response.status === 429) try { onSourceLimit?.(value); } catch { /* Optional classification never alters the public error. */ }
     const parsedSamplingRefusal = samplingRefusal ? parseSamplingRefusal(response.status, text) : null;
+    const classified = classifyUpstreamError(value, response.status);
+    const compactionParam = classified?.parameter || safeUpstreamParameter(value?.error?.param || value?.error?.parameter || value?.param || value?.parameter);
     const reason = isAnthropicThinkingBindingMismatchError(response.status, text)
       ? safeUpstreamReason("thinking_binding_mismatch", response.status)
       : missingCallId && isMissingCallIdError(response.status, text)
@@ -174,7 +289,11 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
                 ? { code: "ccdx_gemini_type_list_unsupported", message: "The source requires a single type per tool schema node." }
                 : parsedSamplingRefusal
                   ? { code: "ccdx_sampling_parameter_refused", parameter: parsedSamplingRefusal.field, message: "The source rejected a sampling parameter for this model.", sampling_refusal: parsedSamplingRefusal }
-                  : classifyUpstreamError(value,response.status);
+                  : classified?.code === "compaction_unavailable"
+                    ? classified
+                    : compactionFallback && isResponsesCompactionInputRejection(response.status, text, { value, classified })
+                      ? { code: "ccdx_compaction_input_rejected", ...(compactionParam ? { parameter: compactionParam } : {}), message: "The source rejected the native compression input." }
+                      : classified;
     if (!diagnosticRedact) return reason;
     const error = value?.error ?? value, message = typeof error === "string" ? error : error?.message;
     if (typeof message !== "string") return reason;

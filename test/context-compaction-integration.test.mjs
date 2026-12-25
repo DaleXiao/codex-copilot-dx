@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createGithubProvider } from "../src/providers/github.mjs";
+import { createApiProvider } from "../src/providers/api.mjs";
 import { startClaudeGateway } from "../src/claude-gateway.mjs";
 import { createContextCompactionService, compactionScope, protectNativeCompactionResult, resolveGatewayCompactionItem } from "../src/context-compaction.mjs";
 import { maskPrivacyRequest, privacySessionMappings, restorePrivacyMappings } from "../src/privacy-transform.mjs";
@@ -133,4 +134,101 @@ for (const stream of [true, false]) test(`inline native compression restores pro
   assert.ok(terminal.output[0].encrypted_content.startsWith("ccdx-native-compaction-v1:"));assert.ok(!wire.includes(secret));
   const continued = await f.call("/v1/responses", { model, stream: false, input: [...terminal.output, { type: "message", role: "user", content: "continue" }] });
   assert.equal(continued.status, 200);assert.ok((await continued.text()).includes(secret));
+});
+
+test("Custom API provider Codex compact falls back to plain-text summary on vague param:input and agent_message 400/422 rejections", async t => {
+  for (const upstreamFailure of [
+    { status: 400, body: { error: { type: "invalid_request_error", param: "input", message: "Invalid input" } } },
+    { status: 422, body: { error: { message: "input[1].type must be one of 'message', 'function_call', 'function_call_output' (got 'agent_message')" } } },
+  ]) {
+    const sent = [];
+    const records = [];
+    const provider = createApiProvider({
+      config: {
+        id: "api_billing_proxy",
+        name: "Billing Proxy",
+        base_url: "https://api.test",
+        endpoints: { responses: "https://api.test/v1/responses" },
+        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
+      },
+      secrets: { get: async () => "sk-synthetic-test" },
+      env: {},
+      networkFactory: async () => ({
+        healthy: () => true,
+        close() {},
+        retire: async () => {},
+        async fetch(url, init) {
+          const parsed = JSON.parse(init.body);
+          sent.push({ url, body: parsed });
+          if (url.endsWith("/responses/compact")) {
+            return Response.json(upstreamFailure.body, { status: upstreamFailure.status });
+          }
+          if (parsed.stream) {
+            return event({
+              type: "response.completed",
+              response: {
+                id: "summary_ok",
+                object: "response",
+                status: "completed",
+                model,
+                output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "worker checked auth.mjs" }] }],
+                usage: { input_tokens: 11, output_tokens: 5, input_tokens_details: { cached_tokens: 0 } },
+              },
+            });
+          }
+          return Response.json({
+            id: "continued_ok",
+            object: "response",
+            status: "completed",
+            model,
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
+          });
+        },
+      }),
+    });
+    const compaction = createContextCompactionService({ recordUsageFn: value => records.push(value) });
+    const handler = createAdapterHandler({
+      codexClient: provider.client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      provider.close();
+      clearResponseHistoryForTests();
+    });
+    const call = (url, body) => fetch(`http://127.0.0.1:${server.address().port}${url}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    const input = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "audit auth.mjs" }] },
+      { type: "agent_message", author: "worker", recipient: "root", content: [{ type: "output_text", text: "worker checked auth.mjs" }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+    ];
+    const response = await call("/v1/responses/compact", { model, input, max_output_tokens: 1024 });
+    assert.equal(response.status, 200);
+    const compacted = await response.json();
+    assert.ok(compacted.output.some(item => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
+    assert.equal(records.length, 1);
+    assert.equal(compaction.snapshot().sources.some(source => source.native === "unavailable"), false);
+
+    const continuation = await call("/v1/responses", {
+      model,
+      stream: false,
+      input: [...compacted.output, { type: "message", role: "user", content: [{ type: "input_text", text: "next" }] }],
+    });
+    assert.equal(continuation.status, 200);
+    await continuation.text();
+    assert.doesNotMatch(JSON.stringify(sent.at(-1).body), /ccdx-compaction-v1:/);
+    assert.match(JSON.stringify(sent.at(-1).body), /worker checked auth\.mjs/);
+  }
 });

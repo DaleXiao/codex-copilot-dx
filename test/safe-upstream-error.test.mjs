@@ -219,3 +219,50 @@ test("explicit structured rejection categories take priority over compaction-com
     assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", label);
   }
 });
+
+test("filter-first and bidirectional content-filter rejection phrasings classify as content_policy_violation without matching bare parameter names", async () => {
+  const filterRejections = [
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Content filter: blocked" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "content_filter: blocked" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Input validation failed: content filter blocked this request" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "content-filter: rejected" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Content filtering triggered on prompt" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Safety filter: flagged" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Moderation: blocked" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Request rejected by content_filter" } }],
+    [422, { error: { type: "invalid_request_error", param: "input", message: "Prompt flagged by moderation" } }],
+    [403, { error: { type: "invalid_request_error", param: "input", message: "Content filter violation detected" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Response filtered by safety filter" } }],
+    [400, { error: { type: "invalid_request_error", param: "input", message: "Request violated content_filter" } }],
+  ];
+
+  for (const [status, body] of filterRejections) {
+    const text = JSON.stringify(body);
+    const label = `${status} ${text}`;
+    assert.equal(classifyUpstreamError(body, status)?.code, "content_policy_violation", label);
+    assert.equal(isResponsesCompactionInputRejection(status, text), false, label);
+    // Verify NON_FALLBACK_ERROR_TEXT blocks fallback even independently of classifyUpstreamError.
+    assert.equal(isResponsesCompactionInputRejection(status, text, { classified: null }), false, label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code, "content_policy_violation", label);
+    assert.notEqual(reason?.code, "ccdx_compaction_input_rejected", label);
+  }
+
+  // Negative guard: bare filter parameter names without block/rejection context must NOT classify as content_policy_violation.
+  const bareParameterCases = [
+    [400, { error: { type: "invalid_request_error", message: "Unknown parameter: content_filter" } }, "invalid_request_error"],
+    [400, { error: { type: "invalid_request_error", message: "Invalid parameter: content_filter" } }, "invalid_request_error"],
+    [400, { error: { message: "Unknown parameter: content_filter" } }, null],
+    [400, { error: { type: "invalid_request_error", message: "Invalid value for content_filter" } }, "invalid_request_error"],
+    [400, { error: { type: "invalid_request_error", message: "Unknown parameter: moderation" } }, "invalid_request_error"],
+  ];
+
+  for (const [status, body, expectedCode] of bareParameterCases) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    const classified = classifyUpstreamError(body, status);
+    assert.equal(classified?.code ?? null, expectedCode, label);
+    assert.notEqual(classified?.code, "content_policy_violation", label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.notEqual(reason?.code, "content_policy_violation", label);
+  }
+});

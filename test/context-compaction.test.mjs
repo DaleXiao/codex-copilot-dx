@@ -602,3 +602,73 @@ test("Responses compaction forwards HTTP 422 structured content_policy_violation
     assert.deepEqual(established.snapshot().sources, beforeSources, entry.label);
   }
 });
+
+test("Responses compaction forwards HTTP 400 content-filter text rejections verbatim without summarizing or mutating native capability state", async () => {
+  const cases = [
+    {
+      label: "Content filter: blocked",
+      payload: { error: { type: "invalid_request_error", param: "input", message: "Content filter: blocked" } },
+    },
+    {
+      label: "content_filter: blocked",
+      payload: { error: { type: "invalid_request_error", param: "input", message: "content_filter: blocked" } },
+    },
+    {
+      label: "Input validation failed: content filter blocked this request",
+      payload: { error: { type: "invalid_request_error", param: "input", message: "Input validation failed: content filter blocked this request" } },
+    },
+  ];
+
+  for (const entry of cases) {
+    // 1. Fresh service: passes through HTTP 400 verbatim, triggers 0 summary calls, leaves capability cache empty.
+    const fresh = createContextCompactionService({ recordUsageFn() {} });
+    let summaries = 0;
+    const forwarded = [];
+    const upstream = Response.json(entry.payload, { status: 400 });
+    const result = await fresh.run({
+      ...serviceInput("responses"),
+      native: async (_body, options) => {
+        options.onUpstreamErrorHeaders?.(400);
+        return upstream;
+      },
+      summarize: async () => { summaries++; return { text: "must not run" }; },
+      options: { onUpstreamErrorHeaders: status => forwarded.push(status) },
+    });
+    assert.strictEqual(result, upstream, entry.label);
+    assert.equal(result.status, 400, entry.label);
+    assert.deepEqual(await result.json(), entry.payload, entry.label);
+    assert.equal(summaries, 0, entry.label);
+    assert.equal(fresh.snapshot().summary_calls, 0, entry.label);
+    assert.deepEqual(fresh.snapshot().sources, [], entry.label);
+    assert.deepEqual(forwarded, [400], entry.label);
+
+    // 2. Service with established http_accepted native capability keeps it unchanged.
+    const established = createContextCompactionService({ recordUsageFn() {} });
+    const okRes = Response.json({
+      id: "resp_native_ok",
+      object: "response.compaction",
+      output: [{ type: "compaction", id: "cmp_native", encrypted_content: "vendor-ok" }],
+    });
+    assert.strictEqual(await established.run({
+      ...serviceInput("responses"),
+      native: async () => okRes,
+      summarize: async () => assert.fail("unexpected summarize on accepted native call"),
+    }), okRes);
+    const beforeSources = structuredClone(established.snapshot().sources);
+    assert.equal(beforeSources.length, 1, entry.label);
+    assert.equal(beforeSources[0].native, "http_accepted", entry.label);
+
+    const rejected = Response.json(entry.payload, { status: 400 });
+    const second = await established.run({
+      ...serviceInput("responses"),
+      native: async () => rejected,
+      summarize: async () => { summaries++; return { text: "must not run" }; },
+    });
+    assert.strictEqual(second, rejected, entry.label);
+    assert.equal(second.status, 400, entry.label);
+    assert.deepEqual(await second.json(), entry.payload, entry.label);
+    assert.equal(summaries, 0, entry.label);
+    assert.equal(established.snapshot().summary_calls, 0, entry.label);
+    assert.deepEqual(established.snapshot().sources, beforeSources, entry.label);
+  }
+});

@@ -1,9 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { createAdapterHandler } from "../src/adapter.mjs";
+import {
+  clearResponseHistoryForTests,
+  createAdapterHandler,
+  prepareResponsesRequest,
+  rememberResponseHistory,
+} from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
-import { createCcuiPanels } from "../src/ccui/panels.mjs";
+import { createCcuiPanels, extractCcuiRequestContinuation } from "../src/ccui/panels.mjs";
+import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
 import { createResponseSseTransformer } from "../src/responses-sse.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
 
@@ -870,4 +877,311 @@ test("CCUI isolates tool call_id continuation by verified session and source acr
 
     assert.equal(turns.length, 0);
   } finally { handler.cleanup?.(); }
+});
+
+test("CCUI still updates the same panel after releasing request bodies on Chat and Responses streams", async () => {
+  const chatChunk = payload => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+  const doneChunk = new TextEncoder().encode("data: [DONE]\n\n");
+
+  // 1. Chat-bridged Codex stream: two turns (tool call + final answer) update the same panel while body is released on open.
+  let chatController;
+  let chatStreamReady;
+  const nextChatStream = () => new Promise(resolve => { chatStreamReady = resolve; });
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => new Response(new ReadableStream({
+      start(controller) {
+        chatController = controller;
+        chatStreamReady?.();
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    const { structuredContent: { job: chatJob } } = await call("open_panel", { title: "Chat released body" });
+    const turn1Ready = nextChatStream();
+    const turn1Pending = invoke(handler, "/v1/responses", {
+      model: "gpt-4o",
+      stream: true,
+      instructions: "Chat turn 1",
+      input: "Run lookup",
+    }, { originator: "codex_desktop", session_id: "sess_chat_rel" });
+    await turn1Ready;
+
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_1",
+      model: "gpt-4o",
+      choices: [{ index: 0, delta: { role: "assistant", content: "Checking...\n```ccui " + chatJob + '\n{"key":"estimate","label":"Estimate","value":50}\n' }, finish_reason: null }],
+    }));
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_1",
+      model: "gpt-4o",
+      choices: [{ index: 0, delta: { content: '{"key":"step","label":"Step","value":1}\n```\n' }, finish_reason: null }],
+    }));
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_1",
+      model: "gpt-4o",
+      choices: [{
+        index: 0,
+        delta: { tool_calls: [{ index: 0, id: "call_chat_rel_1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+        finish_reason: null,
+      }],
+    }));
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_1",
+      model: "gpt-4o",
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    }));
+    chatController.enqueue(doneChunk);
+    chatController.close();
+    const turn1Reply = await turn1Pending;
+    assert.equal(turn1Reply.status, 200);
+    assert.deepEqual((await call("read_updates", { job: chatJob, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [
+        { revision: 1, key: "estimate", label: "Estimate", value: 50 },
+        { revision: 2, key: "step", label: "Step", value: 1 },
+      ],
+    });
+
+    const turn2Ready = nextChatStream();
+    const turn2Pending = invoke(handler, "/v1/responses", {
+      model: "gpt-4o",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_chat_rel_1", output: "{\"ok\":true}" }],
+    }, { originator: "codex_desktop", session_id: "sess_chat_rel" });
+    await turn2Ready;
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_2",
+      model: "gpt-4o",
+      choices: [{ index: 0, delta: { role: "assistant", content: "```ccui " + chatJob + '\n{"key":"estimate","label":"Final Estimate","value":75}\n```\nAll done.' }, finish_reason: null }],
+    }));
+    chatController.enqueue(chatChunk({
+      id: "chatcmpl_rel_2",
+      model: "gpt-4o",
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    }));
+    chatController.enqueue(doneChunk);
+    chatController.close();
+    const turn2Reply = await turn2Pending;
+    assert.equal(turn2Reply.status, 200);
+    assert.doesNotMatch(turn2Reply.text, /ccui |Final Estimate/);
+    assert.deepEqual((await call("read_updates", { job: chatJob, since: 2 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 3, key: "estimate", label: "Final Estimate", value: 75 }],
+    });
+  } finally {
+    handler.cleanup?.();
+  }
+
+  // 2. Native Responses stream: release reqContext.body mid-stream and still update the same panel across turns.
+  clearResponseHistoryForTests();
+  try {
+    const panels = createCcuiPanels();
+    const { job: respJob } = panels.open({ title: "Responses released body" });
+    const parent = prepareResponsesRequest({ model: "gpt-6.2-sol", input: "Start" }, { copilotBoundary: false });
+    rememberResponseHistory(parent, {
+      id: "resp_ccui_rel_parent",
+      status: "completed",
+      output: [{ type: "reasoning", encrypted_content: "opaque", summary: [] }],
+    });
+
+    const ctx1 = prepareResponsesRequest({
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_ccui_rel_parent",
+      input: "Step 1",
+    }, { copilotBoundary: false });
+    ctx1.surface = "responses";
+    const cont1 = extractCcuiRequestContinuation({
+      sourceScope: "github:codex",
+      sessionId: "session:resp_rel",
+      previousResponseId: ctx1.historyParentId,
+      input: ctx1.body.input,
+    });
+    let ctrl1;
+    let firstWrite1Done;
+    const firstWrite1 = new Promise(resolve => { firstWrite1Done = resolve; });
+    const res1 = Object.assign(new EventEmitter(), {
+      destroyed: false, writableEnded: false, headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      write() { firstWrite1Done?.(); return true; },
+      end() { this.writableEnded = true; },
+    });
+    const pending1 = proxyCopilotResponses(ctx1, {}, res1, async () => new Response(new ReadableStream({
+      start(c) { ctrl1 = c; },
+    }), { headers: { "content-type": "text/event-stream" } }), {
+      ccuiProjection: () => panels.projection(cont1),
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    ctrl1.enqueue(sse({ type: "response.created", sequence_number: 0, response: { id: "resp_rel_1", status: "in_progress", output: [] } }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(ctx1.body, null, "encrypted Responses prelude retains body until first output");
+
+    const part1A = "Working...\n```ccui " + respJob + '\n{"key":"phase","label":"Phase","value":1}\n';
+    ctrl1.enqueue(sse({ type: "response.output_text.delta", sequence_number: 1, item_id: "msg_r1", output_index: 0, content_index: 0, delta: part1A }));
+    await firstWrite1;
+    assert.equal(ctx1.body, null, "Responses stream releases reqContext.body once first output closes retries");
+
+    // Subsequent CCUI patch arrives AFTER reqContext.body === null and must still update the same panel.
+    const part1B = '{"key":"phase","label":"Phase","value":2}\n```\n';
+    ctrl1.enqueue(sse({ type: "response.output_text.delta", sequence_number: 2, item_id: "msg_r1", output_index: 0, content_index: 0, delta: part1B }));
+    const msg1 = { id: "msg_r1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: part1A + part1B }] };
+    const call1 = { id: "fc_r1", type: "function_call", call_id: "call_resp_rel_1", name: "lookup", arguments: "{}", status: "completed" };
+    ctrl1.enqueue(sse({ type: "response.completed", sequence_number: 3, response: { id: "resp_rel_1", status: "completed", output: [msg1, call1] } }));
+    ctrl1.close();
+    assert.deepEqual(await pending1, { successful: true, compacted: false });
+    assert.deepEqual(panels.read(respJob, 0), {
+      status: "live",
+      patches: [{ revision: 2, key: "phase", label: "Phase", value: 2 }],
+    });
+
+    // Continuation turn (non-retryable) releases reqContext.body immediately and still updates + closes the same panel.
+    const ctx2 = prepareResponsesRequest({
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_resp_rel_1", output: "ok" }],
+    }, { copilotBoundary: false });
+    ctx2.surface = "responses";
+    const cont2 = extractCcuiRequestContinuation({
+      sourceScope: "github:codex",
+      sessionId: "session:resp_rel",
+      previousResponseId: null,
+      input: ctx2.body.input,
+    });
+    let ctrl2;
+    const res2 = Object.assign(new EventEmitter(), {
+      destroyed: false, writableEnded: false, headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      write() { return true; },
+      end() { this.writableEnded = true; },
+    });
+    const pending2 = proxyCopilotResponses(ctx2, {}, res2, async () => new Response(new ReadableStream({
+      start(c) { ctrl2 = c; },
+    }), { headers: { "content-type": "text/event-stream" } }), {
+      ccuiProjection: () => panels.projection(cont2),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx2.body, null, "non-retryable continuation releases reqContext.body immediately");
+
+    const part2 = "```ccui " + respJob + '\n{"key":"phase","label":"Done","value":3}\n```\nFinished.';
+    const msg2 = { id: "msg_r2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: part2 }] };
+    ctrl2.enqueue(sse({ type: "response.output_text.delta", sequence_number: 0, item_id: "msg_r2", output_index: 0, content_index: 0, delta: part2 }));
+    ctrl2.enqueue(sse({ type: "response.completed", sequence_number: 1, response: { id: "resp_rel_2", status: "completed", output: [msg2] } }));
+    ctrl2.close();
+    assert.deepEqual(await pending2, { successful: true, compacted: false });
+    assert.deepEqual(panels.read(respJob, 2), {
+      status: "complete",
+      patches: [{ revision: 3, key: "phase", label: "Done", value: 3 }],
+    });
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});
+
+test("CCUI finishes pre-output Responses failure retries cleanly on retry success and retry open failure", async () => {
+  clearResponseHistoryForTests();
+  const encryptedFailure = () => ({
+    type: "response.failed",
+    response: {
+      id: "resp_ccui_preoutput_fail",
+      status: "failed",
+      output: [],
+      error: { message: "Encrypted function output content could not be decrypted or decoded." },
+    },
+  });
+  const sseResponse = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+
+  const script = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      const next = script.shift();
+      return typeof next === "function" ? next() : sseResponse(next);
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    // 1. Retry succeeds: Turn 1 leaves panel live with encrypted state; Turn 2 fails pre-output, finishes first CCUI attempt as retry, reclaims panel on retry, and completes cleanly.
+    const { structuredContent: { job: retryJob } } = await call("open_panel", { title: "Pre-output retry" });
+    const t1Raw = "Step 1.\n```ccui " + retryJob + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const t1Msg = { id: "msg_rt1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: t1Raw }] };
+    const t1Reason = { type: "reasoning", encrypted_content: "stale_enc_1", summary: [] };
+    const t1Call = { id: "fc_rt1", type: "function_call", call_id: "call_rt_1", name: "lookup", arguments: "{}", status: "completed" };
+    script.push([
+      { type: "response.output_text.delta", item_id: "msg_rt1", output_index: 0, content_index: 0, delta: t1Raw },
+      { type: "response.completed", response: { id: "resp_rt_parent_1", status: "completed", output: [t1Reason, t1Msg, t1Call] } },
+    ]);
+    const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start retry flow" },
+      { originator: "codex_desktop", session_id: "sess_retry_ok" });
+    assert.equal(r1.status, 200);
+    assert.deepEqual((await call("read_updates", { job: retryJob, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+
+    const t2Raw = "```ccui " + retryJob + '\n{"key":"stage","label":"Recovered","value":2}\n```\nRecovered reply.';
+    const t2Msg = { id: "msg_rt2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: t2Raw }] };
+    script.push([
+      { type: "response.created", response: { id: "resp_rt_fail_1", status: "in_progress", output: [] } },
+      encryptedFailure(),
+    ]);
+    script.push([
+      { type: "response.output_text.delta", item_id: "msg_rt2", output_index: 0, content_index: 0, delta: t2Raw },
+      { type: "response.completed", response: { id: "resp_rt_ok_2", status: "completed", output: [t2Msg] } },
+    ]);
+    const r2 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_rt_parent_1",
+      input: [{ type: "function_call_output", call_id: "call_rt_1", output: "{\"ok\":true}" }],
+    }, { originator: "codex_desktop", session_id: "sess_retry_ok" });
+    assert.equal(r2.status, 200);
+    assert.match(r2.text, /Recovered reply\./);
+    assert.doesNotMatch(r2.text, /ccui |response\.failed/);
+    assert.deepEqual((await call("read_updates", { job: retryJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "stage", label: "Recovered", value: 2 }],
+    });
+
+    // 2. Retry open throws: panel must not leak as "live"; it transitions cleanly to "interrupted".
+    const { structuredContent: { job: failJob } } = await call("open_panel", { title: "Retry open failure" });
+    const f1Raw = "```ccui " + failJob + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const f1Msg = { id: "msg_rf1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: f1Raw }] };
+    const f1Reason = { type: "reasoning", encrypted_content: "stale_enc_2", summary: [] };
+    const f1Call = { id: "fc_rf1", type: "function_call", call_id: "call_rf_1", name: "lookup", arguments: "{}", status: "completed" };
+    script.push([
+      { type: "response.output_text.delta", item_id: "msg_rf1", output_index: 0, content_index: 0, delta: f1Raw },
+      { type: "response.completed", response: { id: "resp_rf_parent_1", status: "completed", output: [f1Reason, f1Msg, f1Call] } },
+    ]);
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start failing retry" },
+      { originator: "codex_desktop", session_id: "sess_retry_fail" });
+    assert.equal((await call("read_updates", { job: failJob, since: 0 })).structuredContent.status, "live");
+
+    script.push([
+      { type: "response.created", response: { id: "resp_rf_fail_1", status: "in_progress", output: [] } },
+      encryptedFailure(),
+    ]);
+    script.push(() => { throw new Error("retry upstream unavailable"); });
+    await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_rf_parent_1",
+      input: [{ type: "function_call_output", call_id: "call_rf_1", output: "{\"ok\":true}" }],
+    }, { originator: "codex_desktop", session_id: "sess_retry_fail" });
+    assert.equal((await call("read_updates", { job: failJob, since: 1 })).structuredContent.status, "interrupted");
+    assert.equal(script.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
 });

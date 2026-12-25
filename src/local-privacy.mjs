@@ -310,6 +310,7 @@ export function createLocalPrivacy(options = {}) {
       markRequestObservation({ privacy_ms: elapsed, privacy_state: cancelled ? "cancelled" : "failed" });changes.changed();throw failure;
     } finally { clearTimeout(timer);textKeys?.clear(); }
     if (signal?.aborted) { session.release();throw signal.reason; }
+    body = null;
     let imageResult = null;
     if (saved.images && requestHasInlineImages(session.body, protocol)) {
       const ppocrSupported = isPpocrSupported();
@@ -383,11 +384,14 @@ export function createLocalPrivacy(options = {}) {
       lastCheck = { state: "checked", mode: saved.mode, at: new Date().toISOString(), elapsed_ms: elapsed, count: session.count, wait_budget_ms: budget, ...(imageSummary || {}), ...(timing ? { timing } : {}) };
     }
     changes.changed();
-    if (onSession) { onSession(session);return session.body; }
+    const masked = session.body;
+    if (onSession) { onSession(session);return masked; }
+    session.body = null;
     if (res && session.count) attachSession(res, session);
-    return session.body;
+    return masked;
   }
   function attachSession(res, session) {
+      session.body = null;
       let current = responses.get(res);
       if (!current) {
         const sessions = [];
@@ -789,17 +793,25 @@ export function createLocalPrivacy(options = {}) {
     async prepareSession(body, context) {
       let session;
       const masked = await prepare(body, { ...context, onSession: value => { session = value; } });
-      return (session?.count ? observePrivacyDelivery(session) : session) || { body: masked, count: 0, restoreText: value => value, restoreValue: value => value, restoreToolValue: value => value, release() {} };
+      if (!session) return { body: masked, count: 0, restoreText: value => value, restoreValue: value => value, restoreToolValue: value => value, release() {} };
+      if (!session.count) return session;
+      const observed = observePrivacyDelivery(session);
+      session.body = null;
+      return observed;
     },
     wrap(fn, context) {
       if (!fn) return fn;
       const policy = context.res && policies.get(context.res) || settings();if (context.res) policies.set(context.res, policy);
       if (!policy.enabled) return fn;
       return async (body, options = {}) => {
-        const masked = await prepare(body, { ...context, policy, signal: options.signal });
+        let masked = await prepare(body, { ...context, policy, signal: options.signal });
         if (options.signal?.aborted) throw options.signal.reason;
         if (!settings().enabled) model.stop();
-        return fn(masked, masked === body ? options : { ...options, bodyText: undefined });
+        const pending = fn(masked, masked === body ? options : { ...options, bodyText: undefined });
+        body = undefined;
+        masked = undefined;
+        options = undefined;
+        return pending;
       };
     },
     restoreResponse: (res, value) => responses.get(res)?.restoreValue(value) || value,

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -497,4 +498,145 @@ test("repeated short conversation texts between 32 and 255 chars reuse rule_cach
   const afterSecond = f.privacy.snapshot().rule_cache;
   assert.equal(afterSecond.scans, 1);
   assert.equal(afterSecond.hits, 1);
+});
+
+test("wrap and attachSession do not retain request bodies during streaming while restoration keeps working", t => {
+  const f = fixture(t);
+  const localPrivacyUrl = new URL("../src/local-privacy.mjs", import.meta.url).href;
+  const userSettingsUrl = new URL("../src/user-settings.mjs", import.meta.url).href;
+  execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { EventEmitter } from "node:events";
+    import fs from "node:fs";
+    import { createLocalPrivacy } from ${JSON.stringify(localPrivacyUrl)};
+    import { userSettingsPath } from ${JSON.stringify(userSettingsUrl)};
+
+    const options = { home: ${JSON.stringify(f.options.home)}, env: {} };
+    fs.writeFileSync(userSettingsPath(options), JSON.stringify({ privacy_enabled: true }));
+    const model = {
+      snapshot: () => ({ state: "ready" }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => texts.map(() => []),
+      stop() {},
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    };
+    const privacy = createLocalPrivacy({ ...options, model });
+    try {
+      const secret = "ghp_" + "r".repeat(36);
+      const chunks = [];
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headersSent: false,
+        writeHead(code) { this.statusCode = code; this.headersSent = true; return this; },
+        write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
+        end(chunk) { if (chunk !== undefined) chunks.push(Buffer.from(chunk)); this.emit("finish"); },
+        removeHeader() {},
+        getHeader() {},
+      });
+      let originalRef, maskedRef, placeholder;
+      const wrapped = privacy.wrap(async (masked) => {
+        maskedRef = new WeakRef(masked);
+        const match = masked.input.match(/\\{\\{CCDX_[a-f0-9]{24}\\}\\}/);
+        assert.ok(match, "expected masked placeholder token");
+        placeholder = match[0];
+        return { ok: true };
+      }, { res, protocol: "responses", client: "codex" });
+
+      await (async () => {
+        const original = {
+          model: "gpt-5.6-sol",
+          stream: true,
+          instructions: "P".repeat(2 * 1024 * 1024),
+          input: "secret=" + secret,
+        };
+        originalRef = new WeakRef(original);
+        const reply = await wrapped(original, { bodyText: "B".repeat(2 * 1024 * 1024) });
+        assert.equal(reply.ok, true);
+      })();
+
+      // Keep the streaming response open while verifying neither request body is pinned.
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (let i = 0; i < 30; i++) {
+        await new Promise(setImmediate);
+        global.gc();
+      }
+      assert.equal(originalRef.deref(), undefined, "wrap retained original request body during open stream");
+      assert.equal(maskedRef.deref(), undefined, "attachSession/wrap retained masked request body during open stream");
+
+      // Restoration must still work on both live SSE writes and restoreResponse().
+      const restoredObj = privacy.restoreResponse(res, {
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "val=" + placeholder }] }],
+      });
+      assert.equal(restoredObj.output[0].content[0].text, "val=" + secret);
+
+      const sseEvent = { type: "response.output_text.delta", delta: "stream=" + placeholder };
+      res.write("event: response.output_text.delta\\ndata: " + JSON.stringify(sseEvent) + "\\n\\n");
+      res.end();
+      const streamed = Buffer.concat(chunks).toString("utf8");
+      assert.ok(streamed.includes("stream=" + secret), "SSE stream restoration failed");
+      assert.ok(!streamed.includes(placeholder), "placeholder leaked into restored stream");
+    } finally {
+      privacy.close();
+    }
+  `], { timeout: 15_000, stdio: "pipe" });
+});
+
+test("prepareSession releases inner session body once caller clears session.body while preserving restoration", t => {
+  const f = fixture(t);
+  const localPrivacyUrl = new URL("../src/local-privacy.mjs", import.meta.url).href;
+  const userSettingsUrl = new URL("../src/user-settings.mjs", import.meta.url).href;
+  execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { createLocalPrivacy } from ${JSON.stringify(localPrivacyUrl)};
+    import { userSettingsPath } from ${JSON.stringify(userSettingsUrl)};
+
+    const options = { home: ${JSON.stringify(f.options.home)}, env: {} };
+    fs.writeFileSync(userSettingsPath(options), JSON.stringify({ privacy_enabled: true }));
+    const model = {
+      snapshot: () => ({ state: "ready" }),
+      installed: async () => true,
+      download: async () => {},
+      load: async () => {},
+      find: async texts => texts.map(() => []),
+      stop() {},
+      remove: async () => {},
+      close() {},
+      busy: () => false,
+    };
+    const privacy = createLocalPrivacy({ ...options, model });
+    try {
+      const secret = "ghp_" + "s".repeat(36);
+      let session, maskedRef, placeholder;
+      await (async () => {
+        const original = {
+          request: {
+            contents: [{ role: "user", parts: [{ text: "token=" + secret }, { text: "X".repeat(2 * 1024 * 1024) }] }],
+          },
+        };
+        session = await privacy.prepareSession(original, { protocol: "gemini", client: "gemini" });
+        assert.ok(session.count > 0);
+        assert.ok(session.body?.request?.contents?.[0]?.parts?.[0]?.text);
+        maskedRef = new WeakRef(session.body);
+        placeholder = session.body.request.contents[0].parts[0].text.match(/\\{\\{CCDX_[a-f0-9]{24}\\}\\}/)[0];
+        // Caller drops session.body after handing payload to upstream (matching antigravity-handler).
+        session.body = null;
+      })();
+
+      for (let i = 0; i < 30; i++) {
+        await new Promise(setImmediate);
+        global.gc();
+      }
+      assert.equal(maskedRef.deref(), undefined, "observed prepareSession wrapper retained inner session.body");
+      assert.equal(session.restoreText("got=" + placeholder), "got=" + secret);
+      assert.deepEqual(session.restoreValue({ text: placeholder }), { text: secret });
+      session.release();
+    } finally {
+      privacy.close();
+    }
+  `], { timeout: 15_000, stdio: "pipe" });
 });

@@ -4,7 +4,8 @@ import { createCcuiProjection } from "./stream.mjs";
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
 export const CCUI_MAX_KEYS = 64;
-const maxTotalUpdates = 2048;
+export const CCUI_MAX_TOTAL_UPDATES = 2048;
+const maxTotalUpdates = CCUI_MAX_TOTAL_UPDATES;
 export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
 export const CCUI_METRIC_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
@@ -101,11 +102,11 @@ function panelDefinition({ title, range, calculation } = {}) {
     }
     const aligned = alignRange(min, max, step, value);
     if (!aligned) throw Error("Provide a valid range label, bounds, step, and initial value.");
-    definition.range = { label: name.trim(), min, max, step, value: aligned.value };
+    definition.range = { label: name.trim(), min, max: aligned.effectiveMax, step, value: aligned.value };
     if (aligned.adjustedFrom !== null || !aligned.maxReachable) {
       adjustments = {
         ...(aligned.adjustedFrom !== null ? { snappedValueFrom: aligned.adjustedFrom } : {}),
-        ...(!aligned.maxReachable ? { effectiveMax: aligned.effectiveMax } : {}),
+        ...(!aligned.maxReachable ? { adjustedMaxFrom: max, effectiveMax: aligned.effectiveMax } : {}),
       };
     }
   }
@@ -219,12 +220,13 @@ export function createCcuiPanels(now = Date.now) {
     projection(requestContext = null) {
       if (!panels.size) return null;
       prune();
-      if (![...panels.values()].some(panel => panel.status === "live" && !panel.owner)) return null;
-      const owner = {};
-      const claimed = new Map();
       const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
       const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
       const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
+      const isSuppressibleTerminal = panel => panel.status !== "live" && panel.scope !== null && scopeMatches(panel.scope);
+      if (![...panels.values()].some(panel => (panel.status === "live" && !panel.owner) || isSuppressibleTerminal(panel))) return null;
+      const owner = {};
+      const claimed = new Map();
       if (requestContext && reqSource !== null) {
         for (const [job, panel] of panels) {
           if (panel.status !== "live" || panel.owner || !panel.continuation) continue;
@@ -249,7 +251,10 @@ export function createCcuiPanels(now = Date.now) {
         claim(job) {
           if (claimed.has(job)) return true;
           const panel = get(job);
-          if (!panel || panel.status !== "live" || panel.owner) return false;
+          if (!panel) return false;
+          // Suppress protocol fences for same-scope terminal panels without mutating them (e.g. client retry after 503).
+          if (isSuppressibleTerminal(panel)) return true;
+          if (panel.status !== "live" || panel.owner) return false;
           if (panel.scope && !scopeMatches(panel.scope)) return false;
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
@@ -295,6 +300,7 @@ export function createCcuiPanels(now = Date.now) {
             panel.continuation = null;
             panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
           }
+          claimed.clear();
         },
       });
     },

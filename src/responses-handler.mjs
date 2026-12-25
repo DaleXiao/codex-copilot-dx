@@ -390,6 +390,8 @@ async function handleResponsesChatRoute(res, options, ctx) {
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
+  let ccui = ccuiProjection?.() || null;
+  try {
   const chatModel = (Array.isArray(modelRegistry?.models) ? modelRegistry.models : modelRegistry?.models?.data)
     ?.find(model => model?.id === upstreamModel);
   const rawSupport = chatModel?.capabilities?.supports;
@@ -546,7 +548,6 @@ async function handleResponsesChatRoute(res, options, ctx) {
       await endStreamWithError(res, error || new Error(errMsg), abort, streamMetadata);
     };
     let successful = false;
-    let ccui = null;
     let completedResponse = null;
     try {
       let opened;
@@ -562,7 +563,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
         await onStreamError(statusCode, error?.message || "Upstream request failed", error);
         return;
       }
-      ccui = ccuiProjection?.();
+      ccui ||= ccuiProjection?.() || null;
       let { upstream, errorText, chatReq: openedChatReq } = opened;
       opened = undefined;
       // Pass only stream metadata into forwardToChat when the upstream Response is
@@ -623,6 +624,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
       if (ccui) {
         const outcome = ccuiResponseOutcome(completedResponse);
         ccui.finish(outcome.status, outcome.continuation);
+        ccui = null;
       }
       keepalive.stop();
     }
@@ -655,11 +657,12 @@ async function handleResponsesChatRoute(res, options, ctx) {
     ...(carbonBridge ? { toolAdapter: carbonBridge } : {}),
   });
   if (response.status === "completed" || response.status === "incomplete") {
-    const ccui = ccuiProjection?.();
+    ccui ||= ccuiProjection?.() || null;
     if (ccui) {
       response = ccui.response(response, true);
       const outcome = ccuiResponseOutcome(response);
       ccui.finish(outcome.status, outcome.continuation);
+      ccui = null;
     }
   }
   markToolActivity(response);
@@ -669,6 +672,12 @@ async function handleResponsesChatRoute(res, options, ctx) {
   recordResponsesUsage({ surface: prepared.surface, mode: "json", model: upstreamModel, response, event: response });
   res.writeHead(200, safeUpstreamResponseHeaders(upstream.headers, { contentType: "application/json" }));
   res.end(JSON.stringify(response));
+  } finally {
+    if (ccui) {
+      ccui.finish("interrupted");
+      ccui = null;
+    }
+  }
 }
 
 export function createResponsesHandler(options) {

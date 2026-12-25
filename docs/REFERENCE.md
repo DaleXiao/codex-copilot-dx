@@ -906,15 +906,14 @@ open time, the caller declares any range control and optional calculation that
 multiplies the control value by a named numeric row. If a range starting value
 does not align with `min` and `step`, CCDX aligns it to the slider's step grid
 and reports the effective value back to the caller so prose and UI stay in
-sync. Changes to the control remain local to the same panel.
+sync. The slider maximum is the highest value reachable on that step grid. Changes to the control remain local to the same panel.
 
 Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
 default. Enabling the switch registers the local MCP endpoint in the Codex
 profile. Start a new Codex Desktop conversation to use the tools.
 Turning the switch off prevents new panels. Mounted panels can finish reading
 their updates. The gateway keeps panel state in memory for up to 30 minutes and
-tracks up to 64 keyed metric rows per panel, updating existing keys in place
-and reporting incomplete fences, dropped updates, or ignored lines in the card.
+tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card.
 
 Use CCUI for interactive numeric answers that can be opened before their data
 arrives. The panel tool supplies the response format, limits, and job key. CCDX

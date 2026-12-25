@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequestAbort, readJsonBody, sendJsonError } from "../http-transport.mjs";
-import { CCUI_LABEL_LIMIT, CCUI_MAX_KEYS, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
+import { CCUI_LABEL_LIMIT, CCUI_MAX_KEYS, CCUI_MAX_TOTAL_UPDATES, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
 
 export const CCUI_MCP_PATH = "/mcp/ccui";
 const resourceUri = "ui://ccui/panel.html";
@@ -81,14 +81,16 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
             "The panel is ready for live updates. Open the update fence with this exact line:",
             "```ccui " + data.job,
             `Emit one JSON object per line with fields "key", "label", and "value".`,
-            `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
+            `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys and ${CCUI_MAX_TOTAL_UPDATES} total updates per panel; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
             "Close with matching backticks (```) on its own line and keep prose explanations outside the fence. Updates stay live across intermediate tool calls until the final answer. Never claim local slider changes modified external data.",
             ...(data.calculation ? [`Publish the input for the declared calculation using the exact key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
             ...(adjustments?.snappedValueFrom !== undefined
               ? [`Initial range value was aligned from ${adjustments.snappedValueFrom} to ${data.range.value} to match min ${data.range.min} and step ${data.range.step}. Use ${data.range.value} in your prose.`]
               : []),
             ...(adjustments?.effectiveMax !== undefined
-              ? [`Maximum selectable slider value is ${adjustments.effectiveMax} for min ${data.range.min} and step ${data.range.step}.`]
+              ? [adjustments.adjustedMaxFrom !== undefined
+                ? `Range max was adjusted from ${adjustments.adjustedMaxFrom} to ${adjustments.effectiveMax} to match min ${data.range.min} and step ${data.range.step}. Maximum selectable slider value is ${adjustments.effectiveMax}.`
+                : `Maximum selectable slider value is ${adjustments.effectiveMax} for min ${data.range.min} and step ${data.range.step}.`]
               : []),
           ];
           return { structuredContent: data, content: [{ type: "text", text: lines.join("\n") }] };

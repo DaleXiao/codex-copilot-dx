@@ -8,9 +8,11 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { startClaudeGateway } from "../src/claude-gateway.mjs";
 import { readClientGatewayKeys } from "../src/client-gateway-keys.mjs";
+import { createConversationSourceGuard } from "../src/conversation-source-guard.mjs";
 import { copilotMessages } from "../src/copilot-messages.mjs";
 import { copilotResponsesMessages, safeBlockTypeToken, safePdfFilename } from "../src/copilot-messages-responses.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
+import { createMessagesHistoryTransfer } from "../src/messages-history-transfer.mjs";
 import { createProviderRuntime } from "../src/provider-runtime.mjs";
 import { createGithubProvider } from "../src/providers/github.mjs";
 
@@ -1768,5 +1770,159 @@ test("Unsupported content blocks include sanitized bounded blockType diagnostics
         },
       );
     }
+  }
+});
+
+test("Messages history transfer accepts search_result blocks in user and tool_result turns and rejects unsupported nested content or source-owned state", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-search-result-transfer-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const headers = { "x-conversation-id": "search-result-session" };
+  let guard = createConversationSourceGuard(options);
+  let transfer = createMessagesHistoryTransfer(options);
+  const prepare = (profile, body) => guard("generic-native-client", profile, body, headers, "b".repeat(64), {
+    profiles: ["source-one", "source-two"],
+    prepare: input => transfer.prepare(input),
+  });
+
+  const userSearchBlock = {
+    type: "search_result",
+    source: "https://docs.example.com/search-result",
+    title: "Search Guide",
+    citations: { enabled: true },
+    content: [{ type: "text", text: "Result excerpt", cache_control: { type: "ephemeral" } }],
+  };
+  const toolSearchBlock = {
+    type: "search_result",
+    source: "https://docs.example.com/tool-search",
+    title: "Tool Search Guide",
+    content: [{ type: "text", text: "Tool result excerpt" }],
+  };
+
+  // Seed conversation on source-one.
+  const seed = await prepare("source-one", {
+    model: "model-one",
+    messages: [{ role: "user", content: [structuredClone(userSearchBlock)] }],
+  });
+  await seed?.commit();
+  seed?.release();
+
+  // Switch to source-two with search_result in both a user message and a completed tool_result.
+  const switched = {
+    model: "model-two",
+    messages: [
+      { role: "user", content: [structuredClone(userSearchBlock)] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "source-one thought", signature: "sig-one" },
+          { type: "tool_use", id: "call_sr_1", name: "Lookup", input: { query: "guide" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_sr_1", content: [structuredClone(toolSearchBlock)] }],
+      },
+      { role: "assistant", content: [{ type: "text", text: "Summary from search results." }] },
+      { role: "user", content: "Follow up" },
+    ],
+  };
+  const originalSwitched = structuredClone(switched);
+  const expectedSearchUser = structuredClone(switched.messages[0]);
+  const expectedSearchTool = structuredClone(switched.messages[2]);
+  const plan = await prepare("source-two", switched);
+  assert.deepEqual(switched.messages[0], expectedSearchUser);
+  assert.deepEqual(switched.messages[2], expectedSearchTool);
+  assert.deepEqual(switched.messages[1].content, [{ type: "tool_use", id: "call_sr_1", name: "Lookup", input: { query: "guide" } }]);
+  await plan.commit();
+  plan.release();
+
+  // Follow-up turn on source-two with changed nested cache_control preserves the signed prefix and current thinking.
+  guard = createConversationSourceGuard(options);
+  transfer = createMessagesHistoryTransfer(options);
+  const continued = structuredClone(originalSwitched);
+  delete continued.messages[0].content[0].content[0].cache_control;
+  continued.messages.push(
+    { role: "assistant", content: [{ type: "thinking", thinking: "source-two thought", signature: "sig-two" }, { type: "tool_use", id: "call_sr_2", name: "Lookup", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_sr_2", content: [structuredClone(toolSearchBlock)] }] },
+  );
+  const contPlan = await prepare("source-two", continued);
+  assert.equal(continued.messages.at(-2).content[0].signature, "sig-two");
+  contPlan.release();
+
+  // Unsupported nested content or invalid search_result shapes fail closed with 409 content_unsupported on source switch.
+  const unsupportedSearchBlocks = [
+    { type: "search_result", title: "Bad nested image", source: "https://example.com", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }] },
+    { type: "search_result", title: "Bad nested document", source: "https://example.com", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "doc" } }] },
+    { type: "search_result", title: "Bad nested thinking", source: "https://example.com", content: [{ type: "thinking", thinking: "hidden", signature: "sig" }] },
+    { type: "search_result", title: "Non-array content", source: "https://example.com", content: "plain string" },
+    { type: "search_result", title: 123, source: "https://example.com", content: [{ type: "text", text: "ok" }] },
+    { type: "search_result", title: "Bad source", source: { url: "https://example.com" }, content: [{ type: "text", text: "ok" }] },
+  ];
+  for (const badBlock of unsupportedSearchBlocks) {
+    const userCase = {
+      model: "model-one",
+      messages: [
+        { role: "user", content: [structuredClone(badBlock)] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: "switch" },
+      ],
+    };
+    await assert.rejects(
+      async () => prepare("source-one", userCase),
+      err => err.statusCode === 409 && err.code === "ccdx_history_transfer_content_unsupported",
+    );
+
+    const toolCase = {
+      model: "model-one",
+      messages: [
+        { role: "user", content: [structuredClone(userSearchBlock)] },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_bad", name: "Lookup", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_bad", content: [structuredClone(badBlock)] }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: "switch" },
+      ],
+    };
+    await assert.rejects(
+      async () => prepare("source-one", toolCase),
+      err => err.statusCode === 409 && err.code === "ccdx_history_transfer_content_unsupported",
+    );
+  }
+
+  // Source-owned state anywhere inside search_result still fails closed with 409 rebuild_required.
+  const forbiddenStateSearchBlocks = [
+    { type: "search_result", title: "Remote file", source: "https://example.com", file_id: "file_123", content: [{ type: "text", text: "ok" }] },
+    { type: "search_result", title: "Nested container", source: "https://example.com", content: [{ type: "text", text: "ok", container_id: "ctr_123" }] },
+    { type: "search_result", title: "Encrypted", source: "https://example.com", citations: { encrypted_content: "opaque" }, content: [{ type: "text", text: "ok" }] },
+    { type: "search_result", title: "Compaction", source: "https://example.com", content: [{ type: "compaction", encrypted_content: "opaque" }] },
+  ];
+  for (const stateBlock of forbiddenStateSearchBlocks) {
+    const userState = {
+      model: "model-one",
+      messages: [
+        { role: "user", content: [structuredClone(stateBlock)] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: "switch" },
+      ],
+    };
+    await assert.rejects(
+      async () => prepare("source-one", userState),
+      err => err.statusCode === 409 && err.code === "ccdx_history_transfer_rebuild_required",
+    );
+
+    const toolState = {
+      model: "model-one",
+      messages: [
+        { role: "user", content: [structuredClone(userSearchBlock)] },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_state", name: "Lookup", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_state", content: [structuredClone(stateBlock)] }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: "switch" },
+      ],
+    };
+    await assert.rejects(
+      async () => prepare("source-one", toolState),
+      err => err.statusCode === 409 && err.code === "ccdx_history_transfer_rebuild_required",
+    );
   }
 });

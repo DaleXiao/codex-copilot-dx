@@ -315,3 +315,220 @@ test("Responses compression absorbs encrypted reasoning attached to a completed 
   };
   assert.throws(() => planContextCompaction(standalone, { protocol: "responses", ...limits }), { code: "ccdx_compaction_protected_history" });
 });
+
+test("Responses compression compresses plain-text agent_message items while keeping opaque/binary agent_message items protected", () => {
+  const plainParts = {
+    type: "agent_message",
+    id: "amsg_parts",
+    author: "worker",
+    recipient: "root",
+    content: [{ type: "output_text", text: "Completed static check on auth.mjs" }],
+  };
+  const plainString = {
+    type: "agent_message",
+    id: "amsg_str",
+    author: "worker",
+    recipient: "root",
+    content: "All unit checks passed",
+  };
+  const sealedTop = {
+    type: "agent_message",
+    author: "root",
+    recipient: "worker",
+    encrypted_content: "opaque-delegated-task",
+    content: [{ type: "input_text", text: "NEW_TASK" }],
+  };
+  const sealedPart = {
+    type: "agent_message",
+    author: "root",
+    recipient: "worker",
+    content: [{ type: "input_text", text: "NEW_TASK" }, { type: "encrypted_content", encrypted_content: "whole-task" }],
+  };
+  const imageAgent = {
+    type: "agent_message",
+    author: "reviewer",
+    recipient: "root",
+    content: [{ type: "input_text", text: "Screenshot attached" }, { type: "input_image", image_url: "data:image/png;base64,AA==" }],
+  };
+
+  // Transcript where all assistant turns are plain-text agent_message items compresses cleanly.
+  const allAgentBody = {
+    model: "gpt-5.6-sol",
+    input: [
+      { type: "message", role: "user", content: "Audit auth.mjs" },
+      plainParts,
+      plainString,
+      { type: "message", role: "user", content: "Continue" },
+    ],
+  };
+  const plan = planContextCompaction(allAgentBody, { protocol: "responses", ...limits });
+  assert.equal(plan.selected_items, 2);
+  assert.equal(plan.preserved_items, 2);
+  assert.match(plan.chunks.join(""), /Completed static check on auth\.mjs/);
+  assert.match(plan.chunks.join(""), /All unit checks passed/);
+  const rewritten = plan.rewrite("auth.mjs audited").input;
+  assert.equal(rewritten.length, 3);
+  assert.strictEqual(rewritten[0], allAgentBody.input[0]);
+  assert.strictEqual(rewritten[2], allAgentBody.input[3]);
+
+  // Opaque/binary agent_message items remain protected and are never summarized or dropped.
+  const mixedBody = {
+    model: "gpt-5.6-sol",
+    input: [
+      { type: "message", role: "user", content: "Start" },
+      plainParts,
+      sealedTop,
+      sealedPart,
+      imageAgent,
+      { type: "message", role: "user", content: "Next" },
+    ],
+  };
+  const mixedPlan = planContextCompaction(mixedBody, { protocol: "responses", ...limits });
+  assert.equal(mixedPlan.selected_items, 1);
+  assert.doesNotMatch(mixedPlan.chunks.join(""), /opaque-delegated-task|whole-task|Screenshot attached/);
+  const mixedOut = mixedPlan.rewrite("summary").input;
+  assert.equal(mixedOut.includes(sealedTop), true);
+  assert.equal(mixedOut.includes(sealedPart), true);
+  assert.equal(mixedOut.includes(imageAgent), true);
+
+  // Only opaque agent_message items still fail closed with ccdx_compaction_protected_history.
+  assert.throws(
+    () => planContextCompaction({
+      model: "gpt-5.6-sol",
+      input: [
+        { type: "message", role: "user", content: "Start" },
+        sealedTop,
+        { type: "message", role: "user", content: "Next" },
+      ],
+    }, { protocol: "responses", ...limits }),
+    { code: "ccdx_compaction_protected_history" },
+  );
+});
+
+test("Responses compaction falls back to plain-text summary on vague param:input and Codex item schema 400/422 rejections without poisoning the native cache", async () => {
+  const cases = [
+    {
+      label: "vague 400 param:input invalid_request_error",
+      status: 400,
+      payload: { error: { type: "invalid_request_error", param: "input", message: "Invalid input" } },
+    },
+    {
+      label: "400 input[2].type enum rejection for agent_message",
+      status: 400,
+      payload: { error: { message: "input[2].type must be one of 'message', 'function_call', 'function_call_output'" } },
+    },
+    {
+      label: "422 input[2].type enum rejection for custom_tool_call",
+      status: 422,
+      payload: { error: { type: "invalid_request_error", param: "input[2].type", message: "Invalid value: 'custom_tool_call'" } },
+    },
+    {
+      label: "422 Unknown variant agent_message",
+      status: 422,
+      payload: { error: { message: "Unknown variant 'agent_message', expected one of 'message', 'function_call'" } },
+    },
+    {
+      label: "400 Unsupported input item type",
+      status: 400,
+      payload: { error: { message: "Unsupported input item type" } },
+    },
+  ];
+
+  for (const entry of cases) {
+    const service = createContextCompactionService({ recordUsageFn() {} });
+    let nativeCalls = 0;
+    let summaryCalls = 0;
+    const base = {
+      ...serviceInput("responses"),
+      body: {
+        model: "m",
+        input: [
+          { type: "message", role: "user", content: "keep requirements" },
+          { type: "agent_message", author: "worker", recipient: "root", content: [{ type: "output_text", text: "verified old work" }] },
+          { type: "custom_tool_call", call_id: "c1", name: "apply_patch", input: "patch" },
+          { type: "custom_tool_call_output", call_id: "c1", output: "patched ok" },
+          { type: "message", role: "user", content: "continue" },
+        ],
+      },
+    };
+    const first = await service.run({
+      ...base,
+      native: async () => {
+        nativeCalls++;
+        return Response.json(entry.payload, { status: entry.status });
+      },
+      summarize: async () => {
+        summaryCalls++;
+        return { text: "plain-text fallback summary", usage: { input_tokens: 12, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } } };
+      },
+    });
+    assert.equal(first.status, 200, entry.label);
+    assert.equal(nativeCalls, 1, entry.label);
+    assert.equal(summaryCalls, 1, entry.label);
+    const data = await first.json();
+    const sealed = data.output.find(item => item.type === "compaction");
+    assert.ok(sealed?.encrypted_content.startsWith("ccdx-compaction-v1:"), entry.label);
+    const expanded = expandGatewayCompaction({ input: data.output }, base);
+    assert.match(JSON.stringify(expanded.input), /plain-text fallback summary/, entry.label);
+    // Input-specific rejection must NOT poison the 60s native unavailable cache.
+    assert.equal(service.snapshot().sources.some(source => source.native === "unavailable"), false, entry.label);
+
+    const nativeAccepted = Response.json({
+      id: "resp_native_ok",
+      object: "response.compaction",
+      output: [{ type: "compaction", id: "cmp_native", encrypted_content: "vendor-ok" }],
+    });
+    const second = await service.run({
+      ...base,
+      native: async () => {
+        nativeCalls++;
+        return nativeAccepted;
+      },
+      summarize: async () => assert.fail(`unexpected summary call on native-supported follow-up: ${entry.label}`),
+    });
+    assert.strictEqual(second, nativeAccepted, entry.label);
+    assert.equal(nativeCalls, 2, entry.label);
+  }
+});
+
+test("Responses compaction does NOT fall back on content policy, model, output-limit, or auth/rate-limit errors", async () => {
+  const rejected = [
+    { status: 400, payload: { error: { type: "invalid_request_error", param: "input", message: "Output blocked by content filtering policy" } } },
+    { status: 400, payload: { error: { code: "content_policy_violation", param: "input", message: "Unsafe input" } } },
+    { status: 400, payload: { error: { type: "invalid_request_error", param: "model", message: "The model 'gpt-99' does not exist" } } },
+    { status: 400, payload: { error: { type: "invalid_request_error", param: "max_output_tokens", message: "max_output_tokens invalid; at most 4096" } } },
+    { status: 400, payload: { error: { type: "invalid_request_error", message: "Too many tools; maximum number of tools is 128" } } },
+    { status: 401, payload: { error: { type: "authentication_error", param: "input", message: "Invalid input" } } },
+    { status: 403, payload: { error: { type: "permission_denied", param: "input", message: "Invalid input" } } },
+    { status: 429, payload: { error: { type: "rate_limit_error", param: "input", message: "Invalid input" } } },
+  ];
+  for (const entry of rejected) {
+    let summaries = 0;
+    const forwarded = [];
+    const upstream = Response.json(entry.payload, { status: entry.status });
+    const result = await createContextCompactionService({ recordUsageFn() {} }).run({
+      ...serviceInput("responses"),
+      native: async (_body, options) => {
+        options.onUpstreamErrorHeaders?.(entry.status);
+        return upstream;
+      },
+      summarize: async () => { summaries++; return { text: "must not run" }; },
+      options: { onUpstreamErrorHeaders: status => forwarded.push(status) },
+    });
+    assert.strictEqual(result, upstream);
+    assert.equal(summaries, 0);
+    assert.deepEqual(forwarded, [entry.status]);
+  }
+});
+
+test("Messages compaction does not fall back on vague param:input 400 errors", async () => {
+  let summaries = 0;
+  const upstream = Response.json({ error: { type: "invalid_request_error", param: "input", message: "Invalid input" } }, { status: 400 });
+  const result = await createContextCompactionService({ recordUsageFn() {} }).run({
+    ...serviceInput("messages"),
+    native: async () => upstream,
+    summarize: async () => { summaries++; return { text: "must not run" }; },
+  });
+  assert.strictEqual(result, upstream);
+  assert.equal(summaries, 0);
+});

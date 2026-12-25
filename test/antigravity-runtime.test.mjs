@@ -2634,3 +2634,66 @@ test("backlog above 20 keeps full stale count off status and activity probes whi
   assert.equal(pruned.recoveries.length, 20);
   assert.equal(pruned.stale_recoveries, 0);
 });
+
+test("native Google HTTP 200 SSE 429 errors keep exact wire bytes while surfacing structured http_errors diagnostics", async t => {
+  const f = fixture(t);
+  await f.runtime.action({ action: "enable", accept_background_copilot: true });
+  const wire = 'data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for Bearer sk-private-secret"}}\n\n';
+  const handler = f.createHandler({
+    env: {},
+    dashboardOptions: { home: f.home },
+    codexModelRegistry: { models: catalog },
+    antigravityOptions: {
+      readToken: () => "synthetic-google-sse-429",
+      googleFetch: async () => new Response(wire, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream",
+          "retry-after": "9",
+          "x-request-id": "google-sse-429",
+        },
+      }),
+    },
+  });
+  const payload = {
+    model: "gemini-native",
+    requestType: "agent",
+    request: {
+      labels: { root_cascade_id: "google-sse-429" },
+      contents: [{ role: "user", parts: [{ text: "fixture" }] }],
+    },
+  };
+  const req = Readable.from([JSON.stringify(payload)]);
+  Object.assign(req, {
+    method: "POST",
+    url: "/antigravity/v1internal:streamGenerateContent?alt=sse",
+    socket: { remoteAddress: "127.0.0.1" },
+    headers: {
+      host: "127.0.0.1",
+      "content-type": "application/json",
+      authorization: "Bearer synthetic-native-app",
+    },
+  });
+  const response = await invokeAdapterRequest({}, req, handler);
+  assert.equal(response.status, 200, response.text);
+  assert.equal(response.text, wire);
+
+  const snapshot = handler.snapshot();
+  const failure = snapshot.http_errors.recent.find(row => row.request_id === response.headers["X-Request-Id"]);
+  assert.ok(failure, "HTTP 200 embedded SSE 429 must be recorded in http_errors");
+  assert.equal(failure.http_status, 200);
+  assert.equal(failure.upstream_http_status, 429);
+  assert.equal(failure.origin, "upstream_event");
+  assert.equal(failure.code, "ccdx_antigravity_stream_failed");
+  assert.equal(failure.error_body, "structured");
+  assert.equal(failure.error_type, "RESOURCE_EXHAUSTED");
+  assert.equal(failure.upstream_code, "quota_exhausted");
+  assert.equal(failure.retry_after, "9");
+  assert.equal(failure.upstream_request_id, "google-sse-429");
+  assert.equal(failure.diagnostic_message, undefined);
+
+  const perf = snapshot.stream_performance.recent_requests.find(row => row.request_id === response.headers["X-Request-Id"]);
+  assert.equal(perf?.outcome, "failed");
+  assert.equal(perf?.origin, "upstream_event");
+  assert.equal(perf?.context?.usage_state, "missing");
+});

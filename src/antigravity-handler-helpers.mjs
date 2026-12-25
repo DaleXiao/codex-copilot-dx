@@ -129,6 +129,14 @@ export function geminiTerminalDetails(finish, { hasToolCalls = false, origin } =
   return origin ? base : undefined;
 }
 
+export function geminiStreamFailureDetails(streamError, { origin = "upstream_event" } = {}) {
+  return {
+    origin,
+    ...(streamError?.code !== undefined ? { upstreamCode: streamError.code } : {}),
+    ...(streamError?.status ? { upstreamStatus: streamError.status } : {}),
+  };
+}
+
 export function geminiFinish(candidates) {
   return candidates.find(candidate => candidate.finishReason && candidate.finishReason !== "STOP")?.finishReason
     || candidates.find(candidate => candidate.finishReason)?.finishReason;

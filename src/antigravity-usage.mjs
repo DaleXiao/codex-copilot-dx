@@ -1,7 +1,51 @@
 import { loadRuntimeConfig } from "./runtime-config.mjs";
+import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.mjs";
 
 const MAX_BYTES = loadRuntimeConfig().maxSseBufferBytes;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const SAFE_ERROR_STATUS = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+function safeErrorCode(value) {
+  return Number.isSafeInteger(value) && ((value >= 1 && value <= 16) || (value >= 400 && value <= 599))
+    ? value
+    : undefined;
+}
+
+function safeErrorStatus(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!SAFE_ERROR_STATUS.test(trimmed)) return undefined;
+  return redactDiagnosticText(trimmed) === trimmed ? trimmed : undefined;
+}
+
+function safeErrorMessage(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const bounded = boundedDiagnosticText(trimmed, { maxChars: 200, fallback: "", overflow: "" });
+  if (!bounded) return undefined;
+  const ascii = bounded.replace(/[^\x20-\x7e]+/g, " ").replace(/\s+/g, " ").trim();
+  return ascii || undefined;
+}
+
+export function googleStreamErrorEvent(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const response = value.response && typeof value.response === "object" && !Array.isArray(value.response)
+    ? value.response
+    : null;
+  const rawError = response && response.error !== undefined ? response.error : value.error;
+  if (rawError === null || rawError === undefined) return null;
+  if (typeof rawError === "string") {
+    const trimmed = rawError.trim();
+    return trimmed ? { code: undefined, status: undefined, message: safeErrorMessage(trimmed) } : null;
+  }
+  if (typeof rawError !== "object" || Array.isArray(rawError)) return null;
+  return {
+    code: safeErrorCode(rawError.code),
+    status: safeErrorStatus(rawError.status) ?? safeErrorStatus(rawError.type),
+    message: safeErrorMessage(rawError.message),
+  };
+}
 
 export function googleUsageEvent(value) {
   const response = value?.response || value, usage = response?.usageMetadata;
@@ -78,6 +122,7 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
     append(text.slice(start));
   };
   return {
+    get unavailable() { return unavailable; },
     push(chunk) { try { consume(decoder.decode(chunk, { stream: true })); } catch { unavailable = true;parts = [];data = []; } },
     finish() {
       try {
@@ -87,7 +132,7 @@ export function createGoogleResponseObserver({ streaming, onEvent, maxBytes = MA
           if (!skipFrame && data.length) parse(data.join("\n"));
           if (!skipFrame && rawTail && rawBytes <= maxBytes) {
             const value = parseJSON(rawTail);
-            if (value?.error && typeof value.error === "object" && !Array.isArray(value.error)) onEvent(value);
+            if (googleStreamErrorEvent(value)) onEvent(value);
           }
         } else if (!unavailable) parse(parts.join(""));
       } catch { unavailable = true; }

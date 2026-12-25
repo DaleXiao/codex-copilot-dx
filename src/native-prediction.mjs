@@ -189,7 +189,11 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   try {
     // Add the new trust before committing activation; retain the old record
     // until the commit succeeds so a failed write cannot break an existing setup.
-    trustAdded = await updatePredictionTrust(paths.store, certificate, missingPriorHash ? { priorHash: missingPriorHash } : undefined);
+    trustAdded = await updatePredictionTrust(
+      paths.store,
+      certificate,
+      missingPriorHash ? { priorHash: missingPriorHash, preservePrior: true } : undefined,
+    );
     writeSettings(next, opts);
     writePredictionDisplayPreference(true, opts);
   }
@@ -205,6 +209,9 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     const previousDirectory = predictionCertificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory) fs.rmSync(previousDirectory, { recursive: true, force: true });
   } else if (missingPriorHash) {
+    if (missingPriorHash !== certificate.hash) {
+      await updatePredictionTrust(paths.store, null, { remove: true, priorHash: missingPriorHash });
+    }
     const previousDirectory = predictionCertificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory && previousDirectory !== credentialsDirectory) {
       fs.rmSync(previousDirectory, { recursive: true, force: true });

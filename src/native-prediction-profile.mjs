@@ -180,7 +180,7 @@ export function predictionTrustMetadata() {
   return Buffer.concat([Buffer.from([10, 2, 8, 3, 18, constraints.length]), constraints]);
 }
 
-export async function updatePredictionTrust(store, certificate, { remove = false, priorHash = null } = {}) {
+export async function updatePredictionTrust(store, certificate, { remove = false, priorHash = null, preservePrior = false } = {}) {
   const hashOnlyRemove = remove && !certificate;
   if (hashOnlyRemove && (typeof priorHash !== "string" || !priorHash)) {
     throw new Error("Prediction certificate hash is required to remove trust; skipped");
@@ -219,7 +219,7 @@ export async function updatePredictionTrust(store, certificate, { remove = false
       if (priorHash && priorHash !== certificate.hash) {
         const previous = db.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(priorHash);
         if (previous && !Buffer.from(previous.trust_settings).equals(metadata)) throw new Error("Previous prediction trust was modified; it was preserved");
-        db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(priorHash);
+        if (!preservePrior) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(priorHash);
       }
       if (!existing) db.prepare("INSERT INTO certificates VALUES(?,?,?)").run(certificate.hash, certificate.der, metadata);
     }

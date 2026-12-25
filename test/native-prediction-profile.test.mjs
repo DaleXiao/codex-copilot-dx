@@ -766,3 +766,75 @@ test("existing certificate with wrong hash, corrupted PEM, or unreadable permiss
     }
   }
 });
+
+test("missing-credential recovery retains old trust record paired with old settings when settings or display preference write fails", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  const savedBefore = fs.readFileSync(paths.settings);
+
+  const seed = new DatabaseSync(paths.store);
+  seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  seed.close();
+
+  // Delete one credential file so setup takes the ENOENT recovery path.
+  fs.unlinkSync(path.join(initial.credentialsDirectory, "bridge.key"));
+
+  // Case 1: writeSettings fails after adding new trust -> old settings and old trust must stay paired.
+  await assert.rejects(
+    runPredictionCommand({
+      ...run,
+      action: "on",
+      writeSettings() {
+        throw new Error("simulated settings write failure");
+      },
+    }),
+    /simulated settings write failure/,
+  );
+  assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+  assert.equal(readPredictionSettings(opts).certificateHash, initial.certificateHash);
+  assert.deepEqual(fs.readdirSync(paths.directory).sort(), [path.basename(initial.credentialsDirectory), "settings.json"].sort());
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(
+    db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex),
+    [initial.certificateHash, "UNRELATED"].sort(),
+  );
+  db.close();
+
+  // Case 2: writePredictionDisplayPreference fails after writeSettings already overwrote settings.json.
+  const codexDir = path.join(opts.home, ".codex");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const legacyPref = path.join(codexDir, ".codex-global-state.json");
+  fs.writeFileSync(legacyPref, "{invalid-json");
+  try {
+    await assert.rejects(
+      runPredictionCommand({ ...run, action: "on" }),
+      /Codex display settings are invalid/,
+    );
+    assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+    assert.equal(readPredictionSettings(opts).certificateHash, initial.certificateHash);
+    assert.deepEqual(fs.readdirSync(paths.directory).sort(), [path.basename(initial.credentialsDirectory), "settings.json"].sort());
+    db = new DatabaseSync(paths.store, { readOnly: true });
+    assert.deepEqual(
+      db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex),
+      [initial.certificateHash, "UNRELATED"].sort(),
+    );
+    db.close();
+  } finally {
+    fs.unlinkSync(legacyPref);
+  }
+
+  // After transient write failure clears, setup completes and cleans up the old trust record + partial directory.
+  await runPredictionCommand({ ...run, action: "on" });
+  const recovered = readPredictionSettings(opts);
+  assert.equal(recovered.enabled, true);
+  assert.notEqual(recovered.certificateHash, initial.certificateHash);
+  assert.equal(fs.existsSync(initial.credentialsDirectory), false);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(
+    db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex),
+    [recovered.certificateHash, "UNRELATED"].sort(),
+  );
+  db.close();
+});

@@ -536,3 +536,233 @@ test("startNativePrediction emits a warning when the prediction certificate is e
 
   await assert.rejects(startNativePrediction({ ...run, now: expiresAtMs + 1000 }), /needs renewal/);
 });
+
+test("updatePredictionTrust supports hash-only removal and priorHash replacement while preserving modified trust", async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const firstDir = path.join(paths.directory, "credentials-first");
+  const secondDir = path.join(paths.directory, "credentials-second");
+  const firstCert = createPredictionCertificate(firstDir);
+  const secondCert = createPredictionCertificate(secondDir);
+
+  assert.equal(await updatePredictionTrust(paths.store, null, { remove: true, priorHash: firstCert.hash }), false);
+  await assert.rejects(updatePredictionTrust(paths.store, null, { remove: true }), /hash is required/);
+
+  await updatePredictionTrust(paths.store, firstCert);
+  const seed = new DatabaseSync(paths.store);
+  seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  seed.close();
+
+  assert.equal(await updatePredictionTrust(paths.store, null, { remove: true, priorHash: firstCert.hash }), true);
+  assert.equal(await updatePredictionTrust(paths.store, null, { remove: true, priorHash: firstCert.hash }), false);
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+
+  // Modified trust row must be preserved during hash-only removal and priorHash replacement.
+  await updatePredictionTrust(paths.store, firstCert);
+  db = new DatabaseSync(paths.store);
+  db.prepare("UPDATE certificates SET trust_settings=? WHERE sha256hash_hex=?").run(Buffer.from("user edit"), firstCert.hash);
+  db.close();
+
+  await assert.rejects(updatePredictionTrust(paths.store, null, { remove: true, priorHash: firstCert.hash }), /Prediction trust was modified; it was preserved/);
+  await assert.rejects(updatePredictionTrust(paths.store, secondCert, { priorHash: firstCert.hash }), /Previous prediction trust was modified; it was preserved/);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [firstCert.hash, "UNRELATED"].sort());
+  assert.equal(Buffer.from(db.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(firstCert.hash).trust_settings).toString(), "user edit");
+  db.close();
+
+  // Unmodified priorHash row is atomically replaced with the new certificate.
+  db = new DatabaseSync(paths.store);
+  db.prepare("UPDATE certificates SET trust_settings=? WHERE sha256hash_hex=?").run(predictionTrustMetadata(), firstCert.hash);
+  db.close();
+  assert.equal(await updatePredictionTrust(paths.store, secondCert, { priorHash: firstCert.hash }), true);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [secondCert.hash, "UNRELATED"].sort());
+  db.close();
+});
+
+test("prediction setup recovers when the credentials directory or a cert/key file is missing", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  writePredictionSettings({ ...initial, bridgePort: 45123 }, opts);
+
+  const seed = new DatabaseSync(paths.store);
+  seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  seed.close();
+
+  // Entire credentials directory removed -> setup generates a fresh cert and replaces orphaned trust.
+  fs.rmSync(initial.credentialsDirectory, { recursive: true, force: true });
+  await runPredictionCommand({ ...run, action: "on" });
+  const recovered = readPredictionSettings(opts);
+  assert.equal(recovered.enabled, true);
+  assert.notEqual(recovered.certificateHash, initial.certificateHash);
+  assert.notEqual(recovered.credentialsDirectory, initial.credentialsDirectory);
+  assert.equal(recovered.bridgePort, 45123);
+  assert.equal(readPredictionCertificate(recovered.credentialsDirectory, { platform: "darwin" }).hash, recovered.certificateHash);
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [recovered.certificateHash, "UNRELATED"].sort());
+  db.close();
+
+  // Single missing file (bridge.pem, ca.pem, bridge.key) -> setup recovers cleanly and cleans up the partial dir.
+  let current = recovered;
+  for (const missingFile of ["bridge.pem", "ca.pem", "bridge.key"]) {
+    const partialDir = current.credentialsDirectory;
+    fs.unlinkSync(path.join(partialDir, missingFile));
+    await runPredictionCommand({ ...run, action: "on" });
+    const next = readPredictionSettings(opts);
+    assert.equal(next.enabled, true);
+    assert.notEqual(next.certificateHash, current.certificateHash);
+    assert.notEqual(next.credentialsDirectory, partialDir);
+    assert.equal(next.bridgePort, 45123);
+    assert.equal(fs.existsSync(partialDir), false);
+    assert.equal(readPredictionCertificate(next.credentialsDirectory, { platform: "darwin" }).hash, next.certificateHash);
+    db = new DatabaseSync(paths.store, { readOnly: true });
+    assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [next.certificateHash, "UNRELATED"].sort());
+    db.close();
+    current = next;
+  }
+});
+
+test("prediction remove cleans up SQLite trust and settings when credentials directory or file is missing", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+
+  // Case 1: entire credentials directory is missing.
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  const seed = new DatabaseSync(paths.store);
+  seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+  seed.close();
+
+  fs.rmSync(initial.credentialsDirectory, { recursive: true, force: true });
+  const result = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(result.enabled, false);
+  assert.equal(result.cleanupPending, undefined);
+  const disabled = readPredictionSettings(opts);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.store, undefined);
+  assert.equal(disabled.certificateHash, undefined);
+  assert.equal(disabled.credentialsDirectory, undefined);
+  assert.equal(disabled.app, undefined);
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+
+  // Case 2: only the private key file is missing.
+  await runPredictionCommand({ ...run, action: "on" });
+  const second = readPredictionSettings(opts);
+  fs.unlinkSync(path.join(second.credentialsDirectory, "bridge.key"));
+  const secondResult = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(secondResult.enabled, false);
+  assert.equal(secondResult.cleanupPending, undefined);
+  const secondDisabled = readPredictionSettings(opts);
+  assert.equal(secondDisabled.enabled, false);
+  assert.equal(secondDisabled.store, undefined);
+  assert.equal(secondDisabled.certificateHash, undefined);
+  assert.equal(secondDisabled.credentialsDirectory, undefined);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+});
+
+test("missing credentials still preserve modified SQLite trust on both setup and remove", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const lines = [];
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output: line => lines.push(line) };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  const savedBefore = fs.readFileSync(paths.settings);
+
+  const db = new DatabaseSync(paths.store);
+  db.prepare("UPDATE certificates SET trust_settings=? WHERE sha256hash_hex=?").run(Buffer.from("user edit"), initial.certificateHash);
+  db.close();
+  fs.rmSync(initial.credentialsDirectory, { recursive: true, force: true });
+
+  // setup must refuse to delete the modified trust row and must roll back generated credentials.
+  await assert.rejects(runPredictionCommand({ ...run, action: "on" }), /Previous prediction trust was modified; it was preserved/);
+  assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+  assert.deepEqual(fs.readdirSync(paths.directory), ["settings.json"]);
+  let check = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(check.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+  assert.equal(Buffer.from(check.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(initial.certificateHash).trust_settings).toString(), "user edit");
+  check.close();
+
+  // remove disables overlay but preserves the modified trust row and reports cleanupPending.
+  const removed = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.cleanupPending, true);
+  assert.match(lines.join("\n"), /Prediction trust was modified; it was preserved/);
+  const afterRemove = readPredictionSettings(opts);
+  assert.equal(afterRemove.enabled, false);
+  assert.equal(afterRemove.certificateHash, initial.certificateHash);
+  assert.equal(afterRemove.store, initial.store);
+  check = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(check.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+  assert.equal(Buffer.from(check.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(initial.certificateHash).trust_settings).toString(), "user edit");
+  check.close();
+});
+
+test("existing certificate with wrong hash, corrupted PEM, or unreadable permissions still fails safely and preserves trust", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  const savedBefore = fs.readFileSync(paths.settings);
+
+  // Replace files in credentialsDirectory with a different valid certificate (wrong hash).
+  const foreignDir = path.join(opts.root, "foreign-cert");
+  const foreignCert = createPredictionCertificate(foreignDir);
+  assert.notEqual(foreignCert.hash, initial.certificateHash);
+  for (const name of ["bridge.pem", "ca.pem", "bridge.key"]) {
+    fs.copyFileSync(path.join(foreignDir, name), path.join(initial.credentialsDirectory, name));
+  }
+  fs.chmodSync(path.join(initial.credentialsDirectory, "bridge.key"), 0o600);
+
+  await assert.rejects(runPredictionCommand({ ...run, action: "on" }), /Existing prediction certificate changed; it was preserved/);
+  assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+  assert.equal(readPredictionCertificate(initial.credentialsDirectory, { platform: "darwin" }).hash, foreignCert.hash);
+  let db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+  db.close();
+
+  const wrongHashRemove = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(wrongHashRemove.enabled, false);
+  assert.equal(wrongHashRemove.cleanupPending, true);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+  db.close();
+
+  // Corrupted PEM must not be treated as ENOENT; both setup and remove must preserve trust.
+  writePredictionSettings(initial, opts);
+  fs.writeFileSync(path.join(initial.credentialsDirectory, "bridge.pem"), "corrupt pem data");
+  await assert.rejects(runPredictionCommand({ ...run, action: "on" }), error => error?.code !== "ENOENT");
+  assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+  assert.deepEqual(fs.readdirSync(paths.directory).sort(), [path.basename(initial.credentialsDirectory), "settings.json"].sort());
+  const corruptRemove = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(corruptRemove.enabled, false);
+  assert.equal(corruptRemove.cleanupPending, true);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+  db.close();
+
+  // Non-ENOENT filesystem error (EACCES) must not trigger missing-cert recovery.
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    writePredictionSettings(initial, opts);
+    fs.copyFileSync(path.join(foreignDir, "bridge.pem"), path.join(initial.credentialsDirectory, "bridge.pem"));
+    const unreadable = path.join(initial.credentialsDirectory, "bridge.pem");
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      await assert.rejects(runPredictionCommand({ ...run, action: "on" }), error => error?.code === "EACCES");
+      const eaccesRemove = await runPredictionCommand({ ...run, action: "off" });
+      assert.equal(eaccesRemove.enabled, false);
+      assert.equal(eaccesRemove.cleanupPending, true);
+      db = new DatabaseSync(paths.store, { readOnly: true });
+      assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), [initial.certificateHash]);
+      db.close();
+    } finally {
+      fs.chmodSync(unreadable, 0o600);
+    }
+  }
+});

@@ -108,42 +108,73 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   if (action === "off") {
     // Disable the response overlay first, even when App-owned trust is busy.
     if (settings.enabled) writeSettings({ ...settings, enabled: false }, opts);
+    let missingCertificate = false;
     if (settings.certificateHash && settings.store) {
       try {
         assertCodexClosed(opts);
         await updatePredictionRoute({ ...paths, remove: true, assertClosed: () => assertCodexClosed(opts) });
-        const certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
-        if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; trust cleanup was skipped");
-        await updatePredictionTrust(settings.store, certificate, { remove: true });
+        let certificate = null;
+        try {
+          certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error;
+          missingCertificate = true;
+        }
+        if (certificate) {
+          if (certificate.hash !== settings.certificateHash) throw new Error("Prediction certificate changed; trust cleanup was skipped");
+          await updatePredictionTrust(settings.store, certificate, { remove: true });
+        } else {
+          await updatePredictionTrust(settings.store, null, { remove: true, priorHash: settings.certificateHash });
+        }
       } catch (error) {
         output(`Predictions disabled. ${error.message}. Quit Codex and run ccdx app codex prediction remove again to finish cleanup.`);
         return { ...settings, enabled: false, cleanupPending: true };
       }
     }
-    const { store, certificateHash, app, ...disabled } = settings;
+    const { store, certificateHash, app, credentialsDirectory, ...disabled } = settings;
+    const clearCredentialsDirectory = missingCertificate && Boolean(credentialsDirectory);
+    const next = {
+      ...disabled,
+      enabled: false,
+      ...(!clearCredentialsDirectory && credentialsDirectory ? { credentialsDirectory } : {}),
+      ...(platform === "win32" && app ? { app } : {}),
+    };
     // Retain the verified Windows profile binding, not its certificate trust.
     // An earlier direct launch can have created a second initialized profile.
-    if (store || certificateHash || (app && platform !== "win32")) {
-      writeSettings({ ...disabled, enabled: false, ...(platform === "win32" && app ? { app } : {}) }, opts);
+    if (store || certificateHash || clearCredentialsDirectory || (app && platform !== "win32")) {
+      writeSettings(next, opts);
     }
     try { retirePredictionIntegration(opts); }
     catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }
     output("Native predictions off. Restart Codex to clear cached predictions and its temporary route.");
-    return { ...settings, enabled: false };
+    return next;
   }
   assertCodexClosed(opts);
   inspectPredictionEnvironment(environmentOptions(opts));
   const app = await resolveApp({ ...opts, ...(platform === "win32" && settings.app?.profile ? { preferredProfile: settings.app.profile } : {}) });
   paths = predictionPaths({ ...opts, app });
   if (settings.store && settings.store !== paths.store) throw new Error("Codex profile changed; disable the previous profile before enabling another");
-  let certificate, previous, generated = false;
+  let certificate, previous = null, missingPriorHash = null, generated = false;
   let credentialsDirectory = predictionCertificateDirectory(settings, paths);
-  try { certificate = readPredictionCertificate(credentialsDirectory, { ...opts, renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS }); }
+  try {
+    certificate = readPredictionCertificate(credentialsDirectory, { ...opts, renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS });
+    if (settings.certificateHash && certificate.hash !== settings.certificateHash) {
+      throw new Error("Existing prediction certificate changed; it was preserved");
+    }
+  }
   catch (error) {
     if (error.code !== "ENOENT" && !error.message.includes("needs renewal")) throw error;
     if (settings.certificateHash) {
-      previous = readPredictionCertificate(credentialsDirectory, { ...opts, allowExpired: true });
-      if (previous.hash !== settings.certificateHash) throw new Error("Existing prediction certificate changed; it was preserved");
+      try {
+        previous = readPredictionCertificate(credentialsDirectory, { ...opts, allowExpired: true });
+      } catch (previousError) {
+        if (previousError?.code !== "ENOENT") throw previousError;
+        previous = null;
+        missingPriorHash = settings.certificateHash;
+      }
+      if (previous && previous.hash !== settings.certificateHash) {
+        throw new Error("Existing prediction certificate changed; it was preserved");
+      }
     }
     fs.mkdirSync(paths.directory, { recursive: true, mode: 0o700 });
     credentialsDirectory = fs.mkdtempSync(path.join(paths.directory, "credentials-"));
@@ -158,7 +189,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   try {
     // Add the new trust before committing activation; retain the old record
     // until the commit succeeds so a failed write cannot break an existing setup.
-    trustAdded = await updatePredictionTrust(paths.store, certificate);
+    trustAdded = await updatePredictionTrust(paths.store, certificate, missingPriorHash ? { priorHash: missingPriorHash } : undefined);
     writeSettings(next, opts);
     writePredictionDisplayPreference(true, opts);
   }
@@ -173,6 +204,11 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     await updatePredictionTrust(paths.store, previous, { remove: true });
     const previousDirectory = predictionCertificateDirectory(settings, paths);
     if (previousDirectory !== paths.directory) fs.rmSync(previousDirectory, { recursive: true, force: true });
+  } else if (missingPriorHash) {
+    const previousDirectory = predictionCertificateDirectory(settings, paths);
+    if (previousDirectory !== paths.directory && previousDirectory !== credentialsDirectory) {
+      fs.rmSync(previousDirectory, { recursive: true, force: true });
+    }
   }
   try { retirePredictionIntegration(opts); }
   catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }

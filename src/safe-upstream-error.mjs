@@ -27,18 +27,32 @@ const reasons = new Map([
   ["tool_limit_exceeded", { statuses: [400, 422], message: "The source rejected the number of tool definitions." }],
   ["reasoning_parameter_unsupported", { statuses: [400, 422], message: "The source does not support the requested reasoning parameter." }],
   ["thinking_binding_mismatch", { statuses: [400, 422], message: "The source rejected thinking blocks bound to a different conversation." }],
-  ["authentication_error", { statuses: [401], message: "The source rejected authentication." }],
-  ["permission_denied", { statuses: [403], message: "The source denied access to this model or operation." }],
+  ["authentication_error", { statuses: [401, 404], message: "The source rejected authentication." }],
+  ["permission_denied", { statuses: [403, 404], message: "The source denied access to this model or operation." }],
+  ["model_not_found", { statuses: [404], message: "The source reported that the requested model was not found." }],
+  ["deployment_not_found", { statuses: [404], message: "The source reported that the requested model deployment was not found." }],
 ]);
 const MAX_ACTIVE_READS = 4;
 let activeReads = 0;
 
 export const SAFE_UPSTREAM_REASON_CODES = new Set(reasons.keys());
 
+const SAFE_REASON_ALIASES = new Map([
+  ["model_max_prompt_tokens_exceeded", "context_length_exceeded"],
+  ["invalid_model", "model_not_found"],
+  ["deploymentnotfound", "deployment_not_found"],
+  ["invalid_api_key", "authentication_error"],
+  ["unauthorized", "authentication_error"],
+  ["unauthenticated", "authentication_error"],
+  ["access_denied", "permission_denied"],
+  ["forbidden", "permission_denied"],
+]);
+
 export function safeUpstreamReason(code, status, { stream = false } = {}) {
-  if (code === "model_max_prompt_tokens_exceeded") code = "context_length_exceeded";
-  const reason = typeof code === "string" ? reasons.get(code) : null;
-  return reason && (stream || reason.statuses.includes(status)) ? { code, message: reason.message } : null;
+  const normalized = typeof code === "string" ? code.trim().toLowerCase() : "";
+  const canonical = SAFE_REASON_ALIASES.get(normalized) || normalized;
+  const reason = canonical ? reasons.get(canonical) : null;
+  return reason && (stream || reason.statuses.includes(status)) ? { code: canonical, message: reason.message } : null;
 }
 
 function safeUpstreamParameter(value){
@@ -164,6 +178,15 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
   return Boolean(matchResponsesInputItemRejection(message));
 }
 
+export const COMPACTION_404_NON_FALLBACK_CODES = new Set([
+  "model_not_found", "invalid_model", "deployment_not_found", "deploymentnotfound",
+  "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated",
+  "permission_denied", "access_denied", "forbidden",
+]);
+export const COMPACTION_404_ROUTE_UNSUPPORTED_TEXT = /(?:\b(?:invalid\s+url|unknown\s+url|unknown\s+endpoint|route\s+not\s+found|endpoint\s+not\s+found|path\s+not\s+found)\b|\bcompaction\s+(?:endpoint|route|api)\s+(?:not\s+found|does\s+not\s+exist|unavailable)\b)/i;
+export const COMPACTION_404_DEPLOYMENT_MISSING_TEXT = /(?:\bdeployment\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bdeployment\b)/i;
+export const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\bmodel\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bmodel\b)/i;
+
 const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
 
 export function classifyUpstreamError(value,status){
@@ -195,6 +218,10 @@ export function classifyUpstreamError(value,status){
         ||/invalid url.*\/responses\/compact|(?:compaction|\/responses\/compact).{0,40}(?:not supported|unsupported|not implemented|unavailable)/i.test(text)
       )
     ))code="compaction_unavailable";
+  }
+  if(!explicitStructured&&!code&&status===404&&!COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(text)){
+    if(COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(text))code="deployment_not_found";
+    else if(COMPACTION_404_MODEL_MISSING_TEXT.test(text))code="model_not_found";
   }
   const rawParam=typeof error?.param==="string"?error.param.trim():typeof error?.parameter==="string"?error.parameter.trim():"";
   const detail = !explicitStructured && !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;

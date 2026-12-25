@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { planContextCompaction, compactionItems, compactionMessage } from "./context-compaction-plan.mjs";
 import { CCDX_COMPACTION_PREFIX, CCDX_NATIVE_COMPACTION_PREFIX, sealContextCompaction, openContextCompaction, sealNativeCompaction, openNativeCompaction } from "./context-compaction-seal.mjs";
-import { readSafeUpstreamReason } from "./safe-upstream-error.mjs";
+import {
+  readSafeUpstreamReason,
+  COMPACTION_404_NON_FALLBACK_CODES,
+  COMPACTION_404_ROUTE_UNSUPPORTED_TEXT,
+  COMPACTION_404_DEPLOYMENT_MISSING_TEXT,
+  COMPACTION_404_MODEL_MISSING_TEXT,
+} from "./safe-upstream-error.mjs";
 import { currentRequestContext, runWithRequestContext } from "./request-context.mjs";
 import { recordUsage } from "./usage-store.mjs";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
@@ -12,13 +18,6 @@ export const compactionScope = (provider, client, protocol) => JSON.stringify([c
 const MAX_ACTIVE = 2, MAX_SUPPORT = 128, RECOVERY_MS = 5 * 60 * 1000;
 const COMPACTION_404_MAX_BYTES = 64 * 1024, COMPACTION_404_TIMEOUT_MS = 200;
 const COMPACTION_404_INSPECTABLE_CONTENT_TYPE = /^(?:(?:application|text)\/(?:[a-z0-9._-]+\+)?json|text\/plain)(?:$|[\s;])/;
-const COMPACTION_404_ROUTE_UNSUPPORTED = /\/responses\/compact|\bcompaction\b|\binvalid\s+url\b|\bunknown\s+url\b|\bunknown\s+endpoint\b|\broute\s+not\s+found\b|\bendpoint\s+not\s+found\b/i;
-const COMPACTION_404_NON_FALLBACK_CODES = new Set([
-  "model_not_found", "invalid_model", "deployment_not_found",
-  "authentication_error", "invalid_api_key", "unauthorized",
-  "permission_denied", "access_denied",
-]);
-const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\b(?:model|deployment)\b.{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b.{0,24}\b(?:model|deployment)\b)/i;
 const fail = (code, message, statusCode = 422) => Object.assign(new Error(message), { code, statusCode });
 const cancel = response => { try { void cancelSourceResponse(response).catch(() => {}); } catch {} };
 const inputFailure = reason => ["input_length_invalid", "context_length_exceeded", "context_window_exceeded"].includes(reason?.code);
@@ -59,7 +58,6 @@ async function readBounded404Text(response, { signal, timeoutMs = COMPACTION_404
     if (!clone?.body) return null;
     const deadline = performance.now() + timeoutMs;
     timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
     const readSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     reader = sourceResponseReader(clone);
     if (!reader) return null;
@@ -117,14 +115,15 @@ function isResponsesCompaction404NonFallbackBody(text) {
   try { parsed = JSON.parse(trimmed); } catch { return false; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   const error = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error) ? parsed.error : parsed;
-  const message = typeof error.message === "string" ? error.message
-    : typeof parsed.message === "string" ? parsed.message
-      : typeof parsed.error === "string" ? parsed.error : "";
-  if (message && COMPACTION_404_ROUTE_UNSUPPORTED.test(message)) return false;
   for (const field of [error.code, error.upstream_code, error.type]) {
     if (typeof field === "string" && COMPACTION_404_NON_FALLBACK_CODES.has(field.trim().toLowerCase())) return true;
   }
-  return Boolean(message && COMPACTION_404_MODEL_MISSING_TEXT.test(message));
+  if (typeof error.code === "string" && error.code.trim().toLowerCase() === "ccdx_api_http_404") return false;
+  const message = typeof error.message === "string" ? error.message
+    : typeof parsed.message === "string" ? parsed.message
+      : typeof parsed.error === "string" ? parsed.error : "";
+  if (!message || COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(message)) return false;
+  return COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(message) || COMPACTION_404_MODEL_MISSING_TEXT.test(message);
 }
 
 async function isResponsesCompaction404NonFallback(response, options) {

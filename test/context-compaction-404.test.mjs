@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
+import { createAdapterHandler } from "../src/adapter.mjs";
+import { createApiProvider } from "../src/providers/api.mjs";
+import { createGithubProvider } from "../src/providers/github.mjs";
 import { createContextCompactionService } from "../src/context-compaction.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
+import { clearResponseHistoryForTests } from "../src/response-history.mjs";
+import { classifyUpstreamError, safeUpstreamReason } from "../src/safe-upstream-error.mjs";
 
 const serviceInput = () => ({
   body: {
@@ -161,6 +167,22 @@ test("Responses compaction passes through explicit model, deployment, auth, and 
       make: payload => new Response(JSON.stringify(payload), { status: 404, headers: { "content-type": "application/problem+json; charset=utf-8" } }),
     },
     {
+      label: "structured model_not_found takes priority over /v1/responses/compact path diagnostic",
+      payload: { error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-99' does not exist" } },
+    },
+    {
+      label: "structured model_not_found takes priority even when message mentions endpoint path",
+      payload: { error: { code: "model_not_found", message: "Endpoint not found for /v1/responses/compact" } },
+    },
+    {
+      label: "not_found_error with /v1/responses/compact path prefix and model not found message",
+      payload: { error: { type: "not_found_error", message: "POST /v1/responses/compact: model 'nonexistent-model' not found" } },
+    },
+    {
+      label: "deployment missing message mentioning /v1/responses/compact path",
+      payload: { error: { type: "not_found_error", message: "The API deployment for POST /v1/responses/compact does not exist." } },
+    },
+    {
       label: "text/plain content type carrying JSON model_not_found",
       payload: { error: { code: "model_not_found", message: "The model 'gpt-99' does not exist" } },
       make: payload => new Response(JSON.stringify(payload), { status: 404 }),
@@ -227,8 +249,19 @@ test("Responses compaction falls back to summary and caches unavailable for rout
       make: () => Response.json({ error: { type: "not_found_error", message: "Route not found" } }, { status: 404 }),
     },
     {
-      label: "route/compaction message overrides non-fallback code",
-      make: () => Response.json({ error: { code: "model_not_found", message: "Endpoint not found for /v1/responses/compact" } }, { status: 404 }),
+      label: "model compaction endpoint not found still falls back",
+      make: () => Response.json({ error: { type: "not_found_error", message: "Model compaction endpoint not found" } }, { status: 404 }),
+    },
+    {
+      label: "sanitized ccdx_api_http_404 without non-fallback upstream_code falls back even if source name says Not Found",
+      make: () => Response.json({
+        type: "error",
+        error: {
+          type: "api_error",
+          code: "ccdx_api_http_404",
+          message: "The source rejected the request (HTTP 404); no recognised technical reason was returned. Source: Not Found Proxy. Model: gpt-99. API: responses.",
+        },
+      }, { status: 404 }),
     },
     {
       label: "compaction unsupported message for model still falls back",
@@ -408,4 +441,256 @@ test("Responses compaction 404 inspection honors caller AbortSignal without cach
   assert.ok(elapsedMs < 150, `expected early abort before 200ms timeout, took ${elapsedMs}ms`);
   assert.equal(summaries, 0);
   assert.deepEqual(service.snapshot().sources, []);
+});
+
+test("safeUpstreamReason and classifyUpstreamError retain explicit 404 model/deployment/auth/permission categories without affecting 422", () => {
+  assert.equal(safeUpstreamReason("model_not_found", 404)?.code, "model_not_found");
+  assert.equal(safeUpstreamReason("invalid_model", 404)?.code, "model_not_found");
+  assert.equal(safeUpstreamReason("deployment_not_found", 404)?.code, "deployment_not_found");
+  assert.equal(safeUpstreamReason("DeploymentNotFound", 404)?.code, "deployment_not_found");
+  assert.equal(safeUpstreamReason("authentication_error", 404)?.code, "authentication_error");
+  assert.equal(safeUpstreamReason("invalid_api_key", 404)?.code, "authentication_error");
+  assert.equal(safeUpstreamReason("permission_denied", 404)?.code, "permission_denied");
+  assert.equal(safeUpstreamReason("access_denied", 404)?.code, "permission_denied");
+  // Non-404 statuses preserve existing behavior (422 model_not_found remains null).
+  assert.equal(safeUpstreamReason("model_not_found", 422), null);
+  assert.equal(classifyUpstreamError({ error: { code: "model_not_found", message: "compaction is not supported on this model" } }, 422), null);
+  // Explicit 404 structured code takes priority over path diagnostics in message.
+  assert.equal(
+    classifyUpstreamError({ error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-99' not found" } }, 404)?.code,
+    "model_not_found",
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { type: "not_found_error", message: "POST /v1/responses/compact: model 'gpt-99' not found" } }, 404)?.code,
+    "model_not_found",
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { message: "Invalid URL (POST /v1/responses/compact)" } }, 404)?.code,
+    "compaction_unavailable",
+  );
+});
+
+test("real Custom API adapter /v1/responses/compact preserves explicit 404 model/deployment/auth/permission rejections without summary fallback", async t => {
+  const model = "gpt-5-compact-test";
+  const key = "a".repeat(64);
+  const sseCompleted = text => new Response(
+    `data: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "summary_unexpected",
+        object: "response",
+        status: "completed",
+        model,
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+        usage: { input_tokens: 9, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+      },
+    })}\n\n`,
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  const compactInput = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "keep requirements" }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "verified state" }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+  ];
+
+  const passthroughCases = [
+    {
+      label: "structured model_not_found with /v1/responses/compact path diagnostic",
+      upstreamBody: { error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-5-compact-test' does not exist; secret-leak-check" } },
+      expectedCode: "model_not_found",
+    },
+    {
+      label: "not_found_error with path prefix and model not found text",
+      upstreamBody: { error: { type: "not_found_error", message: "POST /v1/responses/compact: model 'gpt-5-compact-test' not found; secret-leak-check" } },
+      expectedCode: "model_not_found",
+    },
+    {
+      label: "deployment_not_found with path diagnostic",
+      upstreamBody: { error: { code: "deployment_not_found", message: "POST /v1/responses/compact: The API deployment for this resource does not exist; secret-leak-check" } },
+      expectedCode: "deployment_not_found",
+    },
+    {
+      label: "permission_denied on 404 with path diagnostic",
+      upstreamBody: { error: { code: "permission_denied", message: "POST /v1/responses/compact: access denied; secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
+    {
+      label: "invalid_api_key on 404 with path diagnostic",
+      upstreamBody: { error: { code: "invalid_api_key", message: "POST /v1/responses/compact: invalid key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+  ];
+
+  for (const entry of passthroughCases) {
+    let phase = "ok";
+    const upstreamUrls = [];
+    const provider = createApiProvider({
+      config: {
+        id: "api_custom_404",
+        name: "Custom Proxy",
+        base_url: "https://api.test",
+        endpoints: { responses: "https://api.test/v1/responses" },
+        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
+      },
+      secrets: { get: async () => "synthetic-provider-key" },
+      env: {},
+      networkFactory: async () => ({
+        healthy: () => true,
+        close() {},
+        retire: async () => {},
+        async fetch(url) {
+          upstreamUrls.push(url);
+          if (url.endsWith("/responses/compact")) {
+            if (phase === "ok") {
+              return Response.json({
+                id: "resp_native_ok",
+                object: "response.compaction",
+                output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
+              });
+            }
+            return Response.json(entry.upstreamBody, { status: 404 });
+          }
+          return sseCompleted("must not summarize");
+        },
+      }),
+    });
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      codexClient: provider.client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const closeServer = async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      provider.close();
+      clearResponseHistoryForTests();
+    };
+    try {
+      const postCompact = () => fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
+      });
+
+      // Establish http_accepted first to prove the 404 rejection does not poison capability state.
+      const accepted = await postCompact();
+      assert.equal(accepted.status, 200, entry.label);
+      await accepted.text();
+      const beforeSources = structuredClone(compaction.snapshot().sources);
+      assert.equal(beforeSources.length, 1, entry.label);
+      assert.equal(beforeSources[0].native, "http_accepted", entry.label);
+
+      phase = "fail";
+      const rejected = await postCompact();
+      assert.equal(rejected.status, 404, entry.label);
+      const rawText = await rejected.text();
+      assert.doesNotMatch(rawText, /secret-leak-check|synthetic-provider-key/, entry.label);
+      const parsed = JSON.parse(rawText);
+      assert.equal(parsed.error.code, "ccdx_api_http_404", entry.label);
+      assert.equal(parsed.error.upstream_code, entry.expectedCode, entry.label);
+      assert.deepEqual(upstreamUrls, ["https://api.test/v1/responses/compact", "https://api.test/v1/responses/compact"], entry.label);
+      assert.equal(compaction.snapshot().summary_calls, 0, entry.label);
+      assert.deepEqual(compaction.snapshot().sources, beforeSources, entry.label);
+    } finally {
+      await closeServer();
+    }
+  }
+
+  // Real Custom API adapter STILL falls back on route/plain/HTML 404s even when the source name contains "Not Found".
+  for (const routeFailure of [
+    () => Response.json({ error: { message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
+    () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }),
+    () => new Response("<html>404</html>", { status: 404, headers: { "content-type": "text/html" } }),
+  ]) {
+    const provider = createApiProvider({
+      config: {
+        id: "api_not_found_name",
+        name: "Not Found Proxy",
+        base_url: "https://api.test",
+        endpoints: { responses: "https://api.test/v1/responses" },
+        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
+      },
+      secrets: { get: async () => "synthetic-provider-key" },
+      env: {},
+      networkFactory: async () => ({
+        healthy: () => true,
+        close() {},
+        retire: async () => {},
+        async fetch(url) {
+          if (url.endsWith("/responses/compact")) return routeFailure();
+          return sseCompleted("custom api fallback summary");
+        },
+      }),
+    });
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      codexClient: provider.client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
+      });
+      assert.equal(response.status, 200);
+      const compacted = await response.json();
+      assert.ok(compacted.output.some(item => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
+      assert.equal(compaction.snapshot().summary_calls, 1);
+      assert.equal(compaction.snapshot().sources.some(source => source.native === "unavailable"), true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      provider.close();
+      clearResponseHistoryForTests();
+    }
+  }
+
+  // Real direct/Copilot adapter entrypoint with raw 404 model_not_found + /v1/responses/compact path diagnostic.
+  let summaryHits = 0;
+  const rawPayload = { error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-5-compact-test' does not exist" } };
+  const client = {
+    getCachedModelEndpoints: () => ["/responses"],
+    async responsesCompact() { return Response.json(rawPayload, { status: 404 }); },
+    async responses() { summaryHits++; return sseCompleted("must not summarize"); },
+  };
+  const provider = createGithubProvider({ client, profileId: "test-owner" });
+  const compaction = createContextCompactionService({ recordUsageFn() {} });
+  const handler = createAdapterHandler({
+    codexClient: client,
+    provider,
+    compaction,
+    compactionKey: () => key,
+    modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+  });
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  });
+  const direct = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
+  });
+  assert.equal(direct.status, 404);
+  assert.deepEqual(await direct.json(), rawPayload);
+  assert.equal(summaryHits, 0);
+  assert.equal(compaction.snapshot().summary_calls, 0);
+  assert.deepEqual(compaction.snapshot().sources, []);
 });

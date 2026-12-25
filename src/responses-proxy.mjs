@@ -173,7 +173,9 @@ function recordResponseFailure(options, reqContext, resp, failure, {
 }
 
 async function proxyStreamingResponses(opened, res, upstream, options) {
-  while (true) {
+  let activeCcui = null;
+  let retrying = false;
+  try { while (true) {
     let {
       resp,
       errorText,
@@ -218,6 +220,12 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       await cancelSourceReader(reader).catch(() => {});
       releaseSourceReader(reader);
     };
+    if (retrying) {
+      activeCcui?.finish("retry");
+      activeCcui = null;
+      retrying = false;
+    }
+    activeCcui = options.ccuiProjection?.() || null;
     const streamState = {
       sourceResponse: resp,
       completed: null,
@@ -233,10 +241,9 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       messageIds: new Map(),
       previousResponseId: reqContext.historyParentId ?? null,
       protectCompactionResult: reqContext.protectCompactionResult,
-      ccui: options.ccuiProjection?.(),
+      ccui: activeCcui,
     };
     const transformer = createResponseSseTransformer(streamState);
-    let retrying = false;
     let holdPrelude = streamRetryEligible;
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     if (!holdPrelude) releaseStreamingRequestPayload(reqContext);
@@ -428,15 +435,18 @@ async function proxyStreamingResponses(opened, res, upstream, options) {
       prelude.length = 0;
       preludeBytes = 0;
       preludeHasTerminal = false;
-      if (streamState.ccui) {
-        if (retrying) streamState.ccui.finish("retry");
-        else {
-          const outcome = ccuiResponseOutcome(streamState.completed?.response);
-          streamState.ccui.finish(outcome.status, outcome.continuation);
-        }
+      if (!retrying && activeCcui) {
+        const outcome = ccuiResponseOutcome(streamState.completed?.response);
+        activeCcui.finish(outcome.status, outcome.continuation);
+        activeCcui = null;
       }
       keepalive.stop();
       await closeReader();
+    }
+  } } finally {
+    if (activeCcui) {
+      activeCcui.finish("interrupted");
+      activeCcui = null;
     }
   }
 }

@@ -1153,32 +1153,82 @@ test("CCUI finishes pre-output Responses failure retries cleanly on retry succes
       patches: [{ revision: 2, key: "stage", label: "Recovered", value: 2 }],
     });
 
-    // 2. Retry open throws: panel must not leak as "live"; it transitions cleanly to "interrupted".
-    const { structuredContent: { job: failJob } } = await call("open_panel", { title: "Retry open failure" });
-    const f1Raw = "```ccui " + failJob + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
-    const f1Msg = { id: "msg_rf1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: f1Raw }] };
-    const f1Reason = { type: "reasoning", encrypted_content: "stale_enc_2", summary: [] };
-    const f1Call = { id: "fc_rf1", type: "function_call", call_id: "call_rf_1", name: "lookup", arguments: "{}", status: "completed" };
-    script.push([
-      { type: "response.output_text.delta", item_id: "msg_rf1", output_index: 0, content_index: 0, delta: f1Raw },
-      { type: "response.completed", response: { id: "resp_rf_parent_1", status: "completed", output: [f1Reason, f1Msg, f1Call] } },
-    ]);
-    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start failing retry" },
-      { originator: "codex_desktop", session_id: "sess_retry_fail" });
-    assert.equal((await call("read_updates", { job: failJob, since: 0 })).structuredContent.status, "live");
+    // 2. Retry failure paths (thrown open error, HTTP non-2xx, 2xx non-SSE, and 2xx empty body) must all close the panel as "interrupted" instead of leaking "live".
+    const retryFailureCases = [
+      {
+        label: "thrown open error",
+        session: "sess_retry_throw",
+        parentId: "resp_rf_parent_throw",
+        callId: "call_rf_throw",
+        retryReply: () => { throw new Error("retry upstream unavailable"); },
+        assertReply: reply => {
+          assert.equal(reply.status, 200);
+          assert.match(reply.text, /retry upstream unavailable/);
+        },
+      },
+      {
+        label: "HTTP 503 non-2xx response",
+        session: "sess_retry_503",
+        parentId: "resp_rf_parent_503",
+        callId: "call_rf_503",
+        retryReply: () => Response.json({ error: { message: "upstream unavailable" } }, { status: 503 }),
+        assertReply: reply => {
+          assert.equal(reply.status, 503);
+          assert.match(reply.text, /upstream unavailable/);
+        },
+      },
+      {
+        label: "HTTP 200 non-SSE Content-Type",
+        session: "sess_retry_json_200",
+        parentId: "resp_rf_parent_json_200",
+        callId: "call_rf_json_200",
+        retryReply: () => Response.json({ id: "not_sse", status: "completed", output: [] }, { status: 200 }),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream_stream_content_type_invalid/);
+        },
+      },
+      {
+        label: "HTTP 200 text/event-stream without body",
+        session: "sess_retry_empty_200",
+        parentId: "resp_rf_parent_empty_200",
+        callId: "call_rf_empty_200",
+        retryReply: () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        assertReply: reply => {
+          assert.equal(reply.status, 502);
+          assert.match(reply.text, /upstream_stream_body_missing/);
+        },
+      },
+    ];
 
-    script.push([
-      { type: "response.created", response: { id: "resp_rf_fail_1", status: "in_progress", output: [] } },
-      encryptedFailure(),
-    ]);
-    script.push(() => { throw new Error("retry upstream unavailable"); });
-    await invoke(handler, "/v1/responses", {
-      model: "gpt-6.2-sol",
-      stream: true,
-      previous_response_id: "resp_rf_parent_1",
-      input: [{ type: "function_call_output", call_id: "call_rf_1", output: "{\"ok\":true}" }],
-    }, { originator: "codex_desktop", session_id: "sess_retry_fail" });
-    assert.equal((await call("read_updates", { job: failJob, since: 1 })).structuredContent.status, "interrupted");
+    for (const entry of retryFailureCases) {
+      const { structuredContent: { job: failJob } } = await call("open_panel", { title: `Retry ${entry.label}` });
+      const f1Raw = "```ccui " + failJob + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+      const f1Msg = { id: `msg_${entry.callId}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: f1Raw }] };
+      const f1Reason = { type: "reasoning", encrypted_content: `stale_${entry.callId}`, summary: [] };
+      const f1Call = { id: `fc_${entry.callId}`, type: "function_call", call_id: entry.callId, name: "lookup", arguments: "{}", status: "completed" };
+      script.push([
+        { type: "response.output_text.delta", item_id: f1Msg.id, output_index: 0, content_index: 0, delta: f1Raw },
+        { type: "response.completed", response: { id: entry.parentId, status: "completed", output: [f1Reason, f1Msg, f1Call] } },
+      ]);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `Start ${entry.label}` },
+        { originator: "codex_desktop", session_id: entry.session });
+      assert.equal((await call("read_updates", { job: failJob, since: 0 })).structuredContent.status, "live", entry.label);
+
+      script.push([
+        { type: "response.created", response: { id: `fail_${entry.callId}`, status: "in_progress", output: [] } },
+        encryptedFailure(),
+      ]);
+      script.push(entry.retryReply);
+      const reply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: entry.parentId,
+        input: [{ type: "function_call_output", call_id: entry.callId, output: "{\"ok\":true}" }],
+      }, { originator: "codex_desktop", session_id: entry.session });
+      entry.assertReply(reply);
+      assert.equal((await call("read_updates", { job: failJob, since: 1 })).structuredContent.status, "interrupted", entry.label);
+    }
     assert.equal(script.length, 0);
   } finally {
     handler.cleanup?.();

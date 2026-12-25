@@ -370,8 +370,9 @@ test("summary status bypasses provider and stream diagnostics while matching the
 async function rawHttp10Request(port, rawRequest) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
-      socket.end(rawRequest);
+      socket.write(rawRequest);
     });
+    socket.setTimeout(5000, () => socket.destroy(new Error("Timed out waiting for the HTTP/1.0 response")));
     const chunks = [];
     socket.on("data", chunk => chunks.push(chunk));
     socket.on("error", reject);

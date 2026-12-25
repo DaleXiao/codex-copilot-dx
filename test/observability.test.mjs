@@ -215,6 +215,9 @@ test("dashboard assets serve on loopback without initializing image tools or aff
   const warehouse = await invoke(handler, { url: "/tool-activity-warehouse.js", ...request });
   assert.equal(warehouse.statusCode, 200);
   assert.match(warehouse.body, /globalThis\.ccdxToolWarehouse\s*=/);
+  const delivery = await invoke(handler, { url: "/tool-activity-delivery.js", ...request });
+  assert.equal(delivery.statusCode, 200);
+  assert.match(delivery.body, /globalThis\.ccdxToolDelivery\s*=/);
   assert.doesNotMatch(dashboard.body, /globalThis\.ccdxToolLoader\s*=/);
   const loader = await invoke(handler, { url: "/tool-activity-loader.js", ...request });
   assert.equal(loader.statusCode, 200);

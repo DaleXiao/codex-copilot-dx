@@ -36,6 +36,7 @@
     "tool_style_sorter": ["Dual-lane sorter","双轨分拣"],
     "tool_style_gantry": ["Gantry transfer","龙门移载"],
     "tool_style_arm": ["Articulated robot arm","多节机械臂"],
+    "tool_style_delivery": ["Delivery rider", "外卖骑手"],
     "tool_style_warehouse": ["Warehouse pallet robots","仓库托盘机器人"],
     "tool_style_loader": ["Wheel loader","装载机装煤"],
     "tool_style_robot": ["Robot typing","机器人打字"],

@@ -13,7 +13,7 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     });
   });
   const baselineStyles = ["clock", "production", "assembly", "sorter", "gantry", "arm", "warehouse"];
-  const styles = ["clock", "vinyl", ...baselineStyles.slice(1), "loader", "robot", "pit-stop", "siege-tank"];
+  const styles = ["clock", "vinyl", ...baselineStyles.slice(1), "delivery", "loader", "robot", "pit-stop", "siege-tank"];
   const tankScriptRequested = () => performance.getEntriesByType("resource")
     .some(entry => new URL(entry.name).pathname === "/tool-activity-siege-tank.js");
   assert.equal(await page.evaluate(tankScriptRequested), false, "The tank renderer is lazy-loaded");
@@ -123,6 +123,31 @@ export async function checkToolActivity({ page, codex, metrics, performanceCheck
     };
   });
   assert.deepEqual(vinylFrames, { followsGroove: true, parksBeforeRestart: true, changesTheme: true, monochrome: true });
+  assert.equal(await page.evaluate(() => typeof globalThis.ccdxToolDelivery), "undefined", "The delivery renderer is lazy-loaded");
+  await page.selectOption("#tool-style", "delivery");
+  await page.waitForFunction(() => typeof globalThis.ccdxToolDelivery === "function" &&
+    document.getElementById("tool-stage").dataset.style === "delivery");
+  const deliveryFrames = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 450;canvas.height = 260;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const draw = globalThis.ccdxToolDelivery(context);
+    const frame = (time, reducedMotion = false, ink = "#176b3a", surface = "#ffffff") => {
+      draw("delivery", { time, reducedMotion, width: canvas.width, height: canvas.height, dpr: 1, ink, surface });
+      return context.getImageData(0, 0, canvas.width, canvas.height).data;
+    };
+    const changes = (before, after) => before.some((value, index) => value !== after[index]);
+    const start = frame(0), bend = frame(1.3);
+    const mono = frame(1.3, false, "#dddddd", "#222222");
+    const still = frame(0, true);
+    return {
+      moves: changes(start, bend),
+      sameLoopFrame: !changes(start, frame(9.6)),
+      sameReducedFrame: !changes(still, frame(5, true)),
+      monochrome: mono.every((value, i) => i % 4 !== 0 || value === mono[i+1] && value === mono[i+2]),
+    };
+  });
+  assert.deepEqual(deliveryFrames, { moves: true, sameLoopFrame: true, sameReducedFrame: true, monochrome: true });
   await page.selectOption("#tool-style", "loader");
   await page.waitForFunction(() => typeof globalThis.ccdxToolLoader === "function" &&
     document.getElementById("tool-stage").dataset.style === "loader");

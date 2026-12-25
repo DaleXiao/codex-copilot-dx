@@ -136,7 +136,7 @@ function fixture(saved, { deferLoad = false } = {}) {
     setTimeout(fn, ms) { timers.set(++sequence, { fn, at: now + ms });return sequence; }, clearTimeout: id => timers.delete(id),
     ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} },
     IntersectionObserver: class { constructor(fn) { intersection = fn; } observe() {} },
-    ccdxToolMachines: () => () => {}, ccdxToolArm: () => () => {}, ccdxToolVinyl: () => () => {}, ccdxToolWarehouse: () => () => {}, ccdxToolLoader: () => () => {}, ccdxToolRobot: () => () => {}, ccdxToolPitStop: () => () => {}, ccdxToolSiegeTank: () => () => {},
+    ccdxToolMachines: () => () => {}, ccdxToolArm: () => () => {}, ccdxToolVinyl: () => () => {}, ccdxToolWarehouse: () => () => {}, ccdxToolDelivery: () => () => {}, ccdxToolLoader: () => () => {}, ccdxToolRobot: () => () => {}, ccdxToolPitStop: () => () => {}, ccdxToolSiegeTank: () => () => {},
     ccdxLanguage: { format: (key, values = {}) => key === "model_action_label" ? dashboardLanguage.format(key, values) : `${key}:${values.count ?? ""}`, set: (target, key, values) => { target.textContent = context.ccdxLanguage.format(key, values); } } };
   runInNewContext(script, context);
   return { api: context.ccdxToolActivity, el, motion, document, frames, listeners, downloads, get draws() { return draws; }, get saved() { return saved; },
@@ -150,9 +150,9 @@ const tool = state => ({ id: "tool-one", application: "claude_app", provider: "a
 
 test("motion defaults and removed preferences migrate while valid choices remain", () => {
   for (const saved of [undefined, "orbit", "weave", "busy", "speed", "halo", "grid", "rotary", "invalid"]) assert.equal(fixture(saved).el("tool-style").value, "clock");
-  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank", "random", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
+  for (const saved of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "delivery", "loader", "robot", "pit-stop", "siege-tank", "random", "off"]) assert.equal(fixture(saved).el("tool-style").value, saved);
   const f = fixture();f.api.update(data([], [tool("waiting")]), { live: true });
-  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank"]) {
+  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "delivery", "loader", "robot", "pit-stop", "siege-tank"]) {
     f.style(style);const before = f.draws;f.advance(50);assert.ok(f.draws > before);assert.equal(f.saved, style);
     assert.equal(f.el("tool-state").textContent, "tool_waiting:1");
   }
@@ -161,11 +161,11 @@ test("motion defaults and removed preferences migrate while valid choices remain
 test("random visits each style during a long round and off collapses while keeping calls accessible", () => {
   const f = fixture("random");
   f.api.update(data([request()]), { live: true });
-  const dwell = { arm: 7200, assembly: 2800, clock: 1800, gantry: 2800, loader: 8100, "pit-stop": 11000,
+  const dwell = { arm: 7200, assembly: 2800, clock: 1800, delivery: 9600, gantry: 2800, loader: 8100, "pit-stop": 11000,
     production: 2800, robot: 1800, "siege-tank": 6500, sorter: 4400, vinyl: 22160, warehouse: 13200 };
   const stage = f.el("tool-stage");
   const visited = new Set();
-  for (let index = 0; index < 11; index++) {
+  for (let index = 0; index < Object.keys(dwell).length - 1; index++) {
     const style = stage.dataset.style;
     visited.add(style);
     f.advance(dwell[style] - 1);
@@ -195,7 +195,7 @@ test("random visits each style during a long round and off collapses while keepi
   assert.equal(fixture("off").el("tool-activity-content").hidden, true);
 });
 test("dedicated renderers load only on selection and a late load cannot animate a disabled style", () => {
-  for (const style of ["arm", "loader", "robot", "pit-stop", "siege-tank", "vinyl"]) {
+  for (const style of ["arm", "delivery", "loader", "robot", "pit-stop", "siege-tank", "vinyl"]) {
     const f = fixture("production", { deferLoad: true });
     f.api.update(data([request()]), { live: true });
     assert.deepEqual(f.downloads.map(item => item.src), ["http://127.0.0.1/tool-activity-machines.js?v=fixture"]);
@@ -230,7 +230,7 @@ test("pending calls take precedence and actual returned results hand back to an 
 });
 test("hidden, offscreen and reduced motion pause every style without changing its state text", () => {
   const f = fixture();f.api.update(data([request()]), { live: true });
-  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "loader", "robot", "pit-stop", "siege-tank"]) {
+  for (const style of ["production", "clock", "assembly", "sorter", "gantry", "vinyl", "arm", "warehouse", "delivery", "loader", "robot", "pit-stop", "siege-tank"]) {
     f.style(style);f.motion.matches = true;f.listeners.get("motion")();assert.equal(f.frames.size, 0);
     f.motion.matches = false;f.listeners.get("motion")();assert.ok(f.frames.size);
     f.intersect(false);assert.equal(f.frames.size, 0);f.intersect(true);assert.ok(f.frames.size);
@@ -329,6 +329,7 @@ test("procedural activity renderers share ccdxToolGfx and draw every style witho
     ["../src/dashboard/tool-activity-machines.js", "ccdxToolMachines", ["production", "clock", "assembly", "sorter", "gantry"]],
     ["../src/dashboard/tool-activity-arm.js", "ccdxToolArm", ["arm"]],
     ["../src/dashboard/tool-activity-warehouse.js", "ccdxToolWarehouse", ["warehouse"]],
+    ["../src/dashboard/tool-activity-delivery.js", "ccdxToolDelivery", ["delivery"]],
     ["../src/dashboard/tool-activity-loader.js", "ccdxToolLoader", ["loader"]],
     ["../src/dashboard/tool-activity-vinyl.js", "ccdxToolVinyl", ["vinyl"]],
     ["../src/dashboard/tool-activity-siege-tank.js", "ccdxToolSiegeTank", ["siege-tank"]],

@@ -9,7 +9,7 @@ import { createAdapterHandler } from "../src/adapter.mjs";
 import { startClaudeGateway } from "../src/claude-gateway.mjs";
 import { readClientGatewayKeys } from "../src/client-gateway-keys.mjs";
 import { copilotMessages } from "../src/copilot-messages.mjs";
-import { copilotResponsesMessages } from "../src/copilot-messages-responses.mjs";
+import { copilotResponsesMessages, safeBlockTypeToken, safePdfFilename } from "../src/copilot-messages-responses.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
 import { createProviderRuntime } from "../src/provider-runtime.mjs";
 import { createGithubProvider } from "../src/providers/github.mjs";
@@ -1086,4 +1086,687 @@ test("Claude HTTP gateway end-to-end supports ToolSearch and WebSearch SSE on /a
   assert.equal(wsFinal.content[1].content[0].title, `${secretTerm} Design Doc`);
   assert.equal(wsFinal.content[2].text, `Summary for ${secretTerm}.`);
   assert.deepEqual(wsFinal.usage.server_tool_use, { web_search_requests: 1 });
+});
+
+test("copilotResponsesMessages converts Anthropic document blocks (text, content, base64 PDF & UTF-8 text) in user and tool_result turns", async () => {
+  const seen = [];
+  const client = {
+    async responses(native) {
+      seen.push(native);
+      return Response.json({
+        id: "resp_doc",
+        status: "completed",
+        output: [{ type: "message", id: "m_doc", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 20, output_tokens: 4 },
+      });
+    },
+  };
+
+  const pdfB64 = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF").toString("base64");
+  const utf8TextB64 = Buffer.from("Hello 世界 🚀\nLine 2", "utf8").toString("base64");
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+
+  const res1 = await copilotResponsesMessages(client, {
+    model: "mai-code-2.1",
+    tools: [{ name: "FetchAttachment", input_schema: { type: "object", properties: { id: { type: "string" } } } }],
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "document",
+            title: "Architecture Spec",
+            context: "Attached from repo root",
+            citations: { enabled: true },
+            source: { type: "text", media_type: "text/plain", data: "System overview text." },
+          },
+          {
+            type: "document",
+            title: null,
+            context: null,
+            source: { type: "text", media_type: "text/markdown", data: "# Plain markdown" },
+          },
+          {
+            type: "document",
+            title: "Visual Notes",
+            source: {
+              type: "content",
+              content: [
+                { type: "text", text: "Figure 1 caption" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+              ],
+            },
+          },
+          {
+            type: "document",
+            title: "Quarterly Report.PDF",
+            source: { type: "base64", media_type: "application/pdf", data: pdfB64 },
+          },
+          {
+            type: "document",
+            title: "../../etc/passwd",
+            context: "Finance summary PDF",
+            source: { type: "base64", media_type: "APPLICATION/PDF", data: pdfB64 },
+          },
+          {
+            type: "document",
+            title: "notes.md",
+            source: { type: "base64", media_type: "text/markdown; charset=UTF-8", data: utf8TextB64 },
+          },
+          {
+            type: "document",
+            source: { type: "base64", media_type: "text/plain", data: "" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_doc_1", name: "FetchAttachment", input: { id: "att-1" } }],
+      },
+      {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: "call_doc_1",
+          content: [
+            {
+              type: "document",
+              title: "Tool Text Doc",
+              source: { type: "text", media_type: "text/plain", data: "Inside tool result." },
+            },
+            {
+              type: "document",
+              source: {
+                type: "content",
+                content: [
+                  { type: "text", text: "Nested text" },
+                  { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+                ],
+              },
+            },
+            {
+              type: "document",
+              title: "Tool Spec",
+              source: { type: "base64", media_type: "application/pdf", data: pdfB64 },
+            },
+            {
+              type: "document",
+              source: { type: "base64", media_type: "text/plain", data: utf8TextB64 },
+            },
+          ],
+        }],
+      },
+    ],
+  });
+  assert.equal(res1.status, 200);
+  const userContent = seen[0].input[0].content;
+  assert.deepEqual(userContent, [
+    { type: "input_text", text: "Document: Architecture Spec\nContext: Attached from repo root\n\nSystem overview text." },
+    { type: "input_text", text: "# Plain markdown" },
+    { type: "input_text", text: "Document: Visual Notes" },
+    { type: "input_text", text: "Figure 1 caption" },
+    { type: "input_image", image_url: `data:image/png;base64,${pngB64}`, detail: "auto" },
+    { type: "input_file", filename: "Quarterly Report.pdf", file_data: `data:application/pdf;base64,${pdfB64}` },
+    { type: "input_text", text: "Document: ../../etc/passwd\nContext: Finance summary PDF" },
+    { type: "input_file", filename: "etc_passwd.pdf", file_data: `data:application/pdf;base64,${pdfB64}` },
+    { type: "input_text", text: "Document: notes.md\n\nHello 世界 🚀\nLine 2" },
+    { type: "input_text", text: "" },
+  ]);
+
+  const fnOut = seen[0].input.find(item => item.type === "function_call_output");
+  assert.deepEqual(fnOut, {
+    type: "function_call_output",
+    call_id: "call_doc_1",
+    output: [
+      { type: "input_text", text: "Document: Tool Text Doc\n\nInside tool result." },
+      { type: "input_text", text: "Nested text" },
+      { type: "input_image", image_url: `data:image/png;base64,${pngB64}`, detail: "auto" },
+      { type: "input_file", filename: "Tool Spec.pdf", file_data: `data:application/pdf;base64,${pdfB64}` },
+      { type: "input_text", text: "Hello 世界 🚀\nLine 2" },
+    ],
+  });
+
+  // safePdfFilename covers traversal, control characters, non-ASCII, empty stems, and length bounds.
+  assert.equal(safePdfFilename(undefined), "document.pdf");
+  assert.equal(safePdfFilename(""), "document.pdf");
+  assert.equal(safePdfFilename("..."), "document.pdf");
+  assert.equal(safePdfFilename(".pdf"), "document.pdf");
+  assert.equal(safePdfFilename("中文文档.pdf"), "document.pdf");
+  assert.equal(safePdfFilename("bad\r\nheader\0.pdf"), "badheader.pdf");
+  assert.equal(safePdfFilename("../../etc/passwd"), "etc_passwd.pdf");
+  assert.equal(safePdfFilename("a".repeat(250) + ".pdf"), `${"a".repeat(120)}.pdf`);
+});
+
+test("copilotResponsesMessages validates document sources and blocks remote URLs, invalid base64/UTF-8, oversized PDFs, and deep nesting", async () => {
+  let calls = 0;
+  const client = {
+    async responses() {
+      calls += 1;
+      throw new Error("should not call upstream");
+    },
+  };
+
+  // Remote URL document source is rejected cleanly (matches CCDX no-SSRF image URL policy) without leaking URL.
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [{ type: "document", source: { type: "url", url: "http://169.254.169.254/latest/meta-data" } }] }],
+    }),
+    err => err.statusCode === 400
+      && err.code === "ccdx_copilot_messages_content_unsupported"
+      && err.blockType === "document"
+      && !err.message.includes("169.254.169.254"),
+  );
+
+  // Unsupported document source type (e.g. Anthropic Files API file_id) and unsupported base64 media_type.
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_secret_123" } }] }],
+    }),
+    err => err.statusCode === 400
+      && err.code === "ccdx_copilot_messages_content_unsupported"
+      && err.sourceType === "file"
+      && !err.message.includes("file_secret_123"),
+  );
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/zip", data: "UEsDBA==" } }] }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_unsupported",
+  );
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "text/plain; charset=iso-8859-1", data: "SGVsbG8=" } }] }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_unsupported",
+  );
+
+  // Invalid base64, empty PDF, non-canonical padding bits, data URL injection, invalid UTF-8, and >32MiB PDF.
+  for (const badDoc of [
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "" } },
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "not-valid-base64!" } },
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "AB==" } },
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "data:application/pdf;base64,JVBERi0=" } },
+    { type: "document", source: { type: "base64", media_type: "application/pdf", data: "AAAA".repeat(Math.ceil((32 * 1024 * 1024) / 3) + 1) } },
+    { type: "document", source: { type: "base64", media_type: "text/plain", data: Buffer.from([0xff, 0xfe, 0xfd]).toString("base64") } },
+    { type: "document", source: { type: "text", data: 123 } },
+    { type: "document", source: { type: "content", content: 42 } },
+    { type: "document", title: 99, source: { type: "text", data: "hi" } },
+    { type: "document", source: null },
+  ]) {
+    await assert.rejects(
+      copilotResponsesMessages(client, {
+        model: "mai-code-2.1",
+        messages: [{ role: "user", content: [badDoc] }],
+      }),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+    );
+  }
+
+  // Excessive nested document recursion is rejected safely.
+  let nested = { type: "text", text: "leaf" };
+  for (let i = 0; i < 6; i++) {
+    nested = { type: "document", source: { type: "content", content: [nested] } };
+  }
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      messages: [{ role: "user", content: [nested] }],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+  );
+
+  // tool_reference nested inside document.source.content inside tool_result stays rejected.
+  await assert.rejects(
+    copilotResponsesMessages(client, {
+      model: "mai-code-2.1",
+      tools: [{ name: "Lookup", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: [{ type: "tool_use", id: "c_nested_ref", name: "Lookup", input: {} }] },
+        {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            tool_use_id: "c_nested_ref",
+            content: [{
+              type: "document",
+              source: { type: "content", content: [{ type: "tool_reference", tool_name: "Lookup" }] },
+            }],
+          }],
+        },
+      ],
+    }),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_unsupported" && err.blockType === "tool_reference",
+  );
+
+  assert.equal(calls, 0);
+});
+
+test("copilotMessages Chat route converts text, content, and UTF-8 base64 document blocks and cleanly rejects PDF and remote URL documents", async () => {
+  const seen = [];
+  const client = {
+    async chatCompletions(payload) {
+      seen.push(payload);
+      return Response.json({
+        id: "chat_doc",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 15, completion_tokens: 3 },
+      });
+    },
+  };
+
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+  const utf8B64 = Buffer.from("UTF-8 file body: café", "utf8").toString("base64");
+  const pdfB64 = Buffer.from("%PDF-1.4\n%%EOF").toString("base64");
+
+  const ok = await copilotMessages(client, {
+    model: "gemini-4-carbon",
+    tools: [{ name: "ReadDoc", input_schema: { type: "object" } }],
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "document",
+            title: "Spec.txt",
+            context: "User attachment",
+            source: { type: "text", media_type: "text/plain", data: "Plain document body." },
+          },
+          {
+            type: "document",
+            title: "Mixed Content",
+            source: {
+              type: "content",
+              content: [
+                { type: "text", text: "Caption" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+              ],
+            },
+          },
+          {
+            type: "document",
+            source: { type: "base64", media_type: "text/plain; charset=utf-8", data: utf8B64 },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call_chat_doc", name: "ReadDoc", input: {} }],
+      },
+      {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: "call_chat_doc",
+          content: [
+            {
+              type: "document",
+              title: "Tool Doc",
+              source: { type: "text", media_type: "text/plain", data: "Tool doc text" },
+            },
+            {
+              type: "document",
+              source: { type: "content", content: [{ type: "text", text: "Part A" }, { type: "text", text: "Part B" }] },
+            },
+            {
+              type: "document",
+              source: { type: "base64", media_type: "text/markdown", data: utf8B64 },
+            },
+          ],
+        }],
+      },
+    ],
+  }, {}, "chat");
+  assert.equal(ok.status, 200);
+  assert.deepEqual(seen[0].messages[0], {
+    role: "user",
+    content: [
+      { type: "text", text: "Document: Spec.txt\nContext: User attachment\n\nPlain document body." },
+      { type: "text", text: "Document: Mixed Content" },
+      { type: "text", text: "Caption" },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } },
+      { type: "text", text: "UTF-8 file body: café" },
+    ],
+  });
+  assert.deepEqual(seen[0].messages[2], {
+    role: "tool",
+    tool_call_id: "call_chat_doc",
+    content: "Document: Tool Doc\n\nTool doc text\nPart A\nPart B\nUTF-8 file body: café",
+  });
+
+  // Chat route rejects PDF documents cleanly with a clear safe message without leaking title or bytes.
+  await assert.rejects(
+    copilotMessages(client, {
+      model: "gemini-4-carbon",
+      messages: [{
+        role: "user",
+        content: [{ type: "document", title: "SECRET_SALARY_PDF", source: { type: "base64", media_type: "application/pdf", data: pdfB64 } }],
+      }],
+    }, {}, "chat"),
+    err => err.statusCode === 400
+      && err.code === "ccdx_copilot_messages_content_unsupported"
+      && /PDF document blocks are not supported on this Copilot Chat route/i.test(err.message)
+      && !err.message.includes("SECRET_SALARY_PDF")
+      && !err.message.includes(pdfB64),
+  );
+
+  // Chat route rejects remote URL document sources cleanly without leaking URL.
+  await assert.rejects(
+    copilotMessages(client, {
+      model: "gemini-4-carbon",
+      messages: [{
+        role: "user",
+        content: [{ type: "document", source: { type: "url", url: "https://internal.corp/secret.pdf" } }],
+      }],
+    }, {}, "chat"),
+    err => err.statusCode === 400
+      && err.code === "ccdx_copilot_messages_content_unsupported"
+      && !err.message.includes("internal.corp"),
+  );
+
+  // Image nested inside document.source.content inside tool_result on Chat route is rejected with tool_result_unsupported.
+  await assert.rejects(
+    copilotMessages(client, {
+      model: "gemini-4-carbon",
+      tools: [{ name: "ReadDoc", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "read" },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_img_doc", name: "ReadDoc", input: {} }] },
+        {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            tool_use_id: "call_img_doc",
+            content: [{
+              type: "document",
+              source: { type: "content", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } }] },
+            }],
+          }],
+        },
+      ],
+    }, {}, "chat"),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_tool_result_unsupported",
+  );
+});
+
+test("copilotResponsesMessages and copilotMessages convert Anthropic search_result blocks in user and tool_result turns", async () => {
+  const responsesSeen = [];
+  const chatSeen = [];
+  const responsesClient = {
+    async responses(native) {
+      responsesSeen.push(native);
+      return Response.json({
+        id: "resp_sr",
+        status: "completed",
+        output: [{ type: "message", id: "m_sr", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      });
+    },
+  };
+  const chatClient = {
+    async chatCompletions(payload) {
+      chatSeen.push(payload);
+      return Response.json({
+        id: "chat_sr",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      });
+    },
+  };
+
+  const searchBlock = {
+    type: "search_result",
+    title: "Copilot CLI Reference",
+    source: "https://docs.github.com/copilot/cli",
+    citations: { enabled: true },
+    content: [
+      { type: "text", text: "First snippet paragraph." },
+      { type: "text", text: "Second snippet paragraph." },
+    ],
+  };
+  const minimalSearchBlock = {
+    type: "search_result",
+    title: "",
+    source: "kb://internal-doc",
+    content: [],
+  };
+  const expectedFull = "Search result: Copilot CLI Reference\nSource: https://docs.github.com/copilot/cli\n\nFirst snippet paragraph.\n\nSecond snippet paragraph.";
+  const expectedMinimal = "Search result\nSource: kb://internal-doc";
+
+  const req = {
+    tools: [{ name: "SearchKB", input_schema: { type: "object" } }],
+    messages: [
+      { role: "user", content: [searchBlock, minimalSearchBlock] },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_sr_1", name: "SearchKB", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_sr_1", content: [searchBlock] }] },
+    ],
+  };
+
+  assert.equal((await copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", ...req })).status, 200);
+  assert.deepEqual(responsesSeen[0].input[0].content, [
+    { type: "input_text", text: expectedFull },
+    { type: "input_text", text: expectedMinimal },
+  ]);
+  assert.deepEqual(responsesSeen[0].input[2], {
+    type: "function_call_output",
+    call_id: "call_sr_1",
+    output: [{ type: "input_text", text: expectedFull }],
+  });
+
+  assert.equal((await copilotMessages(chatClient, { model: "gemini-4-carbon", ...req }, {}, "chat")).status, 200);
+  assert.deepEqual(chatSeen[0].messages[0], {
+    role: "user",
+    content: [
+      { type: "text", text: expectedFull },
+      { type: "text", text: expectedMinimal },
+    ],
+  });
+  assert.deepEqual(chatSeen[0].messages[2], {
+    role: "tool",
+    tool_call_id: "call_sr_1",
+    content: expectedFull,
+  });
+
+  // Malformed search_result blocks fail with 400 content_invalid on both routes.
+  for (const bad of [
+    { type: "search_result", title: "Bad", source: "https://example.com" },
+    { type: "search_result", title: "Bad", source: "https://example.com", content: [{ type: "image", source: {} }] },
+    { type: "search_result", title: 123, source: "https://example.com", content: [] },
+    { type: "search_result", title: "Bad", source: { url: "https://example.com" }, content: [] },
+  ]) {
+    await assert.rejects(
+      copilotResponsesMessages(responsesClient, { model: "mai-code-2.1", messages: [{ role: "user", content: [bad] }] }),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+    );
+    await assert.rejects(
+      copilotMessages(chatClient, { model: "gemini-4-carbon", messages: [{ role: "user", content: [bad] }] }, {}, "chat"),
+      err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+    );
+  }
+});
+
+test("copilotMessages Chat route replays assistant thinking and redacted_thinking history cleanly while rejecting them in user turns", async () => {
+  const seen = [];
+  const client = {
+    async chatCompletions(payload) {
+      seen.push(payload);
+      return Response.json({
+        id: "chat_think",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "continued" } }],
+        usage: { prompt_tokens: 18, completion_tokens: 4 },
+      });
+    },
+  };
+
+  const res = await copilotMessages(client, {
+    model: "gemini-4-carbon",
+    tools: [{ name: "Lookup", input_schema: { type: "object" } }],
+    messages: [
+      { role: "user", content: "Turn 1" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Step-by-step reasoning", signature: "sig_turn1" },
+          { type: "redacted_thinking", data: "opaque_encrypted_blob" },
+          { type: "text", text: "Answer 1" },
+        ],
+      },
+      { role: "user", content: "Turn 2" },
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "opaque_tool_thought" },
+          { type: "tool_use", id: "call_th_1", name: "Lookup", input: { q: "x" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_th_1", content: "found" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Thinking-only assistant message", signature: "sig_only" },
+        ],
+      },
+      { role: "user", content: "Turn 3" },
+    ],
+  }, {}, "chat");
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen[0].messages, [
+    { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+    { role: "assistant", content: "Answer 1" },
+    { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_th_1", type: "function", function: { name: "Lookup", arguments: '{"q":"x"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_th_1", content: "found" },
+    { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+  ]);
+
+  // Malformed assistant thinking / redacted_thinking types still fail with content_invalid.
+  await assert.rejects(
+    copilotMessages(client, {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: [{ type: "thinking", thinking: 123 }] },
+      ],
+    }, {}, "chat"),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+  );
+  await assert.rejects(
+    copilotMessages(client, {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: [{ type: "redacted_thinking", data: 123 }] },
+      ],
+    }, {}, "chat"),
+    err => err.statusCode === 400 && err.code === "ccdx_copilot_messages_content_invalid",
+  );
+
+  // thinking / redacted_thinking in user messages remains rejected with safe diagnostic block type.
+  for (const kind of ["thinking", "redacted_thinking"]) {
+    await assert.rejects(
+      copilotMessages(client, {
+        model: "gemini-4-carbon",
+        messages: [{ role: "user", content: [{ type: kind, thinking: "SECRET", data: "SECRET" }] }],
+      }, {}, "chat"),
+      err => err.statusCode === 400
+        && err.code === "ccdx_copilot_messages_content_unsupported"
+        && err.blockType === kind
+        && err.message.includes(`(${kind})`)
+        && !err.message.includes("SECRET"),
+    );
+  }
+});
+
+test("Unsupported content blocks include sanitized bounded blockType diagnostics and never leak user payloads on Responses and Chat routes", async () => {
+  const noopResponses = { async responses() { throw new Error("unreachable"); } };
+  const noopChat = { async chatCompletions() { throw new Error("unreachable"); } };
+
+  assert.equal(safeBlockTypeToken("mcp_tool_use"), "mcp_tool_use");
+  assert.equal(safeBlockTypeToken("custom.v1-block"), "custom.v1-block");
+  assert.equal(safeBlockTypeToken("bad type with spaces"), "unknown");
+  assert.equal(safeBlockTypeToken("line1\r\nline2"), "unknown");
+  assert.equal(safeBlockTypeToken("a".repeat(49)), "unknown");
+  assert.equal(safeBlockTypeToken("ghp_" + "a".repeat(36)), "unknown");
+  assert.equal(safeBlockTypeToken(""), "unknown");
+  assert.equal(safeBlockTypeToken(null), "unknown");
+
+  const secretPayload = "TOP_SECRET_USER_TEXT_998877";
+  const cases = [
+    { block: { type: "mcp_tool_use", name: "secret_tool", input: { text: secretPayload } }, expected: "mcp_tool_use" },
+    { block: { type: "custom.v1-block", text: secretPayload }, expected: "custom.v1-block" },
+    { block: { type: `bad block ${secretPayload}`, text: secretPayload }, expected: "unknown" },
+    { block: { type: "z".repeat(60), text: secretPayload }, expected: "unknown" },
+    { block: { type: "ghp_" + "a".repeat(36), text: secretPayload }, expected: "unknown" },
+    { block: { type: 42, text: secretPayload }, expected: "unknown" },
+    { block: null, expected: "unknown" },
+  ];
+
+  for (const { block, expected } of cases) {
+    for (const [label, invoke] of [
+      ["responses user", () => copilotResponsesMessages(noopResponses, { model: "mai-code-2.1", messages: [{ role: "user", content: [block] }] })],
+      ["chat user", () => copilotMessages(noopChat, { model: "gemini-4-carbon", messages: [{ role: "user", content: [block] }] }, {}, "chat")],
+      ["responses tool_result", () => copilotResponsesMessages(noopResponses, {
+        model: "mai-code-2.1",
+        tools: [{ name: "Lookup", input_schema: { type: "object" } }],
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "tool_use", id: "call_bad_tr", name: "Lookup", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "call_bad_tr", content: [block] }] },
+        ],
+      })],
+      ["chat tool_result", () => copilotMessages(noopChat, {
+        model: "gemini-4-carbon",
+        tools: [{ name: "Lookup", input_schema: { type: "object" } }],
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "tool_use", id: "call_bad_tr", name: "Lookup", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "call_bad_tr", content: [block] }] },
+        ],
+      }, {}, "chat")],
+    ]) {
+      await assert.rejects(
+        invoke(),
+        err => {
+          assert.equal(err.statusCode, 400, label);
+          assert.equal(err.code, "ccdx_copilot_messages_content_unsupported", label);
+          assert.equal(err.param, "messages", label);
+          assert.equal(err.blockType, expected, label);
+          assert.ok(err.message.includes(`(${expected})`), `${label}: ${err.message}`);
+          assert.equal(err.message.includes(secretPayload), false, `${label} leaked payload`);
+          assert.equal(err.message.includes("ghp_"), false, `${label} leaked token`);
+          assert.ok(err.message.length <= 240, `${label} exceeded gateway diagnostic cap`);
+          return true;
+        },
+      );
+    }
+
+    // Assistant unsupported blocks also report sanitized blockType without leaking payloads.
+    for (const [label, invoke] of [
+      ["responses assistant", () => copilotResponsesMessages(noopResponses, { model: "mai-code-2.1", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [block] }] })],
+      ["chat assistant", () => copilotMessages(noopChat, { model: "gemini-4-carbon", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [block] }] }, {}, "chat")],
+    ]) {
+      await assert.rejects(
+        invoke(),
+        err => {
+          assert.equal(err.statusCode, 400, label);
+          assert.equal(err.code, "ccdx_copilot_messages_assistant_content_unsupported", label);
+          assert.equal(err.param, "messages", label);
+          assert.equal(err.blockType, expected, label);
+          assert.ok(err.message.includes(`(${expected})`), `${label}: ${err.message}`);
+          assert.equal(err.message.includes(secretPayload), false, `${label} leaked payload`);
+          assert.equal(err.message.includes("ghp_"), false, `${label} leaked token`);
+          assert.ok(err.message.length <= 240, `${label} exceeded gateway diagnostic cap`);
+          return true;
+        },
+      );
+    }
+  }
 });

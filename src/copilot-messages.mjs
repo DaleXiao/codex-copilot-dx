@@ -5,7 +5,16 @@ import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, s
 import { webSseData } from "./stream.mjs";
 import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
-import { collectLoadedTools, copilotResponsesMessages, summarizeWebSearchToolResult, toolReferenceText } from "./copilot-messages-responses.mjs";
+import {
+  collectLoadedTools,
+  convertDocumentParts,
+  copilotResponsesMessages,
+  formatSearchResultBlock,
+  safeBlockTypeToken,
+  summarizeWebSearchToolResult,
+  toolReferenceText,
+  unsupportedContentBlock,
+} from "./copilot-messages-responses.mjs";
 import {
   abortError,
   admissionStreamError,
@@ -27,27 +36,53 @@ const invalidTools = () => Object.assign(httpError("Claude App must submit one r
   { code: "ccdx_copilot_messages_tool_results", errorType: "invalid_request_error", param: "messages" });
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const hasId = value => typeof value === "string" && value.trim().length > 0;
-const textParts = value => typeof value === "string" ? [{ type: "text", text: value }] : value || [];
-function contentPart(part) {
-  if (part?.type === "text") return { type: "text", text: part.text };
-  if (part?.type === "image" && part.source?.type === "base64" && /^image\/(png|jpeg|gif|webp)$/.test(part.source.media_type))
-    return { type: "image_url", image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` } };
+function textParts(value, param = "messages") {
+  if (typeof value === "string") return [{ type: "text", text: value }];
+  if (Array.isArray(value)) return value;
+  if (value == null) return [];
+  throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Message content must be text or an array of content blocks.", param);
+}
+
+function contentParts(part, depth = 0) {
+  if (part?.type === "text") {
+    if (typeof part.text !== "string") {
+      throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text content blocks must include a string text field.", "messages");
+    }
+    return [{ type: "text", text: part.text }];
+  }
+  const source = part?.source;
+  if (part?.type === "image" && source?.type === "base64" && typeof source.data === "string" && source.data
+    && /^image\/(png|jpeg|gif|webp)$/.test(source.media_type)) {
+    return [{ type: "image_url", image_url: { url: `data:${source.media_type};base64,${source.data}` } }];
+  }
   if (part?.type === "image") {
     throw unsupportedRequest("ccdx_copilot_messages_image_unsupported", "Only inline base64 PNG, JPEG, GIF and WebP images are supported on this Copilot Chat route.", "messages");
   }
-  throw unsupportedRequest("ccdx_copilot_messages_content_unsupported", "Unsupported content block type for this Copilot Chat model; only text, inline images and client tools are supported.", "messages");
+  if (part?.type === "document") {
+    return convertDocumentParts(part, {
+      allowPdf: false,
+      routeLabel: "Chat",
+      makeTextPart: text => ({ type: "text", text }),
+      convertNestedPart: contentParts,
+      depth,
+    });
+  }
+  if (part?.type === "search_result") {
+    return [{ type: "text", text: formatSearchResultBlock(part) }];
+  }
+  throw unsupportedContentBlock(part, "Chat", "text, inline images, documents, search_result and client tools");
 }
 
-function toolResultPart(part) {
-  if (part?.type === "tool_reference") return { type: "text", text: toolReferenceText(part) };
-  return contentPart(part);
+function toolResultParts(part) {
+  if (part?.type === "tool_reference") return [{ type: "text", text: toolReferenceText(part) }];
+  return contentParts(part);
 }
 
 function chatBody(body) {
   const messages = [], seenServerCalls = new Set(), pendingServerCalls = new Map();
   if (body.system) {
-    const system = textParts(body.system);
-    if (system.some(part => part?.type !== "text")) {
+    const system = textParts(body.system, "system");
+    if (system.some(part => part?.type !== "text" || typeof part.text !== "string")) {
       throw unsupportedRequest("ccdx_copilot_messages_system_unsupported", "System prompts on this Copilot Chat route must contain only text blocks.", "system");
     }
     messages.push({ role: "system", content: system.map(part => part.text).join("\n\n") });
@@ -55,7 +90,7 @@ function chatBody(body) {
   for (const message of body.messages) {
     if (message.role !== "assistant" && pendingServerCalls.size) throw invalidTools();
     const content = [], toolCalls = [];
-    for (const part of textParts(message.content)) {
+    for (const part of textParts(message.content, "messages")) {
       if (message.role === "assistant" && part?.type === "tool_use") {
         toolCalls.push({ id: part.id, type: "function", function: { name: part.name, arguments: JSON.stringify(part.input) } });
       } else if (message.role === "assistant" && part?.type === "server_tool_use") {
@@ -67,24 +102,46 @@ function chatBody(body) {
         const query = pendingServerCalls.get(part.tool_use_id);
         pendingServerCalls.delete(part.tool_use_id);
         content.push({ type: "text", text: `${summarizeWebSearchToolResult(query, part.content)}\n` });
+      } else if (message.role === "assistant" && part?.type === "thinking") {
+        if (part.thinking !== undefined && part.thinking !== null && typeof part.thinking !== "string") {
+          throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "thinking blocks must include a string thinking field when provided.", "messages");
+        }
+        continue;
+      } else if (message.role === "assistant" && part?.type === "redacted_thinking") {
+        if (part.data !== undefined && part.data !== null && typeof part.data !== "string") {
+          throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "redacted_thinking blocks must include a string data field when provided.", "messages");
+        }
+        continue;
       } else if (message.role === "user" && part?.type === "tool_result") {
         if (content.length) messages.push({ role: "user", content: content.splice(0) });
-        const result = textParts(part.content).map(toolResultPart);
+        const result = textParts(part.content, "messages").flatMap(toolResultParts);
         if (result.some(item => item.type !== "text")) {
-          throw unsupportedRequest("ccdx_copilot_messages_tool_result_unsupported", "Tool results on this Copilot Chat route support text and tool_reference content only.", "messages");
+          throw unsupportedRequest("ccdx_copilot_messages_tool_result_unsupported", "Tool results on this Copilot Chat route support text, text documents, search_result and tool_reference content only.", "messages");
         }
         messages.push({ role: "tool", tool_call_id: part.tool_use_id, content: result.map(item => item.text).join("\n") });
+      } else if (message.role === "assistant") {
+        if (part?.type === "text") {
+          if (typeof part.text !== "string") {
+            throw unsupportedRequest("ccdx_copilot_messages_content_invalid", "Text content blocks must include a string text field.", "messages");
+          }
+          content.push({ type: "text", text: part.text });
+        } else {
+          const blockType = safeBlockTypeToken(part?.type);
+          throw Object.assign(
+            unsupportedRequest(
+              "ccdx_copilot_messages_assistant_content_unsupported",
+              `Unsupported assistant block type (${blockType}) on this Copilot Chat route; only text, tool_use, server_tool_use, web_search_tool_result, thinking and redacted_thinking are supported.`,
+              "messages",
+            ),
+            { blockType },
+          );
+        }
       } else {
-        content.push(contentPart(part));
+        content.push(...contentParts(part));
       }
     }
     if (content.length || toolCalls.length) messages.push({ role: message.role,
-      content: message.role === "assistant" ? content.map(part => {
-        if (part.type !== "text") {
-          throw unsupportedRequest("ccdx_copilot_messages_assistant_content_unsupported", "Assistant messages on this Copilot Chat route support text, tool_use, server_tool_use and web_search_tool_result blocks.", "messages");
-        }
-        return part.text;
-      }).join("") || null : content, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
+      content: message.role === "assistant" ? content.map(part => part.text).join("") || null : content, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
   }
   if (pendingServerCalls.size) throw invalidTools();
   if (body.thinking?.type && body.thinking.type !== "disabled") {

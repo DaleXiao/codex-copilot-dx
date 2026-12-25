@@ -29,6 +29,7 @@ import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { adaptivePayloadTargetBytes } from "./responses-image-pressure.mjs";
 import { proxyCopilotResponses } from "./responses-proxy.mjs";
+import { ccuiResponseOutcome, extractCcuiRequestContinuation } from "./ccui/panels.mjs";
 import { requestApplication } from "./request-application.mjs";
 import { withCodexVisualizeRule } from "./responses-visualize.mjs";
 import { resolveReasoningIncludedScope } from "./reasoning-included.mjs";
@@ -368,7 +369,7 @@ function chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRoo
 async function handleResponsesChatRoute(res, options, ctx) {
   const {
     lifecycle: { abort, assertPrepareActive }, active: { provider, modelRegistry },
-    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, pressureRootBaseId,
+    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, pressureRootBaseId, ccuiProjection,
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
@@ -513,6 +514,8 @@ async function handleResponsesChatRoute(res, options, ctx) {
       await endStreamWithError(res, error || new Error(errMsg), abort, streamMetadata);
     };
     let successful = false;
+    let ccui = null;
+    let completedResponse = null;
     try {
       let opened;
       try {
@@ -527,19 +530,33 @@ async function handleResponsesChatRoute(res, options, ctx) {
         await onStreamError(statusCode, error?.message || "Upstream request failed", error);
         return;
       }
+      ccui = ccuiProjection?.();
       successful = await forwardToChat(opened.chatReq, async (event, data) => {
         if (!res.headersSent) res.writeHead(200, { ...streamResponseHeaders, "Cache-Control": "no-cache", Connection: "keep-alive" });
         keepalive.activity();
-        const wireData = { type: event, sequence_number: streamMetadata.sequenceNumber, ...data };
-        if (!await writeOrDrain(res, `event: ${event}\ndata: ${JSON.stringify(wireData)}\n\n`, { signal: abort.signal })) return false;
-        if (data.response && typeof data.response === "object") {
-          for (const key of ["id", "created_at", "model"]) if (data.response[key] !== undefined) streamMetadata.response[key] = data.response[key];
+        let wireData = { type: event, sequence_number: streamMetadata.sequenceNumber, ...data };
+        if (ccui) {
+          const prepended = [];
+          const visible = ccui.event(event, wireData, delta => { prepended.push(delta); });
+          for (const delta of prepended) {
+            const extra = { ...delta, sequence_number: streamMetadata.sequenceNumber++ };
+            if (!await writeOrDrain(res, `event: ${extra.type}\ndata: ${JSON.stringify(extra)}\n\n`, { signal: abort.signal })) return false;
+          }
+          if (!visible) return true;
+          wireData = { ...visible, sequence_number: streamMetadata.sequenceNumber };
         }
-        streamMetadata.sequenceNumber = Number.isSafeInteger(data.sequence_number) && data.sequence_number >= streamMetadata.sequenceNumber
-          ? data.sequence_number + 1 : streamMetadata.sequenceNumber + 1;
+        if (!await writeOrDrain(res, `event: ${event}\ndata: ${JSON.stringify(wireData)}\n\n`, { signal: abort.signal })) return false;
+        if (wireData.response && typeof wireData.response === "object") {
+          for (const key of ["id", "created_at", "model"]) if (wireData.response[key] !== undefined) streamMetadata.response[key] = wireData.response[key];
+        }
+        streamMetadata.sequenceNumber = Number.isSafeInteger(wireData.sequence_number) && wireData.sequence_number >= streamMetadata.sequenceNumber
+          ? wireData.sequence_number + 1 : streamMetadata.sequenceNumber + 1;
         if (event === "response.completed" || event === "response.incomplete") {
-          if (event === "response.completed") rememberResponseHistory(prepared, prepared.privacyRestore?.(data.response) || data.response);
-          recordResponsesUsage({ surface: prepared.surface, mode: "stream", model: upstreamModel, response: data.response, event: data });
+          if (event === "response.completed") {
+            completedResponse = wireData.response;
+            rememberResponseHistory(prepared, prepared.privacyRestore?.(wireData.response) || wireData.response);
+          }
+          recordResponsesUsage({ surface: prepared.surface, mode: "stream", model: upstreamModel, response: wireData.response, event: wireData });
         }
         return true;
       }, () => { if (!res.writableEnded) res.end(); }, onStreamError, {
@@ -552,7 +569,13 @@ async function handleResponsesChatRoute(res, options, ctx) {
           streamResponseHeaders = safeUpstreamResponseHeaders(upstreamResponse.headers, { contentType: "text/event-stream" });
         },
       });
-    } finally { keepalive.stop(); }
+    } finally {
+      if (ccui) {
+        const outcome = ccuiResponseOutcome(completedResponse);
+        ccui.finish(outcome.status, outcome.continuation);
+      }
+      keepalive.stop();
+    }
     if (successful) imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));
     return;
   }
@@ -575,11 +598,19 @@ async function handleResponsesChatRoute(res, options, ctx) {
   if (!parsedChat || typeof parsedChat !== "object" || Array.isArray(parsedChat)) {
     throw invalidChatResponsesResponse("Upstream Chat returned an invalid JSON payload");
   }
-  const response = chatToResponses(parsedChat, upstreamModel, {
+  let response = chatToResponses(parsedChat, upstreamModel, {
     toolChoice,
     previousResponseId: prepared.historyParentId ?? null,
     ...(carbonBridge ? { toolAdapter: carbonBridge } : {}),
   });
+  if (response.status === "completed" || response.status === "incomplete") {
+    const ccui = ccuiProjection?.();
+    if (ccui) {
+      response = ccui.response(response, true);
+      const outcome = ccuiResponseOutcome(response);
+      ccui.finish(outcome.status, outcome.continuation);
+    }
+  }
   markToolActivity(response);
   markResponseTerminal(response.status, { model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason });
   rememberResponseHistory(prepared, prepared.privacyRestore?.(response) || response);
@@ -703,6 +734,14 @@ export function createResponsesHandler(options) {
         primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body), requestOptions) : upstreamResponses,
         wrapChat: true,
       });
+      const requestContinuation = extractCcuiRequestContinuation({
+        previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
+        input: prepared.body?.input,
+      });
+      const ccuiProjection = !inlineCompacting && currentRequestContext()?.purpose === "conversation"
+        && requestApplication(req.headers) === "codex_app"
+        && (!prepared.body.text?.format || prepared.body.text.format.type === "text")
+        ? () => options.ccuiProjection?.(req, requestContinuation) : undefined;
       if (routePlan.protocol === "openai-responses") {
         const restorePlaintextHistory = async (context, { reserveHistory } = {}) => {
           assertPrepareActive();
@@ -711,10 +750,7 @@ export function createResponsesHandler(options) {
             signal: abort.signal, assertActive: assertPrepareActive, reserveHistory, maxBytes: MAX_DECODED_BODY_BYTES });
         };
         const result = await proxyCopilotResponses(prepared, req, res, responsesFn, {
-          ccuiProjection: !inlineCompacting && currentRequestContext()?.purpose === "conversation"
-            && requestApplication(req.headers) === "codex_app"
-            && (!prepared.body.text?.format || prepared.body.text.format.type === "text")
-            ? () => options.ccuiProjection?.(req) : undefined,
+          ccuiProjection,
           compatibility: provider.compatibility, acquireRetryPreparation, assertPrepareActive, signal: abort.signal, abort,
           onUpstreamStart: startUpstreamTimeout, onStreamStart: startStream, releaseRequest: releaseUpstreamPayload,
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
@@ -728,7 +764,7 @@ export function createResponsesHandler(options) {
         else markAdaptiveHttpTimeout(result?.upstreamStatus);
       } else if (routePlan.protocol === "openai-chat-completions") {
         await handleResponsesChatRoute(res, options, {
-          lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn,
+          lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, ccuiProjection,
           pressureRootBaseId: pressureRootBaseId(),
           startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
         });

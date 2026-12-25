@@ -3,23 +3,111 @@ import { createCcuiProjection } from "./stream.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
-const maxPatches = 64;
-export const CCUI_VALUE_LIMIT = 1e6;
+export const CCUI_MAX_KEYS = 64;
+const maxTotalUpdates = 2048;
+export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
-export const CCUI_METRIC_KEY = /^[a-z][a-z0-9_]{0,31}$/;
-const isLabel = value => typeof value === "string" && value.trim() && value.length <= CCUI_LABEL_LIMIT;
+export const CCUI_METRIC_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const MAX_DECIMAL_EXPONENT_SPREAD = 24;
+
+const CLIENT_TOOL_CALL_TYPES = new Set([
+  "function_call",
+  "custom_tool_call",
+  "local_shell_call",
+  "shell_call",
+  "computer_call",
+  "mcp_approval_request",
+]);
+const CLIENT_TOOL_OUTPUT_TYPES = new Set([
+  "function_call_output",
+  "custom_tool_call_output",
+  "local_shell_call_output",
+  "shell_call_output",
+  "computer_call_output",
+  "mcp_approval_response",
+]);
+
+const isLabel = value => typeof value === "string" && value.trim().length > 0 && value.length <= CCUI_LABEL_LIMIT;
 const numeric = value => Number.isFinite(value) && Math.abs(value) <= CCUI_VALUE_LIMIT;
 
-function panelDefinition({ title, range, calculation }) {
+function parseDecimal(num) {
+  const normalized = Object.is(num, -0) ? "0" : String(num).toLowerCase();
+  const [mantissa, expPart] = normalized.split("e");
+  const baseExp = expPart ? Number(expPart) : 0;
+  const dot = mantissa.indexOf(".");
+  const digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+  const fracLen = dot < 0 ? 0 : mantissa.length - dot - 1;
+  return { digits: BigInt(digits), exp: baseExp - fracLen };
+}
+
+function formatDecimal(scaled, scale) {
+  if (scaled === 0n) return 0;
+  const negative = scaled < 0n;
+  const raw = (negative ? -scaled : scaled).toString();
+  let text;
+  if (scale >= 0) {
+    text = raw + "0".repeat(scale);
+  } else {
+    const shift = -scale;
+    text = raw.length > shift
+      ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}`
+      : `0.${"0".repeat(shift - raw.length)}${raw}`;
+  }
+  return Number(negative ? `-${text}` : text);
+}
+
+// Match the WHATWG HTML <input type="range"> step-mismatch sanitization algorithm
+// using exact base-10 arithmetic so server, model instructions, and browser agree.
+function alignRange(min, max, step, value) {
+  const parts = [min, max, step, value].map(parseDecimal);
+  const nonZero = parts.filter(p => p.digits !== 0n);
+  if (!nonZero.length) return null;
+  const minExp = Math.min(...nonZero.map(p => p.exp));
+  const maxExp = Math.max(...nonZero.map(p => p.exp));
+  if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp)
+    || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
+  const [minS, maxS, stepS, valS] = parts.map(p => (
+    p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp))
+  ));
+  if (stepS <= 0n || minS >= maxS || valS < minS || valS > maxS) return null;
+  const span = maxS - minS;
+  if (stepS > span) return null;
+  const maxK = span / stepS;
+  const diff = valS - minS;
+  const rem = diff % stepS;
+  let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
+  if (k > maxK) k = maxK;
+  const snappedS = minS + k * stepS;
+  const effectiveMaxS = minS + maxK * stepS;
+  const snapped = formatDecimal(snappedS, minExp);
+  const effectiveMax = formatDecimal(effectiveMaxS, minExp);
+  if (!numeric(snapped) || !numeric(effectiveMax)) return null;
+  return {
+    value: snapped,
+    adjustedFrom: snappedS === valS ? null : value,
+    effectiveMax,
+    maxReachable: effectiveMaxS === maxS,
+  };
+}
+
+function panelDefinition({ title, range, calculation } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
   const definition = { title: title.trim() };
+  let adjustments = null;
   if (range !== undefined) {
     const { label: name, min, max, step, value } = range ?? {};
-    if (!isLabel(name) || ![min, max, step, value].every(numeric)
-      || min >= max || value < min || value > max || step <= 0 || step > max - min) {
+    if (!isLabel(name) || ![min, max, step, value].every(numeric)) {
       throw Error("Provide a valid range label, bounds, step, and initial value.");
     }
-    definition.range = { label: name.trim(), min, max, step, value };
+    const aligned = alignRange(min, max, step, value);
+    if (!aligned) throw Error("Provide a valid range label, bounds, step, and initial value.");
+    definition.range = { label: name.trim(), min, max, step, value: aligned.value };
+    if (aligned.adjustedFrom !== null || !aligned.maxReachable) {
+      adjustments = {
+        ...(aligned.adjustedFrom !== null ? { snappedValueFrom: aligned.adjustedFrom } : {}),
+        ...(!aligned.maxReachable ? { effectiveMax: aligned.effectiveMax } : {}),
+      };
+    }
   }
   if (calculation !== undefined) {
     const { label: name, metricKey, operation } = calculation ?? {};
@@ -29,7 +117,37 @@ function panelDefinition({ title, range, calculation }) {
     }
     definition.calculation = { label: name.trim(), metricKey, operation };
   }
-  return definition;
+  return { definition, adjustments };
+}
+
+export function extractCcuiRequestContinuation({ previousResponseId, input } = {}) {
+  const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
+  let answeredCallIds = null;
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object" || !CLIENT_TOOL_OUTPUT_TYPES.has(item.type)) continue;
+      const id = item.call_id || item.approval_request_id || item.id;
+      if (typeof id === "string" && id) (answeredCallIds ??= new Set()).add(id);
+    }
+  }
+  return prevId || answeredCallIds ? { previousResponseId: prevId, answeredCallIds } : null;
+}
+
+export function ccuiResponseOutcome(response) {
+  if (!response || response.status !== "completed") return { status: "interrupted", continuation: null };
+  let pendingCallIds = null;
+  if (Array.isArray(response.output)) {
+    for (const item of response.output) {
+      if (!item || typeof item !== "object" || !CLIENT_TOOL_CALL_TYPES.has(item.type)) continue;
+      const id = item.call_id || item.id;
+      if (typeof id === "string" && id) (pendingCallIds ??= new Set()).add(id);
+    }
+  }
+  if (pendingCallIds) {
+    const responseId = typeof response.id === "string" && response.id ? response.id : null;
+    return { status: "live", continuation: { responseId, pendingCallIds } };
+  }
+  return { status: "complete", continuation: null };
 }
 
 export function createCcuiPanels(now = Date.now) {
@@ -45,26 +163,75 @@ export function createCcuiPanels(now = Date.now) {
     panels.delete(id);
     return null;
   }
+  function openEntry(args = {}) {
+    const { definition, adjustments } = panelDefinition(args);
+    prune();
+    if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
+    const job = randomUUID();
+    panels.set(job, {
+      rows: new Map(),
+      revision: 0,
+      totalUpdates: 0,
+      expires: now() + lifetimeMs,
+      owner: null,
+      status: "live",
+      ignored: 0,
+      dropped: 0,
+      unclosed: false,
+      continuationResponseId: null,
+      pendingCallIds: null,
+    });
+    return { data: { job, ...definition }, adjustments };
+  }
   return {
     open(args = {}) {
-      const definition = panelDefinition(args);
-      prune();
-      if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
-      const job = randomUUID();
-      panels.set(job, { patches: [], expires: now() + lifetimeMs, owner: null, status: "live" });
-      return { job, ...definition };
+      return openEntry(args).data;
+    },
+    openDetailed(args = {}) {
+      return openEntry(args);
     },
     read(job, since) {
       if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
       const panel = get(job);
-      return panel ? { patches: panel.patches.slice(since), status: panel.status } : { patches: [], status: "expired" };
+      if (!panel) return { patches: [], status: "expired" };
+      const patches = [];
+      for (const row of panel.rows.values()) {
+        if (row.revision > since) patches.push(row);
+      }
+      patches.sort((a, b) => a.revision - b.revision);
+      const truncated = panel.dropped > 0;
+      return {
+        patches,
+        status: panel.status,
+        ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
+        ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
+        ...(panel.unclosed ? { unclosed: true } : {}),
+      };
     },
-    projection() {
+    projection(requestContinuation = null) {
       if (!panels.size) return null;
       prune();
       if (![...panels.values()].some(panel => panel.status === "live" && !panel.owner)) return null;
       const owner = {};
       const claimed = new Map();
+      if (requestContinuation) {
+        for (const [job, panel] of panels) {
+          if (panel.status !== "live" || panel.owner) continue;
+          const prevMatch = Boolean(requestContinuation.previousResponseId
+            && panel.continuationResponseId
+            && requestContinuation.previousResponseId === panel.continuationResponseId);
+          let callMatch = false;
+          if (!prevMatch && requestContinuation.answeredCallIds && panel.pendingCallIds) {
+            for (const id of requestContinuation.answeredCallIds) {
+              if (panel.pendingCallIds.has(id)) { callMatch = true; break; }
+            }
+          }
+          if (prevMatch || callMatch) {
+            panel.owner = owner;
+            claimed.set(job, panel);
+          }
+        }
+      }
       return createCcuiProjection({
         claim(job) {
           if (claimed.has(job)) return true;
@@ -74,15 +241,41 @@ export function createCcuiPanels(now = Date.now) {
           claimed.set(job, panel);
           return true;
         },
-        patch(job, { key, label, value }) {
+        patch(job, raw) {
           const panel = claimed.get(job);
-          if (!panel || panel.status !== "live" || panel.patches.length >= maxPatches) return;
-          if (typeof key !== "string" || !CCUI_METRIC_KEY.test(key) || !isLabel(label) || !numeric(value)) return;
-          panel.patches.push({ revision: panel.patches.length + 1, key, label, value });
+          if (!panel || panel.status !== "live") return;
+          const { key, label, value } = raw ?? {};
+          if (typeof key !== "string" || !CCUI_METRIC_KEY.test(key) || !isLabel(label) || !numeric(value)) {
+            panel.ignored += 1;
+            return;
+          }
+          if (panel.totalUpdates >= maxTotalUpdates || (!panel.rows.has(key) && panel.rows.size >= CCUI_MAX_KEYS)) {
+            panel.dropped += 1;
+            return;
+          }
+          panel.totalUpdates += 1;
+          panel.revision += 1;
+          panel.rows.set(key, { revision: panel.revision, key, label: label.trim(), value });
         },
-        finish(status) {
+        warn(job, kind) {
+          const panel = claimed.get(job);
+          if (!panel || panel.status !== "live") return;
+          if (kind === "unclosed_fence") panel.unclosed = true;
+          else panel.ignored += 1;
+        },
+        finish(status, continuation = null) {
           for (const panel of claimed.values()) {
-            if (panel.status === "live") panel.status = status;
+            if (panel.owner === owner) panel.owner = null;
+            if (panel.status !== "live") continue;
+            if (status === "retry") continue;
+            if (status === "live") {
+              panel.continuationResponseId = continuation?.responseId ?? null;
+              panel.pendingCallIds = continuation?.pendingCallIds ?? null;
+              continue;
+            }
+            panel.continuationResponseId = null;
+            panel.pendingCallIds = null;
+            panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
           }
         },
       });

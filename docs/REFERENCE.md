@@ -895,22 +895,28 @@ Conversation-source admission and Messages checkpoint commits wait asynchronousl
 ## CCUI for Codex Desktop
 
 CCUI opens a live numeric panel as a local MCP App. The existing CCDX
-Responses stream delivers updates to the mounted panel while the answer
-continues. At open time, the caller declares any range control and optional
-calculation that multiplies the control value by a named numeric row. Changes
-to the control remain local to the same panel.
+Responses stream—including Chat Completions–bridged Codex models—delivers
+updates to the mounted panel while the answer continues, and keeps the panel
+live across intermediate client tool calls until the final answer finishes. At
+open time, the caller declares any range control and optional calculation that
+multiplies the control value by a named numeric row. If a range starting value
+does not align with `min` and `step`, CCDX aligns it to the slider's step grid
+and reports the effective value back to the caller so prose and UI stay in
+sync. Changes to the control remain local to the same panel.
 
 Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
 default. Enabling the switch registers the local MCP endpoint in the Codex
 profile. Start a new Codex Desktop conversation to use the tools.
 Turning the switch off prevents new panels. Mounted panels can finish reading
-their updates. The gateway keeps panel state in memory for up to 30 minutes.
+their updates. The gateway keeps panel state in memory for up to 30 minutes and
+tracks up to 64 keyed metric rows per panel, updating existing keys in place
+and reporting incomplete fences, dropped updates, or ignored lines in the card.
 
 Use CCUI for interactive numeric answers that can be opened before their data
-arrives. The panel tool supplies the response format and job key. CCDX keeps
-recognized CCUI data out of both streamed chat text and completed response
-items. Ordinary code examples are forwarded as written. Other interactive
-answers can still use Visualize.
+arrives. The panel tool supplies the response format, limits, and job key. CCDX
+keeps recognized CCUI data out of both streamed chat text and completed
+response items. Ordinary code examples are forwarded as written. Other
+interactive answers can still use Visualize.
 
 ## Native image generation
 

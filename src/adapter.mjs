@@ -533,7 +533,7 @@ export function createAdapterHandler(options = {}) {
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
-    ccuiProjection: req => isNativeLocalRequest(req) ? ccui.projection() : null,
+    ccuiProjection: (req, continuation) => isNativeLocalRequest(req) ? ccui.projection(continuation) : null,
     codexVisualizeEnabled: options.dashboardOptions?.serviceControl?.codexVisualizeEnabled
       || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1"),
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),

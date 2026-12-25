@@ -239,3 +239,317 @@ test("CCUI panels derive labels, range and calculation from the caller", () => {
   }] }] }, true);
   assert.deepEqual(panels.read(passive.job, 0).patches, [{ revision: 1, key: "unit_price", label: "Change", value: -2.5 }]);
 });
+
+test("CCUI accepts CommonMark indented, longer, and tilde closing fences without hiding trailing prose", async () => {
+  for (const [open, close] of [
+    ["```ccui ", "  ```"],
+    ["```ccui ", "   ```   "],
+    ["```ccui ", "````"],
+    ["  ````ccui ", "  `````"],
+    ["~~~ccui ", "  ~~~~ "],
+  ]) {
+    const reply = await replayCcui(job => {
+      const raw = `before\n${open}${job}\n{"key":"a","label":"A","value":1}\n${close}\nafter\n`;
+      return { deltas: raw.match(/[\s\S]{1,5}/g), text: raw };
+    });
+    assert.equal(reply.text, "before\nafter\n");
+    assert.equal(reply.output.text, "before\nafter\n");
+    assert.deepEqual(reply.updates, {
+      status: "complete",
+      patches: [{ revision: 1, key: "a", label: "A", value: 1 }],
+    });
+  }
+});
+
+test("CCUI does not let inline backtick spans trap a following fence, and flags unclosed fences as incomplete", async () => {
+  const inlineOk = await replayCcui(job => {
+    const raw = "```inline```\n```ccui " + job + '\n{"key":"a","label":"A","value":2}\n```\nafter\n';
+    return { deltas: [raw], text: raw };
+  });
+  assert.equal(inlineOk.text, "```inline```\nafter\n");
+  assert.deepEqual(inlineOk.updates, {
+    status: "complete",
+    patches: [{ revision: 1, key: "a", label: "A", value: 2 }],
+  });
+
+  // 4-space indentation is not a CommonMark closing fence, leaving the block unclosed.
+  const unclosed = await replayCcui(job => {
+    const raw = "before\n```ccui " + job + '\n{"key":"a","label":"A","value":3}\n    ```\nafter\n';
+    return { deltas: raw.match(/[\s\S]{1,7}/g), text: raw };
+  });
+  assert.equal(unclosed.text, "before\n");
+  assert.equal(unclosed.updates.status, "incomplete");
+  assert.equal(unclosed.updates.unclosed, true);
+  assert.equal(unclosed.updates.patches[0].value, 3);
+  assert.ok(unclosed.updates.ignored >= 1);
+});
+
+test("CCUI keeps latest values when reusing a key over 64 times and reports truncation past 64 unique keys", () => {
+  const panels = createCcuiPanels();
+  const { job } = panels.open({ title: "Progress" });
+  const projection = panels.projection();
+  const lines = Array.from({ length: 70 }, (_, i) => JSON.stringify({ key: "progress", label: "Progress", value: i })).join("\n");
+  const raw = "```ccui " + job + "\n" + lines + "\n```\nDone.";
+  assert.equal(projection.event("response.output_text.delta", { delta: raw }).delta, "Done.");
+  projection.finish("complete");
+  assert.deepEqual(panels.read(job, 0), {
+    status: "complete",
+    patches: [{ revision: 70, key: "progress", label: "Progress", value: 69 }],
+  });
+  assert.deepEqual(panels.read(job, 70), { status: "complete", patches: [] });
+
+  const { job: wideJob } = panels.open({ title: "Many rows" });
+  const wideProjection = panels.projection();
+  const wideLines = Array.from({ length: 65 }, (_, i) => JSON.stringify({ key: `metric_${i}`, label: `M${i}`, value: i })).join("\n");
+  wideProjection.event("response.output_text.delta", { delta: "```ccui " + wideJob + "\n" + wideLines + "\n```\n" });
+  wideProjection.finish("complete");
+  const wideState = panels.read(wideJob, 0);
+  assert.equal(wideState.status, "complete");
+  assert.equal(wideState.patches.length, 64);
+  assert.equal(wideState.truncated, true);
+  assert.equal(wideState.dropped, 1);
+});
+
+test("CCUI accepts realistic keys and large numbers, discloses rules, and reports ignored lines", async () => {
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+  });
+  try {
+    const res = await mcp(handler, "tools/call", { name: "open_panel", arguments: { title: "Budget" } });
+    assert.match(res.content[0].text, /64 unique keys/);
+    assert.match(res.content[0].text, /1000000000000/);
+  } finally { handler.cleanup?.(); }
+
+  const panels = createCcuiPanels();
+  const { job } = panels.open({ title: "Revenue" });
+  const projection = panels.projection();
+  const raw = [
+    "```ccui " + job,
+    '{"key":"unit-price","label":"  Unit Price  ","value":1000001}',
+    "",
+    "not-json",
+    '{"key":"bad key","label":"Bad","value":1}',
+    '{"key":"huge","label":"Too big","value":1000000000001}',
+    '{"job":"00000000-0000-0000-0000-000000000000","key":"other","label":"Other","value":5}',
+    "```",
+  ].join("\n") + "\n";
+  projection.event("response.output_text.delta", { delta: raw });
+  projection.finish("complete");
+  assert.deepEqual(panels.read(job, 0), {
+    status: "complete",
+    ignored: 4,
+    patches: [{ revision: 1, key: "unit-price", label: "Unit Price", value: 1000001 }],
+  });
+});
+
+test("CCUI aligns non-stepped range initial values using exact decimal math and notifies the caller", async () => {
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    const aligned = await call("open_panel", {
+      title: "Aligned",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 4 },
+    });
+    assert.equal(aligned.structuredContent.range.value, 3);
+    assert.match(aligned.content[0].text, /aligned from 4 to 3/i);
+    assert.match(aligned.content[0].text, /Maximum selectable slider value is 9/i);
+
+    const tieUp = await call("open_panel", {
+      title: "Halfway tie",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 4.5 },
+    });
+    assert.equal(tieUp.structuredContent.range.value, 6);
+
+    const clampedMax = await call("open_panel", {
+      title: "Clamped max",
+      range: { label: "Count", min: 0, max: 10, step: 3, value: 10 },
+    });
+    assert.equal(clampedMax.structuredContent.range.value, 9);
+
+    const neg = await call("open_panel", {
+      title: "Negative",
+      range: { label: "Delta", min: -10, max: 10, step: 3, value: -2 },
+    });
+    assert.equal(neg.structuredContent.range.value, -1);
+
+    const exactDecimal = await call("open_panel", {
+      title: "Decimal",
+      range: { label: "Rate", min: 0.1, max: 1, step: 0.1, value: 0.3 },
+    });
+    assert.equal(exactDecimal.structuredContent.range.value, 0.3);
+    assert.doesNotMatch(exactDecimal.content[0].text, /aligned from/i);
+    assert.doesNotMatch(exactDecimal.content[0].text, /Maximum selectable/i);
+
+    const offsetDecimal = await call("open_panel", {
+      title: "Offset decimal",
+      range: { label: "Offset", min: 0.05, max: 0.95, step: 0.1, value: 0.25 },
+    });
+    assert.equal(offsetDecimal.structuredContent.range.value, 0.25);
+    assert.doesNotMatch(offsetDecimal.content[0].text, /aligned from/i);
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI streams and filters updates on Chat Completions-bridged Codex routes (streaming and JSON)", async () => {
+  const chatChunk = payload => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+  const doneChunk = new TextEncoder().encode("data: [DONE]\n\n");
+  let mode = "stream";
+  let rawText = "";
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => {
+      if (mode === "json") {
+        return new Response(JSON.stringify({
+          id: "chatcmpl_ccui_json",
+          model: "gpt-4o",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: rawText } }],
+        }), { headers: { "content-type": "application/json" } });
+      }
+      const chunks = rawText.match(/[\s\S]{1,7}/g) || [];
+      return new Response(new ReadableStream({
+        start(controller) {
+          for (const content of chunks) {
+            controller.enqueue(chatChunk({
+              id: "chatcmpl_ccui_stream",
+              model: "gpt-4o",
+              choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+            }));
+          }
+          controller.enqueue(chatChunk({
+            id: "chatcmpl_ccui_stream",
+            model: "gpt-4o",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          }));
+          controller.enqueue(doneChunk);
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    const { structuredContent: { job: streamJob } } = await call("open_panel", { title: "Chat stream" });
+    rawText = "Intro.\n```ccui " + streamJob + '\n{"key":"unit-price","label":"Unit price","value":42}\n  ```\n`npm test`';
+    mode = "stream";
+    const streamReply = await invoke(handler, "/v1/responses", { model: "gpt-4o", stream: true, input: "Quote?" },
+      { originator: "codex_desktop" });
+    assert.equal(streamReply.status, 200);
+    const wire = streamReply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(wire.filter(e => e.type === "response.output_text.delta").map(e => e.delta).join(""), "Intro.\n`npm test`");
+    assert.equal(wire.find(e => e.type === "response.completed").response.output[0].content[0].text, "Intro.\n`npm test`");
+    assert.ok(wire.every((event, index) => !index || event.sequence_number > wire[index - 1].sequence_number));
+    assert.deepEqual((await call("read_updates", { job: streamJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "unit-price", label: "Unit price", value: 42 }],
+    });
+
+    const { structuredContent: { job: jsonJob } } = await call("open_panel", { title: "Chat JSON" });
+    rawText = "Before.\n```ccui " + jsonJob + '\n{"key":"tax","label":"Tax","value":7.5}\n```\nAfter.';
+    mode = "json";
+    const jsonReply = await invoke(handler, "/v1/responses", { model: "gpt-4o", stream: false, input: "Tax?" },
+      { originator: "codex_desktop" });
+    assert.equal(jsonReply.status, 200);
+    const parsed = JSON.parse(jsonReply.text);
+    assert.equal(parsed.output[0].content[0].text, "Before.\nAfter.");
+    assert.deepEqual((await call("read_updates", { job: jsonJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 1, key: "tax", label: "Tax", value: 7.5 }],
+    });
+  } finally { handler.cleanup?.(); }
+});
+
+test("CCUI stays live across intermediate client tool calls and closes cleanly on the final answer", async () => {
+  const turns = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      const events = turns.shift();
+      return new Response(new ReadableStream({
+        start(controller) {
+          events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  try {
+    // Scenario 1: Turn 1 updates panel + calls a tool; unrelated chat finishes; Turn 2 updates panel + finishes.
+    const { structuredContent: { job } } = await call("open_panel", { title: "Multi-step" });
+    const msg1Raw = "Checking data...\n```ccui " + job + '\n{"key":"estimate","label":"Estimate","value":50}\n```\n';
+    const msg1Item = { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: msg1Raw }] };
+    const call1Item = { id: "fc_1", type: "function_call", call_id: "call_step_1", name: "lookup", arguments: "{}", status: "completed" };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: msg1Raw },
+      { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text: msg1Raw },
+      { type: "response.output_item.done", output_index: 0, item: msg1Item },
+      { type: "response.output_item.done", output_index: 1, item: call1Item },
+      { type: "response.completed", response: { id: "resp_turn_1", status: "completed", output: [msg1Item, call1Item] } },
+    ]);
+
+    const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Analyze" },
+      { originator: "codex_desktop" });
+    assert.equal(r1.status, 200);
+    assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "estimate", label: "Estimate", value: 50 }],
+    });
+
+    // Unrelated conversation finishes without touching the active panel.
+    const otherItem = { id: "msg_other", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hi" }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_other", output_index: 0, content_index: 0, delta: "Hi" },
+      { type: "response.completed", response: { id: "resp_other", status: "completed", output: [otherItem] } },
+    ]);
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Unrelated" },
+      { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job, since: 1 })).structuredContent.status, "live");
+
+    // Continuation turn sends tool output, updates the same key, and finishes.
+    const msg2Raw = "```ccui " + job + '\n{"key":"estimate","label":"Final Estimate","value":75}\n```\nDone.';
+    const msg2Item = { id: "msg_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: msg2Raw }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_2", output_index: 0, content_index: 0, delta: msg2Raw },
+      { type: "response.output_text.done", item_id: "msg_2", output_index: 0, content_index: 0, text: msg2Raw },
+      { type: "response.output_item.done", output_index: 0, item: msg2Item },
+      { type: "response.completed", response: { id: "resp_turn_2", status: "completed", output: [msg2Item] } },
+    ]);
+    const r2 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_step_1", output: "{\"ok\":true}" }],
+    }, { originator: "codex_desktop" });
+    assert.equal(r2.status, 200);
+    assert.doesNotMatch(r2.text, /ccui |Final Estimate/);
+    assert.deepEqual((await call("read_updates", { job, since: 1 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "estimate", label: "Final Estimate", value: 75 }],
+    });
+
+    // Scenario 2: Continuation turn emits prose only (no second ccui fence) and still closes the panel.
+    const { structuredContent: { job: job2 } } = await call("open_panel", { title: "Prose finish" });
+    const j2Raw = "```ccui " + job2 + '\n{"key":"v","label":"V","value":10}\n```\n';
+    const j2Msg = { id: "msg_j2_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: j2Raw }] };
+    const j2Call = { id: "fc_j2", type: "function_call", call_id: "call_j2_1", name: "verify", arguments: "{}", status: "completed" };
+    const j2Final = { id: "msg_j2_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Verified." }] };
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_j2_1", output_index: 0, content_index: 0, delta: j2Raw },
+      { type: "response.completed", response: { id: "resp_j2_1", status: "completed", output: [j2Msg, j2Call] } },
+    ]);
+    turns.push([
+      { type: "response.output_text.delta", item_id: "msg_j2_2", output_index: 0, content_index: 0, delta: "Verified." },
+      { type: "response.completed", response: { id: "resp_j2_2", status: "completed", output: [j2Final] } },
+    ]);
+    await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Start" }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: job2, since: 0 })).structuredContent.status, "live");
+    await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: [{ type: "function_call_output", call_id: "call_j2_1", output: "ok" }],
+    }, { originator: "codex_desktop" });
+    assert.equal((await call("read_updates", { job: job2, since: 1 })).structuredContent.status, "complete");
+  } finally { handler.cleanup?.(); }
+});

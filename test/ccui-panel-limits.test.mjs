@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
+import vm from "node:vm";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { CCUI_MAX_KEYS, CCUI_MAX_TOTAL_UPDATES, createCcuiPanels } from "../src/ccui/panels.mjs";
@@ -60,7 +61,7 @@ test("CCUI open_panel clamps unreachable range.max to effectiveMax in structured
 
     const { contents } = await callMcp(handler, "resources/read", { uri: "ui://ccui/panel.html" });
     assert.match(contents[0].text, /slider\.max = String\(max\);/);
-    assert.match(contents[0].text, /rangeMax\.textContent = format\.format\(max\);/);
+    assert.match(contents[0].text, /rangeMax\.textContent = formatControlValue\(max\);/);
   } finally {
     handler.cleanup?.();
   }
@@ -158,4 +159,298 @@ test("CCUI open_panel discloses the 2048 total updates cap alongside the 64 uniq
     dropped: 1,
     patches: [{ revision: CCUI_MAX_TOTAL_UPDATES, key: "progress", label: "Progress", value: CCUI_MAX_TOTAL_UPDATES }],
   });
+});
+
+function createPanelHarness(html, { locale = "en-US" } = {}) {
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "panel.html should include an inline script");
+
+  const makeElement = (tag, id = "") => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: "",
+      dataset: {},
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      value: "",
+      min: "",
+      max: "",
+      step: "",
+      children: [],
+      listeners: new Map(),
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of this.listeners.get(type) ?? []) fn(event);
+      },
+      getBoundingClientRect() {
+        return { width: 320, height: 120 };
+      },
+    };
+    if (tag === "input") {
+      Object.defineProperty(el, "valueAsNumber", {
+        get() {
+          return Number(el.value);
+        },
+      });
+    }
+    return el;
+  };
+
+  const elements = new Map([
+    ["title", makeElement("h2", "title")],
+    ["live-badge", makeElement("span", "live-badge")],
+    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })],
+    ["range-label", makeElement("label", "range-label")],
+    ["range-value", makeElement("output", "range-value")],
+    ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
+    ["range-min", makeElement("span", "range-min")],
+    ["range-max", makeElement("span", "range-max")],
+    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })],
+    ["calc-label", makeElement("span", "calc-label")],
+    ["calc-value", makeElement("strong", "calc-value")],
+    ["rows", makeElement("dl", "rows")],
+    ["status", makeElement("small", "status")],
+  ]);
+  const main = makeElement("main");
+  const windowListeners = new Map();
+  const sent = [];
+  const timers = new Set();
+  const parent = {
+    postMessage(msg) {
+      sent.push(msg);
+    },
+  };
+  const context = vm.createContext({
+    Intl: {
+      ...Intl,
+      NumberFormat: function NumberFormat(locales, options) {
+        return new Intl.NumberFormat(locales ?? locale, options);
+      },
+    },
+    navigator: { language: locale },
+    document: {
+      documentElement: { lang: "en", scrollWidth: 320 },
+      getElementById: id => elements.get(id) ?? null,
+      querySelector: selector => (selector === "main" ? main : null),
+      createElement: tag => makeElement(tag),
+    },
+    parent,
+    ResizeObserver: class {
+      observe() {}
+    },
+    addEventListener(type, fn) {
+      const list = windowListeners.get(type) ?? [];
+      list.push(fn);
+      windowListeners.set(type, list);
+    },
+    setTimeout(fn, ms) {
+      const id = globalThis.setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      globalThis.clearTimeout(id);
+    },
+  });
+
+  vm.runInContext(
+    `${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, decimalPlaces, formatNumber, formatControlValue, setStepDecimals(v) { stepDecimals = v; } };`,
+    context,
+  );
+
+  return {
+    elements,
+    sent,
+    api: context.__ccuiTest,
+    postFromParent(data) {
+      for (const fn of windowListeners.get("message") ?? []) {
+        fn({ source: parent, data });
+      }
+    },
+    cleanup() {
+      for (const id of timers) globalThis.clearTimeout(id);
+      timers.clear();
+    },
+  };
+}
+
+test("CCUI panel.html enforces [hidden] collapse and formats tiny non-zero numbers without rounding to 0", async () => {
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+  });
+  let html;
+  try {
+    const { contents } = await callMcp(handler, "resources/read", { uri: "ui://ccui/panel.html" });
+    html = contents[0].text;
+  } finally {
+    handler.cleanup?.();
+  }
+
+  assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+
+  const harness = createPanelHarness(html, { locale: "en-US" });
+  try {
+    const { decimalPlaces, formatNumber, formatControlValue, setStepDecimals } = harness.api;
+
+    // decimalPlaces must not clamp small steps at 8 decimal places.
+    assert.equal(decimalPlaces(0), 0);
+    assert.equal(decimalPlaces(1), 0);
+    assert.equal(decimalPlaces(0.1), 1);
+    assert.equal(decimalPlaces(0.000125), 6);
+    assert.equal(decimalPlaces(1e-6), 6);
+    assert.equal(decimalPlaces(1e-7), 7);
+    assert.equal(decimalPlaces(1e-8), 8);
+    assert.equal(decimalPlaces(1e-9), 9);
+    assert.equal(decimalPlaces(1e-16), 16);
+
+    // Exact 0 and -0 normalize to "0"; ordinary numbers keep locale formatting; tiny non-zero numbers never display as "0".
+    assert.equal(formatNumber(0), "0");
+    assert.equal(formatNumber(-0), "0");
+    assert.equal(formatNumber(1234.56), "1,234.56");
+    assert.equal(formatNumber(0.000125), "0.000125");
+    assert.equal(formatNumber(1e-6), "0.000001");
+    assert.equal(formatNumber(1e-7), "1E-7");
+    assert.equal(formatNumber(-1e-7), "-1E-7");
+    assert.equal(formatNumber(1e-8), "1E-8");
+    assert.equal(formatNumber(1e-9), "1E-9");
+    assert.equal(formatNumber(3 * 1e-9), "3E-9");
+    assert.equal(formatNumber(1e-7 * 1e-9), "1E-16");
+    assert.equal(formatNumber(1e-16), "1E-16");
+    assert.equal(formatNumber(123456789012.34), "123,456,789,012.34");
+    assert.equal(formatNumber(NaN), "");
+    assert.equal(formatNumber(Infinity), "");
+
+    // Control formatting cleans IEEE-754 step drift for both ordinary and tiny ranges.
+    setStepDecimals(1);
+    assert.equal(formatControlValue(0.1 + 0.2), "0.3");
+    assert.equal(formatControlValue(-0.3 + 3 * 0.1), "0");
+    setStepDecimals(6);
+    assert.equal(formatControlValue(0.000125), "0.000125");
+    setStepDecimals(7);
+    assert.equal(formatControlValue(1 + 1e-7), "1.0000001");
+    assert.equal(formatControlValue(1 + 3 * 1e-7), "1.0000003");
+    setStepDecimals(9);
+    assert.equal(formatControlValue(0), "0");
+    assert.equal(formatControlValue(-0), "0");
+    assert.equal(formatControlValue(1e-9), "1E-9");
+    assert.equal(formatControlValue(3 * 1e-9), "3E-9");
+    assert.equal(formatControlValue(1e-8), "1E-8");
+    assert.equal(formatControlValue(-3e-9 + 3 * 1e-9), "0");
+    setStepDecimals(21);
+    assert.equal(formatControlValue(1), "1");
+
+    // End-to-end panel script flow: tiny slider, metric, and product render non-zero values.
+    const initReq = harness.sent.find(msg => msg.method === "ui/initialize");
+    assert.ok(initReq, "panel should request ui/initialize");
+    harness.postFromParent({ jsonrpc: "2.0", id: initReq.id, result: {} });
+    await Promise.resolve();
+
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        structuredContent: {
+          job: "00000000-0000-0000-0000-000000000001",
+          title: "Tiny scale",
+          range: { label: "Scale", min: 0, max: 1e-8, step: 1e-9, value: 1e-9 },
+          calculation: { label: "Product", metricKey: "m", operation: "multiply" },
+        },
+      },
+    });
+    await Promise.resolve();
+
+    assert.equal(harness.elements.get("range-editor").hidden, false);
+    assert.equal(harness.elements.get("calculation").hidden, false);
+    assert.equal(harness.elements.get("range-min").textContent, "0");
+    assert.equal(harness.elements.get("range-max").textContent, "1E-8");
+    assert.equal(harness.elements.get("range-value").value, "1E-9");
+
+    const readReq = harness.sent.find(msg => msg.method === "tools/call" && msg.params?.name === "read_updates");
+    assert.ok(readReq, "panel should poll read_updates");
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      id: readReq.id,
+      result: {
+        structuredContent: {
+          status: "complete",
+          patches: [{ revision: 1, key: "m", label: "M", value: 1e-7 }],
+        },
+      },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const metricTile = harness.elements.get("rows").children[0];
+    assert.ok(metricTile, "metric tile should render");
+    assert.equal(metricTile.children[1].textContent, "1E-7");
+    assert.equal(harness.elements.get("calc-value").textContent, "1E-16");
+
+    // Moving slider to 3 * 1e-9 updates both output and calculation cleanly without float noise.
+    const slider = harness.elements.get("range-input");
+    slider.value = String(3 * 1e-9);
+    slider.dispatch("input");
+    assert.equal(harness.elements.get("range-value").value, "3E-9");
+    assert.equal(harness.elements.get("calc-value").textContent, "3E-16");
+
+    // Moving slider to 0 renders "0" (including with a negative metric rather than "-0").
+    slider.value = "0";
+    slider.dispatch("input");
+    assert.equal(harness.elements.get("range-value").value, "0");
+    assert.equal(harness.elements.get("calc-value").textContent, "0");
+
+    harness.api.apply({ revision: 2, key: "m", label: "M", value: -1e-7 });
+    assert.equal(metricTile.children[1].textContent, "-1E-7");
+    assert.equal(harness.elements.get("calc-value").textContent, "0");
+  } finally {
+    harness.cleanup();
+  }
+
+  // Passive panel (omitting range & calculation) keeps both optional containers hidden.
+  const passiveHarness = createPanelHarness(html, { locale: "en-US" });
+  try {
+    const initReq = passiveHarness.sent.find(msg => msg.method === "ui/initialize");
+    passiveHarness.postFromParent({ jsonrpc: "2.0", id: initReq.id, result: {} });
+    await Promise.resolve();
+    passiveHarness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        structuredContent: {
+          job: "00000000-0000-0000-0000-000000000002",
+          title: "Passive metrics",
+        },
+      },
+    });
+    await Promise.resolve();
+    const readReq = passiveHarness.sent.find(msg => msg.method === "tools/call" && msg.params?.name === "read_updates");
+    passiveHarness.postFromParent({
+      jsonrpc: "2.0",
+      id: readReq.id,
+      result: {
+        structuredContent: {
+          status: "complete",
+          patches: [{ revision: 1, key: "m", label: "M", value: -0 }],
+        },
+      },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(passiveHarness.elements.get("range-editor").hidden, true);
+    assert.equal(passiveHarness.elements.get("calculation").hidden, true);
+    assert.equal(passiveHarness.elements.get("rows").children[0].children[1].textContent, "0");
+  } finally {
+    passiveHarness.cleanup();
+  }
 });

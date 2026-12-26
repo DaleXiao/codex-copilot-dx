@@ -17,6 +17,7 @@
       --warn-border: color-mix(in srgb, #d97706 42%, transparent);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body { margin: 0; color: CanvasText; background: transparent; }
     main { padding: .875rem; max-width: 36rem; display: grid; gap: .75rem; }
     header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
@@ -105,7 +106,12 @@
   const rows = document.getElementById("rows");
   const pending = new Map(), metrics = new Map();
   const zh = navigator.language.startsWith("zh");
+  const SMALL_NUMBER_THRESHOLD = 1e-6;
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
+  const formatSmall = new Intl.NumberFormat(undefined, {
+    notation: "scientific",
+    maximumSignificantDigits: 6,
+  });
   let nextId = 0, revision = 0, panel = null, stepDecimals = 0;
   let initialized = false, started = false, stopped = false;
   let currentStatus = "connecting";
@@ -113,23 +119,42 @@
   document.documentElement.lang = zh ? "zh" : "en";
 
   function decimalPlaces(value) {
+    if (!Number.isFinite(value)) return 0;
     const str = String(value).toLowerCase();
     const [mantissa, expPart] = str.split("e");
     const exp = expPart ? Number(expPart) : 0;
     const dot = mantissa.indexOf(".");
     const frac = dot < 0 ? 0 : mantissa.length - dot - 1;
-    return Math.max(0, Math.min(8, frac - exp));
+    return Math.max(0, frac - exp);
+  }
+
+  function formatNumber(value) {
+    if (!Number.isFinite(value)) return "";
+    if (value === 0) return format.format(0);
+    if (Math.abs(value) < SMALL_NUMBER_THRESHOLD) return formatSmall.format(value);
+    return format.format(value);
+  }
+
+  function normalizeControlValue(value) {
+    if (!Number.isFinite(value)) return value;
+    const normalized = stepDecimals > 0 && stepDecimals <= 100
+      ? Number(value.toFixed(stepDecimals))
+      : value;
+    return normalized === 0 ? 0 : normalized;
   }
 
   function formatControlValue(value) {
-    if (!Number.isFinite(value)) return "";
-    if (stepDecimals > 0) {
+    const normalized = normalizeControlValue(value);
+    if (!Number.isFinite(normalized)) return "";
+    if (normalized === 0) return format.format(0);
+    if (Math.abs(normalized) < SMALL_NUMBER_THRESHOLD) return formatSmall.format(normalized);
+    if (stepDecimals > 6 && stepDecimals <= 20) {
       return new Intl.NumberFormat(undefined, {
         minimumFractionDigits: 0,
-        maximumFractionDigits: Math.max(stepDecimals, 6),
-      }).format(Number(value.toFixed(stepDecimals)));
+        maximumFractionDigits: stepDecimals,
+      }).format(normalized);
     }
-    return format.format(value);
+    return format.format(normalized);
   }
 
   function hasWarnings() {
@@ -222,7 +247,8 @@
   }
 
   function renderControls() {
-    if (panel.range) rangeValue.value = formatControlValue(slider.valueAsNumber);
+    const controlValue = panel.range ? normalizeControlValue(slider.valueAsNumber) : NaN;
+    if (panel.range) rangeValue.value = formatControlValue(controlValue);
     const rule = panel.calculation;
     if (rule?.operation !== "multiply") return;
     calcLabel.textContent = rule.label;
@@ -233,9 +259,9 @@
         : (zh ? "未收到计算所需数据" : "No calculation input received.");
       return;
     }
-    const product = metric * slider.valueAsNumber;
+    const product = metric * controlValue;
     calcValue.textContent = Number.isFinite(product)
-      ? format.format(product)
+      ? formatNumber(product)
       : (zh ? "结果超出显示范围" : "Result out of range");
   }
 
@@ -251,7 +277,7 @@
     const row = metrics.get(patch.key);
     row.amount = patch.value;
     row.title.textContent = patch.label;
-    row.value.textContent = format.format(patch.value);
+    row.value.textContent = formatNumber(patch.value);
     if (patch.key === panel.calculation?.metricKey) renderControls();
   }
 
@@ -302,8 +328,8 @@
       slider.step = String(step);
       slider.value = String(value);
       slider.disabled = false;
-      rangeMin.textContent = format.format(min);
-      rangeMax.textContent = format.format(max);
+      rangeMin.textContent = formatControlValue(min);
+      rangeMax.textContent = formatControlValue(max);
       document.getElementById("range-editor").hidden = false;
     }
     calculation.hidden = !panel.calculation;

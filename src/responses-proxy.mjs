@@ -560,14 +560,15 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
       } else if (clientPreviousId === null && typeof response.previous_response_id === "string" && response.previous_response_id) {
         response = { ...response, previous_response_id: null };
       }
-      if (response.status === "completed" || response.status === "incomplete") {
-        activeCcui ||= options.ccuiProjection?.() || null;
-        if (activeCcui) {
-          response = activeCcui.response(response, true);
-          const outcome = ccuiResponseOutcome(response);
-          activeCcui.finish(outcome.status, outcome.continuation);
-          activeCcui = null;
-        }
+      activeCcui ||= options.ccuiProjection?.() || null;
+      if (activeCcui) {
+        const applyCcuiUpdates = response.status === "completed" || response.status === "incomplete";
+        response = activeCcui.response(response, applyCcuiUpdates);
+        const outcome = applyCcuiUpdates
+          ? ccuiResponseOutcome(response)
+          : { status: "interrupted", continuation: null };
+        activeCcui.finish(outcome.status, outcome.continuation);
+        activeCcui = null;
       }
       markToolActivity(response);
       rememberResponseHistory(reqContext, reqContext.privacyRestore?.(response) || response);

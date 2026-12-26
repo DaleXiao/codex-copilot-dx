@@ -7,6 +7,8 @@ import {
   COMPACTION_404_ROUTE_UNSUPPORTED_TEXT,
   COMPACTION_404_DEPLOYMENT_MISSING_TEXT,
   COMPACTION_404_MODEL_MISSING_TEXT,
+  COMPACTION_404_AUTH_TEXT,
+  COMPACTION_404_PERMISSION_TEXT,
 } from "./safe-upstream-error.mjs";
 import { currentRequestContext, runWithRequestContext } from "./request-context.mjs";
 import { recordUsage } from "./usage-store.mjs";
@@ -123,7 +125,10 @@ function isResponsesCompaction404NonFallbackBody(text) {
     : typeof parsed.message === "string" ? parsed.message
       : typeof parsed.error === "string" ? parsed.error : "";
   if (!message || COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(message)) return false;
-  return COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(message) || COMPACTION_404_MODEL_MISSING_TEXT.test(message);
+  return COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(message)
+    || COMPACTION_404_MODEL_MISSING_TEXT.test(message)
+    || COMPACTION_404_AUTH_TEXT.test(message)
+    || COMPACTION_404_PERMISSION_TEXT.test(message);
 }
 
 async function isResponsesCompaction404NonFallback(response, options) {

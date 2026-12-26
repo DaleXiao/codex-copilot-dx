@@ -672,3 +672,66 @@ test("Responses compaction forwards HTTP 400 content-filter text rejections verb
     assert.deepEqual(established.snapshot().sources, beforeSources, entry.label);
   }
 });
+
+test("Responses compaction forwards HTTP 400/422 structured content_filter/policy_violation/safety rejections verbatim without summarizing", async () => {
+  const cases = [
+    {
+      label: "400 code=content_filter type=invalid_request_error param=input",
+      status: 400,
+      payload: { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "422 code=content_filter type=invalid_request_error param=input",
+      status: 422,
+      payload: { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "400 swapped code=invalid_request_error type=content_filter param=input",
+      status: 400,
+      payload: { error: { code: "invalid_request_error", type: "content_filter", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "400 code=policy_violation type=invalid_request_error param=input",
+      status: 400,
+      payload: { error: { code: "policy_violation", type: "invalid_request_error", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "422 swapped code=invalid_request_error type=policy_violation param=input",
+      status: 422,
+      payload: { error: { code: "invalid_request_error", type: "policy_violation", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "400 code=safety type=invalid_request_error param=input",
+      status: 400,
+      payload: { error: { code: "safety", type: "invalid_request_error", param: "input", message: "Input validation failed" } },
+    },
+    {
+      label: "422 swapped code=invalid_request_error type=safety param=input",
+      status: 422,
+      payload: { error: { code: "invalid_request_error", type: "safety", param: "input", message: "Input validation failed" } },
+    },
+  ];
+
+  for (const entry of cases) {
+    const fresh = createContextCompactionService({ recordUsageFn() {} });
+    let summaries = 0;
+    const forwarded = [];
+    const upstream = Response.json(entry.payload, { status: entry.status });
+    const result = await fresh.run({
+      ...serviceInput("responses"),
+      native: async (_body, options) => {
+        options.onUpstreamErrorHeaders?.(entry.status);
+        return upstream;
+      },
+      summarize: async () => { summaries++; return { text: "must not run" }; },
+      options: { onUpstreamErrorHeaders: status => forwarded.push(status) },
+    });
+    assert.strictEqual(result, upstream, entry.label);
+    assert.equal(result.status, entry.status, entry.label);
+    assert.deepEqual(await result.json(), entry.payload, entry.label);
+    assert.equal(summaries, 0, entry.label);
+    assert.equal(fresh.snapshot().summary_calls, 0, entry.label);
+    assert.deepEqual(fresh.snapshot().sources, [], entry.label);
+    assert.deepEqual(forwarded, [entry.status], entry.label);
+  }
+});

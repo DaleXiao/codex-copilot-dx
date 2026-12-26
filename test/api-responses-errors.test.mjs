@@ -233,3 +233,51 @@ test('content policy refusals classify cleanly and propagate non-retryable X-Sho
   const retryTrueRes = await provider.client.messages({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 });
   assert.equal(retryTrueRes.headers.get('x-should-retry'), null);
 });
+
+test('Custom API preserves content_policy_violation and X-Should-Retry: false for structured content_filter/policy_violation/safety codes', async t => {
+  let nextResponse;
+  const provider = createApiProvider({
+    config: {
+      id: 'api_structured_policy', name: 'Structured Policy', base_url: 'https://example.test/v1',
+      endpoints: { responses: 'https://example.test/v1/responses', messages: 'https://example.test/v1/messages' },
+      auth_header: 'bearer', secret_ref: 'a'.repeat(32),
+      models: [{ id: 'm', protocols: ['responses', 'messages'] }],
+    },
+    env: {}, secrets: { get: async () => 'synthetic-key' },
+    networkFactory: async () => ({ close() {}, fetch: async () => nextResponse() }),
+  });
+  t.after(() => provider.close());
+
+  const cases = [
+    [400, { error: { code: 'content_filter', type: 'invalid_request_error', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [422, { error: { code: 'content_filter', type: 'invalid_request_error', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [400, { error: { code: 'invalid_request_error', type: 'content_filter', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [400, { error: { code: 'policy_violation', type: 'invalid_request_error', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [422, { error: { code: 'invalid_request_error', type: 'policy_violation', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [400, { error: { code: 'safety', type: 'invalid_request_error', param: 'input', message: 'Input validation failed; private-echo' } }],
+    [422, { error: { code: 'invalid_request_error', type: 'safety', param: 'input', message: 'Input validation failed; private-echo' } }],
+  ];
+
+  for (const [status, upstreamBody] of cases) {
+    const label = `${status} ${JSON.stringify(upstreamBody)}`;
+    nextResponse = () => Response.json(upstreamBody, { status });
+    const compactRes = await provider.client.responsesCompact({ model: 'm', input: [{ type: 'message', role: 'user', content: 'hi' }] });
+    const compactText = await compactRes.text();
+    const compactJson = JSON.parse(compactText);
+    assert.equal(compactRes.status, status, label);
+    assert.equal(compactRes.headers.get('x-should-retry'), 'false', label);
+    assert.equal(compactJson.error.code, `ccdx_api_http_${status}`, label);
+    assert.equal(compactJson.error.upstream_code, 'content_policy_violation', label);
+    assert.doesNotMatch(compactText, /private-echo/, label);
+
+    nextResponse = () => Response.json(upstreamBody, { status });
+    const msgRes = await provider.client.messages({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 });
+    const msgText = await msgRes.text();
+    const msgJson = JSON.parse(msgText);
+    assert.equal(msgRes.status, status, label);
+    assert.equal(msgRes.headers.get('x-should-retry'), 'false', label);
+    assert.equal(msgJson.error.type, 'invalid_request_error', label);
+    assert.equal(msgJson.error.upstream_code, 'content_policy_violation', label);
+    assert.doesNotMatch(msgText, /private-echo/, label);
+  }
+});

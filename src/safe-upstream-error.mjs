@@ -39,11 +39,16 @@ export const SAFE_UPSTREAM_REASON_CODES = new Set(reasons.keys());
 
 const SAFE_REASON_ALIASES = new Map([
   ["model_max_prompt_tokens_exceeded", "context_length_exceeded"],
+  ["billing_hard_limit_reached", "enforced_spend_limit_reached"],
+  ["content_filter", "content_policy_violation"],
+  ["policy_violation", "content_policy_violation"],
+  ["safety", "content_policy_violation"],
   ["invalid_model", "model_not_found"],
   ["deploymentnotfound", "deployment_not_found"],
   ["invalid_api_key", "authentication_error"],
   ["unauthorized", "authentication_error"],
   ["unauthenticated", "authentication_error"],
+  ["permission_error", "permission_denied"],
   ["access_denied", "permission_denied"],
   ["forbidden", "permission_denied"],
 ]);
@@ -101,14 +106,24 @@ const COMPACTION_NON_FALLBACK_CODES = new Set([
   "output_limit_invalid", "tool_limit_exceeded", "reasoning_parameter_unsupported", "thinking_binding_mismatch",
   "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated",
   "permission_denied", "permission_error", "forbidden", "access_denied",
-  "model_not_found", "invalid_model",
+  "model_not_found", "invalid_model", "deployment_not_found", "deploymentnotfound",
 ]);
+export const COMPACTION_404_NON_FALLBACK_CODES = new Set([
+  "model_not_found", "invalid_model", "deployment_not_found", "deploymentnotfound",
+  "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated",
+  "permission_denied", "permission_error", "access_denied", "forbidden",
+]);
+export const COMPACTION_404_ROUTE_UNSUPPORTED_TEXT = /(?:\b(?:invalid\s+url|unknown\s+url|unknown\s+endpoint|route\s+not\s+found|endpoint\s+not\s+found|path\s+not\s+found)\b|\bcompaction\s+(?:endpoint|route|api)\s+(?:not\s+found|does\s+not\s+exist|unavailable)\b)/i;
+export const COMPACTION_404_DEPLOYMENT_MISSING_TEXT = /(?:\bdeployment\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bdeployment\b)/i;
+export const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\bmodel\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bmodel\b)/i;
+export const COMPACTION_404_AUTH_TEXT = /\b(?:(?:invalid|incorrect)\s+(?:x-)?api[\s_-]?key|authentication\s+failed|unauthorized|unauthenticated)\b/i;
+export const COMPACTION_404_PERMISSION_TEXT = /\b(?:access\s+denied|permission\s+denied|insufficient\s+permissions?|forbidden)\b/i;
 const COMPACTION_FALLBACK_PARAM_CODES = new Set([
   "invalid_request_error", "invalid_value", "unsupported_parameter", "invalid_parameter", "validation_error", "unprocessable_entity",
 ]);
 const CONTENT_FILTER_REJECTION_TEXT = /(?:(?<![a-z0-9])(?:(?:content|safety)[_\s-]?(?:filter(?:s|ing)?|moderation)|(?:content(?:[_\s-]management)?|safety|usage)[_\s-]?policy|moderation)(?![a-z0-9])[\s\S]{0,40}(?<![a-z0-9])(?:blocked|rejected|flagged|filtered|trigger(?:ed|ing)|violat(?:ed|es?|ing|ions?))(?![a-z0-9])|(?<![a-z0-9])(?:blocked|rejected|flagged|filtered|trigger(?:ed|ing)|violat(?:ed|es?|ing|ions?))(?![a-z0-9])[\s\S]{0,40}(?<![a-z0-9])(?:(?:content|safety)[_\s-]?(?:filter(?:s|ing)?|moderation)|(?:content(?:[_\s-]management)?|safety|usage)[_\s-]?policy|moderation)(?![a-z0-9]))/i;
 const NON_FALLBACK_ERROR_TEXT = new RegExp(
-  `${CONTENT_FILTER_REJECTION_TEXT.source}|${/(?:\b(?:content[_\s-]?policy|safety[_\s-]?filter|usage[_\s-]?policy|safety[_\s-]?policy|invalid\s+api\s+key|authentication|unauthorized|unauthenticated|permission\s+denied|access\s+denied|forbidden|insufficient\s+quota|quota\s+exceeded|rate\s+limit|billing|spend\s+limit|credit\s+balance|bound\s+to\s+a\s+different\s+conversation)\b|\b(?:insufficient|exceeded|exhausted)\b.{0,30}\bquota\b|\bquota\b.{0,30}\b(?:exceeded|exhausted|insufficient)\b|\bmodel\b.{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b)/.source}`,
+  `${CONTENT_FILTER_REJECTION_TEXT.source}|${COMPACTION_404_AUTH_TEXT.source}|${COMPACTION_404_PERMISSION_TEXT.source}|${/(?:\b(?:content[_\s-]?policy|safety[_\s-]?filter|usage[_\s-]?policy|safety[_\s-]?policy|authentication|insufficient\s+quota|quota\s+exceeded|rate\s+limit|billing|spend\s+limit|credit\s+balance|bound\s+to\s+a\s+different\s+conversation)\b|\b(?:insufficient|exceeded|exhausted)\b.{0,30}\bquota\b|\bquota\b.{0,30}\b(?:exceeded|exhausted|insufficient)\b|\bmodel\b.{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b)/.source}`,
   "i",
 );
 const GENERIC_INPUT_VALIDATION_TEXT = /\b(?:invalid|unsupported|not supported|unknown|unrecognized|must be|expected|should be|schema|validat(?:e|ion)|malformed|bad request|rejected|illegal|unexpected|missing|required|cannot|unable|failed)\b/i;
@@ -166,7 +181,7 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
   if (resolved && !["invalid_request_error", "unsupported_parameter", "compaction_unavailable"].includes(resolved.code)) return false;
   const rawCodes = [error?.code, error?.upstream_code, error?.type]
     .filter(item => typeof item === "string")
-    .map(item => item.toLowerCase());
+    .map(item => item.trim().toLowerCase());
   if (rawCodes.some(item => COMPACTION_NON_FALLBACK_CODES.has(item))) return false;
   const isApiSanitized = /^ccdx_api_http_(?:400|422)$/.test(error?.code || "") && typeof error?.upstream_code === "string";
   if (!isApiSanitized && message && NON_FALLBACK_ERROR_TEXT.test(message)) return false;
@@ -182,15 +197,6 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
   return Boolean(matchResponsesInputItemRejection(message));
 }
 
-export const COMPACTION_404_NON_FALLBACK_CODES = new Set([
-  "model_not_found", "invalid_model", "deployment_not_found", "deploymentnotfound",
-  "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated",
-  "permission_denied", "access_denied", "forbidden",
-]);
-export const COMPACTION_404_ROUTE_UNSUPPORTED_TEXT = /(?:\b(?:invalid\s+url|unknown\s+url|unknown\s+endpoint|route\s+not\s+found|endpoint\s+not\s+found|path\s+not\s+found)\b|\bcompaction\s+(?:endpoint|route|api)\s+(?:not\s+found|does\s+not\s+exist|unavailable)\b)/i;
-export const COMPACTION_404_DEPLOYMENT_MISSING_TEXT = /(?:\bdeployment\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bdeployment\b)/i;
-export const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\bmodel\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bmodel\b)/i;
-
 const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
 
 export function classifyUpstreamError(value,status){
@@ -198,9 +204,10 @@ export function classifyUpstreamError(value,status){
   if(text.length>65536)return null;
   const param=safeUpstreamParameter(error?.param||error?.parameter);
   const range = /^Range of input length should be\s*\[\s*1\s*,\s*(\d{1,9})\s*\]\.?\s*$/i.exec(text.trim());
-  const rawCodes=[error?.code,error?.upstream_code,error?.type].filter(item=>typeof item==="string").map(item=>item.toLowerCase());
+  const rawCodes=[error?.code,error?.upstream_code,error?.type].filter(item=>typeof item==="string").map(item=>item.trim().toLowerCase());
   const structuredReasons=[error?.code,error?.upstream_code,error?.type].map(item=>safeUpstreamReason(item,status)).filter(Boolean);
-  const explicitStructured=structuredReasons.find(reason=>!GENERIC_STRUCTURED_CODES.has(reason.code))||null;
+  const nonGenericStructured=structuredReasons.filter(reason=>!GENERIC_STRUCTURED_CODES.has(reason.code));
+  const explicitStructured=nonGenericStructured.find(reason=>reason.code!=="compaction_unavailable")||nonGenericStructured[0]||null;
   const genericStructured=structuredReasons[0]||null;
   const nonFallbackCode=Boolean(explicitStructured&&explicitStructured.code!=="compaction_unavailable")
     ||rawCodes.some(item=>COMPACTION_NON_FALLBACK_CODES.has(item));
@@ -226,6 +233,8 @@ export function classifyUpstreamError(value,status){
   if(!explicitStructured&&!code&&status===404&&!COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(text)){
     if(COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(text))code="deployment_not_found";
     else if(COMPACTION_404_MODEL_MISSING_TEXT.test(text))code="model_not_found";
+    else if(COMPACTION_404_AUTH_TEXT.test(text))code="authentication_error";
+    else if(COMPACTION_404_PERMISSION_TEXT.test(text))code="permission_denied";
   }
   const rawParam=typeof error?.param==="string"?error.param.trim():typeof error?.parameter==="string"?error.parameter.trim():"";
   const detail = !explicitStructured && !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;
@@ -236,7 +245,7 @@ export function classifyUpstreamError(value,status){
     && (!rawParam || RESPONSES_INPUT_PARAM.test(rawParam))
     ? (matchResponsesInputItemRejection(candidateText) || (detail?.param && detail.param !== "input" ? detail.param : null))
     : null;
-  const selected=explicitStructured||safeUpstreamReason(code,status)||genericStructured||(inputSchemaParam?safeUpstreamReason("invalid_request_error",status):null);
+  const selected=explicitStructured||safeUpstreamReason(code,status)||(nonFallbackCode?null:genericStructured)||(inputSchemaParam?safeUpstreamReason("invalid_request_error",status):null);
   if(!selected)return null;
   const inferred = selected.code === "output_limit_invalid" ? /\b(max_(?:completion_)?tokens|max_output_tokens)\b/i.exec(text)?.[1]?.toLowerCase()
     : selected.code === "tool_limit_exceeded" ? "tools"

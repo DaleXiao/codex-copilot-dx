@@ -16,7 +16,7 @@ import { inspectCredentialPermissions } from "./credential-permissions.mjs";
 import { terminalCell } from "./terminal-text.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 import { inspectWindowsCommand } from "./windows-command.mjs";
-import { predictionCertificateDirectory, predictionPaths, readPredictionCertificate, readPredictionSettings } from "./native-prediction-profile.mjs";
+import { predictionCertificateDirectory, predictionPaths, readPredictionCertificate, readPredictionSettings, retiredCertificateHashes } from "./native-prediction-profile.mjs";
 import { inspectPredictionEnvironment } from "./native-prediction-environment.mjs";
 import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { imageSetupSummary } from "./image-setup.mjs";
@@ -249,7 +249,14 @@ export async function collectDoctorChecks({
         const paths = predictionPaths({ home, env, platform, app: prediction.app });
         const certDirectory = predictionCertificateDirectory(prediction, paths);
         const certificate = readPredictionCertificateFn(certDirectory, { env, platform, allowExpired: true });
-        if (certificate?.expired) {
+        if (prediction.certificateHash && certificate?.hash !== undefined && certificate.hash !== prediction.certificateHash) {
+          checks.push({
+            id: "prediction-certificate",
+            kind: "warn",
+            message: "Prediction certificate does not match saved settings; quit Codex and run ccdx app codex prediction setup",
+            fix: "ccdx app codex prediction setup",
+          });
+        } else if (certificate?.expired) {
           const expiryDate = typeof certificate.expiresAt === "string" ? certificate.expiresAt.slice(0, 10) : "unknown date";
           checks.push({
             id: "prediction-certificate",
@@ -283,6 +290,19 @@ export async function collectDoctorChecks({
         }
       }
     } else checks.push({ kind: "warn", message: "Native predictions require macOS or Windows; existing settings preserved" });
+    if (["darwin", "win32"].includes(platform)) {
+      const pendingRetired = retiredCertificateHashes(prediction);
+      if (pendingRetired.length > 0) {
+        const fix = prediction.enabled ? "ccdx app codex prediction setup" : "ccdx app codex prediction remove";
+        const count = pendingRetired.length;
+        checks.push({
+          id: "prediction-retired-trust",
+          kind: "warn",
+          message: `${count} superseded prediction certificate trust ${count === 1 ? "record still needs" : "records still need"} cleanup; quit Codex and run ${fix}`,
+          fix,
+        });
+      }
+    }
   } catch { checks.push({ kind: "warn", message: "Prediction environment could not be verified; existing routing and trust settings preserved", fix: "ccdx app codex prediction status" }); }
   try {
     const image = readImageProviderConfigFn({ home, env, strict: true });

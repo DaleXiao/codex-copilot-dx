@@ -267,7 +267,7 @@ function createPanelHarness(html, { locale = "en-US" } = {}) {
   });
 
   vm.runInContext(
-    `${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, decimalPlaces, formatNumber, formatControlValue, setStepDecimals(v) { stepDecimals = v; } };`,
+    `${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, createRangeGrid, decimalPlaces, formatNumber, formatControlValue, normalizeControlValue, multiplyDecimal, setStepDecimals(v) { stepDecimals = v; } };`,
     context,
   );
 
@@ -452,5 +452,115 @@ test("CCUI panel.html enforces [hidden] collapse and formats tiny non-zero numbe
     assert.equal(passiveHarness.elements.get("rows").children[0].children[1].textContent, "0");
   } finally {
     passiveHarness.cleanup();
+  }
+
+  // Min-anchored offset ranges must preserve valid decimal offsets for initial values, endpoints, and calculations.
+  const offsetCases = [
+    {
+      name: "decimal offset min=0.005 step=0.01",
+      range: { label: "Rate", min: 0.005, max: 0.105, step: 0.01, value: 0.015 },
+      metric: 1,
+      expectedMin: "0.005",
+      expectedMax: "0.105",
+      expectedInitial: "0.015",
+      expectedInitialCalc: "0.015",
+      moves: [
+        { raw: 0.005, expectedValue: "0.005", expectedCalc: "0.005" },
+        { raw: 0.005 + 2 * 0.01, expectedValue: "0.025", expectedCalc: "0.025" },
+        { raw: 0.005 + 10 * 0.01, expectedValue: "0.105", expectedCalc: "0.105" },
+      ],
+    },
+    {
+      name: "sub-micro offset min=0.0000005 step=0.000001",
+      range: { label: "Fine", min: 0.0000005, max: 0.0000105, step: 0.000001, value: 0.0000015 },
+      metric: 1,
+      expectedMin: "5E-7",
+      expectedMax: "0.0000105",
+      expectedInitial: "0.0000015",
+      expectedInitialCalc: "0.0000015",
+      moves: [
+        { raw: 0.0000005, expectedValue: "5E-7", expectedCalc: "5E-7" },
+        { raw: 0.0000005 + 10 * 0.000001, expectedValue: "0.0000105", expectedCalc: "0.0000105" },
+      ],
+    },
+    {
+      name: "scientific offset min=1e-9 step=1e-8",
+      range: { label: "Nano", min: 1e-9, max: 1.01e-7, step: 1e-8, value: 1.1e-8 },
+      metric: 1,
+      expectedMin: "1E-9",
+      expectedMax: "1.01E-7",
+      expectedInitial: "1.1E-8",
+      expectedInitialCalc: "1.1E-8",
+      moves: [
+        { raw: 1e-9, expectedValue: "1E-9", expectedCalc: "1E-9" },
+        { raw: 1e-9 + 10 * 1e-8, expectedValue: "1.01E-7", expectedCalc: "1.01E-7" },
+      ],
+    },
+  ];
+
+  const panels = createCcuiPanels();
+  for (const [index, spec] of offsetCases.entries()) {
+    const detailed = panels.openDetailed({
+      title: spec.name,
+      range: spec.range,
+      calculation: { label: "Product", metricKey: "m", operation: "multiply" },
+    });
+    assert.equal(detailed.adjustments, null, `${spec.name}: backend must accept range verbatim`);
+    assert.deepEqual(detailed.data.range, spec.range, `${spec.name}: backend range should match`);
+
+    const offsetHarness = createPanelHarness(html, { locale: "en-US" });
+    try {
+      const grid = offsetHarness.api.createRangeGrid(spec.range);
+      assert.ok(grid, `${spec.name}: rangeGrid should build`);
+      assert.equal(offsetHarness.api.normalizeControlValue(spec.range.value, grid), spec.range.value);
+      assert.equal(offsetHarness.api.normalizeControlValue(spec.range.min, grid), spec.range.min);
+      assert.equal(offsetHarness.api.normalizeControlValue(spec.range.max, grid), spec.range.max);
+
+      const initReq = offsetHarness.sent.find(msg => msg.method === "ui/initialize");
+      offsetHarness.postFromParent({ jsonrpc: "2.0", id: initReq.id, result: {} });
+      await Promise.resolve();
+      offsetHarness.postFromParent({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            job: `00000000-0000-0000-0000-00000000001${index}`,
+            title: spec.name,
+            range: detailed.data.range,
+            calculation: detailed.data.calculation,
+          },
+        },
+      });
+      await Promise.resolve();
+
+      assert.equal(offsetHarness.elements.get("range-min").textContent, spec.expectedMin);
+      assert.equal(offsetHarness.elements.get("range-max").textContent, spec.expectedMax);
+      assert.equal(offsetHarness.elements.get("range-value").value, spec.expectedInitial);
+
+      const readReq = offsetHarness.sent.find(msg => msg.method === "tools/call" && msg.params?.name === "read_updates");
+      offsetHarness.postFromParent({
+        jsonrpc: "2.0",
+        id: readReq.id,
+        result: {
+          structuredContent: {
+            status: "complete",
+            patches: [{ revision: 1, key: "m", label: "Unit", value: spec.metric }],
+          },
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      assert.equal(offsetHarness.elements.get("calc-value").textContent, spec.expectedInitialCalc);
+
+      const slider = offsetHarness.elements.get("range-input");
+      for (const move of spec.moves) {
+        slider.value = String(move.raw);
+        slider.dispatch("input");
+        assert.equal(offsetHarness.elements.get("range-value").value, move.expectedValue);
+        assert.equal(offsetHarness.elements.get("calc-value").textContent, move.expectedCalc);
+      }
+    } finally {
+      offsetHarness.cleanup();
+    }
   }
 });

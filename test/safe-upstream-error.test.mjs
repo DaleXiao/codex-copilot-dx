@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   readSafeUpstreamReason,
   classifyUpstreamError,
+  safeUpstreamReason,
   isResponsesCompactionInputRejection,
 } from "../src/safe-upstream-error.mjs";
 
@@ -202,7 +203,7 @@ test("explicit structured rejection categories take priority over compaction-com
     [422, { error: { code: "invalid_request_error", type: "content_policy_violation", message: "compaction is unavailable for restricted content" } }, "content_policy_violation"],
     [400, { error: { code: "ccdx_api_http_400", upstream_code: "content_policy_violation", message: "Unsupported input item type: compaction_trigger" } }, "content_policy_violation"],
     [422, { error: { code: "context_length_exceeded", message: "compaction is not supported beyond context limit" } }, "context_length_exceeded"],
-    [422, { error: { code: "policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "invalid_request_error"],
+    [422, { error: { code: "policy_violation", type: "invalid_request_error", message: "/responses/compact is not supported" } }, "content_policy_violation"],
     [422, { error: { code: "model_not_found", message: "compaction is not supported on this model" } }, null],
     [422, { error: { type: "invalid_request_error", message: "Output blocked by content filtering policy: /responses/compact is unavailable" } }, "content_policy_violation"],
   ];
@@ -265,4 +266,115 @@ test("filter-first and bidirectional content-filter rejection phrasings classify
     const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
     assert.notEqual(reason?.code, "content_policy_violation", label);
   }
+});
+
+test("structured content-filter aliases and non-fallback codes are never downgraded to generic invalid_request_error", async () => {
+  // Alias checks across compatible and incompatible HTTP statuses.
+  for (const alias of ["content_filter", "policy_violation", "safety"]) {
+    for (const status of [400, 403, 422]) {
+      assert.equal(safeUpstreamReason(alias, status)?.code, "content_policy_violation", `${alias} ${status}`);
+    }
+    assert.equal(safeUpstreamReason(alias, 429), null, `${alias} 429`);
+    assert.equal(safeUpstreamReason(alias, 500), null, `${alias} 500`);
+  }
+  assert.equal(safeUpstreamReason("permission_error", 403)?.code, "permission_denied");
+  assert.equal(safeUpstreamReason("permission_error", 404)?.code, "permission_denied");
+  assert.equal(safeUpstreamReason("permission_error", 400), null);
+  assert.equal(safeUpstreamReason("billing_hard_limit_reached", 429)?.code, "enforced_spend_limit_reached");
+  assert.equal(safeUpstreamReason("billing_hard_limit_reached", 400), null);
+
+  // Structured content-filter rejections with generic type and param:"input" classify as content_policy_violation.
+  const structuredFilterCases = [
+    [400, { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [422, { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "invalid_request_error", type: "content_filter", param: "input", message: "Input validation failed" } }],
+    [422, { error: { code: "invalid_request_error", type: "content_filter", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "policy_violation", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [422, { error: { code: "invalid_request_error", type: "policy_violation", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "safety", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [422, { error: { code: "invalid_request_error", type: "safety", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "compaction_unavailable", type: "content_filter", param: "input", message: "Input validation failed" } }],
+  ];
+  for (const [status, body] of structuredFilterCases) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    const classified = classifyUpstreamError(body, status);
+    assert.equal(classified?.code, "content_policy_violation", label);
+    assert.equal(classified?.parameter, "input", label);
+    assert.equal(isResponsesCompactionInputRejection(status, JSON.stringify(body)), false, label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code, "content_policy_violation", label);
+  }
+
+  // Non-fallback codes with mismatched status never downgrade to generic invalid_request_error + param:"input".
+  const statusMismatchNonFallback = [
+    [400, { error: { code: "billing_hard_limit_reached", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "permission_error", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [422, { error: { code: "model_not_found", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+    [400, { error: { code: "authentication_error", type: "invalid_request_error", param: "input", message: "Input validation failed" } }],
+  ];
+  for (const [status, body] of statusMismatchNonFallback) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    assert.equal(classifyUpstreamError(body, status), null, label);
+    assert.equal(isResponsesCompactionInputRejection(status, JSON.stringify(body)), false, label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason, null, label);
+  }
+});
+
+test("explicit non-generic reasons take precedence over compaction_unavailable and 404 auth/permission prose is classified", () => {
+  // Non-compaction explicit reasons override compaction_unavailable regardless of field position.
+  for (const [body, expected] of [
+    [{ error: { code: "compaction_unavailable", upstream_code: "model_not_found" } }, "model_not_found"],
+    [{ error: { code: "compaction_unavailable", type: "model_not_found" } }, "model_not_found"],
+    [{ error: { code: "compaction_unavailable", upstream_code: "deployment_not_found" } }, "deployment_not_found"],
+    [{ error: { code: "compaction_unavailable", type: "deployment_not_found" } }, "deployment_not_found"],
+    [{ error: { code: "compaction_unavailable", upstream_code: "authentication_error" } }, "authentication_error"],
+    [{ error: { code: "compaction_unavailable", type: "authentication_error" } }, "authentication_error"],
+    [{ error: { code: "compaction_unavailable", upstream_code: "permission_denied" } }, "permission_denied"],
+    [{ error: { code: "compaction_unavailable", type: "permission_denied" } }, "permission_denied"],
+    [{ error: { code: "compaction_unavailable", type: "permission_error" } }, "permission_denied"],
+  ]) {
+    assert.equal(classifyUpstreamError(body, 404)?.code, expected, JSON.stringify(body));
+  }
+
+  // compaction_unavailable still takes precedence over generic structured codes.
+  assert.equal(classifyUpstreamError({ error: { code: "invalid_request_error", type: "compaction_unavailable" } }, 400)?.code, "compaction_unavailable");
+  assert.equal(classifyUpstreamError({ error: { code: "compaction_unavailable", type: "invalid_request_error" } }, 422)?.code, "compaction_unavailable");
+
+  // 404 not_found_error with explicit auth/permission text classifies cleanly.
+  for (const [message, expected] of [
+    ["Invalid API key", "authentication_error"],
+    ["Incorrect API key provided", "authentication_error"],
+    ["Authentication failed", "authentication_error"],
+    ["Unauthorized", "authentication_error"],
+    ["Unauthenticated", "authentication_error"],
+    ["Access denied", "permission_denied"],
+    ["Permission denied", "permission_denied"],
+    ["Insufficient permissions", "permission_denied"],
+    ["Forbidden", "permission_denied"],
+  ]) {
+    assert.equal(
+      classifyUpstreamError({ error: { type: "not_found_error", message } }, 404)?.code,
+      expected,
+      message,
+    );
+  }
+
+  // Route-unsupported 404 text still wins over auth/permission keywords.
+  assert.equal(
+    classifyUpstreamError({ error: { type: "not_found_error", message: "Invalid URL (POST /v1/responses/compact)" } }, 404)?.code,
+    "compaction_unavailable",
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { type: "not_found_error", message: "Route not found: unauthorized" } }, 404),
+    null,
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { type: "not_found_error", message: "Endpoint not found: access denied" } }, 404),
+    null,
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { type: "not_found_error", message: "Not found" } }, 404),
+    null,
+  );
 });

@@ -187,6 +187,66 @@ test("Responses compaction passes through explicit model, deployment, auth, and 
       payload: { error: { code: "model_not_found", message: "The model 'gpt-99' does not exist" } },
       make: payload => new Response(JSON.stringify(payload), { status: 404 }),
     },
+    {
+      label: "compaction_unavailable paired with upstream_code model_not_found",
+      payload: { error: { code: "compaction_unavailable", upstream_code: "model_not_found", message: "The model 'gpt-99' does not exist" } },
+    },
+    {
+      label: "compaction_unavailable paired with type model_not_found",
+      payload: { error: { code: "compaction_unavailable", type: "model_not_found", message: "Model not found" } },
+    },
+    {
+      label: "compaction_unavailable paired with type deployment_not_found",
+      payload: { error: { code: "compaction_unavailable", type: "deployment_not_found", message: "Deployment missing" } },
+    },
+    {
+      label: "compaction_unavailable paired with type authentication_error",
+      payload: { error: { code: "compaction_unavailable", type: "authentication_error", message: "Auth failed" } },
+    },
+    {
+      label: "compaction_unavailable paired with type permission_denied",
+      payload: { error: { code: "compaction_unavailable", type: "permission_denied", message: "Denied" } },
+    },
+    {
+      label: "compaction_unavailable paired with type permission_error",
+      payload: { error: { code: "compaction_unavailable", type: "permission_error", message: "Denied" } },
+    },
+    {
+      label: "not_found_error with Invalid API key message",
+      payload: { error: { type: "not_found_error", message: "Invalid API key" } },
+    },
+    {
+      label: "not_found_error with Incorrect API key message",
+      payload: { error: { type: "not_found_error", message: "Incorrect API key provided" } },
+    },
+    {
+      label: "not_found_error with Authentication failed message",
+      payload: { error: { type: "not_found_error", message: "Authentication failed" } },
+    },
+    {
+      label: "not_found_error with Unauthorized message",
+      payload: { error: { type: "not_found_error", message: "Unauthorized" } },
+    },
+    {
+      label: "not_found_error with Unauthenticated message",
+      payload: { error: { type: "not_found_error", message: "Unauthenticated" } },
+    },
+    {
+      label: "not_found_error with Access denied message",
+      payload: { error: { type: "not_found_error", message: "Access denied" } },
+    },
+    {
+      label: "not_found_error with Permission denied message",
+      payload: { error: { type: "not_found_error", message: "Permission denied" } },
+    },
+    {
+      label: "not_found_error with Insufficient permissions message",
+      payload: { error: { type: "not_found_error", message: "Insufficient permissions for this resource" } },
+    },
+    {
+      label: "not_found_error with Forbidden message",
+      payload: { error: { type: "not_found_error", message: "Forbidden" } },
+    },
   ];
 
   for (const entry of cases) {
@@ -251,6 +311,18 @@ test("Responses compaction falls back to summary and caches unavailable for rout
     {
       label: "model compaction endpoint not found still falls back",
       make: () => Response.json({ error: { type: "not_found_error", message: "Model compaction endpoint not found" } }, { status: 404 }),
+    },
+    {
+      label: "JSON Not found still falls back",
+      make: () => Response.json({ error: { type: "not_found_error", message: "Not found" } }, { status: 404 }),
+    },
+    {
+      label: "route not found mentioning unauthorized still falls back",
+      make: () => Response.json({ error: { type: "not_found_error", message: "Route not found: unauthorized" } }, { status: 404 }),
+    },
+    {
+      label: "invalid URL mentioning access denied still falls back",
+      make: () => Response.json({ error: { type: "not_found_error", message: "Invalid URL (POST /v1/responses/compact): access denied" } }, { status: 404 }),
     },
     {
       label: "sanitized ccdx_api_http_404 without non-fallback upstream_code falls back even if source name says Not Found",
@@ -519,6 +591,66 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
       upstreamBody: { error: { code: "invalid_api_key", message: "POST /v1/responses/compact: invalid key; secret-leak-check" } },
       expectedCode: "authentication_error",
     },
+    {
+      label: "compaction_unavailable paired with upstream_code model_not_found",
+      upstreamBody: { error: { code: "compaction_unavailable", upstream_code: "model_not_found", message: "secret-leak-check" } },
+      expectedCode: "model_not_found",
+    },
+    {
+      label: "compaction_unavailable paired with type model_not_found",
+      upstreamBody: { error: { code: "compaction_unavailable", type: "model_not_found", message: "secret-leak-check" } },
+      expectedCode: "model_not_found",
+    },
+    {
+      label: "compaction_unavailable paired with upstream_code deployment_not_found",
+      upstreamBody: { error: { code: "compaction_unavailable", upstream_code: "deployment_not_found", message: "secret-leak-check" } },
+      expectedCode: "deployment_not_found",
+    },
+    {
+      label: "compaction_unavailable paired with type deployment_not_found",
+      upstreamBody: { error: { code: "compaction_unavailable", type: "deployment_not_found", message: "secret-leak-check" } },
+      expectedCode: "deployment_not_found",
+    },
+    {
+      label: "compaction_unavailable paired with upstream_code authentication_error",
+      upstreamBody: { error: { code: "compaction_unavailable", upstream_code: "authentication_error", message: "secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "compaction_unavailable paired with type authentication_error",
+      upstreamBody: { error: { code: "compaction_unavailable", type: "authentication_error", message: "secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "compaction_unavailable paired with upstream_code permission_denied",
+      upstreamBody: { error: { code: "compaction_unavailable", upstream_code: "permission_denied", message: "secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
+    {
+      label: "compaction_unavailable paired with type permission_denied",
+      upstreamBody: { error: { code: "compaction_unavailable", type: "permission_denied", message: "secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
+    {
+      label: "not_found_error with Invalid API key prose",
+      upstreamBody: { error: { type: "not_found_error", message: "Invalid API key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with Access denied prose",
+      upstreamBody: { error: { type: "not_found_error", message: "Access denied; secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
+    {
+      label: "not_found_error with Incorrect API key prose",
+      upstreamBody: { error: { type: "not_found_error", message: "Incorrect API key provided; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with Insufficient permissions prose",
+      upstreamBody: { error: { type: "not_found_error", message: "Insufficient permissions; secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
   ];
 
   for (const entry of passthroughCases) {
@@ -605,6 +737,8 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
   // Real Custom API adapter STILL falls back on route/plain/HTML 404s even when the source name contains "Not Found".
   for (const routeFailure of [
     () => Response.json({ error: { message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
+    () => Response.json({ error: { type: "not_found_error", message: "Not found" } }, { status: 404 }),
+    () => Response.json({ error: { type: "not_found_error", message: "Route not found: unauthorized" } }, { status: 404 }),
     () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }),
     () => new Response("<html>404</html>", { status: 404, headers: { "content-type": "text/html" } }),
   ]) {
@@ -658,39 +792,49 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
     }
   }
 
-  // Real direct/Copilot adapter entrypoint with raw 404 model_not_found + /v1/responses/compact path diagnostic.
-  let summaryHits = 0;
-  const rawPayload = { error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-5-compact-test' does not exist" } };
-  const client = {
-    getCachedModelEndpoints: () => ["/responses"],
-    async responsesCompact() { return Response.json(rawPayload, { status: 404 }); },
-    async responses() { summaryHits++; return sseCompleted("must not summarize"); },
-  };
-  const provider = createGithubProvider({ client, profileId: "test-owner" });
-  const compaction = createContextCompactionService({ recordUsageFn() {} });
-  const handler = createAdapterHandler({
-    codexClient: client,
-    provider,
-    compaction,
-    compactionKey: () => key,
-    modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-  });
-  const server = http.createServer(handler);
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    handler.cleanup?.();
-    clearResponseHistoryForTests();
-  });
-  const direct = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
-  });
-  assert.equal(direct.status, 404);
-  assert.deepEqual(await direct.json(), rawPayload);
-  assert.equal(summaryHits, 0);
-  assert.equal(compaction.snapshot().summary_calls, 0);
-  assert.deepEqual(compaction.snapshot().sources, []);
+  // Real direct/Copilot adapter entrypoint with raw 404 model_not_found, compaction_unavailable priority, and auth/permission prose.
+  for (const rawPayload of [
+    { error: { code: "model_not_found", message: "POST /v1/responses/compact: model 'gpt-5-compact-test' does not exist" } },
+    { error: { code: "compaction_unavailable", upstream_code: "model_not_found", message: "Model not found" } },
+    { error: { code: "compaction_unavailable", type: "deployment_not_found", message: "Deployment not found" } },
+    { error: { code: "compaction_unavailable", type: "authentication_error", message: "Authentication error" } },
+    { error: { code: "compaction_unavailable", type: "permission_denied", message: "Permission denied" } },
+    { error: { type: "not_found_error", message: "Invalid API key" } },
+    { error: { type: "not_found_error", message: "Access denied" } },
+  ]) {
+    let summaryHits = 0;
+    const client = {
+      getCachedModelEndpoints: () => ["/responses"],
+      async responsesCompact() { return Response.json(rawPayload, { status: 404 }); },
+      async responses() { summaryHits++; return sseCompleted("must not summarize"); },
+    };
+    const provider = createGithubProvider({ client, profileId: "test-owner" });
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      codexClient: client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const direct = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
+      });
+      assert.equal(direct.status, 404, JSON.stringify(rawPayload));
+      assert.deepEqual(await direct.json(), rawPayload, JSON.stringify(rawPayload));
+      assert.equal(summaryHits, 0, JSON.stringify(rawPayload));
+      assert.equal(compaction.snapshot().summary_calls, 0, JSON.stringify(rawPayload));
+      assert.deepEqual(compaction.snapshot().sources, [], JSON.stringify(rawPayload));
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      clearResponseHistoryForTests();
+    }
+  }
 });

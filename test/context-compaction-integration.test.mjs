@@ -232,3 +232,154 @@ test("Custom API provider Codex compact falls back to plain-text summary on vagu
     assert.match(JSON.stringify(sent.at(-1).body), /worker checked auth\.mjs/);
   }
 });
+
+test("raw and Custom API /v1/responses/compact preserve structured content_filter/policy_violation/safety 400/422 errors without summary fallback", async t => {
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "keep requirements" }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "verified state" }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+  ];
+  const cases = [
+    {
+      label: "400 code=content_filter type=invalid_request_error",
+      status: 400,
+      upstreamBody: { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "422 code=content_filter type=invalid_request_error",
+      status: 422,
+      upstreamBody: { error: { code: "content_filter", type: "invalid_request_error", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "400 swapped code=invalid_request_error type=content_filter",
+      status: 400,
+      upstreamBody: { error: { code: "invalid_request_error", type: "content_filter", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "400 code=policy_violation type=invalid_request_error",
+      status: 400,
+      upstreamBody: { error: { code: "policy_violation", type: "invalid_request_error", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "422 swapped code=invalid_request_error type=policy_violation",
+      status: 422,
+      upstreamBody: { error: { code: "invalid_request_error", type: "policy_violation", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "400 code=safety type=invalid_request_error",
+      status: 400,
+      upstreamBody: { error: { code: "safety", type: "invalid_request_error", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+    {
+      label: "422 swapped code=invalid_request_error type=safety",
+      status: 422,
+      upstreamBody: { error: { code: "invalid_request_error", type: "safety", param: "input", message: "Input validation failed; secret-leak-check" } },
+    },
+  ];
+
+  for (const entry of cases) {
+    // 1. Real Custom API adapter path: returns 400/422, X-Should-Retry: false, upstream_code: content_policy_violation, 0 summaries.
+    let phase = "ok";
+    const upstreamUrls = [];
+    const provider = createApiProvider({
+      config: {
+        id: "api_structured_filter_compact",
+        name: "Structured Filter Proxy",
+        base_url: "https://api.test",
+        endpoints: { responses: "https://api.test/v1/responses" },
+        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
+      },
+      secrets: { get: async () => "synthetic-provider-key" },
+      env: {},
+      networkFactory: async () => ({
+        healthy: () => true,
+        close() {},
+        retire: async () => {},
+        async fetch(url) {
+          upstreamUrls.push(url);
+          if (url.endsWith("/responses/compact")) {
+            if (phase === "ok") {
+              return Response.json({
+                id: "resp_native_ok",
+                object: "response.compaction",
+                output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
+              });
+            }
+            return Response.json(entry.upstreamBody, { status: entry.status });
+          }
+          return event({
+            type: "response.completed",
+            response: {
+              id: "summary_unexpected",
+              object: "response",
+              status: "completed",
+              model,
+              output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "must not summarize" }] }],
+              usage: { input_tokens: 10, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+            },
+          });
+        },
+      }),
+    });
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      codexClient: provider.client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const postCompact = () => fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, input, max_output_tokens: 1024 }),
+      });
+
+      const accepted = await postCompact();
+      assert.equal(accepted.status, 200, entry.label);
+      await accepted.text();
+      const beforeSources = structuredClone(compaction.snapshot().sources);
+      assert.equal(beforeSources[0]?.native, "http_accepted", entry.label);
+
+      phase = "fail";
+      const rejected = await postCompact();
+      assert.equal(rejected.status, entry.status, entry.label);
+      assert.equal(rejected.headers.get("x-should-retry"), "false", entry.label);
+      const rawText = await rejected.text();
+      assert.doesNotMatch(rawText, /secret-leak-check|synthetic-provider-key/, entry.label);
+      const parsed = JSON.parse(rawText);
+      assert.equal(parsed.error.code, `ccdx_api_http_${entry.status}`, entry.label);
+      assert.equal(parsed.error.upstream_code, "content_policy_violation", entry.label);
+      assert.deepEqual(upstreamUrls, ["https://api.test/v1/responses/compact", "https://api.test/v1/responses/compact"], entry.label);
+      assert.equal(compaction.snapshot().summary_calls, 0, entry.label);
+      assert.deepEqual(compaction.snapshot().sources, beforeSources, entry.label);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      provider.close();
+      clearResponseHistoryForTests();
+    }
+
+    // 2. Raw direct/Copilot adapter path: preserves verbatim 400/422, 0 summaries, no unavailable cache pollution.
+    let summaryHits = 0;
+    const rawClient = {
+      getCachedModelEndpoints: () => ["/responses"],
+      async responsesCompact() { return Response.json(entry.upstreamBody, { status: entry.status }); },
+      async responses() {
+        summaryHits++;
+        return event({ type: "response.completed", response: { id: "unexpected", status: "completed", model, output: [] } });
+      },
+    };
+    const rawFixture = await adapter(t, rawClient);
+    const direct = await rawFixture.call("/v1/responses/compact", { model, input, max_output_tokens: 1024 });
+    assert.equal(direct.status, entry.status, entry.label);
+    assert.deepEqual(await direct.json(), entry.upstreamBody, entry.label);
+    assert.equal(summaryHits, 0, entry.label);
+    assert.equal(rawFixture.compaction.snapshot().summary_calls, 0, entry.label);
+    assert.deepEqual(rawFixture.compaction.snapshot().sources, [], entry.label);
+  }
+});

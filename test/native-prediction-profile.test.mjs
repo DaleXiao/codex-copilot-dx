@@ -729,6 +729,97 @@ test("prediction remove cleans up SQLite trust and settings when credentials dir
   assert.deepEqual(fs.readdirSync(intact.credentialsDirectory).sort(), ["bridge.key", "bridge.pem", "ca.pem"]);
 });
 
+test("prediction remove retains retryable settings when remnant credential cleanup fails and finishes on retry", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const lines = [];
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output: line => lines.push(line) };
+
+  // Case 1: isolated credentials-* directory deletion fails (EACCES) -> retryable settings stay intact and second remove finishes cleanup.
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    await runPredictionCommand({ ...run, action: "on" });
+    const isolated = readPredictionSettings(opts);
+    const seed = new DatabaseSync(paths.store);
+    seed.prepare("INSERT INTO certificates VALUES(?,?,?)").run("UNRELATED", Buffer.from("opaque"), Buffer.from("user trust"));
+    seed.close();
+
+    fs.unlinkSync(path.join(isolated.credentialsDirectory, "bridge.pem"));
+    fs.chmodSync(isolated.credentialsDirectory, 0o500);
+    let failedResult;
+    try {
+      failedResult = await runPredictionCommand({ ...run, action: "off" });
+      assert.equal(failedResult.enabled, false);
+      assert.equal(failedResult.cleanupPending, true);
+      assert.match(lines.join("\n"), /run ccdx app codex prediction remove again to finish cleanup/i);
+
+      // Trust was already removed, while retryable references remain persisted until file cleanup succeeds.
+      const pendingSettings = readPredictionSettings(opts);
+      assert.equal(pendingSettings.enabled, false);
+      assert.equal(pendingSettings.store, isolated.store);
+      assert.equal(pendingSettings.certificateHash, isolated.certificateHash);
+      assert.equal(pendingSettings.credentialsDirectory, isolated.credentialsDirectory);
+      assert.equal(fs.existsSync(isolated.credentialsDirectory), true);
+      assert.equal(fs.existsSync(path.join(isolated.credentialsDirectory, "bridge.key")), true);
+      const dbAfterFail = new DatabaseSync(paths.store, { readOnly: true });
+      assert.deepEqual(dbAfterFail.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+      dbAfterFail.close();
+    } finally {
+      fs.chmodSync(isolated.credentialsDirectory, 0o700);
+    }
+
+    const retriedResult = await runPredictionCommand({ ...run, action: "off" });
+    assert.equal(retriedResult.enabled, false);
+    assert.equal(retriedResult.cleanupPending, undefined);
+    const cleanSettings = readPredictionSettings(opts);
+    assert.equal(cleanSettings.enabled, false);
+    assert.equal(cleanSettings.store, undefined);
+    assert.equal(cleanSettings.certificateHash, undefined);
+    assert.equal(cleanSettings.credentialsDirectory, undefined);
+    assert.equal(fs.existsSync(isolated.credentialsDirectory), false);
+    const dbAfterRetry = new DatabaseSync(paths.store, { readOnly: true });
+    assert.deepEqual(dbAfterRetry.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+    dbAfterRetry.close();
+  }
+
+  // Case 2: legacy flat directory deletion fails (obstructed bridge.key path) -> retryable settings stay intact and second remove finishes cleanup.
+  const flatCert = createPredictionCertificate(paths.directory);
+  await updatePredictionTrust(paths.store, flatCert);
+  writePredictionSettings({ version: 1, enabled: true, app, store: paths.store, certificateHash: flatCert.hash }, opts);
+  const unrelatedFile = path.join(paths.directory, "unrelated.txt");
+  fs.writeFileSync(unrelatedFile, "keep me\n");
+  fs.unlinkSync(path.join(paths.directory, "bridge.pem"));
+  const originalKey = fs.readFileSync(path.join(paths.directory, "bridge.key"));
+  fs.unlinkSync(path.join(paths.directory, "bridge.key"));
+  // Replace bridge.key with a directory so non-recursive fs.rmSync fails with ERR_FS_EISDIR.
+  fs.mkdirSync(path.join(paths.directory, "bridge.key"));
+
+  const flatFailed = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(flatFailed.enabled, false);
+  assert.equal(flatFailed.cleanupPending, true);
+  const flatPending = readPredictionSettings(opts);
+  assert.equal(flatPending.enabled, false);
+  assert.equal(flatPending.store, paths.store);
+  assert.equal(flatPending.certificateHash, flatCert.hash);
+  assert.equal(fs.existsSync(path.join(paths.directory, "ca.pem")), true);
+  assert.equal(fs.existsSync(unrelatedFile), true);
+
+  // Clear the obstructing directory and restore the leftover key file, then retry remove.
+  fs.rmdirSync(path.join(paths.directory, "bridge.key"));
+  fs.writeFileSync(path.join(paths.directory, "bridge.key"), originalKey, { mode: 0o600 });
+
+  const flatRetried = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(flatRetried.enabled, false);
+  assert.equal(flatRetried.cleanupPending, undefined);
+  const flatClean = readPredictionSettings(opts);
+  assert.equal(flatClean.enabled, false);
+  assert.equal(flatClean.store, undefined);
+  assert.equal(flatClean.certificateHash, undefined);
+  assert.equal(fs.existsSync(paths.settings), true);
+  assert.equal(fs.existsSync(unrelatedFile), true);
+  for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+    assert.equal(fs.existsSync(path.join(paths.directory, name)), false);
+  }
+});
+
 test("missing credentials still preserve modified SQLite trust on both setup and remove", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
   const opts = fixture(t), paths = predictionPaths(opts);
   const lines = [];

@@ -504,4 +504,108 @@ test("collectDoctorChecks inspects real prediction certificates on disk for expi
   assert.equal(expiredCheck?.kind, "warn");
   assert.equal(expiredCheck?.fix, "ccdx app codex prediction setup");
   assert.match(expiredCheck?.message, /expired on 2021-01-01/);
+
+  // Real mismatched certificate hash on disk -> hash mismatch warning.
+  const mismatchDir = path.join(paths.directory, "credentials-mismatch1");
+  const mismatchCert = createPredictionCertificate(mismatchDir);
+  writePredictionSettings({
+    version: 1,
+    enabled: true,
+    certificateHash: "0".repeat(64),
+    credentialsDirectory: mismatchDir,
+  }, { home, env });
+  const mismatchChecks = await collectDoctorChecks({
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: false,
+    inspectPredictionEnvironmentFn: () => directEnv,
+  });
+  const mismatchCheck = mismatchChecks.find(check => check.id === "prediction-certificate");
+  assert.notEqual(mismatchCert.hash, "0".repeat(64));
+  assert.equal(mismatchCheck?.kind, "warn");
+  assert.equal(mismatchCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(mismatchCheck?.message, /does not match saved settings/);
+});
+
+test("collectDoctorChecks warns on prediction certificate hash mismatch and pending retiredCertificateHashes", async () => {
+  const home = configuredHome();
+  const env = { XDG_CONFIG_HOME: path.join(home, ".config") };
+  const directEnv = {
+    summary: { status: "ready", network: { source: "direct", type: "direct", bypass_rules: 0, cidr_rules: 0 }, tls: { extra_ca: "not_set" } },
+  };
+  const base = {
+    home,
+    env,
+    platform: "darwin",
+    checkAdapter: false,
+    inspectPredictionEnvironmentFn: () => directEnv,
+    readPredictionCertificateFn: () => ({
+      hash: "ACTUALHASH",
+      expiresAt: "2027-12-26T00:00:00.000Z",
+      daysRemaining: 364,
+      expired: false,
+      expiringSoon: false,
+    }),
+  };
+
+  // Mismatched hash warns with prediction-certificate check.
+  const mismatch = await collectDoctorChecks({
+    ...base,
+    readPredictionSettingsFn: () => ({ enabled: true, certificateHash: "SAVEDHASH" }),
+  });
+  const mismatchCheck = mismatch.find(check => check.id === "prediction-certificate");
+  assert.equal(mismatchCheck?.kind, "warn");
+  assert.equal(mismatchCheck?.fix, "ccdx app codex prediction setup");
+  assert.match(mismatchCheck?.message, /Prediction certificate does not match saved settings; quit Codex and run ccdx app codex prediction setup/);
+  assert.equal(mismatch.some(check => check.id === "prediction-retired-trust"), false);
+
+  // Enabled with retiredCertificateHashes (deduplicated) warns with setup fix on darwin and win32.
+  for (const platform of ["darwin", "win32"]) {
+    const enabledRetired = await collectDoctorChecks({
+      ...base,
+      platform,
+      inspectWindowsCommandFn: () => ({ status: "ready" }),
+      readPredictionSettingsFn: () => ({
+        enabled: true,
+        certificateHash: "ACTUALHASH",
+        retiredCertificateHashes: ["OLD1", "OLD1", "OLD2"],
+      }),
+    });
+    assert.equal(enabledRetired.some(check => check.id === "prediction-certificate"), false);
+    const retiredCheck = enabledRetired.find(check => check.id === "prediction-retired-trust");
+    assert.equal(retiredCheck?.kind, "warn");
+    assert.equal(retiredCheck?.fix, "ccdx app codex prediction setup");
+    assert.match(retiredCheck?.message, /2 superseded prediction certificate trust records still need cleanup/);
+    assert.match(retiredCheck?.message, /ccdx app codex prediction setup/);
+  }
+
+  // Disabled with retiredCertificateHashes still warns with remove fix on darwin and win32.
+  for (const platform of ["darwin", "win32"]) {
+    const disabledRetired = await collectDoctorChecks({
+      ...base,
+      platform,
+      inspectWindowsCommandFn: () => ({ status: "ready" }),
+      readPredictionSettingsFn: () => ({
+        enabled: false,
+        retiredCertificateHashes: ["OLD1"],
+      }),
+    });
+    const retiredCheck = disabledRetired.find(check => check.id === "prediction-retired-trust");
+    assert.equal(retiredCheck?.kind, "warn");
+    assert.equal(retiredCheck?.fix, "ccdx app codex prediction remove");
+    assert.match(retiredCheck?.message, /1 superseded prediction certificate trust record still needs cleanup/);
+    assert.match(retiredCheck?.message, /ccdx app codex prediction remove/);
+  }
+
+  // Linux skips retiredCertificateHashes warning.
+  const linuxRetired = await collectDoctorChecks({
+    ...base,
+    platform: "linux",
+    readPredictionSettingsFn: () => ({
+      enabled: false,
+      retiredCertificateHashes: ["OLD1"],
+    }),
+  });
+  assert.equal(linuxRetired.some(check => check.id === "prediction-retired-trust"), false);
 });

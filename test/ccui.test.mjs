@@ -1962,3 +1962,421 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
     clearResponseHistoryForTests();
   }
 });
+
+test("CCUI strips protocol fences from non-streaming failed Responses JSON and response history without patching panels", async () => {
+  clearResponseHistoryForTests();
+  const sseResponse = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+  const script = [];
+  const seenBodies = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async (body) => {
+      seenBodies.push(structuredClone(body));
+      const next = script.shift();
+      return typeof next === "function" ? next(body) : next;
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+  const startLiveJsonContinuation = async ({ title, session, parentId, callId }) => {
+    const { structuredContent: { job } } = await call("open_panel", { title });
+    const raw = "Step 1.\n```ccui " + job + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+    const msg = { id: `msg_${callId}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: raw }] };
+    const toolCall = { id: `fc_${callId}`, type: "function_call", call_id: callId, name: "lookup", arguments: "{}", status: "completed" };
+    script.push(jsonResponse({ id: parentId, status: "completed", output: [msg, toolCall], output_text: raw }));
+    const reply = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: false, input: `Start ${title}` },
+      { originator: "codex_desktop", session_id: session });
+    assert.equal(reply.status, 200);
+    assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+    return job;
+  };
+
+  try {
+    // 1. Failed JSON referencing an already-interrupted same-scope panel strips fences from client JSON and response history without mutating the panel.
+    const interruptedJob = await startLiveJsonContinuation({
+      title: "Failed JSON interrupted panel",
+      session: "sess_fail_int",
+      parentId: "resp_fail_int_p1",
+      callId: "call_fail_int_1",
+    });
+    script.push(jsonResponse({ error: { message: "transient 503" } }, 503));
+    const int503 = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_int_p1",
+      input: [{ type: "function_call_output", call_id: "call_fail_int_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_fail_int" });
+    assert.equal(int503.status, 503);
+    assert.deepEqual((await call("read_updates", { job: interruptedJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+
+    const failedIntRaw = "Partial.\n```ccui " + interruptedJob
+      + '\n{"key":"stage","label":"ShouldNotPatch","value":99}\nnot-json\n```\nTail.';
+    script.push(jsonResponse({
+      id: "resp_fail_already_int",
+      status: "failed",
+      error: { message: "upstream generation failed" },
+      output_text: failedIntRaw,
+      output: [{
+        id: "msg_fail_already_int",
+        type: "message",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: failedIntRaw }],
+      }],
+    }));
+    const failedIntReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_int_p1",
+      input: [{ type: "function_call_output", call_id: "call_fail_int_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_fail_int" });
+    assert.equal(failedIntReply.status, 200);
+    assert.doesNotMatch(failedIntReply.text, /ccui |ShouldNotPatch/);
+    assert.ok(!failedIntReply.text.includes(interruptedJob));
+    const failedIntBody = JSON.parse(failedIntReply.text);
+    assert.equal(failedIntBody.status, "failed");
+    assert.equal(failedIntBody.output[0].content[0].text, "Partial.\nTail.");
+    assert.equal(failedIntBody.output_text, "Partial.\nTail.");
+    assert.deepEqual((await call("read_updates", { job: interruptedJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+
+    // Follow-up turn referencing the failed response via previous_response_id must not replay raw CCUI fences.
+    seenBodies.length = 0;
+    script.push(jsonResponse({
+      id: "resp_fail_already_int_followup",
+      status: "completed",
+      output: [{ id: "msg_followup_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Recovered." }] }],
+    }));
+    const followupInt = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_already_int",
+      input: "Continue after failure",
+    }, { originator: "codex_desktop", session_id: "sess_fail_int" });
+    assert.equal(followupInt.status, 200);
+    assert.equal(seenBodies.length, 1);
+    const replayedIntHistory = JSON.stringify(seenBodies[0].input);
+    assert.match(replayedIntHistory, /Partial\.\\nTail\./);
+    assert.doesNotMatch(replayedIntHistory, /ccui |ShouldNotPatch/);
+    assert.ok(!replayedIntHistory.includes(interruptedJob));
+
+    // Cross-session failed JSON must not suppress another session's terminal panel fence.
+    const crossSessionFailRaw = "Cross.\n```ccui " + interruptedJob + '\n{"key":"stage","label":"Cross","value":5}\n```\nEnd.';
+    script.push(jsonResponse({
+      id: "resp_fail_cross_session",
+      status: "failed",
+      error: { message: "upstream generation failed" },
+      output_text: crossSessionFailRaw,
+      output: [{
+        id: "msg_fail_cross",
+        type: "message",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: crossSessionFailRaw }],
+      }],
+    }));
+    const crossFailReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      input: "Other session failed",
+    }, { originator: "codex_desktop", session_id: "sess_fail_other" });
+    assert.equal(crossFailReply.status, 200);
+    assert.equal(JSON.parse(crossFailReply.text).output[0].content[0].text, crossSessionFailRaw);
+
+    // 2a. Failed JSON referencing a pre-claimed live continuation panel strips fences, applies zero patches, transitions to interrupted, and keeps history clean.
+    const liveContJob = await startLiveJsonContinuation({
+      title: "Failed JSON live continuation",
+      session: "sess_fail_live_cont",
+      parentId: "resp_fail_live_p1",
+      callId: "call_fail_live_1",
+    });
+    const failedLiveContRaw = "Before live.\n```ccui " + liveContJob
+      + '\n{"key":"stage","label":"ShouldNotApply","value":2}\nnot-json\n```\nAfter live.';
+    script.push(jsonResponse({
+      id: "resp_fail_live_cont",
+      status: "failed",
+      error: { message: "upstream generation failed" },
+      output_text: failedLiveContRaw,
+      output: [{
+        id: "msg_fail_live_cont",
+        type: "message",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: failedLiveContRaw }],
+      }],
+    }));
+    const failedLiveContReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_live_p1",
+      input: [{ type: "function_call_output", call_id: "call_fail_live_1", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_fail_live_cont" });
+    assert.equal(failedLiveContReply.status, 200);
+    assert.doesNotMatch(failedLiveContReply.text, /ccui |ShouldNotApply/);
+    assert.ok(!failedLiveContReply.text.includes(liveContJob));
+    const failedLiveContBody = JSON.parse(failedLiveContReply.text);
+    assert.equal(failedLiveContBody.status, "failed");
+    assert.equal(failedLiveContBody.output[0].content[0].text, "Before live.\nAfter live.");
+    assert.equal(failedLiveContBody.output_text, "Before live.\nAfter live.");
+    assert.deepEqual((await call("read_updates", { job: liveContJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [{ revision: 1, key: "stage", label: "Stage", value: 1 }],
+    });
+
+    seenBodies.length = 0;
+    script.push(jsonResponse({
+      id: "resp_fail_live_cont_followup",
+      status: "completed",
+      output: [{ id: "msg_followup_2", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Done." }] }],
+    }));
+    const followupLiveCont = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_live_cont",
+      input: "Follow up after live failure",
+    }, { originator: "codex_desktop", session_id: "sess_fail_live_cont" });
+    assert.equal(followupLiveCont.status, 200);
+    assert.equal(seenBodies.length, 1);
+    const replayedLiveContHistory = JSON.stringify(seenBodies[0].input);
+    assert.match(replayedLiveContHistory, /Before live\.\\nAfter live\./);
+    assert.doesNotMatch(replayedLiveContHistory, /ccui |ShouldNotApply/);
+    assert.ok(!replayedLiveContHistory.includes(liveContJob));
+
+    // 2b. Failed JSON with an unclosed fence referencing an unclaimed fresh live panel strips fences without patching or setting unclosed,
+    // transitions that panel to interrupted, keeps unrelated live panels untouched, and keeps response history clean.
+    const { structuredContent: { job: freshLiveJob } } = await call("open_panel", { title: "Fresh live failed JSON" });
+    const { structuredContent: { job: unrelatedLiveJob } } = await call("open_panel", { title: "Unrelated live panel" });
+    const failedFreshRaw = "Intro.\n```ccui " + freshLiveJob + '\n{"key":"fresh","label":"FreshLeak","value":99}';
+    script.push(jsonResponse({
+      id: "resp_fail_live_fresh",
+      status: "failed",
+      error: { message: "upstream generation failed" },
+      output_text: failedFreshRaw,
+      output: [{
+        id: "msg_fail_live_fresh",
+        type: "message",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: failedFreshRaw }],
+      }],
+    }));
+    const failedFreshReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      input: "Fresh panel fail",
+    }, { originator: "codex_desktop", session_id: "sess_fail_fresh" });
+    assert.equal(failedFreshReply.status, 200);
+    assert.doesNotMatch(failedFreshReply.text, /ccui |FreshLeak/);
+    assert.ok(!failedFreshReply.text.includes(freshLiveJob));
+    const failedFreshBody = JSON.parse(failedFreshReply.text);
+    assert.equal(failedFreshBody.status, "failed");
+    assert.equal(failedFreshBody.output[0].content[0].text, "Intro.\n");
+    assert.equal(failedFreshBody.output_text, "Intro.\n");
+    assert.deepEqual((await call("read_updates", { job: freshLiveJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [],
+    });
+    assert.deepEqual((await call("read_updates", { job: unrelatedLiveJob, since: 0 })).structuredContent, {
+      status: "live",
+      patches: [],
+    });
+
+    seenBodies.length = 0;
+    const retryFreshRaw = "Retry.\n```ccui " + freshLiveJob + '\n{"key":"fresh","label":"Ignored","value":100}\n```\nDone.';
+    script.push(jsonResponse({
+      id: "resp_fail_live_fresh_retry",
+      status: "completed",
+      output_text: retryFreshRaw,
+      output: [{ id: "msg_retry_fresh", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: retryFreshRaw }] }],
+    }));
+    const followupFresh = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_fail_live_fresh",
+      input: "Retry after fresh fail",
+    }, { originator: "codex_desktop", session_id: "sess_fail_fresh" });
+    assert.equal(followupFresh.status, 200);
+    assert.equal(JSON.parse(followupFresh.text).output[0].content[0].text, "Retry.\nDone.");
+    assert.equal(seenBodies.length, 1);
+    const replayedFreshHistory = JSON.stringify(seenBodies[0].input);
+    assert.match(replayedFreshHistory, /Intro\.\\n/);
+    assert.doesNotMatch(replayedFreshHistory, /ccui |FreshLeak/);
+    assert.ok(!replayedFreshHistory.includes(freshLiveJob));
+    assert.deepEqual((await call("read_updates", { job: freshLiveJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [],
+    });
+
+    // 3. Streaming response.failed parity: strips CCUI fence from response.failed without patching and marks live panel interrupted.
+    const { structuredContent: { job: streamFailJob } } = await call("open_panel", { title: "Streaming failed panel" });
+    const streamFailRaw = "Stream partial.\n```ccui " + streamFailJob + '\n{"key":"s","label":"S","value":5}\n```\nStream tail.';
+    script.push(sseResponse([
+      { type: "response.created", response: { id: "resp_stream_fail_ccui", status: "in_progress", output: [] } },
+      {
+        type: "response.failed",
+        response: {
+          id: "resp_stream_fail_ccui",
+          status: "failed",
+          error: { message: "upstream stream failed" },
+          output_text: streamFailRaw,
+          output: [{
+            id: "msg_stream_fail",
+            type: "message",
+            role: "assistant",
+            status: "incomplete",
+            content: [{ type: "output_text", text: streamFailRaw }],
+          }],
+        },
+      },
+    ]));
+    const streamFailReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: "Stream fail with ccui",
+    }, { originator: "codex_desktop", session_id: "sess_stream_fail" });
+    assert.equal(streamFailReply.status, 200);
+    assert.doesNotMatch(streamFailReply.text, /ccui /);
+    assert.ok(!streamFailReply.text.includes(streamFailJob));
+    const streamFailWire = streamFailReply.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    const failedEvent = streamFailWire.find(e => e.type === "response.failed");
+    assert.equal(failedEvent.response.output[0].content[0].text, "Stream partial.\nStream tail.");
+    assert.equal(failedEvent.response.output_text, "Stream partial.\nStream tail.");
+    assert.deepEqual((await call("read_updates", { job: streamFailJob, since: 0 })).structuredContent, {
+      status: "interrupted",
+      patches: [],
+    });
+
+    assert.equal(script.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+
+  // 4. Late-opened panel (opened during upstream request when zero panels existed initially) is also stripped on failed JSON.
+  let lateFailJob;
+  const lateSeenBodies = [];
+  const lateFailHandler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async (body) => {
+      lateSeenBodies.push(structuredClone(body));
+      if (!lateFailJob) {
+        const opened = await mcp(lateFailHandler, "tools/call", { name: "open_panel", arguments: { title: "Late failed JSON panel" } });
+        lateFailJob = opened.structuredContent.job;
+        const raw = "Late partial.\n```ccui " + lateFailJob + '\n{"key":"late","label":"Late","value":7}\n```\nLate end.';
+        return jsonResponse({
+          id: "resp_late_fail_json",
+          status: "failed",
+          error: { message: "late failure" },
+          output_text: raw,
+          output: [{ id: "msg_late_fail", type: "message", role: "assistant", status: "incomplete", content: [{ type: "output_text", text: raw }] }],
+        });
+      }
+      return jsonResponse({
+        id: "resp_late_fail_followup",
+        status: "completed",
+        output: [{ id: "msg_late_ok", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK" }] }],
+      });
+    },
+  });
+  try {
+    const rLateFail = await invoke(lateFailHandler, "/v1/responses", { model: "gpt-6.2-sol", stream: false, input: "Open late and fail" },
+      { originator: "codex_desktop", session_id: "sess_late_fail" });
+    assert.equal(rLateFail.status, 200);
+    assert.doesNotMatch(rLateFail.text, /ccui /);
+    assert.ok(!rLateFail.text.includes(lateFailJob));
+    const parsedLateFail = JSON.parse(rLateFail.text);
+    assert.equal(parsedLateFail.status, "failed");
+    assert.equal(parsedLateFail.output[0].content[0].text, "Late partial.\nLate end.");
+    assert.equal(parsedLateFail.output_text, "Late partial.\nLate end.");
+    assert.deepEqual((await mcp(lateFailHandler, "tools/call", { name: "read_updates", arguments: { job: lateFailJob, since: 0 } })).structuredContent, {
+      status: "interrupted",
+      patches: [],
+    });
+
+    const rLateFollowup = await invoke(lateFailHandler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: false,
+      previous_response_id: "resp_late_fail_json",
+      input: "Continue late",
+    }, { originator: "codex_desktop", session_id: "sess_late_fail" });
+    assert.equal(rLateFollowup.status, 200);
+    const replayedLateHistory = JSON.stringify(lateSeenBodies[1].input);
+    assert.match(replayedLateHistory, /Late partial\.\\nLate end\./);
+    assert.doesNotMatch(replayedLateHistory, /ccui /);
+    assert.ok(!replayedLateHistory.includes(lateFailJob));
+  } finally {
+    lateFailHandler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+
+  // 5. Privacy restoration runs after CCUI fence stripping on failed JSON so history receives restored visible text without raw CCUI fences.
+  clearResponseHistoryForTests();
+  try {
+    const panels = createCcuiPanels();
+    const { job: privacyJob } = panels.open({ title: "Privacy order failed JSON" });
+    const ctx = prepareResponsesRequest({ model: "gpt-6.2-sol", stream: false, input: "Check secret" }, { copilotBoundary: false });
+    ctx.surface = "responses";
+    ctx.privacyRestore = value => JSON.parse(JSON.stringify(value).replaceAll("{{TOKEN_1}}", "real-secret"));
+    const cont = extractCcuiRequestContinuation({
+      sourceScope: "github:codex",
+      sessionId: "session:privacy_fail",
+      previousResponseId: null,
+      input: ctx.body.input,
+    });
+    const raw = "Value {{TOKEN_1}}.\n```ccui " + privacyJob + '\n{"key":"k","label":"{{TOKEN_1}}","value":1}\n```\nDone.';
+    let endedBody = "";
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false, writableEnded: false, headersSent: false,
+      writeHead() { this.headersSent = true; return this; },
+      end(chunk = "") { endedBody += chunk; this.writableEnded = true; },
+    });
+    const result = await proxyCopilotResponses(ctx, {}, res, async () => jsonResponse({
+      id: "resp_privacy_fail_json",
+      status: "failed",
+      error: { message: "failed with privacy token" },
+      output_text: raw,
+      output: [{ id: "msg_priv", type: "message", role: "assistant", status: "incomplete", content: [{ type: "output_text", text: raw }] }],
+    }), {
+      ccuiProjection: () => panels.projection(cont),
+    });
+    assert.deepEqual(result, { successful: false, compacted: false });
+    const clientJson = JSON.parse(endedBody);
+    assert.equal(clientJson.output[0].content[0].text, "Value {{TOKEN_1}}.\nDone.");
+    assert.equal(clientJson.output_text, "Value {{TOKEN_1}}.\nDone.");
+    assert.doesNotMatch(endedBody, /ccui /);
+    assert.ok(!endedBody.includes(privacyJob));
+    assert.deepEqual(panels.read(privacyJob, 0), { status: "interrupted", patches: [] });
+
+    const nextReq = prepareResponsesRequest({
+      model: "gpt-6.2-sol",
+      previous_response_id: "resp_privacy_fail_json",
+      input: "Next turn",
+    }, { copilotBoundary: false });
+    const replayed = JSON.stringify(nextReq.body.input);
+    assert.match(replayed, /Value real-secret\.\\nDone\./);
+    assert.doesNotMatch(replayed, /ccui |TOKEN_1/);
+    assert.ok(!replayed.includes(privacyJob));
+  } finally {
+    clearResponseHistoryForTests();
+  }
+});

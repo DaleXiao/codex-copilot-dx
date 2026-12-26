@@ -656,14 +656,15 @@ async function handleResponsesChatRoute(res, options, ctx) {
     previousResponseId: prepared.historyParentId ?? null,
     ...(carbonBridge ? { toolAdapter: carbonBridge } : {}),
   });
-  if (response.status === "completed" || response.status === "incomplete") {
-    ccui ||= ccuiProjection?.() || null;
-    if (ccui) {
-      response = ccui.response(response, true);
-      const outcome = ccuiResponseOutcome(response);
-      ccui.finish(outcome.status, outcome.continuation);
-      ccui = null;
-    }
+  ccui ||= ccuiProjection?.() || null;
+  if (ccui) {
+    const applyCcuiUpdates = response.status === "completed" || response.status === "incomplete";
+    response = ccui.response(response, applyCcuiUpdates);
+    const outcome = applyCcuiUpdates
+      ? ccuiResponseOutcome(response)
+      : { status: "interrupted", continuation: null };
+    ccui.finish(outcome.status, outcome.continuation);
+    ccui = null;
   }
   markToolActivity(response);
   markResponseTerminal(response.status, { model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason });

@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
-import { PREDICTION_CERT_RENEW_WINDOW_DAYS, predictionPaths, readPredictionSettings, writePredictionSettings,
+import { PREDICTION_CERT_VALIDITY_DAYS, PREDICTION_CERT_RENEW_WINDOW_DAYS, predictionPaths, readPredictionSettings, writePredictionSettings,
   assertPredictionProxyCompatible, createPredictionCertificate, readPredictionCertificate, updatePredictionTrust,
   predictionTrustMetadata, assertCodexClosed } from "../src/native-prediction-profile.mjs";
 import { runPredictionCommand, startNativePrediction } from "../src/native-prediction.mjs";
@@ -324,10 +324,16 @@ test("readPredictionCertificate reports expiry metadata, enforces renewWithinDay
   assert.equal(fresh.hash, created.hash);
   assert.equal(fresh.expired, false);
   assert.equal(fresh.expiringSoon, false);
+  assert.equal(PREDICTION_CERT_VALIDITY_DAYS, 365);
   assert.ok(Number.isFinite(Date.parse(fresh.validTo)));
   assert.ok(Number.isFinite(Date.parse(fresh.caValidTo)));
+  const leafValidityDays = (Date.parse(fresh.validTo) - Date.now()) / 86_400_000;
+  const caValidityDays = (Date.parse(fresh.caValidTo) - Date.now()) / 86_400_000;
+  assert.ok(leafValidityDays > 364.9 && leafValidityDays <= PREDICTION_CERT_VALIDITY_DAYS);
+  assert.ok(caValidityDays > 364.9 && caValidityDays <= PREDICTION_CERT_VALIDITY_DAYS);
   const expiresAtMs = Math.min(Date.parse(fresh.validTo), Date.parse(fresh.caValidTo));
   assert.equal(fresh.expiresAt, new Date(expiresAtMs).toISOString());
+  assert.ok(fresh.daysRemaining > 350 && fresh.daysRemaining <= PREDICTION_CERT_VALIDITY_DAYS);
   assert.ok(fresh.daysRemaining > PREDICTION_CERT_RENEW_WINDOW_DAYS);
   assert.equal(readPredictionCertificate(paths.directory, { renewWithinDays: PREDICTION_CERT_RENEW_WINDOW_DAYS }).hash, created.hash);
 
@@ -501,7 +507,7 @@ test("prediction setup proactively rotates certificates within 14 days while kee
   assert.equal(fs.existsSync(shortDir), false);
   const renewedCert = readPredictionCertificate(renewed.credentialsDirectory, { platform: "darwin" });
   assert.equal(renewedCert.expiringSoon, false);
-  assert.ok(renewedCert.daysRemaining > 80);
+  assert.ok(renewedCert.daysRemaining > 350 && renewedCert.daysRemaining <= PREDICTION_CERT_VALIDITY_DAYS);
 });
 
 test("startNativePrediction emits a warning when the prediction certificate is expiring soon", { skip: process.platform === "win32" }, async t => {
@@ -579,6 +585,21 @@ test("updatePredictionTrust supports hash-only removal and priorHash replacement
   db = new DatabaseSync(paths.store, { readOnly: true });
   assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [secondCert.hash, "UNRELATED"].sort());
   db.close();
+
+  // Replaced der_cert under the same sha256hash_hex must be preserved on hash-only removal and priorHash checks.
+  const thirdDir = path.join(paths.directory, "credentials-third");
+  const thirdCert = createPredictionCertificate(thirdDir);
+  db = new DatabaseSync(paths.store);
+  db.prepare("UPDATE certificates SET der_cert=? WHERE sha256hash_hex=?").run(firstCert.der, secondCert.hash);
+  db.close();
+
+  await assert.rejects(updatePredictionTrust(paths.store, null, { remove: true, priorHash: secondCert.hash }), /Prediction trust was modified; it was preserved/);
+  await assert.rejects(updatePredictionTrust(paths.store, thirdCert, { priorHash: secondCert.hash }), /Previous prediction trust was modified; it was preserved/);
+  await assert.rejects(updatePredictionTrust(paths.store, thirdCert, { priorHash: secondCert.hash, preservePrior: true }), /Previous prediction trust was modified; it was preserved/);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates ORDER BY sha256hash_hex").all().map(r => r.sha256hash_hex), [secondCert.hash, "UNRELATED"].sort());
+  assert.deepEqual(Buffer.from(db.prepare("SELECT der_cert FROM certificates WHERE sha256hash_hex=?").get(secondCert.hash).der_cert), firstCert.der);
+  db.close();
 });
 
 test("prediction setup recovers when the credentials directory or a cert/key file is missing", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
@@ -650,7 +671,7 @@ test("prediction remove cleans up SQLite trust and settings when credentials dir
   assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
   db.close();
 
-  // Case 2: only the private key file is missing.
+  // Case 2: only the private key file is missing -> removes trust and leftover cert directory.
   await runPredictionCommand({ ...run, action: "on" });
   const second = readPredictionSettings(opts);
   fs.unlinkSync(path.join(second.credentialsDirectory, "bridge.key"));
@@ -662,9 +683,50 @@ test("prediction remove cleans up SQLite trust and settings when credentials dir
   assert.equal(secondDisabled.store, undefined);
   assert.equal(secondDisabled.certificateHash, undefined);
   assert.equal(secondDisabled.credentialsDirectory, undefined);
+  assert.equal(fs.existsSync(second.credentialsDirectory), false);
   db = new DatabaseSync(paths.store, { readOnly: true });
   assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
   db.close();
+
+  // Case 3: only bridge.pem is missing while bridge.key and ca.pem remain -> removes trust and leftover private key/dir.
+  await runPredictionCommand({ ...run, action: "on" });
+  const third = readPredictionSettings(opts);
+  fs.unlinkSync(path.join(third.credentialsDirectory, "bridge.pem"));
+  assert.equal(fs.existsSync(path.join(third.credentialsDirectory, "bridge.key")), true);
+  assert.equal(fs.existsSync(path.join(third.credentialsDirectory, "ca.pem")), true);
+  const thirdResult = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(thirdResult.enabled, false);
+  assert.equal(thirdResult.cleanupPending, undefined);
+  const thirdDisabled = readPredictionSettings(opts);
+  assert.equal(thirdDisabled.credentialsDirectory, undefined);
+  assert.equal(fs.existsSync(third.credentialsDirectory), false);
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+
+  // Case 4: legacy flat directory with only bridge.pem missing -> removes leftover cert/key files while preserving settings.json.
+  const flatCert = createPredictionCertificate(paths.directory);
+  await updatePredictionTrust(paths.store, flatCert);
+  writePredictionSettings({ version: 1, enabled: true, app, store: paths.store, certificateHash: flatCert.hash }, opts);
+  fs.unlinkSync(path.join(paths.directory, "bridge.pem"));
+  const flatResult = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(flatResult.enabled, false);
+  assert.equal(flatResult.cleanupPending, undefined);
+  assert.equal(fs.existsSync(paths.settings), true);
+  for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+    assert.equal(fs.existsSync(path.join(paths.directory, name)), false);
+  }
+  db = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
+  db.close();
+
+  // Case 5: intact setup -> off retains credentialsDirectory and certificate files for reuse.
+  await runPredictionCommand({ ...run, action: "on" });
+  const intact = readPredictionSettings(opts);
+  const intactResult = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(intactResult.enabled, false);
+  assert.equal(intactResult.credentialsDirectory, intact.credentialsDirectory);
+  assert.deepEqual(fs.readdirSync(intact.credentialsDirectory).sort(), ["bridge.key", "bridge.pem", "ca.pem"]);
 });
 
 test("missing credentials still preserve modified SQLite trust on both setup and remove", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
@@ -936,4 +998,90 @@ test("post-commit SQLite lock during prior trust cleanup stays retryable via set
   db = new DatabaseSync(paths.store, { readOnly: true });
   assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
   db.close();
+});
+
+test("missing partial certificate preserves leftover files when SQLite der_cert under saved hash was modified", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const lines = [];
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output: line => lines.push(line) };
+  await runPredictionCommand({ ...run, action: "on" });
+  const initial = readPredictionSettings(opts);
+  const savedBefore = fs.readFileSync(paths.settings);
+
+  const foreignDir = path.join(opts.root, "foreign-der");
+  const foreignCert = createPredictionCertificate(foreignDir);
+  const db = new DatabaseSync(paths.store);
+  db.prepare("UPDATE certificates SET der_cert=? WHERE sha256hash_hex=?").run(foreignCert.der, initial.certificateHash);
+  db.close();
+
+  fs.unlinkSync(path.join(initial.credentialsDirectory, "bridge.pem"));
+
+  await assert.rejects(runPredictionCommand({ ...run, action: "on" }), /Previous prediction trust was modified; it was preserved/);
+  assert.deepEqual(fs.readFileSync(paths.settings), savedBefore);
+  assert.equal(fs.existsSync(path.join(initial.credentialsDirectory, "bridge.key")), true);
+
+  const removed = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.cleanupPending, true);
+  assert.match(lines.join("\n"), /Prediction trust was modified; it was preserved/);
+  const afterRemove = readPredictionSettings(opts);
+  assert.equal(afterRemove.credentialsDirectory, initial.credentialsDirectory);
+  assert.equal(fs.existsSync(path.join(initial.credentialsDirectory, "bridge.key")), true);
+  const check = new DatabaseSync(paths.store, { readOnly: true });
+  assert.deepEqual(Buffer.from(check.prepare("SELECT der_cert FROM certificates WHERE sha256hash_hex=?").get(initial.certificateHash).der_cert), foreignCert.der);
+  check.close();
+});
+
+test("prediction status warns on mismatched certificate hash and pending retiredCertificateHashes when enabled or disabled", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app };
+  await runPredictionCommand({ ...run, action: "on", output() {} });
+  const initial = readPredictionSettings(opts);
+
+  const statusText = async (extra = {}) => {
+    const lines = [];
+    await runPredictionCommand({ ...run, action: "status", output: line => lines.push(line), ...extra });
+    return lines.join("\n");
+  };
+
+  // Replace on-disk certificate with a different valid certificate (hash mismatch).
+  const foreignDir = path.join(opts.root, "foreign-status-cert");
+  const foreignCert = createPredictionCertificate(foreignDir);
+  assert.notEqual(foreignCert.hash, initial.certificateHash);
+  for (const name of ["bridge.pem", "ca.pem", "bridge.key"]) {
+    fs.copyFileSync(path.join(foreignDir, name), path.join(initial.credentialsDirectory, name));
+  }
+  fs.chmodSync(path.join(initial.credentialsDirectory, "bridge.key"), 0o600);
+
+  const mismatched = await statusText();
+  assert.match(mismatched, /Warning: Prediction certificate does not match saved settings\. Quit Codex and run ccdx app codex prediction setup\./);
+  assert.doesNotMatch(mismatched, /Prediction certificate: valid until/);
+
+  // Enabled with pending retiredCertificateHashes (including duplicate entries) warns with setup instruction.
+  writePredictionSettings({
+    ...initial,
+    certificateHash: foreignCert.hash,
+    retiredCertificateHashes: ["OLDHASH1", "OLDHASH1"],
+  }, opts);
+  const retiredOne = await statusText();
+  assert.match(retiredOne, /Warning: 1 superseded prediction certificate trust record still needs cleanup\. Quit Codex and run ccdx app codex prediction setup\./);
+
+  writePredictionSettings({
+    ...initial,
+    certificateHash: foreignCert.hash,
+    retiredCertificateHashes: ["OLDHASH1", "OLDHASH2"],
+  }, opts);
+  const retiredTwo = await statusText();
+  assert.match(retiredTwo, /Warning: 2 superseded prediction certificate trust records still need cleanup\. Quit Codex and run ccdx app codex prediction setup\./);
+
+  // Disabled with pending retiredCertificateHashes still warns, pointing to remove.
+  writePredictionSettings({
+    ...initial,
+    enabled: false,
+    certificateHash: foreignCert.hash,
+    retiredCertificateHashes: ["OLDHASH1"],
+  }, opts);
+  const retiredDisabled = await statusText();
+  assert.match(retiredDisabled, /Native prediction preference: off/);
+  assert.match(retiredDisabled, /Warning: 1 superseded prediction certificate trust record still needs cleanup\. Quit Codex and run ccdx app codex prediction remove\./);
 });

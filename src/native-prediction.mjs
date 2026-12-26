@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { PREDICTION_CERT_RENEW_WINDOW_DAYS, predictionPaths, predictionCertificateDirectory, readPredictionSettings,
   writePredictionSettings, assertPredictionProxyCompatible, assertCodexClosed, installedPredictionApp,
-  predictionAppMatches, readPredictionCertificate, createPredictionCertificate, updatePredictionTrust } from "./native-prediction-profile.mjs";
+  predictionAppMatches, readPredictionCertificate, createPredictionCertificate, updatePredictionTrust,
+  retiredCertificateHashes } from "./native-prediction-profile.mjs";
 import { retirePredictionIntegration } from "./prediction-retirement.mjs";
 import { networkRouteSnapshot } from "./network-route.mjs";
 import { withFileLock } from "./lock.mjs";
@@ -13,12 +14,6 @@ import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { servicePreferences, userSettingsPath, writeServicePreference } from "./user-settings.mjs";
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
-
-function retiredCertificateHashes(value) {
-  return Array.isArray(value?.retiredCertificateHashes)
-    ? [...new Set(value.retiredCertificateHashes.filter((item) => typeof item === "string" && item.length > 0))]
-    : [];
-}
 
 function formatRemainingDays(daysRemaining) {
   if (daysRemaining < 1) return "less than 1 day";
@@ -75,7 +70,9 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
         const paths = predictionPaths({ ...opts, app: settings.app });
         const certificate = readPredictionCertificate(predictionCertificateDirectory(settings, paths), { ...opts, allowExpired: true });
         const expiryDate = certificate.expiresAt.slice(0, 10);
-        if (certificate.expired) {
+        if (settings.certificateHash && certificate.hash !== settings.certificateHash) {
+          output("Warning: Prediction certificate does not match saved settings. Quit Codex and run ccdx app codex prediction setup.");
+        } else if (certificate.expired) {
           output(`Warning: Prediction certificate expired on ${expiryDate}. Quit Codex and run ccdx app codex prediction setup.`);
         } else if (certificate.expiringSoon) {
           output(`Warning: Prediction certificate expires on ${expiryDate} (${formatRemainingDays(certificate.daysRemaining)} remaining). Quit Codex and run ccdx app codex prediction setup.`);
@@ -92,6 +89,12 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
             : `Warning: Prediction certificate could not be read (${reason}). Quit Codex and run ccdx app codex prediction setup.`);
         }
       }
+    }
+    const pendingRetired = retiredCertificateHashes(settings);
+    if (pendingRetired.length > 0) {
+      const fix = settings.enabled ? "ccdx app codex prediction setup" : "ccdx app codex prediction remove";
+      const count = pendingRetired.length;
+      output(`Warning: ${count} superseded prediction certificate trust ${count === 1 ? "record still needs" : "records still need"} cleanup. Quit Codex and run ${fix}.`);
     }
     if (runtimeSnapshot) {
       try {
@@ -156,6 +159,16 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     // An earlier direct launch can have created a second initialized profile.
     if (store || certificateHash || retired || clearCredentialsDirectory || (app && platform !== "win32")) {
       writeSettings(next, opts);
+    }
+    if (missingCertificate) {
+      const resolvedDir = path.resolve(predictionCertificateDirectory(settings, paths));
+      if (resolvedDir !== path.resolve(paths.directory)) {
+        fs.rmSync(resolvedDir, { recursive: true, force: true });
+      } else {
+        for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+          fs.rmSync(path.join(resolvedDir, name), { force: true });
+        }
+      }
     }
     try { retirePredictionIntegration(opts); }
     catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }

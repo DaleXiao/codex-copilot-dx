@@ -291,6 +291,7 @@ test("Windows certificate issuance uses only one system child and keeps keys in 
   assert.equal(env.PSModulePath, "C:\\custom");
   const source = fs.readFileSync(call.options.env.CCDX_PREDICTION_CERTIFICATE_SOURCE, "utf8");
   assert.match(source, /IsEphemeral/);assert.match(source, /CertificateRequest/);
+  assert.match(source, /AddDays\(365\)/);
   assert.doesNotMatch(source, /X509Store|New-SelfSignedCertificate|File\.|Export\(|Process\./);
 });
 
@@ -418,7 +419,8 @@ test("native Windows certificate generation works without Git/OpenSSL, enforces 
   assert.equal(ca.publicKey.asymmetricKeyDetails.modulusLength, 2048);
   assert.equal(leaf.subjectAltName, "DNS:chatgpt.com, DNS:ab.chatgpt.com");
   assert.equal(leaf.checkHost("other.chatgpt.com"), undefined);assert.equal(leaf.checkHost("example.com"), undefined);
-  const days = (Date.parse(leaf.validTo) - Date.now()) / 86_400_000;assert.ok(days > 89.9 && days <= 90);
+  const days = (Date.parse(leaf.validTo) - Date.now()) / 86_400_000;assert.ok(days > 364.9 && days <= 365);
+  const caDays = (Date.parse(ca.validTo) - Date.now()) / 86_400_000;assert.ok(caDays > 364.9 && caDays <= 365);
   const command = path.win32.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const extensions = JSON.parse(execFileSync(command, ["-NoProfile", "-NonInteractive", "-Command",
     "$c=[System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($env:CCDX_TEST_PUBLIC_CERT));$rows=@($c.Extensions | ForEach-Object {@{oid=$_.Oid.Value;critical=$_.Critical;raw=[Convert]::ToBase64String($_.RawData)}});ConvertTo-Json -InputObject $rows -Compress"],

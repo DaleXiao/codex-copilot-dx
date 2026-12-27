@@ -12,8 +12,15 @@ import { assertWindowsCodexClosed, windowsPrivatePredictionPath } from "./native
 import { windowsPredictionCertificate } from "./windows-prediction-certificate.mjs";
 export { installedPredictionApp, predictionAppMatches } from "./native-prediction-app.mjs";
 
+export const PREDICTION_CERT_VALIDITY_DAYS = 365;
 export const PREDICTION_CERT_RENEW_WINDOW_DAYS = 14;
 const PREDICTION_CERT_DAY_MS = 86_400_000;
+
+export function retiredCertificateHashes(value) {
+  return Array.isArray(value?.retiredCertificateHashes)
+    ? [...new Set(value.retiredCertificateHashes.filter((item) => typeof item === "string" && item.length > 0))]
+    : [];
+}
 
 export function predictionPaths({ env = process.env, home = os.homedir(), platform = process.platform, app } = {}) {
   const directory = path.join(path.dirname(userSettingsPath({ env, home })), "native-prediction");
@@ -160,11 +167,11 @@ export function createPredictionCertificate(directory, { exec = execFileSync, pl
     const certFile = path.join(temporary, "cert.pem"), keyFile = path.join(temporary, "key.pem");
     const caFile = path.join(temporary, "ca.pem"), caKey = path.join(temporary, "ca.key");
     const run = (args) => exec(openssl, args, { stdio: "pipe", timeout: 15_000, windowsHide: true });
-    run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-config", configFile, "-out", caFile, "-keyout", caKey]);
+    run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", String(PREDICTION_CERT_VALIDITY_DAYS), "-config", configFile, "-out", caFile, "-keyout", caKey]);
     const csr = path.join(temporary, "leaf.csr"), extensions = path.join(temporary, "leaf.cnf");
     atomicWriteFileSync(extensions, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:chatgpt.com,DNS:ab.chatgpt.com\n");
     run(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", keyFile, "-out", csr, "-subj", "/CN=CCDX local prediction bridge"]);
-    run(["x509", "-req", "-in", csr, "-CA", caFile, "-CAkey", caKey, "-CAcreateserial", "-days", "90", "-extfile", extensions, "-out", certFile]);
+    run(["x509", "-req", "-in", csr, "-CA", caFile, "-CAkey", caKey, "-CAcreateserial", "-days", String(PREDICTION_CERT_VALIDITY_DAYS), "-extfile", extensions, "-out", certFile]);
     atomicWriteFileSync(path.join(directory, "bridge.key"), fs.readFileSync(keyFile), { preserveMode: false });
     atomicWriteFileSync(path.join(directory, "bridge.pem"), fs.readFileSync(certFile), { preserveMode: false });
     atomicWriteFileSync(path.join(directory, "ca.pem"), fs.readFileSync(caFile), { preserveMode: false });
@@ -178,6 +185,11 @@ export function predictionTrustMetadata() {
   const names = ["chatgpt.com", "ab.chatgpt.com"].map((name) => Buffer.concat([Buffer.from([10, Buffer.byteLength(name)]), Buffer.from(name)]));
   const constraints = Buffer.concat(names);
   return Buffer.concat([Buffer.from([10, 2, 8, 3, 18, constraints.length]), constraints]);
+}
+
+function derMatchesHash(derCert, expectedHash) {
+  if (!(derCert instanceof Uint8Array)) return false;
+  return createHash("sha256").update(Buffer.from(derCert)).digest("hex").toUpperCase() === expectedHash;
 }
 
 export async function updatePredictionTrust(store, certificate, { remove = false, priorHash = null, preservePrior = false } = {}) {
@@ -208,7 +220,9 @@ export async function updatePredictionTrust(store, certificate, { remove = false
     const targetHash = hashOnlyRemove ? priorHash : certificate.hash;
     const existing = db.prepare("SELECT der_cert,trust_settings FROM certificates WHERE sha256hash_hex=?").get(targetHash);
     if (existing && (
-      (!hashOnlyRemove && !Buffer.from(existing.der_cert).equals(certificate.der))
+      (hashOnlyRemove
+        ? !derMatchesHash(existing.der_cert, targetHash)
+        : !Buffer.from(existing.der_cert).equals(certificate.der))
       || !Buffer.from(existing.trust_settings).equals(metadata)
     )) {
       throw new Error("Prediction trust was modified; it was preserved");
@@ -217,8 +231,13 @@ export async function updatePredictionTrust(store, certificate, { remove = false
       if (existing) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(targetHash);
     } else {
       if (priorHash && priorHash !== certificate.hash) {
-        const previous = db.prepare("SELECT trust_settings FROM certificates WHERE sha256hash_hex=?").get(priorHash);
-        if (previous && !Buffer.from(previous.trust_settings).equals(metadata)) throw new Error("Previous prediction trust was modified; it was preserved");
+        const previous = db.prepare("SELECT der_cert,trust_settings FROM certificates WHERE sha256hash_hex=?").get(priorHash);
+        if (previous && (
+          !derMatchesHash(previous.der_cert, priorHash)
+          || !Buffer.from(previous.trust_settings).equals(metadata)
+        )) {
+          throw new Error("Previous prediction trust was modified; it was preserved");
+        }
         if (!preservePrior) db.prepare("DELETE FROM certificates WHERE sha256hash_hex=?").run(priorHash);
       }
       if (!existing) db.prepare("INSERT INTO certificates VALUES(?,?,?)").run(certificate.hash, certificate.der, metadata);

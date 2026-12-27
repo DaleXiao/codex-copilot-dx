@@ -49,7 +49,7 @@ public static class CCDXPredictionCertificate {
       Import(caKey, (Dictionary<string, object>)input["ca"]);
       Import(leafKey, (Dictionary<string, object>)input["leaf"]);
       var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-      var before = now.AddMinutes(-5); var after = now.AddDays(90);
+      var before = now.AddMinutes(-5); var after = now.AddDays(365);
       var serial = new byte[16]; random.GetBytes(serial); serial[0] = (byte)((serial[0] & 0x7f) | 1);
       using (var ca = Request("CN=CCDX native prediction local bridge", caKey, true).CreateSelfSigned(before, after))
       using (var leaf = Request("CN=CCDX local prediction bridge", leafKey, false).Create(ca, before, after, serial)) {

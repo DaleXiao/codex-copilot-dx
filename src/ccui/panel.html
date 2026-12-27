@@ -107,12 +107,14 @@
   const pending = new Map(), metrics = new Map();
   const zh = navigator.language.startsWith("zh");
   const SMALL_NUMBER_THRESHOLD = 1e-6;
+  const MAX_DECIMAL_EXPONENT_SPREAD = 24;
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
   const formatSmall = new Intl.NumberFormat(undefined, {
     notation: "scientific",
     maximumSignificantDigits: 6,
   });
-  let nextId = 0, revision = 0, panel = null, stepDecimals = 0;
+  let controlFormat = format, controlFormatDecimals = 6;
+  let nextId = 0, revision = 0, panel = null, stepDecimals = 0, rangeGrid = null;
   let initialized = false, started = false, stopped = false;
   let currentStatus = "connecting";
   const warnings = { truncated: false, dropped: 0, ignored: 0, unclosed: false };
@@ -128,33 +130,136 @@
     return Math.max(0, frac - exp);
   }
 
-  function formatNumber(value) {
+  function parseDecimal(value) {
+    const normalized = Object.is(value, -0) ? "0" : String(value).toLowerCase();
+    const [mantissa, expPart] = normalized.split("e");
+    const baseExp = expPart ? Number(expPart) : 0;
+    const dot = mantissa.indexOf(".");
+    const digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+    const fracLen = dot < 0 ? 0 : mantissa.length - dot - 1;
+    return { digits: BigInt(digits), exp: baseExp - fracLen };
+  }
+
+  function formatDecimal(scaled, scale) {
+    if (scaled === 0n) return 0;
+    const negative = scaled < 0n;
+    const raw = (negative ? -scaled : scaled).toString();
+    let text;
+    if (scale >= 0) {
+      text = raw + "0".repeat(scale);
+    } else {
+      const shift = -scale;
+      text = raw.length > shift
+        ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}`
+        : `0.${"0".repeat(shift - raw.length)}${raw}`;
+    }
+    return Number(negative ? `-${text}` : text);
+  }
+
+  function createRangeGrid(range) {
+    if (!range) return null;
+    const { min, max, step } = range;
+    if (![min, max, step].every(Number.isFinite) || step <= 0 || min >= max) return null;
+    const parts = [min, max, step].map(parseDecimal);
+    const nonZero = parts.filter(p => p.digits !== 0n);
+    if (!nonZero.length) return null;
+    const minExp = Math.min(...nonZero.map(p => p.exp));
+    const maxExp = Math.max(...nonZero.map(p => p.exp));
+    if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp)
+      || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
+    const [minS, maxS, stepS] = parts.map(p => (
+      p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp))
+    ));
+    if (stepS <= 0n || minS >= maxS || stepS > maxS - minS) return null;
+    const maxK = (maxS - minS) / stepS;
+    return {
+      min,
+      max,
+      step,
+      minS,
+      stepS,
+      maxK,
+      minExp,
+      decimals: Math.max(0, -minExp),
+    };
+  }
+
+  function multiplyDecimal(a, b) {
+    const product = a * b;
+    if (!Number.isFinite(product)) return product;
+    if (product === 0) return 0;
+    const pa = parseDecimal(a);
+    const pb = parseDecimal(b);
+    const exp = pa.exp + pb.exp;
+    if (!Number.isSafeInteger(exp)) return product;
+    const exact = formatDecimal(pa.digits * pb.digits, exp);
+    return Number.isFinite(exact) ? (exact === 0 ? 0 : exact) : product;
+  }
+
+  function formatWithDecimals(value, decimals) {
     if (!Number.isFinite(value)) return "";
     if (value === 0) return format.format(0);
     if (Math.abs(value) < SMALL_NUMBER_THRESHOLD) return formatSmall.format(value);
+    if (decimals > 6 && decimals <= 20) {
+      if (controlFormatDecimals !== decimals) {
+        controlFormat = new Intl.NumberFormat(undefined, {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: decimals,
+        });
+        controlFormatDecimals = decimals;
+      }
+      return controlFormat.format(value);
+    }
     return format.format(value);
   }
 
-  function normalizeControlValue(value) {
+  function formatNumber(value) {
+    return formatWithDecimals(value, 6);
+  }
+
+  function normalizeControlValue(value, grid = rangeGrid) {
     if (!Number.isFinite(value)) return value;
-    const normalized = stepDecimals > 0 && stepDecimals <= 100
-      ? Number(value.toFixed(stepDecimals))
+    if (grid) {
+      let k = null;
+      const valPart = parseDecimal(value);
+      const valExp = valPart.digits === 0n ? grid.minExp : valPart.exp;
+      const commonExp = Math.min(grid.minExp, valExp);
+      const highExp = Math.max(grid.minExp, valExp);
+      if (Number.isSafeInteger(commonExp) && Number.isSafeInteger(highExp)
+        && highExp - commonExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+        const scaleGrid = 10n ** BigInt(grid.minExp - commonExp);
+        const minScaled = grid.minS * scaleGrid;
+        const stepScaled = grid.stepS * scaleGrid;
+        const valScaled = valPart.digits === 0n ? 0n : valPart.digits * (10n ** BigInt(valExp - commonExp));
+        if (valScaled <= minScaled) {
+          k = 0n;
+        } else {
+          const diff = valScaled - minScaled;
+          const rem = diff % stepScaled;
+          k = diff / stepScaled + (rem * 2n >= stepScaled ? 1n : 0n);
+          if (k > grid.maxK) k = grid.maxK;
+        }
+      } else if (grid.maxK <= BigInt(Number.MAX_SAFE_INTEGER)) {
+        const rawK = Math.round((value - grid.min) / grid.step);
+        if (Number.isFinite(rawK)) {
+          k = BigInt(Math.min(Math.max(rawK, 0), Number(grid.maxK)));
+        }
+      }
+      if (k !== null) {
+        const snapped = formatDecimal(grid.minS + k * grid.stepS, grid.minExp);
+        if (Number.isFinite(snapped)) return snapped === 0 ? 0 : snapped;
+      }
+    }
+    const decimals = grid ? grid.decimals : stepDecimals;
+    const normalized = decimals > 0 && decimals <= 100
+      ? Number(value.toFixed(decimals))
       : value;
     return normalized === 0 ? 0 : normalized;
   }
 
   function formatControlValue(value) {
     const normalized = normalizeControlValue(value);
-    if (!Number.isFinite(normalized)) return "";
-    if (normalized === 0) return format.format(0);
-    if (Math.abs(normalized) < SMALL_NUMBER_THRESHOLD) return formatSmall.format(normalized);
-    if (stepDecimals > 6 && stepDecimals <= 20) {
-      return new Intl.NumberFormat(undefined, {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: stepDecimals,
-      }).format(normalized);
-    }
-    return format.format(normalized);
+    return formatWithDecimals(normalized, rangeGrid ? rangeGrid.decimals : stepDecimals);
   }
 
   function hasWarnings() {
@@ -259,9 +364,9 @@
         : (zh ? "未收到计算所需数据" : "No calculation input received.");
       return;
     }
-    const product = metric * controlValue;
+    const product = multiplyDecimal(metric, controlValue);
     calcValue.textContent = Number.isFinite(product)
-      ? formatNumber(product)
+      ? formatWithDecimals(product, rangeGrid ? rangeGrid.decimals : stepDecimals)
       : (zh ? "结果超出显示范围" : "Result out of range");
   }
 
@@ -321,7 +426,8 @@
     document.getElementById("title").textContent = panel.title;
     if (panel.range) {
       const { label, min, max, step, value } = panel.range;
-      stepDecimals = Math.max(decimalPlaces(step), decimalPlaces(min));
+      rangeGrid = createRangeGrid(panel.range);
+      stepDecimals = rangeGrid ? rangeGrid.decimals : Math.max(decimalPlaces(step), decimalPlaces(min));
       document.getElementById("range-label").textContent = label;
       slider.min = String(min);
       slider.max = String(max);

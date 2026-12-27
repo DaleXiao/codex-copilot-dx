@@ -15,6 +15,17 @@ import { servicePreferences, userSettingsPath, writeServicePreference } from "./
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
+function removeRemnantCredentials(directory, baseDirectory) {
+  const resolvedDir = path.resolve(directory);
+  if (resolvedDir !== path.resolve(baseDirectory)) {
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
+    return;
+  }
+  for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+    fs.rmSync(path.join(resolvedDir, name), { force: true });
+  }
+}
+
 function formatRemainingDays(daysRemaining) {
   if (daysRemaining < 1) return "less than 1 day";
   return `${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`;
@@ -142,6 +153,9 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
           if (priorHash === settings.certificateHash) continue;
           await updatePredictionTrust(settings.store, null, { remove: true, priorHash });
         }
+        if (missingCertificate) {
+          removeRemnantCredentials(predictionCertificateDirectory(settings, paths), paths.directory);
+        }
       } catch (error) {
         output(`Predictions disabled. ${error.message}. Quit Codex and run ccdx app codex prediction remove again to finish cleanup.`);
         return { ...settings, enabled: false, cleanupPending: true };
@@ -159,16 +173,6 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     // An earlier direct launch can have created a second initialized profile.
     if (store || certificateHash || retired || clearCredentialsDirectory || (app && platform !== "win32")) {
       writeSettings(next, opts);
-    }
-    if (missingCertificate) {
-      const resolvedDir = path.resolve(predictionCertificateDirectory(settings, paths));
-      if (resolvedDir !== path.resolve(paths.directory)) {
-        fs.rmSync(resolvedDir, { recursive: true, force: true });
-      } else {
-        for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
-          fs.rmSync(path.join(resolvedDir, name), { force: true });
-        }
-      }
     }
     try { retirePredictionIntegration(opts); }
     catch (error) { output(`Legacy prediction cleanup skipped: ${error.message}`); }

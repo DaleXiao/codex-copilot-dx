@@ -283,6 +283,9 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       (options.signal || options.abort?.signal)?.throwIfAborted?.();
       throw new DOMException("This operation was aborted", "AbortError");
     };
+    const ensurePreludeWithinDeadline = () => {
+      if (holdPrelude && idleTimeoutMs > 0 && now() >= preludeDeadline) abortIdleTimeout();
+    };
     const updatePreludeTimeout = () => {
       if (!(idleTimeoutMs > 0)) return;
       const remaining = preludeDeadline - now();
@@ -313,7 +316,6 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       preludeBytes += frame.byteLength;
       if (terminal) preludeHasTerminal = true;
       if (!streamState.sawOutput && preludeBytes <= STREAM_RETRY_PRELUDE_MAX_BYTES) return true;
-      if (!streamState.sawOutput && idleTimeoutMs > 0 && now() >= preludeDeadline) abortIdleTimeout();
       releasePrelude();
       return flushPrelude();
     };
@@ -326,25 +328,32 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
         const { done, value } = next;
         if (done) {
           (options.signal || options.abort?.signal)?.throwIfAborted?.();
-          if (!await forwardFrame(transformer.finish())) return { successful: false, compacted: false };
+          ensurePreludeWithinDeadline();
+          const finalFrame = transformer.finish();
+          ensurePreludeWithinDeadline();
+          if (!await forwardFrame(finalFrame)) return { successful: false, compacted: false };
           if (!streamState.sawTerminal) throw incompleteUpstreamStream("a terminal Responses event");
           break;
         }
         (options.signal || options.abort?.signal)?.throwIfAborted?.();
+        ensurePreludeWithinDeadline();
         markUpstreamActivity();
         if (!holdPrelude && idleTimeoutMs > 0) {
           options.abort?.setTimeout(idleTimeoutMs, "stream_idle_timeout");
         }
         for (let offset = 0; offset < value.byteLength; offset += SSE_WRITE_BATCH_BYTES) {
+          ensurePreludeWithinDeadline();
           let frame;
           try {
             frame = transformer.push(value.subarray(offset, offset + SSE_WRITE_BATCH_BYTES));
           } catch (error) {
             if (error?.partialFrame) {
+              ensurePreludeWithinDeadline();
               if (!await forwardFrame(error.partialFrame, { terminal: false })) return { successful: false, compacted: false };
             }
             throw error;
           }
+          ensurePreludeWithinDeadline();
           if (!await forwardFrame(frame)) return { successful: false, compacted: false };
           if (streamState.sawTerminal) break;
         }

@@ -136,9 +136,13 @@ test("stream failure recovery starts a fresh preparation phase after the origina
       responsesFn: async (_body, options) => {
         options.onUpstreamStart();
         calls += 1;
-        return calls === 1
-          ? eventResponse(failureEvent(), () => { now = 120_001; })
-          : eventResponse(completedEvent());
+        if (calls === 1) {
+          // Handshake finishes within its 120s deadline; the stream then fails past
+          // the original 120s handshake deadline while still within its fresh 120s prelude budget.
+          now = 100_000;
+          return eventResponse(failureEvent(), () => { now = 120_001; });
+        }
+        return eventResponse(completedEvent());
       },
     }, continuation());
     assert.equal(calls, 2);
@@ -295,6 +299,7 @@ test("the new retry preparation phase remains bounded and releases admission on 
       responsesFn: async (_body, options) => {
         options.onUpstreamStart();
         calls += 1;
+        now = 100_000;
         return eventResponse(failureEvent(), () => { now = 120_001; });
       },
     }, continuation());
@@ -1053,6 +1058,192 @@ test("stream retry computes a fresh prelude deadline, expired prelude aborts imm
       assert.deepEqual(disabledCalls, [{ ms: 0, reason: "stream_idle_timeout" }], `disabledValue=${String(disabledValue)}`);
     } finally {
       disabledAbort.cleanup();
+    }
+  }
+});
+
+test("proxyCopilotResponses rejects late first semantic output, late terminal frames, and mid-chunk deadline expiry during holdPrelude", async () => {
+  const encoder = new TextEncoder();
+
+  const makeMockRes = (chunks) => Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writableEnded: false,
+    headersSent: false,
+    writeHead() { this.headersSent = true; return this; },
+    write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
+    end(chunk) { if (chunk !== undefined) chunks.push(Buffer.from(chunk)); this.writableEnded = true; },
+  });
+
+  // 1. Late first semantic output arriving after preludeDeadline must abort with stream_idle_timeout.
+  {
+    let clock = 0;
+    let cancelled = false;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    let bodyStream;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => {
+        bodyStream = new ReadableStream({
+          async start(controller) {
+            await new Promise((resolve) => setImmediate(resolve));
+            clock = 5001;
+            controller.enqueue(encoder.encode(
+              `event: response.output_text.delta\ndata: ${JSON.stringify({
+                type: "response.output_text.delta",
+                sequence_number: 1,
+                output_index: 0,
+                delta: "late-semantic-output",
+              })}\n\n`,
+            ));
+          },
+          cancel() { cancelled = true; },
+        });
+        return new Response(bodyStream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }, {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        now: () => clock,
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.equal(cancelled, true);
+      assert.equal(bodyStream.locked, false);
+      assert.match(output, /stream_idle_timeout/);
+      assert.doesNotMatch(output, /late-semantic-output/);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 2. Late first terminal frame (response.completed) arriving after preludeDeadline must abort, not return successful.
+  {
+    let clock = 0;
+    let cancelled = false;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    let bodyStream;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => {
+        bodyStream = new ReadableStream({
+          async start(controller) {
+            await new Promise((resolve) => setImmediate(resolve));
+            clock = 5001;
+            controller.enqueue(encoder.encode(`event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`));
+          },
+          cancel() { cancelled = true; },
+        });
+        return new Response(bodyStream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }, {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        now: () => clock,
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.equal(cancelled, true);
+      assert.equal(bodyStream.locked, false);
+      assert.match(output, /stream_idle_timeout/);
+      assert.doesNotMatch(output, /response\.completed/);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 3. Buffered terminal frame flushed on EOF (done: true) after preludeDeadline must abort before transformer.finish().
+  {
+    let clock = 0;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setImmediate(resolve));
+          clock = 4000;
+          // Omit trailing blank line so response.completed remains buffered until EOF.
+          controller.enqueue(encoder.encode(`event: response.completed\ndata: ${JSON.stringify(completedEvent())}`));
+          await new Promise((resolve) => setImmediate(resolve));
+          clock = 5001;
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        now: () => clock,
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.match(output, /stream_idle_timeout/);
+      assert.doesNotMatch(output, /response\.completed/);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 4. Multi-slice chunk (> 64 KiB) whose clock crosses preludeDeadline between slice 1 and slice 2 must abort before slice 2.
+  {
+    let nowCalls = 0;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    // Build a > 64 KiB chunk: first 64 KiB is SSE comment padding, second slice holds semantic output + terminal event.
+    const commentPad = `:${"p".repeat(65 * 1024)}\n\n`;
+    const lateTail =
+      `event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: "response.output_text.delta",
+        sequence_number: 1,
+        output_index: 0,
+        delta: "late-second-slice",
+      })}\n\n` +
+      `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setImmediate(resolve));
+          controller.enqueue(encoder.encode(commentPad + lateTail));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = slice 1 pre-push (4900),
+        // 4 = slice 1 post-push (4900), 5+ = slice 2 pre-push (5001 >= 5000).
+        now: () => {
+          nowCalls += 1;
+          if (nowCalls === 1) return 0;
+          if (nowCalls <= 4) return 4900;
+          return 5001;
+        },
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.match(output, /stream_idle_timeout/);
+      assert.doesNotMatch(output, /late-second-slice/);
+      assert.doesNotMatch(output, /response\.completed/);
+    } finally {
+      abort.cleanup();
     }
   }
 });

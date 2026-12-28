@@ -6,7 +6,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { accessSettingsPath } from "../src/access-settings.mjs";
+import {
+  createAntigravityContinuationStore,
+  inspectAntigravityContinuationStorage,
+  migrateAntigravityContinuationStorage,
+} from "../src/antigravity-continuation-store.mjs";
 import {
   DEFAULT_ANTIGRAVITY_ZERO_DELIVERY_RETRIES,
   createAntigravityContinuation,
@@ -1713,4 +1719,275 @@ test("an interrupted turn after a functionResponse recovers when Antigravity app
   assert.equal(compactedResumed.request.contents[5].parts[0].text, `${sysMsg}\n\n${sysMsg2}`);
   compactedResumed.begin(convert(compactedResumed), undefined, { requestId: "req-c3" });
   compactedResumed.finish([]);
+});
+
+function createLegacyContinuationDb(options, { wal = true, autoVacuum = "NONE" } = {}) {
+  const file = path.join(path.dirname(accessSettingsPath(options)), "antigravity-continuation.sqlite");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`PRAGMA auto_vacuum = ${autoVacuum};`);
+    if (wal) {
+      writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    }
+    writer.exec("CREATE TABLE records (id INTEGER PRIMARY KEY, body TEXT);");
+    writer.exec("INSERT INTO records VALUES (1, 'base-row');");
+    if (wal) {
+      writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      writer.exec("INSERT INTO records VALUES (2, 'wal-only-row');");
+      // Opening and closing a read-only handle after closing writer keeps uncheckpointed WAL frames on disk.
+      const reader = new DatabaseSync(file, { readOnly: true });
+      try {
+        reader.prepare("SELECT COUNT(*) AS count FROM records").get();
+      } finally {
+        writer.close();
+        reader.close();
+      }
+      return file;
+    }
+  } finally {
+    try { writer.close(); } catch {}
+  }
+  return file;
+}
+
+test("migrateAntigravityContinuationStorage snapshots WAL data into a 0o600 backup before migrating and cleans up on success", t => {
+  const { options } = fixture(t);
+  const file = createLegacyContinuationDb(options, { wal: true, autoVacuum: "NONE" });
+  const dir = path.dirname(file);
+  assert.ok(fs.statSync(file + "-wal").size > 0, "fixture should have uncheckpointed WAL frames");
+
+  let observedBackupPath = null;
+  let observedBackupMode = null;
+  let observedBackupRows = null;
+  let observedSourceAutoVacuumBeforeMutate = null;
+
+  const result = migrateAntigravityContinuationStorage(options, {
+    beforeMutate({ backupPath }) {
+      observedBackupPath = backupPath;
+      const stat = fs.lstatSync(backupPath);
+      assert.equal(stat.isFile(), true);
+      assert.ok(stat.size > 0);
+      if (process.platform !== "win32") {
+        observedBackupMode = stat.mode & 0o777;
+      }
+      const backupDb = new DatabaseSync(backupPath, { readOnly: true });
+      try {
+        observedBackupRows = backupDb.prepare("SELECT id, body FROM records ORDER BY id").all();
+      } finally {
+        backupDb.close();
+      }
+      const sourceDb = new DatabaseSync(file, { readOnly: true });
+      try {
+        observedSourceAutoVacuumBeforeMutate = sourceDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum;
+      } finally {
+        sourceDb.close();
+      }
+    },
+  });
+
+  assert.equal(result.status, "fixed_verified");
+  assert.equal(result.changed, true);
+  assert.equal(result.autoVacuum, 2);
+  assert.equal(result.backupPath, null);
+  assert.ok(observedBackupPath, "pre-migration backup must be created before mutation");
+  if (process.platform !== "win32") {
+    assert.equal(observedBackupMode, 0o600);
+  }
+  assert.equal(observedSourceAutoVacuumBeforeMutate, 0, "source DB must remain unmutated until after backup completes");
+  assert.deepEqual(observedBackupRows.map(r => [r.id, r.body]), [
+    [1, "base-row"],
+    [2, "wal-only-row"],
+  ]);
+  assert.equal(fs.existsSync(observedBackupPath), false, "temporary backup file must be removed after verified migration");
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes("pre-migrate-backup")), []);
+
+  const verifyDb = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(verifyDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
+    assert.deepEqual(verifyDb.prepare("SELECT id, body FROM records ORDER BY id").all().map(r => [r.id, r.body]), [
+      [1, "base-row"],
+      [2, "wal-only-row"],
+    ]);
+  } finally {
+    verifyDb.close();
+  }
+
+  // No-op paths (auto_vacuum=2 without compact, and auto_vacuum=FULL) must not create backups.
+  let noOpCalled = false;
+  const unchanged = migrateAntigravityContinuationStorage(options, {
+    beforeMutate() { noOpCalled = true; },
+  });
+  assert.equal(unchanged.status, "unchanged");
+  assert.equal(unchanged.backupPath, null);
+  assert.equal(noOpCalled, false);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes("pre-migrate-backup")), []);
+
+  const fullFixture = fixture(t);
+  const fullFile = createLegacyContinuationDb(fullFixture.options, { wal: false, autoVacuum: "FULL" });
+  const preserved = migrateAntigravityContinuationStorage(fullFixture.options, {
+    beforeMutate() { noOpCalled = true; },
+  });
+  assert.equal(preserved.status, "preserved");
+  assert.equal(preserved.autoVacuum, 1);
+  assert.equal(preserved.backupPath, null);
+  assert.equal(noOpCalled, false);
+  assert.deepEqual(fs.readdirSync(path.dirname(fullFile)).filter(name => name.includes("pre-migrate-backup")), []);
+});
+
+test("migrateAntigravityContinuationStorage fails closed with backup_failed when pre-migration backup cannot be created", t => {
+  const { options } = fixture(t);
+  const file = createLegacyContinuationDb(options, { wal: true, autoVacuum: "NONE" });
+  const dir = path.dirname(file);
+
+  // 1. Missing parent directory for backupPath fails closed without mutating source DB.
+  const missingTarget = path.join(dir, "nonexistent-dir", "backup.sqlite");
+  let mutated = false;
+  const missingRes = migrateAntigravityContinuationStorage(options, {
+    backupPath: missingTarget,
+    beforeMutate() { mutated = true; },
+  });
+  assert.equal(missingRes.status, "backup_failed");
+  assert.equal(missingRes.changed, false);
+  assert.equal(missingRes.autoVacuum, 0);
+  assert.equal(missingRes.afterBytes, missingRes.beforeBytes);
+  assert.equal(missingRes.backupPath, null);
+  assert.equal(mutated, false);
+
+  // 2. Existing file at backupPath fails closed and does not clobber or delete the existing file.
+  const sentinel = path.join(dir, "existing-sentinel.sqlite");
+  fs.writeFileSync(sentinel, "do-not-overwrite", { mode: 0o600 });
+  const collisionRes = migrateAntigravityContinuationStorage(options, {
+    backupPath: sentinel,
+    beforeMutate() { mutated = true; },
+  });
+  assert.equal(collisionRes.status, "backup_failed");
+  assert.equal(collisionRes.changed, false);
+  assert.equal(collisionRes.autoVacuum, 0);
+  assert.equal(collisionRes.backupPath, null);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "do-not-overwrite");
+  assert.equal(mutated, false);
+
+  // 3. Read-only parent directory on non-root POSIX fails closed with default backup path.
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    const roFixture = fixture(t);
+    const roFile = createLegacyContinuationDb(roFixture.options, { wal: false, autoVacuum: "NONE" });
+    const roDir = path.dirname(roFile);
+    fs.chmodSync(roDir, 0o500);
+    try {
+      const roRes = migrateAntigravityContinuationStorage(roFixture.options, {
+        beforeMutate() { mutated = true; },
+      });
+      assert.equal(roRes.status, "backup_failed");
+      assert.equal(roRes.changed, false);
+      assert.equal(roRes.autoVacuum, 0);
+      assert.equal(roRes.afterBytes, roRes.beforeBytes);
+      assert.equal(roRes.backupPath, null);
+      assert.equal(mutated, false);
+    } finally {
+      fs.chmodSync(roDir, 0o700);
+    }
+    assert.deepEqual(fs.readdirSync(roDir).filter(name => name.includes("pre-migrate-backup")), []);
+    const roVerify = new DatabaseSync(roFile, { readOnly: true });
+    try {
+      assert.equal(roVerify.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+      assert.deepEqual(roVerify.prepare("SELECT id, body FROM records ORDER BY id").all().map(r => [r.id, r.body]), [
+        [1, "base-row"],
+      ]);
+    } finally {
+      roVerify.close();
+    }
+  }
+
+  // Verify source DB is completely unchanged and no partial backup files remain.
+  assert.equal(inspectAntigravityContinuationStorage(options).autoVacuum, 0);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes("pre-migrate-backup")), []);
+  const verifyDb = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(verifyDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+    assert.deepEqual(verifyDb.prepare("SELECT id, body FROM records ORDER BY id").all().map(r => [r.id, r.body]), [
+      [1, "base-row"],
+      [2, "wal-only-row"],
+    ]);
+  } finally {
+    verifyDb.close();
+  }
+
+  // 4. Compaction (auto_vacuum=2, compact: true) also fails closed when backup creation fails.
+  const compactFixture = fixture(t);
+  const compactFile = createLegacyContinuationDb(compactFixture.options, { wal: true, autoVacuum: "INCREMENTAL" });
+  const compactRes = migrateAntigravityContinuationStorage(compactFixture.options, {
+    compact: true,
+    backupPath: path.join(path.dirname(compactFile), "missing-dir", "compact-backup.sqlite"),
+    beforeMutate() { mutated = true; },
+  });
+  assert.equal(compactRes.status, "backup_failed");
+  assert.equal(compactRes.changed, false);
+  assert.equal(compactRes.autoVacuum, 2);
+  assert.equal(compactRes.backupPath, null);
+  assert.equal(mutated, false);
+
+  // 5. Mid-backup SQLite failure (corrupt data page during VACUUM INTO) cleans up partial backup and fails closed.
+  const corruptFixture = fixture(t);
+  const corruptFile = path.join(path.dirname(accessSettingsPath(corruptFixture.options)), "antigravity-continuation.sqlite");
+  fs.mkdirSync(path.dirname(corruptFile), { recursive: true, mode: 0o700 });
+  const cdb = new DatabaseSync(corruptFile);
+  cdb.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE records (id INTEGER PRIMARY KEY, body TEXT);");
+  const ins = cdb.prepare("INSERT INTO records VALUES (?, ?)");
+  for (let i = 0; i < 40; i++) ins.run(i, "z".repeat(500));
+  cdb.close();
+  const fd = fs.openSync(corruptFile, "r+");
+  try {
+    fs.writeSync(fd, Buffer.alloc(4096, 0xff), 0, 4096, 8192);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const corruptRes = migrateAntigravityContinuationStorage(corruptFixture.options);
+  assert.equal(corruptRes.status, "backup_failed");
+  assert.equal(corruptRes.changed, false);
+  assert.equal(corruptRes.autoVacuum, 0);
+  assert.equal(corruptRes.backupPath, null);
+  assert.deepEqual(fs.readdirSync(path.dirname(corruptFile)).filter(name => name.includes("pre-migrate-backup")), []);
+});
+
+test("migrateAntigravityContinuationStorage preserves intact readable backup on post-backup migration failure", t => {
+  const { options } = fixture(t);
+  const file = createLegacyContinuationDb(options, { wal: true, autoVacuum: "NONE" });
+
+  const failed = migrateAntigravityContinuationStorage(options, {
+    beforeMutate() {
+      throw new Error("simulated post-backup vacuum failure");
+    },
+  });
+  assert.equal(failed.status, "needs_review");
+  assert.equal(failed.changed, false);
+  assert.equal(typeof failed.backupPath, "string");
+  assert.ok(fs.existsSync(failed.backupPath), "verified pre-migration backup must remain on disk on failure");
+  const stat = fs.lstatSync(failed.backupPath);
+  assert.equal(stat.isFile(), true);
+  assert.ok(stat.size > 0);
+  if (process.platform !== "win32") {
+    assert.equal(stat.mode & 0o777, 0o600);
+  }
+
+  const backupDb = new DatabaseSync(failed.backupPath, { readOnly: true });
+  try {
+    assert.deepEqual(backupDb.prepare("SELECT id, body FROM records ORDER BY id").all().map(r => [r.id, r.body]), [
+      [1, "base-row"],
+      [2, "wal-only-row"],
+    ]);
+  } finally {
+    backupDb.close();
+  }
+
+  const sourceDb = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(sourceDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+    assert.deepEqual(sourceDb.prepare("SELECT id, body FROM records ORDER BY id").all().map(r => [r.id, r.body]), [
+      [1, "base-row"],
+      [2, "wal-only-row"],
+    ]);
+  } finally {
+    sourceDb.close();
+  }
 });

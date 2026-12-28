@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { createCopilotWeb } from "../src/copilot-web.mjs";
 import { createCopilotPageReader } from "../src/copilot-web-fetch.mjs";
 import { githubTokenFingerprint } from "../src/github-identity.mjs";
@@ -173,4 +175,39 @@ test("Copilot page reader parses pathological unclosed anchors in linear time an
   const text = await reader.read(url);
   assert.ok(performance.now() - started < 1000);
   assert.match(text, /\[Safe\]\(\/ok\)/);
+});
+
+test("Copilot page reader aborts a stalled HTTPS proxy CONNECT handshake promptly", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  const receivedConnect = Promise.withResolvers();
+  const peerClosed = Promise.withResolvers();
+  const proxy = net.createServer(socket => {
+    openSockets.add(socket);
+    socket.once("close", () => { openSockets.delete(socket); peerClosed.resolve(); });
+    socket.on("data", chunk => { if (String(chunk).startsWith("CONNECT ")) receivedConnect.resolve(); });
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of openSockets) socket.destroy();
+    return new Promise(resolve => proxy.close(resolve));
+  });
+
+  const url = "https://docs.example.test/stalled";
+  const controller = new AbortController();
+  const reader = await createCopilotPageReader({
+    urls: [url],
+    signal: controller.signal,
+    env: { HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}` },
+    resolve: async () => [{ address: "8.8.8.8", family: 4 }],
+  });
+  t.after(() => reader.close());
+
+  const pending = reader.read(url);
+  await receivedConnect.promise;
+  const started = Date.now();
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.ok(Date.now() - started < 1000, "page reader CONNECT abort must not wait for 8s timeout");
+  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("page reader proxy socket did not close promptly"))]);
+  assert.equal(openSockets.size, 0);
 });

@@ -282,19 +282,207 @@ export function isStrictClaudeCodeBillingHeader(text) {
   }
   return seen.has("cc_version") && seen.has("cc_entrypoint");
 }
+function parseToolArgumentsIterative(text) {
+  const len = text.length;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      pos++;
+    }
+  };
+  const readString = () => {
+    const start = pos++;
+    let hasEscape = false;
+    while (pos < len) {
+      const c = text.charCodeAt(pos++);
+      if (c === 92 /* \ */) { hasEscape = true; pos++; }
+      else if (c === 34 /* " */) break;
+    }
+    return hasEscape ? JSON.parse(text.slice(start, pos)) : text.slice(start + 1, pos - 1);
+  };
+  const stack = [];
+  let root, hasRoot = false;
+  const attach = val => {
+    if (!stack.length) { root = val; hasRoot = true; return; }
+    const top = stack[stack.length - 1];
+    if (top.isArray) top.container.push(val);
+    else { setField(top.container, top.key, val); top.key = null; }
+  };
+  while (pos < len) {
+    skipWs();
+    if (pos >= len) break;
+    const c = text.charCodeAt(pos);
+    if (c === 123 /* { */) {
+      pos++;
+      const obj = {};
+      attach(obj);
+      stack.push({ isArray: false, container: obj, key: null });
+    } else if (c === 91 /* [ */) {
+      pos++;
+      const arr = [];
+      attach(arr);
+      stack.push({ isArray: true, container: arr, key: null });
+    } else if (c === 125 /* } */ || c === 93 /* ] */) {
+      pos++;
+      stack.pop();
+    } else if (c === 44 /* , */) {
+      pos++;
+    } else if (c === 34 /* " */) {
+      const top = stack.length ? stack[stack.length - 1] : null;
+      if (top && !top.isArray && top.key === null) {
+        top.key = readString();
+        skipWs();
+        if (pos < len && text.charCodeAt(pos) === 58 /* : */) pos++;
+      } else {
+        attach(readString());
+      }
+    } else if (c === 116 /* t */) {
+      pos += 4;
+      attach(true);
+    } else if (c === 102 /* f */) {
+      pos += 5;
+      attach(false);
+    } else if (c === 110 /* n */) {
+      pos += 4;
+      attach(null);
+    } else {
+      const start = pos;
+      while (pos < len) {
+        const nc = text.charCodeAt(pos);
+        if (nc === 44 || nc === 93 || nc === 125 || nc === 32 || nc === 9 || nc === 10 || nc === 13) break;
+        pos++;
+      }
+      const source = text.slice(start, pos);
+      const num = Number(source);
+      attach(String(num) !== source ? JSON.rawJSON(source) : num);
+    }
+  }
+  return hasRoot ? root : undefined;
+}
 function parseToolArguments(text) {
-  return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
-    ? JSON.rawJSON(context.source) : value);
+  if (!possibleLossyNumber.test(text)) return JSON.parse(text);
+  try {
+    return JSON.parse(text, (_key, value, context) => typeof value === "number" && String(value) !== context.source
+      ? JSON.rawJSON(context.source) : value);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    JSON.parse(text);
+    return parseToolArgumentsIterative(text);
+  }
+}
+function stringifyJsonIterative(root) {
+  const parts = [];
+  const ancestors = new Set([root]);
+  const rootIsArr = Array.isArray(root);
+  const stack = [{ container: root, isArray: rootIsArr, keys: rootIsArr ? null : Object.keys(root), index: 0, wrote: false }];
+  parts.push(rootIsArr ? "[" : "{");
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const { container, isArray, keys } = frame;
+    if (isArray) {
+      if (frame.index >= container.length) {
+        parts.push("]");
+        ancestors.delete(container);
+        stack.pop();
+        continue;
+      }
+      const idx = frame.index++;
+      let item = container[idx];
+      if (item && typeof item === "object" && !JSON.isRawJSON(item) && typeof item.toJSON === "function") {
+        item = item.toJSON(String(idx));
+      }
+      if (frame.wrote) parts.push(",");
+      frame.wrote = true;
+      if (item === null || item === undefined || typeof item === "function" || typeof item === "symbol") {
+        parts.push("null");
+      } else if (typeof item !== "object") {
+        parts.push(JSON.stringify(item));
+      } else if (JSON.isRawJSON(item)) {
+        parts.push(item.rawJSON);
+      } else if (item instanceof Number || item instanceof String || item instanceof Boolean) {
+        parts.push(JSON.stringify(item));
+      } else {
+        if (ancestors.has(item)) throw new TypeError("Converting circular structure to JSON");
+        ancestors.add(item);
+        const childIsArr = Array.isArray(item);
+        parts.push(childIsArr ? "[" : "{");
+        stack.push({ container: item, isArray: childIsArr, keys: childIsArr ? null : Object.keys(item), index: 0, wrote: false });
+      }
+    } else {
+      if (frame.index >= keys.length) {
+        parts.push("}");
+        ancestors.delete(container);
+        stack.pop();
+        continue;
+      }
+      const key = keys[frame.index++];
+      let item = container[key];
+      if (item && typeof item === "object" && !JSON.isRawJSON(item) && typeof item.toJSON === "function") {
+        item = item.toJSON(key);
+      }
+      if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+      if (frame.wrote) parts.push(",");
+      frame.wrote = true;
+      parts.push(JSON.stringify(key), ":");
+      if (item === null || typeof item !== "object") {
+        parts.push(JSON.stringify(item));
+      } else if (JSON.isRawJSON(item)) {
+        parts.push(item.rawJSON);
+      } else if (item instanceof Number || item instanceof String || item instanceof Boolean) {
+        parts.push(JSON.stringify(item));
+      } else {
+        if (ancestors.has(item)) throw new TypeError("Converting circular structure to JSON");
+        ancestors.add(item);
+        const childIsArr = Array.isArray(item);
+        parts.push(childIsArr ? "[" : "{");
+        stack.push({ container: item, isArray: childIsArr, keys: childIsArr ? null : Object.keys(item), index: 0, wrote: false });
+      }
+    }
+  }
+  return parts.join("");
+}
+function stringifyJson(value) {
+  try {
+    return JSON.stringify(value);
+  } catch (error) {
+    if (!(error instanceof RangeError) || !value || typeof value !== "object" || JSON.isRawJSON(value)) throw error;
+    return stringifyJsonIterative(value);
+  }
 }
 // Integers under 16 digits and ordinary short decimals round-trip as JSON text.
 // Preserve longer values and cases where JSON.stringify changes their spelling.
 const possibleLossyNumber = /(?:\d{16}|(?=\d+\.\d)(?=(?:\d|\.){17})\d+\.\d+|\d+\.\d*0(?=[,\]}\s]|$)|\b0\.0{6,}[1-9]|\d[eE][+-]?\d|-0(?=[,\]}\s]|$))/;
 function overlayToolStrings(target, source) {
   if (typeof source === "string") return source;
-  if (!source || typeof source !== "object") return target;
-  for (const [key, value] of Object.entries(source)) {
-    if (typeof value === "string") target[key] = value;
-    else if (value && typeof value === "object") overlayToolStrings(target[key], value);
+  if (!source || typeof source !== "object" || JSON.isRawJSON(source)) return target;
+  const stack = [target, source];
+  while (stack.length) {
+    const curSource = stack.pop();
+    const curTarget = stack.pop();
+    if (!curTarget || typeof curTarget !== "object" || JSON.isRawJSON(curTarget)) continue;
+    if (Array.isArray(curSource)) {
+      for (let i = curSource.length - 1; i >= 0; i--) {
+        const value = curSource[i];
+        if (typeof value === "string") curTarget[i] = value;
+        else if (value && typeof value === "object" && !JSON.isRawJSON(value)) stack.push(curTarget[i], value);
+      }
+    } else {
+      const keys = Object.keys(curSource);
+      const base = stack.length;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const value = curSource[key];
+        if (typeof value === "string") setField(curTarget, key, value);
+        else if (value && typeof value === "object" && !JSON.isRawJSON(value)) stack.push(curTarget[key], value);
+      }
+      for (let lo = base, hi = stack.length - 2; lo < hi; lo += 2, hi -= 2) {
+        const t = stack[lo], s = stack[lo + 1];
+        stack[lo] = stack[hi]; stack[lo + 1] = stack[hi + 1];
+        stack[hi] = t; stack[hi + 1] = s;
+      }
+    }
   }
   return target;
 }
@@ -306,24 +494,67 @@ function setField(out, key, value) {
   else out[key] = value;
 }
 function leaves(value, valuePath, add, inArguments = false, nestedEntry = null) {
-  if (typeof value === "string") return;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      const nextPath = nestedEntry ? null : step(valuePath, i);
-      if (typeof value[i] === "string") add(value, i, value[i], nextPath, nestedEntry, inArguments);
-      else leaves(value[i], nextPath, add, inArguments, nestedEntry);
-    }
-    return;
-  }
   if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
-  if (!inArguments && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type))) return;
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue;
-    if (!inArguments && kept.has(key)) continue;
-    const item = value[key];
-    const nextPath = nestedEntry ? null : step(valuePath, key);
-    if (typeof item === "string") add(value, key, item, nextPath, nestedEntry, inArguments);
-    else leaves(item, nextPath, add, inArguments, nestedEntry);
+  let isArray = Array.isArray(value);
+  if (!isArray && !inArguments && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type))) return;
+  let keys = isArray ? null : Object.keys(value);
+  if (isArray ? !value.length : !keys.length) return;
+  let container = value, path = valuePath, index = 0;
+  let stack = null;
+  for (;;) {
+    let descended = false;
+    if (isArray) {
+      while (index < container.length) {
+        const i = index++;
+        const item = container[i];
+        if (typeof item === "string") {
+          if (item) add(container, i, item, nestedEntry ? null : step(path, i), nestedEntry, inArguments);
+        } else if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+          const childIsArr = Array.isArray(item);
+          if (!childIsArr && !inArguments && (item.encrypted_content || SKIPPED_BLOCK_TYPES.has(item.type))) continue;
+          const childKeys = childIsArr ? null : Object.keys(item);
+          if (childIsArr ? !item.length : !childKeys.length) continue;
+          if (index < container.length) (stack ??= []).push(container, path, isArray, keys, index);
+          container = item;
+          path = nestedEntry ? null : step(path, i);
+          isArray = childIsArr;
+          keys = childKeys;
+          index = 0;
+          descended = true;
+          break;
+        }
+      }
+    } else {
+      while (index < keys.length) {
+        const key = keys[index++];
+        if (!inArguments && kept.has(key)) continue;
+        const item = container[key];
+        if (typeof item === "string") {
+          if (item) add(container, key, item, nestedEntry ? null : step(path, key), nestedEntry, inArguments);
+        } else if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+          const childIsArr = Array.isArray(item);
+          if (!childIsArr && !inArguments && (item.encrypted_content || SKIPPED_BLOCK_TYPES.has(item.type))) continue;
+          const childKeys = childIsArr ? null : Object.keys(item);
+          if (childIsArr ? !item.length : !childKeys.length) continue;
+          if (index < keys.length) (stack ??= []).push(container, path, isArray, keys, index);
+          container = item;
+          path = nestedEntry ? null : step(path, key);
+          isArray = childIsArr;
+          keys = childKeys;
+          index = 0;
+          descended = true;
+          break;
+        }
+      }
+    }
+    if (!descended) {
+      if (!stack || !stack.length) break;
+      index = stack.pop();
+      keys = stack.pop();
+      isArray = stack.pop();
+      path = stack.pop();
+      container = stack.pop();
+    }
   }
 }
 function requestTexts(body, protocol) {
@@ -344,17 +575,48 @@ function requestTexts(body, protocol) {
   };
   const text = (parent, key, fieldPath) => {
     const val = parent?.[key];
-    if (typeof val === "string") add(parent, key, val, fieldPath);
-    else if (Array.isArray(val)) for (let i = 0; i < val.length; i++) {
-      const block = val[i];
-      if (!block) continue;
-      const blockPath = step(fieldPath, i);
-      if (TEXT_BLOCK_TYPES.has(block.type)) add(block, "text", block.text, step(blockPath, "text"));
-      else if (block.type === "document") {
-        if (typeof block.title === "string") add(block, "title", block.title, step(blockPath, "title"));
-        if (typeof block.context === "string") add(block, "context", block.context, step(blockPath, "context"));
-        if (block.source?.type === "text" && typeof block.source.data === "string") add(block.source, "data", block.source.data, step(step(blockPath, "source"), "data"));
-        else if (block.source?.type === "content") text(block.source, "content", step(step(blockPath, "source"), "content"));
+    if (typeof val === "string") {
+      if (val) add(parent, key, val, fieldPath);
+      return;
+    }
+    if (!Array.isArray(val) || !val.length) return;
+    let stack = null;
+    let arr = val, arrPath = fieldPath, idx = 0;
+    for (;;) {
+      let descended = false;
+      while (idx < arr.length) {
+        const i = idx++;
+        const block = arr[i];
+        if (!block) continue;
+        if (TEXT_BLOCK_TYPES.has(block.type)) {
+          if (typeof block.text === "string" && block.text) add(block, "text", block.text, step(step(arrPath, i), "text"));
+        } else if (block.type === "document") {
+          const blockPath = step(arrPath, i);
+          if (typeof block.title === "string" && block.title) add(block, "title", block.title, step(blockPath, "title"));
+          if (typeof block.context === "string" && block.context) add(block, "context", block.context, step(blockPath, "context"));
+          if (block.source?.type === "text" && typeof block.source.data === "string") {
+            if (block.source.data) add(block.source, "data", block.source.data, step(step(blockPath, "source"), "data"));
+          } else if (block.source?.type === "content") {
+            const nestedPath = step(step(blockPath, "source"), "content");
+            const nestedVal = block.source.content;
+            if (typeof nestedVal === "string") {
+              if (nestedVal) add(block.source, "content", nestedVal, nestedPath);
+            } else if (Array.isArray(nestedVal) && nestedVal.length) {
+              if (idx < arr.length) (stack ??= []).push(arr, arrPath, idx);
+              arr = nestedVal;
+              arrPath = nestedPath;
+              idx = 0;
+              descended = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!descended) {
+        if (!stack || !stack.length) break;
+        idx = stack.pop();
+        arrPath = stack.pop();
+        arr = stack.pop();
       }
     }
   };
@@ -373,16 +635,60 @@ function requestTexts(body, protocol) {
   };
   const descriptions = (value, valuePath) => {
     if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return;
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) descriptions(value[i], step(valuePath, i));
-      return;
-    }
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue;
-      const item = value[key];
-      const nextPath = step(valuePath, key);
-      if (key === "description" && typeof item === "string") add(value, key, item, nextPath);
-      else if (item && typeof item === "object") descriptions(item, nextPath);
+    let isArray = Array.isArray(value);
+    let keys = isArray ? null : Object.keys(value);
+    if (isArray ? !value.length : !keys.length) return;
+    let container = value, path = valuePath, index = 0;
+    let stack = null;
+    for (;;) {
+      let descended = false;
+      if (isArray) {
+        while (index < container.length) {
+          const i = index++;
+          const item = container[i];
+          if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+            const childIsArr = Array.isArray(item);
+            const childKeys = childIsArr ? null : Object.keys(item);
+            if (childIsArr ? !item.length : !childKeys.length) continue;
+            if (index < container.length) (stack ??= []).push(container, path, isArray, keys, index);
+            container = item;
+            path = step(path, i);
+            isArray = childIsArr;
+            keys = childKeys;
+            index = 0;
+            descended = true;
+            break;
+          }
+        }
+      } else {
+        while (index < keys.length) {
+          const key = keys[index++];
+          const item = container[key];
+          if (key === "description" && typeof item === "string") {
+            if (item) add(container, key, item, step(path, key));
+          } else if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+            const childIsArr = Array.isArray(item);
+            const childKeys = childIsArr ? null : Object.keys(item);
+            if (childIsArr ? !item.length : !childKeys.length) continue;
+            if (index < keys.length) (stack ??= []).push(container, path, isArray, keys, index);
+            container = item;
+            path = step(path, key);
+            isArray = childIsArr;
+            keys = childKeys;
+            index = 0;
+            descended = true;
+            break;
+          }
+        }
+      }
+      if (!descended) {
+        if (!stack || !stack.length) break;
+        index = stack.pop();
+        keys = stack.pop();
+        isArray = stack.pop();
+        path = stack.pop();
+        container = stack.pop();
+      }
     }
   };
   descriptions(body.tools, step(null, "tools"));
@@ -441,7 +747,8 @@ function requestTexts(body, protocol) {
         const message = messages[m];
         if (!message || typeof message !== "object") continue;
         const msgPath = step(mp, m);
-        text(message, "content", step(msgPath, "content"));
+        const contentPath = step(msgPath, "content");
+        text(message, "content", contentPath);
         const calls = message.tool_calls;
         if (Array.isArray(calls)) {
           const tcp = step(msgPath, "tool_calls");
@@ -450,9 +757,8 @@ function requestTexts(body, protocol) {
           }
         }
         if (Array.isArray(message.content)) {
-          const mcp = step(msgPath, "content");
           for (let b = 0; b < message.content.length; b++) {
-            const block = message.content[b], bp = step(mcp, b);
+            const block = message.content[b], bp = step(contentPath, b);
             if (TOOL_USE_BLOCK_TYPES.has(block?.type)) args(block, "input", step(bp, "input"));
             if (block?.type === "tool_result" || typeof block?.type === "string" && block.type.endsWith("_tool_result")) text(block, "content", step(bp, "content"));
           }
@@ -656,26 +962,32 @@ function shallowCloneContainer(value) {
 }
 
 function cowSetPath(root, cloned, fieldPath, value) {
-  const keys = [];
-  for (let node = fieldPath; node; node = node.prev) keys.push(node.key);
-  let nextRoot = root;
-  if (!cloned.has(nextRoot)) {
-    nextRoot = shallowCloneContainer(nextRoot);
-    cloned.add(nextRoot);
-  }
-  let cur = nextRoot;
-  for (let i = keys.length - 1; i > 0; i--) {
-    const k = keys[i];
-    let child = cur[k];
-    if (!cloned.has(child)) {
-      child = shallowCloneContainer(child);
-      cloned.add(child);
-      setField(cur, k, child);
+  let node = fieldPath.prev;
+  let cur = cloned.get(node);
+  if (cur === undefined) {
+    let pending = null;
+    while (node !== null && !cloned.has(node)) {
+      (pending ??= []).push(node);
+      node = node.prev;
     }
-    cur = child;
+    cur = cloned.get(node);
+    if (cur === undefined) {
+      cur = shallowCloneContainer(root);
+      cloned.set(null, cur);
+    }
+    if (pending) {
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const pathNode = pending[i];
+        const k = pathNode.key;
+        const child = shallowCloneContainer(cur[k]);
+        cloned.set(pathNode, child);
+        setField(cur, k, child);
+        cur = child;
+      }
+    }
   }
-  setField(cur, keys[0], value);
-  return nextRoot;
+  setField(cur, fieldPath.key, value);
+  return cloned.get(null);
 }
 
 const valueOnlyUrlPrefix = /^[a-z][a-z0-9+.-]*:\/\//i;
@@ -836,16 +1148,16 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
         setField(item.parent, item.key, masked);
         item.nestedEntry.dirty = true;
       } else {
-        copy = cowSetPath(copy, cloned ??= new Set(), item.path, masked);
+        copy = cowSetPath(copy, cloned ??= new Map(), item.path, masked);
       }
     }
   }
   for (const entry of nested) {
     if (!entry.dirty) continue;
-    const ordinary = JSON.stringify(entry.box.value), original = entry.original;
+    const ordinary = stringifyJson(entry.box.value), original = entry.original;
     const serialized = ordinary !== original && possibleLossyNumber.test(original)
-      ? JSON.stringify(overlayToolStrings(parseToolArguments(original), entry.box.value)) : ordinary;
-    copy = cowSetPath(copy, cloned ??= new Set(), entry.path, serialized);
+      ? stringifyJson(overlayToolStrings(parseToolArguments(original), entry.box.value)) : ordinary;
+    copy = cowSetPath(copy, cloned ??= new Map(), entry.path, serialized);
   }
   if(measure)onTiming({ scan_ms: Math.round(scanEnd-started), detection_ms: Math.round(detectionEnd-scanEnd),
     merge_ms: Math.round(performance.now()-detectionEnd) });
@@ -887,40 +1199,155 @@ export async function maskPrivacyRequest(body, { protocol, client = "api", perso
     });
     return changed ? replaced : text;
   };
-  function restoreValue(value, inToolData, observe) {
-    if (typeof value === "string") return restoreText(value, observe);
-    if (Array.isArray(value)) {
-      let out = null;
-      for (let i = 0; i < value.length; i++) {
-        const item = value[i], next = restoreValue(item, inToolData, observe);
-        if (next !== item && !out) out = value.slice(0, i);
-        if (out) out.push(next);
-      }
-      return out || value;
+  function restoreValue(rootValue, rootInToolData, observe) {
+    if (typeof rootValue === "string") return restoreText(rootValue, observe);
+    if (!rootValue || typeof rootValue !== "object" || JSON.isRawJSON(rootValue)) return rootValue;
+    let isArray = Array.isArray(rootValue);
+    if (!isArray && !rootInToolData && (rootValue.encrypted_content || SKIPPED_BLOCK_TYPES.has(rootValue.type) || protocol === "gemini" && rootValue.thought)) {
+      return rootValue;
     }
-    if (!value || typeof value !== "object" || JSON.isRawJSON(value)) return value;
-    if (!inToolData && (value.encrypted_content || SKIPPED_BLOCK_TYPES.has(value.type) || protocol === "gemini" && value.thought)) return value;
-    const keys = Object.keys(value);
-    let out = null;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i], item = value[key];
-      let next;
-      if (!inToolData && kept.has(key)) next = item;
-      else if (!inToolData && key === "arguments" && typeof item === "string" && item) next = restoreArguments(item, observe);
-      else next = restoreValue(item, inToolData || key === "input" && TOOL_USE_BLOCK_TYPES.has(value.type) || value.type === "mcp_call" && (key === "arguments" || key === "output") || protocol === "gemini" && key === "args", observe);
-      if (next !== item && !out) {
-        out = {};
-        for (let j = 0; j < i; j++) setField(out, keys[j], value[keys[j]]);
+    let keys = isArray ? null : Object.keys(rootValue);
+    if (isArray ? !rootValue.length : !keys.length) return rootValue;
+
+    let value = rootValue, index = 0, inToolData = rootInToolData, out = null;
+    let stack = null;
+
+    for (;;) {
+      let descended = false;
+      if (isArray) {
+        while (index < value.length) {
+          const item = value[index];
+          let next;
+          if (typeof item === "string") {
+            next = restoreText(item, observe);
+          } else if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+            const childIsArr = Array.isArray(item);
+            if (childIsArr) {
+              if (item.length) {
+                (stack ??= []).push(value, isArray, keys, index, inToolData, out);
+                value = item;
+                isArray = true;
+                keys = null;
+                index = 0;
+                out = null;
+                descended = true;
+                break;
+              }
+              next = item;
+            } else if (!inToolData && (item.encrypted_content || SKIPPED_BLOCK_TYPES.has(item.type) || protocol === "gemini" && item.thought)) {
+              next = item;
+            } else {
+              const childKeys = Object.keys(item);
+              if (childKeys.length) {
+                (stack ??= []).push(value, isArray, keys, index, inToolData, out);
+                value = item;
+                isArray = false;
+                keys = childKeys;
+                index = 0;
+                out = null;
+                descended = true;
+                break;
+              }
+              next = item;
+            }
+          } else {
+            next = item;
+          }
+          if (next !== item && !out) out = value.slice(0, index);
+          if (out) out.push(next);
+          index++;
+        }
+      } else {
+        while (index < keys.length) {
+          const key = keys[index];
+          const item = value[key];
+          let next;
+          if (!inToolData && kept.has(key)) {
+            next = item;
+          } else if (!inToolData && key === "arguments" && typeof item === "string" && item) {
+            next = restoreArguments(item, observe);
+          } else if (typeof item === "string") {
+            next = restoreText(item, observe);
+          } else if (item && typeof item === "object" && !JSON.isRawJSON(item)) {
+            const childInToolData = inToolData
+              || (key === "input" && TOOL_USE_BLOCK_TYPES.has(value.type))
+              || (value.type === "mcp_call" && (key === "arguments" || key === "output"))
+              || (protocol === "gemini" && key === "args");
+            const childIsArr = Array.isArray(item);
+            if (childIsArr) {
+              if (item.length) {
+                (stack ??= []).push(value, isArray, keys, index, inToolData, out);
+                value = item;
+                isArray = true;
+                keys = null;
+                index = 0;
+                inToolData = childInToolData;
+                out = null;
+                descended = true;
+                break;
+              }
+              next = item;
+            } else if (!childInToolData && (item.encrypted_content || SKIPPED_BLOCK_TYPES.has(item.type) || protocol === "gemini" && item.thought)) {
+              next = item;
+            } else {
+              const childKeys = Object.keys(item);
+              if (childKeys.length) {
+                (stack ??= []).push(value, isArray, keys, index, inToolData, out);
+                value = item;
+                isArray = false;
+                keys = childKeys;
+                index = 0;
+                inToolData = childInToolData;
+                out = null;
+                descended = true;
+                break;
+              }
+              next = item;
+            }
+          } else {
+            next = item;
+          }
+          if (next !== item && !out) {
+            out = {};
+            for (let j = 0; j < index; j++) setField(out, keys[j], value[keys[j]]);
+          }
+          if (out) setField(out, key, next);
+          index++;
+        }
       }
-      if (out) setField(out, key, next);
+
+      if (descended) continue;
+
+      const result = out || value;
+      if (!stack || !stack.length) return result;
+      out = stack.pop();
+      inToolData = stack.pop();
+      index = stack.pop();
+      keys = stack.pop();
+      isArray = stack.pop();
+      value = stack.pop();
+
+      if (isArray) {
+        const prev = value[index];
+        if (result !== prev && !out) out = value.slice(0, index);
+        if (out) out.push(result);
+      } else {
+        const key = keys[index];
+        const prev = value[key];
+        if (result !== prev && !out) {
+          out = {};
+          for (let j = 0; j < index; j++) setField(out, keys[j], value[keys[j]]);
+        }
+        if (out) setField(out, key, result);
+      }
+      index++;
     }
-    return out || value;
   }
   function restoreArguments(text, observe) {
     if (!hasPossiblePlaceholder(text) && !text.includes("\\u")) return text;
     try {
       const parsed = parseToolArguments(text), restored = restoreValue(parsed, true, observe);
-      return restored === parsed ? text : JSON.stringify(restored);
+      return restored === parsed ? text : stringifyJson(restored);
     } catch { return restoreText(text, observe); }
   }
   return { body: total.count ? copy : body, count: total.count, kinds, restoreText, mintPlaceholder,
@@ -990,7 +1417,7 @@ export function protectPrivacyResponse(res, session, { onFailure, onComplete } =
     if (value !== undefined && value !== null) res.write(value, typeof encoding === "string" ? encoding : undefined);
     let output;
     if (mode === "stream") { try { output = stream.finish(); }catch (error) { failed(error);throw error; } }
-    else if (parts.length) { const text = Buffer.concat(parts).toString("utf8");try { output = JSON.stringify(session.restoreValue(possibleLossyNumber.test(text) ? parseToolArguments(text) : JSON.parse(text))); }catch { output = session.restoreText(text); }parts = []; }
+    else if (parts.length) { const text = Buffer.concat(parts).toString("utf8");try { output = stringifyJson(session.restoreValue(possibleLossyNumber.test(text) ? parseToolArguments(text) : JSON.parse(text))); }catch { output = session.restoreText(text); }parts = []; }
     return end(output || undefined, typeof encoding === "function" ? encoding : callback);
   };
   res.once("finish", () => {

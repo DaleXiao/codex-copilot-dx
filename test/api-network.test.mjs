@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { createApiNetwork } from "../src/providers/api-network.mjs";
 import { privateHelperEnvironment } from "../src/private-helper-environment.mjs";
 import { apiTargetAllowed } from "../src/api-target.mjs";
+import { upstreamProvenNotSent } from "../src/source-transport.mjs";
 
 function transport(calls) {
   return (options, reply) => {
@@ -128,4 +132,103 @@ test("mid-stream abort rejects the response reader with the caller abort reason"
     await assert.rejects(pending, err => err === reason);
     assert.equal(network.healthy(), true);
   } finally { response?.destroy();network.close(); }
+});
+
+test("aborting during stalled HTTP CONNECT and tunneled TLS rejects promptly, proves unsent, and keeps transport healthy", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  const receivedConnect = Promise.withResolvers();
+  const connectClosed = Promise.withResolvers();
+  let connections = 0;
+  const connectProxy = net.createServer(socket => {
+    connections++;
+    openSockets.add(socket);
+    socket.once("close", () => { openSockets.delete(socket); connectClosed.resolve(); });
+    socket.on("data", chunk => { if (String(chunk).startsWith("CONNECT ")) receivedConnect.resolve(); });
+  });
+  await new Promise(resolve => connectProxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of openSockets) socket.destroy();
+    return new Promise(resolve => connectProxy.close(resolve));
+  });
+
+  const target = "https://api.test/v1/messages";
+  const connectNet = await createApiNetwork({
+    targets: [target],
+    env: { HTTPS_PROXY: `http://127.0.0.1:${connectProxy.address().port}` },
+    platform: "linux",
+    connectTimeoutMs: 30_000,
+  });
+  t.after(() => connectNet.close());
+
+  // 1. Pre-aborted signal proves upstream not sent and never dials the proxy.
+  const preReason = Object.assign(new Error("pre-aborted"), { name: "AbortError", code: "ccdx_pre_abort" });
+  await assert.rejects(
+    connectNet.fetch(target, { method: "POST", body: "{}", signal: AbortSignal.abort(preReason) }),
+    error => error === preReason && upstreamProvenNotSent(error),
+  );
+  await delay(20);
+  assert.equal(connections, 0);
+  assert.equal(connectNet.healthy(), true);
+
+  // 2. Abort while HTTP CONNECT proxy never replies.
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("cancelled during CONNECT"), { name: "AbortError", code: "ccdx_connect_abort" });
+  const pending = connectNet.fetch(target, { method: "POST", body: "{}", signal: controller.signal });
+  await receivedConnect.promise;
+  const started = Date.now();
+  controller.abort(reason);
+  await assert.rejects(pending, error =>
+    error?.message === "API transport failed"
+    && error?.cause === reason
+    && upstreamProvenNotSent(error)
+    && error?.transport?.reused_socket === false);
+  assert.ok(Date.now() - started < 1000, "API network CONNECT abort must not wait for 30s timeout");
+  await Promise.race([connectClosed.promise, delay(1000).then(() => assert.fail("CONNECT proxy socket did not close promptly"))]);
+  assert.equal(openSockets.size, 0);
+  assert.equal(connectNet.healthy(), true);
+  await Promise.race([connectNet.retire(), delay(1000).then(() => assert.fail("retire hung after aborted CONNECT"))]);
+
+  // 3. Abort while tunneled TLS handshake stalls after HTTP 200 Connection Established.
+  const tlsSockets = new Set();
+  const sawClientHello = Promise.withResolvers();
+  const tlsClosed = Promise.withResolvers();
+  const tlsProxy = http.createServer();
+  tlsProxy.on("connect", (_req, socket, head) => {
+    socket.allowHalfOpen = false;
+    tlsSockets.add(socket);
+    socket.once("close", () => { tlsSockets.delete(socket); tlsClosed.resolve(); });
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) sawClientHello.resolve();
+    socket.on("data", chunk => { if (chunk.length) sawClientHello.resolve(); });
+  });
+  await new Promise(resolve => tlsProxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of tlsSockets) socket.destroy();
+    return new Promise(resolve => tlsProxy.close(resolve));
+  });
+
+  const tlsNet = await createApiNetwork({
+    targets: [target],
+    env: { HTTPS_PROXY: `http://127.0.0.1:${tlsProxy.address().port}` },
+    platform: "linux",
+    connectTimeoutMs: 30_000,
+  });
+  t.after(() => tlsNet.close());
+
+  const tlsController = new AbortController();
+  const tlsReason = Object.assign(new Error("cancelled during TLS"), { name: "AbortError", code: "ccdx_tls_abort" });
+  const tlsPending = tlsNet.fetch(target, { method: "POST", body: "{}", signal: tlsController.signal });
+  await sawClientHello.promise;
+  const tlsStarted = Date.now();
+  tlsController.abort(tlsReason);
+  await assert.rejects(tlsPending, error =>
+    error?.message === "API transport failed"
+    && error?.cause === tlsReason
+    && upstreamProvenNotSent(error)
+    && error?.transport?.reused_socket === false);
+  assert.ok(Date.now() - tlsStarted < 1000, "API network tunneled TLS abort must not wait for 30s timeout");
+  await Promise.race([tlsClosed.promise, delay(1000).then(() => assert.fail("tunneled TLS proxy socket did not close promptly"))]);
+  assert.equal(tlsSockets.size, 0);
+  assert.equal(tlsNet.healthy(), true);
+  await Promise.race([tlsNet.retire(), delay(1000).then(() => assert.fail("retire hung after aborted tunneled TLS"))]);
 });

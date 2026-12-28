@@ -549,3 +549,89 @@ test("doctor aligns antigravity-stale-recoveries guidance with active running ad
   assert.equal(activeWarn?.kind, "warn");
   assert.equal(activeWarn?.fix, "ccdx app antigravity recover --prune-stale");
 });
+
+test("doctor --fix surfaces continuation storage backup_failed cleanly and notes preserved backups on post-backup failure", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { accessSettingsPath } = await import("../src/access-settings.mjs");
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
+  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');");
+  db.close();
+
+  const baseRepair = {
+    home: f.home, env,
+    adapterRunning: false,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+  };
+
+  // 1. Cross-platform injected backup_failed surfaces as a clear warning without crashing.
+  const injectedChecks = await repairDoctor({
+    ...baseRepair,
+    migrateContinuationStorage: () => ({
+      status: "backup_failed",
+      changed: false,
+      file,
+      autoVacuum: 0,
+      beforeBytes: 8192,
+      afterBytes: 8192,
+      overBudget: false,
+      backupPath: null,
+    }),
+  });
+  const injectedWarn = injectedChecks.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(injectedWarn?.kind, "warn");
+  assert.equal(injectedWarn?.result, "backup_failed");
+  assert.match(injectedWarn?.message || "", /pre-migration backup could not be created/i);
+  assert.match(injectedWarn?.message || "", /no changes were written/i);
+
+  // 2. Real read-only directory on non-root POSIX triggers fail-closed backup_failed end-to-end.
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    fs.chmodSync(dir, 0o500);
+    let roChecks;
+    try {
+      roChecks = await repairDoctor(baseRepair);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    const roWarn = roChecks.find(check => check.id === "antigravity-continuation-storage");
+    assert.equal(roWarn?.kind, "warn");
+    assert.equal(roWarn?.result, "backup_failed");
+    assert.match(roWarn?.message || "", /no changes were written/i);
+    const verifyDb = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(verifyDb.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 0);
+      assert.equal(verifyDb.prepare("SELECT body FROM t WHERE id = 1").get().body, "hello");
+    } finally {
+      verifyDb.close();
+    }
+  }
+
+  // 3. Post-backup migration failure notes the preserved backup filename without leaking full path.
+  const preservedName = "antigravity-continuation.sqlite.pre-migrate-backup-12345";
+  const failedAfterBackup = await repairDoctor({
+    ...baseRepair,
+    migrateContinuationStorage: () => ({
+      status: "needs_review",
+      changed: false,
+      file,
+      autoVacuum: null,
+      beforeBytes: 8192,
+      afterBytes: 8192,
+      overBudget: false,
+      backupPath: path.join(dir, preservedName),
+    }),
+  });
+  const postWarn = failedAfterBackup.find(check => check.id === "antigravity-continuation-storage");
+  assert.equal(postWarn?.kind, "warn");
+  assert.equal(postWarn?.result, "needs_review");
+  assert.match(postWarn?.message || "", new RegExp(`pre-migration backup preserved as ${preservedName}`));
+  assert.equal(postWarn?.message.includes(f.home), false, "message should report backup basename rather than full home path");
+});

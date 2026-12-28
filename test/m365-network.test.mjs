@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import net from "node:net";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { createM365Network, requestFetch } from "../src/providers/m365-network.mjs";
 import { m365NetworkDiagnostic, m365NetworkMessage, m365ProxyFailure } from "../src/providers/m365-network-diagnostic.mjs";
 
@@ -134,4 +136,45 @@ test('M365 mid-stream abort propagates the caller abort reason without deliverin
   controller.abort(reason);
   const reader = res.body.getReader();
   await assert.rejects(reader.read(), err => err === reason);
+});
+
+test("M365 caller AbortSignal cancels a stalled proxy CONNECT handshake promptly and closes the socket", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  const receivedConnect = Promise.withResolvers();
+  const peerClosed = Promise.withResolvers();
+  let connections = 0;
+  const proxy = net.createServer(socket => {
+    connections++;
+    openSockets.add(socket);
+    socket.once("close", () => { openSockets.delete(socket); peerClosed.resolve(); });
+    socket.on("data", chunk => { if (String(chunk).startsWith("CONNECT ")) receivedConnect.resolve(); });
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of openSockets) socket.destroy();
+    return new Promise(resolve => proxy.close(resolve));
+  });
+
+  const network = await createM365Network({
+    platform: "linux",
+    env: { HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}` },
+  });
+  t.after(() => network.close());
+
+  const preReason = Object.assign(new Error("pre-aborted"), { name: "AbortError", code: "m365_pre_abort" });
+  await assert.rejects(network.fetch(target, { signal: AbortSignal.abort(preReason) }), err => err === preReason);
+  await delay(20);
+  assert.equal(connections, 0);
+
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("cancelled CONNECT"), { name: "AbortError", code: "m365_connect_abort" });
+  const pending = network.fetch(target, { signal: controller.signal });
+  await receivedConnect.promise;
+  const started = Date.now();
+  controller.abort(reason);
+  await assert.rejects(pending, err => err === reason);
+  assert.ok(Date.now() - started < 1000, "M365 proxy CONNECT abort must not wait for 30s timeout");
+  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("M365 proxy socket did not close promptly"))]);
+  assert.equal(openSockets.size, 0);
+  assert.equal(network.healthy(), true);
 });

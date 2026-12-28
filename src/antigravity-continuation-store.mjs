@@ -1192,30 +1192,106 @@ export function inspectAntigravityContinuationStorage(
   }
 }
 
-export function migrateAntigravityContinuationStorage(options = {}, { compact = false, maxBytes = MAX_BYTES } = {}) {
+function isSqliteBusyError(error) {
+  const msg = String(error?.message || "");
+  return error?.errcode === 5 || error?.errcode === 6 || /database is locked|database is busy/i.test(msg);
+}
+
+function removeSqliteBackupFiles(backupPath) {
+  if (!backupPath) return;
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    try { fs.rmSync(backupPath + suffix, { force: true }); } catch {}
+  }
+}
+
+function createPreMigrateBackup(handle, file, customBackupPath) {
+  const backupPath = customBackupPath
+    ? path.resolve(customBackupPath)
+    : `${file}.pre-migrate-backup-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  let created = false;
+  try {
+    // Atomically reserve a new non-symlink 0o600 file before VACUUM INTO writes any bytes.
+    fs.closeSync(fs.openSync(backupPath, "wx", 0o600));
+    created = true;
+    if (process.platform !== "win32") {
+      fs.chmodSync(backupPath, 0o600);
+    }
+    handle.prepare("VACUUM INTO ?").run(backupPath);
+    if (process.platform !== "win32") {
+      fs.chmodSync(backupPath, 0o600);
+    }
+    const stat = fs.lstatSync(backupPath);
+    if (!stat.isFile() || stat.size <= 0) {
+      throw new Error("Pre-migration backup file is empty or invalid");
+    }
+    return { ok: true, backupPath };
+  } catch (error) {
+    if (created) removeSqliteBackupFiles(backupPath);
+    if (isSqliteBusyError(error)) throw error;
+    return { ok: false, error };
+  }
+}
+
+export function migrateAntigravityContinuationStorage(
+  options = {},
+  { compact = false, maxBytes = MAX_BYTES, backupPath: customBackupPath = null, beforeMutate = null } = {},
+) {
   const file = continuationStorageFile(options);
   if (!fs.existsSync(file)) {
-    return { status: "not_applicable", changed: false, file, autoVacuum: null, beforeBytes: 0, afterBytes: 0, overBudget: false };
+    return { status: "not_applicable", changed: false, file, autoVacuum: null, beforeBytes: 0, afterBytes: 0, overBudget: false, backupPath: null };
   }
   const beforeBytes = sqliteFileBytes(file);
   let handle;
+  let preservedBackupPath = null;
   try {
     const { DatabaseSync } = require("node:sqlite");
     handle = new DatabaseSync(file);
     handle.exec("PRAGMA busy_timeout = 500;");
     const current = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+    if (current === 2 && !compact) {
+      return {
+        status: "unchanged",
+        changed: false,
+        file,
+        autoVacuum: 2,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        overBudget: beforeBytes > maxBytes,
+        backupPath: null,
+      };
+    }
+    if (current !== 0 && current !== 2) {
+      return {
+        status: "preserved",
+        changed: false,
+        file,
+        autoVacuum: current,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        overBudget: beforeBytes > maxBytes,
+        backupPath: null,
+      };
+    }
+    // Fail fast on active writer lock before allocating or writing a pre-migration backup.
+    handle.exec("BEGIN IMMEDIATE; ROLLBACK;");
+    const backup = createPreMigrateBackup(handle, file, customBackupPath);
+    if (!backup.ok) {
+      return {
+        status: "backup_failed",
+        changed: false,
+        file,
+        autoVacuum: current,
+        beforeBytes,
+        afterBytes: beforeBytes,
+        overBudget: beforeBytes > maxBytes,
+        backupPath: null,
+      };
+    }
+    preservedBackupPath = backup.backupPath;
+    if (typeof beforeMutate === "function") {
+      beforeMutate({ backupPath: preservedBackupPath, file, autoVacuum: current, compact });
+    }
     if (current === 2) {
-      if (!compact) {
-        return {
-          status: "unchanged",
-          changed: false,
-          file,
-          autoVacuum: 2,
-          beforeBytes,
-          afterBytes: beforeBytes,
-          overBudget: beforeBytes > maxBytes,
-        };
-      }
       handle.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
       if (process.platform !== "win32") {
         try { fs.chmodSync(file, 0o600); } catch {}
@@ -1223,6 +1299,10 @@ export function migrateAntigravityContinuationStorage(options = {}, { compact = 
       const verified = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
       handle.close();
       handle = undefined;
+      if (verified === 2) {
+        removeSqliteBackupFiles(preservedBackupPath);
+        preservedBackupPath = null;
+      }
       const afterBytes = sqliteFileBytes(file);
       const overBudget = afterBytes > maxBytes;
       const shrank = afterBytes < beforeBytes;
@@ -1235,17 +1315,7 @@ export function migrateAntigravityContinuationStorage(options = {}, { compact = 
         autoVacuum: verified,
         beforeBytes,
         afterBytes,
-      };
-    }
-    if (current !== 0) {
-      return {
-        status: "preserved",
-        changed: false,
-        file,
-        autoVacuum: current,
-        beforeBytes,
-        afterBytes: beforeBytes,
-        overBudget: beforeBytes > maxBytes,
+        backupPath: preservedBackupPath,
       };
     }
     handle.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1255,6 +1325,10 @@ export function migrateAntigravityContinuationStorage(options = {}, { compact = 
     const verified = Number(handle.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
     handle.close();
     handle = undefined;
+    if (verified === 2) {
+      removeSqliteBackupFiles(preservedBackupPath);
+      preservedBackupPath = null;
+    }
     const afterBytes = sqliteFileBytes(file);
     return {
       status: verified === 2 ? "fixed_verified" : "needs_review",
@@ -1264,10 +1338,14 @@ export function migrateAntigravityContinuationStorage(options = {}, { compact = 
       autoVacuum: verified,
       beforeBytes,
       afterBytes,
+      backupPath: preservedBackupPath,
     };
   } catch (error) {
-    const msg = String(error?.message || "");
-    const busy = error?.errcode === 5 || error?.errcode === 6 || /database is locked|database is busy/i.test(msg);
+    const busy = isSqliteBusyError(error);
+    if (busy && preservedBackupPath) {
+      removeSqliteBackupFiles(preservedBackupPath);
+      preservedBackupPath = null;
+    }
     const afterBytes = sqliteFileBytes(file);
     return {
       status: busy ? "busy" : "needs_review",
@@ -1277,6 +1355,7 @@ export function migrateAntigravityContinuationStorage(options = {}, { compact = 
       autoVacuum: null,
       beforeBytes,
       afterBytes,
+      backupPath: preservedBackupPath,
     };
   } finally {
     try { handle?.close(); } catch {}

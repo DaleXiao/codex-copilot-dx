@@ -679,3 +679,332 @@ test("recognized secret context preserves short labelled PINs/passcodes and exte
     session.release();
   }
 });
+
+function wrapDeepMixed(leaf, depth) {
+  let cur = leaf;
+  for (let i = 0; i < depth; i++) cur = i % 2 === 0 ? { next: cur } : [cur];
+  return cur;
+}
+
+function unwrapDeepMixed(root, depth) {
+  let cur = root;
+  for (let i = depth - 1; i >= 0; i--) cur = i % 2 === 0 ? cur.next : cur[0];
+  return cur;
+}
+
+test("deeply nested 6000-level JSON walks iteratively across tool_use.input, tools descriptions, function_call.arguments, Gemini args, document blocks, and restoreValue", async () => {
+  const depth = 6000;
+  const secretLeaf = `token ${key}`;
+  const siblingKeep = { unchanged: [1, 2, 3] };
+
+  // 1. Messages tool_use.input (leaves + cowSetPath + restoreValue / restoreToolValue)
+  const deepToolInput = { keep: siblingKeep, deep: wrapDeepMixed({ cmd: secretLeaf }, depth) };
+  const msgInput = {
+    model: "claude-opus-5.5",
+    tools: [{
+      name: "deep_schema",
+      input_schema: wrapDeepMixed({ type: "string", description: `desc ${key}` }, depth),
+    }],
+    messages: [{
+      role: "assistant",
+      content: [{ type: "tool_use", id: "tu_deep", name: "deep_schema", input: deepToolInput }],
+    }],
+  };
+  const msgSession = await maskPrivacyRequest(msgInput, { ...options, protocol: "messages" });
+  assert.equal(msgSession.count, 2);
+  const maskedToolInput = msgSession.body.messages[0].content[0].input;
+  const maskedToolLeaf = unwrapDeepMixed(maskedToolInput.deep, depth);
+  assert.doesNotMatch(maskedToolLeaf.cmd, /ghp_/);
+  assert.equal(maskedToolInput.keep, siblingKeep, "unchanged sibling reference preserved via COW");
+  assert.equal(unwrapDeepMixed(deepToolInput.deep, depth).cmd, secretLeaf, "original tool_use.input is not mutated");
+
+  // Tools description at depth 6,000 was masked without mutating the source schema
+  const maskedSchemaLeaf = unwrapDeepMixed(msgSession.body.tools[0].input_schema, depth);
+  assert.doesNotMatch(maskedSchemaLeaf.description, /ghp_/);
+  assert.equal(unwrapDeepMixed(msgInput.tools[0].input_schema, depth).description, `desc ${key}`);
+
+  // restoreValue & restoreToolValue at depth 6,000: changed restores accurately; unchanged preserves referential identity
+  const restoredMsg = msgSession.restoreValue(msgSession.body);
+  assert.notEqual(restoredMsg, msgSession.body);
+  assert.equal(unwrapDeepMixed(restoredMsg.messages[0].content[0].input.deep, depth).cmd, secretLeaf);
+  assert.equal(restoredMsg.messages[0].content[0].input.keep, siblingKeep);
+  assert.equal(unwrapDeepMixed(restoredMsg.tools[0].input_schema, depth).description, `desc ${key}`);
+
+  const restoredTool = msgSession.restoreToolValue(maskedToolInput);
+  assert.notEqual(restoredTool, maskedToolInput);
+  assert.equal(restoredTool.keep, siblingKeep);
+  assert.equal(unwrapDeepMixed(restoredTool.deep, depth).cmd, secretLeaf);
+
+  const untouchedDeep = wrapDeepMixed({ text: "plain value without placeholder" }, depth);
+  assert.equal(msgSession.restoreValue(untouchedDeep), untouchedDeep, "unchanged 6000-deep restoreValue keeps exact reference");
+  assert.equal(msgSession.restoreToolValue(untouchedDeep), untouchedDeep, "unchanged 6000-deep restoreToolValue keeps exact reference");
+  msgSession.release();
+
+  // 2. Responses stringified function_call.arguments at depth 6,000 (no arguments_invalid / RangeError)
+  const deepArgJson = "[".repeat(depth) + `{"cmd":${JSON.stringify(secretLeaf)}}` + "]".repeat(depth);
+  const respInput = {
+    model: "gpt-5",
+    input: [{ type: "function_call", id: "fc_deep", call_id: "call_deep", name: "run", arguments: deepArgJson }],
+  };
+  const respSession = await maskPrivacyRequest(respInput, { ...options, protocol: "responses" });
+  assert.equal(respSession.count, 1);
+  const maskedArgJson = respSession.body.input[0].arguments;
+  assert.doesNotMatch(maskedArgJson, /ghp_/);
+  assert.equal(respInput.input[0].arguments, deepArgJson);
+  const restoredRespArg = respSession.restoreValue({ arguments: maskedArgJson });
+  assert.equal(restoredRespArg.arguments, deepArgJson);
+  const untouchedRespArg = { arguments: "[".repeat(depth) + '{"cmd":"{{CCDX_000000000000000000000000}}"}' + "]".repeat(depth) };
+  assert.equal(respSession.restoreValue(untouchedRespArg), untouchedRespArg, "unchanged deep arguments keeps exact reference");
+  // Malformed deep JSON still fails closed with arguments_invalid
+  await assert.rejects(
+    maskPrivacyRequest({ input: [{ type: "function_call", arguments: "[".repeat(depth) + '{"broken":' }] }, { ...options, protocol: "responses" }),
+    { code: "ccdx_privacy_arguments_invalid" },
+  );
+  respSession.release();
+
+  // 3. Gemini functionCall.args at depth 6,000
+  const geminiArgs = wrapDeepMixed({ query: secretLeaf }, depth);
+  const geminiInput = {
+    request: {
+      contents: [{ role: "model", parts: [{ functionCall: { name: "run", args: geminiArgs } }] }],
+    },
+  };
+  const gemSession = await maskPrivacyRequest(geminiInput, { ...options, protocol: "gemini" });
+  assert.equal(gemSession.count, 1);
+  const maskedGemArgs = gemSession.body.request.contents[0].parts[0].functionCall.args;
+  assert.doesNotMatch(unwrapDeepMixed(maskedGemArgs, depth).query, /ghp_/);
+  assert.equal(unwrapDeepMixed(geminiArgs, depth).query, secretLeaf);
+  const restoredGem = gemSession.restoreValue(gemSession.body);
+  assert.equal(unwrapDeepMixed(restoredGem.request.contents[0].parts[0].functionCall.args, depth).query, secretLeaf);
+  assert.equal(gemSession.restoreValue(geminiInput), geminiInput, "unchanged 6000-deep Gemini input keeps exact reference");
+  gemSession.release();
+
+  // 4. Deeply nested document content blocks (iterative text()) & multi-secret spine (linear cowSetPath)
+  let deepDoc = { type: "text", text: secretLeaf };
+  for (let i = 0; i < 3000; i++) {
+    deepDoc = { type: "document", source: { type: "content", content: [deepDoc] } };
+  }
+  const docSession = await maskPrivacyRequest(
+    { model: "claude-opus-5.5", messages: [{ role: "user", content: [deepDoc] }] },
+    { ...options, protocol: "messages" },
+  );
+  assert.equal(docSession.count, 1);
+  let curDoc = docSession.body.messages[0].content[0];
+  for (let i = 0; i < 3000; i++) curDoc = curDoc.source.content[0];
+  assert.doesNotMatch(curDoc.text, /ghp_/);
+  assert.equal(docSession.restoreText(curDoc.text), secretLeaf);
+  docSession.release();
+
+  let multiSecretSpine = { leaf: key };
+  for (let i = 0; i < 3000; i++) {
+    multiSecretSpine = i % 3 === 0 ? { token: key, next: multiSecretSpine } : { next: multiSecretSpine };
+  }
+  const spineInput = { model: "claude-opus-5.5", messages: [{ role: "assistant", content: [{ type: "tool_use", id: "tu_spine", name: "walk", input: multiSecretSpine }] }] };
+  const spineSession = await maskPrivacyRequest(spineInput, { ...options, protocol: "messages" });
+  assert.equal(spineSession.count, 1001);
+  let origCur = multiSecretSpine, maskedCur = spineSession.body.messages[0].content[0].input;
+  const restoredSpine = spineSession.restoreToolValue(maskedCur);
+  let restCur = restoredSpine;
+  for (let i = 2999; i >= 0; i--) {
+    if (i % 3 === 0) {
+      assert.equal(origCur.token, key);
+      assert.doesNotMatch(maskedCur.token, /ghp_/);
+      assert.equal(restCur.token, key);
+    }
+    origCur = origCur.next; maskedCur = maskedCur.next; restCur = restCur.next;
+  }
+  assert.equal(origCur.leaf, key);
+  assert.doesNotMatch(maskedCur.leaf, /ghp_/);
+  assert.equal(restCur.leaf, key);
+  spineSession.release();
+});
+
+test("deeply nested 6000-level overlayToolStrings and restoreArguments preserve exact JSON.rawJSON numbers and unicode-escaped placeholders", async () => {
+  const depth = 6000;
+  const credential = 'a"b\\c\n中文 ' + key;
+  const numbers = '"id":9007199254740993,"negative":-9007199254740993,"decimal":0.123456789012345678901,"large":1e400,"small":1e-400,"zero":-0,"trailing":1.2300';
+  const open = '{"a":'.repeat(depth / 2) + '['.repeat(depth / 2);
+  const close = ']'.repeat(depth / 2) + '}'.repeat(depth / 2);
+  const deepArgs = `${open}{${numbers},"credential":${JSON.stringify(credential)}}${close}`;
+
+  const input = {
+    model: "gpt-5",
+    input: [{ type: "function_call", id: "fc_num", call_id: "call_num", name: "tool", arguments: deepArgs }],
+  };
+  const session = await maskPrivacyRequest(input, { ...options, protocol: "responses" });
+  assert.equal(session.count, 1);
+  const masked = session.body.input[0].arguments;
+  assert.ok(masked.includes(numbers), "exact lossy numeric literals survive 6000-deep overlayToolStrings");
+  assert.ok(!masked.includes("ghp_"), "deep credential is masked");
+
+  // Exact restoration at depth 6,000 preserving big numbers and special characters
+  assert.equal(session.restoreValue({ arguments: masked }).arguments, deepArgs);
+
+  // Unicode-escaped placeholder at depth 6,000 still decodes and restores with exact big numbers
+  const placeholder = masked.match(/\{\{CCDX_[a-f0-9]{24}\}\}/)[0];
+  const escaped = masked.replace(placeholder, "\\u007b" + placeholder.slice(1));
+  assert.equal(session.restoreValue({ arguments: escaped }).arguments, deepArgs);
+
+  // protectPrivacyResponse JSON buffering also handles 6,000-deep lossy JSON responses
+  const written = [];
+  const res = {
+    write: value => { written.push(String(value)); return true; },
+    end: value => { if (value) written.push(String(value)); },
+    writeHead() {}, removeHeader() {}, getHeader() {}, once() {},
+  };
+  protectPrivacyResponse(res, session);
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(masked);
+  assert.equal(written.join(""), deepArgs);
+
+  // Depth 8,000 exceeds V8's native JSON.stringify stack limit too, exercising the iterative stringify fallback
+  const ultraDepth = 8000;
+  const ultraOpen = '{"a":'.repeat(ultraDepth / 2) + '['.repeat(ultraDepth / 2);
+  const ultraClose = ']'.repeat(ultraDepth / 2) + '}'.repeat(ultraDepth / 2);
+  const ultraArgs = `${ultraOpen}{${numbers},"flag":true,"off":false,"nil":null,"arr":[1,"ok",null],"credential":${JSON.stringify(credential)}}${ultraClose}`;
+  const ultraSession = await maskPrivacyRequest(
+    { model: "gpt-5", input: [{ type: "function_call", id: "fc_ultra", call_id: "call_ultra", name: "tool", arguments: ultraArgs }] },
+    { ...options, protocol: "responses" },
+  );
+  assert.equal(ultraSession.count, 1);
+  const ultraMasked = ultraSession.body.input[0].arguments;
+  assert.ok(ultraMasked.includes(numbers));
+  assert.ok(!ultraMasked.includes("ghp_"));
+  assert.equal(ultraSession.restoreValue({ arguments: ultraMasked }).arguments, ultraArgs);
+  ultraSession.release();
+  session.release();
+});
+
+test("iterative restoreValue and restoreToolValue preserve __proto__ as own data properties across shallow and 6000-deep objects", async () => {
+  const session = await maskPrivacyRequest(body(key), options);
+  const token = session.body.messages[0].content;
+
+  // 1. __proto__ before a changed sibling key
+  const protoBefore = JSON.parse(`{"__proto__":{"fixture":true},"value":${JSON.stringify(token)}}`);
+  const restoredBefore = session.restoreValue(protoBefore);
+  assert.equal(Object.getPrototypeOf(restoredBefore), Object.prototype);
+  assert.equal(Object.hasOwn(restoredBefore, "__proto__"), true);
+  assert.equal(restoredBefore["__proto__"], protoBefore["__proto__"]);
+  assert.equal(restoredBefore.value, key);
+
+  // 2. __proto__ after a changed sibling key
+  const protoAfter = JSON.parse(`{"value":${JSON.stringify(token)},"__proto__":{"fixture":true}}`);
+  const restoredAfter = session.restoreValue(protoAfter);
+  assert.equal(Object.getPrototypeOf(restoredAfter), Object.prototype);
+  assert.equal(Object.hasOwn(restoredAfter, "__proto__"), true);
+  assert.equal(restoredAfter["__proto__"], protoAfter["__proto__"]);
+  assert.equal(restoredAfter.value, key);
+
+  // 3. __proto__ itself holds the restored value (object and string leaf)
+  const protoChangedObj = JSON.parse(`{"__proto__":{"nested":${JSON.stringify(token)}},"keep":{"ok":1}}`);
+  const restoredObj = session.restoreValue(protoChangedObj);
+  assert.equal(Object.getPrototypeOf(restoredObj), Object.prototype);
+  assert.equal(Object.hasOwn(restoredObj, "__proto__"), true);
+  assert.equal(restoredObj["__proto__"].nested, key);
+  assert.equal(restoredObj.keep, protoChangedObj.keep);
+
+  const protoChangedStr = JSON.parse(`{"__proto__":${JSON.stringify(token)}}`);
+  const restoredStr = session.restoreToolValue(protoChangedStr);
+  assert.equal(Object.getPrototypeOf(restoredStr), Object.prototype);
+  assert.equal(Object.hasOwn(restoredStr, "__proto__"), true);
+  assert.equal(restoredStr["__proto__"], key);
+
+  // 4. __proto__ at depth 6,000 inside restoreValue & stringified arguments with lossy number
+  const depth = 6000;
+  const deepProtoLeaf = JSON.parse(`{"__proto__":{"n":9007199254740993,"secret":${JSON.stringify(token)}}}`);
+  const deepProtoObj = wrapDeepMixed(deepProtoLeaf, depth);
+  const restoredDeepProto = session.restoreValue(deepProtoObj);
+  const restoredLeaf = unwrapDeepMixed(restoredDeepProto, depth);
+  assert.equal(Object.getPrototypeOf(restoredLeaf), Object.prototype);
+  assert.equal(Object.hasOwn(restoredLeaf, "__proto__"), true);
+  assert.equal(restoredLeaf["__proto__"].secret, key);
+
+  const deepProtoArg = '{"a":'.repeat(depth) + `{"__proto__":{"n":9007199254740993,"secret":${JSON.stringify(token)}}}` + '}'.repeat(depth);
+  const restoredDeepProtoArg = session.restoreValue({ arguments: deepProtoArg }).arguments;
+  assert.ok(restoredDeepProtoArg.includes('"__proto__":{"n":9007199254740993,"secret":' + JSON.stringify(key) + '}'));
+  session.release();
+});
+
+test("iterative leaves, descriptions, and restoreValue preserve DFS order and skipped-block / kept / thought rules", async () => {
+  const visited = [];
+  const input = {
+    model: "claude-opus-5.5",
+    tools: [{
+      name: "t",
+      description: "d1",
+      properties: {
+        description: { type: "string", description: "d2" },
+        items: [{ description: "d3" }],
+      },
+    }],
+    messages: [{
+      role: "assistant",
+      content: [{
+        type: "tool_use",
+        id: "tu_1",
+        name: "t",
+        input: { a: "v1", b: ["v2", { c: "v3" }, "v4"], d: "v5" },
+      }],
+    }],
+  };
+  const session = await maskPrivacyRequest(input, {
+    ...options,
+    protocol: "messages",
+    find: async texts => { visited.push(...texts); return texts.map(() => []); },
+  });
+  assert.deepEqual(visited, ["d1", "d2", "d3", "v1", "v2", "v3", "v4", "v5"]);
+  session.release();
+
+  // Skipped blocks at depth stay skipped when !inToolData, and restore when inToolData
+  const gemSec = await maskPrivacyRequest(
+    { request: { contents: [{ role: "user", parts: [{ text: key }] }] } },
+    { ...options, protocol: "gemini" },
+  );
+  const gemTok = gemSec.body.request.contents[0].parts[0].text;
+  const rawBig = JSON.rawJSON("9007199254740993");
+  const skippedTree = wrapDeepMixed({
+    thoughtBlock: { thought: true, text: gemTok },
+    thinkingBlock: { type: "thinking", text: gemTok },
+    encryptedBlock: { encrypted_content: "opaque", text: gemTok },
+    keptField: { signature: gemTok, id: gemTok },
+    rawField: rawBig,
+  }, 100);
+  assert.equal(gemSec.restoreValue(skippedTree), skippedTree, "skipped blocks and kept fields are untouched when !inToolData");
+  const restoredAsTool = gemSec.restoreToolValue(skippedTree);
+  const toolLeaf = unwrapDeepMixed(restoredAsTool, 100);
+  assert.equal(toolLeaf.thoughtBlock.text, key);
+  assert.equal(toolLeaf.thinkingBlock.text, key);
+  assert.equal(toolLeaf.encryptedBlock.text, key);
+  assert.equal(toolLeaf.keptField.signature, key);
+  assert.equal(toolLeaf.keptField.id, key);
+  assert.equal(toolLeaf.rawField, rawBig);
+  gemSec.release();
+
+  // Mixed Messages content array with text + tool_use + tool_result shares contentPath cleanly via cowSetPath
+  const sec1 = "ghp_" + "1".repeat(36), sec2 = "ghp_" + "2".repeat(36), sec3 = "ghp_" + "3".repeat(36);
+  const mixedTurn = {
+    model: "claude-opus-5.5",
+    messages: [{
+      role: "assistant",
+      content: [
+        { type: "text", text: `first ${sec1}` },
+        { type: "tool_use", id: "tu_mix", name: "run", input: wrapDeepMixed({ v: sec2 }, 100) },
+        { type: "tool_result", tool_use_id: "tu_mix", content: [{ type: "text", text: `third ${sec3}` }] },
+      ],
+    }],
+  };
+  const mixedSession = await maskPrivacyRequest(mixedTurn, { ...options, protocol: "messages" });
+  assert.equal(mixedSession.count, 3);
+  const mixedBlocks = mixedSession.body.messages[0].content;
+  assert.doesNotMatch(mixedBlocks[0].text, /ghp_/);
+  assert.doesNotMatch(unwrapDeepMixed(mixedBlocks[1].input, 100).v, /ghp_/);
+  assert.doesNotMatch(mixedBlocks[2].content[0].text, /ghp_/);
+  assert.equal(mixedTurn.messages[0].content[0].text, `first ${sec1}`);
+  assert.equal(unwrapDeepMixed(mixedTurn.messages[0].content[1].input, 100).v, sec2);
+  assert.equal(mixedTurn.messages[0].content[2].content[0].text, `third ${sec3}`);
+  const restoredTurn = mixedSession.restoreValue(mixedSession.body);
+  assert.equal(restoredTurn.messages[0].content[0].text, `first ${sec1}`);
+  assert.equal(unwrapDeepMixed(restoredTurn.messages[0].content[1].input, 100).v, sec2);
+  assert.equal(restoredTurn.messages[0].content[2].content[0].text, `third ${sec3}`);
+  mixedSession.release();
+});

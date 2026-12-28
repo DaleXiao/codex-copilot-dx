@@ -937,3 +937,17 @@ test("post-commit SQLite lock during prior trust cleanup stays retryable via set
   assert.deepEqual(db.prepare("SELECT sha256hash_hex FROM certificates").all().map(r => r.sha256hash_hex), ["UNRELATED"]);
   db.close();
 });
+
+test("prediction settings parse UTF-8 BOM-prefixed JSON cleanly and reject malformed BOM files", (t) => {
+  const opts = fixture(t);
+  const { settings } = predictionPaths(opts);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  fs.writeFileSync(settings, Buffer.concat([bom, Buffer.from(JSON.stringify({ version: 1, enabled: true }), "utf8")]));
+  assert.deepEqual(readPredictionSettings(opts), { version: 1, enabled: true });
+
+  const broken = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(settings, broken);
+  assert.throws(() => readPredictionSettings(opts), /Native prediction settings are invalid/);
+  assert.deepEqual(fs.readFileSync(settings), broken);
+});

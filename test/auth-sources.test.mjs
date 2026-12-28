@@ -74,3 +74,16 @@ test("discovery total deadline, candidate budget and cancelled fetches cannot si
   assert.equal(limited.incomplete, true);assert.equal(calls, 2);
   assert.equal((await validateGithubToken("fixture", { timeoutMs: 20, fetchImpl: () => new Promise(() => {}) })).transient, true);
 });
+
+test("local auth JSON sources parse UTF-8 BOM-prefixed files cleanly", t => {
+  const directory = home(t), env = { XDG_DATA_HOME: path.join(directory, "data") };
+  const file = path.join(env.XDG_DATA_HOME, "opencode", "auth.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.writeFileSync(file, Buffer.concat([bom, Buffer.from(JSON.stringify({
+    "github-copilot": { type: "oauth", refresh: "ghu_bom_fixture", access: "service-token" },
+  }), "utf8")]));
+  const sources = githubTokenSources({ home: directory, env });
+  assert.equal(sources.length, 1);
+  assert.equal(readGithubTokenSource(sources[0]), "ghu_bom_fixture");
+});

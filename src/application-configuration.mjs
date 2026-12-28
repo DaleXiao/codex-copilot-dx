@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { claudeClientPaths, M365_CLAUDE_PROFILE_ID } from "./claude-client-config.mjs";
 import { codexPaths } from "./codex-paths.mjs";
 import { parseCodexToml } from "./config-toml.mjs";
-import { readBoundedFile } from "./bounded-file.mjs";
+import { readBoundedFile, parseUtf8Json } from "./bounded-file.mjs";
 import { userSettingsPath } from "./user-settings.mjs";
 
-const read = async file => JSON.parse(await readBoundedFile(file, { maxBytes: 1024 * 1024, encoding: "utf8" }));
+const read = async file => parseUtf8Json(await readBoundedFile(file, { maxBytes: 1024 * 1024, encoding: "utf8" }));
 const sameUrl = (actual, expected) => { try { return new URL(actual).href.replace(/\/$/, "") === new URL(expected).href.replace(/\/$/, ""); } catch { return false; } };
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;

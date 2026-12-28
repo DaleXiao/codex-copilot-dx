@@ -805,3 +805,29 @@ test("Bark evicts expired retry tracking entries for vanished events so later fa
   await delay(120);
   assert.equal(afterTtlPosts, 3, "new failing event after TTL eviction must receive full 3 retry attempts instead of immediate exhaustion");
 });
+
+test("Bark reads UTF-8 BOM-prefixed bark.json settings cleanly", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-bom-"));
+  const env = { XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(folder, { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  await fs.writeFile(
+    path.join(folder, "bark.json"),
+    Buffer.concat([bom, Buffer.from(JSON.stringify({
+      enabled: true,
+      minutes: 12,
+      minimum_minutes: 12,
+      title: "BOM Title",
+      body: "BOM Body",
+      language: "en",
+      ref: "b".repeat(32),
+      transport: "https",
+    }), "utf8")]),
+  );
+  const bark = createBarkNotifications({ env, home, secretStore: { async get() { return url; } } });
+  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  assert.equal(bark.snapshot().enabled, true);
+  assert.equal(bark.snapshot().minutes, 12);
+  assert.equal(bark.snapshot().title, "BOM Title");
+});

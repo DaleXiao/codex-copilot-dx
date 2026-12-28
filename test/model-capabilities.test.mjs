@@ -15,7 +15,7 @@ test("parameter lists and tool limits use explicit deployment evidence; unknown 
   for (const max_tokens of [-1, 0, 1.5, "128000"]) assert.throws(() => constrainModelRequest({ max_tokens }, {}, "messages"), error => error.code === "ccdx_api_output_limit_invalid");
 });
 import { compileClientModels, sourceModels } from "../src/client-model-plan.mjs";
-import { claudeSharedCapabilityPlan, claudeSupportForSync, syncClaudeCapabilities, inspectClaudeCapabilitySupport } from "../src/claude-capability-config.mjs";
+import { claudeSharedCapabilityPlan, claudeSupportForSync, syncClaudeCapabilities, inspectClaudeCapabilitySupport, inspectClaudeCapabilityConfiguration } from "../src/claude-capability-config.mjs";
 import { claudeClientPaths, restoreClaudeClients, configureClaudeClients } from "../src/claude-client-config.mjs";
 import { defaultAccessSettings, accessSettingsPath, readAccessSettings, updateAccessSettings } from "../src/access-settings.mjs";
 import { m365Paths } from "../src/m365-settings.mjs";
@@ -251,4 +251,20 @@ test("claudeSharedCapabilityPlan and syncClaudeCapabilities deduplicate capabili
   const saved = JSON.parse(fs.readFileSync(file)).env.CLAUDE_CODE_MODEL_CAPABILITIES.split(";").filter(Boolean);
   assert.equal(saved.filter(item => item.toLowerCase().startsWith("shared-model=")).length, 1);
   assert.equal(saved.filter(item => item.toLowerCase().startsWith("keep-me=")).length, 1);
+});
+
+test("Claude capability inspection reads UTF-8 BOM-prefixed settings.json cleanly", t => {
+  const options = temporary(t), file = claudeClientPaths(options).code;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.writeFileSync(file, Buffer.concat([bom, Buffer.from(JSON.stringify({
+    env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "16000" },
+    modelSettings: { "ccdx/model-1": { autoCompactWindow: 180000 } },
+  }), "utf8")]));
+  assert.deepEqual(inspectClaudeCapabilityConfiguration([{ public_id: "ccdx/model-1" }], options), {
+    state: "read",
+    context_tokens: 200000,
+    output_tokens: 16000,
+    budgets: { "ccdx/model-1": 180000 },
+  });
 });

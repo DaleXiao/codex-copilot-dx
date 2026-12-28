@@ -1,6 +1,6 @@
 // Explicit local import only. Read and parse outside the inference event loop.
 import fs from "node:fs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { previewDiscoveredProviders } from "./source-discovery.mjs";
 
 const [tool, file] = process.argv.slice(2);
@@ -9,7 +9,7 @@ let db, value;
 try {
   if (!["cc-switch", "magpie"].includes(tool) || !fs.statSync(file).isFile()) throw Error("unsupported");
   if (tool === "magpie") {
-    const input = JSON.parse(readBoundedFileSync(file, { maxBytes: 2 * 1024 * 1024, encoding: "utf8" }));
+    const input = parseUtf8Json(readBoundedFileSync(file, { maxBytes: 2 * 1024 * 1024, encoding: "utf8" }));
     if (!Array.isArray(input.providers)) throw Error("unsupported");
     value = previewDiscoveredProviders(tool, input.providers.slice(0, 64), { truncated: input.providers.length > 64 });
   } else {

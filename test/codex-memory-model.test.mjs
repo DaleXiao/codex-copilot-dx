@@ -62,3 +62,21 @@ test('discovers logs_2.sqlite under <CODEX_HOME>/sqlite and prefers the newer co
   assert.equal(seen.at(-1), customDir);
   await reader.close();
 });
+
+test('loads UTF-8 BOM-prefixed observed memory model cache cleanly', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.config, '[features]\nmemories=true\n');
+  const { createHash } = await import('node:crypto');
+  const { accessSettingsPath } = await import('../src/access-settings.mjs');
+  const { codexPaths } = await import('../src/codex-paths.mjs');
+  const cacheFile = path.join(path.dirname(accessSettingsPath(f)), 'codex-memory-observed.json');
+  const profile = createHash('sha256').update(codexPaths(f).directory).digest('hex');
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.writeFileSync(cacheFile, Buffer.concat([bom, Buffer.from(JSON.stringify({ version: 1, profile, model: 'bom-observed-model', at: 100000 }), 'utf8')]));
+  const reader = createCodexMemoryModel({ ...f, now: () => 100500, probe: async () => null });
+  await reader.refresh();
+  assert.equal(reader.snapshot().basis, 'observed');
+  assert.equal(reader.snapshot().model, 'bom-observed-model');
+  await reader.close();
+});

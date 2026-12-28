@@ -1325,3 +1325,45 @@ test("unchanged Claude App contract refresh preserves cached gateway handler and
   assert.equal(third.status, 404);
   assert.equal(countUpstreamCalls, 2);
 });
+
+test("access settings and gateway keys accept leading UTF-8 BOM and preserve v1 backup bytes verbatim", t => {
+  const home = localHome(t), options = { home, env: {} }, file = accessSettingsPath(options);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const v1 = defaultAccessSettings();
+  v1.version = 1;
+  v1.clients.codex.source = "github";
+  v1.clients.codex.model = "kept-bom-model";
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const rawV1 = Buffer.concat([bom, Buffer.from(JSON.stringify(v1, null, 2).replaceAll("\n", "\r\n") + "\r\n", "utf8")]);
+  fs.writeFileSync(file, rawV1);
+
+  const read = createAccessSettingsReader(options);
+  const migrated = read();
+  assert.equal(migrated.version, 2);
+  assert.equal(migrated.clients.codex.model, "kept-bom-model");
+  assert.deepEqual(fs.readFileSync(file), rawV1);
+
+  updateAccessSettings(value => value, options);
+  const backup = fs.readFileSync(file + ".v1-backup");
+  assert.deepEqual(backup, rawV1);
+  assert.deepEqual([...backup.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+  assert.equal(readAccessSettings(options).clients.codex.model, "kept-bom-model");
+
+  updateAccessSettings(value => ({ ...value, claude_private_keys: true }), options);
+  assert.deepEqual(fs.readFileSync(file + ".v1-backup"), rawV1);
+
+  const malformed = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(file, malformed);
+  assert.throws(() => readAccessSettings(options), { code: "ccdx_connections_invalid" });
+  assert.deepEqual(fs.readFileSync(file), malformed);
+
+  const keysFile = path.join(path.dirname(file), "client-gateway-keys.json");
+  const expectedKeys = { codex: "1".repeat(64), claude_app: "2".repeat(64), claude_code: "3".repeat(64) };
+  fs.writeFileSync(keysFile, Buffer.concat([bom, Buffer.from(JSON.stringify(expectedKeys), "utf8")]));
+  assert.deepEqual(readClientGatewayKeys({ ...options, create: false }), expectedKeys);
+  assert.deepEqual(readClientGatewayKeys(options), expectedKeys);
+  fs.writeFileSync(keysFile, malformed);
+  assert.throws(() => readClientGatewayKeys({ ...options, create: false }), SyntaxError);
+  assert.throws(() => readClientGatewayKeys(options), { code: "ccdx_client_keys_invalid" });
+  assert.deepEqual(fs.readFileSync(keysFile), malformed);
+});

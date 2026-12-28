@@ -109,3 +109,23 @@ test("old and newly written caches normalize duplicates inside the bound account
   assert.equal(saveModelCache(models, { home, credentialFingerprint: "account-one" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file)).models.data.length, 1);assert.equal(models.data.length, 2);
 });
+
+test("model cache reads UTF-8 BOM-prefixed cache files and rejects BOM-prefixed malformed JSON", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-model-cache-bom-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = modelCachePath(home);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const savedAtMs = Date.parse("2026-08-25T00:00:00.000Z");
+  const models = { data: [{ id: "gpt-bom", supported_endpoints: ["/responses"] }] };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, Buffer.concat([bom, Buffer.from(JSON.stringify({
+    saved_at: new Date(savedAtMs).toISOString(),
+    models,
+  }), "utf8")]));
+
+  assert.deepEqual(loadModelCache({ home, now: () => savedAtMs + 1000 }), models);
+  assert.equal(loadModelCacheEntry({ home, now: () => savedAtMs + 1000 }).state, "fresh");
+
+  fs.writeFileSync(file, Buffer.concat([bom, Buffer.from("{broken", "utf8")]));
+  assert.equal(loadModelCache({ home, now: () => savedAtMs + 1000 }), null);
+});

@@ -42,3 +42,14 @@ test("changing only the Antigravity default effort invalidates the application c
   assert.notEqual(medium.revision, high.revision);assert.notEqual(medium.reloadRevision, high.reloadRevision);
   assert.equal((await write(selected[1])).revision, high.revision, "Saving the same setting does not reopen again");
 });
+
+test("application configuration inspection parses UTF-8 BOM-prefixed settings JSON cleanly", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-app-check-bom-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const options = { home, env: {} }, file = userSettingsPath(options);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  await fs.writeFile(file, Buffer.concat([bom, Buffer.from(JSON.stringify({ gemini_antigravity_enabled: true }), "utf8")]));
+  const result = await inspectApplicationConfiguration("antigravity", options);
+  assert.equal(result.state, "configured");
+});

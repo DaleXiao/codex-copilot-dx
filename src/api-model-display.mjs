@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { accessSettingsPath } from "./access-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
 
@@ -30,7 +30,7 @@ export function createApiModelDisplayStore(options = {}) {
   function read(id, revision) {
     const old = cache.get(id);if (old?.revision === revision) return old.models;
     let models = null;
-    try { models = validate(JSON.parse(readBoundedFileSync(file(id), { encoding: "utf8", maxBytes: 512 * 1024 })), revision); } catch {}
+    try { models = validate(parseUtf8Json(readBoundedFileSync(file(id), { encoding: "utf8", maxBytes: 512 * 1024 })), revision); } catch {}
     cache.set(id, { revision, models });while (cache.size > 16) cache.delete(cache.keys().next().value);
     return models;
   }

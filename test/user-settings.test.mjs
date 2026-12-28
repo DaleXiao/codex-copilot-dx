@@ -416,3 +416,44 @@ test("user settings: Codex compressed body limit validates bounds, preserves unr
   assert.throws(() => readUserSettings({ env, home, strict: true }), /codex_raw_body_limit_mib/);
   assert.throws(() => writeCodexRawBodyLimitMib(128, { env, home }), /codex_raw_body_limit_mib/);
 });
+
+test("user settings: leading UTF-8 BOM parses cleanly and BOM-prefixed malformed JSON fails safely", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-settings-bom-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { env: {}, home };
+  const filePath = userSettingsPath(options);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const valid = Buffer.concat([bom, Buffer.from(JSON.stringify({
+    auto_review_model: "gpt-5.6-sol",
+    terminal_animation: "twin",
+    untouched: "keep",
+  }), "utf8")]);
+  fs.writeFileSync(filePath, valid);
+
+  assert.deepEqual(readUserSettings(options), {
+    auto_review_model: "gpt-5.6-sol",
+    terminal_animation: "twin",
+    untouched: "keep",
+  });
+  assert.deepEqual(readUserSettings({ ...options, strict: true }), {
+    auto_review_model: "gpt-5.6-sol",
+    terminal_animation: "twin",
+    untouched: "keep",
+  });
+  assert.deepEqual(autoReviewModelPreference(options), { model: "gpt-5.6-sol", source: "settings" });
+  assert.deepEqual(terminalAnimationPreference(options), { theme: "twin", source: "settings" });
+  assert.equal(writeAutoReviewModel("gpt-5.6-luna", options).changed, true);
+  assert.deepEqual(readUserSettings(options), {
+    auto_review_model: "gpt-5.6-luna",
+    terminal_animation: "twin",
+    untouched: "keep",
+  });
+
+  const malformed = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(filePath, malformed);
+  assert.deepEqual(readUserSettings(options), {});
+  assert.throws(() => readUserSettings({ ...options, strict: true }), /Invalid ccdx settings/);
+  assert.throws(() => writeAutoReviewModel("gpt-5.6-sol", options), /Invalid ccdx settings/);
+  assert.deepEqual(fs.readFileSync(filePath), malformed);
+});

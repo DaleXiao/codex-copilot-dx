@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { userSettingsPath } from "./user-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { providerRegistry } from "./provider-registry.mjs";
@@ -20,7 +20,7 @@ function checked(value) {
   return value;
 }
 export function readProviderSettings(options = {}) {
-  try { return checked(JSON.parse(readBoundedFileSync(providerSettingsPath(options), { encoding: "utf8", maxBytes: 8192 }))); }
+  try { return checked(parseUtf8Json(readBoundedFileSync(providerSettingsPath(options), { encoding: "utf8", maxBytes: 8192 }))); }
   catch (error) { if (error.code === "ENOENT") return { version: 1, codex: "github" };throw invalid(); }
 }
 export function writeProviderSettings(provider, preference, options = {}) {

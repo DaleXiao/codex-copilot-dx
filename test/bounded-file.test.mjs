@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { readBoundedFileSync } from "../src/bounded-file.mjs";
+import { readBoundedFileSync, stripUtf8Bom, parseUtf8Json } from "../src/bounded-file.mjs";
 import { inspectCredentialPermissions } from "../src/credential-permissions.mjs";
 import { windowsPowerShellEnvironment, windowsPowerShellExecutable } from "../src/windows-command.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
@@ -66,4 +66,29 @@ test("real Windows NTFS inspection detects a broader grant without changing it",
     exec: (command, args, options) => execFileSync(command, args, { ...options, timeout: 20000 }),
   }), "review");assert.equal(acl(), before);
   assert.equal(fs.readFileSync(file, "utf8"), "synthetic secret");
+});
+
+test("stripUtf8Bom and parseUtf8Json handle leading UTF-8 BOM cleanly without masking malformed JSON", t => {
+  const { file } = fixture(t);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const payload = JSON.stringify({ ok: true, nested: { marker: "\uFEFFkept" } });
+  const raw = Buffer.concat([bom, Buffer.from(payload, "utf8")]);
+  fs.writeFileSync(file, raw);
+
+  assert.equal(stripUtf8Bom("\uFEFF{\"a\":1}"), "{\"a\":1}");
+  assert.equal(stripUtf8Bom("{\"a\":1}"), "{\"a\":1}");
+  assert.equal(stripUtf8Bom("{\"a\":\"\uFEFF\"}"), "{\"a\":\"\uFEFF\"}");
+  assert.equal(stripUtf8Bom(""), "");
+  assert.equal(stripUtf8Bom(null), null);
+  assert.equal(stripUtf8Bom(undefined), undefined);
+
+  assert.deepEqual(parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8" })), { ok: true, nested: { marker: "\uFEFFkept" } });
+  assert.deepEqual(parseUtf8Json(readBoundedFileSync(file)), { ok: true, nested: { marker: "\uFEFFkept" } });
+  assert.deepEqual(parseUtf8Json(payload), { ok: true, nested: { marker: "\uFEFFkept" } });
+  assert.deepEqual(parseUtf8Json("\uFEFF{\"count\":2}", (k, v) => (k === "count" ? v * 3 : v)), { count: 6 });
+
+  assert.throws(() => parseUtf8Json("\uFEFF\uFEFF{}"), SyntaxError);
+  assert.throws(() => parseUtf8Json("\uFEFF"), SyntaxError);
+  assert.throws(() => parseUtf8Json("\uFEFF{broken"), SyntaxError);
+  assert.throws(() => parseUtf8Json("{broken"), SyntaxError);
 });

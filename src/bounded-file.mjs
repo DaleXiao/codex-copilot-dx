@@ -4,6 +4,15 @@ const MAX_SETTINGS_FILE_BYTES = 1024 * 1024;
 export const MAX_TOKEN_FILE_BYTES = 64 * 1024;
 export const MAX_MODEL_CACHE_FILE_BYTES = 9 * 1024 * 1024;
 
+export function stripUtf8Bom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+}
+
+export function parseUtf8Json(text, reviver) {
+  const source = Buffer.isBuffer(text) ? text.toString("utf8") : text;
+  return reviver === undefined ? JSON.parse(stripUtf8Bom(source)) : JSON.parse(stripUtf8Bom(source), reviver);
+}
+
 // Read one regular-file snapshot. Symlinks retain existing configuration
 // semantics; this is a byte boundary, not an ownership or path-policy change.
 export function readBoundedFileSync(filePath, { maxBytes = MAX_SETTINGS_FILE_BYTES, encoding } = {}) {

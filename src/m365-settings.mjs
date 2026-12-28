@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 
 export function m365Paths({ home = os.homedir() } = {}) {
@@ -16,7 +16,7 @@ export function m365Paths({ home = os.homedir() } = {}) {
 export function readM365Json(file, fallback = null) {
   try {
     if (!fs.lstatSync(file).isFile()) throw Error("Expected a regular file");
-    const value = JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 4 * 1024 * 1024 }));
+    const value = parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 4 * 1024 * 1024 }));
     if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("Expected an object");
     return value;
   } catch (error) {

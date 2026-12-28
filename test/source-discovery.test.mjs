@@ -109,3 +109,29 @@ test("discovery strips accidental full endpoint suffixes from cc-switch base URL
   assert.equal(value.drafts[1].config.base_url, "https://relay.test/v1");
   assert.equal(value.drafts[1].config.endpoints.chat, "https://relay.test/v1/chat/completions");
 });
+
+test("discovery reads UTF-8 BOM-prefixed app_paths.json and Magpie providers.json cleanly", async t => {
+  const root = await home(t), bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const custom = path.join(root, "custom-bom"), appData = path.join(root, "roaming");
+  await fs.mkdir(custom);
+  await fs.mkdir(path.join(appData, "com.ccswitch.desktop"), { recursive: true });
+  await fs.writeFile(
+    path.join(appData, "com.ccswitch.desktop/app_paths.json"),
+    Buffer.concat([bom, Buffer.from(JSON.stringify({ app_config_dir_override: "~/custom-bom" }), "utf8")]),
+  );
+  assert.equal(
+    await sourceImportLocation("cc-switch", { home: root, platform: "win32", env: { APPDATA: appData } }),
+    path.join(custom, "cc-switch.db"),
+  );
+
+  const magpieFile = path.join(root, ".config/magpie/providers.json");
+  await fs.mkdir(path.dirname(magpieFile), { recursive: true });
+  await fs.writeFile(
+    magpieFile,
+    Buffer.concat([bom, Buffer.from(JSON.stringify({ providers: [{ id: "1", name: "BOM Provider", anthropic: "https://api.test", key: secret }] }), "utf8")]),
+  );
+  const discovered = await discoverSourceImport("magpie", { home: root, env: {} });
+  assert.equal(discovered.discovery.state, "ready");
+  assert.equal(discovered.drafts.length, 1);
+  assert.equal(discovered.drafts[0].config.name, "BOM Provider");
+});

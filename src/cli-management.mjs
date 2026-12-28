@@ -9,7 +9,7 @@ import { redactDiagnosticText } from "./diagnostic-text.mjs";
 import { settingsPreferencesSnapshot, writeSettingsPreferences, checkedPreferenceValues } from "./settings-preferences.mjs";
 import { checkedApi } from "./access-settings.mjs";
 import { hiddenQuestion } from "./cli-secret.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { TERMINAL_COLOR_THEMES } from "./terminal-colors.mjs";
 import { previewSourceImport } from "./source-import.mjs";
 import { readAccessSettings } from "./access-settings.mjs";
@@ -91,7 +91,7 @@ export async function runManagementCommand(command, options = {}) {
   const getSource = (graph, id) => { const source = graph.providers.find(item => item.id === id);if (!source) throw new Error("Source is not registered.");return source; };
   const clientBody = client => ({ operation: "client", id: client.id, client_revision: client.revision, enabled: client.enabled, allowed: client.allowed, source: client.source,
     ...(Array.isArray(client.deployments) ? { deployments: client.deployments, default_model: client.default_model, auto_sync: client.auto_sync, ...(client.image_model ? { image_model: client.image_model } : {}) } : {}) });
-  const readFile = () => JSON.parse(readBoundedFileSync(flags.file, { encoding: "utf8", maxBytes: 256 * 1024 }));
+  const readFile = () => parseUtf8Json(readBoundedFileSync(flags.file, { encoding: "utf8", maxBytes: 256 * 1024 }));
   if (group === "status") {
     const { data, baseUrl } = await readStatus();
     if (flags.details) {

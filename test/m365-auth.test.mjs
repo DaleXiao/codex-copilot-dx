@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { acquireSilentM365Token, brokerFailure, M365_RESOURCE } from "../src/providers/m365-auth-helper.mjs";
 import { createM365Auth, m365HelperEnvironment, requestM365Token } from "../src/providers/m365-auth.mjs";
-import { readM365Settings, updateM365Settings, m365Paths } from "../src/m365-settings.mjs";
+import { readM365Settings, updateM365Settings, readM365Json, m365Paths } from "../src/m365-settings.mjs";
 import { readProviderSettings, writeProviderSettings, providerSettingsPath } from "../src/provider-settings.mjs";
 
 const identity = { id: "account-a", tenant: "tenant-a", login: "person@example.test" };
@@ -119,4 +119,38 @@ test("near-expiry M365 tokens throttle proactive refreshes without blocking rene
   now += 1_500;
   lifetimeMs = 300_000;
   assert.equal((await auth.getToken()).token, "tok_3");assert.equal(calls, 3);
+});
+
+test("provider and M365 JSON settings accept leading UTF-8 BOM and preserve malformed files", t => {
+  const home = fixture(t), options = { home, env: {} };
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const providerFile = providerSettingsPath(options);
+  fs.mkdirSync(path.dirname(providerFile), { recursive: true });
+  fs.writeFileSync(providerFile, Buffer.concat([bom, Buffer.from(JSON.stringify({
+    version: 1,
+    codex: "m365",
+    m365: { model: "gpt-6-sol", auto_review_model: "gpt-6-sol" },
+  }), "utf8")]));
+  assert.deepEqual(readProviderSettings(options), {
+    version: 1,
+    codex: "m365",
+    m365: { model: "gpt-6-sol", auto_review_model: "gpt-6-sol" },
+  });
+
+  const broken = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(providerFile, broken);
+  assert.throws(() => readProviderSettings(options), { code: "ccdx_provider_selection_invalid" });
+  assert.deepEqual(fs.readFileSync(providerFile), broken);
+
+  const m365File = m365Paths(options).settings;
+  fs.mkdirSync(path.dirname(m365File), { recursive: true });
+  fs.writeFileSync(m365File, Buffer.concat([bom, Buffer.from(JSON.stringify({ enabled: false }), "utf8")]));
+  assert.deepEqual(readM365Json(m365File), { enabled: false });
+  assert.deepEqual(readM365Settings(options), { enabled: false });
+  assert.deepEqual(updateM365Settings({ enabled: true }, options), { enabled: true });
+
+  fs.writeFileSync(m365File, broken);
+  assert.throws(() => readM365Json(m365File), { code: "m365_config_invalid" });
+  assert.throws(() => readM365Settings(options), { code: "m365_config_invalid" });
+  assert.deepEqual(fs.readFileSync(m365File), broken);
 });

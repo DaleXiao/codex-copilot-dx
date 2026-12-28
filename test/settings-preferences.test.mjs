@@ -77,3 +77,13 @@ test("batch application updates the terminal without touching routing, sign-in o
   await control.action({ action: "reset_preferences", revision: value.preferences.revision, backup_id: randomUUID() });
   assert.deepEqual(updates, [true, false]);assert.equal(readUserSettings(f.options).image_enabled, false);
 });
+
+test("settings preferences and backups parse UTF-8 BOM-prefixed files cleanly", t => {
+  const f = fixture(t), id = randomUUID(), bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.writeFileSync(f.file, Buffer.concat([bom, fs.readFileSync(f.file)]));
+  const backup = { version: 1, id, created_at: new Date().toISOString(), values: { ...SETTINGS_DEFAULTS, terminal_color_theme: "orange" } };
+  fs.writeFileSync(settingsBackupPath(f.options), Buffer.concat([bom, Buffer.from(JSON.stringify(backup), "utf8")]));
+  assert.equal(settingsPreferencesSnapshot(f.options).backup.id, id);
+  f.run("restore_preferences", { backup_id: id });
+  assert.equal(readUserSettings(f.options).terminal_color_theme, "orange");
+});

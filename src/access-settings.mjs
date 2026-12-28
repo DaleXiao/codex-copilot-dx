@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { userSettingsPath } from "./user-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFileSync, atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { isProviderId } from "./provider-metadata.mjs";
@@ -160,7 +160,7 @@ export function checkedAccessSettings(value) {
   return value;
 }
 export function readAccessSettings(options = {}) {
-  try { return checkedAccessSettings(JSON.parse(readBoundedFileSync(accessSettingsPath(options), { maxBytes: 8 * 1024 * 1024, encoding: "utf8" }))); }
+  try { return checkedAccessSettings(parseUtf8Json(readBoundedFileSync(accessSettingsPath(options), { maxBytes: 8 * 1024 * 1024, encoding: "utf8" }))); }
   catch (error) { if (error.code === "ENOENT") return defaultAccessSettings();throw accessError("ccdx_connections_invalid", 409); }
 }
 export function createAccessSettingsReader(options) {
@@ -189,8 +189,8 @@ export function updateAccessSettings(change, options = {}) {
     const text = JSON.stringify(next, null, 2) + "\n";if (Buffer.byteLength(text) > 8 * 1024 * 1024) throw accessError("ccdx_connections_limit", 413);
     // Preserve the original v1 bytes once, before the first v2 write.
     try {
-      const original = readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024, encoding: "utf8" });
-      if (JSON.parse(original).version === 1 && !fs.existsSync(`${file}.v1-backup`)) atomicWriteFileSync(`${file}.v1-backup`, original, { mode: 0o600 });
+      const original = readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024 });
+      if (parseUtf8Json(original).version === 1 && !fs.existsSync(`${file}.v1-backup`)) atomicWriteFileSync(`${file}.v1-backup`, original, { mode: 0o600 });
     } catch (error) { if (error.code !== "ENOENT") throw error; }
     atomicWriteFileIfChangedSync(file, text, { mode: 0o600 });return next;
   });

@@ -43,3 +43,13 @@ test('normal discovery publishes maker evidence without changing the legacy conn
  await assert.rejects(runtime.manageConnections({operation:'save_api',id,config:{...roundtrip,unexpected:true},allowed:['claude_app']}),{code:'ccdx_api_config_invalid'});
  const again=make();try{assert.equal(again.dashboardCatalog({provider:id}).models[0].vendor,'Example AI');}finally{await again.close();}
 });
+
+test('display cache reads UTF-8 BOM-prefixed JSON files cleanly',t=>{
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'ccdx-display-bom-'));t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+ const dir=path.join(path.dirname(accessSettingsPath({home,env:{}})),'api-model-display');
+ fs.mkdirSync(dir,{recursive:true});
+ const bom=Buffer.from([0xef,0xbb,0xbf]);
+ fs.writeFileSync(path.join(dir,'api_bom.json'),Buffer.concat([bom,Buffer.from(JSON.stringify({version:1,revision:rev,models:[{id:'bom-model',publisher:'BOM Maker'}]}),'utf8')]));
+ const store=createApiModelDisplayStore({home,env:{}});
+ assert.equal(store.get('api_bom',rev,'bom-model').publisher,'BOM Maker');
+});

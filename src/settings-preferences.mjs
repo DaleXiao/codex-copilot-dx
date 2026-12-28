@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { DEFAULT_PRIVACY_MODE, DEFAULT_PRIVACY_OCR_ENGINE, PRIVACY_MODES, PRIVACY_OCR_ENGINES, readUserSettings, userSettingsPath } from "./user-settings.mjs";
 import { isColorTheme } from "./terminal-colors.mjs";
 import { DEFAULT_TERMINAL_ANIMATION_THEME, isTerminalAnimationTheme } from "./terminal-animation.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFileIfChangedSync, atomicWriteFilePairSync } from "./atomic-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 
@@ -27,7 +27,7 @@ export function checkedPreferenceValues(values) {
 }
 function readBackup(options) {
   try {
-    const value = JSON.parse(readBoundedFileSync(settingsBackupPath(options), { encoding: "utf8", maxBytes: 8192 }));
+    const value = parseUtf8Json(readBoundedFileSync(settingsBackupPath(options), { encoding: "utf8", maxBytes: 8192 }));
     if (value?.version !== 1 || !idValid(value.id) || typeof value.created_at !== "string" || !Number.isFinite(Date.parse(value.created_at))
       || Object.keys(value).some(key => !["version", "id", "created_at", "values"].includes(key))
       || keys.filter(key => !key.startsWith("privacy_") && !["context_compaction_enabled", "codex_auto_launch"].includes(key)).some(key => !Object.hasOwn(value.values || {}, key))) throw Error();

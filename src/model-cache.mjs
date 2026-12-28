@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
-import { readBoundedFileSync, MAX_MODEL_CACHE_FILE_BYTES } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json, MAX_MODEL_CACHE_FILE_BYTES } from "./bounded-file.mjs";
 import { normalizeModelList } from "./model-catalog.mjs";
 
 export const MODEL_CACHE_SOFT_TTL_MS = 2 * 60 * 60 * 1000;
@@ -34,7 +34,7 @@ export function loadModelCacheEntry({
   now = Date.now,
 } = {}) {
   try {
-    const parsed = JSON.parse(readBoundedFileSync(modelCachePath(home), { maxBytes: MAX_MODEL_CACHE_FILE_BYTES, encoding: "utf8" }));
+    const parsed = parseUtf8Json(readBoundedFileSync(modelCachePath(home), { maxBytes: MAX_MODEL_CACHE_FILE_BYTES, encoding: "utf8" }));
     const savedAt = Date.parse(parsed.saved_at);
     if (!Number.isFinite(savedAt)) return null;
     const expectedFingerprint = String(credentialFingerprint || "").trim();

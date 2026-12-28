@@ -84,7 +84,7 @@ async function canResumeCodexCursor(handle, current, previous, head, headBytesRe
   if (!previous
     || !Number.isFinite(current.ino) || current.ino === 0
     || previous.ino !== current.ino
-    || !Number.isSafeInteger(previous.offset) || previous.offset <= 0 || previous.offset > current.size
+    || !Number.isSafeInteger(previous.offset) || previous.offset <= 0 || previous.offset >= current.size
     || !Number.isSafeInteger(previous.headLen) || previous.headLen <= 0
     || previous.headLen > previous.offset || previous.headLen > headBytesRead
     || typeof previous.headHash !== "string") {
@@ -142,8 +142,10 @@ async function completions(file, floor, previous) {
       const { stamp: _stamp, ...preserved } = previous;
       return { events: [], cursor: preserved };
     }
-    const tail = Buffer.alloc(length);
-    const read = await handle.read(tail, 0, tail.length, readStart);
+    const jumpedMidFile = readStart > 0 && (!canResume || readStart > previous.offset);
+    const readOffset = jumpedMidFile ? readStart - 1 : readStart;
+    const tail = Buffer.alloc(length + (jumpedMidFile ? 1 : 0));
+    const read = await handle.read(tail, 0, tail.length, readOffset);
     const preservePreviousCursor = () => {
       if (canResume && readStart === previous.offset) {
         const { stamp: _stamp, ...preserved } = previous;
@@ -151,14 +153,18 @@ async function completions(file, floor, previous) {
       }
       return { ino: current.ino };
     };
-    if (read.bytesRead <= 0) return { events: [], cursor: preservePreviousCursor() };
-    const lastNewline = tail.lastIndexOf(0x0a, read.bytesRead - 1);
+    const contentOffset = jumpedMidFile ? 1 : 0;
+    const contentBytes = read.bytesRead - contentOffset;
+    if (contentBytes <= 0) return { events: [], cursor: preservePreviousCursor() };
+    const startsMidLine = jumpedMidFile && tail[0] !== 0x0a;
+    const content = contentOffset ? tail.subarray(1, read.bytesRead) : tail.subarray(0, read.bytesRead);
+    const lastNewline = content.lastIndexOf(0x0a, contentBytes - 1);
     if (lastNewline === -1) {
       return { events: [], cursor: preservePreviousCursor() };
     }
     const nextOffset = readStart + lastNewline + 1;
-    const rows = tail.subarray(0, lastNewline).toString("utf8").split("\n");
-    if (readStart > 0 && (!canResume || readStart > previous.offset)) rows.shift();
+    const rows = content.subarray(0, lastNewline).toString("utf8").split("\n");
+    if (startsMidLine) rows.shift();
     const events = rows.flatMap(line => {
       if (!line.includes('"task_complete"') && !line.includes('"turn_complete"')) return [];
       const row = record(line), turn = row?.payload, time = Date.parse(row?.timestamp);
@@ -171,7 +177,7 @@ async function completions(file, floor, previous) {
       const id = createHash("sha256").update(meta.payload.id + "/" + turn.turn_id).digest("hex");
       return [{ id, time, duration: turn.duration_ms, application: "codex", sessionId: meta.payload.id }];
     });
-    const cursor = await buildCodexCursor(handle, current.ino, nextOffset, head, bytesRead, tail, readStart, read.bytesRead);
+    const cursor = await buildCodexCursor(handle, current.ino, nextOffset, head, bytesRead, content, readStart, contentBytes);
     return { events, cursor };
   } finally { await handle.close(); }
 }
@@ -226,13 +232,15 @@ async function claudeTranscript(projects, session, previousStamp) {
       if (!stat.isFile() || !stat.size) continue;
       const stamp = [file, stat.ino, stat.size, stat.mtimeMs].join(":");
       if (stamp === previousStamp) return { stamp };
-      const tail = Buffer.alloc(Math.min(stat.size, 8 * MB));
-      const offset = stat.size - tail.length;
-      const { bytesRead } = await handle.read(tail, 0, tail.length, offset);
+      const offset = Math.max(0, stat.size - 8 * MB);
+      const readOffset = offset > 0 ? offset - 1 : 0;
+      const tail = Buffer.alloc(stat.size - readOffset);
+      const { bytesRead } = await handle.read(tail, 0, tail.length, readOffset);
       const after = await handle.stat();
       if (bytesRead !== tail.length || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) return {};
-      const rows = tail.toString("utf8").split("\n");
-      if (offset) rows.shift();
+      const content = offset > 0 ? tail.subarray(1) : tail;
+      const rows = content.toString("utf8").split("\n");
+      if (offset > 0 && tail[0] !== 0x0a) rows.shift();
       if (rows.pop() !== "") return {};
       return { stamp, task: claudeTaskFromTranscript(rows, session) };
     } finally { await handle.close(); }
@@ -287,11 +295,14 @@ function notificationMessage(settings, event, sessionName) {
 async function antigravityCompletion(file, size, row, since) {
   const handle = await files.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
-    const tail = Buffer.alloc(Math.min(size, MB));
-    const offset = size - tail.length;
-    const read = await handle.read(tail, 0, tail.length, offset);
-    const lines = tail.subarray(0, read.bytesRead).toString("utf8").split("\n");
-    if (offset) lines.shift();
+    const offset = Math.max(0, size - MB);
+    const readOffset = offset > 0 ? offset - 1 : 0;
+    const tail = Buffer.alloc(size - readOffset);
+    const read = await handle.read(tail, 0, tail.length, readOffset);
+    if (offset > 0 && read.bytesRead <= 1) return null;
+    const content = offset > 0 ? tail.subarray(1, read.bytesRead) : tail.subarray(0, read.bytesRead);
+    const lines = content.toString("utf8").split("\n");
+    if (offset > 0 && tail[0] !== 0x0a) lines.shift();
     if (lines.pop() !== "") return null;
     const end = record(lines.pop());
     // An idle summary alone also occurs on errors, interruption or overdue background work.

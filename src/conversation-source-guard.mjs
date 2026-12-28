@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHmac } from "node:crypto";
 import { accessSettingsPath, accessError } from "./access-settings.mjs";
-import { readBoundedFile } from "./bounded-file.mjs";
+import { readBoundedFile, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFile } from "./atomic-file.mjs";
 import { withFileLock } from "./lock.mjs";
 
@@ -11,7 +11,7 @@ export function createConversationSourceGuard(options = {}) {
   const file = path.join(path.dirname(accessSettingsPath(options)), "conversation-sources.json");let cache;
   const loadOwners = async () => {
     let owners = {};
-    try { owners = JSON.parse(await readBoundedFile(file, { encoding: "utf8", maxBytes: 256 * 1024 })); } catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_conversation_state_invalid", 409); }
+    try { owners = parseUtf8Json(await readBoundedFile(file, { encoding: "utf8", maxBytes: 256 * 1024 })); } catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_conversation_state_invalid", 409); }
     if (!owners || typeof owners !== "object" || Array.isArray(owners) || Object.keys(owners).length > 1024
       || Object.entries(owners).some(([key, owner]) => !/^[a-f0-9]{64}$/.test(key) || !/^[a-f0-9]{64}$/.test(owner))) throw accessError("ccdx_conversation_state_invalid", 409);
     return owners;

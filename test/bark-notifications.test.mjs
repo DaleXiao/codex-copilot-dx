@@ -1215,3 +1215,165 @@ test("Bark rolling recency floor suppresses stale Claude and Antigravity events 
   assert.equal(pushes.length, 1, "fresh turn in an early Claude session must still deliver once");
   assert.match(pushes[0].title, /Claude/);
 });
+
+test("Bark rescans a >64 KiB Codex rollout rewritten in place with identical size, head, and trailing 512 bytes", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-same-size-rewrite-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
+
+  const clock = Date.now();
+  const rollout = path.join(sessions, "rollout-same-size.jsonl");
+  const head = line({ type: "session_meta", payload: { id: "same-size-session", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 1000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-initial", root_turn_id: "turn-initial", duration_ms: 5000, last_agent_message: "initial done" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 1500).toISOString(),
+      payload: { type: "agent_message", message: "H".repeat(66 * 1024) },
+    });
+  const middleCompletion = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 2000).toISOString(),
+    payload: { type: "task_complete", turn_id: "turn-middle-rewrite", root_turn_id: "turn-middle-rewrite", duration_ms: 6000, last_agent_message: "rewritten done" },
+  });
+  const middlePrefix = '{"type":"event_msg","payload":{"type":"agent_message","message":"';
+  const middleSuffix = '"}}\n';
+  const padLen = Buffer.byteLength(middleCompletion) - Buffer.byteLength(middlePrefix) - Buffer.byteLength(middleSuffix);
+  assert.ok(padLen > 0, "middle placeholder must fit exact completion byte length");
+  const middlePlaceholder = middlePrefix + "M".repeat(padLen) + middleSuffix;
+  assert.equal(Buffer.byteLength(middlePlaceholder), Buffer.byteLength(middleCompletion));
+  const tailSuffix = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 2500).toISOString(),
+    payload: { type: "agent_message", message: "T".repeat(700) },
+  });
+
+  const initialContent = Buffer.from(head + middlePlaceholder + tailSuffix, "utf8");
+  const rewrittenContent = Buffer.from(head + middleCompletion + tailSuffix, "utf8");
+  assert.equal(initialContent.length, rewrittenContent.length);
+  assert.ok(initialContent.length > 64 * 1024);
+  assert.equal(initialContent.subarray(0, 64 * 1024).equals(rewrittenContent.subarray(0, 64 * 1024)), true);
+  assert.equal(initialContent.subarray(initialContent.length - 512).equals(rewrittenContent.subarray(rewrittenContent.length - 512)), true);
+
+  await fs.writeFile(rollout, initialContent);
+  const statBefore = await fs.stat(rollout);
+
+  const pushes = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      pushes.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  for (let attempt = 0; pushes.length < 1 && attempt < 80; attempt++) await delay(25);
+  assert.equal(pushes.length, 1, "initial completion establishes cached cursor");
+
+  // Rewrite the exact same inode in place with identical size, first 64 KiB, and final 512 bytes, changing only mtime and middle bytes.
+  const handle = await fs.open(rollout, "r+");
+  try {
+    await handle.write(rewrittenContent, 0, rewrittenContent.length, 0);
+  } finally {
+    await handle.close();
+  }
+  const bumpedMtime = new Date(Math.ceil(statBefore.mtimeMs) + 2000);
+  await fs.utimes(rollout, bumpedMtime, bumpedMtime);
+  const statAfter = await fs.stat(rollout);
+  assert.equal(statAfter.ino, statBefore.ino);
+  assert.equal(statAfter.size, statBefore.size);
+  assert.notEqual(statAfter.mtimeMs, statBefore.mtimeMs);
+
+  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(pushes.length, 2, "same-size in-place rewrite must rescan tail and deliver newly inserted task_complete once");
+});
+
+test("Bark delivers a Codex task_complete starting right after a newline at the 1 MiB tail boundary and drops mid-line fragments", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-tail-boundary-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
+
+  const clock = Date.now();
+  const MB = 1024 * 1024;
+
+  // File 1: byte [size - 1 MiB - 1] is 0x0a ('\n'), and byte [size - 1 MiB] starts a complete task_complete row.
+  const exactBoundaryCompletion = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 1000).toISOString(),
+    payload: { type: "task_complete", turn_id: "turn-exact-boundary", root_turn_id: "turn-exact-boundary", duration_ms: 5000, last_agent_message: "boundary done" },
+  });
+  const tailWrapperPrefix = '{"type":"event_msg","payload":{"type":"agent_message","message":"';
+  const tailWrapperSuffix = '"}}\n';
+  const tailPadLen = MB - Buffer.byteLength(exactBoundaryCompletion) - Buffer.byteLength(tailWrapperPrefix) - Buffer.byteLength(tailWrapperSuffix);
+  assert.ok(tailPadLen > 0);
+  const exactTail = exactBoundaryCompletion + tailWrapperPrefix + "B".repeat(tailPadLen) + tailWrapperSuffix;
+  assert.equal(Buffer.byteLength(exactTail), MB);
+  const file1 = Buffer.from(
+    line({ type: "session_meta", payload: { id: "boundary-exact-session", source: "vscode" } })
+    + line({ type: "event_msg", payload: { type: "agent_message", message: "P".repeat(2048) } })
+    + exactTail,
+    "utf8",
+  );
+  assert.equal(file1[file1.length - MB - 1], 0x0a, "byte right before 1 MiB tail must be newline");
+  await fs.writeFile(path.join(sessions, "rollout-exact-boundary.jsonl"), file1);
+
+  // File 2: byte [size - 1 MiB - 1] is mid-line (not '\n'), so the split first line must be dropped while a later complete row delivers.
+  const splitLine = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 2000).toISOString(),
+    payload: { type: "task_complete", turn_id: "turn-split", root_turn_id: "turn-split", duration_ms: 5000, last_agent_message: "X".repeat(256) },
+  });
+  const afterSplitCompletion = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 3000).toISOString(),
+    payload: { type: "task_complete", turn_id: "turn-after-split", root_turn_id: "turn-after-split", duration_ms: 5000, last_agent_message: "after split done" },
+  });
+  const splitOverlap = 40;
+  const tail2PadLen = MB - (Buffer.byteLength(splitLine) - splitOverlap) - Buffer.byteLength(afterSplitCompletion) - Buffer.byteLength(tailWrapperPrefix) - Buffer.byteLength(tailWrapperSuffix);
+  assert.ok(tail2PadLen > 0);
+  const file2 = Buffer.from(
+    line({ type: "session_meta", payload: { id: "boundary-split-session", source: "vscode" } })
+    + line({ type: "event_msg", payload: { type: "agent_message", message: "Q".repeat(2048) } })
+    + splitLine
+    + afterSplitCompletion
+    + tailWrapperPrefix + "S".repeat(tail2PadLen) + tailWrapperSuffix,
+    "utf8",
+  );
+  assert.notEqual(file2[file2.length - MB - 1], 0x0a, "byte right before 1 MiB tail must be mid-line");
+  await fs.writeFile(path.join(sessions, "rollout-split-boundary.jsonl"), file2);
+
+  const pushes = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      pushes.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(pushes.length, 2, "must deliver both exact-boundary completion and post-split completion while safely ignoring the split line");
+});

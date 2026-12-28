@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from 'smol-toml';
 import { ensureCodexConfig } from "../src/config.mjs";
-import { configureCodexApi } from '../src/codex-api-config.mjs';
+import { codexBaseUrlManaged, configureCodexApi } from '../src/codex-api-config.mjs';
 import { accessSettingsPath } from '../src/access-settings.mjs';
 
 function fixture(t, before = '') {
@@ -166,4 +166,60 @@ test('native ID migration backs up only a complete recognized qualified model ca
   if (process.platform !== 'win32') assert.equal(fs.statSync(cache + '.ccdx-qualified.bak').mode & 0o777, 0o600);
   fs.writeFileSync(cache, JSON.stringify({ models: [{ slug: 'unrelated' }] }));const unrelated = fs.readFileSync(cache);
   configureCodexApi({ ...f.options, nativeModels: models });assert.ok(fs.readFileSync(cache).equals(unrelated));
+});
+
+test('Codex auth.json, ownership journal, pending transaction, and models_cache.json accept UTF-8 BOM', t => {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const f = fixture(t, 'model = "original"\nopenai_base_url = "https://original.test/v1"\n');
+  const codexDir = path.dirname(f.file);
+  const auth = path.join(codexDir, 'auth.json');
+  const cache = path.join(codexDir, 'models_cache.json');
+  const models = [{ route_id: 'ccdx/model-123', public_id: 'gpt-replay' }];
+
+  // 1. BOM-prefixed auth.json preserves ChatGPT sign-in detection on private gateway configuration.
+  fs.writeFileSync(auth, Buffer.concat([bom, Buffer.from(JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'synthetic-only' } }), 'utf8')]));
+  assert.equal(configureCodexApi({ ...f.options, native: false, apiKey: 'b'.repeat(64) }).state, 'configured');
+  assert.equal(f.read().model_providers.ccdx_gateway.requires_openai_auth, true);
+
+  // 2. BOM-prefixed models_cache.json is recognized and backed up byte-for-byte on native migration.
+  const bomCache = Buffer.concat([bom, Buffer.from(JSON.stringify({ client_version: '0.164.0', models: [{ slug: models[0].route_id }] }), 'utf8')]);
+  fs.writeFileSync(cache, bomCache);
+  assert.equal(configureCodexApi({ ...f.options, nativeModels: models }).state, 'configured');
+  assert.equal(fs.existsSync(cache), false);
+  assert.equal(fs.readFileSync(cache + '.ccdx-qualified.bak').equals(bomCache), true);
+
+  // 3. BOM-prefixed codex-gateway-owner.json is accepted by codexBaseUrlManaged and configureCodexApi (including restore).
+  fs.writeFileSync(f.journal, Buffer.concat([bom, fs.readFileSync(f.journal)]));
+  assert.equal(codexBaseUrlManaged(f.options), true);
+  assert.equal(configureCodexApi(f.options).state, 'configured');
+  assert.equal(configureCodexApi({ ...f.options, restore: true }).state, 'configured');
+  assert.equal(f.read().openai_base_url, 'https://original.test/v1');
+  assert.equal(fs.existsSync(f.journal), false);
+
+  // 4. BOM-prefixed pending transaction journal recovers cleanly.
+  const moduleUrl = new URL('../src/codex-api-config.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import fs from 'node:fs';
+    import { configureCodexApi } from ${JSON.stringify(moduleUrl)};
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(f.file)}) process.exit(19);
+    };
+    configureCodexApi(${JSON.stringify(f.options)});
+  `], { encoding: 'utf8' });
+  assert.equal(child.status, 19, child.stderr);
+  const pending = f.journal + '.pending';
+  assert.equal(fs.existsSync(pending), true);
+  fs.writeFileSync(pending, Buffer.concat([bom, fs.readFileSync(pending)]));
+  assert.equal(configureCodexApi(f.options).state, 'configured');
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(f.journal), true);
+
+  // 5. Malformed BOM-prefixed ownership journal still fails closed.
+  const broken = Buffer.concat([bom, Buffer.from('{broken', 'utf8')]);
+  fs.writeFileSync(f.journal, broken);
+  assert.throws(() => codexBaseUrlManaged(f.options), { code: 'ccdx_codex_config_invalid' });
+  assert.throws(() => configureCodexApi(f.options), { code: 'ccdx_codex_config_invalid' });
+  assert.deepEqual(fs.readFileSync(f.journal), broken);
 });

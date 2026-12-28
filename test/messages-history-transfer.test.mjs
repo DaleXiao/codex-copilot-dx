@@ -6,6 +6,7 @@ import path from "node:path";
 import { createConversationSourceGuard } from "../src/conversation-source-guard.mjs";
 import { createMessagesHistoryTransfer, messagesTransferPath } from "../src/messages-history-transfer.mjs";
 import { createM365ConversationGuard } from "../src/providers/m365-conversation-accounts.mjs";
+import { m365Paths } from "../src/m365-settings.mjs";
 import { startClaudeGateway } from "../src/claude-gateway.mjs";
 import { execFileSync } from "node:child_process";
 
@@ -1010,4 +1011,52 @@ test("conversation-transfer-tools.json 512 KiB cap protects sessions with pendin
   const parsedAfterIdle = JSON.parse(fs.readFileSync(toolFile, "utf8"));
   assert.equal(Object.hasOwn(parsedAfterIdle.records, keyFor(0)), false, "completed session becomes idle and is evicted oldest-first on next overflow");
   assert.equal(Object.hasOwn(parsedAfterIdle.records, keyFor(120)), true);
+});
+
+test("M365 and conversation source guards read UTF-8 BOM-prefixed ownership files cleanly", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ownership-bom-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const options = { home, env: {} };
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const headers = { "x-conversation-id": "bom-session-id" };
+  const salt = "e".repeat(64);
+  const sample = { model: "one", messages: [user("BOM ownership check")] };
+
+  // 1. Seed conversation-sources.json, prepend UTF-8 BOM, then reload in a fresh guard.
+  const sourceFile = path.join(path.dirname(messagesTransferPath(options)), "conversation-sources.json");
+  await createConversationSourceGuard(options)("codex", "profile-alpha", sample, headers, salt);
+  fs.writeFileSync(sourceFile, Buffer.concat([bom, fs.readFileSync(sourceFile)]));
+  const reloadedSourceGuard = createConversationSourceGuard(options);
+  await reloadedSourceGuard("codex", "profile-alpha", sample, headers, salt);
+  await assert.rejects(
+    async () => reloadedSourceGuard("codex", "profile-beta", sample, headers, salt),
+    { code: "ccdx_conversation_source_changed" },
+  );
+  const brokenSource = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(sourceFile, brokenSource);
+  await assert.rejects(
+    async () => createConversationSourceGuard(options)("codex", "profile-alpha", sample, headers, salt),
+    { code: "ccdx_conversation_state_invalid" },
+  );
+  assert.deepEqual(fs.readFileSync(sourceFile), brokenSource);
+
+  // 2. Seed M365 conversations.json, prepend UTF-8 BOM, then reload in a fresh guard.
+  const accountOne = { id: "one", tenant: "tenant", login: "one@example.test", history_isolation: true };
+  const accountTwo = { ...accountOne, id: "two" };
+  await createM365ConversationGuard(options)(accountOne, sample, headers);
+  const m365File = m365Paths(options).conversations;
+  fs.writeFileSync(m365File, Buffer.concat([bom, fs.readFileSync(m365File)]));
+  const reloadedM365Guard = createM365ConversationGuard(options);
+  await reloadedM365Guard(accountOne, sample, headers);
+  await assert.rejects(
+    async () => reloadedM365Guard(accountTwo, sample, headers),
+    { code: "m365_account_changed" },
+  );
+  const brokenM365 = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(m365File, brokenM365);
+  await assert.rejects(
+    async () => createM365ConversationGuard(options)(accountOne, sample, headers),
+    { code: "m365_config_invalid" },
+  );
+  assert.deepEqual(fs.readFileSync(m365File), brokenM365);
 });

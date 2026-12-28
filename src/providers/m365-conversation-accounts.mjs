@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { m365Paths, m365AccountKey } from "../m365-settings.mjs";
 import { withFileLock } from "../lock.mjs";
 import fs from "node:fs/promises";
-import { readBoundedFile } from "../bounded-file.mjs";
+import { readBoundedFile, parseUtf8Json } from "../bounded-file.mjs";
 import { atomicWriteFile } from "../atomic-file.mjs";
 import { messagesHistoryTransferGrant } from "../messages-history-transfer.mjs";
 
@@ -39,7 +39,7 @@ export function createM365ConversationGuard({ home } = {}) {
         let saved;
         try {
           if (!(await fs.lstat(file)).isFile()) throw Error("Expected a regular file");
-          saved = JSON.parse(await readBoundedFile(file, { encoding: "utf8", maxBytes: 4 * 1024 * 1024 }));
+          saved = parseUtf8Json(await readBoundedFile(file, { encoding: "utf8", maxBytes: 4 * 1024 * 1024 }));
           if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw Error("Expected an object");
         } catch (error) {
           if (error.code === "ENOENT") saved = { owners: {} };

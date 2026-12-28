@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { atomicWriteFileSync, durableUnlinkSync } from "./atomic-file.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { configValue, parseCodexToml } from "./config-toml.mjs";
 import { accessError } from "./access-settings.mjs";
 
@@ -41,7 +41,7 @@ export function recoverCodexConfigTransaction(file, ownerFile) {
   const pending = pendingPath(ownerFile), raw = readOptional(pending, 2 * CODEX_OWNER_LIMIT + 2048);
   if (raw === null) return true;
   let plan;
-  try { plan = JSON.parse(raw); } catch { throw invalid(); }
+  try { plan = parseUtf8Json(raw); } catch { throw invalid(); }
   if (plan?.version !== 1 || plan.file !== digest(file) || !isDigest(plan.before) || !isDigest(plan.after)
     || !isDigest(plan.routeBefore) || !isDigest(plan.routeAfter)
     || plan.ownerBefore !== null && !isDigest(plan.ownerBefore)

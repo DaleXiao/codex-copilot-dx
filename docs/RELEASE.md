@@ -8,5 +8,7 @@
 - Cancel in-flight proxy handshakes when the caller cancels a request.
 - Read local JSON settings and caches saved with a UTF-8 byte order mark.
 - Require a backup before migrating or compacting the Antigravity continuation database.
+- Serve non-WebSocket HTTP upgrade offers over HTTP/1.1 on supported Node versions.
+- Enforce an absolute deadline before forwarding the buffered prelude of retryable Responses streams.
 
 Unverified: The native Codex Desktop card and physical Windows hardware.

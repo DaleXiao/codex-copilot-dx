@@ -191,7 +191,13 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
     }
     await requireUpstreamEventStream(resp);
     options.onStreamStart?.();
-    options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
+    const now = typeof options.now === "function" ? options.now : Date.now;
+    const idleTimeoutMs = Number.isFinite(options.streamIdleTimeoutMs) && options.streamIdleTimeoutMs > 0
+      ? options.streamIdleTimeoutMs
+      : 0;
+    let holdPrelude = streamRetryEligible;
+    const preludeDeadline = holdPrelude && idleTimeoutMs > 0 ? now() + idleTimeoutMs : Number.POSITIVE_INFINITY;
+    options.abort?.setTimeout(idleTimeoutMs, "stream_idle_timeout");
     const requestModel = reqContext.body?.model;
     const reasoningCache = options.reasoningIncludedCache || defaultReasoningIncludedCache;
     const reasoningScope = options.reasoningIncluded || null;
@@ -244,7 +250,6 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       ccui: activeCcui,
     };
     const transformer = createResponseSseTransformer(streamState);
-    let holdPrelude = streamRetryEligible;
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     if (!holdPrelude) releaseStreamingRequestPayload(reqContext);
     const prelude = [];
@@ -273,8 +278,35 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       keepalive.activity();
       return writeFrames(body, { terminal: hasTerminal });
     };
+    const abortIdleTimeout = () => {
+      options.abort?.abort?.("stream_idle_timeout");
+      (options.signal || options.abort?.signal)?.throwIfAborted?.();
+      throw new DOMException("This operation was aborted", "AbortError");
+    };
+    const ensurePreludeWithinDeadline = () => {
+      if (holdPrelude && idleTimeoutMs > 0 && now() >= preludeDeadline) abortIdleTimeout();
+    };
+    const updatePreludeTimeout = () => {
+      if (!(idleTimeoutMs > 0)) return;
+      const remaining = preludeDeadline - now();
+      if (remaining <= 0) abortIdleTimeout();
+      options.abort?.setTimeout(Math.max(1, remaining), "stream_idle_timeout");
+    };
+    const releasePrelude = () => {
+      if (!holdPrelude) return;
+      retryDisabledReason = streamState.sawOutput ? "output_started" : "prelude_limit";
+      holdPrelude = false;
+      if (idleTimeoutMs > 0) options.abort?.setTimeout(idleTimeoutMs, "stream_idle_timeout");
+      releaseStreamingRequestPayload(reqContext);
+    };
     const forwardFrame = async (frame, { terminal = streamState.sawTerminal } = {}) => {
-      if (!frame) return true;
+      if (!frame) {
+        if (holdPrelude && streamState.sawOutput) {
+          releasePrelude();
+          return flushPrelude();
+        }
+        return true;
+      }
       if (!holdPrelude) {
         writeHeaders();
         keepalive.activity();
@@ -284,9 +316,7 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       preludeBytes += frame.byteLength;
       if (terminal) preludeHasTerminal = true;
       if (!streamState.sawOutput && preludeBytes <= STREAM_RETRY_PRELUDE_MAX_BYTES) return true;
-      retryDisabledReason = streamState.sawOutput ? "output_started" : "prelude_limit";
-      holdPrelude = false;
-      releaseStreamingRequestPayload(reqContext);
+      releasePrelude();
       return flushPrelude();
     };
 
@@ -297,27 +327,38 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
         observeSourceRead(reader, next);
         const { done, value } = next;
         if (done) {
-          options.signal?.throwIfAborted?.();
-          if (!await forwardFrame(transformer.finish())) return { successful: false, compacted: false };
+          (options.signal || options.abort?.signal)?.throwIfAborted?.();
+          ensurePreludeWithinDeadline();
+          const finalFrame = transformer.finish();
+          ensurePreludeWithinDeadline();
+          if (!await forwardFrame(finalFrame)) return { successful: false, compacted: false };
           if (!streamState.sawTerminal) throw incompleteUpstreamStream("a terminal Responses event");
           break;
         }
+        (options.signal || options.abort?.signal)?.throwIfAborted?.();
+        ensurePreludeWithinDeadline();
         markUpstreamActivity();
-        options.abort?.setTimeout(options.streamIdleTimeoutMs, "stream_idle_timeout");
+        if (!holdPrelude && idleTimeoutMs > 0) {
+          options.abort?.setTimeout(idleTimeoutMs, "stream_idle_timeout");
+        }
         for (let offset = 0; offset < value.byteLength; offset += SSE_WRITE_BATCH_BYTES) {
+          ensurePreludeWithinDeadline();
           let frame;
           try {
             frame = transformer.push(value.subarray(offset, offset + SSE_WRITE_BATCH_BYTES));
           } catch (error) {
             if (error?.partialFrame) {
+              ensurePreludeWithinDeadline();
               if (!await forwardFrame(error.partialFrame, { terminal: false })) return { successful: false, compacted: false };
             }
             throw error;
           }
+          ensurePreludeWithinDeadline();
           if (!await forwardFrame(frame)) return { successful: false, compacted: false };
           if (streamState.sawTerminal) break;
         }
         if (streamState.sawTerminal) break;
+        if (holdPrelude) updatePreludeTimeout();
       }
 
       let retry = null;
@@ -365,6 +406,7 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       }
       if (holdPrelude) {
         holdPrelude = false;
+        if (idleTimeoutMs > 0) options.abort?.setTimeout(idleTimeoutMs, "stream_idle_timeout");
         releaseStreamingRequestPayload(reqContext);
         if (!await flushPrelude()) return { successful: false, compacted: false };
       }

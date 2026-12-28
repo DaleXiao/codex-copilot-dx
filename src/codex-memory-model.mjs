@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "smol-toml";
 import { codexPaths } from "./codex-paths.mjs";
 import { accessSettingsPath } from "./access-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { privateHelperEnvironment } from "./private-helper-environment.mjs";
 import { redactDiagnosticText } from "./diagnostic-text.mjs";
@@ -36,7 +36,7 @@ export function createCodexMemoryModel({ corePort = 2026, probe, now = Date.now,
   const profile = createHash("sha256").update(paths.directory).digest("hex"), controller = new AbortController();
   let observation, state = { model: null, basis: "unknown", enabled: null }, flight, lastRead = -Infinity;
   try {
-    const saved = JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 4096 }));
+    const saved = parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 4096 }));
     if (saved.version === 1 && saved.profile === profile && modelId(saved.model) && Number.isFinite(saved.at) && now() - saved.at >= 0 && now() - saved.at < 86400000) observation = { model: saved.model, at: saved.at };
   } catch {}
   const inspect = probe || (async directory => {

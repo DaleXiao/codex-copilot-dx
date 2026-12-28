@@ -8,7 +8,7 @@ import { atomicWriteFileSync } from "./atomic-file.mjs";
 import { codexPaths } from "./codex-paths.mjs";
 import { claudeClientPaths } from "./claude-client-config.mjs";
 import { withFileLockSync } from "./lock.mjs";
-import { readBoundedFile, readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFile, readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { readBoundedResponseText } from "./http-transport.mjs";
 import { userSettingsPath } from "./user-settings.mjs";
 import { ANTIGRAVITY_STOP_SIGNAL } from "./antigravity-stop-hook.mjs";
@@ -269,7 +269,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
 
   function readSettings() {
     try {
-      const value = JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 8192 }));
+      const value = parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 8192 }));
       if (!value || typeof value.enabled !== "boolean" || !Number.isSafeInteger(value.minutes)
         || value.minutes < 0 || value.minutes > MAX_MINUTES || typeof value.title !== "string" || typeof value.body !== "string") return { ...DEFAULTS };
       const ref = /^[a-f0-9]{32}$/.test(value.ref || "") ? value.ref : undefined;

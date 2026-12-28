@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { readBoundedFile } from "./bounded-file.mjs";
+import { readBoundedFile, parseUtf8Json } from "./bounded-file.mjs";
 import { parseCodexToml } from "./config-toml.mjs";
 import { ccSwitchUsesManagedAccount, joinSourceEndpoint, previewSourceImport, stripSourceEndpointSuffix } from "./source-import.mjs";
 
@@ -75,7 +75,7 @@ export async function sourceImportLocation(tool, { home = os.homedir(), platform
     : platform === "darwin" ? path.join(home, "Library/Application Support") : env.XDG_DATA_HOME || path.join(home, ".local/share");
   let directory = path.join(home, ".cc-switch");
   try {
-    const config = JSON.parse(await readBoundedFile(path.join(data, "com.ccswitch.desktop/app_paths.json"), { encoding: "utf8", maxBytes: 65536 }));
+    const config = parseUtf8Json(await readBoundedFile(path.join(data, "com.ccswitch.desktop/app_paths.json"), { encoding: "utf8", maxBytes: 65536 }));
     let target = config.app_config_dir_override;
     if (typeof target === "string" && (target = target.trim())) {
       if (target === "~") target = home;

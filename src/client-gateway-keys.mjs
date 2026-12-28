@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { accessSettingsPath, CLIENT_IDS, accessError } from "./access-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
@@ -12,11 +12,11 @@ export function readClientGatewayKeys({ create = true, ...options } = {}) {
     if (!value || Object.keys(value).length !== CLIENT_IDS.length || CLIENT_IDS.some(id => !/^[a-f0-9]{64}$/.test(value[id]))) throw accessError("ccdx_client_keys_invalid", 409);
     return value;
   };
-  if (!create) return checked(JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 2048 })));
+  if (!create) return checked(parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 2048 })));
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   return withFileLockSync(`${file}.lock`, () => {
     let value;
-    try { value = JSON.parse(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 2048 })); }
+    try { value = parseUtf8Json(readBoundedFileSync(file, { encoding: "utf8", maxBytes: 2048 })); }
     catch (error) {
       if (error.code !== "ENOENT") throw accessError("ccdx_client_keys_invalid", 409);
       value = Object.fromEntries(CLIENT_IDS.map(id => [id, randomBytes(32).toString("hex")]));

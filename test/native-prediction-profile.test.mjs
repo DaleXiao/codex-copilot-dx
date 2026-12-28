@@ -1176,3 +1176,17 @@ test("prediction status warns on mismatched certificate hash and pending retired
   assert.match(retiredDisabled, /Native prediction preference: off/);
   assert.match(retiredDisabled, /Warning: 1 superseded prediction certificate trust record still needs cleanup\. Quit Codex and run ccdx app codex prediction remove\./);
 });
+
+test("prediction settings parse UTF-8 BOM-prefixed JSON cleanly and reject malformed BOM files", (t) => {
+  const opts = fixture(t);
+  const { settings } = predictionPaths(opts);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  fs.writeFileSync(settings, Buffer.concat([bom, Buffer.from(JSON.stringify({ version: 1, enabled: true }), "utf8")]));
+  assert.deepEqual(readPredictionSettings(opts), { version: 1, enabled: true });
+
+  const broken = Buffer.concat([bom, Buffer.from("{broken", "utf8")]);
+  fs.writeFileSync(settings, broken);
+  assert.throws(() => readPredictionSettings(opts), /Native prediction settings are invalid/);
+  assert.deepEqual(fs.readFileSync(settings), broken);
+});

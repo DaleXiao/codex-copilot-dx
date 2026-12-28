@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { providerDescriptors } from "./provider-descriptors.mjs";
 import { autoReviewPreference, writeAutoReviewModel, servicePreferences, userSettingsPath } from "./user-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { atomicWriteFile } from "./atomic-file.mjs";
 import { createContextCompactionService } from "./context-compaction.mjs";
 import { autoReviewReasoningEfforts, DEFAULT_CODEX_AUTO_REVIEW_MODEL, responsesModelIdsFromCopilotModels } from "./models.mjs";
@@ -29,7 +29,7 @@ function createRuntimeSourceAdmission({ persistSourceState = false, ...options }
   const file = path.join(path.dirname(userSettingsPath(options)), "source-capacity.json");
   let learned = {}, dirty = false, timer, writing = Promise.resolve();
   try {
-    const saved = JSON.parse(readBoundedFileSync(file, { maxBytes: 16384, encoding: "utf8" }));
+    const saved = parseUtf8Json(readBoundedFileSync(file, { maxBytes: 16384, encoding: "utf8" }));
     if (saved.version === 1 && saved.entries && Object.keys(saved.entries).length <= 64) {
       learned = Object.fromEntries(Object.entries(saved.entries).filter(([key, value]) =>
         /^[a-f0-9]{64}$/.test(key) && Number.isSafeInteger(value.limit) && value.limit > 0 && value.limit <= 128 && Number.isFinite(value.at)));

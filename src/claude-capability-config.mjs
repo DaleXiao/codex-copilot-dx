@@ -1,4 +1,4 @@
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { m365Paths, readM365Json } from "./m365-settings.mjs";
 import { claudeEffortsExpressible, claudeEffortPrefix } from "./model-capabilities.mjs";
 import { claudeModelEntries } from "./claude-models.mjs";
@@ -71,7 +71,7 @@ export function claudeSharedCapabilityPlan({ app = [], code = [], support = {} }
 export function syncClaudeCapabilities(plan, options = {}) {
   if (plan.limitations?.some(item => item.code === "client_version_unknown") && !plan.capabilities) return { state: "partially_preserved", changed: false, preserved: 0, restart_required: false };
   const paths = claudeClientPaths(options), env = options.env || process.env;
-  let current = {};try { current = JSON.parse(readBoundedFileSync(paths.code, { maxBytes: 1024 * 1024, encoding: "utf8" })); }
+  let current = {};try { current = parseUtf8Json(readBoundedFileSync(paths.code, { maxBytes: 1024 * 1024, encoding: "utf8" })); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   const operations = [], add = (keys, value) => operations.push({ file: paths.code, keys, value });
   // An independently configured Code consumer also reads this file. Preserve
@@ -109,7 +109,7 @@ export function syncClaudeCapabilities(plan, options = {}) {
 
 export function inspectClaudeCapabilityConfiguration(models, options = {}) {
   let settings = {};
-  try { settings = JSON.parse(readBoundedFileSync(claudeClientPaths(options).code, { maxBytes: 1024 * 1024, encoding: "utf8" })); }
+  try { settings = parseUtf8Json(readBoundedFileSync(claudeClientPaths(options).code, { maxBytes: 1024 * 1024, encoding: "utf8" })); }
   catch (error) { if (error.code !== "ENOENT") return { state: "configuration_unavailable" }; }
   const integer = value => /^\d{1,9}$/.test(String(value)) && Number(value) > 0 ? Number(value) : null;
   return { state: "read", context_tokens: integer(settings.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS), output_tokens: integer(settings.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS),

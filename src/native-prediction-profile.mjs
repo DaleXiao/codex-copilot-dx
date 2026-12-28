@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash, X509Certificate, createPrivateKey, createPublicKey } from "node:crypto";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
@@ -47,7 +47,7 @@ export function predictionCertificateDirectory(settings, paths) {
 export function readPredictionSettings(options = {}) {
   const { settings } = predictionPaths(options);
   try {
-    const value = JSON.parse(readBoundedFileSync(settings, { encoding: "utf8" }));
+    const value = parseUtf8Json(readBoundedFileSync(settings, { encoding: "utf8" }));
     if (value?.version !== 1 || typeof value.enabled !== "boolean") throw new Error();
     return value;
   } catch (error) {

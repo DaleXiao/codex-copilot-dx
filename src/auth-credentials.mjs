@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { atomicWriteFilePairSync, atomicWriteFileSync } from "./atomic-file.mjs";
 import { githubTokenFingerprint, normalizeGithubIdentity } from "./github-identity.mjs";
-import { readBoundedFileSync, MAX_TOKEN_FILE_BYTES } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json, MAX_TOKEN_FILE_BYTES } from "./bounded-file.mjs";
 import { additionalGithubSources, readAdditionalGithubSource } from "./auth-sources.mjs";
 
 const DISABLE_TOKEN_DISCOVERY_VALUES = new Set(["1", "true", "yes"]);
@@ -149,7 +149,7 @@ function looksLikeCopilotAuthJson(json) {
 function readSmallJson(filePath) {
   const stat = fs.statSync(filePath);
   if (!stat.isFile() || stat.size > MAX_AUTH_JSON_BYTES) return null;
-  return JSON.parse(readBoundedFileSync(filePath, { encoding: "utf8", maxBytes: MAX_AUTH_JSON_BYTES }));
+  return parseUtf8Json(readBoundedFileSync(filePath, { encoding: "utf8", maxBytes: MAX_AUTH_JSON_BYTES }));
 }
 
 export function githubTokenSources({
@@ -212,7 +212,7 @@ export function readSavedGithubToken(home = os.homedir()) {
 
 export function readGithubTokenMetadata(home = os.homedir(), token = null) {
   try {
-    const parsed = JSON.parse(readBoundedFileSync(githubTokenMetadataPath(home), { encoding: "utf8" }));
+    const parsed = parseUtf8Json(readBoundedFileSync(githubTokenMetadataPath(home), { encoding: "utf8" }));
     if (token && parsed.token_fingerprint !== githubTokenFingerprint(token)) return null;
     const identity = normalizeGithubIdentity(parsed);
     return identity ? { ...identity, token_fingerprint: parsed.token_fingerprint || "" } : null;

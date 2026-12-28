@@ -7,6 +7,7 @@ import {
   COMPACTION_404_ROUTE_UNSUPPORTED_TEXT,
   COMPACTION_404_DEPLOYMENT_MISSING_TEXT,
   COMPACTION_404_MODEL_MISSING_TEXT,
+  COMPACTION_404_EXPLICIT_AUTH_TEXT,
   COMPACTION_404_AUTH_TEXT,
   COMPACTION_404_PERMISSION_TEXT,
 } from "./safe-upstream-error.mjs";
@@ -124,7 +125,9 @@ function isResponsesCompaction404NonFallbackBody(text) {
   const message = typeof error.message === "string" ? error.message
     : typeof parsed.message === "string" ? parsed.message
       : typeof parsed.error === "string" ? parsed.error : "";
-  if (!message || COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(message)) return false;
+  if (!message) return false;
+  if (COMPACTION_404_EXPLICIT_AUTH_TEXT.test(message)) return true;
+  if (COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(message)) return false;
   return COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(message)
     || COMPACTION_404_MODEL_MISSING_TEXT.test(message)
     || COMPACTION_404_AUTH_TEXT.test(message)

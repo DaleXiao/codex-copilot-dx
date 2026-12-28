@@ -1190,3 +1190,62 @@ test("prediction settings parse UTF-8 BOM-prefixed JSON cleanly and reject malfo
   assert.throws(() => readPredictionSettings(opts), /Native prediction settings are invalid/);
   assert.deepEqual(fs.readFileSync(settings), broken);
 });
+
+test("prediction remove cleans up remnant credentials in already-disabled state without disturbing intact reusable credentials", { skip: process.platform === "win32" && "macOS profile filesystem and certificate permissions" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const lines = [];
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => app, output: line => lines.push(line) };
+  const execForbidden = () => { throw new Error("already-disabled remnant cleanup must not require Codex process inspection"); };
+
+  // 1. Setup -> normal remove leaves disabled settings with intact reusable credentialsDirectory.
+  await runPredictionCommand({ ...run, action: "on" });
+  const afterDisable = await runPredictionCommand({ ...run, action: "off" });
+  assert.equal(afterDisable.enabled, false);
+  assert.equal(afterDisable.store, undefined);
+  assert.equal(afterDisable.certificateHash, undefined);
+  assert.ok(afterDisable.credentialsDirectory);
+  assert.deepEqual(fs.readdirSync(afterDisable.credentialsDirectory).sort(), ["bridge.key", "bridge.pem", "ca.pem"]);
+
+  // Running remove again while credentials are intact keeps them reusable.
+  const repeatIntact = await runPredictionCommand({ ...run, exec: execForbidden, action: "off" });
+  assert.equal(repeatIntact.credentialsDirectory, afterDisable.credentialsDirectory);
+  assert.deepEqual(fs.readdirSync(afterDisable.credentialsDirectory).sort(), ["bridge.key", "bridge.pem", "ca.pem"]);
+
+  // 2. Delete bridge.pem in disabled state; if deletion fails (EACCES), cleanup stays retryable, then finishes on retry.
+  fs.unlinkSync(path.join(afterDisable.credentialsDirectory, "bridge.pem"));
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    fs.chmodSync(afterDisable.credentialsDirectory, 0o500);
+    try {
+      const blocked = await runPredictionCommand({ ...run, exec: execForbidden, action: "off" });
+      assert.equal(blocked.enabled, false);
+      assert.equal(blocked.cleanupPending, true);
+      assert.equal(readPredictionSettings(opts).credentialsDirectory, afterDisable.credentialsDirectory);
+      assert.equal(fs.existsSync(path.join(afterDisable.credentialsDirectory, "bridge.key")), true);
+    } finally {
+      fs.chmodSync(afterDisable.credentialsDirectory, 0o700);
+    }
+  }
+
+  const cleaned = await runPredictionCommand({ ...run, exec: execForbidden, action: "off" });
+  assert.equal(cleaned.enabled, false);
+  assert.equal(cleaned.cleanupPending, undefined);
+  assert.equal(cleaned.credentialsDirectory, undefined);
+  assert.equal(readPredictionSettings(opts).credentialsDirectory, undefined);
+  assert.equal(fs.existsSync(afterDisable.credentialsDirectory), false);
+
+  // 3. Legacy flat directory in already-disabled state with missing bridge.pem cleans up bridge.key/ca.pem and keeps unrelated files.
+  createPredictionCertificate(paths.directory);
+  writePredictionSettings({ version: 1, enabled: false }, opts);
+  const unrelatedFile = path.join(paths.directory, "unrelated.txt");
+  fs.writeFileSync(unrelatedFile, "keep me\n");
+  fs.unlinkSync(path.join(paths.directory, "bridge.pem"));
+
+  const flatCleaned = await runPredictionCommand({ ...run, exec: execForbidden, action: "off" });
+  assert.equal(flatCleaned.enabled, false);
+  assert.equal(flatCleaned.cleanupPending, undefined);
+  assert.equal(fs.existsSync(paths.settings), true);
+  assert.equal(fs.existsSync(unrelatedFile), true);
+  for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+    assert.equal(fs.existsSync(path.join(paths.directory, name)), false);
+  }
+});

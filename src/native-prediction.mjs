@@ -15,6 +15,18 @@ import { servicePreferences, userSettingsPath, writeServicePreference } from "./
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
 
+function hasAnyCredentialFile(directory) {
+  for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
+    try {
+      fs.lstatSync(path.join(directory, name));
+      return true;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return true;
+    }
+  }
+  return false;
+}
+
 function removeRemnantCredentials(directory, baseDirectory) {
   const resolvedDir = path.resolve(directory);
   if (resolvedDir !== path.resolve(baseDirectory)) {
@@ -155,6 +167,25 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
         }
         if (missingCertificate) {
           removeRemnantCredentials(predictionCertificateDirectory(settings, paths), paths.directory);
+        }
+      } catch (error) {
+        output(`Predictions disabled. ${error.message}. Quit Codex and run ccdx app codex prediction remove again to finish cleanup.`);
+        return { ...settings, enabled: false, cleanupPending: true };
+      }
+    } else {
+      try {
+        const credentialDirectory = predictionCertificateDirectory(settings, paths);
+        if (settings.credentialsDirectory || hasAnyCredentialFile(credentialDirectory)) {
+          let incomplete = false;
+          try {
+            readPredictionCertificate(credentialDirectory, { ...opts, allowExpired: true });
+          } catch (error) {
+            if (error?.code === "ENOENT") incomplete = true;
+          }
+          if (incomplete) {
+            missingCertificate = true;
+            removeRemnantCredentials(credentialDirectory, paths.directory);
+          }
         }
       } catch (error) {
         output(`Predictions disabled. ${error.message}. Quit Codex and run ccdx app codex prediction remove again to finish cleanup.`);

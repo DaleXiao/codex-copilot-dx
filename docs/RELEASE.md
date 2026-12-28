@@ -10,5 +10,6 @@
 - Require a backup before migrating or compacting the Antigravity continuation database.
 - Serve non-WebSocket HTTP upgrade offers over HTTP/1.1 on supported Node versions.
 - Enforce an absolute deadline before forwarding the buffered prelude of retryable Responses streams.
+- Prevent Bark from replaying stale completions and resume scanning correctly after Codex rewrites an active session log.
 
 Unverified: The native Codex Desktop card and physical Windows hardware.

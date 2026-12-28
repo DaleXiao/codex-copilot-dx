@@ -831,3 +831,387 @@ test("Bark reads UTF-8 BOM-prefixed bark.json settings cleanly", async t => {
   assert.equal(bark.snapshot().minutes, 12);
   assert.equal(bark.snapshot().title, "BOM Title");
 });
+
+test("Bark does not replay >24h-old Codex completions during active turns and still delivers fresh long-running tasks", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-stale-replay-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
+
+  let clock = Date.now();
+  const rollout = path.join(sessions, "rollout-long-session.jsonl");
+  await fs.writeFile(
+    rollout,
+    line({ type: "session_meta", payload: { id: "long-lived-session", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 1000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-a", root_turn_id: "turn-a", duration_ms: 5000, last_agent_message: "first done" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 2000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-b", root_turn_id: "turn-b", duration_ms: 5000, last_agent_message: "second done" },
+    }),
+  );
+
+  const pushes = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      pushes.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  assert.equal(pushes.length, 2, "initial two completions should each notify once");
+
+  // Simulate >24h daemon uptime with active Codex writes while turn-a and turn-b remain inside the 1 MiB tail.
+  clock += 27 * 60 * 60 * 1000;
+  for (let step = 0; step < 5; step++) {
+    await fs.appendFile(
+      rollout,
+      line({
+        type: "event_msg",
+        timestamp: new Date(clock + step * 1000).toISOString(),
+        payload: { type: "agent_message", message: `working-${step}` },
+      }),
+    );
+    await delay(50);
+  }
+  assert.equal(pushes.length, 2, "active Codex writes after >24h uptime must not replay yesterday's task_complete entries");
+
+  // Even a newly seen file with a stale (>1h old, >= since) task_complete must be suppressed by the rolling recency floor.
+  const staleFile = path.join(sessions, "rollout-stale-backfill.jsonl");
+  await fs.writeFile(
+    staleFile,
+    line({ type: "session_meta", payload: { id: "stale-backfill-session", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock - 2 * 60 * 60 * 1000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-stale", root_turn_id: "turn-stale", duration_ms: 5000, last_agent_message: "stale" },
+    }),
+  );
+  await delay(120);
+  assert.equal(pushes.length, 2, "events older than the 1h rolling floor must never be delivered even without prior offset state");
+
+  // A genuine new completion from a multi-hour task still notifies once because its completion timestamp is fresh.
+  await fs.appendFile(
+    rollout,
+    line({
+      type: "event_msg",
+      timestamp: new Date(clock + 10000).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-c", root_turn_id: "turn-c", duration_ms: 3 * 60 * 60 * 1000, last_agent_message: "long task done" },
+    }),
+  );
+  for (let attempt = 0; pushes.length < 3 && attempt < 80; attempt++) await delay(25);
+  await delay(100);
+  assert.equal(pushes.length, 3, "fresh completion from a long-running task should deliver exactly once");
+});
+
+test("Bark ledger retains claims for 24h from delivery time rather than stale event timestamps", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-ledger-claim-time-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const ledgerPath = path.join(folder, "bark-delivered.json");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "1".repeat(32) }));
+
+  let clock = Date.now();
+  const startup = clock;
+  const pushes = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      pushes.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  // Advance 45m so an event from 30m ago is still >= startup and within the 1h rolling recency floor.
+  clock = startup + 45 * 60 * 1000;
+  const eventTime = clock - 30 * 60 * 1000;
+  await fs.writeFile(
+    path.join(sessions, "rollout-delayed-claim.jsonl"),
+    line({ type: "session_meta", payload: { id: "delayed-claim-session", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(eventTime).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-delayed", root_turn_id: "turn-delayed", duration_ms: 1000, last_agent_message: "delayed" },
+    }),
+  );
+  for (let attempt = 0; pushes.length < 1 && attempt < 80; attempt++) await delay(25);
+  assert.equal(pushes.length, 1);
+
+  const ledger = JSON.parse(await fs.readFile(ledgerPath, "utf8"));
+  assert.equal(ledger.length, 1);
+  assert.ok(ledger[0].time >= clock, `expected ledger claim time >= delivery clock (${clock}), got ${ledger[0].time}`);
+
+  // 23h 45m after delivery (24h 15m after eventTime), another claim must NOT prune the earlier claim prematurely.
+  clock += 23 * 60 * 60 * 1000 + 45 * 60 * 1000;
+  await fs.writeFile(
+    path.join(sessions, "rollout-next-day.jsonl"),
+    line({ type: "session_meta", payload: { id: "next-day-session", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock).toISOString(),
+      payload: { type: "task_complete", turn_id: "turn-next", root_turn_id: "turn-next", duration_ms: 1000, last_agent_message: "next" },
+    }),
+  );
+  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  const updatedLedger = JSON.parse(await fs.readFile(ledgerPath, "utf8"));
+  assert.equal(updatedLedger.length, 2, "original claim must remain in ledger for a full 24h from delivery time");
+});
+
+test("Bark Codex incremental cursor preserves partial lines, retries transient failures, and handles truncation", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-codex-cursor-"));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "2".repeat(32) }));
+
+  let clock = Date.now();
+  const rollout = path.join(sessions, "rollout-cursor.jsonl");
+  await fs.writeFile(rollout, line({ type: "session_meta", payload: { id: "cursor-session", source: "vscode" } }));
+
+  let attempts = 0;
+  let failOnce = true;
+  const delivered = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      attempts++;
+      if (failOnce) {
+        failOnce = false;
+        return Response.json({ code: 500 }, { status: 503 });
+      }
+      delivered.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  await delay(80);
+  // Write a partial line without trailing newline; cursor must stay at the previous newline boundary.
+  const fullEventLine = line({
+    type: "event_msg",
+    timestamp: new Date(clock + 1000).toISOString(),
+    payload: { type: "task_complete", turn_id: "turn-split", root_turn_id: "turn-split", duration_ms: 1000, last_agent_message: "split" },
+  });
+  const cut = Math.floor(fullEventLine.length / 2);
+  await fs.appendFile(rollout, fullEventLine.slice(0, cut));
+  await delay(80);
+  assert.equal(attempts, 0, "incomplete trailing line must not trigger delivery");
+
+  // Complete the line: first attempt fails with 503 so offset must not advance, second scan succeeds.
+  await fs.appendFile(rollout, fullEventLine.slice(cut));
+  for (let attempt = 0; delivered.length < 1 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(attempts, 2, "transient failure must retry without losing the line to cursor advancement");
+  assert.equal(delivered.length, 1);
+
+  // Truncate and rewrite the same file smaller (simulating log reset): cursor must fall back cleanly.
+  const replacement = line({ type: "session_meta", payload: { id: "cursor-session-2", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 2000).toISOString(),
+      payload: { type: "task_complete", turn_id: "t2", root_turn_id: "t2", duration_ms: 1000, last_agent_message: "ok" },
+    });
+  assert.ok(replacement.length < (await fs.stat(rollout)).size, "replacement must be shorter to exercise truncation fallback");
+  await fs.writeFile(rollout, replacement);
+  for (let attempt = 0; delivered.length < 2 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 2, "truncated file must reset cursor and deliver the new completion");
+
+  // In-place rewrite (same inode) with a new session header, new completion, and trailing logs larger than old offset.
+  const statBeforeLargerRewrite = await fs.stat(rollout);
+  const largerRewrite = line({ type: "session_meta", payload: { id: "cursor-session-3", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 3000).toISOString(),
+      payload: { type: "task_complete", turn_id: "t3", root_turn_id: "t3", duration_ms: 1000, last_agent_message: "rewritten longer" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 3100).toISOString(),
+      payload: { type: "agent_message", message: "p".repeat(statBeforeLargerRewrite.size + 512) },
+    });
+  await fs.writeFile(rollout, largerRewrite);
+  const statAfterLargerRewrite = await fs.stat(rollout);
+  assert.equal(statAfterLargerRewrite.ino, statBeforeLargerRewrite.ino, "in-place fs.writeFile should preserve inode");
+  assert.ok(statAfterLargerRewrite.size > statBeforeLargerRewrite.size, "rewritten file must exceed previous offset");
+  for (let attempt = 0; delivered.length < 3 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 3, "in-place rewrite growing past previous offset must rescan bounded tail and deliver");
+
+  // In-place rewrite of a >64 KiB file preserving the exact first 64 KiB prefix while changing bytes before old offset.
+  const sharedPrefix = line({ type: "session_meta", payload: { id: "cursor-session-large", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4000).toISOString(),
+      payload: { type: "agent_message", message: "a".repeat(70 * 1024) },
+    });
+  const largeInitial = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4100).toISOString(),
+      payload: { type: "task_complete", turn_id: "t4", root_turn_id: "t4", duration_ms: 1000, last_agent_message: "large-1" },
+    });
+  await fs.writeFile(rollout, largeInitial);
+  for (let attempt = 0; delivered.length < 4 && attempt < 80; attempt++) await delay(25);
+  assert.equal(delivered.length, 4);
+
+  const statBeforeLargeAnchorRewrite = await fs.stat(rollout);
+  const largeRewritten = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4200).toISOString(),
+      payload: { type: "task_complete", turn_id: "t5", root_turn_id: "t5", duration_ms: 1000, last_agent_message: "large-2" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4300).toISOString(),
+      payload: { type: "agent_message", message: "b".repeat(2048) },
+    });
+  await fs.writeFile(rollout, largeRewritten);
+  const statAfterLargeAnchorRewrite = await fs.stat(rollout);
+  assert.equal(statAfterLargeAnchorRewrite.ino, statBeforeLargeAnchorRewrite.ino);
+  assert.ok(statAfterLargeAnchorRewrite.size > statBeforeLargeAnchorRewrite.size);
+  for (let attempt = 0; delivered.length < 5 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 5, "boundary anchor mismatch beyond 64 KiB prefix must detect in-place rewrite and deliver");
+
+  // Exact-same-size in-place rewrite (same inode, same byte size, newer mtime, different boundary content).
+  const statBeforeSameSize = await fs.stat(rollout);
+  const sameSizeRewrite = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4400).toISOString(),
+      payload: { type: "task_complete", turn_id: "t6", root_turn_id: "t6", duration_ms: 1000, last_agent_message: "large-3" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4500).toISOString(),
+      payload: { type: "agent_message", message: "c".repeat(2048) },
+    });
+  assert.equal(Buffer.byteLength(sameSizeRewrite), statBeforeSameSize.size, "same-size rewrite must match previous byte size");
+  await fs.writeFile(rollout, sameSizeRewrite);
+  const bumpedMtime = new Date(Math.ceil(statBeforeSameSize.mtimeMs) + 2000);
+  await fs.utimes(rollout, bumpedMtime, bumpedMtime);
+  for (let attempt = 0; delivered.length < 6 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 6, "same-size in-place rewrite with changed boundary content must rescan and deliver");
+});
+
+test("Bark rolling recency floor suppresses stale Claude and Antigravity events after >24h uptime while allowing fresh completions", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-clients-floor-"));
+  const env = { CODEX_HOME: path.join(home, "codex"), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const claude = path.join(home, "Library", "Application Support", "Claude-3p", "claude-code-sessions", "workspace");
+  const antigravity = path.join(home, ".gemini", "antigravity");
+  await fs.mkdir(folder, { recursive: true });
+  await fs.mkdir(claude, { recursive: true });
+  await fs.mkdir(antigravity, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title: "", body: "", ref: "3".repeat(32) }));
+
+  const database = new DatabaseSync(path.join(antigravity, "conversation_summaries.db"));
+  database.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, nesting_depth INTEGER,
+    parent_conversation_id TEXT, last_user_input_step_index INTEGER, last_user_input_time TEXT, last_modified_time TEXT, step_count INTEGER, title TEXT
+  )`);
+  const update = database.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+
+  let clock = Date.now();
+  const startup = clock;
+  const sessionId = "local_aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const claudeFile = path.join(claude, sessionId + ".json");
+  const journal = await claudeJournal(home);
+
+  const pushes = [];
+  const bark = createBarkNotifications({
+    env,
+    home,
+    platform: "darwin",
+    now: () => clock,
+    scanIntervalMs: 25,
+    secretStore: { async get() { return url; } },
+    async fetchImpl(_address, init) {
+      pushes.push(JSON.parse(init.body));
+      return Response.json({ code: 200 });
+    },
+  });
+  t.after(async () => { await bark.close(); database.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+
+  // Advance uptime past 24h.
+  clock = startup + 26 * 60 * 60 * 1000;
+
+  // 1. Antigravity conversation whose final transcript line finished 25h ago gets a fresh metadata touch.
+  const staleConv = "55555555-5555-5555-5555-555555555555";
+  const staleStart = new Date(startup + 1000).toISOString();
+  const staleEnd = new Date(startup + 60000).toISOString();
+  const agFolder = path.join(antigravity, "brain", staleConv, ".system_generated", "logs");
+  await fs.mkdir(agFolder, { recursive: true });
+  await fs.writeFile(
+    path.join(agFolder, "transcript.jsonl"),
+    line({ type: "USER_INPUT", step_index: 0, created_at: staleStart, content: "old prompt" })
+    + line({ type: "PLANNER_RESPONSE", status: "DONE", source: "MODEL", step_index: 1, created_at: staleEnd, content: "old reply" }),
+  );
+  update.run(staleConv, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0, "", 0, staleStart, new Date(clock).toISOString(), 2, "stale");
+
+  // 2. Claude session created after startup, with a stale first completion (>1h old).
+  await journal.write(journal.human(startup + 2000, "human-stale"), journal.answer(startup + 60000, "assistant-1"));
+  await fs.writeFile(claudeFile, JSON.stringify({
+    ...journal.metadata,
+    sessionId,
+    createdAt: startup + 1000,
+    completedTurns: 1,
+    latestUserFrameAt: startup + 2000,
+    lastTurnEdgeAt: startup + 60000,
+    title: "Early session",
+  }));
+  await delay(140);
+  assert.equal(pushes.length, 0, "stale >1h-old Claude and Antigravity completions must be ignored after >24h uptime");
+
+  // 3. A fresh turn in the same early Claude session notifies once.
+  await journal.write(
+    journal.human(startup + 2000, "human-stale"),
+    journal.answer(startup + 60000, "assistant-0"),
+    journal.human(clock - 5000, "human-fresh"),
+    journal.answer(clock, "assistant-1"),
+  );
+  await fs.writeFile(claudeFile, JSON.stringify({
+    ...journal.metadata,
+    sessionId,
+    createdAt: startup + 1000,
+    completedTurns: 2,
+    latestUserFrameAt: clock - 5000,
+    lastTurnEdgeAt: clock,
+    title: "Early session",
+  }));
+  for (let attempt = 0; pushes.length < 1 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(pushes.length, 1, "fresh turn in an early Claude session must still deliver once");
+  assert.match(pushes[0].title, /Claude/);
+});

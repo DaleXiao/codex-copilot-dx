@@ -15,6 +15,12 @@ import { ANTIGRAVITY_STOP_SIGNAL } from "./antigravity-stop-hook.mjs";
 
 const DEFAULT_MINUTES = 30;
 const MAX_MINUTES = 10080;
+const MAX_EVENT_AGE_MS = 60 * 60 * 1000;
+const LEDGER_TTL_MS = 86400000;
+const MAX_LEDGER_ENTRIES = 512;
+const MAX_LEDGER_BYTES = 128 * 1024;
+const CURSOR_HEAD_BYTES = 64 * 1024;
+const CURSOR_ANCHOR_BYTES = 512;
 const DEFAULTS = { enabled: false, minutes: DEFAULT_MINUTES, minimum_minutes: DEFAULT_MINUTES, title: "", body: "", include_session_name: false, language: "en" };
 const ID = /^[a-zA-Z0-9-]{1,120}$/;
 const ROLLOUT = /^rollout-[^/\\]+\.jsonl$/;
@@ -59,30 +65,105 @@ function record(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-async function completions(file, since) {
+function digestBytes(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+async function readBoundaryHash(handle, offset, length, tail, tailStart, tailBytesRead) {
+  if (length <= 0 || offset < length) return null;
+  const start = offset - length;
+  if (tail && start >= tailStart && offset <= tailStart + tailBytesRead) {
+    return digestBytes(tail.subarray(start - tailStart, offset - tailStart));
+  }
+  const buf = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buf, 0, length, start);
+  return bytesRead === length ? digestBytes(buf) : null;
+}
+
+async function canResumeCodexCursor(handle, current, previous, head, headBytesRead) {
+  if (!previous
+    || !Number.isFinite(current.ino) || current.ino === 0
+    || previous.ino !== current.ino
+    || !Number.isSafeInteger(previous.offset) || previous.offset <= 0 || previous.offset > current.size
+    || !Number.isSafeInteger(previous.headLen) || previous.headLen <= 0
+    || previous.headLen > previous.offset || previous.headLen > headBytesRead
+    || typeof previous.headHash !== "string") {
+    return false;
+  }
+  if (digestBytes(head.subarray(0, previous.headLen)) !== previous.headHash) return false;
+  if (previous.offset > previous.headLen) {
+    if (!Number.isSafeInteger(previous.anchorLen) || previous.anchorLen <= 0
+      || previous.anchorLen > previous.offset || typeof previous.anchorHash !== "string") {
+      return false;
+    }
+    const anchorHash = await readBoundaryHash(handle, previous.offset, previous.anchorLen);
+    if (anchorHash !== previous.anchorHash) return false;
+  }
+  return true;
+}
+
+async function buildCodexCursor(handle, ino, offset, head, headBytesRead, tail, tailStart, tailBytesRead) {
+  if (!Number.isSafeInteger(offset) || offset <= 0) return { ino };
+  const headLen = Math.min(offset, headBytesRead, CURSOR_HEAD_BYTES);
+  if (headLen <= 0) return { ino };
+  const headHash = digestBytes(head.subarray(0, headLen));
+  const anchorLen = offset > headLen ? Math.min(offset, CURSOR_ANCHOR_BYTES) : 0;
+  let anchorHash = null;
+  if (anchorLen > 0) {
+    anchorHash = await readBoundaryHash(handle, offset, anchorLen, tail, tailStart, tailBytesRead);
+    if (!anchorHash) return { ino };
+  }
+  return { ino, offset, headLen, headHash, anchorLen, anchorHash };
+}
+
+async function completions(file, floor, previous) {
   const stat = await files.lstat(file);
-  if (!stat.isFile() || !stat.size) return [];
+  if (!stat.isFile() || !stat.size) return null;
   const handle = await files.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const current = await handle.stat();
-    if (!current.isFile() || current.ino !== stat.ino) return [];
-    const head = Buffer.alloc(Math.min(current.size, 64 * 1024));
+    if (!current.isFile() || current.ino !== stat.ino || !current.size) return null;
+    const head = Buffer.alloc(Math.min(current.size, CURSOR_HEAD_BYTES));
     const { bytesRead } = await handle.read(head, 0, head.length, 0);
-    const first = head.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0];
+    const firstNewline = head.indexOf(0x0a, 0);
+    if (firstNewline === -1 || firstNewline >= bytesRead) return null;
+    const first = head.subarray(0, firstNewline).toString("utf8");
     const meta = record(first), source = meta?.payload?.source;
-    if (meta?.type !== "session_meta" || !ID.test(meta.payload?.id || "")
-      || source && typeof source === "object" && Object.hasOwn(source, "subagent") || source === "subagent") return [];
-    const tail = Buffer.alloc(Math.min(current.size, MB));
-    const offset = current.size - tail.length;
-    const read = await handle.read(tail, 0, tail.length, offset);
-    const rows = tail.subarray(0, read.bytesRead).toString("utf8").split("\n");
-    if (offset) rows.shift();
-    rows.pop(); // Only complete lines are eligible.
-    return rows.flatMap(line => {
+    if (meta?.type !== "session_meta" || !ID.test(meta.payload?.id || "")) return null;
+    if (source && typeof source === "object" && Object.hasOwn(source, "subagent") || source === "subagent") {
+      return { events: [], cursor: { ino: current.ino } };
+    }
+    const canResume = await canResumeCodexCursor(handle, current, previous, head, bytesRead);
+    const readStart = canResume
+      ? Math.max(previous.offset, current.size - MB)
+      : Math.max(0, current.size - MB);
+    const length = current.size - readStart;
+    if (length <= 0) {
+      const { stamp: _stamp, ...preserved } = previous;
+      return { events: [], cursor: preserved };
+    }
+    const tail = Buffer.alloc(length);
+    const read = await handle.read(tail, 0, tail.length, readStart);
+    const preservePreviousCursor = () => {
+      if (canResume && readStart === previous.offset) {
+        const { stamp: _stamp, ...preserved } = previous;
+        return preserved;
+      }
+      return { ino: current.ino };
+    };
+    if (read.bytesRead <= 0) return { events: [], cursor: preservePreviousCursor() };
+    const lastNewline = tail.lastIndexOf(0x0a, read.bytesRead - 1);
+    if (lastNewline === -1) {
+      return { events: [], cursor: preservePreviousCursor() };
+    }
+    const nextOffset = readStart + lastNewline + 1;
+    const rows = tail.subarray(0, lastNewline).toString("utf8").split("\n");
+    if (readStart > 0 && (!canResume || readStart > previous.offset)) rows.shift();
+    const events = rows.flatMap(line => {
       if (!line.includes('"task_complete"') && !line.includes('"turn_complete"')) return [];
       const row = record(line), turn = row?.payload, time = Date.parse(row?.timestamp);
       if (row?.type !== "event_msg" || !["task_complete", "turn_complete"].includes(turn?.type)
-        || !Number.isFinite(time) || time < since || !ID.test(turn.turn_id || "")
+        || !Number.isFinite(time) || time < floor || !ID.test(turn.turn_id || "")
         || !Number.isSafeInteger(turn.duration_ms) || turn.duration_ms < 0
         || typeof turn.last_agent_message !== "string" || !turn.last_agent_message.trim()
         || turn.root_turn_id && turn.root_turn_id !== turn.turn_id
@@ -90,6 +171,8 @@ async function completions(file, since) {
       const id = createHash("sha256").update(meta.payload.id + "/" + turn.turn_id).digest("hex");
       return [{ id, time, duration: turn.duration_ms, application: "codex", sessionId: meta.payload.id }];
     });
+    const cursor = await buildCodexCursor(handle, current.ino, nextOffset, head, bytesRead, tail, readStart, read.bytesRead);
+    return { events, cursor };
   } finally { await handle.close(); }
 }
 
@@ -157,7 +240,7 @@ async function claudeTranscript(projects, session, previousStamp) {
   return {};
 }
 
-async function claudeCompletion(file, since, previous, projects, sameSessionSnapshot) {
+async function claudeCompletion(file, since, floor, previous, projects, sameSessionSnapshot) {
   const session = record(await readBoundedFile(file, { encoding: "utf8", maxBytes: MB, noFollow: true }));
   if (!session || path.basename(file) !== session.sessionId + ".json") return null;
   const count = session.completedTurns ?? 0;
@@ -167,7 +250,7 @@ async function claudeCompletion(file, since, previous, projects, sameSessionSnap
   const advanced = previous?.count === undefined ? count === 1 && session.createdAt >= since
     : count > previous.count || count === previous.count && previous.pending;
   if (!advanced || session.spawnedFrom || session.lastTurnCutShort || session.lastTurnStopped || session.interruptedAwaitingPerson
-    || !Number.isSafeInteger(start) || !Number.isSafeInteger(time) || time < since || time <= start
+    || !Number.isSafeInteger(start) || !Number.isSafeInteger(time) || time < floor || time <= start
     || Number.isSafeInteger(session.errorAt) && session.errorAt >= start) return { count };
   // The SDK may finish a turn while an Agent result is queued. Use the root
   // transcript to prove the task has reached a final reply with no pending work.
@@ -285,18 +368,23 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     } catch { return { ...DEFAULTS }; }
   }
 
+  function eventFloor() {
+    return Math.max(since, now() - MAX_EVENT_AGE_MS);
+  }
+
   function claim(event) {
     return withFileLockSync(ledger + ".lock", () => {
       let raw;
-      try { raw = record(readBoundedFileSync(ledger, { encoding: "utf8", maxBytes: 64 * 1024 })); }
+      try { raw = record(readBoundedFileSync(ledger, { encoding: "utf8", maxBytes: MAX_LEDGER_BYTES })); }
       catch (error) {
         if (error.code !== "ENOENT" && !(error.code === "ccdx_local_file_limit" && fs.lstatSync(ledger).isFile())) throw error;
       }
       const valid = Array.isArray(raw) ? raw.filter(entry => entry && typeof entry.id === "string"
         && /^[a-f0-9]{64}$/.test(entry.id) && Number.isSafeInteger(entry.time)) : [];
       if (valid.some(entry => entry.id === event.id)) return false;
-      const sent = valid.filter(entry => entry.time >= now() - 86400000).slice(-255);
-      sent.push({ id: event.id, time: event.time });
+      const current = now();
+      const sent = valid.filter(entry => entry.time >= current - LEDGER_TTL_MS).slice(-(MAX_LEDGER_ENTRIES - 1));
+      sent.push({ id: event.id, time: Math.max(event.time, current) });
       atomicWriteFileSync(ledger, JSON.stringify(sent), { mode: 0o600 });
       return true;
     });
@@ -306,7 +394,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
     try {
       withFileLockSync(ledger + ".lock", () => {
         let raw;
-        try { raw = record(readBoundedFileSync(ledger, { encoding: "utf8", maxBytes: 64 * 1024 })); }
+        try { raw = record(readBoundedFileSync(ledger, { encoding: "utf8", maxBytes: MAX_LEDGER_BYTES })); }
         catch (error) {
           if (error.code === "ENOENT") return;
           throw error;
@@ -401,6 +489,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
 
   async function deliver(event, snapshot) {
     if (closed || snapshot !== settings || event.duration < snapshot.minutes * 60000) return true;
+    if (event.time < eventFloor()) return true;
     if (exhaustedDeliveries.has(event.id)) return true;
     let claimed = false;
     try {
@@ -462,11 +551,12 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       if (antigravityCatalog?.stamp !== stamp) antigravityCatalog = { stamp, rows: await antigravityIdleConversations(file, includeSessionName) };
       rows = antigravityCatalog.rows;
     } catch { antigravityCatalog = undefined;return false; }
+    const floor = eventFloor();
     for (const row of rows) {
       if (closed || snapshot !== settings) break;
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(row.conversation_id || "")
         || !Number.isSafeInteger(row.last_user_input_step_index) || row.last_user_input_step_index < -1
-        || !(Date.parse(row.last_modified_time) >= since)) continue;
+        || !(Date.parse(row.last_modified_time) >= floor)) continue;
       const key = "antigravity:" + row.conversation_id;
       try {
         const file = path.join(root, "brain", row.conversation_id, ".system_generated", "logs", "transcript.jsonl");
@@ -476,7 +566,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
         // Both files matter: the summary may be written before the final transcript line.
         const stamp = [row.last_modified_time, row.step_count, stat.ino, stat.size, stat.mtimeMs].join(":");
         if (scanned.get(key)?.stamp === stamp) continue;
-        const event = await antigravityCompletion(file, stat.size, row, since);
+        const event = await antigravityCompletion(file, stat.size, row, floor);
         const settled = event ? await deliver(event, snapshot) : true;
         if (snapshot === settings && settled) remember(key, { stamp });
       } catch { /* The client may be writing or rotating its transcript. */ }
@@ -510,6 +600,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
       } else {
         for (const entry of entries) selected.push({ file: path.join(entry.parentPath, entry.name) });
       }
+      const floor = eventFloor();
       for (let offset = 0; offset < selected.length; offset += SCAN_CONCURRENCY) {
         if (closed || snapshot !== settings) break;
         const batch = selected.slice(offset, offset + SCAN_CONCURRENCY);
@@ -525,9 +616,10 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
             if (unchanged && !previous?.pending) return null;
             const resolved = await files.realpath(file).catch(() => null);
             if (!resolved || resolved !== file || !resolved.startsWith(rootPrefix)) return null;
-            const claude = source.application === "claude_app" ? await claudeCompletion(file, since, previous, claudeProjects, unchanged) : null;
-            const events = source.application === "codex" ? await completions(file, since) : claude?.event ? [claude.event] : [];
-            return { file, stamp, previous, claude, events };
+            const claude = source.application === "claude_app" ? await claudeCompletion(file, since, floor, previous, claudeProjects, unchanged) : null;
+            const codexResult = source.application === "codex" ? await completions(file, floor, previous) : null;
+            const events = source.application === "codex" ? (codexResult?.events ?? []) : claude?.event ? [claude.event] : [];
+            return { file, stamp, previous, claude, codex: codexResult, events };
           } catch { return null; /* The client may be writing or rotating its session file. */ }
         }));
         for (const item of inspections) {
@@ -539,8 +631,15 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
               if (!(await deliver(event, snapshot))) settled = false;
             }
             if (snapshot === settings && settled) {
-              const { event, ...state } = item.claude ?? item.previous ?? {};
-              remember(item.file, { ...state, stamp: item.stamp });
+              if (source.application === "codex") {
+                const nextState = item.codex
+                  ? item.codex.cursor
+                  : item.previous ?? {};
+                remember(item.file, { ...nextState, stamp: item.stamp });
+              } else {
+                const { event, ...state } = item.claude ?? item.previous ?? {};
+                remember(item.file, { ...state, stamp: item.stamp });
+              }
             }
           } catch { /* The client may be writing or rotating its session file. */ }
         }

@@ -792,6 +792,26 @@ const UNSUPPORTED_UPGRADE_RESPONSE =
   "Content-Length: 0\r\n" +
   "\r\n";
 
+const WEBSOCKET_UPGRADE_TOKEN_RE = /^[Ww][Ee][Bb][Ss][Oo][Cc][Kk][Ee][Tt]$/;
+
+// RFC 6455 §4.2.1 restricts WebSocket upgrades to GET requests carrying an
+// ASCII case-insensitive `websocket` token in `Upgrade`. Other upgrade offers
+// (such as `Upgrade: h2c` from Java/Ktor/JetBrains/curl clients or non-GET
+// requests) fall through to Node's HTTP/1.1 request pipeline per RFC 9110 §7.8
+// and RFC 9113 §3.2.
+export function shouldHandleAdapterUpgrade(req) {
+  if (typeof req?.method !== "string" || req.method.toUpperCase() !== "GET") return false;
+  const upgrade = req?.headers?.upgrade;
+  const values = Array.isArray(upgrade) ? upgrade : typeof upgrade === "string" ? [upgrade] : [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    for (const token of value.split(",")) {
+      if (WEBSOCKET_UPGRADE_TOKEN_RE.test(token.trim())) return true;
+    }
+  }
+  return false;
+}
+
 export function refuseUnsupportedUpgrade(socket, { destroyTimeoutMs = 1000 } = {}) {
   if (!socket) return;
   socket.on?.("error", () => {});
@@ -831,7 +851,7 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
     ? createTerminalActivityIndicator({ theme: options.terminalAnimationTheme })
     : options.terminalActivity;
   const handler = createAdapterHandler({ ...options, terminalActivity });
-  const server = http.createServer(handler);
+  const server = http.createServer({ shouldUpgradeCallback: shouldHandleAdapterUpgrade }, handler);
   server.ccdxSnapshot = handler.snapshot;
   server.ccdxActivityProbe = handler.activityProbe;
   server.ccdxSubscribeActivity = handler.subscribeActivity;

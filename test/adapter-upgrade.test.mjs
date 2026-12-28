@@ -1,12 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { startAdapter, refuseUnsupportedUpgrade } from "../src/adapter.mjs";
+import { startAdapter, refuseUnsupportedUpgrade, shouldHandleAdapterUpgrade } from "../src/adapter.mjs";
+import { ADAPTER_HEALTH_PATH } from "../src/running-adapter.mjs";
 import { closeHttpServer } from "../src/shutdown.mjs";
 
-function rawUpgradeRequest(port, { extraBytes = "" } = {}) {
+const HTTP2_SETTINGS_VALUE = Buffer.from([
+  0x00, 0x03, 0x00, 0x00, 0x00, 0x64,
+  0x00, 0x04, 0x00, 0x02, 0x00, 0x00,
+  0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+]).toString("base64url");
+
+function supportsShouldUpgradeCallback() {
+  const probe = () => false;
+  return http.createServer({ shouldUpgradeCallback: probe }).shouldUpgradeCallback === probe;
+}
+
+const SHOULD_UPGRADE_CALLBACK_SKIP = supportsShouldUpgradeCallback()
+  ? false
+  : "Node runtime does not support http.createServer shouldUpgradeCallback";
+
+function rawUpgradeRequest(port, { extraBytes = "", upgradeHeaders = ["Upgrade: websocket"] } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
     const chunks = [];
@@ -21,7 +38,7 @@ function rawUpgradeRequest(port, { extraBytes = "" } = {}) {
       socket.write(
         "GET /v1/responses HTTP/1.1\r\n" +
         `Host: 127.0.0.1:${port}\r\n` +
-        "Upgrade: websocket\r\n" +
+        `${upgradeHeaders.join("\r\n")}\r\n` +
         "Connection: Upgrade\r\n" +
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
         "Sec-WebSocket-Version: 13\r\n" +
@@ -30,6 +47,141 @@ function rawUpgradeRequest(port, { extraBytes = "" } = {}) {
       );
     });
   });
+}
+
+function tryParseHttpResponse(buffer) {
+  const headerEnd = buffer.indexOf("\r\n\r\n");
+  if (headerEnd === -1) return null;
+  const headerText = buffer.subarray(0, headerEnd).toString("latin1");
+  const [statusLine, ...headerLines] = headerText.split("\r\n");
+  const statusMatch = /^HTTP\/1\.[01] (\d{3}) (.*)$/.exec(statusLine);
+  if (!statusMatch) throw new Error(`Malformed HTTP status line: ${statusLine}`);
+  const headers = {};
+  for (const line of headerLines) {
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    headers[name] = Object.hasOwn(headers, name) ? `${headers[name]}, ${value}` : value;
+  }
+  const bodyOffset = headerEnd + 4;
+  const transferEncoding = (headers["transfer-encoding"] || "").toLowerCase();
+  if (transferEncoding.includes("chunked")) {
+    let cursor = bodyOffset;
+    const parts = [];
+    while (true) {
+      const sizeEnd = buffer.indexOf("\r\n", cursor);
+      if (sizeEnd === -1) return null;
+      const sizeHex = buffer.subarray(cursor, sizeEnd).toString("ascii").split(";", 1)[0].trim();
+      const chunkSize = Number.parseInt(sizeHex, 16);
+      if (!Number.isInteger(chunkSize) || chunkSize < 0) {
+        throw new Error(`Invalid chunk size: ${sizeHex}`);
+      }
+      cursor = sizeEnd + 2;
+      if (chunkSize === 0) {
+        // Consume optional trailer section ending with CRLF.
+        if (buffer.subarray(cursor, cursor + 2).equals(Buffer.from("\r\n"))) {
+          return {
+            statusLine,
+            statusCode: Number(statusMatch[1]),
+            headers,
+            body: Buffer.concat(parts).toString("utf8"),
+            consumed: cursor + 2,
+          };
+        }
+        const trailerEnd = buffer.indexOf("\r\n\r\n", cursor);
+        if (trailerEnd === -1) return null;
+        return {
+          statusLine,
+          statusCode: Number(statusMatch[1]),
+          headers,
+          body: Buffer.concat(parts).toString("utf8"),
+          consumed: trailerEnd + 4,
+        };
+      }
+      if (buffer.length < cursor + chunkSize + 2) return null;
+      parts.push(buffer.subarray(cursor, cursor + chunkSize));
+      cursor += chunkSize + 2;
+    }
+  }
+  if (Object.hasOwn(headers, "content-length")) {
+    const contentLength = Number.parseInt(headers["content-length"], 10);
+    if (buffer.length < bodyOffset + contentLength) return null;
+    return {
+      statusLine,
+      statusCode: Number(statusMatch[1]),
+      headers,
+      body: buffer.subarray(bodyOffset, bodyOffset + contentLength).toString("utf8"),
+      consumed: bodyOffset + contentLength,
+    };
+  }
+  return null;
+}
+
+function createPersistentClient(port) {
+  const socket = net.createConnection({ host: "127.0.0.1", port });
+  let pending = Buffer.alloc(0);
+  let closed = false;
+  let failure = null;
+  let waiter = null;
+
+  const tryDeliver = () => {
+    if (!waiter) return;
+    try {
+      const parsed = tryParseHttpResponse(pending);
+      if (parsed) {
+        pending = pending.subarray(parsed.consumed);
+        const { resolve } = waiter;
+        waiter = null;
+        resolve(parsed);
+        return;
+      }
+    } catch (error) {
+      const { reject } = waiter;
+      waiter = null;
+      reject(error);
+      return;
+    }
+    if (failure || closed) {
+      const { reject } = waiter;
+      waiter = null;
+      reject(failure || new Error(`Socket closed before complete HTTP response (buffered: ${pending.toString("utf8")})`));
+    }
+  };
+
+  socket.on("data", chunk => {
+    pending = Buffer.concat([pending, chunk]);
+    tryDeliver();
+  });
+  socket.on("error", error => {
+    failure = error;
+    tryDeliver();
+  });
+  socket.on("close", () => {
+    closed = true;
+    tryDeliver();
+  });
+
+  const connected = new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+
+  return {
+    socket,
+    async send(rawRequest) {
+      await connected;
+      const responsePromise = new Promise((resolve, reject) => {
+        waiter = { resolve, reject };
+        tryDeliver();
+      });
+      socket.write(rawRequest);
+      return responsePromise;
+    },
+    close() {
+      if (!socket.destroyed) socket.destroy();
+    },
+  };
 }
 
 test("startAdapter cleanly refuses /v1/responses WebSocket upgrades with RFC 9110 426 and zero error pollution", { timeout: 10000 }, async t => {
@@ -127,4 +279,197 @@ test("refuseUnsupportedUpgrade enforces bounded close on half-open peers and tol
   });
   assert.doesNotThrow(() => refuseUnsupportedUpgrade(throwMock, { destroyTimeoutMs: 50 }));
   assert.equal(throwDestroyed, 1);
+});
+
+test("shouldHandleAdapterUpgrade matches only GET requests with an exact ASCII websocket Upgrade token", () => {
+  const accepted = [
+    { method: "GET", headers: { upgrade: "websocket" } },
+    { method: "get", headers: { upgrade: "websocket" } },
+    { method: "GET", headers: { upgrade: "WebSocket" } },
+    { method: "GET", headers: { upgrade: "WEBSOCKET" } },
+    { method: "GET", headers: { upgrade: "  \tWebSocket\t  " } },
+    { method: "GET", headers: { upgrade: "h2c, WebSocket" } },
+    { method: "GET", headers: { upgrade: "h2c, , websocket , HTTP/2.0" } },
+    { method: "GET", headers: { upgrade: ["h2c", "WebSocket"] } },
+    { method: "GET", headers: { upgrade: ["h2c", "TLS/1.2, websocket"] } },
+  ];
+  for (const req of accepted) {
+    assert.equal(shouldHandleAdapterUpgrade(req), true, `expected true for ${JSON.stringify(req)}`);
+  }
+
+  const rejected = [
+    null,
+    undefined,
+    {},
+    { method: "GET" },
+    { method: "GET", headers: {} },
+    { method: "GET", headers: { upgrade: "" } },
+    { method: "GET", headers: { upgrade: "  ,  " } },
+    { method: "GET", headers: { upgrade: "h2c" } },
+    { method: "GET", headers: { upgrade: "websocket2" } },
+    { method: "GET", headers: { upgrade: "foo-websocket" } },
+    { method: "GET", headers: { upgrade: "websocket/13" } },
+    { method: "GET", headers: { upgrade: "web socket" } },
+    { method: "GET", headers: { upgrade: "webso\u212Aet" } },
+    { method: "GET", headers: { upgrade: ["h2c", null, 123, undefined] } },
+    { method: "POST", headers: { upgrade: "h2c" } },
+    { method: "POST", headers: { upgrade: "websocket" } },
+    { method: "HEAD", headers: { upgrade: "websocket" } },
+    { method: "PUT", headers: { upgrade: "websocket" } },
+    { method: "OPTIONS", headers: { upgrade: "websocket" } },
+    { method: "CONNECT", headers: { upgrade: "websocket" } },
+    { method: Object.create(null), headers: { upgrade: "websocket" } },
+  ];
+  for (const req of rejected) {
+    assert.equal(shouldHandleAdapterUpgrade(req), false, `expected false for method=${typeof req?.method === "string" ? req.method : typeof req?.method}`);
+  }
+});
+
+test("startAdapter refuses mixed-case and multi-token GET WebSocket upgrades with RFC 9110 426", { timeout: 10000 }, async t => {
+  const server = await startAdapter(0, "127.0.0.1", { log: () => {}, terminalActivity: null });
+  t.after(() => closeHttpServer(server));
+  const port = server.address().port;
+
+  for (const upgradeHeaders of [
+    ["Upgrade: WebSocket"],
+    ["Upgrade: h2c, WebSocket"],
+    ["Upgrade: h2c", "Upgrade: WebSocket"],
+  ]) {
+    const result = await rawUpgradeRequest(port, { upgradeHeaders });
+    assert.equal(result.closedCleanly, true, `expected clean close for ${upgradeHeaders.join(" | ")}`);
+    assert.match(result.response, /^HTTP\/1\.1 426 Upgrade Required\r\n/);
+    assert.match(result.response, /\r\nUpgrade: HTTP\/1\.1\r\n/);
+    assert.match(result.response, /\r\nConnection: Upgrade, close\r\n/);
+    assert.match(result.response, /\r\nContent-Length: 0\r\n\r\n$/);
+  }
+
+  const snap = server.ccdxSnapshot();
+  assert.equal(snap.http_errors?.total || 0, 0);
+  assert.equal(snap.http_errors?.history?.total || 0, 0);
+});
+
+test("startAdapter serves GET h2c upgrade offers over HTTP/1.1 with keep-alive socket reuse", { timeout: 10000, skip: SHOULD_UPGRADE_CALLBACK_SKIP }, async t => {
+  const server = await startAdapter(0, "127.0.0.1", { log: () => {}, terminalActivity: null });
+  t.after(() => closeHttpServer(server));
+  assert.equal(server.shouldUpgradeCallback, shouldHandleAdapterUpgrade);
+  const port = server.address().port;
+
+  const client = createPersistentClient(port);
+  t.after(() => client.close());
+
+  const first = await client.send(
+    `GET ${ADAPTER_HEALTH_PATH} HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Connection: Upgrade, HTTP2-Settings\r\n" +
+    "Upgrade: h2c\r\n" +
+    `HTTP2-Settings: ${HTTP2_SETTINGS_VALUE}\r\n` +
+    "\r\n",
+  );
+  assert.equal(first.statusCode, 200);
+  assert.equal(JSON.parse(first.body).ok, true);
+  assert.equal(JSON.parse(first.body).name, "codex-copilot-dx");
+  assert.equal((first.headers.connection || "").toLowerCase(), "keep-alive");
+
+  // Reuse the exact same TCP socket for a subsequent plain HTTP/1.1 request and another h2c offer.
+  const second = await client.send(
+    `GET ${ADAPTER_HEALTH_PATH} HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "\r\n",
+  );
+  assert.equal(second.statusCode, 200);
+  assert.equal(JSON.parse(second.body).ok, true);
+
+  const third = await client.send(
+    `GET ${ADAPTER_HEALTH_PATH} HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Connection: Upgrade, HTTP2-Settings\r\n" +
+    "Upgrade: h2c\r\n" +
+    `HTTP2-Settings: ${HTTP2_SETTINGS_VALUE}\r\n` +
+    "\r\n",
+  );
+  assert.equal(third.statusCode, 200);
+  assert.equal(JSON.parse(third.body).ok, true);
+
+  const snap = server.ccdxSnapshot();
+  assert.equal(snap.http_errors?.total || 0, 0);
+});
+
+test("startAdapter serves POST requests with h2c or websocket Upgrade headers over HTTP/1.1", { timeout: 10000, skip: SHOULD_UPGRADE_CALLBACK_SKIP }, async t => {
+  const receivedBodies = [];
+  const server = await startAdapter(0, "127.0.0.1", {
+    log: () => {},
+    terminalActivity: null,
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async body => {
+      receivedBodies.push(body);
+      return Response.json({ id: `resp_upgrade_${receivedBodies.length}`, status: "completed", output: [] });
+    },
+  });
+  t.after(() => closeHttpServer(server));
+  const port = server.address().port;
+
+  const client = createPersistentClient(port);
+  t.after(() => client.close());
+
+  // 1. POST with fixed Content-Length and Upgrade: h2c
+  const fixedPayload = JSON.stringify({ model: "gpt-5.6-sol", input: "h2c-fixed", stream: false });
+  const fixedResp = await client.send(
+    "POST /v1/responses HTTP/1.1\r\n" +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Content-Type: application/json\r\n" +
+    "Connection: Upgrade, HTTP2-Settings\r\n" +
+    "Upgrade: h2c\r\n" +
+    `HTTP2-Settings: ${HTTP2_SETTINGS_VALUE}\r\n` +
+    `Content-Length: ${Buffer.byteLength(fixedPayload)}\r\n` +
+    "\r\n" +
+    fixedPayload,
+  );
+  assert.equal(fixedResp.statusCode, 200, fixedResp.body);
+  assert.equal(JSON.parse(fixedResp.body).id, "resp_upgrade_1");
+
+  // 2. POST with Transfer-Encoding: chunked and Upgrade: h2c on the same keep-alive socket
+  const chunkedPayload = JSON.stringify({ model: "gpt-5.6-sol", input: "h2c-chunked", stream: false });
+  const splitAt = Math.floor(chunkedPayload.length / 2);
+  const part1 = chunkedPayload.slice(0, splitAt);
+  const part2 = chunkedPayload.slice(splitAt);
+  const chunkedBody =
+    `${Buffer.byteLength(part1).toString(16)}\r\n${part1}\r\n` +
+    `${Buffer.byteLength(part2).toString(16)}\r\n${part2}\r\n` +
+    "0\r\n\r\n";
+  const chunkedResp = await client.send(
+    "POST /v1/responses HTTP/1.1\r\n" +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Content-Type: application/json\r\n" +
+    "Connection: Upgrade, HTTP2-Settings\r\n" +
+    "Upgrade: h2c\r\n" +
+    `HTTP2-Settings: ${HTTP2_SETTINGS_VALUE}\r\n` +
+    "Transfer-Encoding: chunked\r\n" +
+    "\r\n" +
+    chunkedBody,
+  );
+  assert.equal(chunkedResp.statusCode, 200, chunkedResp.body);
+  assert.equal(JSON.parse(chunkedResp.body).id, "resp_upgrade_2");
+
+  // 3. POST /v1/responses with Upgrade: websocket falls through to HTTP/1.1 instead of raw 426
+  const postWsPayload = JSON.stringify({ model: "gpt-5.6-sol", input: "post-websocket", stream: false });
+  const postWsResp = await client.send(
+    "POST /v1/responses HTTP/1.1\r\n" +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Content-Type: application/json\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Upgrade: websocket\r\n" +
+    `Content-Length: ${Buffer.byteLength(postWsPayload)}\r\n` +
+    "\r\n" +
+    postWsPayload,
+  );
+  assert.equal(postWsResp.statusCode, 200, postWsResp.body);
+  assert.equal(JSON.parse(postWsResp.body).id, "resp_upgrade_3");
+
+  assert.equal(receivedBodies.length, 3);
+  assert.equal(JSON.stringify(receivedBodies[0]).includes("h2c-fixed"), true);
+  assert.equal(JSON.stringify(receivedBodies[1]).includes("h2c-chunked"), true);
+  assert.equal(JSON.stringify(receivedBodies[2]).includes("post-websocket"), true);
+
+  const snap = server.ccdxSnapshot();
+  assert.equal(snap.http_errors?.total || 0, 0);
 });

@@ -271,3 +271,217 @@ test("TLS handshake over CONNECT fails promptly if proxy closes the tunnel clean
   await assert.rejects(request(agent), /closed|disconnected|socket|ECONNRESET|TLS/i);
   assert.ok(Date.now() - started < 1500, "TLS handshake should not wait for full proxy timeout on EOF");
 });
+
+test("caller AbortSignal cancels a stalled HTTP CONNECT proxy handshake promptly and closes the socket", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  let receivedConnect = Promise.withResolvers();
+  let peerClosed = Promise.withResolvers();
+  const proxy = net.createServer(socket => {
+    openSockets.add(socket);
+    const closed = peerClosed;
+    const received = receivedConnect;
+    socket.once("close", () => { openSockets.delete(socket); closed.resolve(); });
+    socket.on("data", chunk => { if (String(chunk).startsWith("CONNECT ")) received.resolve(); });
+  });
+  const port = await listening(t, proxy);
+  const agent = createProxyAgent(resolveNetworkRoute({ env: { HTTPS_PROXY: `http://127.0.0.1:${port}` } }), { timeoutMs: 30_000 });
+  t.after(() => agent.destroy());
+
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("caller cancelled CONNECT"), { name: "AbortError", code: "ccdx_test_abort" });
+  const pending = new Promise((resolve, reject) => {
+    const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, signal: controller.signal }, res => {
+      res.resume(); resolve(res.statusCode);
+    });
+    req.on("error", reject);
+  });
+  await receivedConnect.promise;
+  const started = Date.now();
+  controller.abort(reason);
+  await assert.rejects(pending, error => error?.name === "AbortError" && error?.cause === reason);
+  assert.ok(Date.now() - started < 1000, "stalled CONNECT abort must not wait for 30s timeout");
+  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("proxy socket did not close promptly"))]);
+  assert.equal(openSockets.size, 0);
+  assert.equal(agent.totalSocketCount, 0);
+  assert.equal(Object.values(agent.sockets).flat().length, 0);
+  assert.equal(Object.values(agent.freeSockets).flat().length, 0);
+
+  // Direct createConnection({ signal }) invokes callback exactly once and closes the socket immediately.
+  receivedConnect = Promise.withResolvers();
+  peerClosed = Promise.withResolvers();
+  const directController = new AbortController();
+  let callbacks = 0;
+  const directResult = new Promise(resolve => {
+    agent.createConnection({ hostname: "chatgpt.com", port: 443, signal: directController.signal }, (error, socket) => {
+      callbacks++;
+      resolve({ error, socket });
+    });
+  });
+  await receivedConnect.promise;
+  const directStarted = Date.now();
+  directController.abort(reason);
+  const { error, socket } = await directResult;
+  assert.equal(error, reason);
+  assert.equal(socket, undefined);
+  assert.ok(Date.now() - directStarted < 1000);
+  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("direct createConnection socket did not close promptly"))]);
+  await delay(20);
+  assert.equal(callbacks, 1);
+  assert.equal(openSockets.size, 0);
+});
+
+test("caller AbortSignal cancels a stalled SOCKS5 handshake during greeting and connect phases", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  let stage = "stall-greeting";
+  let stalled = Promise.withResolvers();
+  let closed = Promise.withResolvers();
+  const proxy = net.createServer(socket => {
+    openSockets.add(socket);
+    socket.once("close", () => { openSockets.delete(socket); closed.resolve(); });
+    let phase = "greeting", buffer = Buffer.alloc(0);
+    socket.on("data", chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === "stall-greeting") {
+        if (buffer.length >= 3) stalled.resolve();
+        return;
+      }
+      if (phase === "greeting" && buffer.length >= 2 + buffer[1]) {
+        buffer = Buffer.alloc(0);
+        phase = "connect";
+        socket.write(Buffer.from([5, 0]));
+      } else if (phase === "connect" && buffer.length >= 7 + buffer[4]) {
+        stalled.resolve();
+      }
+    });
+  });
+  const port = await listening(t, proxy);
+  const agent = createProxyAgent(resolveNetworkRoute({ env: { HTTPS_PROXY: `socks5://127.0.0.1:${port}` } }), { timeoutMs: 30_000 });
+  t.after(() => agent.destroy());
+
+  for (const nextStage of ["stall-greeting", "stall-connect"]) {
+    stage = nextStage;
+    stalled = Promise.withResolvers();
+    closed = Promise.withResolvers();
+    const controller = new AbortController();
+    const pending = new Promise((resolve, reject) => {
+      const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, signal: controller.signal }, res => {
+        res.resume(); resolve(res.statusCode);
+      });
+      req.on("error", reject);
+    });
+    await stalled.promise;
+    const started = Date.now();
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.ok(Date.now() - started < 1000, `SOCKS5 ${nextStage} abort must not wait for 30s timeout`);
+    await Promise.race([closed.promise, delay(1000).then(() => assert.fail(`SOCKS5 ${nextStage} socket did not close promptly`))]);
+    assert.equal(openSockets.size, 0);
+    assert.equal(agent.totalSocketCount, 0);
+  }
+});
+
+test("caller AbortSignal cancels a stalled tunneled TLS handshake immediately after HTTP 200 CONNECT", { timeout: 5000 }, async t => {
+  const openSockets = new Set();
+  const sawClientHello = Promise.withResolvers();
+  const peerClosed = Promise.withResolvers();
+  const proxy = http.createServer();
+  proxy.on("connect", (_req, socket, head) => {
+    socket.allowHalfOpen = false;
+    openSockets.add(socket);
+    socket.once("close", () => { openSockets.delete(socket); peerClosed.resolve(); });
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) sawClientHello.resolve();
+    socket.on("data", chunk => { if (chunk.length) sawClientHello.resolve(); });
+  });
+  const port = await listening(t, proxy);
+  const agent = createProxyAgent(resolveNetworkRoute({ env: { HTTPS_PROXY: `http://127.0.0.1:${port}` } }), { timeoutMs: 30_000 });
+  t.after(() => agent.destroy());
+
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("caller cancelled TLS"), { name: "AbortError", code: "ccdx_tls_abort" });
+  const pending = new Promise((resolve, reject) => {
+    const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, signal: controller.signal }, res => {
+      res.resume(); resolve(res.statusCode);
+    });
+    req.on("error", reject);
+  });
+  await sawClientHello.promise;
+  const started = Date.now();
+  controller.abort(reason);
+  await assert.rejects(pending, error => error?.name === "AbortError" && error?.cause === reason);
+  assert.ok(Date.now() - started < 1000, "stalled tunneled TLS abort must not wait for 30s timeout");
+  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("tunneled TLS proxy socket did not close promptly"))]);
+  assert.equal(openSockets.size, 0);
+  assert.equal(agent.totalSocketCount, 0);
+});
+
+test("pre-aborted signal rejects without dialing the proxy and preserves pooled sockets", { timeout: 5000 }, async t => {
+  const targetPort = await target(t);
+  let tcpConnections = 0, connects = 0;
+  const proxy = http.createServer();
+  proxy.on("connection", () => { tcpConnections++; });
+  proxy.on("connect", (_req, socket, head) => {
+    connects++;
+    const peer = net.connect(targetPort, "127.0.0.1", () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) peer.write(head);
+      socket.pipe(peer);
+      peer.pipe(socket);
+    });
+    socket.on("close", () => peer.destroy());
+    peer.on("error", () => socket.destroy());
+  });
+  const port = await listening(t, proxy);
+  const agent = createProxyAgent(resolveNetworkRoute({ env: { HTTPS_PROXY: `http://127.0.0.1:${port}` } }), { timeoutMs: 30_000 });
+  t.after(() => agent.destroy());
+
+  const reason = Object.assign(new Error("already aborted"), { name: "AbortError", code: "ccdx_pre_abort" });
+  const preAborted = AbortSignal.abort(reason);
+
+  // 1. Pre-aborted https.get must not dial the proxy at all.
+  await assert.rejects(new Promise((resolve, reject) => {
+    const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, signal: preAborted }, res => {
+      res.resume(); resolve(res.statusCode);
+    });
+    req.on("error", reject);
+  }), error => error?.name === "AbortError" && error?.cause === reason);
+  await delay(20);
+  assert.equal(tcpConnections, 0);
+
+  // 2. Pre-aborted direct createConnection must not dial the proxy and invokes callback once.
+  let callbacks = 0;
+  const directErr = await new Promise(resolve => {
+    agent.createConnection({ hostname: "chatgpt.com", port: 443, signal: preAborted }, error => { callbacks++; resolve(error); });
+  });
+  assert.equal(directErr, reason);
+  assert.equal(callbacks, 1);
+  await delay(20);
+  assert.equal(tcpConnections, 0);
+
+  // 3. Normal non-aborted request with signal establishes one pooled tunnel; aborting after completion leaves pool intact.
+  const firstController = new AbortController();
+  const first = await new Promise((resolve, reject) => {
+    const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, headers: { authorization: "Bearer fixture-client" }, signal: firstController.signal }, res => {
+      let body = ""; res.on("data", chunk => body += chunk); res.on("end", () => resolve({ status: res.statusCode, body })); res.on("error", reject);
+    });
+    req.on("error", reject);
+  });
+  assert.deepEqual(first, { status: 200, body: "through-existing-proxy" });
+  assert.equal(connects, 1);
+  firstController.abort();
+  await delay(20);
+  const pooledSocket = agent.freeSockets[Object.keys(agent.freeSockets)[0]]?.[0];
+  assert.ok(pooledSocket && !pooledSocket.destroyed, "aborting a completed request's signal must not destroy the pooled socket");
+
+  // 4. Pre-aborted request on a warm agent preserves the pooled socket; next normal request reuses it.
+  await assert.rejects(new Promise((resolve, reject) => {
+    const req = https.get({ host: "chatgpt.com", path: "/fixture", agent, ca: certificate.ca, signal: preAborted }, res => {
+      res.resume(); resolve(res.statusCode);
+    });
+    req.on("error", reject);
+  }), error => error?.name === "AbortError" && error?.cause === reason);
+  assert.equal(pooledSocket.destroyed, false, "pre-aborted request must not poison an idle pooled socket");
+  const second = await request(agent);
+  assert.deepEqual(second, { status: 200, body: "through-existing-proxy" });
+  assert.equal(connects, 1, "subsequent request must reuse the pooled tunnel");
+});

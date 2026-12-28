@@ -183,6 +183,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
             if (error?.code === "ENOENT") incomplete = true;
           }
           if (incomplete) {
+            assertCodexClosed(opts);
             missingCertificate = true;
             removeRemnantCredentials(credentialDirectory, paths.directory);
           }

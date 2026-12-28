@@ -785,6 +785,12 @@ export function createAdapterHandler(options = {}) {
 
 // Public server entry point.
 
+const UNSUPPORTED_UPGRADE_HEADERS = Object.freeze({
+  Upgrade: "HTTP/1.1",
+  Connection: "Upgrade, close",
+  "Content-Length": "0",
+});
+
 const UNSUPPORTED_UPGRADE_RESPONSE =
   "HTTP/1.1 426 Upgrade Required\r\n" +
   "Upgrade: HTTP/1.1\r\n" +
@@ -793,32 +799,39 @@ const UNSUPPORTED_UPGRADE_RESPONSE =
   "\r\n";
 
 const WEBSOCKET_UPGRADE_TOKEN_RE = /^[Ww][Ee][Bb][Ss][Oo][Cc][Kk][Ee][Tt]$/;
+const CONNECTION_UPGRADE_TOKEN_RE = /^[Uu][Pp][Gg][Rr][Aa][Dd][Ee]$/;
 
-// RFC 6455 §4.2.1 restricts WebSocket upgrades to GET requests carrying an
-// ASCII case-insensitive `websocket` token in `Upgrade`. Other upgrade offers
-// (such as `Upgrade: h2c` from Java/Ktor/JetBrains/curl clients or non-GET
-// requests) fall through to Node's HTTP/1.1 request pipeline per RFC 9110 §7.8
-// and RFC 9113 §3.2.
-export function shouldHandleAdapterUpgrade(req) {
-  if (typeof req?.method !== "string" || req.method.toUpperCase() !== "GET") return false;
-  const upgrade = req?.headers?.upgrade;
-  const values = Array.isArray(upgrade) ? upgrade : typeof upgrade === "string" ? [upgrade] : [];
+function headerContainsToken(headerValue, tokenRe) {
+  const values = Array.isArray(headerValue)
+    ? headerValue
+    : typeof headerValue === "string"
+      ? [headerValue]
+      : [];
   for (const value of values) {
     if (typeof value !== "string") continue;
     for (const token of value.split(",")) {
-      if (WEBSOCKET_UPGRADE_TOKEN_RE.test(token.trim())) return true;
+      if (tokenRe.test(token.trim())) return true;
     }
   }
   return false;
 }
 
-export function refuseUnsupportedUpgrade(socket, { destroyTimeoutMs = 1000 } = {}) {
-  if (!socket) return;
-  socket.on?.("error", () => {});
-  if (socket.destroyed || !socket.writable) {
-    socket.destroy?.();
-    return;
-  }
+function hasConnectionUpgrade(req) {
+  return headerContainsToken(req?.headers?.connection, CONNECTION_UPGRADE_TOKEN_RE);
+}
+
+// RFC 6455 §4.2.1 restricts WebSocket upgrades to GET requests carrying an
+// ASCII case-insensitive `websocket` token in `Upgrade`. Other upgrade offers
+// (such as `Upgrade: h2c` from Java/Ktor/JetBrains/curl clients or non-GET
+// requests) fall through to Node's HTTP/1.1 request pipeline per RFC 9110 §7.8
+// and RFC 9113 §3.2 across all supported Node versions (>= 22.15.0).
+export function shouldHandleAdapterUpgrade(req) {
+  if (typeof req?.method !== "string" || req.method.toUpperCase() !== "GET") return false;
+  return headerContainsToken(req?.headers?.upgrade, WEBSOCKET_UPGRADE_TOKEN_RE);
+}
+
+function scheduleSocketDestroy(socket, destroyTimeoutMs = 1000) {
+  if (!socket || socket.destroyed) return () => {};
   const timeoutMs = Number.isFinite(destroyTimeoutMs) && destroyTimeoutMs > 0 ? destroyTimeoutMs : 1000;
   let timer = setTimeout(() => {
     timer = null;
@@ -832,10 +845,39 @@ export function refuseUnsupportedUpgrade(socket, { destroyTimeoutMs = 1000 } = {
     }
   };
   socket.once?.("close", clearTimer);
+  return clearTimer;
+}
+
+export function refuseUnsupportedUpgrade(socket, { destroyTimeoutMs = 1000 } = {}) {
+  if (!socket) return;
+  socket.on?.("error", () => {});
+  if (socket.destroyed || !socket.writable) {
+    socket.destroy?.();
+    return;
+  }
+  const clearTimer = scheduleSocketDestroy(socket, destroyTimeoutMs);
   try {
     socket.setNoDelay?.(true);
     socket.resume?.();
     socket.end(UNSUPPORTED_UPGRADE_RESPONSE);
+  } catch {
+    clearTimer();
+    socket.destroy?.();
+  }
+}
+
+function refuseUnsupportedUpgradeResponse(res, { destroyTimeoutMs = 1000 } = {}) {
+  const socket = res?.socket;
+  if (!socket || socket.destroyed || !socket.writable || res.destroyed || res.writableEnded) {
+    socket?.destroy?.();
+    return;
+  }
+  const clearTimer = scheduleSocketDestroy(socket, destroyTimeoutMs);
+  try {
+    socket.setNoDelay?.(true);
+    res.sendDate = false;
+    res.writeHead(426, UNSUPPORTED_UPGRADE_HEADERS);
+    res.end();
   } catch {
     clearTimer();
     socket.destroy?.();
@@ -851,7 +893,20 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
     ? createTerminalActivityIndicator({ theme: options.terminalAnimationTheme })
     : options.terminalActivity;
   const handler = createAdapterHandler({ ...options, terminalActivity });
-  const server = http.createServer({ shouldUpgradeCallback: shouldHandleAdapterUpgrade }, handler);
+  // Refuse unsupported WebSocket upgrades directly at the HTTP request entry
+  // without attaching a server "upgrade" listener. Leaving listenerCount("upgrade")
+  // at 0 makes Node's HTTP/1.1 parser route non-WebSocket upgrade offers (e.g.
+  // `Upgrade: h2c` and non-GET requests) to the normal request handler across
+  // all supported Node versions (>= 22.15.0), including runtimes that predate
+  // `http.createServer({ shouldUpgradeCallback })`.
+  const requestListener = (req, res) => {
+    if (hasConnectionUpgrade(req) && shouldHandleAdapterUpgrade(req)) {
+      refuseUnsupportedUpgradeResponse(res);
+      return;
+    }
+    return handler(req, res);
+  };
+  const server = http.createServer(requestListener);
   server.ccdxSnapshot = handler.snapshot;
   server.ccdxActivityProbe = handler.activityProbe;
   server.ccdxSubscribeActivity = handler.subscribeActivity;
@@ -874,14 +929,6 @@ export async function startAdapter(port = 2026, host = "127.0.0.1", options = {}
   };
   if (options.rebindable) server.ccdxCleanup = cleanupTerminalActivity;
   else server.on("close", cleanupTerminalActivity);
-
-  server.on("upgrade", (_req, socket) => {
-    // The responses_websockets upgrade expects a server-push protocol that this
-    // adapter does not implement. Flush RFC 9110 426 Upgrade Required cleanly
-    // before closing so clients fall back to HTTP SSE on the first attempt
-    // without TCP-RST retry storms or unhandled socket error events.
-    refuseUnsupportedUpgrade(socket);
-  });
 
   return new Promise((resolve, reject) => {
     const onListenError = (e) => {

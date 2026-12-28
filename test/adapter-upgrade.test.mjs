@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,16 +13,7 @@ const HTTP2_SETTINGS_VALUE = Buffer.from([
   0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
 ]).toString("base64url");
 
-function supportsShouldUpgradeCallback() {
-  const probe = () => false;
-  return http.createServer({ shouldUpgradeCallback: probe }).shouldUpgradeCallback === probe;
-}
-
-const SHOULD_UPGRADE_CALLBACK_SKIP = supportsShouldUpgradeCallback()
-  ? false
-  : "Node runtime does not support http.createServer shouldUpgradeCallback";
-
-function rawUpgradeRequest(port, { extraBytes = "", upgradeHeaders = ["Upgrade: websocket"] } = {}) {
+function rawUpgradeRequest(port, { extraBytes = "", upgradeHeaders = ["Upgrade: websocket"], connectionHeader = "Connection: Upgrade" } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
     const chunks = [];
@@ -35,16 +25,15 @@ function rawUpgradeRequest(port, { extraBytes = "", upgradeHeaders = ["Upgrade: 
       resolve({ response: Buffer.concat(chunks).toString("utf8"), closedCleanly });
     });
     socket.on("connect", () => {
-      socket.write(
+      const head =
         "GET /v1/responses HTTP/1.1\r\n" +
         `Host: 127.0.0.1:${port}\r\n` +
         `${upgradeHeaders.join("\r\n")}\r\n` +
-        "Connection: Upgrade\r\n" +
+        `${connectionHeader}\r\n` +
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
         "Sec-WebSocket-Version: 13\r\n" +
-        "\r\n" +
-        extraBytes,
-      );
+        "\r\n";
+      socket.write(Buffer.isBuffer(extraBytes) ? Buffer.concat([Buffer.from(head), extraBytes]) : head + extraBytes);
     });
   });
 }
@@ -325,18 +314,21 @@ test("shouldHandleAdapterUpgrade matches only GET requests with an exact ASCII w
   }
 });
 
-test("startAdapter refuses mixed-case and multi-token GET WebSocket upgrades with RFC 9110 426", { timeout: 10000 }, async t => {
+test("startAdapter refuses mixed-case, multi-token, and pipelined GET WebSocket upgrades with RFC 9110 426", { timeout: 10000 }, async t => {
   const server = await startAdapter(0, "127.0.0.1", { log: () => {}, terminalActivity: null });
   t.after(() => closeHttpServer(server));
   const port = server.address().port;
 
-  for (const upgradeHeaders of [
-    ["Upgrade: WebSocket"],
-    ["Upgrade: h2c, WebSocket"],
-    ["Upgrade: h2c", "Upgrade: WebSocket"],
+  for (const options of [
+    { upgradeHeaders: ["Upgrade: WebSocket"] },
+    { upgradeHeaders: ["Upgrade: h2c, WebSocket"] },
+    { upgradeHeaders: ["Upgrade: h2c", "Upgrade: WebSocket"] },
+    { upgradeHeaders: ["Upgrade: websocket"], connectionHeader: "Connection: keep-alive, Upgrade" },
+    { upgradeHeaders: ["Upgrade: websocket"], extraBytes: Buffer.from([0x81, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0d, 0x0a]) },
+    { upgradeHeaders: ["Upgrade: websocket"], extraBytes: `GET ${ADAPTER_HEALTH_PATH} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n` },
   ]) {
-    const result = await rawUpgradeRequest(port, { upgradeHeaders });
-    assert.equal(result.closedCleanly, true, `expected clean close for ${upgradeHeaders.join(" | ")}`);
+    const result = await rawUpgradeRequest(port, options);
+    assert.equal(result.closedCleanly, true, `expected clean close for ${options.upgradeHeaders.join(" | ")}`);
     assert.match(result.response, /^HTTP\/1\.1 426 Upgrade Required\r\n/);
     assert.match(result.response, /\r\nUpgrade: HTTP\/1\.1\r\n/);
     assert.match(result.response, /\r\nConnection: Upgrade, close\r\n/);
@@ -348,10 +340,10 @@ test("startAdapter refuses mixed-case and multi-token GET WebSocket upgrades wit
   assert.equal(snap.http_errors?.history?.total || 0, 0);
 });
 
-test("startAdapter serves GET h2c upgrade offers over HTTP/1.1 with keep-alive socket reuse", { timeout: 10000, skip: SHOULD_UPGRADE_CALLBACK_SKIP }, async t => {
+test("startAdapter serves GET h2c upgrade offers and non-upgrade headers over HTTP/1.1 with keep-alive socket reuse", { timeout: 10000 }, async t => {
   const server = await startAdapter(0, "127.0.0.1", { log: () => {}, terminalActivity: null });
   t.after(() => closeHttpServer(server));
-  assert.equal(server.shouldUpgradeCallback, shouldHandleAdapterUpgrade);
+  assert.equal(server.listenerCount("upgrade"), 0);
   const port = server.address().port;
 
   const client = createPersistentClient(port);
@@ -390,11 +382,21 @@ test("startAdapter serves GET h2c upgrade offers over HTTP/1.1 with keep-alive s
   assert.equal(third.statusCode, 200);
   assert.equal(JSON.parse(third.body).ok, true);
 
+  // Per RFC 9110 §7.8, an Upgrade header without `Connection: upgrade` is not an upgrade request.
+  const fourth = await client.send(
+    `GET ${ADAPTER_HEALTH_PATH} HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Upgrade: websocket\r\n" +
+    "\r\n",
+  );
+  assert.equal(fourth.statusCode, 200);
+  assert.equal(JSON.parse(fourth.body).ok, true);
+
   const snap = server.ccdxSnapshot();
   assert.equal(snap.http_errors?.total || 0, 0);
 });
 
-test("startAdapter serves POST requests with h2c or websocket Upgrade headers over HTTP/1.1", { timeout: 10000, skip: SHOULD_UPGRADE_CALLBACK_SKIP }, async t => {
+test("startAdapter serves POST requests with h2c or websocket Upgrade headers over HTTP/1.1", { timeout: 10000 }, async t => {
   const receivedBodies = [];
   const server = await startAdapter(0, "127.0.0.1", {
     log: () => {},

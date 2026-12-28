@@ -1247,3 +1247,205 @@ test("proxyCopilotResponses rejects late first semantic output, late terminal fr
     }
   }
 });
+
+test("CCUI panel finishes as interrupted when response.completed is parsed but never delivered, and complete/live only when delivered", async () => {
+  const encoder = new TextEncoder();
+  const makeMockRes = (chunks, { failWrite = false } = {}) => Object.assign(new EventEmitter(), {
+    destroyed: false,
+    writableEnded: false,
+    headersSent: false,
+    writeHead() { this.headersSent = true; return this; },
+    write(chunk) {
+      if (failWrite) {
+        this.destroyed = true;
+        queueMicrotask(() => this.emit("close"));
+        return false;
+      }
+      chunks.push(Buffer.from(chunk));
+      return true;
+    },
+    end(chunk) {
+      if (chunk !== undefined && !failWrite) chunks.push(Buffer.from(chunk));
+      this.writableEnded = true;
+    },
+  });
+  const makeCcuiRecorder = () => {
+    const finishes = [];
+    return {
+      finishes,
+      projection: () => ({
+        event(_type, event) { return event; },
+        finish(status, continuation) { finishes.push({ status, continuation }); },
+      }),
+    };
+  };
+
+  // 1. response.completed parsed in transformer.push, then preludeDeadline expires before forwardFrame:
+  // client receives response.failed (stream_idle_timeout) and CCUI must finish as "interrupted", not "complete".
+  {
+    let nowCalls = 0;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ccui = makeCcuiRecorder();
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    const completedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setImmediate(resolve));
+          controller.enqueue(encoder.encode(completedSse));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        ccuiProjection: ccui.projection,
+        // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = pre-push (4900), 4+ = post-push (5001 >= 5000).
+        now: () => {
+          nowCalls += 1;
+          return nowCalls === 1 ? 0 : nowCalls <= 3 ? 4900 : 5001;
+        },
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.match(output, /event: response\.failed/);
+      assert.match(output, /stream_idle_timeout/);
+      assert.doesNotMatch(output, /event: response\.completed/);
+      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 2. response.completed parsed in transformer.finish() on EOF (no trailing blank line), then preludeDeadline expires before forwardFrame.
+  {
+    let nowCalls = 0;
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ccui = makeCcuiRecorder();
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    const eofCompletedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}`;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise((resolve) => setImmediate(resolve));
+          controller.enqueue(encoder.encode(eofCompletedSse));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        ccuiProjection: ccui.projection,
+        // Calls: 1 = init (0), 2..5 = first chunk + updatePreludeTimeout (4900), 6 = EOF pre-finish (4900), 7+ = EOF post-finish (5001).
+        now: () => {
+          nowCalls += 1;
+          return nowCalls === 1 ? 0 : nowCalls <= 6 ? 4900 : 5001;
+        },
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.equal(abort.reason, "stream_idle_timeout");
+      assert.match(output, /event: response\.failed/);
+      assert.doesNotMatch(output, /event: response\.completed/);
+      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 3. response.completed parsed but client write fails before delivery -> CCUI must finish as "interrupted".
+  {
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks, { failWrite: true });
+    const abort = createRequestAbort(req, res);
+    const ccui = makeCcuiRecorder();
+    const ctx = prepareResponsesRequest({ model: "gpt-5.6-sol", stream: true, input: "hello" }, { copilotBoundary: false });
+    ctx.surface = "responses";
+    const completedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(completedSse));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        ccuiProjection: ccui.projection,
+      });
+      assert.deepEqual(outcome, { successful: false, compacted: false });
+      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
+    } finally {
+      abort.cleanup();
+    }
+  }
+
+  // 4. Normally delivered response.completed (both plain and client tool-call continuation) still finishes CCUI as "complete" / "live".
+  for (const variant of [
+    {
+      name: "plain completed",
+      event: completedEvent(),
+      expectedStatus: "complete",
+      expectContinuation: false,
+    },
+    {
+      name: "completed with pending client tool call",
+      event: {
+        type: "response.completed",
+        response: {
+          id: "resp_tool_live",
+          status: "completed",
+          output: [{ type: "function_call", call_id: "call_ccui_1", name: "read", arguments: "{}" }],
+        },
+      },
+      expectedStatus: "live",
+      expectContinuation: true,
+    },
+  ]) {
+    const chunks = [];
+    const req = new EventEmitter();
+    const res = makeMockRes(chunks);
+    const abort = createRequestAbort(req, res);
+    const ccui = makeCcuiRecorder();
+    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
+    ctx.surface = "responses";
+    const completedSse = `event: response.completed\ndata: ${JSON.stringify(variant.event)}\n\n`;
+    try {
+      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(completedSse));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
+        abort,
+        signal: abort.signal,
+        streamIdleTimeoutMs: 5000,
+        ccuiProjection: ccui.projection,
+      });
+      const output = Buffer.concat(chunks).toString("utf8");
+      assert.deepEqual(outcome, { successful: true, compacted: false }, variant.name);
+      assert.match(output, /event: response\.completed/, variant.name);
+      assert.equal(ccui.finishes.length, 1, variant.name);
+      assert.equal(ccui.finishes[0].status, variant.expectedStatus, variant.name);
+      if (variant.expectContinuation) {
+        assert.equal(ccui.finishes[0].continuation?.responseId, "resp_tool_live", variant.name);
+        assert.deepEqual([...ccui.finishes[0].continuation.pendingCallIds], ["call_ccui_1"], variant.name);
+      } else {
+        assert.equal(ccui.finishes[0].continuation, null, variant.name);
+      }
+    } finally {
+      abort.cleanup();
+    }
+  }
+});

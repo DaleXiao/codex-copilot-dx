@@ -478,7 +478,8 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       preludeBytes = 0;
       preludeHasTerminal = false;
       if (!retrying && activeCcui) {
-        const outcome = ccuiResponseOutcome(streamState.completed?.response);
+        const deliveredCompleted = terminalWritten && !streamState.failure ? streamState.completed?.response : null;
+        const outcome = ccuiResponseOutcome(deliveredCompleted);
         activeCcui.finish(outcome.status, outcome.continuation);
         activeCcui = null;
       }

@@ -842,7 +842,7 @@ export function createResponsesHandler(options) {
           onUpstreamStart: startUpstreamTimeout, onStreamStart: startStream, releaseRequest: releaseUpstreamPayload,
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
           importCompactionMappings: compactionContext?.importMappings, reserveHistory: releaseRequest.reserveResponseHistory,
-          streamIdleTimeoutMs, keepaliveIntervalMs,
+          streamIdleTimeoutMs, keepaliveIntervalMs, now,
           reasoningIncluded: resolveReasoningIncludedScope(provider, routePlan, upstreamModel, req.headers, prepared.body),
           ...(options.reasoningIncludedCache ? { reasoningIncludedCache: options.reasoningIncludedCache } : {}),
           ...(options.responsesPayloadOptions ? { payloadOptions: options.responsesPayloadOptions } : {}),

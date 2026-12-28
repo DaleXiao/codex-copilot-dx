@@ -651,6 +651,56 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
       upstreamBody: { error: { type: "not_found_error", message: "Insufficient permissions; secret-leak-check" } },
       expectedCode: "permission_denied",
     },
+    {
+      label: "compaction_unavailable with Invalid API key prose",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "Invalid API key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "compaction_unavailable with Access denied prose",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "Access denied; secret-leak-check" } },
+      expectedCode: "permission_denied",
+    },
+    {
+      label: "compaction_unavailable with missing model prose",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "The model 'gpt-5-compact-test' does not exist; secret-leak-check" } },
+      expectedCode: "model_not_found",
+    },
+    {
+      label: "compaction_unavailable with missing deployment prose",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "Deployment 'gpt-5-compact-test' not found; secret-leak-check" } },
+      expectedCode: "deployment_not_found",
+    },
+    {
+      label: "unsupported_compaction with reversed API key is invalid prose",
+      upstreamBody: { error: { code: "unsupported_compaction", message: "API key is invalid; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with API key is invalid prose",
+      upstreamBody: { error: { type: "not_found_error", message: "API key is invalid; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with API key is missing prose",
+      upstreamBody: { error: { type: "not_found_error", message: "API key is missing; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with Missing API key prose",
+      upstreamBody: { error: { type: "not_found_error", message: "Missing API key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with revoked x-api-key prose",
+      upstreamBody: { error: { type: "not_found_error", message: "The x-api-key was revoked; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with API key not found prose",
+      upstreamBody: { error: { type: "not_found_error", message: "API key not found; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
   ];
 
   for (const entry of passthroughCases) {
@@ -737,6 +787,8 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
   // Real Custom API adapter STILL falls back on route/plain/HTML 404s even when the source name contains "Not Found".
   for (const routeFailure of [
     () => Response.json({ error: { message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
+    () => Response.json({ error: { code: "compaction_unavailable", message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
+    () => Response.json({ error: { code: "compaction_unavailable", message: "Route not found: API key is invalid" } }, { status: 404 }),
     () => Response.json({ error: { type: "not_found_error", message: "Not found" } }, { status: 404 }),
     () => Response.json({ error: { type: "not_found_error", message: "Route not found: unauthorized" } }, { status: 404 }),
     () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }),
@@ -799,7 +851,11 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
     { error: { code: "compaction_unavailable", type: "deployment_not_found", message: "Deployment not found" } },
     { error: { code: "compaction_unavailable", type: "authentication_error", message: "Authentication error" } },
     { error: { code: "compaction_unavailable", type: "permission_denied", message: "Permission denied" } },
+    { error: { code: "compaction_unavailable", message: "Invalid API key" } },
     { error: { type: "not_found_error", message: "Invalid API key" } },
+    { error: { type: "not_found_error", message: "API key is invalid" } },
+    { error: { type: "not_found_error", message: "API key is missing" } },
+    { error: { type: "not_found_error", message: "Missing API key" } },
     { error: { type: "not_found_error", message: "Access denied" } },
   ]) {
     let summaryHits = 0;

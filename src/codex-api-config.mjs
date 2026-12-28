@@ -3,7 +3,7 @@ import path from "node:path";
 import { codexTomlStatements, parseCodexToml, validateManagedConfigEdit } from "./config-toml.mjs";
 import { codexPaths } from "./codex-paths.mjs";
 import { accessSettingsPath, accessError } from "./access-settings.mjs";
-import { readBoundedFileSync } from "./bounded-file.mjs";
+import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { withFileLockSync } from "./lock.mjs";
 import { hasInitialCodexModel, INITIAL_CODEX_EFFORT, INITIAL_CODEX_MODEL } from "./models.mjs";
 import { CODEX_OWNER_LIMIT, CODEX_ROUTE_CONFIG_FIELDS, commitCodexConfigTransaction, hasCodexConfigTransaction,
@@ -14,7 +14,7 @@ function retainsCodexSignIn(config, directory, env) {
   if (["keyring", "auto"].includes(config.cli_auth_credentials_store) || config.forced_login_method
     || config.forced_chatgpt_workspace_id || ["CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"].some(key => env[key])) return true;
   try {
-    const auth = JSON.parse(readBoundedFileSync(path.join(directory, "auth.json"), { encoding: "utf8", maxBytes: 1024 * 1024 }));
+    const auth = parseUtf8Json(readBoundedFileSync(path.join(directory, "auth.json"), { encoding: "utf8", maxBytes: 1024 * 1024 }));
     return Boolean(auth?.auth_mode || auth?.tokens || auth?.OPENAI_API_KEY);
   } catch (error) {
     if (error.code === "ENOENT") return false;
@@ -32,7 +32,7 @@ export function codexBaseUrlManaged(options = {}) {
   const journal = path.join(path.dirname(accessSettingsPath(options)), "codex-gateway-owner.json");
   if (hasCodexConfigTransaction(journal)) return true;
   try {
-    const owner = JSON.parse(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT }));validateOwner(owner);
+    const owner = parseUtf8Json(readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT }));validateOwner(owner);
     return owner?.version === 2 && Object.hasOwn(owner, "base");
   } catch (error) { if (error.code === "ENOENT") return false;throw accessError("ccdx_codex_config_invalid", 409); }
 }
@@ -58,7 +58,7 @@ function retireQualifiedCache(models, options) {
   if (aliases.size !== models.length) return () => {};
   const file = path.join(codexPaths(options).directory, "models_cache.json"), backup = file + ".ccdx-qualified.bak";
   let bytes, cache;
-  try { bytes = readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024 });cache = JSON.parse(bytes.toString("utf8")); }
+  try { bytes = readBoundedFileSync(file, { maxBytes: 8 * 1024 * 1024 });cache = parseUtf8Json(bytes.toString("utf8")); }
   catch (error) { if (error.code === "ENOENT" || error instanceof SyntaxError) return () => {};throw accessError("ccdx_codex_catalog_cache_unavailable", 409); }
   if (!Array.isArray(cache.models) || cache.models.length !== aliases.size || !cache.models.every(model => typeof model?.slug === "string" && aliases.has(model.slug))
     || new Set(cache.models.map(model => model.slug)).size !== aliases.size) return () => {};
@@ -90,7 +90,7 @@ export function configureCodexApi({ baseUrl, apiKey, model, native = false, nati
       if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409);
       newConfig = true;
     }
-    try { ownerText = readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT });owner = JSON.parse(ownerText); }
+    try { ownerText = readBoundedFileSync(journal, { encoding: "utf8", maxBytes: CODEX_OWNER_LIMIT });owner = parseUtf8Json(ownerText); }
     catch (error) { if (error.code !== "ENOENT") throw accessError("ccdx_codex_config_invalid", 409); }
     let config;try { config = parseCodexToml(content); } catch { throw accessError("ccdx_codex_config_invalid", 409); }
     validateOwner(owner);

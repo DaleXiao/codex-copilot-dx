@@ -1018,6 +1018,85 @@ test("Bark Codex incremental cursor preserves partial lines, retries transient f
   for (let attempt = 0; delivered.length < 2 && attempt < 80; attempt++) await delay(25);
   await delay(80);
   assert.equal(delivered.length, 2, "truncated file must reset cursor and deliver the new completion");
+
+  // In-place rewrite (same inode) with a new session header, new completion, and trailing logs larger than old offset.
+  const statBeforeLargerRewrite = await fs.stat(rollout);
+  const largerRewrite = line({ type: "session_meta", payload: { id: "cursor-session-3", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 3000).toISOString(),
+      payload: { type: "task_complete", turn_id: "t3", root_turn_id: "t3", duration_ms: 1000, last_agent_message: "rewritten longer" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 3100).toISOString(),
+      payload: { type: "agent_message", message: "p".repeat(statBeforeLargerRewrite.size + 512) },
+    });
+  await fs.writeFile(rollout, largerRewrite);
+  const statAfterLargerRewrite = await fs.stat(rollout);
+  assert.equal(statAfterLargerRewrite.ino, statBeforeLargerRewrite.ino, "in-place fs.writeFile should preserve inode");
+  assert.ok(statAfterLargerRewrite.size > statBeforeLargerRewrite.size, "rewritten file must exceed previous offset");
+  for (let attempt = 0; delivered.length < 3 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 3, "in-place rewrite growing past previous offset must rescan bounded tail and deliver");
+
+  // In-place rewrite of a >64 KiB file preserving the exact first 64 KiB prefix while changing bytes before old offset.
+  const sharedPrefix = line({ type: "session_meta", payload: { id: "cursor-session-large", source: "vscode" } })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4000).toISOString(),
+      payload: { type: "agent_message", message: "a".repeat(70 * 1024) },
+    });
+  const largeInitial = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4100).toISOString(),
+      payload: { type: "task_complete", turn_id: "t4", root_turn_id: "t4", duration_ms: 1000, last_agent_message: "large-1" },
+    });
+  await fs.writeFile(rollout, largeInitial);
+  for (let attempt = 0; delivered.length < 4 && attempt < 80; attempt++) await delay(25);
+  assert.equal(delivered.length, 4);
+
+  const statBeforeLargeAnchorRewrite = await fs.stat(rollout);
+  const largeRewritten = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4200).toISOString(),
+      payload: { type: "task_complete", turn_id: "t5", root_turn_id: "t5", duration_ms: 1000, last_agent_message: "large-2" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4300).toISOString(),
+      payload: { type: "agent_message", message: "b".repeat(2048) },
+    });
+  await fs.writeFile(rollout, largeRewritten);
+  const statAfterLargeAnchorRewrite = await fs.stat(rollout);
+  assert.equal(statAfterLargeAnchorRewrite.ino, statBeforeLargeAnchorRewrite.ino);
+  assert.ok(statAfterLargeAnchorRewrite.size > statBeforeLargeAnchorRewrite.size);
+  for (let attempt = 0; delivered.length < 5 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 5, "boundary anchor mismatch beyond 64 KiB prefix must detect in-place rewrite and deliver");
+
+  // Exact-same-size in-place rewrite (same inode, same byte size, newer mtime, different boundary content).
+  const statBeforeSameSize = await fs.stat(rollout);
+  const sameSizeRewrite = sharedPrefix
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4400).toISOString(),
+      payload: { type: "task_complete", turn_id: "t6", root_turn_id: "t6", duration_ms: 1000, last_agent_message: "large-3" },
+    })
+    + line({
+      type: "event_msg",
+      timestamp: new Date(clock + 4500).toISOString(),
+      payload: { type: "agent_message", message: "c".repeat(2048) },
+    });
+  assert.equal(Buffer.byteLength(sameSizeRewrite), statBeforeSameSize.size, "same-size rewrite must match previous byte size");
+  await fs.writeFile(rollout, sameSizeRewrite);
+  const bumpedMtime = new Date(Math.ceil(statBeforeSameSize.mtimeMs) + 2000);
+  await fs.utimes(rollout, bumpedMtime, bumpedMtime);
+  for (let attempt = 0; delivered.length < 6 && attempt < 80; attempt++) await delay(25);
+  await delay(80);
+  assert.equal(delivered.length, 6, "same-size in-place rewrite with changed boundary content must rescan and deliver");
 });
 
 test("Bark rolling recency floor suppresses stale Claude and Antigravity events after >24h uptime while allowing fresh completions", async t => {

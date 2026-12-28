@@ -19,6 +19,8 @@ const MAX_EVENT_AGE_MS = 60 * 60 * 1000;
 const LEDGER_TTL_MS = 86400000;
 const MAX_LEDGER_ENTRIES = 512;
 const MAX_LEDGER_BYTES = 128 * 1024;
+const CURSOR_HEAD_BYTES = 64 * 1024;
+const CURSOR_ANCHOR_BYTES = 512;
 const DEFAULTS = { enabled: false, minutes: DEFAULT_MINUTES, minimum_minutes: DEFAULT_MINUTES, title: "", body: "", include_session_name: false, language: "en" };
 const ID = /^[a-zA-Z0-9-]{1,120}$/;
 const ROLLOUT = /^rollout-[^/\\]+\.jsonl$/;
@@ -63,6 +65,57 @@ function record(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+function digestBytes(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+async function readBoundaryHash(handle, offset, length, tail, tailStart, tailBytesRead) {
+  if (length <= 0 || offset < length) return null;
+  const start = offset - length;
+  if (tail && start >= tailStart && offset <= tailStart + tailBytesRead) {
+    return digestBytes(tail.subarray(start - tailStart, offset - tailStart));
+  }
+  const buf = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buf, 0, length, start);
+  return bytesRead === length ? digestBytes(buf) : null;
+}
+
+async function canResumeCodexCursor(handle, current, previous, head, headBytesRead) {
+  if (!previous
+    || !Number.isFinite(current.ino) || current.ino === 0
+    || previous.ino !== current.ino
+    || !Number.isSafeInteger(previous.offset) || previous.offset <= 0 || previous.offset > current.size
+    || !Number.isSafeInteger(previous.headLen) || previous.headLen <= 0
+    || previous.headLen > previous.offset || previous.headLen > headBytesRead
+    || typeof previous.headHash !== "string") {
+    return false;
+  }
+  if (digestBytes(head.subarray(0, previous.headLen)) !== previous.headHash) return false;
+  if (previous.offset > previous.headLen) {
+    if (!Number.isSafeInteger(previous.anchorLen) || previous.anchorLen <= 0
+      || previous.anchorLen > previous.offset || typeof previous.anchorHash !== "string") {
+      return false;
+    }
+    const anchorHash = await readBoundaryHash(handle, previous.offset, previous.anchorLen);
+    if (anchorHash !== previous.anchorHash) return false;
+  }
+  return true;
+}
+
+async function buildCodexCursor(handle, ino, offset, head, headBytesRead, tail, tailStart, tailBytesRead) {
+  if (!Number.isSafeInteger(offset) || offset <= 0) return { ino };
+  const headLen = Math.min(offset, headBytesRead, CURSOR_HEAD_BYTES);
+  if (headLen <= 0) return { ino };
+  const headHash = digestBytes(head.subarray(0, headLen));
+  const anchorLen = offset > headLen ? Math.min(offset, CURSOR_ANCHOR_BYTES) : 0;
+  let anchorHash = null;
+  if (anchorLen > 0) {
+    anchorHash = await readBoundaryHash(handle, offset, anchorLen, tail, tailStart, tailBytesRead);
+    if (!anchorHash) return { ino };
+  }
+  return { ino, offset, headLen, headHash, anchorLen, anchorHash };
+}
+
 async function completions(file, floor, previous) {
   const stat = await files.lstat(file);
   if (!stat.isFile() || !stat.size) return null;
@@ -70,7 +123,7 @@ async function completions(file, floor, previous) {
   try {
     const current = await handle.stat();
     if (!current.isFile() || current.ino !== stat.ino || !current.size) return null;
-    const head = Buffer.alloc(Math.min(current.size, 64 * 1024));
+    const head = Buffer.alloc(Math.min(current.size, CURSOR_HEAD_BYTES));
     const { bytesRead } = await handle.read(head, 0, head.length, 0);
     const firstNewline = head.indexOf(0x0a, 0);
     if (firstNewline === -1 || firstNewline >= bytesRead) return null;
@@ -78,30 +131,30 @@ async function completions(file, floor, previous) {
     const meta = record(first), source = meta?.payload?.source;
     if (meta?.type !== "session_meta" || !ID.test(meta.payload?.id || "")) return null;
     if (source && typeof source === "object" && Object.hasOwn(source, "subagent") || source === "subagent") {
-      return { events: [], ino: current.ino, offset: undefined };
+      return { events: [], cursor: { ino: current.ino } };
     }
-    const canResume = Boolean(
-      previous
-      && Number.isFinite(current.ino) && current.ino !== 0
-      && previous.ino === current.ino
-      && Number.isSafeInteger(previous.offset)
-      && previous.offset >= 0
-      && previous.offset <= current.size,
-    );
+    const canResume = await canResumeCodexCursor(handle, current, previous, head, bytesRead);
     const readStart = canResume
       ? Math.max(previous.offset, current.size - MB)
       : Math.max(0, current.size - MB);
     const length = current.size - readStart;
-    if (length <= 0) return { events: [], ino: current.ino, offset: previous.offset };
+    if (length <= 0) {
+      const { stamp: _stamp, ...preserved } = previous;
+      return { events: [], cursor: preserved };
+    }
     const tail = Buffer.alloc(length);
     const read = await handle.read(tail, 0, tail.length, readStart);
-    const fallbackOffset = canResume && readStart === previous.offset
-      ? previous.offset
-      : readStart === 0 ? 0 : undefined;
-    if (read.bytesRead <= 0) return { events: [], ino: current.ino, offset: fallbackOffset };
+    const preservePreviousCursor = () => {
+      if (canResume && readStart === previous.offset) {
+        const { stamp: _stamp, ...preserved } = previous;
+        return preserved;
+      }
+      return { ino: current.ino };
+    };
+    if (read.bytesRead <= 0) return { events: [], cursor: preservePreviousCursor() };
     const lastNewline = tail.lastIndexOf(0x0a, read.bytesRead - 1);
     if (lastNewline === -1) {
-      return { events: [], ino: current.ino, offset: fallbackOffset };
+      return { events: [], cursor: preservePreviousCursor() };
     }
     const nextOffset = readStart + lastNewline + 1;
     const rows = tail.subarray(0, lastNewline).toString("utf8").split("\n");
@@ -118,7 +171,8 @@ async function completions(file, floor, previous) {
       const id = createHash("sha256").update(meta.payload.id + "/" + turn.turn_id).digest("hex");
       return [{ id, time, duration: turn.duration_ms, application: "codex", sessionId: meta.payload.id }];
     });
-    return { events, ino: current.ino, offset: nextOffset };
+    const cursor = await buildCodexCursor(handle, current.ino, nextOffset, head, bytesRead, tail, readStart, read.bytesRead);
+    return { events, cursor };
   } finally { await handle.close(); }
 }
 
@@ -579,7 +633,7 @@ export function createBarkNotifications({ env = process.env, home = os.homedir()
             if (snapshot === settings && settled) {
               if (source.application === "codex") {
                 const nextState = item.codex
-                  ? { ino: item.codex.ino, offset: item.codex.offset }
+                  ? item.codex.cursor
                   : item.previous ?? {};
                 remember(item.file, { ...nextState, stamp: item.stamp });
               } else {

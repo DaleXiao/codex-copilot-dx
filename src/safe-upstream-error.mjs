@@ -116,7 +116,11 @@ export const COMPACTION_404_NON_FALLBACK_CODES = new Set([
 export const COMPACTION_404_ROUTE_UNSUPPORTED_TEXT = /(?:\b(?:invalid\s+url|unknown\s+url|unknown\s+endpoint|route\s+not\s+found|endpoint\s+not\s+found|path\s+not\s+found)\b|\bcompaction\s+(?:endpoint|route|api)\s+(?:not\s+found|does\s+not\s+exist|unavailable)\b)/i;
 export const COMPACTION_404_DEPLOYMENT_MISSING_TEXT = /(?:\bdeployment\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bdeployment\b)/i;
 export const COMPACTION_404_MODEL_MISSING_TEXT = /(?:\bmodel\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,50}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+available)\b|\b(?:not\s+found|does\s+not\s+exist)\b(?:(?!\b(?:endpoint|route|url|path|compaction)\b)[^\n]){0,24}\bmodel\b)/i;
-export const COMPACTION_404_AUTH_TEXT = /\b(?:(?:invalid|incorrect|missing|expired|revoked)\s+(?:x-)?api[\s_-]?key|(?:x-)?api[\s_-]?key\s+(?:is\s+|was\s+)?(?:invalid|incorrect|missing|expired|revoked|required|not\s+found|does\s+not\s+exist)|authentication\s+failed|unauthorized|unauthenticated)\b/i;
+export const COMPACTION_404_EXPLICIT_AUTH_TEXT = /\b(?:(?:invalid|incorrect|missing|expired|revoked)\s+(?:x-)?api[\s_-]?key|(?:x-)?api[\s_-]?key\s+(?:is\s+|was\s+)?(?:invalid|incorrect|missing|expired|revoked|required|not\s+found|does\s+not\s+exist)|authentication\s+(?:failed|required)|invalid\s+credentials)\b/i;
+export const COMPACTION_404_AUTH_TEXT = new RegExp(
+  `(?:${COMPACTION_404_EXPLICIT_AUTH_TEXT.source}|\\b(?:unauthorized|unauthenticated)\\b)`,
+  "i",
+);
 export const COMPACTION_404_PERMISSION_TEXT = /\b(?:access\s+denied|permission\s+denied|insufficient\s+permissions?|forbidden)\b/i;
 const COMPACTION_FALLBACK_PARAM_CODES = new Set([
   "invalid_request_error", "invalid_value", "unsupported_parameter", "invalid_parameter", "validation_error", "unprocessable_entity",
@@ -232,11 +236,15 @@ export function classifyUpstreamError(value,status){
   }
   const compaction404Candidate = (!explicitStructured || explicitStructured.code === "compaction_unavailable")
     && (!code || code === "compaction_unavailable");
-  if (compaction404Candidate && status === 404 && !COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(text)) {
-    if (COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(text)) code = "deployment_not_found";
-    else if (COMPACTION_404_MODEL_MISSING_TEXT.test(text)) code = "model_not_found";
-    else if (COMPACTION_404_AUTH_TEXT.test(text)) code = "authentication_error";
-    else if (COMPACTION_404_PERMISSION_TEXT.test(text)) code = "permission_denied";
+  if (compaction404Candidate && status === 404) {
+    if (COMPACTION_404_EXPLICIT_AUTH_TEXT.test(text)) {
+      code = "authentication_error";
+    } else if (!COMPACTION_404_ROUTE_UNSUPPORTED_TEXT.test(text)) {
+      if (COMPACTION_404_DEPLOYMENT_MISSING_TEXT.test(text)) code = "deployment_not_found";
+      else if (COMPACTION_404_MODEL_MISSING_TEXT.test(text)) code = "model_not_found";
+      else if (COMPACTION_404_AUTH_TEXT.test(text)) code = "authentication_error";
+      else if (COMPACTION_404_PERMISSION_TEXT.test(text)) code = "permission_denied";
+    }
   }
   const rawParam=typeof error?.param==="string"?error.param.trim():typeof error?.parameter==="string"?error.parameter.trim():"";
   const detail = !explicitStructured && !code && [400, 422].includes(status) && value && typeof value === "object" && !value.error ? extractDetailValidation(value) : null;

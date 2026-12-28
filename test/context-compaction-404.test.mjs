@@ -701,6 +701,31 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
       upstreamBody: { error: { type: "not_found_error", message: "API key not found; secret-leak-check" } },
       expectedCode: "authentication_error",
     },
+    {
+      label: "compaction_unavailable with route diagnostic and explicit API key is invalid rejection",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "Route not found: API key is invalid; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with Invalid URL diagnostic and explicit Invalid API key rejection",
+      upstreamBody: { error: { type: "not_found_error", message: "Invalid URL (POST /v1/responses/compact): Invalid API key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "not_found_error with compaction endpoint unavailable diagnostic and explicit authentication failed rejection",
+      upstreamBody: { error: { type: "not_found_error", message: "Compaction endpoint unavailable: authentication failed; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "unsupported_compaction with endpoint not found diagnostic and explicit Missing API key rejection",
+      upstreamBody: { error: { code: "unsupported_compaction", message: "Endpoint not found: Missing API key; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
+    {
+      label: "compaction_unavailable with path not found diagnostic and explicit invalid credentials rejection",
+      upstreamBody: { error: { code: "compaction_unavailable", message: "Path not found: invalid credentials; secret-leak-check" } },
+      expectedCode: "authentication_error",
+    },
   ];
 
   for (const entry of passthroughCases) {
@@ -788,7 +813,7 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
   for (const routeFailure of [
     () => Response.json({ error: { message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
     () => Response.json({ error: { code: "compaction_unavailable", message: "Invalid URL (POST /v1/responses/compact)" } }, { status: 404 }),
-    () => Response.json({ error: { code: "compaction_unavailable", message: "Route not found: API key is invalid" } }, { status: 404 }),
+    () => Response.json({ error: { code: "compaction_unavailable", message: "Compaction endpoint unavailable" } }, { status: 404 }),
     () => Response.json({ error: { type: "not_found_error", message: "Not found" } }, { status: 404 }),
     () => Response.json({ error: { type: "not_found_error", message: "Route not found: unauthorized" } }, { status: 404 }),
     () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }),
@@ -852,6 +877,8 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
     { error: { code: "compaction_unavailable", type: "authentication_error", message: "Authentication error" } },
     { error: { code: "compaction_unavailable", type: "permission_denied", message: "Permission denied" } },
     { error: { code: "compaction_unavailable", message: "Invalid API key" } },
+    { error: { code: "compaction_unavailable", message: "Route not found: API key is invalid" } },
+    { error: { type: "not_found_error", message: "Compaction endpoint unavailable: authentication failed" } },
     { error: { type: "not_found_error", message: "Invalid API key" } },
     { error: { type: "not_found_error", message: "API key is invalid" } },
     { error: { type: "not_found_error", message: "API key is missing" } },

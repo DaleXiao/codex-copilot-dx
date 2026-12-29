@@ -305,7 +305,7 @@ Applications retain their native compression triggers. Codex uses `/v1/responses
 
 Codex also reduces large Responses uploads by optimizing screenshots and managing materialized history. That path is specific to the Responses contract. Claude and Antigravity use the shared summary recovery described here; they do not have their tool results or signed state stripped by Codex's upload optimization.
 
-Native compression is tried first. A missing Responses compact operation, a confirmed Codex input-item rejection or a confirmed source input-length rejection can enter bounded plain-text recovery using the same authorized source, model and reasoning controls. Explicit authentication, quota, content-policy and unrelated parameter failures stay on the original error path. Actual unsupported-endpoint observations are scoped to the source connection and model and expire after one minute. Unknown input windows remain unknown; a source-reported limit bounds a stale larger declaration. No paid discovery probes run.
+Native compression is tried first. A missing Responses compact operation, a confirmed Codex input-item rejection or a confirmed source input-length rejection can enter bounded plain-text recovery using the same authorized source, model and reasoning controls. Explicit authentication, quota, content-policy and unrelated parameter failures stay on the original error path. An explicit credential rejection in an HTTP 404 stays on that path even when the response also reports an endpoint problem. Actual unsupported-endpoint observations are scoped to the source connection and model and expire after one minute. Unknown input windows remain unknown; a source-reported limit bounds a stale larger declaration. No paid discovery probes run.
 
 Recovery preserves human messages, system instructions, tool declarations, signed/opaque state, and unfinished tool pairs. Only completed eligible historical assistant/tool records are summarized. Up to four UTF-8-sized segments and one merge job are allowed, followed by at most one retry of the original Messages/Chat/Gemini compression request. Segment sizing is a byte-based work bound, not a claimed exact token count. Recovery has a five-minute deadline and at most two concurrent gateway recoveries. An unknown window, protected-only history, oversized workload, incomplete summary or repeated rejection fails explicitly while keeping the original conversation. There is no recursive recovery or automatic source/account/model switch. Gateway recovery handles pre-output HTTP rejections; an already-started source stream is never replayed.
 
@@ -375,6 +375,8 @@ The initial internal ceiling is 128 concurrent requests per source/account. This
 
 ## Settings and appearance
 
+Supported local JSON readers accept an optional UTF-8 byte order mark, including Codex sign-in data and model cache, Codex configuration ownership and transaction files, and the application's conversation routing and Microsoft 365 account records.
+
 Settings separates saved preferences from effective state. Auto-save applies changes by default; required restarts remain explicit. Restore-defaults creates a backup first and keeps accounts, keys, model plans and chats. CLI preference reset/restore uses its own service-only backup; it does not change browser appearance or replace the Web UI's backup.
 
 Use the button beside the CCDX wordmark to collapse the sidebar to icons. Hover over or focus an icon to see its page name. Escape dismisses the tooltip. The browser remembers the layout for this dashboard address. The current page stays selected when the sidebar changes width.
@@ -384,6 +386,8 @@ Use the button beside the CCDX wordmark to collapse the sidebar to icons. Hover 
 New Bark URLs require HTTPS. Existing HTTP addresses remain usable with a settings warning. If a custom reverse-proxy prefix makes a copied URL ambiguous, use `https://host/prefix/push?device_key=KEY`. CCDX removes the query before sending and passes the key in the push body.
 
 CCDX checks local Codex turns, Claude Desktop sessions in Code mode, and Antigravity sessions with a complete local transcript and a fully idle main conversation. Each source must provide matching start and completion evidence. Intermediate API responses, cancelled turns and background subagents are skipped. The notification carries the configured text and a client icon. Prompt and response content stay local, and the push URL stays in the OS credential store. Cloud-only sessions and ordinary Claude Chat and Cowork sessions lack these local completion records.
+
+The local log scanner keeps complete entries that begin at the read boundary. When Codex rewrites an active session log in place without changing its size, CCDX checks the recent log again and uses the delivery ledger to avoid repeat notifications.
 
 For Claude Desktop Code, CCDX sends at most one notification per human request after the main session gives a final reply and its recorded background work and queued task notifications are settled. CCDX requires a matching local transcript to confirm that boundary.
 
@@ -601,7 +605,7 @@ means unverified availability, not a confirmed incompatibility. Visible suggesti
 still require an App-side check. The bridge accepts headers up to 64 KiB; larger
 headers fail with bounded stage diagnostics and are not retried.
 
-The prediction status command, `ccdx doctor` and bridge startup warn when the bridge certificate or its issuing CA expires within 14 days. Quit Codex and run `ccdx app codex prediction setup` to renew it. Setup replaces credentials within the renewal window and keeps using valid credentials outside that window.
+The prediction status command, `ccdx doctor` and bridge startup warn when the bridge certificate or its issuing CA expires within 14 days. Quit Codex and run `ccdx app codex prediction setup` to renew it. Setup replaces credentials within the renewal window and keeps using valid credentials outside that window. After Codex closes, `ccdx app codex prediction remove` can clear leftover incomplete credentials even when predictions are already off. Complete reusable credentials are retained.
 
 The `0.9.40` routing revision uses the stable local PAC URL
 `/proxy.pac?v=2`, independent of the package version. The primary proxy remains
@@ -913,7 +917,7 @@ default. Enabling the switch registers the local MCP endpoint in the Codex
 profile. Start a new Codex Desktop conversation to use the tools.
 Turning the switch off prevents new panels. Mounted panels can finish reading
 their updates. The gateway keeps panel state in memory for up to 30 minutes and
-tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card.
+tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card. A streamed completion keeps the card live for pending tool calls or completes it only after CCDX writes the terminal response to the client.
 
 Use CCUI for interactive numeric answers that can be opened before their data
 arrives. The panel tool supplies the response format, limits, and job key. CCDX

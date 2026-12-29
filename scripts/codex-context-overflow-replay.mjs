@@ -130,6 +130,14 @@ try {
   const responsesSource = async (body) => {
     if (body.input.some((item) => item.type === "compaction_trigger")) {
       compactRequests++;
+      if (compactMode === "copilot_prompt_limit") {
+        return Response.json({
+          error: {
+            code: "model_max_prompt_tokens_exceeded",
+            message: "prompt token count of 1118193 exceeds the limit of 872000",
+          },
+        }, { status: 400 });
+      }
       return Response.json({ error: { code: "unsupported_compaction" } }, { status: 400 });
     }
     if (body.instructions?.startsWith("Compress the quoted")) {

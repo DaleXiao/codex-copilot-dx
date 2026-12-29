@@ -371,7 +371,7 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     const {catalog_seed,...config}=settings(),sourceEnabled=access().providers.github,activity=handler.snapshot(config);
     const sources=nativeSources(), selectedNative=sources.find(item=>item.id===config.native_source);
     const catalog=models();
-    const listed=antigravityCopilotModels(catalog).map(({id,model,displayName,effort,maxTokens})=>({id,model,name:displayName,effort,context_window:maxTokens,default:id===config.default_model,selected:config.selected_models===null||config.selected_models.includes(id)}));
+    const listed=antigravityCopilotModels(catalog).map(({id,model,displayName,effort,contextWindow})=>({id,model,name:displayName,effort,context_window:contextWindow,default:id===config.default_model,selected:config.selected_models===null||config.selected_models.includes(id)}));
     const groups=groupAntigravityModels(listed,catalog);
     const expected=[...(config.enabled&&sourceEnabled?listed.filter(model=>model.selected).map(model=>model.id):[]),...nativeModels(config.native_source).map(model=>model.id)].sort();
     const omitted=new Set(activity.catalog_omitted);

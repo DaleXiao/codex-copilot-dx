@@ -2735,7 +2735,8 @@ test("Antigravity gateway catalog advertises prompt input limits for Copilot and
   });
   await runtime.action({ action: "enable", accept_background_copilot: true });
   await runtime.action({ action: "models", native_source: "api_gemini" });
-  assert.equal(runtime.snapshot().models[0].context_window, 872_000);
+  assert.equal(runtime.snapshot().models[0].context_window, 1_000_000);
+  assert.equal(runtime.snapshot().model_groups[0].context_window, 1_000_000);
   await runtime.action({ action: "gateway-open" });
   const env = gateway.environment;
   const response = await new Promise((resolve, reject) => {
@@ -2848,6 +2849,10 @@ test("Antigravity runtime passes separate promptLimit and contextWindow to compa
   });
   await runtime.action({ action: "enable", accept_background_copilot: true });
   await runtime.action({ action: "models", native_source: "api_gemini" });
+
+  const runtimeSnapshot = runtime.snapshot();
+  assert.equal(runtimeSnapshot.models[0].context_window, 32_000);
+  assert.equal(runtimeSnapshot.model_groups[0].context_window, 32_000);
 
   const shortHistory = [
     { role: "user", parts: [{ text: "keep requirements" }] },

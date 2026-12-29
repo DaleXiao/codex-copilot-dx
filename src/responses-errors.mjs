@@ -44,25 +44,21 @@ export function normalizeResponsesContextOverflowError(rawError, { status = 400 
     : rawError;
   const classified = classifyResponsesContextOverflow(candidate, status);
   if (!classified) return rawError;
-  if (rawError && typeof rawError === "object" && !Array.isArray(rawError)) {
-    if (rawError.code === "context_length_exceeded") return rawError;
-    return {
-      ...rawError,
-      code: "context_length_exceeded",
-    };
-  }
-  return {
-    code: "context_length_exceeded",
-    message: typeof rawError === "string" && rawError.trim() ? rawError : classified.message,
-  };
+  const source = rawError && typeof rawError === "object" && !Array.isArray(rawError)
+    ? (rawError.error && typeof rawError.error === "object" && !Array.isArray(rawError.error) ? rawError.error : rawError)
+    : typeof rawError === "string" && rawError.trim()
+      ? { message: rawError }
+      : null;
+  return sanitizeContextOverflowSseError(source, classified);
 }
 
 function sanitizeContextOverflowSseError(rawError, classified) {
   const error = rawError && typeof rawError === "object" && !Array.isArray(rawError)
     ? rawError
     : null;
-  const type = typeof error?.type === "string" && error.type.trim() && error.type !== "api_error"
-    ? error.type.trim()
+  const rawType = typeof error?.type === "string" ? error.type.trim() : "";
+  const type = rawType && rawType !== "api_error" && rawType !== "error"
+    ? rawType
     : "invalid_request_error";
   const message = typeof error?.message === "string" && error.message.trim()
     ? error.message
@@ -97,14 +93,16 @@ export function normalizeResponsesUpstreamErrorBody(status, text) {
     if (error) {
       const sseError = sanitizeContextOverflowSseError(error, classified);
       const needsCode = error.code !== "context_length_exceeded";
-      const needsType = !error.type || error.type === "api_error";
+      const rawType = typeof error.type === "string" ? error.type.trim() : "";
+      const validType = rawType && rawType !== "api_error" && rawType !== "error" ? rawType : null;
+      const needsType = !validType || error.type !== validType;
       if (!needsCode && !needsType) {
         return { text, contentType: "application/json", normalized: false, sseError };
       }
       const nextError = {
         ...error,
         code: "context_length_exceeded",
-        ...(needsType ? { type: "invalid_request_error" } : {}),
+        ...(needsType ? { type: validType || "invalid_request_error" } : {}),
       };
       return {
         text: JSON.stringify({ ...parsed, error: nextError }),

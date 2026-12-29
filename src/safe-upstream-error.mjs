@@ -274,7 +274,8 @@ export function classifyUpstreamError(value,status){
     && Number.isSafeInteger(error?.maximum) && error.maximum > 0 && error.maximum <= 100000000) bounds.maximum = error.maximum;
   if (!bounds.maximum && ["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)) {
     const maximum = /maximum number of tokens allowed\s*\((\d[\d,]{0,11})\)/i.exec(text)?.[1]
-      || /(?:maximum(?: (?:context length|number of tools|tokens))?(?: is| of)?|at most|must be (?:less than or equal to|<=)|最多|上限(?:为)?)\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])/i.exec(text)?.[1];
+      || /(?:maximum(?: (?:context length|number of tools|tokens))?(?: is| of)?|at most|must be (?:less than or equal to|<=)|最多|上限(?:为)?)\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])(?!\.\d)(?!\s*(?:[kmgt]i?b|bytes?)\b)/i.exec(text)?.[1]
+      || /(?:exceed(?:s|ed|ing)?|over)\s+(?:the\s+)?(?:(?:model(?:'s)?|maximum|max|allowed|context(?:\s+window)?|prompt|input|output|token|tokens|tool|tools)\s+){0,4}limit(?:\s+of)?\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])(?!\.\d)(?!\s*(?:[kmgt]i?b|bytes?)\b)/i.exec(text)?.[1];
     const n = maximum && Number(maximum.replaceAll(",", ""));
     if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) bounds.maximum = n;
   }

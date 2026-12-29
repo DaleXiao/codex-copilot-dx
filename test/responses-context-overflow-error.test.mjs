@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createContextCompactionService } from "../src/context-compaction.mjs";
+import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { createApiProvider } from "../src/providers/api.mjs";
 import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
 import {
@@ -126,11 +127,62 @@ test("normalizeResponsesUpstreamErrorBody normalizes context overflow variants w
   assert.equal(normalizeResponsesUpstreamErrorBody(500, copilotWindow), null);
   assert.equal(normalizeResponsesUpstreamErrorBody(429, copilotWindow), null);
 
-  // Stream/failed object helper leaves non-context errors by reference.
+  // Non-streaming JSON with canonical code still repairs malformed/event-level type while preserving valid fields.
+  for (const badType of [123, "", "   ", "error", "api_error"]) {
+    const raw = JSON.stringify({
+      error: {
+        type: badType,
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model.",
+        param: "input",
+      },
+    });
+    const repaired = normalizeResponsesUpstreamErrorBody(400, raw);
+    assert.equal(repaired?.normalized, true, `badType=${JSON.stringify(badType)}`);
+    assert.equal(repaired?.contentType, "application/json");
+    assert.deepEqual(JSON.parse(repaired.text), {
+      error: {
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model.",
+        param: "input",
+      },
+    });
+    assert.deepEqual(repaired?.sseError, {
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+      message: "Your input exceeds the context window of this model.",
+    });
+  }
+
+  // Stream/failed object helper leaves non-context errors by reference and sanitizes confirmed overflows.
   const nonContext = { code: "invalid_request_body", message: "Encrypted content could not be verified" };
   assert.equal(normalizeResponsesContextOverflowError(nonContext), nonContext);
   const contextObj = { code: "invalid_request_body", message: "Your input exceeds the context window of this model." };
   assert.deepEqual(normalizeResponsesContextOverflowError(contextObj), {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model.",
+  });
+  assert.deepEqual(normalizeResponsesContextOverflowError({
+    type: "error",
+    code: "model_max_prompt_tokens_exceeded",
+    message: "prompt token count of 1118193 exceeds the limit of 872000",
+    plan_type: 42,
+    resets_at: "soon",
+  }), {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "prompt token count of 1118193 exceeds the limit of 872000",
+  });
+  assert.deepEqual(normalizeResponsesContextOverflowError({
+    type: 123,
+    code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model.",
+    plan_type: 42,
+    resets_at: "soon",
+  }), {
+    type: "invalid_request_error",
     code: "context_length_exceeded",
     message: "Your input exceeds the context window of this model.",
   });
@@ -580,6 +632,300 @@ test("Responses SSE, HTTP 200 failed responses, and Chat SSE normalize context-o
   const chatEvents = chatSse.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
   assert.equal(chatEvents.at(-1).type, "response.failed");
   assert.equal(chatEvents.at(-1).response.error.code, "context_length_exceeded");
+
+  // 6. Malformed fields on SSE bare error, SSE response.failed, HTTP 200 JSON failed, and HTTP 400 non-streaming JSON
+  const sseBareMalformed = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => responsesSse({
+      type: "error",
+      sequence_number: 1,
+      code: "model_max_prompt_tokens_exceeded",
+      message: "prompt token count of 1118193 exceeds the limit of 872000",
+      plan_type: 42,
+      resets_at: "soon",
+    }),
+  }, {
+    body: { model: "gpt-6-luna", stream: true, input: "hello" },
+  });
+  assert.equal(sseBareMalformed.status, 200);
+  const sseBareError = parseSseFrames(sseBareMalformed.text).at(-1).data.response.error;
+  assert.deepEqual(sseBareError, {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "prompt token count of 1118193 exceeds the limit of 872000",
+  });
+
+  const sseFailedMalformed = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => responsesSse({
+      type: "response.failed",
+      sequence_number: 1,
+      response: {
+        id: "resp_sse_malformed",
+        object: "response",
+        status: "failed",
+        model: "gpt-6.2-sol",
+        output: [],
+        error: {
+          type: 123,
+          code: "context_length_exceeded",
+          message: "Your input exceeds the context window of this model.",
+          plan_type: 42,
+          resets_at: "soon",
+        },
+      },
+    }),
+  }, {
+    body: { model: "gpt-6.2-sol", stream: true, input: "hello" },
+  });
+  assert.equal(sseFailedMalformed.status, 200);
+  const sseFailedError = parseSseFrames(sseFailedMalformed.text).at(-1).data.response.error;
+  assert.deepEqual(sseFailedError, {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model.",
+  });
+
+  const jsonFailedMalformed = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => Response.json({
+      id: "resp_json_malformed",
+      object: "response",
+      status: "failed",
+      model: "gpt-6.2-sol",
+      output: [],
+      error: {
+        type: 123,
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model.",
+        plan_type: 42,
+        resets_at: "soon",
+      },
+    }),
+  }, {
+    body: { model: "gpt-6.2-sol", stream: false, input: "hello" },
+  });
+  assert.equal(jsonFailedMalformed.status, 200);
+  assert.deepEqual(JSON.parse(jsonFailedMalformed.text).error, {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model.",
+  });
+
+  const http400BadType = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => new Response(JSON.stringify({
+      error: {
+        type: 123,
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model.",
+      },
+    }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    }),
+  }, {
+    body: { model: "gpt-6.2-sol", stream: false, input: "hello" },
+  });
+  assert.equal(http400BadType.status, 400);
+  assert.deepEqual(JSON.parse(http400BadType.text), {
+    error: {
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+      message: "Your input exceeds the context window of this model.",
+    },
+  });
+});
+
+test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ceiling pollution while byte-limit 413 still adapts", async () => {
+  const imageHistoryInput = () => [
+    {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "earlier screenshot 1" },
+        { type: "input_image", image_url: `data:image/png;base64,${"a".repeat(2400)}` },
+      ],
+    },
+    {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: "noted" }],
+    },
+    {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "earlier screenshot 2" },
+        { type: "input_image", image_url: `data:image/png;base64,${"b".repeat(2400)}` },
+      ],
+    },
+    {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: "noted 2" }],
+    },
+    {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "current screenshot" },
+        { type: "input_image", image_url: `data:image/png;base64,${"c".repeat(2400)}` },
+      ],
+    },
+  ];
+
+  const overflowPayloads = [
+    { error: { code: "context_window_exceeded", message: "Prompt exceeds maximum context length" } },
+    { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 872000" } },
+    { error: { code: "invalid_request_body", message: "Your input exceeds the context window of this model." } },
+  ];
+
+  for (const stream of [true, false]) {
+    for (const payload of overflowPayloads) {
+      let calls = 0;
+      const imagePressure = createResponsesImagePressureController();
+      const handler = createAdapterHandler({
+        privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+        imagePressure,
+        responsesPayloadOptions: { optimizeImage: async (url) => url },
+        getCachedModelEndpointsFn: () => ["/chat/completions"],
+        chatCompletionsFn: async () => {
+          calls += 1;
+          return new Response(JSON.stringify(payload), {
+            status: 413,
+            headers: { "content-type": "application/json", "x-request-id": "req-chat-413-ctx" },
+          });
+        },
+      });
+      try {
+        const reply = await invokeHandler(handler, "POST", "/v1/responses", {
+          model: "gpt-4o",
+          stream,
+          prompt_cache_key: "session-413-ctx",
+          input: imageHistoryInput(),
+        });
+        assert.equal(calls, 1, `stream=${stream} ${JSON.stringify(payload)}`);
+        assert.equal(imagePressure.snapshot().payload_413_recorded, 0, `must not pollute byte ceiling for ${JSON.stringify(payload)}`);
+        if (stream) {
+          assert.equal(reply.status, 200);
+          const frames = parseSseFrames(reply.text);
+          assert.equal(frames.length, 1);
+          assert.equal(frames[0].event, "response.failed");
+          assert.equal(frames[0].data.response.error.code, "context_length_exceeded");
+          assert.equal(frames[0].data.response.error.type, "invalid_request_error");
+        } else {
+          assert.equal(reply.status, 413);
+          assert.equal(JSON.parse(reply.text).error.code, "context_length_exceeded");
+        }
+      } finally {
+        handler.cleanup?.();
+      }
+    }
+  }
+
+  // Final-attempt context overflow after genuine byte-limit 413 retries also avoids recording a false byte ceiling.
+  const deepImageHistoryInput = () => [
+    ...Array.from({ length: 6 }, (_, index) => ([
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: `earlier screenshot ${index + 1}` },
+          { type: "input_image", image_url: `data:image/png;base64,${String.fromCharCode(97 + index).repeat(3200)}` },
+        ],
+      },
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: `noted ${index + 1}` }],
+      },
+    ])).flat(),
+    {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "current screenshot" },
+        { type: "input_image", image_url: `data:image/png;base64,${"z".repeat(3200)}` },
+      ],
+    },
+  ];
+  let mixedCalls = 0;
+  const mixedPressure = createResponsesImagePressureController();
+  const mixedHandler = createAdapterHandler({
+    privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+    imagePressure: mixedPressure,
+    responsesPayloadOptions: { optimizeImage: async (url) => url },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => {
+      mixedCalls += 1;
+      if (mixedCalls <= 2) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      return new Response(JSON.stringify({
+        error: { code: "context_window_exceeded", message: "Prompt exceeds maximum context length" },
+      }), {
+        status: 413,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  try {
+    const reply = await invokeHandler(mixedHandler, "POST", "/v1/responses", {
+      model: "gpt-4o",
+      stream: true,
+      prompt_cache_key: "session-413-mixed",
+      input: deepImageHistoryInput(),
+    });
+    assert.equal(mixedCalls, 3);
+    assert.equal(mixedPressure.snapshot().payload_413_recorded, 0);
+    assert.equal(reply.status, 200);
+    assert.equal(parseSseFrames(reply.text)[0].data.response.error.code, "context_length_exceeded");
+  } finally {
+    mixedHandler.cleanup?.();
+  }
+
+  // Ordinary byte-limit 413 with historical images still adapts and learns the byte ceiling.
+  let byteCalls = 0;
+  const bytePressure = createResponsesImagePressureController();
+  const byteHandler = createAdapterHandler({
+    privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+    imagePressure: bytePressure,
+    responsesPayloadOptions: { optimizeImage: async (url) => url },
+    getCachedModelEndpointsFn: () => ["/chat/completions"],
+    chatCompletionsFn: async () => {
+      byteCalls += 1;
+      if (byteCalls === 1) {
+        return new Response("Request Entity Too Large", {
+          status: 413,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      return Response.json({
+        id: "chatcmpl_recovered",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-4o",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      });
+    },
+  });
+  try {
+    const reply = await invokeHandler(byteHandler, "POST", "/v1/responses", {
+      model: "gpt-4o",
+      stream: false,
+      prompt_cache_key: "session-413-byte",
+      input: imageHistoryInput(),
+    });
+    assert.equal(byteCalls, 2);
+    assert.equal(reply.status, 200);
+    assert.equal(bytePressure.snapshot().payload_413_recorded, 1);
+  } finally {
+    byteHandler.cleanup?.();
+  }
 });
 
 test("content policy rejections take priority over prompt-too-long prose and conflicting aliases across Responses and compaction", async () => {

@@ -5,6 +5,7 @@ import {
   classifyUpstreamError,
   safeUpstreamReason,
   isResponsesCompactionInputRejection,
+  UPSTREAM_LIMIT_KIND,
 } from "../src/safe-upstream-error.mjs";
 
 test("explicit diagnostic consent retains a bounded message without changing the default reason", async () => {
@@ -419,4 +420,41 @@ test("explicit content policy rejections take priority over overflow prose and c
   // Ordinary prompt-too-long overflow without content-policy wording still classifies as context_length_exceeded.
   const plainOverflow = { error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } };
   assert.equal(classifyUpstreamError(plainOverflow, 400)?.code, "context_length_exceeded");
+});
+
+test("Copilot exceeds-the-limit wording extracts the positive limit and separates prompt vs context kinds", () => {
+  for (const body of [
+    { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 872000" } },
+    { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1,118,193 exceeds the limit of 872,000" } },
+    { error: { code: "invalid_request_body", message: "prompt token count of 1118193 exceeds the limit of 872000" } },
+    { error: { code: "invalid_request_body", message: "input token count exceeds the model's prompt token limit of 872000." } },
+  ]) {
+    const classified = classifyUpstreamError(body, 400);
+    assert.equal(classified?.code, "context_length_exceeded", JSON.stringify(body));
+    assert.equal(classified?.maximum, 872000, JSON.stringify(body));
+    assert.equal(classified?.[UPSTREAM_LIMIT_KIND], "prompt", JSON.stringify(body));
+  }
+
+  // Context-window phrasing keeps total context kind (not prompt-only).
+  const contextLimit = classifyUpstreamError({
+    error: { code: "context_window_exceeded", message: "Your request exceeds the context window limit of 200000 tokens." },
+  }, 400);
+  assert.equal(contextLimit?.code, "context_window_exceeded");
+  assert.equal(contextLimit?.maximum, 200000);
+  assert.equal(contextLimit?.[UPSTREAM_LIMIT_KIND], undefined);
+
+  // Guard against byte units, decimals, zero, overflowed integers, and missing limit numbers.
+  for (const message of [
+    "prompt token count of 1118193 exceeds the limit of 10485760 bytes",
+    "prompt token count of 1118193 exceeds the limit of 10 MiB",
+    "prompt token count of 1118193 exceeds the limit of 10.5",
+    "prompt token count of 1118193 exceeds the limit of 0",
+    "prompt token count of 1118193 exceeds the limit of 9999999999",
+    "prompt token count of 1118193 exceeds the limit",
+  ]) {
+    const classified = classifyUpstreamError({ error: { code: "model_max_prompt_tokens_exceeded", message } }, 400);
+    assert.equal(classified?.code, "context_length_exceeded", message);
+    assert.equal(classified?.maximum, undefined, message);
+    assert.equal(classified?.[UPSTREAM_LIMIT_KIND], undefined, message);
+  }
 });

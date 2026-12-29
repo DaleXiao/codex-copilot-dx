@@ -15,7 +15,7 @@ import {
   sendJsonError,
   writeOrDrain,
 } from "./http-transport.mjs";
-import { sendResponsesUpstreamError } from "./responses-errors.mjs";
+import { normalizeResponsesUpstreamErrorBody, sendResponsesUpstreamError } from "./responses-errors.mjs";
 import {
   CODEX_AUTO_REVIEW_MODEL,
   isGeminiModelId,
@@ -484,6 +484,10 @@ async function handleResponsesChatRoute(res, options, ctx) {
           label: "Copilot Chat error body",
           signal: abort.signal,
         });
+        if (normalizeResponsesUpstreamErrorBody(413, rejectedErrorText)) {
+          markUpstreamHeaders(upstream.status);
+          return { upstream, errorText: rejectedErrorText, chatReq };
+        }
         const nextTargetBytes = adaptivePayloadTargetBytes(rejectedBytes, attempt);
         ctx.lifecycle.setDeadline(options.upstreamTimeoutMs, "responses_prepare_timeout");
         const candidate = await prepareChatAttempt({
@@ -511,8 +515,16 @@ async function handleResponsesChatRoute(res, options, ctx) {
           imagesOmitted: totalRecoveredImagesOmitted,
           rootId: ceilingRootId,
         });
-      } else if (upstream.status === 413 && payload.hasInlineImage) {
-        imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes, rootId: ceilingRootId });
+      } else if (upstream.status === 413 && payload.hasInlineImage && !abort.signal.aborted) {
+        const rejectedErrorText = await readBoundedErrorBodyText(upstream, {
+          maxBytes: MAX_UPSTREAM_ERROR_BODY_BYTES,
+          label: "Copilot Chat error body",
+          signal: abort.signal,
+        });
+        if (!normalizeResponsesUpstreamErrorBody(413, rejectedErrorText)) {
+          imagePressure?.recordPayloadTooLarge?.(payloadCeilingKey, { rejectedBytes: payload.bodyBytes, rootId: ceilingRootId });
+        }
+        return { upstream, errorText: rejectedErrorText, chatReq };
       }
       return { upstream, errorText: undefined, chatReq };
     }

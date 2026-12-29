@@ -124,7 +124,9 @@ try {
   const compaction = createContextCompactionService({ recordUsageFn() {} });
 
   let mode = "ok";
+  let compactMode = "404";
   let recoveredAfterCompaction = false;
+  let recoveredFromCopilotPromptLimit = false;
   const responsesSource = async (body) => {
     if (body.input.some((item) => item.type === "compaction_trigger")) {
       compactRequests++;
@@ -157,6 +159,48 @@ try {
         status: 400,
         headers: { "content-type": "text/plain; charset=utf-8", "x-request-id": "req-copilot-400-limit" },
       });
+    }
+    if (mode === "sse_malformed_error") {
+      return new Response(
+        `event: error\ndata: ${JSON.stringify({
+          type: "error",
+          sequence_number: 1,
+          code: "model_max_prompt_tokens_exceeded",
+          message: "prompt token count of 1118193 exceeds the limit of 872000",
+          plan_type: 42,
+          resets_at: "soon",
+        })}\n\n`,
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "x-request-id": "req-sse-malformed-error" },
+        },
+      );
+    }
+    if (mode === "sse_malformed_failed") {
+      return new Response(
+        `event: response.failed\ndata: ${JSON.stringify({
+          type: "response.failed",
+          sequence_number: 1,
+          response: {
+            id: "resp_malformed_failed",
+            object: "response",
+            status: "failed",
+            model: body.model,
+            output: [],
+            error: {
+              type: 123,
+              code: "context_length_exceeded",
+              message: "Your input exceeds the context window of this model.",
+              plan_type: 42,
+              resets_at: "soon",
+            },
+          },
+        })}\n\n`,
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "x-request-id": "req-sse-malformed-failed" },
+        },
+      );
     }
     if (mode === "http_413_overflow") {
       return new Response(JSON.stringify({
@@ -196,6 +240,11 @@ try {
       recoveredAfterCompaction = true;
       return streamReply(body.model, "RECOVERED_OK " + fact);
     }
+    if (mode === "recover_from_copilot_prompt_limit") {
+      assert.match(JSON.stringify(body.input), new RegExp(fact));
+      recoveredFromCopilotPromptLimit = true;
+      return streamReply(body.model, "RECOVERED_PROMPT_LIMIT_OK " + fact);
+    }
     return streamReply(body.model, fact);
   };
 
@@ -228,6 +277,14 @@ try {
     chatCompletionsFn: chatSource,
     responsesCompactFn: async () => {
       compactRequests++;
+      if (compactMode === "copilot_prompt_limit") {
+        return Response.json({
+          error: {
+            code: "model_max_prompt_tokens_exceeded",
+            message: "prompt token count of 1118193 exceeds the limit of 872000",
+          },
+        }, { status: 400 });
+      }
       return new Response(null, { status: 404 });
     },
   });
@@ -302,7 +359,39 @@ try {
     return ended.params.turn;
   };
 
-  // 1. Original Copilot HTTP 400 text/plain invalid_request_body context-window overflow ->
+  // 1a. Malformed SSE bare `event: error` triggers contextWindowExceeded AND subsequent pre-turn compaction
+  //     recovers using Copilot's reported 872000 prompt limit even when catalog limits are absent.
+  const limitRecoveryThread = await startThread("gpt-5.5");
+  mode = "ok";
+  const limitSeedTurn = await runTurn(limitRecoveryThread, "ESTABLISH_LIMIT_RECOVERY_FACT");
+  assert.equal(limitSeedTurn.status, "completed", stderr + JSON.stringify(limitSeedTurn.error));
+
+  mode = "sse_malformed_error";
+  const sseMalformedTurn = await runTurn(limitRecoveryThread, "TRIGGER_SSE_MALFORMED_ERROR");
+  assert.equal(sseMalformedTurn.status, "failed", stderr + JSON.stringify(sseMalformedTurn));
+  assert.equal(sseMalformedTurn.error?.codexErrorInfo, "contextWindowExceeded", stderr + JSON.stringify(sseMalformedTurn.error));
+  assert.equal(attemptsByCase.get("sse_malformed_error"), 1, "Malformed SSE error must not waste retries");
+
+  const gptEntry = registry.models.data.find((entry) => entry.id === "gpt-5.5");
+  const savedLimits = gptEntry.capabilities.limits;
+  const compactionCountBeforeLimitRecovery = events.filter((event) => event.method === "item/completed" && event.params.item?.type === "contextCompaction").length;
+  const summaryCallsBeforeLimitRecovery = summaryCalls;
+  try {
+    delete gptEntry.capabilities.limits;
+    compactMode = "copilot_prompt_limit";
+    mode = "recover_from_copilot_prompt_limit";
+    const limitRecoveredTurn = await runTurn(limitRecoveryThread, "CONTINUE_AFTER_SSE_MALFORMED_ERROR");
+    assert.equal(limitRecoveredTurn.status, "completed", stderr + JSON.stringify(limitRecoveredTurn.error));
+  } finally {
+    gptEntry.capabilities.limits = savedLimits;
+    compactMode = "404";
+  }
+  const compactionCountAfterLimitRecovery = events.filter((event) => event.method === "item/completed" && event.params.item?.type === "contextCompaction").length;
+  assert.equal(compactionCountAfterLimitRecovery, compactionCountBeforeLimitRecovery + 1, "Malformed SSE overflow must trigger pre-turn compaction on next turn");
+  assert.equal(recoveredFromCopilotPromptLimit, true);
+  assert.equal(summaryCalls > summaryCallsBeforeLimitRecovery, true, "Catalog-less compaction must extract 872000 prompt limit and summarize");
+
+  // 1b. Original Copilot HTTP 400 text/plain invalid_request_body context-window overflow ->
   //    Codex classifies ContextWindowExceeded with 0 retries AND automatically compacts on next turn.
   const recoveryThread = await startThread("gpt-5.5");
   mode = "ok";
@@ -322,12 +411,14 @@ try {
   const compactionCountAfter = events.filter((event) => event.method === "item/completed" && event.params.item?.type === "contextCompaction").length;
   assert.equal(compactionCountAfter, compactionCountBefore + 1, "Next turn must automatically trigger pre-turn compaction after ContextWindowExceeded");
   assert.equal(recoveredAfterCompaction, true);
-  assert.equal(compactRequests >= 1 && summaryCalls >= 1, true, "Auto-compaction must execute through CCDX compaction path");
+  assert.equal(compactRequests >= 2 && summaryCalls >= 2, true, "Auto-compaction must execute through CCDX compaction path");
 
-  // 2. Copilot HTTP 400 model_max_prompt_tokens_exceeded, HTTP 413, HTTP 422, and Chat-bridged HTTP 400 ->
+  // 2. Copilot HTTP 400 model_max_prompt_tokens_exceeded, malformed SSE response.failed,
+  //    HTTP 413, HTTP 422, and Chat-bridged HTTP 400 ->
   //    all produce contextWindowExceeded in Codex 0.166.0 with exactly 1 upstream attempt (0 retries).
   for (const scenario of [
     { key: "copilot_400_prompt_limit", model: "gpt-5.5" },
+    { key: "sse_malformed_failed", model: "gpt-5.5" },
     { key: "http_413_overflow", model: "gpt-5.5" },
     { key: "http_422_overflow", model: "gpt-5.5" },
     { key: "chat_400_window", model: "gemini-4-carbon" },
@@ -388,6 +479,8 @@ try {
     nativeClient: true,
     copilot400Window: { codexErrorInfo: overflowTurn.error.codexErrorInfo, attempts: attemptsByCase.get("copilot_400_window"), autoCompactedNextTurn: true, recovered: recoveredAfterCompaction },
     copilot400PromptLimit: { codexErrorInfo: "contextWindowExceeded", attempts: attemptsByCase.get("copilot_400_prompt_limit") },
+    sseMalformedError: { codexErrorInfo: sseMalformedTurn.error.codexErrorInfo, attempts: attemptsByCase.get("sse_malformed_error"), catalogLessPromptLimitRecovered: recoveredFromCopilotPromptLimit },
+    sseMalformedFailed: { codexErrorInfo: "contextWindowExceeded", attempts: attemptsByCase.get("sse_malformed_failed") },
     http413Overflow: { codexErrorInfo: "contextWindowExceeded", attempts: attemptsByCase.get("http_413_overflow") },
     http422Overflow: { codexErrorInfo: "contextWindowExceeded", attempts: attemptsByCase.get("http_422_overflow") },
     chatBridged400Window: { codexErrorInfo: "contextWindowExceeded", attempts: attemptsByCase.get("chat_400_window") },

@@ -829,4 +829,63 @@ test("compaction budgets apply outputAllowance to contextWindow without subtract
     }, { status: 400 }),
     summarize: async () => ({ text: "must not run", usage: {} }),
   }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
+
+  // Copilot's real prompt-limit prose without a structured maximum field enables recovery when catalog limits are missing.
+  let missingCatalogSummaries = 0;
+  const recoveredMissingCatalog = await createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("verified work"),
+    protocol: "chat",
+    scope: "client:source:revision:copilot-missing-catalog",
+    source: "github",
+    client: "codex",
+    outputAllowance: 12_000,
+    native: async () => missingCatalogSummaries === 0
+      ? Response.json({ error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 872000" } }, { status: 400 })
+      : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+    summarize: async () => {
+      missingCatalogSummaries++;
+      return { text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } };
+    },
+  });
+  assert.equal(recoveredMissingCatalog.status, 200);
+  assert.equal(missingCatalogSummaries, 1);
+
+  // Stale oversized catalog promptLimit is tightened by Copilot's reported prompt limit (16000 -> 2 chunks for 14000B transcript) without subtracting outputAllowance.
+  const staleChunkSizes = [];
+  const recoveredStaleCatalog = await createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("a".repeat(14_000)),
+    protocol: "chat",
+    scope: "client:source:revision:copilot-stale-catalog",
+    source: "github",
+    client: "codex",
+    promptLimit: 1_000_000,
+    contextWindow: 1_200_000,
+    outputAllowance: 12_000,
+    native: async () => staleChunkSizes.length === 0
+      ? Response.json({ error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 16000" } }, { status: 400 })
+      : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+    summarize: async (chunk) => {
+      staleChunkSizes.push(Buffer.byteLength(chunk));
+      return { text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } };
+    },
+  });
+  assert.equal(recoveredStaleCatalog.status, 200);
+  // Two segment summaries + one combine summary proves the 16000 prompt limit tightened the stale 1,000,000 catalog limit.
+  assert.equal(staleChunkSizes.length, 3);
+
+  // Context-window "exceeds the context window limit of 16000" still subtracts outputAllowance (16000 - 12000 - 4096 < 1024 -> 422).
+  await assert.rejects(() => createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("verified work"),
+    protocol: "chat",
+    scope: "client:source:revision:context-exceeds-limit",
+    source: "github",
+    client: "codex",
+    promptLimit: 25_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+    native: async () => Response.json({
+      error: { code: "context_window_exceeded", message: "Your request exceeds the context window limit of 16000 tokens." },
+    }, { status: 400 }),
+    summarize: async () => ({ text: "must not run", usage: {} }),
+  }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
 });

@@ -2,7 +2,7 @@ import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.m
 import { currentRequestContext } from "./request-context.mjs";
 import { isProviderId } from "./provider-metadata.mjs";
 import { transportErrorDetails } from "./operation-error.mjs";
-import { safeUpstreamReason } from "./safe-upstream-error.mjs";
+import { classifyUpstreamError, safeUpstreamReason } from "./safe-upstream-error.mjs";
 
 import { upstreamRetryAfter } from "./upstream-headers.mjs";
 
@@ -109,17 +109,26 @@ export function createResponseFailureDiagnostics({
 
 export function upstreamErrorEvidence(text, { includeMessage = false, status = null } = {}) {
   const errorBody = !String(text || "").trim() ? "empty" : "unstructured";
-  let error;
-  try { const parsed = JSON.parse(text); error = parsed?.error; } catch {}
-  if (!error || typeof error !== "object" || Array.isArray(error)) return { error_body: errorBody,
-    ...(includeMessage && errorBody !== "empty" ? { diagnostic_message: safeFailureMessage(typeof error === "string" ? error : text) } : {}) };
+  let parsed, error;
+  try { parsed = JSON.parse(text); error = parsed?.error; } catch {}
+  if (!error || typeof error !== "object" || Array.isArray(error)) {
+    const unstructuredCode = errorBody === "unstructured" && Number.isInteger(status)
+      ? classifyUpstreamError(typeof error === "string" ? error : text, status)?.code
+      : undefined;
+    return { error_body: errorBody,
+      ...(unstructuredCode ? { upstream_code: unstructuredCode } : {}),
+      ...(includeMessage && errorBody !== "empty" ? { diagnostic_message: safeFailureMessage(typeof error === "string" ? error : text) } : {}) };
+  }
   const technical = value => typeof value === "string" && /^[a-z\d_.:-]{1,80}$/i.test(value)
     && redactDiagnosticText(value) === value ? value : undefined;
   const param = typeof error.param === "string" && error.param.length <= 160
     && /^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|text|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|service_tier|store|stream|include|previous_response_id|parallel_tool_calls)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(error.param)
     ? error.param : undefined;
-  const upstreamCode = (safeUpstreamReason(error.upstream_code, status) || safeUpstreamReason(error.code, status)
-    || safeUpstreamReason(error.type, status))?.code;
+  const explicitUpstream = safeUpstreamReason(error.upstream_code, status);
+  const upstreamCode = (explicitUpstream && !["invalid_request_error", "unsupported_parameter"].includes(explicitUpstream.code)
+    ? explicitUpstream.code
+    : classifyUpstreamError(parsed, status)?.code || explicitUpstream?.code)
+    || (safeUpstreamReason(error.code, status) || safeUpstreamReason(error.type, status))?.code;
   return { error_body: "structured", code: technical(error.code), error_type: technical(error.type),
     ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
     ...(upstreamCode && Number.isSafeInteger(error.maximum) && error.maximum > 0 && error.maximum <= 100000000 ? { reported_maximum: error.maximum } : {}),

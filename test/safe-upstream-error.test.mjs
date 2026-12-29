@@ -378,3 +378,22 @@ test("explicit non-generic reasons take precedence over compaction_unavailable a
     null,
   );
 });
+
+test("context overflow prose recognizes prompt token counts, Anthropic prompt-too-long, and OpenAI maximum-context-length wording", () => {
+  for (const body of [
+    { error: { code: "invalid_request_body", message: "Your input exceeds the context window of this model. Please adjust your input and try again." } },
+    { error: { code: "invalid_request_body", message: "prompt token count of 1118193 exceeds the limit of 872000" } },
+    { error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } },
+    { error: { type: "invalid_request_error", message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens." } },
+  ]) {
+    assert.equal(classifyUpstreamError(body, 400)?.code, "context_length_exceeded", JSON.stringify(body));
+  }
+  assert.notEqual(
+    classifyUpstreamError({ error: { message: "max_output_tokens exceeds maximum 16384" } }, 400)?.code,
+    "context_length_exceeded",
+  );
+  assert.notEqual(
+    classifyUpstreamError({ error: { message: "Prompt rejected by safety policy" } }, 400)?.code,
+    "context_length_exceeded",
+  );
+});

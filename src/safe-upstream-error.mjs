@@ -219,7 +219,7 @@ export function classifyUpstreamError(value,status){
   if(!explicitStructured){
     if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
     else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
-    else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
+    else if([400,413,422].includes(status)&&/(context (?:length|window)|(?:input|prompt) tokens?|(?:input|prompt) token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)|\bprompt is too long\b|maximum context length is \d[\d,]{0,11} tokens.{0,80}resulted in \d[\d,]{0,11} tokens/i.test(text))code="context_length_exceeded";
     else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
     else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
     else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";

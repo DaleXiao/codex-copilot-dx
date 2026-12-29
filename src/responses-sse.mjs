@@ -2,6 +2,7 @@ import { loadRuntimeConfig } from "./runtime-config.mjs";
 import { httpError } from "./http-errors.mjs";
 import { invalidUpstreamStream } from "./stream-contract.mjs";
 import { responseFailedEvent } from "./stream-errors.mjs";
+import { normalizeResponsesContextOverflowError } from "./responses-errors.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { responseReasoningContext } from "./reasoning-included.mjs";
 import { sourceResponseAccepted } from "./source-response.mjs";
@@ -170,10 +171,11 @@ function inspectResponseSseEvent(state, eventName, event) {
     return changed ? event : null;
   }
   if (eventType === "error" || eventType === "response.failed") {
-    observeSourceStreamFailure(state.sourceResponse, event.response?.error ?? event.error ?? event);
+    const rawError = event.response?.error ?? event.error ?? (eventType === "error" ? event : {});
+    observeSourceStreamFailure(state.sourceResponse, rawError);
     const response = { ...(event.response && typeof event.response === "object" ? event.response : {}), ...state.response };
     const sequenceNumber = nextSequence > previousSequence ? nextSequence : previousSequence + 1;
-    const failure = responseFailedEvent(event.response?.error ?? event.error ?? (eventType === "error" ? event : {}), {
+    const failure = responseFailedEvent(normalizeResponsesContextOverflowError(rawError), {
       response, model: state.model, sequenceNumber, template: eventType === "response.failed" ? event : undefined,
     });
     state.lastSequence = Math.max(nextSequence, sequenceNumber);

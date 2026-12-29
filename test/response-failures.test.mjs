@@ -1158,3 +1158,59 @@ test("failure history preserves real local request/supplemental admission and ga
   assert.equal(reloaded.get("m-uncoded-validation")?.last?.reason, "client_validation_error");
   assert.equal(reloaded.get("m-upstream-spoof-queue-full")?.last?.reason, "http_503");
 });
+
+test("upstreamErrorEvidence classifies prose context-window rejections without leaking upstream messages", async t => {
+  const copilotBody = JSON.stringify({
+    error: {
+      code: "invalid_request_body",
+      message: 'Your input exceeds the context window of this model. prompt="private-secret"',
+    },
+  });
+  const evidence = upstreamErrorEvidence(copilotBody, { status: 400 });
+  assert.equal(evidence.error_body, "structured");
+  assert.equal(evidence.code, "invalid_request_body");
+  assert.equal(evidence.upstream_code, "context_length_exceeded");
+  assert.equal(evidence.diagnostic_message, undefined);
+  assert.doesNotMatch(JSON.stringify(evidence), /private-secret/);
+
+  // Specific context overflow takes precedence over generic invalid_request_error type.
+  const genericTyped = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      code: "invalid_request_body",
+      message: "Your input exceeds the context window of this model.",
+    },
+  }), { status: 400 });
+  assert.equal(genericTyped.upstream_code, "context_length_exceeded");
+
+  // Unstructured text overflow records only the fixed upstream_code without leaking prose.
+  const unstructured = upstreamErrorEvidence("Your input exceeds the context window; private-secret", { status: 400 });
+  assert.deepEqual(unstructured, { error_body: "unstructured", upstream_code: "context_length_exceeded" });
+
+  // Non-context invalid_request_body stays unclassified.
+  const unrelated = upstreamErrorEvidence(JSON.stringify({
+    error: { code: "invalid_request_body", message: "Missing required parameter 'model'" },
+  }), { status: 400 });
+  assert.equal(unrelated.upstream_code, undefined);
+
+  // Failure history records context_length_exceeded instead of generic http_400.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-context-overflow-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  const at = Date.parse("2026-12-29T05:31:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+  const diagnostics = createHttpFailureDiagnostics({ history });
+  diagnostics.record(buildHttpFailureDetails({
+    statusCode: 400,
+    route: "responses",
+    requestId: "req-ctx",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    upstream_attempts: 1,
+    ...evidence,
+  }));
+  assert.equal(await history.flush(), true);
+  const reloaded = createFailureHistory({ file, now: () => at }).snapshot();
+  assert.equal(reloaded.groups[0]?.last?.reason, "context_length_exceeded");
+});

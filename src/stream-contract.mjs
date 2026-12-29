@@ -1,5 +1,6 @@
 import { cancelSourceResponse } from "./source-response.mjs";
 import { isGeminiModelId } from "./models.mjs";
+import { classifyUpstreamError, safeUpstreamReason } from "./safe-upstream-error.mjs";
 
 const DEFAULT_BLANK_TOOL_ARGUMENT_LIMIT = 20;
 const DEFAULT_BLANK_RUN_TOOL_ARGUMENT_LIMIT = 32768;
@@ -102,12 +103,19 @@ export function incompleteUpstreamStream(expectedTerminator) {
 
 export function upstreamChatStreamError(event) {
   const payload = event?.error;
+  const classifiedCode = classifyUpstreamError(event, 400)?.code
+    || (payload && typeof payload === "object"
+      ? (safeUpstreamReason(payload.upstream_code, 400) || safeUpstreamReason(payload.code, 400) || safeUpstreamReason(payload.type, 400))?.code
+      : undefined);
+  const code = ["context_length_exceeded", "context_window_exceeded"].includes(classifiedCode)
+    ? "context_length_exceeded"
+    : "upstream_chat_stream_error";
   if (typeof payload === "string") {
     const message = payload.trim().slice(0, 500);
     if (!message) return null;
     return streamProtocolError(
       `Upstream Chat Completions SSE error: ${message}`,
-      "upstream_chat_stream_error",
+      code,
     );
   }
   if (!payload || typeof payload !== "object") return null;
@@ -117,7 +125,7 @@ export function upstreamChatStreamError(event) {
     : "Upstream stream error";
   return streamProtocolError(
     `Upstream Chat Completions SSE error: ${type}${message}`,
-    "upstream_chat_stream_error",
+    code,
   );
 }
 

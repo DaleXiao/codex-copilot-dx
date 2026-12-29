@@ -52,3 +52,50 @@ test("only GitHub Carbon uses Responses Lite for the native standalone web tool"
   assert.equal(codexSourceCatalog({ id: "github", models: () => [carbon] })({}).models[0].use_responses_lite, true);
   assert.equal(codexSourceCatalog({ id: "api_other", models: () => [carbon] })({}).models[0].use_responses_lite, undefined);
 });
+
+test("Codex model catalog advertises prompt input token limits and clamps template auto-compact budgets", () => {
+  const copilotCapability = (maxContext, maxPrompt) => resolveModelCapabilities({
+    capabilities: { limits: { max_context_window_tokens: maxContext, ...(maxPrompt === undefined ? {} : { max_prompt_tokens: maxPrompt }), max_output_tokens: 128000 } },
+  }, { builtin: true });
+  const luna = { ...model, id: "gpt-6-luna", public_id: "gpt-6-luna", capability: copilotCapability(1_000_000, 872_000) };
+  const sol61 = { ...model, id: "gpt-6.1-sol", public_id: "gpt-6.1-sol", capability: copilotCapability(1_050_000, 922_000) };
+  const sol62 = { ...model, id: "gpt-6.2-sol", public_id: "gpt-6.2-sol", capability: copilotCapability(1_050_000, 1_050_000) };
+  const inputOnly = { ...model, id: "api-input-only", public_id: "api-input-only", source_id: "api_one", capability: { values: { max_input_tokens: 128_000 } } };
+  const contextOnly = { ...model, id: "api-context-only", public_id: "api-context-only", source_id: "api_one", capability: { values: { context_window: 200_000 } } };
+  const fallback = { ...model, id: "gpt-template-only", public_id: "gpt-template-only", capability: { values: {} } };
+  const catalog = {
+    models: [
+      { slug: "gpt-6-luna", context_window: 272_000, max_context_window: 872_000, auto_compact_token_limit: 900_000 },
+      { slug: "gpt-6.1-sol", context_window: 500_000, max_context_window: 872_000, auto_compact_token_limit: 200_000 },
+      { slug: "gpt-6.2-sol", context_window: 500_000, max_context_window: 872_000 },
+      { slug: "gpt-template-only", context_window: 272_000, max_context_window: 500_000 },
+    ],
+  };
+  const result = codexClientCatalog({ models: [luna, sol61, sol62, inputOnly, contextOnly, fallback] })({ data: [] }, catalog).models;
+  const bySlug = Object.fromEntries(result.map(entry => [entry.slug, entry]));
+
+  assert.equal(bySlug["gpt-6-luna"].context_window, 872_000);
+  assert.equal(bySlug["gpt-6-luna"].max_context_window, 872_000);
+  assert.equal(bySlug["gpt-6-luna"].auto_compact_token_limit, 784_800);
+
+  assert.equal(bySlug["gpt-6.1-sol"].context_window, 922_000);
+  assert.equal(bySlug["gpt-6.1-sol"].max_context_window, 922_000);
+  assert.equal(bySlug["gpt-6.1-sol"].auto_compact_token_limit, 200_000);
+
+  assert.equal(bySlug["gpt-6.2-sol"].context_window, 1_050_000);
+  assert.equal(bySlug["gpt-6.2-sol"].max_context_window, 1_050_000);
+  assert.equal(Object.hasOwn(bySlug["gpt-6.2-sol"], "auto_compact_token_limit"), false);
+
+  assert.equal(bySlug["api-input-only"].context_window, 128_000);
+  assert.equal(bySlug["api-input-only"].max_context_window, 128_000);
+
+  assert.equal(bySlug["api-context-only"].context_window, 200_000);
+  assert.equal(bySlug["api-context-only"].max_context_window, 200_000);
+
+  assert.equal(bySlug["gpt-template-only"].context_window, 272_000);
+  assert.equal(bySlug["gpt-template-only"].max_context_window, 500_000);
+
+  const sourceProjected = codexSourceCatalog({ id: "api_one", models: () => [luna] })({}).models[0];
+  assert.equal(sourceProjected.context_window, 872_000);
+  assert.equal(sourceProjected.max_context_window, 872_000);
+});

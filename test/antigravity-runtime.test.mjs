@@ -2697,3 +2697,64 @@ test("native Google HTTP 200 SSE 429 errors keep exact wire bytes while surfacin
   assert.equal(perf?.origin, "upstream_event");
   assert.equal(perf?.context?.usage_state, "missing");
 });
+
+test("Antigravity gateway catalog advertises prompt input limits for Copilot and custom Gemini models", async t => {
+  const f = fixture(t, "stopped");
+  let gateway;
+  const limitedCatalog = {
+    data: [{
+      id: "gemini-4-carbon",
+      supported_endpoints: ["/chat/completions"],
+      capabilities: {
+        supports: { reasoning_effort: ["high"] },
+        limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 64_000 },
+      },
+    }],
+  };
+  const runtime = f.createRuntime({
+    ...f.options,
+    models: () => limitedCatalog,
+    readToken: () => "synthetic-copilot-limit-account",
+    guardSource: undefined,
+    applicationControl: {
+      snapshot: () => ({}),
+      check: async () => {},
+      openStandaloneAntigravity: async prepare => { gateway = await prepare({ version: "2.37.0" }); return { status: "opened" }; },
+    },
+    nativeSources: () => [{
+      id: "api_gemini",
+      name: "Custom Gemini",
+      models: [{
+        id: "gemini-custom",
+        capability: { values: { context_window: 200_000, max_input_tokens: 128_000, max_output_tokens: 16_000 } },
+      }],
+    }],
+    getSource: () => ({ profileId: () => "native:api_gemini", client: {} }),
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "models", native_source: "api_gemini" });
+  assert.equal(runtime.snapshot().models[0].context_window, 872_000);
+  await runtime.action({ action: "gateway-open" });
+  const env = gateway.environment;
+  const response = await new Promise((resolve, reject) => {
+    const req = httpsRequest(new URL("/v1beta/models", env.AGY_LLM_GATEWAY_URL), {
+      ca: fs.readFileSync(env.AGY_LLM_GATEWAY_CA_CERT),
+      agent: false,
+      method: "GET",
+      signal: AbortSignal.timeout(6000),
+      headers: { authorization: "Bearer " + env.AGY_LLM_GATEWAY_API_KEY },
+    }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(response.status, 200);
+  const byName = Object.fromEntries(response.body.models.map(entry => [entry.name, entry]));
+  assert.equal(byName["models/ccdx-copilot-gemini-4-carbon-high"].inputTokenLimit, 872_000);
+  const custom = response.body.models.find(entry => entry.displayName.includes("Custom Gemini"));
+  assert.equal(custom?.inputTokenLimit, 128_000);
+});

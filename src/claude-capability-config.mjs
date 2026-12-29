@@ -1,6 +1,6 @@
 import { readBoundedFileSync, parseUtf8Json } from "./bounded-file.mjs";
 import { m365Paths, readM365Json } from "./m365-settings.mjs";
-import { claudeEffortsExpressible, claudeEffortPrefix } from "./model-capabilities.mjs";
+import { claudeEffortsExpressible, claudeEffortPrefix, effectiveInputTokenLimit } from "./model-capabilities.mjs";
 import { claudeModelEntries } from "./claude-models.mjs";
 import { claudeClientPaths, reconcileClaudeConfiguration } from "./claude-client-config.mjs";
 import { claudeNativeModelHint } from "./claude-app-contract.mjs";
@@ -34,11 +34,10 @@ export function claudeSharedCapabilityPlan({ app = [], code = [], support = {} }
     const entry = claudeModelEntries([model], { desktopAliases: desktop })[0], values = model.capability?.values || {};
     const id = model.public_id || entry.name;
     if (desktop ? !support.app : !support.code) { safeContext = false;knownAdapters = false;limitations.push({ model: model.id, code: "client_version_unknown" });preserveRefs.push(id, ...(model.route_id ? claudeRouteAliases(model, model.route_id, desktop) : []));continue; }
-    const window = values.context_window;
+    const window = effectiveInputTokenLimit(values);
     if (!window) { safeContext = false;limitations.push({ model: model.id, code: "context_unknown" }); }
     else if (window < 100000 || window > 1000000) { safeContext = false;limitations.push({ model: model.id, code: "context_range_limited", value: window }); }
-    else { context = Math.max(context, window);budgets[id] = Math.min(window, values.max_input_tokens || window); }
-    if (budgets[id] && budgets[id] < 100000) { safeContext = false;delete budgets[id];limitations.push({ model: model.id, code: "context_range_limited" }); }
+    else { context = Math.max(context, window);budgets[id] = window; }
     output = Math.max(output, values.max_output_tokens || 0);
     const efforts = values.reasoning === false ? [] : values.reasoning_efforts || [];
     const hint = desktop ? claudeNativeModelHint(values, support.app_contract) : null;

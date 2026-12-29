@@ -17,7 +17,7 @@ import { operationErrorDetails, transportErrorDetails } from "./operation-error.
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { requestApplication } from "./request-application.mjs";
 import { observeContextSession } from "./context-metrics.mjs";
-import { catalogCapabilities } from "./model-capabilities.mjs";
+import { catalogCapabilities, effectiveInputTokenLimit } from "./model-capabilities.mjs";
 import { createApiTokenCounter } from "./providers/api-token-count.mjs";
 import { MESSAGES_TOOL_GUARD } from "./messages-tool-schema.mjs";
 import { isCompactionRequest, compactionScope } from "./context-compaction.mjs";
@@ -679,7 +679,7 @@ export function createClaudeGatewayHandler({
           }
           return compaction.run({
             body: value, protocol: "messages", scope: compactionScope(selectedProvider, privacyClient, "messages"), source: selectedProvider.id,
-            client: privacyClient, inputLimit: limits.max_input_tokens || limits.context_window, outputAllowance: value.max_tokens || 0,
+            client: privacyClient, inputLimit: effectiveInputTokenLimit(limits), outputAllowance: value.max_tokens || 0,
             native: selectedProvider.client.messages, options, summarize: compactionSummarizer(value, "messages", selectedProvider.client.messages),
             onActivity: () => abort.setTimeout(config.streamIdleTimeoutMs, "compaction_idle_timeout"),
           });

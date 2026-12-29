@@ -89,6 +89,14 @@ export function catalogCapabilities(model, { builtin = false, protocol } = {}) {
   return values;
 }
 
+export function effectiveInputTokenLimit(values) {
+  const valid = value => Number.isSafeInteger(value) && value > 0;
+  const input = valid(values?.max_input_tokens) ? values.max_input_tokens : null;
+  const context = valid(values?.context_window) ? values.context_window : null;
+  if (input !== null && context !== null) return Math.min(input, context);
+  return input ?? context;
+}
+
 export function resolveModelCapabilities(model, { revision, checkedAt = null, builtin = false, protocol } = {}) {
   const metadata = model.metadata?.deployment === revision ? model.metadata : null;
   const fields = {}, declared = builtin ? catalogCapabilities(model, { builtin: true, protocol }) : { ...metadata?.values, ...metadata?.protocols?.[protocol] };
@@ -100,6 +108,7 @@ export function resolveModelCapabilities(model, { revision, checkedAt = null, bu
     put(Object.fromEntries(Object.entries(model.capabilities || {}).filter(([key, value]) => validCapabilities({ [key]: value }))), "manual", null);
   }
   const values = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+  if (values.max_input_tokens > values.context_window) delete values.max_input_tokens;
   if (protocol && values.reasoning_format && values.reasoning_format !== protocol) {
     for (const key of ["reasoning", "reasoning_efforts", "reasoning_required", "reasoning_adaptive", "reasoning_budget_min", "reasoning_budget_max", "reasoning_format", "thinking_modes"]) delete values[key];
   }

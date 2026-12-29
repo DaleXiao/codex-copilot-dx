@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { validCapabilities, catalogCapabilities, deploymentRevision, resolveModelCapabilities, constrainModelRequest, deploymentModelId, claudeEffortPrefix } from "../src/model-capabilities.mjs";
+import { validCapabilities, catalogCapabilities, effectiveInputTokenLimit, deploymentRevision, resolveModelCapabilities, constrainModelRequest, deploymentModelId, claudeEffortPrefix } from "../src/model-capabilities.mjs";
 
 test("parameter lists and tool limits use explicit deployment evidence; unknown stays usable", () => {
   assert.equal(validCapabilities({ supported_parameters: ["tools", "max_tokens"], max_tool_definitions: 152 }), true);
@@ -267,4 +267,38 @@ test("Claude capability inspection reads UTF-8 BOM-prefixed settings.json cleanl
     output_tokens: 16000,
     budgets: { "ccdx/model-1": 180000 },
   });
+});
+
+test("effectiveInputTokenLimit and manual context overrides keep prompt budgets within the lower input cap", () => {
+  assert.equal(effectiveInputTokenLimit({ context_window: 1_000_000, max_input_tokens: 872_000 }), 872_000);
+  assert.equal(effectiveInputTokenLimit({ context_window: 100_000, max_input_tokens: 200_000 }), 100_000);
+  assert.equal(effectiveInputTokenLimit({ max_input_tokens: 128_000 }), 128_000);
+  assert.equal(effectiveInputTokenLimit({ context_window: 200_000 }), 200_000);
+  assert.equal(effectiveInputTokenLimit({ context_window: 0, max_input_tokens: -1 }), null);
+
+  const revision = "rev-manual-override";
+  const resolved = resolveModelCapabilities({
+    metadata: { deployment: revision, checked_at: "2026-12-29T00:00:00.000Z", values: { context_window: 200_000, max_input_tokens: 200_000 } },
+    capabilities: { context_window: 100_000 },
+  }, { revision });
+  assert.equal(resolved.values.context_window, 100_000);
+  assert.equal(resolved.values.max_input_tokens, undefined);
+  assert.equal(effectiveInputTokenLimit(resolved.values), 100_000);
+
+  const modelWith = (id, values) => ({ id, public_id: id, client_id: id, capability: { values } });
+  const plan = claudeSharedCapabilityPlan({
+    app: [modelWith("ccdx/sol-6.1", { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000 })],
+    code: [
+      modelWith("ccdx/capped", { context_window: 200_000, max_input_tokens: 168_000, max_output_tokens: 16_000 }),
+      modelWith("ccdx/input-only", { max_input_tokens: 200_000, max_output_tokens: 16_000 }),
+    ],
+    support: { app: true, code: true },
+  });
+  assert.equal(plan.context_tokens, 922_000);
+  assert.deepEqual(plan.budgets, {
+    "ccdx/sol-6.1": 922_000,
+    "ccdx/capped": 168_000,
+    "ccdx/input-only": 200_000,
+  });
+  assert.equal(plan.limitations.length, 0);
 });

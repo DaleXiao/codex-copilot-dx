@@ -1,6 +1,7 @@
 import {uniqueModelEntries} from "./model-catalog.mjs";
 import {modelDisplayName} from "./model-display.mjs";
 import {modelReasoningEfforts} from "./provider-metadata.mjs";
+import {catalogCapabilities, effectiveInputTokenLimit} from "./model-capabilities.mjs";
 export const ANTIGRAVITY_MODEL_PREFIX = "ccdx-copilot-";
 export const ANTIGRAVITY_NATIVE_PREFIX = "ccdx-gemini-";
 const geminiModel = /^gemini-[a-z0-9][a-z0-9._-]{0,100}$/;
@@ -23,7 +24,7 @@ export function antigravityCopilotModels(catalog) {
       return (efforts.length?efforts:[null]).map(effort=>({
         id:ANTIGRAVITY_MODEL_PREFIX+model.id+(effort?"-"+effort:""),model:model.id,effort,
         displayName:label+" · Copilot"+(effort?" ("+effort[0].toUpperCase()+effort.slice(1)+")":""),
-        maxTokens:model.capabilities?.limits?.max_context_window_tokens,maxOutputTokens:model.capabilities?.limits?.max_output_tokens,
+        maxTokens:effectiveInputTokenLimit(catalogCapabilities(model))??undefined,maxOutputTokens:model.capabilities?.limits?.max_output_tokens,
         supportsImages:model.capabilities?.supports?.vision===true,
       }));
     });

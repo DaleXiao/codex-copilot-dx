@@ -1,4 +1,5 @@
 import { modelIsResponsesOnly, resolveCopilotPriorityTierModel } from "../models.mjs";
+import { effectiveInputTokenLimit } from "../model-capabilities.mjs";
 
 const REASONING_EFFORT_DESCRIPTIONS = Object.freeze({
   persistent: "Keep working on long-running tasks",
@@ -34,15 +35,23 @@ export function codexModelEntry(model, { priority = 0, name = "", template = {} 
   const experimentalTools = efforts.includes("persistent") && !templateTools.includes("clock")
     ? [...templateTools, "clock"]
     : templateTools;
+  const inputWindow = effectiveInputTokenLimit(values);
+  const contextWindow = inputWindow || template.context_window || null;
+  const maxContextWindow = inputWindow || template.max_context_window || null;
+  const autoCompactLimit = Number.isSafeInteger(template.auto_compact_token_limit) && template.auto_compact_token_limit > 0
+    && Number.isSafeInteger(contextWindow) && contextWindow > 0
+    ? Math.min(template.auto_compact_token_limit, Math.max(1, Math.floor((contextWindow * 9) / 10)))
+    : template.auto_compact_token_limit;
   return { shell_type: "unified_exec", availability_nux: null, upgrade: null, additional_speed_tiers: [], service_tiers: [],
     base_instructions: "", support_verbosity: false, default_verbosity: null, apply_patch_tool_type: null,
     supports_reasoning_summary_parameter: false, default_reasoning_summary: "none", truncation_policy: { mode: "bytes", limit: 10000 },
     ...template,
+    ...(Object.hasOwn(template, "auto_compact_token_limit") ? { auto_compact_token_limit: autoCompactLimit } : {}),
     experimental_supported_tools: experimentalTools,
     input_modalities: values.input_modalities || template.input_modalities || ["text"],
     slug: model.public_id || model.id, display_name: model.display_name || template.display_name || model.name || model.id, description: model.description || template.description || name, visibility: "list", supported_in_api: true, priority,
     default_reasoning_level: defaultEffort, supported_reasoning_levels: efforts.map(effort => ({ effort, description: REASONING_EFFORT_DESCRIPTIONS[effort] || effort })),
-    context_window: values.context_window || template.context_window || null, max_context_window: values.context_window || template.max_context_window || null };
+    context_window: contextWindow, max_context_window: maxContextWindow };
 }
 export function codexClientCatalog(plan, githubModels = () => null) {
   const needsNativeCatalog = plan.models.some(model => model.source_id === "github");

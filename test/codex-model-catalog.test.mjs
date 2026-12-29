@@ -581,3 +581,52 @@ test("dual model response rejects malformed schemas", () => {
     codexCatalog: { models: [{}] },
   }), null);
 });
+
+test("dual model response clamps managed, compatibility, and native models to upstream prompt token limits", () => {
+  const codexCatalog = {
+    models: [
+      { slug: "gpt-5.6-sol", visibility: "list", context_window: 1_050_000, max_context_window: 1_050_000, auto_compact_token_limit: 950_000 },
+      { slug: "gpt-5.6-luna", visibility: "list", context_window: 272_000 },
+      { ...bundledGpt6, context_window: 272_000, max_context_window: 1_000_000 },
+      { slug: "gpt-6-sol", visibility: "hide", priority: 2, context_window: 1_000_000, max_context_window: 1_000_000, auto_compact_token_limit: 900_000,
+        supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }] },
+      { slug: "gpt-6-luna", visibility: "hide", priority: 3, context_window: 1_000_000, max_context_window: 1_000_000, auto_compact_token_limit: 900_000 },
+    ],
+  };
+  const original = structuredClone(codexCatalog);
+  const withLimits = (entry, maxContext, maxPrompt) => ({
+    ...entry,
+    capabilities: { ...entry.capabilities, limits: { max_context_window_tokens: maxContext, max_prompt_tokens: maxPrompt, max_output_tokens: 128_000 } },
+  });
+  const copilotModels = {
+    data: [
+      withLimits({ id: "gpt-5.6-sol", supported_endpoints: ["/responses"] }, 1_050_000, 922_000),
+      withLimits({ id: "gpt-5.6-luna", supported_endpoints: ["/responses"] }, 1_050_000, 922_000),
+      withLimits(copilotGpt6(), 1_000_000, 872_000),
+      withLimits(copilotModel("gpt-6-sol", ["low", "medium", "high"]), 1_000_000, 872_000),
+      withLimits(copilotModel("gpt-6-luna"), 1_000_000, 872_000),
+      withLimits(copilotModel("gpt-6.1-sol", ["low", "medium", "high"]), 1_050_000, 922_000),
+    ],
+  };
+  const response = buildCodexModelResponse({ copilotModels, codexCatalog });
+  assert.deepEqual(codexCatalog, original);
+  const bySlug = Object.fromEntries(response.models.map(model => [model.slug, model]));
+
+  assert.equal(bySlug["gpt-5.6-sol"].context_window, 922_000);
+  assert.equal(bySlug["gpt-5.6-sol"].max_context_window, 922_000);
+  assert.equal(bySlug["gpt-5.6-sol"].auto_compact_token_limit, 829_800);
+
+  assert.equal(bySlug["gpt-5.6-luna"].context_window, 272_000);
+  assert.equal(bySlug["gpt-5.6-luna"].max_context_window, 922_000);
+
+  assert.equal(bySlug[CODEX_GPT6_MODEL].context_window, 272_000);
+  assert.equal(bySlug[CODEX_GPT6_MODEL].max_context_window, 872_000);
+
+  assert.equal(bySlug["gpt-6-luna"].context_window, 872_000);
+  assert.equal(bySlug["gpt-6-luna"].max_context_window, 872_000);
+  assert.equal(bySlug["gpt-6-luna"].auto_compact_token_limit, 784_800);
+
+  assert.equal(bySlug["gpt-6.1-sol"].context_window, 922_000);
+  assert.equal(bySlug["gpt-6.1-sol"].max_context_window, 922_000);
+  assert.equal(bySlug["gpt-6.1-sol"].auto_compact_token_limit, 829_800);
+});

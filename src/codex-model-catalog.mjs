@@ -5,6 +5,7 @@ import path from "node:path";
 import { CODEX_GPT6_MODEL, resolveCopilotPriorityTierModel } from "./models.mjs";
 import { sourceModels } from "./client-model-plan.mjs";
 import { restoreCopilotAstraUltra } from "./clients/codex-models.mjs";
+import { catalogCapabilities, effectiveInputTokenLimit } from "./model-capabilities.mjs";
 
 // GPT-6 Sol/Luna compatibility metadata comes from OpenAI Codex's public models
 // catalog at commit 0a2eb4696c26ac33204bcd255721ab30220a4774. GPT-6.1 Sol
@@ -115,6 +116,37 @@ function effortAdvertised(reasoning, effort) {
   return reasoning.has(effort) || (effort === "persistent" && reasoning.has("disabled"));
 }
 
+function clampCodexContextLimits(model, upstream) {
+  const upstreamLimit = effectiveInputTokenLimit(catalogCapabilities(upstream));
+  if (!upstreamLimit) return model;
+  const next = { ...model };
+  let changed = false;
+  if (Number.isSafeInteger(next.context_window) && next.context_window > upstreamLimit) {
+    next.context_window = upstreamLimit;
+    changed = true;
+  }
+  if (Number.isSafeInteger(next.max_context_window)) {
+    if (next.max_context_window > upstreamLimit) {
+      next.max_context_window = upstreamLimit;
+      changed = true;
+    }
+  } else if (next.max_context_window === undefined || next.max_context_window === null) {
+    next.max_context_window = upstreamLimit;
+    changed = true;
+  }
+  const effectiveWindow = Number.isSafeInteger(next.context_window) && next.context_window > 0
+    ? next.context_window
+    : Number.isSafeInteger(next.max_context_window) && next.max_context_window > 0
+      ? next.max_context_window
+      : upstreamLimit;
+  const maxAutoCompact = Math.max(1, Math.floor((effectiveWindow * 9) / 10));
+  if (Number.isSafeInteger(next.auto_compact_token_limit) && next.auto_compact_token_limit > maxAutoCompact) {
+    next.auto_compact_token_limit = maxAutoCompact;
+    changed = true;
+  }
+  return changed ? next : model;
+}
+
 function catalogModelForCopilot(model, copilotModels, { filterReasoning = false, nativeGitHub = false } = {}) {
   const upstream = copilotModel(copilotModels, model.slug);
   const reasoning = advertisedReasoningEfforts(upstream);
@@ -153,7 +185,7 @@ function catalogModelForCopilot(model, copilotModels, { filterReasoning = false,
     const effort = supported.at(-1)?.effort;
     if (effort) patched.multi_agent_reasoning_effort = effort;
   }
-  return patched;
+  return clampCodexContextLimits(patched, upstream);
 }
 
 function compatibilityTemplate(codexCatalog, slug) {
@@ -211,7 +243,8 @@ export function buildCodexModelResponse({ copilotModels, codexCatalog, restrictT
         : { ...model, visibility: "hide", upgrade: null };
     }
     if (!MANAGED_GPT6_MODELS.has(model.slug)) {
-      return available.has(model.slug) || model.visibility === "hide" ? model : { ...model, visibility: "hide" };
+      if (!available.has(model.slug)) return model.visibility === "hide" ? model : { ...model, visibility: "hide" };
+      return clampCodexContextLimits(model, copilotModel(copilotModels, model.slug));
     }
     if (!isEligibleCopilotGpt6(copilotModels, model.slug)) return { ...model, visibility: "hide" };
     return catalogModelForCopilot(model, copilotModels, {

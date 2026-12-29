@@ -5354,3 +5354,161 @@ test("Google passthrough and custom native Gemini transition usage_state to miss
     assert.equal(metrics.snapshot().recent_requests[0].context.usage_state, "unavailable");
   }
 });
+
+test("Antigravity Copilot and custom Gemini compaction keep separate promptLimit and contextWindow budgets", async () => {
+  const shortHistory = [
+    { role: "user", parts: [{ text: "keep requirements" }] },
+    { role: "model", parts: [{ text: "verified old facts" }] },
+    { role: "user", parts: [{ text: "compact" }] },
+  ];
+
+  // 1) Antigravity Copilot: context_window=32000, max_prompt_tokens=16000, maxOutputTokens=12000 -> summarizes & returns 200.
+  const limitedCatalog = {
+    data: [{
+      id: "gemini-4-carbon",
+      supported_endpoints: ["/chat/completions"],
+      capabilities: {
+        supports: { vision: true, reasoning_effort: ["low", "medium", "high"] },
+        limits: { max_context_window_tokens: 32_000, max_prompt_tokens: 16_000, max_output_tokens: 16_000 },
+      },
+    }],
+  };
+  for (const upstreamError of [
+    { error: { type: "invalid_request_error", message: "Range of input length should be [1, 1048576]" } },
+    { error: { type: "invalid_request_error", message: "Range of input length should be [1, 16000]" } },
+    { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token limit exceeded", maximum: 16_000 } },
+  ]) {
+    const calls = [];
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const f = fixture({
+      models: () => limitedCatalog,
+      compaction,
+      resolveCompactionSource: () => ({ source: "github", model: alias }),
+      client: {
+        chatCompletions: async value => {
+          calls.push(value);
+          if (calls.length === 1) return Response.json(upstreamError, { status: 400 });
+          return Response.json({
+            model: value.model,
+            usage: { prompt_tokens: 7, completion_tokens: 2 },
+            choices: [{ index: 0, message: { content: "verified continuation" }, finish_reason: "stop" }],
+          });
+        },
+      },
+    });
+    const request = {
+      model: "native-default",
+      requestType: "summarization",
+      request: {
+        contents: shortHistory,
+        generationConfig: { thinkingConfig: { includeThoughts: true, thinkingBudget: 4096 }, maxOutputTokens: 12_000 },
+      },
+    };
+    const result = await invoke(f.handler, request, { url: "/antigravity/v1internal:generateContent" }).done;
+    assert.equal(result.status, 200, result.text);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].max_completion_tokens, 12_000);
+    assert.ok(calls.every(call => call.model === "gemini-4-carbon" && call.reasoning_effort === "high"));
+  }
+
+  // Output allowance exceeding total context window still fails closed with 422 before summarizing.
+  {
+    const calls = [];
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const f = fixture({
+      models: () => limitedCatalog,
+      compaction,
+      resolveCompactionSource: () => ({ source: "github", model: alias }),
+      client: {
+        chatCompletions: async value => {
+          calls.push(value);
+          return Response.json({ error: { type: "invalid_request_error", message: "Range of input length should be [1, 16000]" } }, { status: 400 });
+        },
+      },
+    });
+    const request = {
+      model: "native-default",
+      requestType: "summarization",
+      request: {
+        contents: shortHistory,
+        generationConfig: { maxOutputTokens: 30_000 },
+      },
+    };
+    const result = await invoke(f.handler, request, { url: "/antigravity/v1internal:generateContent" }).done;
+    assert.equal(result.status, 422, result.text);
+    assert.equal(compaction.snapshot().last?.error, "ccdx_compaction_budget_unavailable");
+    assert.equal(calls.length, 1);
+  }
+
+  // 2) Compatible custom Gemini through actual Antigravity handler: contextWindow=32000, promptLimit=16000, maxOutputTokens=12000 -> 200.
+  {
+    const customId = "ccdx-gemini-api_fixture-gemini-custom";
+    const calls = [];
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const f = fixture({
+      compaction,
+      resolveCompactionSource: () => ({ source: "api_fixture", model: customId }),
+      resolveNativeModel: id => id === customId ? {
+        id: customId,
+        model: "gemini-custom",
+        source: "api_fixture",
+        maxTokens: 16_000,
+        promptLimit: 16_000,
+        contextWindow: 32_000,
+        transport: {
+          profileId: () => "native:api_fixture",
+          client: {
+            async gemini(value, options) {
+              options.onUpstreamStart?.();
+              calls.push(value);
+              if (calls.length === 1) {
+                return Response.json({
+                  error: { message: "The input token count (20000) exceeds the maximum number of tokens allowed (16000)." },
+                }, { status: 400 });
+              }
+              if (options.internal) {
+                return new Response(
+                  "data: " + JSON.stringify({
+                    candidates: [{ index: 0, content: { role: "model", parts: [{ text: "condensed custom summary" }] }, finishReason: "STOP" }],
+                    usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 2, cachedContentTokenCount: 0 },
+                  }) + "\n\n",
+                  { headers: { "content-type": "text/event-stream" } },
+                );
+              }
+              return Response.json({
+                candidates: [{ index: 0, content: { role: "model", parts: [{ text: "verified custom continuation" }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, cachedContentTokenCount: 0 },
+              });
+            },
+          },
+        },
+      } : null,
+    });
+    const okReq = {
+      model: "native-default",
+      requestType: "summarization",
+      request: {
+        contents: shortHistory,
+        generationConfig: { maxOutputTokens: 12_000 },
+      },
+    };
+    const okRes = await invoke(f.handler, okReq, { url: "/antigravity/v1internal:generateContent" }).done;
+    assert.equal(okRes.status, 200, okRes.text);
+    assert.equal(calls.length, 3);
+    assert.match(okRes.text, /verified custom continuation/);
+
+    calls.length = 0;
+    const tooTightReq = {
+      model: "native-default",
+      requestType: "summarization",
+      request: {
+        contents: shortHistory,
+        generationConfig: { maxOutputTokens: 30_000 },
+      },
+    };
+    const tooTightRes = await invoke(f.handler, tooTightReq, { url: "/antigravity/v1internal:generateContent" }).done;
+    assert.equal(tooTightRes.status, 422, tooTightRes.text);
+    assert.equal(compaction.snapshot().last?.error, "ccdx_compaction_budget_unavailable");
+    assert.equal(calls.length, 1);
+  }
+});

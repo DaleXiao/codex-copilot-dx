@@ -80,9 +80,19 @@ function replaceCompactionItems(body, protocol, items) {
     ? { ...body, request: { ...body.request, contents: items } } : { ...body, messages: items };
 }
 
-export function planContextCompaction(body, { protocol, inputLimit, outputAllowance = 0 } = {}) {
-  if (!Number.isSafeInteger(inputLimit) || inputLimit <= 0) throw fail("ccdx_compaction_limit_unknown", "The source input window is unknown; native compression remains available.");
-  const budget = Math.min(MAX_CHUNK_BYTES, inputLimit - outputAllowance - 4096);
+const positiveLimit = value => Number.isSafeInteger(value) && value > 0 ? value : null;
+
+export function planContextCompaction(body, { protocol, inputLimit, promptLimit, contextWindow, outputAllowance = 0 } = {}) {
+  const prompt = positiveLimit(promptLimit);
+  const context = positiveLimit(contextWindow);
+  const legacy = prompt === null && context === null ? positiveLimit(inputLimit) : null;
+  const output = Number.isFinite(outputAllowance) && outputAllowance > 0 ? outputAllowance : 0;
+  const inputBudgets = [];
+  if (prompt !== null) inputBudgets.push(prompt);
+  if (context !== null) inputBudgets.push(context - output);
+  if (legacy !== null) inputBudgets.push(legacy - output);
+  if (!inputBudgets.length) throw fail("ccdx_compaction_limit_unknown", "The source input window is unknown; native compression remains available.");
+  const budget = Math.min(MAX_CHUNK_BYTES, Math.min(...inputBudgets) - 4096);
   if (budget < 1024) throw fail("ccdx_compaction_budget_unavailable", "The source window leaves insufficient room for a compression request.");
   const items = compactionItems(body, protocol), pendingNames = new Map(), facts = items.map((item, index) => describe(item, protocol, index, pendingNames));
   const parents = items.map((_, index) => index), protectedItems = new Set(), references = new Map();

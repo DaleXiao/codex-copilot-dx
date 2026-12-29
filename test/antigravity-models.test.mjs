@@ -99,3 +99,24 @@ test("published aliases without explicit effort form a native group when their i
   assert.deepEqual(merged.agentModelSorts[0].groups[0].modelIds,[base+"-low",base+"-high"]);
   assert.deepEqual([...groupedAntigravityRoutes(base,merged.groupedModels[base],merged.models).aliases.values()],[base+"-low",base+"-high"]);
 });
+test("Antigravity Copilot models enforce max_prompt_tokens when smaller than max_context_window_tokens",()=>{
+  const base=model("gemini-4-carbon",["high"]);
+  const limited={...base,capabilities:{...base.capabilities,limits:{max_context_window_tokens:1_048_576,max_prompt_tokens:872_000,max_output_tokens:65_536}}};
+  const oversized={...base,id:"gemini-4-neon",capabilities:{...base.capabilities,limits:{max_context_window_tokens:200_000,max_prompt_tokens:300_000,max_output_tokens:16_000}}};
+  const unknown={...base,id:"gemini-4-argon",capabilities:{...base.capabilities,limits:undefined}};
+  const rows=antigravityCopilotModels({data:[limited,oversized,unknown]});
+  const byModel=Object.fromEntries(rows.map(row=>[row.model,row]));
+  assert.equal(byModel["gemini-4-carbon"].maxTokens,872_000);
+  assert.equal(byModel["gemini-4-carbon"].promptLimit,872_000);
+  assert.equal(byModel["gemini-4-carbon"].contextWindow,1_048_576);
+  assert.equal(byModel["gemini-4-neon"].maxTokens,200_000);
+  assert.equal(byModel["gemini-4-neon"].promptLimit,undefined);
+  assert.equal(byModel["gemini-4-neon"].contextWindow,200_000);
+  assert.equal(byModel["gemini-4-argon"].maxTokens,undefined);
+  assert.equal(byModel["gemini-4-argon"].promptLimit,undefined);
+  assert.equal(byModel["gemini-4-argon"].contextWindow,undefined);
+  const merged=mergeAntigravityModels({models:{}},{data:[limited]});
+  assert.equal(merged.models["ccdx-copilot-gemini-4-carbon-high"].maxTokens,872_000);
+  assert.equal(Object.hasOwn(merged.models["ccdx-copilot-gemini-4-carbon-high"],"promptLimit"),false);
+  assert.equal(Object.hasOwn(merged.models["ccdx-copilot-gemini-4-carbon-high"],"contextWindow"),false);
+});

@@ -652,7 +652,7 @@ export async function executeCustomNativeGemini(runtime, turn) {
   observeContextSession(null, { session_id: sessionHint }, source, "gemini");
   context?.streamPerformance?.observeToolInput?.(turn.body.request, "gemini");
   markResponseModel(selected.model, { configuredModel: true });
-  markRequestObservation({ usage_state: "pending", context_window_tokens: selected.maxTokens });
+  markRequestObservation({ usage_state: "pending", context_window_tokens: selected.contextWindow ?? selected.maxTokens });
   const owner = profile || source.profileId?.("gemini");
   const nativeIdentity = handoff && !compacting && owner && gatewayIds?.length && continuationStore.conversation(owner, turn.body.model, gatewayIds);
   const nativeKey = nativeIdentity && method + ":" + antigravityReconnectKey(owner, owner, nativeIdentity.scope, turn.body.model, turn.body.request);
@@ -708,6 +708,8 @@ export async function executeCustomNativeGemini(runtime, turn) {
       source: selected.source,
       model: selected.model,
       client: "gemini",
+      promptLimit: selected.promptLimit ?? (selected.contextWindow !== undefined ? selected.maxTokens : undefined),
+      contextWindow: selected.contextWindow,
       inputLimit: selected.maxTokens,
       outputAllowance: maxOutputTokens,
       native: open,

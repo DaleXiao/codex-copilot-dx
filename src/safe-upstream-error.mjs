@@ -36,6 +36,7 @@ const MAX_ACTIVE_READS = 4;
 let activeReads = 0;
 
 export const SAFE_UPSTREAM_REASON_CODES = new Set(reasons.keys());
+export const UPSTREAM_LIMIT_KIND = Symbol("ccdx-upstream-limit-kind");
 
 const SAFE_REASON_ALIASES = new Map([
   ["model_max_prompt_tokens_exceeded", "context_length_exceeded"],
@@ -274,9 +275,16 @@ export function classifyUpstreamError(value,status){
     const n = maximum && Number(maximum.replaceAll(",", ""));
     if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) bounds.maximum = n;
   }
-  return { ...selected, ...(param || inferred ? { parameter: param || inferred } : {}), ...bounds,
+  const result = { ...selected, ...(param || inferred ? { parameter: param || inferred } : {}), ...bounds,
     message: selected.code === "input_length_invalid" && bounds.maximum ? `Range of input length should be [1, ${bounds.maximum}].`
       : selected.message + (param ? " Parameter: " + param + "." : "") + (bounds.maximum ? " Reported maximum: " + bounds.maximum + "." : "") };
+  const promptMaximum = bounds.maximum !== undefined && (
+    selected.code === "input_length_invalid"
+    || rawCodes.includes("model_max_prompt_tokens_exceeded")
+    || (selected.code === "context_length_exceeded" && !/\bcontext\s+(?:length|window)\b/i.test(text) && /\b(?:input|prompt)\s+token(?:s|\s+count)\b/i.test(text))
+  );
+  if (promptMaximum) Object.defineProperty(result, UPSTREAM_LIMIT_KIND, { value: "prompt" });
+  return result;
 }
 
 function readChunk(reader, signal) {
@@ -350,7 +358,9 @@ export async function readSafeUpstreamReason(response, { signal, timeoutMs = 200
     if (!diagnosticRedact) return reason;
     const error = value?.error ?? value, message = typeof error === "string" ? error : error?.message;
     if (typeof message !== "string") return reason;
-    return { ...reason, diagnostic_message: boundedDiagnosticText(diagnosticRedact(message), { maxChars: 512 }) };
+    const withDiagnostic = { ...reason, diagnostic_message: boundedDiagnosticText(diagnosticRedact(message), { maxChars: 512 }) };
+    if (reason?.[UPSTREAM_LIMIT_KIND]) Object.defineProperty(withDiagnostic, UPSTREAM_LIMIT_KIND, { value: reason[UPSTREAM_LIMIT_KIND] });
+    return withDiagnostic;
   } catch (error) {
     if (signal?.aborted) signal.throwIfAborted();
     return null;

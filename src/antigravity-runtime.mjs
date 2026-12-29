@@ -31,7 +31,7 @@ import {antigravityCatalogKeys, readAntigravityCatalogChoices, writeAntigravityC
   sameAntigravityCatalogChoice, createAntigravityCatalogIdentifiers, antigravityCatalogIdentifiersPath,
   inspectAntigravityCatalogIdentifiers} from "./antigravity-catalog-state.mjs";
 import {parseTimerMs,RUNTIME_DEFAULTS} from "./runtime-config.mjs";
-import {effectiveInputTokenLimit} from "./model-capabilities.mjs";
+import {compactionWindowLimits, effectiveInputTokenLimit} from "./model-capabilities.mjs";
 import {antigravityCopilotModels,antigravityGroupingClient,groupAntigravityModels,planAntigravityGatewayMenu,ANTIGRAVITY_MODEL_PREFIX,ANTIGRAVITY_NATIVE_PREFIX} from "./antigravity-models.mjs";
 
 const execute=promisify(execFile),key="gemini_antigravity_enabled";
@@ -149,9 +149,13 @@ export function createAntigravityRuntime({client,models=()=>[],refreshModels,pri
     if(!sourceId)return [];
     const source=nativeSources().find(item=>item.id===sourceId);
     if(!source)return [];
-    return source.models.slice(0,40).map(model=>({id:ANTIGRAVITY_NATIVE_PREFIX+source.id+"-"+model.id,model:model.id,source:source.id,
-      displayName:`${model.display_name||model.id} (${source.name})`,maxTokens:effectiveInputTokenLimit(model.capability?.values)??undefined,
-      maxOutputTokens:model.capability?.values.max_output_tokens,supportsImages:model.capability?.values.input_modalities?.includes("image")===true}));
+    return source.models.slice(0,40).map(model=>{
+      const values=model.capability?.values;
+      return {id:ANTIGRAVITY_NATIVE_PREFIX+source.id+"-"+model.id,model:model.id,source:source.id,
+        displayName:`${model.display_name||model.id} (${source.name})`,maxTokens:effectiveInputTokenLimit(values)??undefined,
+        ...compactionWindowLimits(values),
+        maxOutputTokens:values?.max_output_tokens,supportsImages:values?.input_modalities?.includes("image")===true};
+    });
   };
   function gatewayModels(saved=settings(),protocol=gateway?.protocol){
     const variants=antigravityCopilotModels(available(saved)).filter(row=>saved.selected_models===null||saved.selected_models.includes(row.id));

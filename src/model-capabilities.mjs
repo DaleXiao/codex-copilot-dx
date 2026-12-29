@@ -97,6 +97,14 @@ export function effectiveInputTokenLimit(values) {
   return input ?? context;
 }
 
+export function compactionWindowLimits(values) {
+  const valid = value => Number.isSafeInteger(value) && value > 0;
+  const contextWindow = valid(values?.context_window) ? values.context_window : undefined;
+  const rawPrompt = valid(values?.max_input_tokens) ? values.max_input_tokens : undefined;
+  const promptLimit = rawPrompt !== undefined && (contextWindow === undefined || rawPrompt <= contextWindow) ? rawPrompt : undefined;
+  return { promptLimit, contextWindow };
+}
+
 export function resolveModelCapabilities(model, { revision, checkedAt = null, builtin = false, protocol } = {}) {
   const metadata = model.metadata?.deployment === revision ? model.metadata : null;
   const fields = {}, declared = builtin ? catalogCapabilities(model, { builtin: true, protocol }) : { ...metadata?.values, ...metadata?.protocols?.[protocol] };

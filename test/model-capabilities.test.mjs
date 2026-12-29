@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { validCapabilities, catalogCapabilities, effectiveInputTokenLimit, deploymentRevision, resolveModelCapabilities, constrainModelRequest, deploymentModelId, claudeEffortPrefix } from "../src/model-capabilities.mjs";
+import { validCapabilities, catalogCapabilities, compactionWindowLimits, effectiveInputTokenLimit, deploymentRevision, resolveModelCapabilities, constrainModelRequest, deploymentModelId, claudeEffortPrefix } from "../src/model-capabilities.mjs";
 
 test("parameter lists and tool limits use explicit deployment evidence; unknown stays usable", () => {
   assert.equal(validCapabilities({ supported_parameters: ["tools", "max_tokens"], max_tool_definitions: 152 }), true);
@@ -275,6 +275,11 @@ test("effectiveInputTokenLimit and manual context overrides keep prompt budgets 
   assert.equal(effectiveInputTokenLimit({ max_input_tokens: 128_000 }), 128_000);
   assert.equal(effectiveInputTokenLimit({ context_window: 200_000 }), 200_000);
   assert.equal(effectiveInputTokenLimit({ context_window: 0, max_input_tokens: -1 }), null);
+  assert.deepEqual(compactionWindowLimits({ context_window: 32_000, max_input_tokens: 16_000 }), { promptLimit: 16_000, contextWindow: 32_000 });
+  assert.deepEqual(compactionWindowLimits({ context_window: 32_000, max_input_tokens: 40_000 }), { promptLimit: undefined, contextWindow: 32_000 });
+  assert.deepEqual(compactionWindowLimits({ max_input_tokens: 16_000 }), { promptLimit: 16_000, contextWindow: undefined });
+  assert.deepEqual(compactionWindowLimits({ context_window: 32_000 }), { promptLimit: undefined, contextWindow: 32_000 });
+  assert.deepEqual(compactionWindowLimits({}), { promptLimit: undefined, contextWindow: undefined });
 
   const revision = "rev-manual-override";
   const resolved = resolveModelCapabilities({

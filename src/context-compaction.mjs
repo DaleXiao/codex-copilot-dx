@@ -3,6 +3,7 @@ import { planContextCompaction, compactionItems, compactionMessage } from "./con
 import { CCDX_COMPACTION_PREFIX, CCDX_NATIVE_COMPACTION_PREFIX, sealContextCompaction, openContextCompaction, sealNativeCompaction, openNativeCompaction } from "./context-compaction-seal.mjs";
 import {
   readSafeUpstreamReason,
+  UPSTREAM_LIMIT_KIND,
   COMPACTION_404_NON_FALLBACK_CODES,
   COMPACTION_404_ROUTE_UNSUPPORTED_TEXT,
   COMPACTION_404_DEPLOYMENT_MISSING_TEXT,
@@ -180,7 +181,7 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
     snapshot() { return { enabled: enabled() === true, native_attempts: stats.native, gateway_attempts: stats.gateway, failed_operations: stats.failed,
       active_recoveries: stats.active, summary_calls: stats.summary_calls, last: last ? { ...last } : null, sources: [...support.values()].map(value => ({ ...value })) }; },
     async run({ body, protocol, scope, source, model = body.model, client, key, native, summarize, options = {}, inputLimit,
-      outputAllowance = 0, restoreText = value => value, onActivity = () => {}, nativeCompaction, nativeKind = "compact" } = {}) {
+      promptLimit, contextWindow, outputAllowance = 0, restoreText = value => value, onActivity = () => {}, nativeCompaction, nativeKind = "compact" } = {}) {
       const started = now(), owner = createHash("sha256").update(JSON.stringify([scope, model, protocol, nativeKind])).digest("hex"), cached = support.get(owner);
       const modelLabel = boundedDiagnosticText(model, { maxChars: 160, overflow: "unknown" });
       const allowFallback = enabled() === true;
@@ -204,10 +205,20 @@ export function createContextCompactionService({ enabled = () => true, now = Dat
         if (!unsupported && !inputRejected && !inputFailure(reason)) { stats.failed++;forwardError();return nativeResponse; }
         if (unsupported) remember(owner, { source, model: modelLabel, protocol, native: "unavailable", at: now() });
         if (stats.active >= MAX_ACTIVE) throw fail("ccdx_compaction_busy", "Compression is busy; the original conversation was kept.", 429);
-        const limits = [inputLimit, reason?.maximum].filter(value => Number.isSafeInteger(value) && value > 0);
-        const knownLimit = limits.length ? Math.min(...limits) : undefined;
+        const positive = value => Number.isSafeInteger(value) && value > 0 ? value : null;
+        const minPositive = (...values) => {
+          const valid = values.map(positive).filter(value => value !== null);
+          return valid.length ? Math.min(...valid) : undefined;
+        };
+        const basePrompt = positive(promptLimit);
+        const baseContext = positive(contextWindow) ?? (basePrompt === null ? positive(inputLimit) : null);
+        const reportedMaximum = positive(reason?.maximum);
+        const reportedKind = nativeResponse?.[UPSTREAM_LIMIT_KIND] || reason?.[UPSTREAM_LIMIT_KIND]
+          || (reason?.code === "input_length_invalid" ? "prompt" : undefined);
+        const effectivePrompt = reportedKind === "prompt" ? minPositive(basePrompt, reportedMaximum) : (basePrompt ?? undefined);
+        const effectiveContext = reportedKind === "prompt" ? (baseContext ?? undefined) : minPositive(baseContext, reportedMaximum);
         if (inputFailure(reason) && reason.maximum) remember(owner, { source, model: modelLabel, protocol, native: "input_limited", input_limit: reason.maximum, at: now() });
-        const plan = planContextCompaction(body, { protocol, inputLimit: knownLimit, outputAllowance });
+        const plan = planContextCompaction(body, { protocol, promptLimit: effectivePrompt, contextWindow: effectiveContext, outputAllowance });
         const sealKey = protocol === "responses" ? typeof key === "function" ? key() : key : null;
         if (protocol === "responses" && (typeof sealKey !== "string" || sealKey.length < 32)) throw fail("ccdx_compaction_key_unavailable", "A saved local client identity is required for resumable compression.");
         stats.active++;stats.gateway++;recovering = true;

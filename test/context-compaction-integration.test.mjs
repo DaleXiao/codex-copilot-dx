@@ -383,3 +383,87 @@ test("raw and Custom API /v1/responses/compact preserve structured content_filte
     assert.deepEqual(rawFixture.compaction.snapshot().sources, [], entry.label);
   }
 });
+
+test("Responses and Claude Messages compaction separate promptLimit from contextWindow", async t => {
+  const respClient = {
+    getCachedModelEndpoints: () => ["/responses"],
+    async responsesCompact() { return new Response(null, { status: 404 }); },
+    async responses() {
+      return event({
+        type: "response.completed",
+        response: {
+          id: "summary",
+          status: "completed",
+          model,
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "verified summary" }] }],
+          usage: { input_tokens: 7, output_tokens: 3, input_tokens_details: { cached_tokens: 0 } },
+        },
+      });
+    },
+  };
+  const respFixture = await adapter(t, respClient, {
+    modelRegistry: {
+      models: {
+        data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 32_000, max_prompt_tokens: 16_000, max_output_tokens: 16_000 } } }],
+      },
+    },
+  });
+  const respInput = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "keep requirements" }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "verified work" }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+  ];
+  const respOk = await respFixture.call("/v1/responses/compact", { model, input: respInput, max_output_tokens: 12_000 });
+  assert.equal(respOk.status, 200);
+  await respOk.text();
+  const respTight = await respFixture.call("/v1/responses/compact", { model, input: respInput, max_output_tokens: 30_000 });
+  assert.equal(respTight.status, 422);
+  assert.equal(respFixture.compaction.snapshot().last?.error, "ccdx_compaction_budget_unavailable");
+
+  let main = 0;
+  const msgProvider = {
+    id: "api_test",
+    configuredModels: true,
+    profileId: () => "owner",
+    models: () => [{ id: model, capability: { values: { context_window: 32_000, max_input_tokens: 16_000, max_output_tokens: 16_000 } } }],
+    client: {
+      async messages(body, options) {
+        if (body.system) return Response.json(message("condensed historical facts"));
+        if (main++ === 0) {
+          options.onUpstreamErrorHeaders?.(400);
+          return Response.json({ error: { type: "invalid_request_error", message: "Range of input length should be [1, 16000]" } }, { status: 400 });
+        }
+        return Response.json(message("<summary>completed</summary>"));
+      },
+    },
+  };
+  const msgCompaction = createContextCompactionService({ recordUsageFn() {} });
+  const gateway = await startClaudeGateway({
+    provider: msgProvider,
+    compaction: msgCompaction,
+    apiKey: key,
+    port: 0,
+    record() {},
+  });
+  t.after(() => gateway.close());
+  const postMessages = maxTokens => fetch(`http://127.0.0.1:${gateway.port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": key, "x-claude-code-request-class": "compaction" },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      messages: [
+        { role: "user", content: "keep requirements" },
+        { role: "assistant", content: "verified work" },
+        { role: "user", content: "compact" },
+      ],
+    }),
+  });
+  const msgOk = await postMessages(12_000);
+  assert.equal(msgOk.status, 200);
+  assert.match(await msgOk.text(), /completed/);
+  main = 0;
+  const msgTight = await postMessages(30_000);
+  assert.equal(msgTight.status, 422);
+  assert.equal(msgCompaction.snapshot().last?.error, "ccdx_compaction_budget_unavailable");
+});

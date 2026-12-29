@@ -524,7 +524,7 @@ export async function executeCopilotGeneration(runtime, turn, {
     : baseCopilotStreamIdleMs;
   markRequestObservation({
     usage_state: "pending",
-    context_window_tokens: target.maxTokens,
+    context_window_tokens: target.contextWindow ?? target.maxTokens,
     max_output_tokens_requested: turn.request.generationConfig?.maxOutputTokens,
     max_output_tokens_sent: turn.converted.chat.max_completion_tokens ?? turn.converted.chat.max_tokens,
     routing_reason: bound ? "conversation_model" : target.model === "gemini-4-carbon" && target.effort === "low" ? "background_default" : "background_available",
@@ -658,6 +658,8 @@ export async function executeCopilotGeneration(runtime, turn, {
       scope: JSON.stringify(["gemini", "github", compactionProfile()]),
       source: "github",
       client: "gemini",
+      promptLimit: target.promptLimit ?? (target.contextWindow !== undefined ? target.maxTokens : undefined),
+      contextWindow: target.contextWindow,
       inputLimit: target.maxTokens,
       outputAllowance: state.session.body.max_completion_tokens || state.session.body.max_tokens || 0,
       native: chatCompletions,

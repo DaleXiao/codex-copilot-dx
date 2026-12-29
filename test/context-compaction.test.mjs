@@ -735,3 +735,98 @@ test("Responses compaction forwards HTTP 400/422 structured content_filter/polic
     assert.deepEqual(forwarded, [entry.status], entry.label);
   }
 });
+
+test("compaction budgets apply outputAllowance to contextWindow without subtracting it again from promptLimit", async () => {
+  const history = text => ({
+    model: "m",
+    messages: [
+      { role: "user", content: "keep requirements" },
+      { role: "assistant", content: text },
+      { role: "user", content: "compact" },
+    ],
+  });
+
+  // min(promptLimit=16000, contextWindow=32000 - outputAllowance=12000) - 4096 = 11904.
+  const shortPlan = planContextCompaction(history("short verified work"), {
+    protocol: "chat",
+    promptLimit: 16_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+  });
+  assert.equal(shortPlan.chunks.length, 1);
+
+  const boundedByPrompt = planContextCompaction(history("a".repeat(14_000)), {
+    protocol: "chat",
+    promptLimit: 16_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+  });
+  assert.equal(boundedByPrompt.chunks.length, 2);
+  assert.ok(boundedByPrompt.chunks.every(chunk => Buffer.byteLength(chunk) <= 11_904));
+
+  // When contextWindow - outputAllowance (20000) is smaller than promptLimit (25000), contextWindow - outputAllowance wins (budget = 15904).
+  const boundedByContext = planContextCompaction(history("b".repeat(17_000)), {
+    protocol: "chat",
+    promptLimit: 25_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+  });
+  assert.equal(boundedByContext.chunks.length, 2);
+  assert.ok(boundedByContext.chunks.every(chunk => Buffer.byteLength(chunk) <= 15_904));
+
+  // Independent promptLimit without a contextWindow still does not subtract outputAllowance.
+  const promptOnly = planContextCompaction(history("short verified work"), {
+    protocol: "chat",
+    promptLimit: 16_000,
+    outputAllowance: 12_000,
+  });
+  assert.equal(promptOnly.chunks.length, 1);
+
+  // When outputAllowance leaves too little contextWindow room (32000 - 30000 - 4096 < 1024), fail closed with 422.
+  assert.throws(() => planContextCompaction(history("short verified work"), {
+    protocol: "chat",
+    promptLimit: 16_000,
+    contextWindow: 32_000,
+    outputAllowance: 30_000,
+  }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
+
+  // Upstream prompt/input limits tighten promptLimit only; total context limits tighten contextWindow.
+  for (const upstreamBody of [
+    { error: { type: "invalid_request_error", message: "Range of input length should be [1, 16000]" } },
+    { error: { message: "The input token count (20000) exceeds the maximum number of tokens allowed (16000)." } },
+    { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token limit exceeded", maximum: 16_000 } },
+  ]) {
+    let calls = 0;
+    const response = await createContextCompactionService({ recordUsageFn() {} }).run({
+      body: history("verified work"),
+      protocol: "chat",
+      scope: "client:source:revision:m",
+      source: "github",
+      client: "gemini",
+      promptLimit: 16_000,
+      contextWindow: 32_000,
+      outputAllowance: 12_000,
+      native: async () => ++calls === 1
+        ? Response.json(upstreamBody, { status: 400 })
+        : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+      summarize: async () => ({ text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(calls, 2);
+  }
+
+  await assert.rejects(() => createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("verified work"),
+    protocol: "chat",
+    scope: "client:source:revision:m",
+    source: "github",
+    client: "gemini",
+    promptLimit: 16_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+    native: async () => Response.json({
+      error: { code: "context_length_exceeded", message: "This model's maximum context length is 16000 tokens. However, you requested 20000 tokens." },
+    }, { status: 400 }),
+    summarize: async () => ({ text: "must not run", usage: {} }),
+  }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
+});

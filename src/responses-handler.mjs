@@ -51,7 +51,7 @@ import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
 import { recordResponsesUsage } from "./usage-store.mjs";
 import { compactionScope, resolveGatewayCompactionItem, protectNativeCompactionResult, COMPACTION_USAGE_RECORDED } from "./context-compaction.mjs";
 import { compactionSummarizer } from "./context-compaction-wire.mjs";
-import { catalogCapabilities, effectiveInputTokenLimit } from "./model-capabilities.mjs";
+import { catalogCapabilities, compactionWindowLimits } from "./model-capabilities.mjs";
 import {
   markResponseErrorOrigin,
   markResponseModel,
@@ -97,7 +97,7 @@ function adaptiveResponsesCompaction(options, state) {
     const endpoints = state.getCachedModelEndpoints?.(value.model), carriesResponses = !Array.isArray(endpoints) || !endpoints.length || endpoints.some(path => ["/responses", "/v1/responses"].includes(path));
     let summarize;
     const result = await options.compaction.run({ body: value, protocol: "responses", scope: state.context.scope, key: state.context.key, source: state.provider.id, client: "codex",
-      nativeKind: state.kind, inputLimit: effectiveInputTokenLimit(limits), outputAllowance: value.max_output_tokens || 0,
+      nativeKind: state.kind, ...compactionWindowLimits(limits), outputAllowance: value.max_output_tokens || 0,
       native: !carriesResponses && (state.kind === "inline" || state.provider.configuredModels === true) ? undefined : state.native, options: callOptions,
       summarize(text, summaryOptions) {
         if (!summarize) {

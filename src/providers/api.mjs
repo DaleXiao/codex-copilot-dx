@@ -13,7 +13,7 @@ import { markUpstreamHeaders } from "../stream-performance.mjs";
 import { createApiNetwork } from "./api-network.mjs";
 import { checkedApiKey } from "../api-secrets.mjs";
 import { transportErrorDetails } from "../operation-error.mjs";
-import { readSafeUpstreamReason } from "../safe-upstream-error.mjs";
+import { readSafeUpstreamReason, UPSTREAM_LIMIT_KIND } from "../safe-upstream-error.mjs";
 import { resolveModelCapabilities, deploymentRevision, constrainModelRequest } from "../model-capabilities.mjs";
 import { apiModelMetadata } from "./api-model-metadata.mjs";
 import { markRequestObservation } from "../stream-performance.mjs";
@@ -298,6 +298,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
           const failure = new Response(JSON.stringify({ type: "error", error: { type: errorType, code, message,
             ...(reason ? { upstream_code: reason.code, ...(reason.parameter ? { param: reason.parameter } : {}), ...(reason.maximum ? { maximum: reason.maximum } : {}) } : {}) } }), { status: result.status, headers: safeHeaders });
           if (sourceLimit) Object.defineProperty(failure, SOURCE_LIMIT_EVIDENCE, { value: sourceLimit });
+          if (reason?.[UPSTREAM_LIMIT_KIND]) Object.defineProperty(failure, UPSTREAM_LIMIT_KIND, { value: reason[UPSTREAM_LIMIT_KIND] });
           return failure;
         }
       }

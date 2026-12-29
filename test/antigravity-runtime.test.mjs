@@ -8,6 +8,8 @@ import {Readable} from "node:stream";
 import {DatabaseSync} from "node:sqlite";
 import {createAdapterHandler} from "../src/adapter.mjs";
 import {createAntigravityRuntime} from "../src/antigravity-runtime.mjs";
+import {createContextCompactionService} from "../src/context-compaction.mjs";
+import {createApiProvider} from "../src/providers/api.mjs";
 import {mergeAntigravityModels} from "../src/antigravity-models.mjs";
 import {writeGithubTokenMetadata} from "../src/auth-credentials.mjs";
 import {githubTokenFingerprint} from "../src/github-identity.mjs";
@@ -2757,4 +2759,137 @@ test("Antigravity gateway catalog advertises prompt input limits for Copilot and
   assert.equal(byName["models/ccdx-copilot-gemini-4-carbon-high"].inputTokenLimit, 872_000);
   const custom = response.body.models.find(entry => entry.displayName.includes("Custom Gemini"));
   assert.equal(custom?.inputTokenLimit, 128_000);
+});
+
+test("Antigravity runtime passes separate promptLimit and contextWindow to compaction for Copilot and custom Gemini", async t => {
+  const f = fixture(t);
+  const limitedCatalog = {
+    data: [{
+      id: "gemini-4-carbon",
+      supported_endpoints: ["/chat/completions"],
+      capabilities: {
+        supports: { vision: true, reasoning_effort: ["high"] },
+        limits: { max_context_window_tokens: 32_000, max_prompt_tokens: 16_000, max_output_tokens: 16_000 },
+      },
+    }],
+  };
+  const copilotCalls = [];
+  const customCalls = [];
+  const apiProvider = createApiProvider({
+    config: {
+      id: "api_gemini",
+      name: "Custom Gemini",
+      base_url: "https://gemini.example.test",
+      endpoints: { gemini: "https://gemini.example.test/v1beta" },
+      models: [{
+        id: "gemini-custom",
+        protocols: ["gemini"],
+        capabilities: { context_window: 32_000, max_input_tokens: 16_000, max_output_tokens: 16_000 },
+      }],
+    },
+    secrets: { get: async () => "synthetic-gemini-fixture-token" },
+    env: {},
+    networkFactory: async () => ({
+      healthy: () => true,
+      close() {},
+      retire: async () => {},
+      async fetch(url, init) {
+        const parsed = JSON.parse(init.body);
+        customCalls.push({ url: String(url), body: parsed });
+        if (customCalls.length === 1) {
+          return Response.json({
+            error: { message: "The input token count (20000) exceeds the maximum number of tokens allowed (16000)." },
+          }, { status: 400 });
+        }
+        if (String(url).includes("streamGenerateContent")) {
+          return new Response(
+            "data: " + JSON.stringify({
+              candidates: [{ index: 0, content: { role: "model", parts: [{ text: "runtime custom summary" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 2, cachedContentTokenCount: 0 },
+            }) + "\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return Response.json({
+          candidates: [{ index: 0, content: { role: "model", parts: [{ text: "runtime custom continuation" }] }, finishReason: "STOP" }],
+          usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, cachedContentTokenCount: 0 },
+        });
+      },
+    }),
+  });
+  t.after(() => apiProvider.close());
+
+  const compaction = createContextCompactionService({ recordUsageFn() {} });
+  const runtime = f.createRuntime({
+    ...f.options,
+    models: () => limitedCatalog,
+    compaction,
+    readToken: () => "synthetic-copilot-compaction-account",
+    client: {
+      async chatCompletions(value, options) {
+        options.onUpstreamStart?.();
+        copilotCalls.push(value);
+        if (copilotCalls.length === 1) {
+          return Response.json({ error: { type: "invalid_request_error", message: "Range of input length should be [1, 16000]" } }, { status: 400 });
+        }
+        return Response.json({
+          model: value.model,
+          usage: { prompt_tokens: 7, completion_tokens: 2 },
+          choices: [{ index: 0, message: { content: "runtime copilot continuation" }, finish_reason: "stop" }],
+        });
+      },
+    },
+    nativeSources: () => [{
+      id: "api_gemini",
+      name: "Custom Gemini",
+      models: apiProvider.models("gemini"),
+    }],
+    getSource: id => id === "api_gemini" ? apiProvider : null,
+  });
+  await runtime.action({ action: "enable", accept_background_copilot: true });
+  await runtime.action({ action: "models", native_source: "api_gemini" });
+
+  const shortHistory = [
+    { role: "user", parts: [{ text: "keep requirements" }] },
+    { role: "model", parts: [{ text: "verified old facts" }] },
+    { role: "user", parts: [{ text: "compact" }] },
+  ];
+  const send = payload => {
+    const req = Readable.from([JSON.stringify(payload)]);
+    Object.assign(req, {
+      method: "POST",
+      url: "/antigravity/v1internal:generateContent",
+      socket: { remoteAddress: "127.0.0.1" },
+      headers: { host: "127.0.0.1", "content-type": "application/json", authorization: "Bearer synthetic-native-app" },
+    });
+    return invokeAdapterRequest({}, req, runtime.handle);
+  };
+
+  // Copilot runtime path: context_window=32000, max_prompt_tokens=16000, maxOutputTokens=12000 -> 200.
+  const copilotRes = await send({
+    model: "ccdx-copilot-gemini-4-carbon-high",
+    requestType: "summarization",
+    request: {
+      labels: { root_cascade_id: "runtime-copilot-compact" },
+      contents: shortHistory,
+      generationConfig: { maxOutputTokens: 12_000 },
+    },
+  });
+  assert.equal(copilotRes.status, 200, copilotRes.text);
+  assert.equal(copilotCalls.length, 3);
+  assert.match(copilotRes.text, /runtime copilot continuation/);
+
+  // Custom Gemini runtime path (via real createApiProvider): context_window=32000, max_input_tokens=16000, maxOutputTokens=12000 -> 200.
+  const customRes = await send({
+    model: "ccdx-gemini-api_gemini-gemini-custom",
+    requestType: "summarization",
+    request: {
+      labels: { root_cascade_id: "runtime-custom-gemini-compact" },
+      contents: shortHistory,
+      generationConfig: { maxOutputTokens: 12_000 },
+    },
+  });
+  assert.equal(customRes.status, 200, customRes.text);
+  assert.equal(customCalls.length, 3);
+  assert.match(customRes.text, /runtime custom continuation/);
 });

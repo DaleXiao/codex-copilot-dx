@@ -1,9 +1,7 @@
-# CCDX 1.8.4
+# CCDX 1.8.5
 
-- Keep Bark completion notifications working when Codex rewrites a session log, even if the file size stays the same. Preserve complete log entries for Codex, Claude Desktop Code, and Antigravity.
-- Mark CCUI panels complete only when their terminal response has been sent to the client.
-- Read Codex, Microsoft 365, and conversation routing JSON files saved with a UTF-8 byte order mark.
-- Preserve explicit authentication errors during context compaction when the upstream response includes an endpoint diagnostic.
-- Clean up incomplete prediction credentials after Codex closes, including when predictions are already off.
+- Use each provider's prompt limit when advertising input capacity to Codex, Claude, and Antigravity. Antigravity's WebUI shows the total context window.
+- Reserve output tokens against the total context window while honoring a separate prompt limit during context summaries.
+- Report streaming Responses context overflows in the format Codex recognizes, so it can compact the conversation on the next turn. Keep the upstream HTTP status in request diagnostics.
 
-Unverified: Native Codex Desktop card behavior and Windows hardware.
+Unverified: Long conversations against live providers in desktop clients and checks on physical Windows hardware.

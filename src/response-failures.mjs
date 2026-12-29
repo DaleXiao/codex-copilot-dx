@@ -124,11 +124,16 @@ export function upstreamErrorEvidence(text, { includeMessage = false, status = n
   const param = typeof error.param === "string" && error.param.length <= 160
     && /^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|text|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|service_tier|store|stream|include|previous_response_id|parallel_tool_calls)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(error.param)
     ? error.param : undefined;
+  const structuredReasons = [error.code, error.upstream_code, error.type]
+    .map(item => safeUpstreamReason(item, status))
+    .filter(Boolean);
+  const policyReason = structuredReasons.find(reason => reason.code === "content_policy_violation");
   const explicitUpstream = safeUpstreamReason(error.upstream_code, status);
-  const upstreamCode = (explicitUpstream && !["invalid_request_error", "unsupported_parameter"].includes(explicitUpstream.code)
-    ? explicitUpstream.code
-    : classifyUpstreamError(parsed, status)?.code || explicitUpstream?.code)
-    || (safeUpstreamReason(error.code, status) || safeUpstreamReason(error.type, status))?.code;
+  const upstreamCode = policyReason?.code
+    || (explicitUpstream && !["invalid_request_error", "unsupported_parameter"].includes(explicitUpstream.code)
+      ? explicitUpstream.code
+      : classifyUpstreamError(parsed, status)?.code || explicitUpstream?.code)
+    || structuredReasons[0]?.code;
   return { error_body: "structured", code: technical(error.code), error_type: technical(error.type),
     ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
     ...(upstreamCode && Number.isSafeInteger(error.maximum) && error.maximum > 0 && error.maximum <= 100000000 ? { reported_maximum: error.maximum } : {}),

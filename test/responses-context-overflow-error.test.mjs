@@ -412,3 +412,179 @@ test("Responses SSE, HTTP 200 failed responses, and Chat SSE normalize context-o
   assert.equal(chatEvents.at(-1).type, "response.failed");
   assert.equal(chatEvents.at(-1).response.error.code, "context_length_exceeded");
 });
+
+test("content policy rejections take priority over prompt-too-long prose and conflicting aliases across Responses and compaction", async () => {
+  const policyPromptTooLong = JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      message: "Your request was rejected by the content policy. The prompt is too long to scan safely.",
+    },
+  });
+  const conflictingFilterAlias = JSON.stringify({
+    error: {
+      code: "content_filter",
+      upstream_code: "context_length_exceeded",
+      message: "Your request was blocked by the content filter.",
+    },
+  });
+  const reversedConflictAlias = JSON.stringify({
+    error: {
+      code: "context_length_exceeded",
+      upstream_code: "content_filter",
+      message: "Your request was blocked by the content filter.",
+    },
+  });
+  const oversizedConflictAlias = JSON.stringify({
+    error: {
+      code: "content_filter",
+      upstream_code: "context_length_exceeded",
+      message: "x".repeat(70000),
+    },
+  });
+
+  // Unit guard: none of the policy rejections normalize to context_length_exceeded.
+  for (const body of [policyPromptTooLong, conflictingFilterAlias, reversedConflictAlias, oversizedConflictAlias]) {
+    assert.equal(normalizeResponsesUpstreamErrorBody(400, body), null, body.slice(0, 120));
+    const parsedError = JSON.parse(body).error;
+    assert.equal(normalizeResponsesContextOverflowError(parsedError), parsedError);
+  }
+
+  // Ordinary prompt-too-long overflow still normalizes cleanly.
+  const plainPromptOverflow = JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      message: "prompt is too long: 210000 tokens > 200000 maximum",
+    },
+  });
+  const normalizedPlain = normalizeResponsesUpstreamErrorBody(400, plainPromptOverflow);
+  assert.equal(normalizedPlain?.contentType, "application/json");
+  assert.equal(JSON.parse(normalizedPlain.text).error.code, "context_length_exceeded");
+
+  // 1. /v1/responses preserves both policy rejections verbatim and classifies diagnostics as content_policy_violation.
+  for (const rawBody of [policyPromptTooLong, conflictingFilterAlias]) {
+    for (const stream of [false, true]) {
+      const handler = createAdapterHandler({
+        privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+        getCachedModelEndpointsFn: () => ["/responses"],
+        responsesFn: async () => new Response(rawBody, {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+      try {
+        const reply = await invokeHandler(handler, "POST", "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream,
+          input: "hello",
+        });
+        assert.equal(reply.status, 400);
+        assert.equal(reply.text, rawBody);
+        assert.notEqual(JSON.parse(reply.text).error.code, "context_length_exceeded");
+
+        const statusReply = await invokeHandler(handler, "GET", "/_ccdx/status");
+        const latest = JSON.parse(statusReply.text).http_errors.actionable_recent.at(-1);
+        assert.equal(latest.upstream_code, "content_policy_violation");
+      } finally {
+        handler.cleanup?.();
+      }
+    }
+  }
+
+  // 2. Real context compaction service calls summarize 0 times and returns HTTP 400 untouched for policy rejections.
+  const compactionBody = {
+    model: "gpt-6.2-sol",
+    input: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "sensitive prompt history" }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "prior reply" }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "compact now" }] },
+    ],
+  };
+  for (const rawBody of [policyPromptTooLong, conflictingFilterAlias]) {
+    let summarizeCalls = 0;
+    const compaction = createContextCompactionService({ enabled: () => true, recordUsageFn() {} });
+    const result = await compaction.run({
+      body: compactionBody,
+      protocol: "responses",
+      scope: "test-scope",
+      source: "github",
+      client: "codex",
+      key: "k".repeat(64),
+      inputLimit: 128000,
+      native: async () => new Response(rawBody, {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+      summarize: async () => {
+        summarizeCalls++;
+        return { text: "unexpected summary", usage: { input_tokens: 10, output_tokens: 5 } };
+      },
+    });
+    assert.equal(result.status, 400);
+    assert.equal(summarizeCalls, 0);
+    assert.equal(compaction.snapshot().summary_calls, 0);
+    assert.equal(await result.text(), rawBody);
+
+    // Also verify end-to-end /v1/responses/compact with enabled real compaction service.
+    let upstreamResponsesCalls = 0;
+    const compactCompaction = createContextCompactionService({ enabled: () => true, recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+      compaction: compactCompaction,
+      compactionKey: () => "k".repeat(64),
+      getCachedModelEndpointsFn: () => ["/responses"],
+      getCachedModelsFn: () => [{
+        id: "gpt-6.2-sol",
+        supported_endpoints: ["/responses"],
+        capabilities: { limits: { max_context_window_tokens: 128000, max_prompt_tokens: 100000 } },
+      }],
+      responsesCompactFn: async () => new Response(rawBody, {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+      responsesFn: async () => {
+        upstreamResponsesCalls++;
+        return Response.json({ id: "resp_summary", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "unexpected" }] }] });
+      },
+    });
+    try {
+      const compactReply = await invokeHandler(handler, "POST", "/v1/responses/compact", compactionBody);
+      assert.equal(compactReply.status, 400);
+      assert.equal(compactReply.text, rawBody);
+      assert.equal(upstreamResponsesCalls, 0);
+      assert.equal(compactCompaction.snapshot().summary_calls, 0);
+    } finally {
+      handler.cleanup?.();
+    }
+  }
+
+  // 3. Ordinary prompt-too-long on /v1/responses normalizes to context_length_exceeded + application/json.
+  const plainReply = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => new Response(plainPromptOverflow, {
+      status: 400,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    }),
+  }, {
+    body: { model: "gpt-6.2-sol", stream: false, input: "hello" },
+  });
+  assert.equal(plainReply.status, 400);
+  assert.equal(plainReply.headers["Content-Type"], "application/json");
+  assert.equal(JSON.parse(plainReply.text).error.code, "context_length_exceeded");
+
+  // 4. Chat-bridged SSE policy rejections do not emit context_length_exceeded.
+  for (const rawBody of [policyPromptTooLong, conflictingFilterAlias]) {
+    const chatSse = await invokeAdapter({
+      getCachedModelEndpointsFn: () => ["/chat/completions"],
+      chatCompletionsFn: async () => new Response(`data: ${rawBody}\n\n`, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+    }, {
+      body: { model: "gpt-4o", stream: true, input: "hello" },
+    });
+    assert.equal(chatSse.status, 200);
+    const events = chatSse.text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(events.at(-1).type, "response.failed");
+    assert.equal(events.at(-1).response.error.code, "upstream_chat_stream_error");
+  }
+});

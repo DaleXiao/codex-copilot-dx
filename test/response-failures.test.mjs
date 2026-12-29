@@ -1193,6 +1193,24 @@ test("upstreamErrorEvidence classifies prose context-window rejections without l
   }), { status: 400 });
   assert.equal(unrelated.upstream_code, undefined);
 
+  // Content policy rejection always takes priority over overflow prose and conflicting upstream_code aliases.
+  const policyWithPromptProse = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      message: "Your request was rejected by the content policy. The prompt is too long to scan safely.",
+    },
+  }), { status: 400 });
+  assert.equal(policyWithPromptProse.upstream_code, "content_policy_violation");
+
+  const conflictingAlias = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      code: "content_filter",
+      upstream_code: "context_length_exceeded",
+      message: "Request blocked by content policy.",
+    },
+  }), { status: 400 });
+  assert.equal(conflictingAlias.upstream_code, "content_policy_violation");
+
   // Failure history records context_length_exceeded instead of generic http_400.
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-context-overflow-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));

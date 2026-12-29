@@ -10,27 +10,34 @@ export function isContextOverflowReason(classified) {
   return Boolean(classified && CONTEXT_OVERFLOW_CODES.has(classified.code));
 }
 
-function classifyContextOverflow(value, status) {
+const GENERIC_FALLBACK_CODES = new Set([
+  "invalid_request_error",
+  "unsupported_parameter",
+  "compaction_unavailable",
+]);
+
+export function classifyResponsesContextOverflow(value, status = 400) {
   const classified = classifyUpstreamError(value, status);
-  if (isContextOverflowReason(classified)) return classified;
+  if (classified) return isContextOverflowReason(classified) ? classified : null;
   const error = value?.error && typeof value.error === "object" && !Array.isArray(value.error)
     ? value.error
     : value && typeof value === "object" && !Array.isArray(value)
       ? value
       : null;
   if (!error) return null;
-  for (const candidate of [error.upstream_code, error.code, error.type]) {
-    const reason = safeUpstreamReason(candidate, status);
-    if (isContextOverflowReason(reason)) return reason;
-  }
-  return null;
+  const structured = [error.code, error.upstream_code, error.type]
+    .map((candidate) => safeUpstreamReason(candidate, status))
+    .filter(Boolean);
+  if (structured.some((reason) => reason.code === "content_policy_violation")) return null;
+  const primary = structured.find((reason) => !GENERIC_FALLBACK_CODES.has(reason.code)) || null;
+  return isContextOverflowReason(primary) ? primary : null;
 }
 
 export function normalizeResponsesContextOverflowError(rawError, { status = 400 } = {}) {
   const candidate = rawError && typeof rawError === "object" && !Array.isArray(rawError)
     ? (rawError.error !== undefined ? rawError : { error: rawError })
     : rawError;
-  const classified = classifyContextOverflow(candidate, status);
+  const classified = classifyResponsesContextOverflow(candidate, status);
   if (!classified) return rawError;
   if (rawError && typeof rawError === "object" && !Array.isArray(rawError)) {
     if (rawError.code === "context_length_exceeded") return rawError;
@@ -55,7 +62,7 @@ export function normalizeResponsesUpstreamErrorBody(status, text) {
   } catch {
     parsed = text;
   }
-  const classified = classifyContextOverflow(parsed, status);
+  const classified = classifyResponsesContextOverflow(parsed, status);
   if (!classified) return null;
   if (isJson && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const error = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)

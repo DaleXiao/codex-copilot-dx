@@ -397,3 +397,26 @@ test("context overflow prose recognizes prompt token counts, Anthropic prompt-to
     "context_length_exceeded",
   );
 });
+
+test("explicit content policy rejections take priority over overflow prose and conflicting aliases", async () => {
+  const cases = [
+    [400, { error: { type: "invalid_request_error", message: "Your request was rejected by the content policy. The prompt is too long to scan safely." } }],
+    [422, { error: { type: "invalid_request_error", message: "Your request was rejected by the content policy. The prompt is too long to scan safely." } }],
+    [400, { error: { code: "invalid_request_body", message: "Request blocked by safety filter because input tokens exceed scan limit." } }],
+    [400, { error: { code: "content_filter", upstream_code: "context_length_exceeded", message: "prompt is too long" } }],
+    [400, { error: { code: "context_length_exceeded", upstream_code: "content_filter", message: "prompt is too long" } }],
+    [400, { error: { code: "model_max_prompt_tokens_exceeded", type: "policy_violation", message: "prompt token count of 200000 exceeds the limit of 128000" } }],
+    [422, { error: { code: "context_window_exceeded", type: "safety", message: "Your input exceeds the context window of this model." } }],
+  ];
+
+  for (const [status, body] of cases) {
+    const label = `${status} ${JSON.stringify(body)}`;
+    assert.equal(classifyUpstreamError(body, status)?.code, "content_policy_violation", label);
+    const reason = await readSafeUpstreamReason(Response.json(body, { status }), { compactionFallback: true });
+    assert.equal(reason?.code, "content_policy_violation", label);
+  }
+
+  // Ordinary prompt-too-long overflow without content-policy wording still classifies as context_length_exceeded.
+  const plainOverflow = { error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } };
+  assert.equal(classifyUpstreamError(plainOverflow, 400)?.code, "context_length_exceeded");
+});

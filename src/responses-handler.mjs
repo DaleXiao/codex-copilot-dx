@@ -526,7 +526,10 @@ async function handleResponsesChatRoute(res, options, ctx) {
         if (upstreamResponse) {
           markResponseErrorOrigin("upstream_http");
           markAdaptiveHttpTimeout(upstreamResponse.status);
-          sendResponsesUpstreamError(res, upstreamResponse, errMsg);
+          sendResponsesUpstreamError(res, upstreamResponse, errMsg, {
+            stream: true,
+            model: upstreamModel,
+          });
           return;
         }
         const responseError = applyAdaptiveTimeout(error || Object.assign(new Error(errMsg), { statusCode }));

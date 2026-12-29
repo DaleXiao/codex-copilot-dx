@@ -260,7 +260,7 @@ function failureReason(details) {
     if (typeof details.error_type === "string" && SAFE_UPSTREAM_REASON_CODES.has(details.error_type)) return details.error_type;
     if (UPSTREAM_SYNTHETIC_REASONS.has(details.error_type)) return details.error_type;
     if (details.error_body === "empty") return "ccdx_upstream_empty_error_body";
-    const status = httpErrorStatus(details.http_status);
+    const status = httpErrorStatus(details.http_status) ?? httpErrorStatus(details.upstream_http_status);
     return status ? `http_${status}` : "upstream_http_error";
   }
   if (details.origin === "upstream_event") {
@@ -712,7 +712,7 @@ export function createFailureHistory({
     record(details) {
       const at = now(), reason = failureReason(details), row = { hour: hour(at), application: APPS.has(details.application) ? details.application : "api",
         model: modelName(details.model), phase: phase(details), count: 1,
-        last: { at, status: httpErrorStatus(details.http_status),
+        last: { at, status: httpErrorStatus(details.http_status) ?? httpErrorStatus(details.upstream_http_status),
           request_id: requestId(details.request_id), client_request_id: requestId(details.attempt_timings?.at(-1)?.client_request_id),
           ...(reason ? { reason } : {}) } };
       put(buckets, row);prune(buckets, at);cached = null;

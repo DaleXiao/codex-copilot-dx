@@ -189,7 +189,10 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
     opened = null;
     if (errorText !== undefined) {
       markResponseErrorOrigin("upstream_http");
-      sendResponsesUpstreamError(res, resp, errorText);
+      sendResponsesUpstreamError(res, resp, errorText, {
+        stream: true,
+        model: reqContext.body?.model,
+      });
       return { successful: false, compacted: false, upstreamStatus: resp.status };
     }
     await requireUpstreamEventStream(resp);

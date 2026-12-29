@@ -78,11 +78,30 @@ test("normalizeResponsesUpstreamErrorBody normalizes context overflow variants w
   assert.equal(kept?.contentType, "application/json");
   assert.equal(kept?.text, canonical);
 
-  // Plain-text overflow emits safe canonical JSON without echoing raw upstream prose.
+  // Plain-text overflow emits safe canonical JSON and sseError without echoing raw upstream prose.
   const plain = normalizeResponsesUpstreamErrorBody(400, "Your input exceeds the context window; private-secret-echo");
   assert.equal(plain?.contentType, "application/json");
   assert.equal(JSON.parse(plain.text).error.code, "context_length_exceeded");
+  assert.equal(plain?.sseError?.code, "context_length_exceeded");
   assert.doesNotMatch(plain.text, /private-secret-echo/);
+  assert.doesNotMatch(JSON.stringify(plain.sseError), /private-secret-echo/);
+
+  // Malformed optional fields in upstream JSON are stripped from sseError so strict Codex deserializers succeed.
+  const malformedExtra = JSON.stringify({
+    error: {
+      code: "invalid_request_body",
+      message: "Your input exceeds the context window of this model.",
+      type: 123,
+      plan_type: 42,
+      resets_at: "soon",
+    },
+  });
+  const sanitizedSse = normalizeResponsesUpstreamErrorBody(400, malformedExtra)?.sseError;
+  assert.deepEqual(sanitizedSse, {
+    type: "invalid_request_error",
+    code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model.",
+  });
 
   // Oversized message (>64 KiB) with structured prompt-limit code still normalizes cleanly.
   const oversized = JSON.stringify({
@@ -117,7 +136,23 @@ test("normalizeResponsesUpstreamErrorBody normalizes context overflow variants w
   });
 });
 
-test("Responses endpoints normalize Copilot text/plain context-window 400 to application/json context_length_exceeded while preserving raw diagnostics", async () => {
+function parseSseFrames(text) {
+  return text
+    .trim()
+    .split(/\n\n+/)
+    .filter(Boolean)
+    .map((block) => {
+      const lines = block.split("\n");
+      const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() || null;
+      const dataText = lines
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      return { event, data: JSON.parse(dataText) };
+    });
+}
+
+test("Responses endpoints translate streaming context-window 400 to HTTP 200 SSE response.failed and keep non-streaming JSON while preserving raw diagnostics", async () => {
   const copilotBody = JSON.stringify({
     error: {
       message: "Your input exceeds the context window of this model. Please adjust your input and try again.",
@@ -129,6 +164,8 @@ test("Responses endpoints normalize Copilot text/plain context-window 400 to app
     headers: {
       "content-type": "text/plain; charset=utf-8",
       "x-request-id": requestId,
+      "x-reasoning-included": "true",
+      "retry-after": "30",
       "set-cookie": "session=secret",
     },
   });
@@ -156,50 +193,165 @@ test("Responses endpoints normalize Copilot text/plain context-window 400 to app
         stream: item.stream,
         input: "hello",
       });
-      assert.equal(reply.status, 400, item.name);
-      assert.equal(reply.headers["Content-Type"], "application/json", item.name);
       assert.equal(reply.headers["X-Upstream-Request-Id"], `req-${item.name}`, item.name);
       assert.equal(Object.hasOwn(reply.headers, "Set-Cookie"), false, item.name);
-      const wire = JSON.parse(reply.text);
-      assert.equal(wire.error.code, "context_length_exceeded", item.name);
-      assert.equal(wire.error.type, "invalid_request_error", item.name);
-      assert.match(wire.error.message, /exceeds the context window/i, item.name);
+      assert.equal(Object.hasOwn(reply.headers, "X-Reasoning-Included"), false, item.name);
+
+      if (item.stream) {
+        assert.equal(reply.status, 200, item.name);
+        assert.equal(reply.headers["Content-Type"], "text/event-stream", item.name);
+        assert.equal(reply.headers["Cache-Control"], "no-cache", item.name);
+        assert.equal(Object.hasOwn(reply.headers, "Retry-After"), false, item.name);
+        const frames = parseSseFrames(reply.text);
+        assert.equal(frames.length, 1, item.name);
+        assert.equal(frames[0].event, "response.failed", item.name);
+        assert.equal(frames[0].data.type, "response.failed", item.name);
+        assert.equal(frames[0].data.response.status, "failed", item.name);
+        assert.equal(frames[0].data.response.model, item.model, item.name);
+        assert.equal(frames[0].data.response.error.code, "context_length_exceeded", item.name);
+        assert.equal(frames[0].data.response.error.type, "invalid_request_error", item.name);
+        assert.match(frames[0].data.response.error.message, /exceeds the context window/i, item.name);
+      } else {
+        assert.equal(reply.status, 400, item.name);
+        assert.equal(reply.headers["Content-Type"], "application/json", item.name);
+        const wire = JSON.parse(reply.text);
+        assert.equal(wire.error.code, "context_length_exceeded", item.name);
+        assert.equal(wire.error.type, "invalid_request_error", item.name);
+        assert.match(wire.error.message, /exceeds the context window/i, item.name);
+      }
 
       const statusReply = await invokeHandler(handler, "GET", "/_ccdx/status");
       const statusJson = JSON.parse(statusReply.text);
       const latest = statusJson.http_errors.actionable_recent.at(-1);
       assert.equal(latest.code, "invalid_request_body", item.name);
       assert.equal(latest.upstream_code, "context_length_exceeded", item.name);
+      assert.equal(latest.origin, "upstream_http", item.name);
       assert.equal(latest.diagnostic_message, undefined, item.name);
+      if (item.stream) {
+        assert.equal(latest.http_status, 200, item.name);
+        assert.equal(latest.upstream_http_status, 400, item.name);
+        assert.equal(latest.event_type, "model.error", item.name);
+        const perf = statusJson.stream_performance.recent_requests.at(-1);
+        assert.equal(perf.failed, true, item.name);
+        assert.equal(perf.outcome, "failed", item.name);
+        assert.equal(perf.origin, "upstream_http", item.name);
+      } else {
+        assert.equal(latest.http_status, 400, item.name);
+        assert.equal(latest.upstream_http_status, undefined, item.name);
+      }
+      const group = statusJson.http_errors.history.groups[0];
+      assert.equal(group.phase, "upstream", item.name);
+      assert.equal(group.last.status, 400, item.name);
+      assert.equal(group.last.reason, "context_length_exceeded", item.name);
     } finally {
       handler.cleanup?.();
     }
   }
 });
 
-test("Responses endpoints normalize Copilot model_max_prompt_tokens_exceeded and preserve non-context invalid_request_body verbatim", async () => {
-  const promptLimitBody = JSON.stringify({
-    error: {
-      message: "prompt token count of 1118193 exceeds the limit of 872000",
-      code: "model_max_prompt_tokens_exceeded",
-    },
-  });
-  for (const stream of [false, true]) {
-    const reply = await invokeAdapter({
-      getCachedModelEndpointsFn: () => ["/responses"],
-      responsesFn: async () => new Response(promptLimitBody, {
-        status: 400,
-        headers: { "content-type": "text/plain; charset=utf-8" },
+test("Responses endpoints translate streaming 400/413/422 context overflow to SSE response.failed and preserve non-context invalid_request_body verbatim", async () => {
+  const overflowBodies = [
+    {
+      name: "Copilot model_max_prompt_tokens_exceeded 400",
+      status: 400,
+      model: "gpt-6-luna",
+      rawCode: "model_max_prompt_tokens_exceeded",
+      body: JSON.stringify({
+        error: {
+          message: "prompt token count of 1118193 exceeds the limit of 872000",
+          code: "model_max_prompt_tokens_exceeded",
+        },
       }),
-    }, {
-      body: { model: "gpt-6-luna", stream, input: "hello" },
-    });
-    assert.equal(reply.status, 400);
-    assert.equal(reply.headers["Content-Type"], "application/json");
-    const wire = JSON.parse(reply.text);
-    assert.equal(wire.error.code, "context_length_exceeded");
-    assert.equal(wire.error.type, "invalid_request_error");
-    assert.match(wire.error.message, /1118193/);
+      matchMessage: /1118193/,
+    },
+    {
+      name: "already-canonical context_length_exceeded 400",
+      status: 400,
+      model: "gpt-6.2-sol",
+      rawCode: "context_length_exceeded",
+      body: JSON.stringify({
+        error: {
+          type: "invalid_request_error",
+          code: "context_length_exceeded",
+          message: "Your input exceeds the context window of this model.",
+        },
+      }),
+      matchMessage: /exceeds the context window/i,
+    },
+    {
+      name: "HTTP 413 context_window_exceeded",
+      status: 413,
+      model: "gpt-6.2-sol",
+      rawCode: "context_window_exceeded",
+      expectedUpstreamCode: "context_window_exceeded",
+      body: JSON.stringify({
+        error: {
+          code: "context_window_exceeded",
+          message: "Prompt exceeds maximum context length",
+        },
+      }),
+      matchMessage: /maximum context length/i,
+    },
+    {
+      name: "HTTP 422 invalid_request_body context window",
+      status: 422,
+      model: "gpt-6.2-sol",
+      rawCode: "invalid_request_body",
+      body: JSON.stringify({
+        error: {
+          code: "invalid_request_body",
+          message: "Your input exceeds the context window of this model.",
+        },
+      }),
+      matchMessage: /exceeds the context window/i,
+    },
+  ];
+
+  for (const scenario of overflowBodies) {
+    for (const stream of [false, true]) {
+      const handler = createAdapterHandler({
+        privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+        getCachedModelEndpointsFn: () => ["/responses"],
+        responsesFn: async () => new Response(scenario.body, {
+          status: scenario.status,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+      });
+      try {
+        const reply = await invokeHandler(handler, "POST", "/v1/responses", {
+          model: scenario.model,
+          stream,
+          input: "hello",
+        });
+        if (stream) {
+          assert.equal(reply.status, 200, scenario.name);
+          assert.equal(reply.headers["Content-Type"], "text/event-stream", scenario.name);
+          const frames = parseSseFrames(reply.text);
+          assert.equal(frames.length, 1, scenario.name);
+          assert.equal(frames[0].event, "response.failed", scenario.name);
+          assert.equal(frames[0].data.response.error.code, "context_length_exceeded", scenario.name);
+          assert.equal(frames[0].data.response.error.type, "invalid_request_error", scenario.name);
+          assert.match(frames[0].data.response.error.message, scenario.matchMessage, scenario.name);
+        } else {
+          assert.equal(reply.status, scenario.status, scenario.name);
+          assert.equal(reply.headers["Content-Type"], "application/json", scenario.name);
+          const wire = JSON.parse(reply.text);
+          assert.equal(wire.error.code, "context_length_exceeded", scenario.name);
+          assert.equal(wire.error.type, "invalid_request_error", scenario.name);
+          assert.match(wire.error.message, scenario.matchMessage, scenario.name);
+        }
+        const statusJson = JSON.parse((await invokeHandler(handler, "GET", "/_ccdx/status")).text);
+        const latest = statusJson.http_errors.actionable_recent.at(-1);
+        assert.equal(latest.code, scenario.rawCode, `${scenario.name} stream=${stream}`);
+        assert.equal(latest.upstream_code, scenario.expectedUpstreamCode || "context_length_exceeded", `${scenario.name} stream=${stream}`);
+        if (stream) {
+          assert.equal(latest.http_status, 200, scenario.name);
+          assert.equal(latest.upstream_http_status, scenario.status, scenario.name);
+        }
+      } finally {
+        handler.cleanup?.();
+      }
+    }
   }
 
   const unrelatedBody = JSON.stringify({
@@ -208,18 +360,20 @@ test("Responses endpoints normalize Copilot model_max_prompt_tokens_exceeded and
       code: "invalid_request_body",
     },
   });
-  const unrelated = await invokeAdapter({
-    getCachedModelEndpointsFn: () => ["/responses"],
-    responsesFn: async () => new Response(unrelatedBody, {
-      status: 400,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    }),
-  }, {
-    body: { model: "gpt-6.2-sol", stream: false, input: "hello" },
-  });
-  assert.equal(unrelated.status, 400);
-  assert.equal(unrelated.headers["Content-Type"], "text/plain; charset=utf-8");
-  assert.equal(unrelated.text, unrelatedBody);
+  for (const stream of [false, true]) {
+    const unrelated = await invokeAdapter({
+      getCachedModelEndpointsFn: () => ["/responses"],
+      responsesFn: async () => new Response(unrelatedBody, {
+        status: 400,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      }),
+    }, {
+      body: { model: "gpt-6.2-sol", stream, input: "hello" },
+    });
+    assert.equal(unrelated.status, 400);
+    assert.equal(unrelated.headers["Content-Type"], "text/plain; charset=utf-8");
+    assert.equal(unrelated.text, unrelatedBody);
+  }
 });
 
 test("Custom API Responses context overflow delivers context_length_exceeded to Codex without leaking vendor prose", async () => {
@@ -260,18 +414,33 @@ test("Custom API Responses context overflow delivers context_length_exceeded to 
         stream,
         input: "hello",
       });
-      assert.equal(reply.status, 400);
-      assert.equal(reply.headers["Content-Type"], "application/json");
-      const wire = JSON.parse(reply.text);
-      assert.equal(wire.error.code, "context_length_exceeded");
-      assert.equal(wire.error.type, "invalid_request_error");
-      assert.equal(wire.error.upstream_code, "context_length_exceeded");
+      if (stream) {
+        assert.equal(reply.status, 200);
+        assert.equal(reply.headers["Content-Type"], "text/event-stream");
+        const frames = parseSseFrames(reply.text);
+        assert.equal(frames.length, 1);
+        assert.equal(frames[0].event, "response.failed");
+        assert.equal(frames[0].data.response.error.code, "context_length_exceeded");
+        assert.equal(frames[0].data.response.error.type, "invalid_request_error");
+        assert.equal(frames[0].data.response.error.upstream_code, "context_length_exceeded");
+      } else {
+        assert.equal(reply.status, 400);
+        assert.equal(reply.headers["Content-Type"], "application/json");
+        const wire = JSON.parse(reply.text);
+        assert.equal(wire.error.code, "context_length_exceeded");
+        assert.equal(wire.error.type, "invalid_request_error");
+        assert.equal(wire.error.upstream_code, "context_length_exceeded");
+      }
       assert.doesNotMatch(reply.text, /private-prompt-echo|synthetic-private-key/);
 
       const statusReply = await invokeHandler(handler, "GET", "/_ccdx/status");
       const latest = JSON.parse(statusReply.text).http_errors.actionable_recent.at(-1);
       assert.equal(latest.code, "ccdx_api_http_400");
       assert.equal(latest.upstream_code, "context_length_exceeded");
+      if (stream) {
+        assert.equal(latest.http_status, 200);
+        assert.equal(latest.upstream_http_status, 400);
+      }
     } finally {
       handler.cleanup?.();
       provider.close();

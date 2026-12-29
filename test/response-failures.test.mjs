@@ -1231,4 +1231,48 @@ test("upstreamErrorEvidence classifies prose context-window rejections without l
   assert.equal(await history.flush(), true);
   const reloaded = createFailureHistory({ file, now: () => at }).snapshot();
   assert.equal(reloaded.groups[0]?.last?.reason, "context_length_exceeded");
+
+  // Translated streaming HTTP 200 SSE response.failed retains upstream HTTP status, upstream_code, and upstream failure history phase/status.
+  const translatedDetails = buildHttpFailureDetails({
+    statusCode: 200,
+    upstream_http_status: 400,
+    route: "responses",
+    requestId: "req-ctx-stream",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    model_error: true,
+    upstream_attempts: 1,
+    ...evidence,
+  });
+  assert.equal(translatedDetails.http_status, 200);
+  assert.equal(translatedDetails.upstream_http_status, 400);
+  assert.equal(translatedDetails.code, "invalid_request_body");
+  assert.equal(translatedDetails.upstream_code, "context_length_exceeded");
+  assert.equal(translatedDetails.event_type, "model.error");
+  assert.match(translatedDetails.message, /context is too long/i);
+
+  const plain413Details = buildHttpFailureDetails({
+    statusCode: 200,
+    upstream_http_status: 413,
+    route: "responses",
+    requestId: "req-ctx-413",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    model_error: true,
+    upstream_attempts: 1,
+    ...upstreamErrorEvidence("Your input exceeds the context window of this model.", { status: 413 }),
+  });
+  assert.equal(plain413Details.code, "http_413");
+  assert.equal(plain413Details.upstream_code, "context_length_exceeded");
+  assert.equal(plain413Details.upstream_http_status, 413);
+
+  const streamHistory = createFailureHistory({ now: () => at });
+  const streamDiagnostics = createHttpFailureDiagnostics({ history: streamHistory });
+  streamDiagnostics.record(translatedDetails);
+  const streamGroup = streamHistory.snapshot().groups[0];
+  assert.equal(streamGroup?.phase, "upstream");
+  assert.equal(streamGroup?.last?.status, 400);
+  assert.equal(streamGroup?.last?.reason, "context_length_exceeded");
 });

@@ -13,9 +13,9 @@ import {
   readBoundedErrorBodyText,
   readBoundedResponseText,
   sendJsonError,
-  sendUpstreamError,
   writeOrDrain,
 } from "./http-transport.mjs";
+import { sendResponsesUpstreamError } from "./responses-errors.mjs";
 import {
   CODEX_AUTO_REVIEW_MODEL,
   isGeminiModelId,
@@ -526,7 +526,10 @@ async function handleResponsesChatRoute(res, options, ctx) {
         if (upstreamResponse) {
           markResponseErrorOrigin("upstream_http");
           markAdaptiveHttpTimeout(upstreamResponse.status);
-          sendUpstreamError(res, upstreamResponse, errMsg);
+          sendResponsesUpstreamError(res, upstreamResponse, errMsg, {
+            stream: true,
+            model: upstreamModel,
+          });
           return;
         }
         const responseError = applyAdaptiveTimeout(error || Object.assign(new Error(errMsg), { statusCode }));
@@ -643,7 +646,7 @@ async function handleResponsesChatRoute(res, options, ctx) {
   if (!upstream.ok) {
     markResponseErrorOrigin("upstream_http");
     markAdaptiveHttpTimeout(upstream.status);
-    sendUpstreamError(res, upstream, data);
+    sendResponsesUpstreamError(res, upstream, data);
     return;
   }
   let parsedChat;

@@ -1158,3 +1158,121 @@ test("failure history preserves real local request/supplemental admission and ga
   assert.equal(reloaded.get("m-uncoded-validation")?.last?.reason, "client_validation_error");
   assert.equal(reloaded.get("m-upstream-spoof-queue-full")?.last?.reason, "http_503");
 });
+
+test("upstreamErrorEvidence classifies prose context-window rejections without leaking upstream messages", async t => {
+  const copilotBody = JSON.stringify({
+    error: {
+      code: "invalid_request_body",
+      message: 'Your input exceeds the context window of this model. prompt="private-secret"',
+    },
+  });
+  const evidence = upstreamErrorEvidence(copilotBody, { status: 400 });
+  assert.equal(evidence.error_body, "structured");
+  assert.equal(evidence.code, "invalid_request_body");
+  assert.equal(evidence.upstream_code, "context_length_exceeded");
+  assert.equal(evidence.diagnostic_message, undefined);
+  assert.doesNotMatch(JSON.stringify(evidence), /private-secret/);
+
+  // Specific context overflow takes precedence over generic invalid_request_error type.
+  const genericTyped = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      code: "invalid_request_body",
+      message: "Your input exceeds the context window of this model.",
+    },
+  }), { status: 400 });
+  assert.equal(genericTyped.upstream_code, "context_length_exceeded");
+
+  // Unstructured text overflow records only the fixed upstream_code without leaking prose.
+  const unstructured = upstreamErrorEvidence("Your input exceeds the context window; private-secret", { status: 400 });
+  assert.deepEqual(unstructured, { error_body: "unstructured", upstream_code: "context_length_exceeded" });
+
+  // Non-context invalid_request_body stays unclassified.
+  const unrelated = upstreamErrorEvidence(JSON.stringify({
+    error: { code: "invalid_request_body", message: "Missing required parameter 'model'" },
+  }), { status: 400 });
+  assert.equal(unrelated.upstream_code, undefined);
+
+  // Content policy rejection always takes priority over overflow prose and conflicting upstream_code aliases.
+  const policyWithPromptProse = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      type: "invalid_request_error",
+      message: "Your request was rejected by the content policy. The prompt is too long to scan safely.",
+    },
+  }), { status: 400 });
+  assert.equal(policyWithPromptProse.upstream_code, "content_policy_violation");
+
+  const conflictingAlias = upstreamErrorEvidence(JSON.stringify({
+    error: {
+      code: "content_filter",
+      upstream_code: "context_length_exceeded",
+      message: "Request blocked by content policy.",
+    },
+  }), { status: 400 });
+  assert.equal(conflictingAlias.upstream_code, "content_policy_violation");
+
+  // Failure history records context_length_exceeded instead of generic http_400.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-failure-context-overflow-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const file = path.join(dir, "history.json");
+  const at = Date.parse("2026-12-29T05:31:00Z");
+  const history = createFailureHistory({ file, now: () => at });
+  const diagnostics = createHttpFailureDiagnostics({ history });
+  diagnostics.record(buildHttpFailureDetails({
+    statusCode: 400,
+    route: "responses",
+    requestId: "req-ctx",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    upstream_attempts: 1,
+    ...evidence,
+  }));
+  assert.equal(await history.flush(), true);
+  const reloaded = createFailureHistory({ file, now: () => at }).snapshot();
+  assert.equal(reloaded.groups[0]?.last?.reason, "context_length_exceeded");
+
+  // Translated streaming HTTP 200 SSE response.failed retains upstream HTTP status, upstream_code, and upstream failure history phase/status.
+  const translatedDetails = buildHttpFailureDetails({
+    statusCode: 200,
+    upstream_http_status: 400,
+    route: "responses",
+    requestId: "req-ctx-stream",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    model_error: true,
+    upstream_attempts: 1,
+    ...evidence,
+  });
+  assert.equal(translatedDetails.http_status, 200);
+  assert.equal(translatedDetails.upstream_http_status, 400);
+  assert.equal(translatedDetails.code, "invalid_request_body");
+  assert.equal(translatedDetails.upstream_code, "context_length_exceeded");
+  assert.equal(translatedDetails.event_type, "model.error");
+  assert.match(translatedDetails.message, /context is too long/i);
+
+  const plain413Details = buildHttpFailureDetails({
+    statusCode: 200,
+    upstream_http_status: 413,
+    route: "responses",
+    requestId: "req-ctx-413",
+    model: "gpt-6.2-sol",
+    application: "codex_app",
+    origin: "upstream_http",
+    model_error: true,
+    upstream_attempts: 1,
+    ...upstreamErrorEvidence("Your input exceeds the context window of this model.", { status: 413 }),
+  });
+  assert.equal(plain413Details.code, "http_413");
+  assert.equal(plain413Details.upstream_code, "context_length_exceeded");
+  assert.equal(plain413Details.upstream_http_status, 413);
+
+  const streamHistory = createFailureHistory({ now: () => at });
+  const streamDiagnostics = createHttpFailureDiagnostics({ history: streamHistory });
+  streamDiagnostics.record(translatedDetails);
+  const streamGroup = streamHistory.snapshot().groups[0];
+  assert.equal(streamGroup?.phase, "upstream");
+  assert.equal(streamGroup?.last?.status, 400);
+  assert.equal(streamGroup?.last?.reason, "context_length_exceeded");
+});

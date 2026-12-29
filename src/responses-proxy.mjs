@@ -10,9 +10,12 @@ import {
   MAX_UPSTREAM_RESPONSES_SUCCESS_BODY_BYTES,
   readBoundedResponseText,
   sendJsonError,
-  sendUpstreamError,
   writeOrDrain,
 } from "./http-transport.mjs";
+import {
+  normalizeResponsesContextOverflowError,
+  sendResponsesUpstreamError,
+} from "./responses-errors.mjs";
 import { httpError } from "./http-errors.mjs";
 import {
   hasCopilotResponseRetryPolicy,
@@ -186,7 +189,10 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
     opened = null;
     if (errorText !== undefined) {
       markResponseErrorOrigin("upstream_http");
-      sendUpstreamError(res, resp, errorText);
+      sendResponsesUpstreamError(res, resp, errorText, {
+        stream: true,
+        model: reqContext.body?.model,
+      });
       return { successful: false, compacted: false, upstreamStatus: resp.status };
     }
     await requireUpstreamEventStream(resp);
@@ -525,7 +531,7 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
     reqContext = opened.reqContext;
     if (errorText !== undefined) {
       markResponseErrorOrigin("upstream_http");
-      sendUpstreamError(res, resp, errorText);
+      sendResponsesUpstreamError(res, resp, errorText);
       return { successful: false, compacted: false, upstreamStatus: resp.status };
     }
     const data = resp.ok
@@ -595,6 +601,10 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
           }
           continue;
         }
+        const normalizedError = normalizeResponsesContextOverflowError(response.error);
+        if (normalizedError !== response.error) {
+          response = { ...response, error: normalizedError };
+        }
       }
       if (reqContext.protectCompactionResult) response = reqContext.protectCompactionResult(response);
       const clientPreviousId = reqContext.historyParentId ?? null;
@@ -659,12 +669,9 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
       res.end(response === original ? data : JSON.stringify(response));
       return { successful: response.status !== "failed" && response.status !== "incomplete", compacted: false };
     }
-    res.writeHead(resp.status, safeUpstreamResponseHeaders(resp.headers, {
-      contentType: "application/json",
-    }));
     markResponseErrorOrigin("upstream_http");
-    res.end(data);
-    return { successful: false, compacted: false };
+    sendResponsesUpstreamError(res, resp, data, { contentType: "application/json" });
+    return { successful: false, compacted: false, upstreamStatus: resp.status };
   } } finally {
     if (activeCcui) {
       activeCcui.finish("interrupted");

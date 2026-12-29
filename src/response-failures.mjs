@@ -2,7 +2,7 @@ import { boundedDiagnosticText, redactDiagnosticText } from "./diagnostic-text.m
 import { currentRequestContext } from "./request-context.mjs";
 import { isProviderId } from "./provider-metadata.mjs";
 import { transportErrorDetails } from "./operation-error.mjs";
-import { safeUpstreamReason } from "./safe-upstream-error.mjs";
+import { classifyUpstreamError, safeUpstreamReason } from "./safe-upstream-error.mjs";
 
 import { upstreamRetryAfter } from "./upstream-headers.mjs";
 
@@ -109,17 +109,31 @@ export function createResponseFailureDiagnostics({
 
 export function upstreamErrorEvidence(text, { includeMessage = false, status = null } = {}) {
   const errorBody = !String(text || "").trim() ? "empty" : "unstructured";
-  let error;
-  try { const parsed = JSON.parse(text); error = parsed?.error; } catch {}
-  if (!error || typeof error !== "object" || Array.isArray(error)) return { error_body: errorBody,
-    ...(includeMessage && errorBody !== "empty" ? { diagnostic_message: safeFailureMessage(typeof error === "string" ? error : text) } : {}) };
+  let parsed, error;
+  try { parsed = JSON.parse(text); error = parsed?.error; } catch {}
+  if (!error || typeof error !== "object" || Array.isArray(error)) {
+    const unstructuredCode = errorBody === "unstructured" && Number.isInteger(status)
+      ? classifyUpstreamError(typeof error === "string" ? error : text, status)?.code
+      : undefined;
+    return { error_body: errorBody,
+      ...(unstructuredCode ? { upstream_code: unstructuredCode } : {}),
+      ...(includeMessage && errorBody !== "empty" ? { diagnostic_message: safeFailureMessage(typeof error === "string" ? error : text) } : {}) };
+  }
   const technical = value => typeof value === "string" && /^[a-z\d_.:-]{1,80}$/i.test(value)
     && redactDiagnosticText(value) === value ? value : undefined;
   const param = typeof error.param === "string" && error.param.length <= 160
     && /^(?:model|messages|input|tools|tool_choice|reasoning|output_config|thinking|text|temperature|top_p|max_tokens|max_output_tokens|max_completion_tokens|service_tier|store|stream|include|previous_response_id|parallel_tool_calls)(?:\.[a-z_][a-z\d_]*|\[\d+\])*$/i.test(error.param)
     ? error.param : undefined;
-  const upstreamCode = (safeUpstreamReason(error.upstream_code, status) || safeUpstreamReason(error.code, status)
-    || safeUpstreamReason(error.type, status))?.code;
+  const structuredReasons = [error.code, error.upstream_code, error.type]
+    .map(item => safeUpstreamReason(item, status))
+    .filter(Boolean);
+  const policyReason = structuredReasons.find(reason => reason.code === "content_policy_violation");
+  const explicitUpstream = safeUpstreamReason(error.upstream_code, status);
+  const upstreamCode = policyReason?.code
+    || (explicitUpstream && !["invalid_request_error", "unsupported_parameter"].includes(explicitUpstream.code)
+      ? explicitUpstream.code
+      : classifyUpstreamError(parsed, status)?.code || explicitUpstream?.code)
+    || structuredReasons[0]?.code;
   return { error_body: "structured", code: technical(error.code), error_type: technical(error.type),
     ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
     ...(upstreamCode && Number.isSafeInteger(error.maximum) && error.maximum > 0 && error.maximum <= 100000000 ? { reported_maximum: error.maximum } : {}),
@@ -212,15 +226,20 @@ export function buildHttpFailureDetails({ statusCode, upstream_http_status, rout
       : origin === "privacy" ? "Local privacy processing failed. Review its error code and request timeline."
         : origin === "client_validation" ? "The request was rejected locally before an upstream call."
       : error_body === "empty" ? "Upstream returned no error details." : "HTTP request failed; original response was preserved.");
-  const streamError = model_error === true && origin === "upstream_event";
-  const safeReason = safeUpstreamReason(upstream_code, statusCode, { stream: streamError });
-  const details = responseFailureDetails({ model, error: { code: typeof code === "string" && /^[a-z\d_.:-]{1,80}$/i.test(code) ? code : `http_${statusCode}`,
-    message: streamError ? safeReason?.message || "The source reported an error while streaming."
-      : model_error ? "The model source reported an error; the original HTTP response was preserved." : message } }, model_error ? "model.error" : "http.error", { headers, provider });
-  const retryAfter = (origin === "upstream_http" && [429, 503].includes(statusCode)
-    || (streamError || model_error === true) && safeReason && safeUpstreamReason(safeReason.code, 429)) ? upstreamRetryAfter(headers) : null;
   const upstreamStatus = Number.isInteger(upstream_http_status) && upstream_http_status >= 100 && upstream_http_status <= 599 && upstream_http_status !== statusCode
     ? upstream_http_status : null;
+  const streamError = model_error === true && origin === "upstream_event";
+  const reasonStatus = upstreamStatus !== null && upstreamStatus >= 400 ? upstreamStatus : statusCode;
+  const safeReason = safeUpstreamReason(upstream_code, reasonStatus, { stream: streamError });
+  const details = responseFailureDetails({ model, error: { code: typeof code === "string" && /^[a-z\d_.:-]{1,80}$/i.test(code) ? code : `http_${reasonStatus}`,
+    message: streamError ? safeReason?.message || "The source reported an error while streaming."
+      : model_error
+        ? origin === "upstream_http" && upstreamStatus !== null
+          ? safeReason?.message || "The model source reported an error."
+          : "The model source reported an error; the original HTTP response was preserved."
+        : message } }, model_error ? "model.error" : "http.error", { headers, provider });
+  const retryAfter = (origin === "upstream_http" && [429, 503].includes(statusCode)
+    || (streamError || model_error === true) && safeReason && safeUpstreamReason(safeReason.code, 429)) ? upstreamRetryAfter(headers) : null;
   return { ...details, request_id: requestId, http_status: statusCode, route,
     ...(upstreamStatus === null ? {} : { upstream_http_status: upstreamStatus }),
     ...(retryAfter === null ? {} : { retry_after: retryAfter }),

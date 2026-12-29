@@ -212,19 +212,22 @@ export function classifyUpstreamError(value,status){
   const rawCodes=[error?.code,error?.upstream_code,error?.type].filter(item=>typeof item==="string").map(item=>item.trim().toLowerCase());
   const structuredReasons=[error?.code,error?.upstream_code,error?.type].map(item=>safeUpstreamReason(item,status)).filter(Boolean);
   const nonGenericStructured=structuredReasons.filter(reason=>!GENERIC_STRUCTURED_CODES.has(reason.code));
-  const explicitStructured=nonGenericStructured.find(reason=>reason.code!=="compaction_unavailable")||nonGenericStructured[0]||null;
+  const explicitStructured=nonGenericStructured.find(reason=>reason.code==="content_policy_violation")
+    ||nonGenericStructured.find(reason=>reason.code!=="compaction_unavailable")
+    ||nonGenericStructured[0]
+    ||null;
   const genericStructured=structuredReasons[0]||null;
   const nonFallbackCode=Boolean(explicitStructured&&explicitStructured.code!=="compaction_unavailable")
     ||rawCodes.some(item=>COMPACTION_NON_FALLBACK_CODES.has(item));
   let code;
   if(!explicitStructured){
-    if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
+    if([400,403,422].includes(status)&&(CONTENT_FILTER_REJECTION_TEXT.test(text)||/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text)))code="content_policy_violation";
+    else if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
     else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
-    else if([400,413,422].includes(status)&&/(context (?:length|window)|input tokens?|input token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)/i.test(text))code="context_length_exceeded";
+    else if([400,413,422].includes(status)&&/(context (?:length|window)|(?:input|prompt) tokens?|(?:input|prompt) token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)|\bprompt is too long\b|maximum context length is \d[\d,]{0,11} tokens.{0,80}resulted in \d[\d,]{0,11} tokens/i.test(text))code="context_length_exceeded";
     else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
     else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
     else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
-    else if([400,403,422].includes(status)&&(CONTENT_FILTER_REJECTION_TEXT.test(text)||/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text)))code="content_policy_violation";
     else if(!nonFallbackCode&&[400,404,405,422,501].includes(status)&&(
       ["unsupported_compaction","compaction_not_supported"].includes(error?.code)
       ||!NON_FALLBACK_ERROR_TEXT.test(text)&&(

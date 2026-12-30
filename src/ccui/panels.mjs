@@ -227,7 +227,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       }
     } else {
       panel.state = base.state;
-      panel.revision = base.revision;
+      if (panel.revision > base.revision) {
+        panel.revision += 1;
+        panel.clearRevision = panel.revision;
+      } else {
+        panel.revision = base.revision;
+      }
     }
     panel.jsxFenceActive = false;
     panel.jsxBaseline = null;
@@ -261,6 +266,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       unclosed: false,
       diagVersion: 0,
       deliveredDiagVersion: 0,
+      clearRevision: 0,
       jsxFenceActive: false,
       jsxBaseline: null,
       scope: null,
@@ -283,15 +289,17 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     const dynamic = Array.isArray(panel.ui);
     const hasProgram = Boolean(panel.program);
     const stateDynamic = dynamic || hasProgram;
+    const clearedProgram = !stateDynamic && panel.clearRevision > 0;
     return {
       patches,
       status: panel.status,
       ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
       ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
       ...(panel.unclosed ? { unclosed: true } : {}),
-      ...(stateDynamic ? { revision: panel.revision } : {}),
+      ...(stateDynamic || clearedProgram ? { revision: panel.revision } : {}),
       ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
       ...(hasProgram && (since === 0 || panel.programRevision > since) ? { program: panel.program } : {}),
+      ...(clearedProgram && panel.clearRevision > since ? { program: null } : {}),
       ...(stateDynamic && (since === 0 || panel.stateRevision > since)
         ? { state: Object.fromEntries(Object.entries(panel.state || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)])) } : {}),
     };
@@ -547,6 +555,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 }
               }
               if (uiChanged || stateChanged) {
+                const clearedTransition = !Array.isArray(panel.ui) && panel.clearRevision > 0;
                 if (switchedFromProgram) {
                   panel.program = null;
                   panel.lastJsx = "";
@@ -559,7 +568,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 panel.stateKeys = candidate.stateKeys;
                 panel.totalUpdates += 1;
                 panel.revision += 1;
-                if (uiChanged) panel.uiRevision = panel.revision;
+                if (uiChanged || clearedTransition) panel.uiRevision = panel.revision;
                 if (stateChanged || switchedFromProgram) panel.stateRevision = panel.revision;
                 notifyWaiters(panel);
               }

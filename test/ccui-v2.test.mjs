@@ -883,7 +883,8 @@ test("CCUI v2 enforces 64-key and 48 KiB program budgets identically on streamin
   proj65.finish("complete");
   const fresh65Read = panels.read(fresh65.job, 0);
   assert.equal(fresh65Read.ignored, 1, "fresh panel must reject 65-key streaming JSX");
-  assert.equal(fresh65Read.program, undefined, "fresh panel must not publish truncated 64-key partial");
+  assert.equal(fresh65Read.program, null, "fresh panel must explicitly clear rolled-back 65-key partial");
+  assert.ok(fresh65Read.revision > 0, "fresh panel rollback revision must remain monotonic");
 
   // 2b: 49,174-byte JSX payload (> 48 KiB) must be rejected via streaming (both single-line and multi-line)
   const singleLineBody = `<Stack><Text>${"a".repeat(CCUI_JSX_MAX_BYTES + 22 - "<Stack><Text></Text></Stack>".length)}</Text></Stack>`;
@@ -908,8 +909,264 @@ test("CCUI v2 enforces 64-key and 48 KiB program budgets identically on streamin
   proj2.finish("complete");
   const afterMultiBig = panels.read(fresh.job, 0);
   assert.equal(afterMultiBig.ignored, 1, "oversized multi-line JSX must increment ignored");
-  assert.equal(afterMultiBig.program, undefined, "oversized multi-line JSX must not leave truncated partial program");
+  assert.equal(afterMultiBig.program, null, "oversized multi-line JSX must explicitly clear rolled-back partial");
+  assert.ok(afterMultiBig.revision > 0, "oversized multi-line JSX rollback revision must remain monotonic");
   proj.finish("complete");
+});
+
+test("CCUI v2 delivers explicit clear update with monotonic revision when a blank panel rolls back an oversized JSX preview", async () => {
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "BlankRollback" });
+  const proj = panels.projection();
+  const html = await loadPanelHtml();
+
+  // 1. Mount blank panel, stream valid <Text>Partial view</Text>, verify panel reads and displays it
+  const h1 = createPanelHarness(html);
+  try {
+    h1.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${opened.job}\n<Text>Partial view</Text>\n`,
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const read1 = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(read1, "mounted panel must poll read_updates");
+    assert.equal(read1.params.arguments.since, 0);
+    const snap1 = panels.read(opened.job, read1.params.arguments.since);
+    assert.equal(snap1.program?.version, 2);
+    const rev1 = snap1.revision;
+    assert.ok(rev1 > 0);
+    h1.postFromParent({ jsonrpc: "2.0", id: read1.id, result: { structuredContent: snap1 } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const root1 = h1.elements.get("ui-root");
+    assert.equal(root1.hidden, false);
+    assert.ok(findAll(root1, n => n.textContent === "Partial view").length === 1, "panel must render streamed partial preview");
+
+    // 2. Grow the SAME fence past 48 KiB and close it -> backend rolls back with monotonic revision and explicit clear
+    const filler = Array.from({ length: 450 }, (_, i) => `<Text>${"x".repeat(115)}-${i}</Text>`).join("\n");
+    assert.ok(Buffer.byteLength(filler) > CCUI_JSX_MAX_BYTES);
+    proj.event("response.output_text.delta", { delta: `${filler}\n\`\`\`\n` });
+    proj.finish("complete");
+
+    await new Promise(resolve => setTimeout(resolve, 340));
+    const read2 = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(read2 && read2.id !== read1.id, "panel must poll again from last read revision");
+    assert.equal(read2.params.arguments.since, rev1);
+    const snap2 = panels.read(opened.job, read2.params.arguments.since);
+    assert.equal(snap2.status, "complete");
+    assert.equal(snap2.ignored, 1);
+    assert.equal(snap2.program, null, "rollback from blank open must emit explicit program: null clear update");
+    assert.ok(snap2.revision > rev1, `revision must advance monotonically (${snap2.revision} > ${rev1})`);
+
+    h1.postFromParent({ jsonrpc: "2.0", id: read2.id, result: { structuredContent: snap2 } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    assert.equal(root1.hidden, true, "ui-root must be hidden after blank rollback");
+    assert.equal(root1.children.length, 0, "rolled-back preview DOM must be cleared");
+    assert.equal(findAll(root1, n => n.textContent === "Partial view").length, 0);
+    assert.match(h1.elements.get("status").textContent, /Ignored 1 invalid update/i);
+  } finally {
+    h1.cleanup();
+  }
+
+  // 3. Fresh mount after over-budget rollback must render completely empty
+  const hFresh = createPanelHarness(html);
+  try {
+    hFresh.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const readFresh = hFresh.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(readFresh);
+    const snapFresh = panels.read(opened.job, readFresh.params.arguments.since);
+    assert.equal(snapFresh.program, null);
+    hFresh.postFromParent({ jsonrpc: "2.0", id: readFresh.id, result: { structuredContent: snapFresh } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const rootFresh = hFresh.elements.get("ui-root");
+    assert.equal(rootFresh.hidden, true);
+    assert.equal(rootFresh.children.length, 0);
+  } finally {
+    hFresh.cleanup();
+  }
+
+  // 4. Panel with baseline layout (JSON UI) restores that baseline layout when streamed JSX overflows
+  const baseOpened = panels.open({
+    title: "BaselineUiRollback",
+    ui: [{ id: "base-head", type: "heading", text: "Baseline Heading", level: 2 }],
+  });
+  const baseProj = panels.projection();
+  const hBase = createPanelHarness(html);
+  try {
+    hBase.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: baseOpened } });
+    const rootBase = hBase.elements.get("ui-root");
+    assert.equal(findAll(rootBase, n => n.textContent === "Baseline Heading").length, 1);
+
+    baseProj.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${baseOpened.job}\n<Text>Temp JSX</Text>\n` });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const r1 = hBase.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    const s1 = panels.read(baseOpened.job, r1.params.arguments.since);
+    hBase.postFromParent({ jsonrpc: "2.0", id: r1.id, result: { structuredContent: s1 } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(findAll(rootBase, n => n.textContent === "Temp JSX").length, 1);
+
+    const bigFiller = Array.from({ length: 450 }, (_, i) => `<Text>${"z".repeat(115)}-${i}</Text>`).join("\n");
+    baseProj.event("response.output_text.delta", { delta: `${bigFiller}\n\`\`\`\n` });
+    baseProj.finish("complete");
+    await new Promise(resolve => setTimeout(resolve, 340));
+    const r2 = hBase.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    const s2 = panels.read(baseOpened.job, r2.params.arguments.since);
+    assert.ok(s2.revision > s1.revision);
+    hBase.postFromParent({ jsonrpc: "2.0", id: r2.id, result: { structuredContent: s2 } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(findAll(rootBase, n => n.textContent === "Temp JSX").length, 0);
+    assert.equal(findAll(rootBase, n => n.textContent === "Baseline Heading").length, 1);
+  } finally {
+    hBase.cleanup();
+  }
+});
+
+test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving data-before-control and unsaved edits", async () => {
+  const html = await loadPanelHtml();
+
+  // 1. Initial JSX declares 64 unevaluated conditional keys -> replaced with newQty slider + state.newQty=6
+  const oldJsx64 = [
+    "const show = false;",
+    "return (",
+    "  <Stack>",
+    ...Array.from({ length: 64 }, (_, i) => `    {show && <Input label="K${i}" valueKey="k${i}" />}`),
+    "  </Stack>",
+    ");",
+  ].join("\n");
+  const newJsx = [
+    `const [newQty, setNewQty] = useValue("newQty", 2);`,
+    `return <Slider label="New Qty" valueKey="newQty" min={1} max={10} step={1} />;`,
+  ].join("\n");
+
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "SwapJsxKeys", jsx: oldJsx64 });
+  assert.equal(opened.program.keys.length, 64);
+  const proj = panels.projection();
+
+  const h1 = createPanelHarness(html);
+  try {
+    h1.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const initRead = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(initRead);
+    h1.postFromParent({ jsonrpc: "2.0", id: initRead.id, result: { structuredContent: panels.read(opened.job, initRead.params.arguments.since) } });
+
+    // Replace JSX with only newQty slider AND publish state.newQty = 6
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${opened.job}\n${newJsx}\n\`\`\`\n\`\`\`ccui ${opened.job}\n{"state":{"newQty":6}}\n\`\`\`\n`,
+    });
+    assert.equal(panels.read(opened.job, 0).state.newQty, 6);
+
+    await new Promise(resolve => setTimeout(resolve, 340));
+    const swapRead = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(swapRead && swapRead.id !== initRead.id);
+    const swapSnap = panels.read(opened.job, swapRead.params.arguments.since);
+    h1.postFromParent({ jsonrpc: "2.0", id: swapRead.id, result: { structuredContent: swapSnap } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const root1 = h1.elements.get("ui-root");
+    const slider1 = findAll(root1, n => n.tagName === "INPUT" && n.type === "range")[0];
+    assert.ok(slider1, "newQty slider must mount");
+    assert.equal(slider1.value, "6", "slider must display published state.newQty=6 instead of default 2");
+
+    // Edit slider 6 -> 7 -> save_state MUST emit { newQty: 7 }
+    slider1.value = "7";
+    slider1.dispatch("input");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const saveCall = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "save_state").at(-1);
+    assert.ok(saveCall, "save_state must be emitted after editing newQty to 7");
+    const payload = JSON.parse(JSON.stringify(saveCall.params.arguments.state));
+    assert.deepEqual(payload, { newQty: 7 });
+    const saved = panels.saveState(opened.job, payload);
+    h1.postFromParent({ jsonrpc: "2.0", id: saveCall.id, result: { structuredContent: saved } });
+    assert.equal(panels.read(opened.job, 0).state.newQty, 7);
+  } finally {
+    h1.cleanup();
+    proj.finish("complete");
+  }
+
+  // Remount same panel from open + read_updates(since: 0) -> must restore 7
+  const hRemount = createPanelHarness(html);
+  try {
+    hRemount.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const r0 = hRemount.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    hRemount.postFromParent({ jsonrpc: "2.0", id: r0.id, result: { structuredContent: panels.read(opened.job, r0.params.arguments.since) } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const slider2 = findAll(hRemount.elements.get("ui-root"), n => n.tagName === "INPUT" && n.type === "range")[0];
+    assert.ok(slider2);
+    assert.equal(slider2.value, "7", "remount must restore saved newQty=7");
+  } finally {
+    hRemount.cleanup();
+  }
+
+  // 2. Data-before-control regression in JSX mode: state arrives before JSX binds price
+  const pending = panels.open({ title: "DataFirstJsx", jsx: `<Text>Waiting</Text>` });
+  const pendingProj = panels.projection();
+  const hPending = createPanelHarness(html);
+  try {
+    hPending.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: pending } });
+    pendingProj.event("response.output_text.delta", { delta: `\`\`\`ccui ${pending.job}\n{"state":{"price":19}}\n\`\`\`\n` });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const pRead1 = hPending.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    hPending.postFromParent({ jsonrpc: "2.0", id: pRead1.id, result: { structuredContent: panels.read(pending.job, pRead1.params.arguments.since) } });
+
+    pendingProj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${pending.job}\nconst [price] = useValue("price", 0);\nreturn <Metric label="Price" value={price} />;\n\`\`\`\n`,
+    });
+    pendingProj.finish("complete");
+    await new Promise(resolve => setTimeout(resolve, 340));
+    const pRead2 = hPending.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    hPending.postFromParent({ jsonrpc: "2.0", id: pRead2.id, result: { structuredContent: panels.read(pending.job, pRead2.params.arguments.since) } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const metricVal = findAll(hPending.elements.get("ui-root"), n => n.className === "ui-metric-value")[0];
+    assert.equal(metricVal?.textContent, "19", "JSX control mounted after state arrived must display 19");
+  } finally {
+    hPending.cleanup();
+  }
+
+  // 3. Unsaved user edit regression in JSX mode: backend-backed dirty edit survives layout replacement and still saves
+  const dirtyJsx1 = `const [qty, setQty] = useValue("qty", 2);\nreturn <Slider label="Qty" valueKey="qty" min={1} max={10} step={1} />;`;
+  const dirtyOpened = panels.open({ title: "DirtyJsx", jsx: dirtyJsx1, state: { qty: 2 } });
+  const dirtyProj = panels.projection();
+  const hDirty = createPanelHarness(html);
+  try {
+    hDirty.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: dirtyOpened } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const dRead1 = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    hDirty.postFromParent({ jsonrpc: "2.0", id: dRead1.id, result: { structuredContent: panels.read(dirtyOpened.job, dRead1.params.arguments.since) } });
+
+    // Replace layout with heading (qty control leaves) while user has an unsaved edit qty=7
+    dirtyProj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${dirtyOpened.job}\n<Heading>Summary</Heading>\n\`\`\`\n`,
+    });
+    dirtyProj.finish("complete");
+    await new Promise(resolve => setTimeout(resolve, 260));
+    const dirtySlider = findAll(hDirty.elements.get("ui-root"), n => n.tagName === "INPUT" && n.type === "range")[0];
+    assert.ok(dirtySlider);
+    dirtySlider.value = "7";
+    dirtySlider.dispatch("input");
+
+    // Layout update arrives BEFORE debounced save_state fires (250ms debounce vs ~80ms remaining poll interval)
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const dRead2 = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(dRead2 && dRead2.id !== dRead1.id);
+    hDirty.postFromParent({ jsonrpc: "2.0", id: dRead2.id, result: { structuredContent: panels.read(dirtyOpened.job, dRead2.params.arguments.since) } });
+
+    // Debounced save_state must still fire with { qty: 7 } after layout swapped to <Heading>Summary</Heading>
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const dirtySave = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "save_state").at(-1);
+    assert.ok(dirtySave, "unsaved user edit on backend-backed key must still emit save_state after layout swap");
+    const dirtyPayload = JSON.parse(JSON.stringify(dirtySave.params.arguments.state));
+    assert.deepEqual(dirtyPayload, { qty: 7 });
+    panels.saveState(dirtyOpened.job, dirtyPayload);
+    assert.equal(panels.read(dirtyOpened.job, 0).state.qty, 7);
+  } finally {
+    hDirty.cleanup();
+  }
 });
 
 test("CCUI v2 switches visibly from JSX to JSON ui updates and refreshes Diagram interactivity when onSelect toggles", async () => {

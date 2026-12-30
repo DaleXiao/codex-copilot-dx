@@ -607,6 +607,7 @@
       for (const key of keys) { uiBackendStateKeys.add(key);if (uiStateEqual(uiState.get(key), snapshot[key])) dirtyUiState.delete(key); }
       if (uiSaveNotice) { uiSaveNotice = false;uiNoticeText(""); }
     }).catch(() => {
+      if (!hasDynamicUi()) return;
       uiSaveNotice = true;
       uiNoticeText(zh ? "暂时无法保存选择；当前面板仍可继续操作。" : "Choices could not be saved yet; this panel still works.", true);
     }).finally(() => {
@@ -1116,7 +1117,22 @@
     if (!uiRoot || !data?.program || data.program.version !== 2 || !Array.isArray(data.program.body)) return false;
     const sig = JSON.stringify(data.program);
     const switchingFromUi = Array.isArray(panel?.ui);
-    if (!switchingFromUi && sig === v2ProgramSig) return false;
+    if (!switchingFromUi && sig === v2ProgramSig) return true;
+    if (panel?.job && uiAllowedKeys) {
+      const programKeys = new Set();
+      for (const k of data.program.keys || []) if (uiKey(k)) programKeys.add(k);
+      const stateKeys = new Set();
+      if (uiPreviewObject(data.state)) {
+        for (const [k, v] of Object.entries(data.state)) if (uiKey(k) && uiStateValue(v, true)) stateKeys.add(k);
+      }
+      let keys = new Set([...programKeys, ...uiBackendStateKeys, ...stateKeys]);
+      if (keys.size > uiLimits.stateKeys && uiPreviewObject(data.state)) {
+        keys = new Set([...programKeys, ...stateKeys]);
+        if (keys.size <= uiLimits.stateKeys) uiBackendStateKeys = stateKeys;
+      }
+      if (keys.size > uiLimits.stateKeys) return false;
+      uiAllowedKeys = keys;
+    }
     if (switchingFromUi) {
       panel.ui = null;
       uiSignature = "";
@@ -1128,12 +1144,31 @@
     }
     v2ProgramSig = sig;
     panel.program = data.program;
-    if (uiAllowedKeys) for (const k of data.program.keys || []) if (uiKey(k) && uiAllowedKeys.size < uiLimits.stateKeys) uiAllowedKeys.add(k);
     for (const [key, value] of uiState) uiState.set(key, uiNormalizeStateValue(key, value, null, data.program.ranges));
+    if (uiPreviewObject(data.state)) uiMergeState(data.state, true);
     const legacy = document.getElementById("range-editor");
     if (legacy) legacy.hidden = true;
     calculation.hidden = true; rows.hidden = true;
     renderDynamic();
+    return true;
+  }
+
+  function uiClearProgram() {
+    if (!uiRoot || !panel) return false;
+    panel.program = null;
+    uiState.clear();
+    dirtyUiState.clear();
+    recentUiState.clear();
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = null;
+    uiSaveAgain = false;
+    uiAllowedKeys = new Set();
+    uiBackendStateKeys = new Set();
+    uiSaveNotice = false;
+    uiNoticeText("");
+    if (uiSharePending) { const resolve = uiSharePending; uiSharePending = null; uiShareAction = null; if (uiShareConfirm) uiShareConfirm.hidden = true; resolve(null); }
+    uiClearDynamic();
+    uiConfigureLegacy();
     return true;
   }
 
@@ -1586,6 +1621,7 @@
       }
       if (uiRoot && (!Number.isSafeInteger(data.revision) || data.revision >= revision)) {
         if (data.program && uiApplyProgram(data)) applied = true;
+        else if (data.program === null && uiClearProgram()) applied = true;
         else if (Array.isArray(data.ui) && uiApplyPanel(data)) applied = true;
         if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && Object.keys(data.state).length) {
           blocked ||= Object.entries(data.state).some(([key, value]) => uiKey(key) && uiStateValue(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));

@@ -380,6 +380,18 @@ export function normalizeCcuiState(nodes, state) {
   return next;
 }
 
+export function normalizeCcuiRanges(ranges, state) {
+  if (!Array.isArray(ranges) || !ranges.length || !state || typeof state !== "object" || Array.isArray(state)) return state;
+  const next = { ...state };
+  for (const r of ranges) {
+    if (r && key(r.key) && numeric(next[r.key]) && numeric(r.min) && numeric(r.max) && numeric(r.step)) {
+      const aligned = alignCcuiRange(r.min, r.max, r.step, Math.min(r.max, Math.max(r.min, next[r.key])));
+      if (aligned) next[r.key] = aligned.value;
+    }
+  }
+  return next;
+}
+
 export function ccuiUiState(nodes, initial) {
   const keys = new Set();
   const defaults = Object.create(null);

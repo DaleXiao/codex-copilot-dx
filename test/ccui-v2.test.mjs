@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createCcuiAssetStore, extractSessionImagePaths } from "../src/ccui/assets.mjs";
 import { CCUI_CHART_KINDS, CCUI_COMPONENT_NAMES, CCUI_PRIMITIVES } from "../src/ccui/catalog.mjs";
-import { closeStreamingJsx, compileCcuiJsx } from "../src/ccui/compiler.mjs";
+import { CCUI_JSX_MAX_BYTES, closeStreamingJsx, compileCcuiJsx } from "../src/ccui/compiler.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels, extractCcuiRequestContinuation } from "../src/ccui/panels.mjs";
 import { withCodexVisualizeRule } from "../src/responses-visualize.mjs";
@@ -752,4 +752,418 @@ test("CCUI v2 renders and syncs two sibling Sliders sharing the same valueKey in
   } finally {
     harness.cleanup();
   }
+});
+
+test("CCUI v2 keeps explicit keys collision-free and preserves focus on sibling sliders when streaming inserts above", async () => {
+  // 1a: Explicit keys "line", "line", "line#1" must all render as 3 distinct inputs without colliding
+  const dupKeysJsx = `
+    const [a, setA] = useValue("a", "one");
+    const [b, setB] = useValue("b", "two");
+    const [c, setC] = useValue("c", "three");
+    return (
+      <Row gap={8}>
+        <Input key="line" label="A" valueKey="a" />
+        <Input key="line" label="B" valueKey="b" />
+        <Input key="line#1" label="C" valueKey="c" />
+      </Row>
+    );
+  `;
+  const cDup = compileCcuiJsx(dupKeysJsx, { final: true });
+  assert.equal(cDup.ok, true, cDup.error);
+  const html = await loadPanelHtml();
+  const h1 = createPanelHarness(html);
+  try {
+    h1.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-dup-keys", title: "DupKeys", program: cDup.program, state: {} } },
+    });
+    const root = h1.elements.get("ui-root");
+    const inputs = findAll(root, n => n.tagName === "INPUT" && n.type === "text");
+    assert.equal(inputs.length, 3, "all three sibling inputs with keys line / line / line#1 must render");
+    assert.deepEqual(inputs.map(i => i.value), ["one", "two", "three"]);
+    assert.notStrictEqual(inputs[0], inputs[1]);
+    assert.notStrictEqual(inputs[1], inputs[2]);
+    assert.notStrictEqual(inputs[0], inputs[2]);
+  } finally {
+    h1.cleanup();
+  }
+
+  // 1b: Focus on Second among sibling same-valueKey sliders stays on Second when streaming inserts Zero above them;
+  //     and dynamic labels do NOT change DOM identity during slider drag.
+  const slidersV1 = `
+    const [qty, setQty] = useValue("qty", 3);
+    return (
+      <Stack gap={8}>
+        <Slider label="First" valueKey="qty" min={0} max={10} step={1} />
+        <Slider label="Second" valueKey="qty" min={0} max={10} step={1} />
+        <Slider label={\`Dynamic \${qty}\`} valueKey="qty" min={0} max={10} step={1} />
+      </Stack>
+    );
+  `;
+  const slidersV2 = `
+    const [qty, setQty] = useValue("qty", 3);
+    return (
+      <Stack gap={8}>
+        <Slider label="Zero" valueKey="qty" min={0} max={10} step={1} />
+        <Slider label="First" valueKey="qty" min={0} max={10} step={1} />
+        <Slider label="Second" valueKey="qty" min={0} max={10} step={1} />
+        <Slider label={\`Dynamic \${qty}\`} valueKey="qty" min={0} max={10} step={1} />
+      </Stack>
+    );
+  `;
+  const c1 = compileCcuiJsx(slidersV1, { final: false });
+  const c2 = compileCcuiJsx(slidersV2, { final: true });
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+
+  const h2 = createPanelHarness(html);
+  try {
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-reorder-sliders", title: "ReorderSliders", program: c1.program, state: {} } },
+    });
+    const root = h2.elements.get("ui-root");
+    const [firstBefore, secondBefore, dynBefore] = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
+    assert.ok(firstBefore && secondBefore && dynBefore);
+
+    // Dragging dynamic-labeled slider must preserve its DOM identity even as its label text changes
+    dynBefore.focus();
+    dynBefore.value = "6";
+    dynBefore.dispatch("input");
+    assert.strictEqual(findAll(root, n => n.tagName === "INPUT" && n.type === "range")[2], dynBefore);
+
+    // Focus Second, then stream an update inserting Zero before First and Second
+    secondBefore.focus();
+    assert.strictEqual(h2.context.document.activeElement, secondBefore);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const readCall = h2.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    assert.ok(readCall);
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall.id,
+      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: c2.program } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const slidersAfter = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
+    assert.equal(slidersAfter.length, 4);
+    assert.strictEqual(slidersAfter[1], firstBefore, "First slider DOM node must be preserved");
+    assert.strictEqual(slidersAfter[2], secondBefore, "Second slider DOM node must be preserved");
+    assert.strictEqual(h2.context.document.activeElement, secondBefore, "Focus must remain on Second slider");
+  } finally {
+    h2.cleanup();
+  }
+});
+
+test("CCUI v2 enforces 64-key and 48 KiB program budgets identically on streaming ccui-jsx and open_panel", () => {
+  // 2a: 65 valid valueKeys must be rejected by open_panel AND by streaming ccui-jsx, retaining last valid program
+  const jsx65 = `<Stack>\n${Array.from({ length: 65 }, (_, i) => `  <Input label="K${i}" valueKey="k${i}" />`).join("\n")}\n</Stack>`;
+  const panels = createCcuiPanels();
+  assert.throws(() => panels.open({ title: "Over64", jsx: jsx65 }), /64/);
+
+  const validJsx = `<Stack><Text>Good V1</Text></Stack>`;
+  const opened = panels.open({ title: "StreamBudget", jsx: validJsx, state: { keep: 1 } });
+  const proj = panels.projection();
+  const validRev = panels.read(opened.job, 0).revision;
+  proj.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${opened.job}\n${jsx65}\n\`\`\`\n` });
+  const after65 = panels.read(opened.job, 0);
+  assert.equal(after65.ignored, 1, "65-key streaming JSX must increment ignored");
+  assert.equal(after65.state.keep, 1, "existing valid state must be preserved");
+  assert.deepEqual(after65.program.keys, [], "last valid program must remain active");
+  // Rejected 65-key JSX must NOT pollute stateKeys quota: adding 1 new key to the 1-key panel still succeeds
+  assert.equal(panels.saveState(opened.job, { extra: 2 }).status, "live");
+  assert.ok(after65.revision >= validRev);
+
+  // Fresh panel receiving 65-key streaming JSX must not publish any partial or truncated program
+  const fresh65 = panels.open({ title: "Fresh65" });
+  const proj65 = panels.projection();
+  proj65.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${fresh65.job}\n${jsx65}\n\`\`\`\n` });
+  proj65.finish("complete");
+  const fresh65Read = panels.read(fresh65.job, 0);
+  assert.equal(fresh65Read.ignored, 1, "fresh panel must reject 65-key streaming JSX");
+  assert.equal(fresh65Read.program, undefined, "fresh panel must not publish truncated 64-key partial");
+
+  // 2b: 49,174-byte JSX payload (> 48 KiB) must be rejected via streaming (both single-line and multi-line)
+  const singleLineBody = `<Stack><Text>${"a".repeat(CCUI_JSX_MAX_BYTES + 22 - "<Stack><Text></Text></Stack>".length)}</Text></Stack>`;
+  assert.equal(Buffer.byteLength(singleLineBody), CCUI_JSX_MAX_BYTES + 22);
+  assert.equal(compileCcuiJsx(singleLineBody, { final: true }).ok, false);
+  proj.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${opened.job}\n${singleLineBody}\n\`\`\`\n` });
+  const afterSingleBig = panels.read(opened.job, 0);
+  assert.equal(afterSingleBig.ignored, 2, "oversized single-line JSX must increment ignored");
+  assert.deepEqual(afterSingleBig.program.components, ["Stack", "Text"]);
+  assert.equal(afterSingleBig.state.keep, 1);
+
+  const lines = ["<Stack>"];
+  while (Buffer.byteLength(lines.join("\n") + "\n</Stack>") <= CCUI_JSX_MAX_BYTES + 22) {
+    lines.push(`  <Text>${"b".repeat(120)}</Text>`);
+  }
+  lines.push("</Stack>");
+  const multiLineBody = lines.join("\n");
+  assert.ok(Buffer.byteLength(multiLineBody) > CCUI_JSX_MAX_BYTES);
+  const fresh = panels.open({ title: "FreshBig" });
+  const proj2 = panels.projection();
+  proj2.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${fresh.job}\n${multiLineBody}\n\`\`\`\n` });
+  proj2.finish("complete");
+  const afterMultiBig = panels.read(fresh.job, 0);
+  assert.equal(afterMultiBig.ignored, 1, "oversized multi-line JSX must increment ignored");
+  assert.equal(afterMultiBig.program, undefined, "oversized multi-line JSX must not leave truncated partial program");
+  proj.finish("complete");
+});
+
+test("CCUI v2 switches visibly from JSX to JSON ui updates and refreshes Diagram interactivity when onSelect toggles", async () => {
+  // 3a: Panel starts with JSX, then receives full JSON {"ui":[...]} update via ccui fence -> must render JSON UI
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "ModeSwitch", jsx: `<Stack><Heading>Old JSX View</Heading></Stack>` });
+  const proj = panels.projection();
+  const html = await loadPanelHtml();
+  const h1 = createPanelHarness(html);
+  try {
+    h1.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: opened },
+    });
+    const root = h1.elements.get("ui-root");
+    assert.ok(findAll(root, n => n.textContent === "Old JSX View").length === 1);
+
+    const jsonUpdate = JSON.stringify({
+      ui: [{ id: "new-head", type: "heading", text: "New JSON View", level: 2 }],
+    });
+    proj.event("response.output_text.delta", { delta: `\`\`\`ccui ${opened.job}\n${jsonUpdate}\n\`\`\`\n` });
+    const afterSwitch = panels.read(opened.job, 0);
+    assert.equal(afterSwitch.program, undefined, "backend must clear program when switching to JSON ui");
+    assert.equal(afterSwitch.ui[0].text, "New JSON View");
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const readCall = h1.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    assert.ok(readCall);
+    h1.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall.id,
+      result: { structuredContent: { ...panels.read(opened.job, 0), status: "complete" } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    assert.equal(findAll(root, n => n.textContent === "Old JSX View").length, 0, "old JSX DOM must be cleared");
+    assert.equal(findAll(root, n => n.textContent === "New JSON View").length, 1, "new JSON UI must be visible");
+  } finally {
+    h1.cleanup();
+    proj.finish("complete");
+  }
+
+  // 3b: Read-only <Diagram> updated via streaming to add onSelect on identical nodes/edges must become interactive
+  const diagReadOnly = `
+    const [sel, setSel] = useValue("sel", "none");
+    return (
+      <Stack gap={8}>
+        <Diagram label="Flow" nodes={[{ id: "a", label: "API" }, { id: "b", label: "DB" }]} edges={[{ from: "a", to: "b" }]} />
+        <Metric label="Selected" value={sel} />
+      </Stack>
+    );
+  `;
+  const diagInteractive = `
+    const [sel, setSel] = useValue("sel", "none");
+    return (
+      <Stack gap={8}>
+        <Diagram label="Flow" nodes={[{ id: "a", label: "API" }, { id: "b", label: "DB" }]} edges={[{ from: "a", to: "b" }]} selectedId={sel} onSelect={id => setSel(id)} />
+        <Metric label="Selected" value={sel} />
+      </Stack>
+    );
+  `;
+  const cRo = compileCcuiJsx(diagReadOnly, { final: false });
+  const cInt = compileCcuiJsx(diagInteractive, { final: true });
+  assert.equal(cRo.ok, true);
+  assert.equal(cInt.ok, true);
+
+  const h2 = createPanelHarness(html);
+  try {
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-diag-select", title: "DiagSelect", program: cRo.program, state: {} } },
+    });
+    const root = h2.elements.get("ui-root");
+    const isDiagramNode = n => (n.getAttribute("class") || "").includes("ui-diagram-node");
+    const nodesBefore = findAll(root, isDiagramNode);
+    assert.equal(nodesBefore.length, 2);
+    assert.equal(nodesBefore[0].getAttribute("role"), null);
+    assert.equal(nodesBefore[0].getAttribute("tabindex"), null);
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const readCall = h2.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    assert.ok(readCall);
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall.id,
+      result: { structuredContent: { patches: [], status: "live", revision: 2, program: cInt.program } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const nodesAfter = findAll(root, isDiagramNode);
+    assert.equal(nodesAfter.length, 2);
+    assert.equal(nodesAfter[0].getAttribute("role"), "button");
+    assert.equal(nodesAfter[0].getAttribute("tabindex"), "0");
+    nodesAfter[1].dispatch("click");
+    const metricVal = findAll(root, n => n.className === "ui-metric-value")[0]?.textContent;
+    assert.equal(metricVal, "b", "clicking newly interactive Diagram node must update bound Metric");
+
+    // Removing onSelect again must drop role="button" and tabindex (harness poll interval is 300ms without window)
+    await new Promise(resolve => setTimeout(resolve, 340));
+    const readCall2 = h2.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    assert.ok(readCall2 && readCall2.id !== readCall.id);
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall2.id,
+      result: { structuredContent: { patches: [], status: "complete", revision: 3, program: cRo.program } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const nodesFinal = findAll(root, isDiagramNode);
+    assert.equal(nodesFinal.length, 2);
+    assert.equal(nodesFinal[0].getAttribute("role"), null);
+    assert.equal(nodesFinal[0].getAttribute("tabindex"), null);
+  } finally {
+    h2.cleanup();
+  }
+});
+
+test("CCUI v2 normalizes JSX Slider step-grid values consistently across range input, derived Metric, and save_state", async () => {
+  const jsx = `
+    const [v, setV] = useValue("v", 5);
+    return (
+      <Stack gap={8}>
+        <Slider label="S" valueKey="v" min={1} max={10} step={3} />
+        <Metric label="Double" value={v * 2} />
+      </Stack>
+    );
+  `;
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "SliderSnap", jsx, state: { v: 5 } });
+  assert.equal(opened.state.v, 4, "open_panel must align initial JSX slider state 5 -> 4 on grid 1,4,7,10");
+  panels.saveState(opened.job, { v: 5 });
+  assert.equal(panels.read(opened.job, 0).state.v, 4, "backend saveState must align 5 -> 4 on step grid");
+
+  // Also test dynamic step + initial useValue("v", 5) with NO initial server state
+  const dynamicStepJsx = `
+    const step = 3;
+    const [v, setV] = useValue("v", 5);
+    return (
+      <Stack gap={8}>
+        <Slider label="S" valueKey="v" min={1} max={10} step={step} />
+        <Metric label="Double" value={v * 2} />
+      </Stack>
+    );
+  `;
+  const cDyn = compileCcuiJsx(dynamicStepJsx, { final: true });
+  assert.equal(cDyn.ok, true, cDyn.error);
+
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-slider-snap", title: "Snap", program: cDyn.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const slider = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+    const metricVal = findAll(root, n => n.className === "ui-metric-value")[0];
+    assert.equal(slider.value, "4", "slider input value must snap 5 -> 4");
+    assert.equal(metricVal.textContent, "8", "derived Metric must reflect snapped value 4 * 2 = 8");
+
+    // Dispatching an off-grid input value (5) must snap back to 4 and persist 4 via save_state
+    slider.value = "5";
+    slider.dispatch("input");
+    assert.equal(slider.value, "4");
+    assert.equal(metricVal.textContent, "8");
+    await new Promise(resolve => setTimeout(resolve, 320));
+    const saveCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "save_state");
+    assert.ok(saveCall, "save_state must be dispatched");
+    assert.deepEqual(JSON.parse(JSON.stringify(saveCall.params.arguments.state)), { v: 4 });
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI v2 ignores stale out-of-order read_asset responses when an Image switches from asset A to asset B", async () => {
+  const pngA = "data:image/png;base64,AAAA";
+  const pngB = "data:image/png;base64,BBBB";
+  const cA = compileCcuiJsx(`<Stack><Image asset="asset-A" alt="A" /></Stack>`, { final: false });
+  const cB = compileCcuiJsx(`<Stack><Image asset="asset-B" alt="B" /></Stack>`, { final: true });
+  assert.equal(cA.ok, true);
+  assert.equal(cB.ok, true);
+
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-img-race", title: "ImgRace", program: cA.program, state: {} } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const reqA = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_asset" && m.params?.arguments?.asset === "asset-A");
+    const readCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    assert.ok(reqA && readCall, "must request asset-A and read_updates");
+
+    // Stream update switching the same Image node to asset-B before asset-A resolves
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall.id,
+      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: cB.program } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const reqB = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_asset" && m.params?.arguments?.asset === "asset-B");
+    assert.ok(reqB, "must request asset-B");
+
+    // Resolve B FIRST, then resolve stale A SECOND
+    harness.postFromParent({ jsonrpc: "2.0", id: reqB.id, result: { structuredContent: { dataUrl: pngB, mimeType: "image/png" } } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const img = findAll(harness.elements.get("ui-root"), n => n.tagName === "IMG")[0];
+    assert.equal(img.getAttribute("src"), pngB);
+
+    harness.postFromParent({ jsonrpc: "2.0", id: reqA.id, result: { structuredContent: { dataUrl: pngA, mimeType: "image/png" } } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(img.getAttribute("src"), pngB, "stale asset-A response must NOT overwrite asset-B");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI v2 readWait acknowledges delivered warnings so unchanged cursors wait instead of busy-polling", async () => {
+  const panels = createCcuiPanels();
+  const { job } = panels.open({ title: "WarnWait" });
+  const proj = panels.projection();
+
+  // Emit one invalid metric line -> ignored becomes 1
+  proj.event("response.output_text.delta", { delta: `\`\`\`ccui ${job}\n{"key":"bad","label":"Bad","value":"not-a-number"}\n` });
+
+  // First readWait returns immediately with ignored: 1
+  const t0 = Date.now();
+  const first = await panels.readWait(job, 0, 300);
+  const dt1 = Date.now() - t0;
+  assert.equal(first.ignored, 1);
+  assert.equal(first.status, "live");
+  assert.ok(dt1 < 120, `first readWait should deliver warning immediately (took ${dt1}ms)`);
+
+  // Second readWait with unchanged cursor and NO new warnings MUST wait instead of spinning
+  const t1 = Date.now();
+  const second = await panels.readWait(job, 0, 180);
+  const dt2 = Date.now() - t1;
+  assert.equal(second.ignored, 1);
+  assert.equal(second.status, "live");
+  assert.ok(dt2 >= 140, `second readWait should wait after warning acknowledgment (took ${dt2}ms)`);
+
+  // Third readWait still wakes immediately when a NEW warning arrives
+  const t2 = Date.now();
+  const thirdPromise = panels.readWait(job, 0, 1500);
+  setTimeout(() => {
+    proj.event("response.output_text.delta", { delta: `{"key":"bad2","label":"Bad2","value":"still-bad"}\n\`\`\`\n` });
+  }, 30);
+  const third = await thirdPromise;
+  const dt3 = Date.now() - t2;
+  assert.equal(third.ignored, 2);
+  assert.ok(dt3 < 500, `readWait should wake immediately on new warning (took ${dt3}ms)`);
+  proj.finish("complete");
 });

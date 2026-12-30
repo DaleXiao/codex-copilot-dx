@@ -59,7 +59,7 @@ export function ccuiJsxPromptGuide() {
     "Nav/Overlays: <Tabs value onChange items={[{value,label}]}><TabPanel value='...'>...</TabPanel></Tabs> <Accordion|Collapsible title defaultOpen> <Stepper steps active onChange/> <Carousel items/> <Modal|Drawer|Popover|Tooltip triggerLabel title>",
     "Data/Dev: <Metric|StatCard label value delta unit tone/> <Progress|RingProgress label value max tone/> <Sparkline values={[]}/> <Chart kind='line|area|bar|stackedBar|horizontalBar|pie|donut|scatter|radar|heatmap|gauge' label labels series={[{label,values}]} data={[{label,value}]} height unit onSelect/> <DataTable label columns={[{key,label,format?}]} rows searchable sortable pageSize onSelect/> <ComparisonMatrix columns rows/> <Diagram label direction='LR|TB' nodes={[{id,label,group?,tone?}]} edges={[{from,to,label?,dashed?}]} onSelect/> <CodeBlock code language title/> <DiffViewer before after title/> <TreeView data/> <Timeline items={[{title,time,detail,tone}]}/> <EditableList items onChange placeholder/>",
     "Media: <Image asset={savedPathFromImagegen} alt/> (reuse native ccdx_images.imagegen savedPath; do not invent base64).",
-    "Keep code concise and pure; close fence with ``` on its own line. Partial JSX streams render progressively.",
+    "Keep code concise and pure; use explicit key=\"...\" on reordered or duplicate sibling controls. Close fence with ``` on its own line. Partial JSX streams render progressively.",
   ];
   return lines.join("\n");
 }

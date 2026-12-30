@@ -512,17 +512,33 @@
     return Number.isFinite(result) ? result : undefined;
   }
 
-  function uiNormalizeStateValue(key, value, nodes = panel?.ui) {
-    if (typeof value !== "number" || !Number.isFinite(value) || !Array.isArray(nodes)) return value;
+  function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return value;
     let normalized = value;
-    function visit(node) {
-      if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
-        const grid = createRangeGrid(node);
-        if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+    if (Array.isArray(nodes)) {
+      function visit(node) {
+        if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
+          const grid = createRangeGrid(node);
+          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+        }
+        if (Array.isArray(node?.children)) node.children.forEach(visit);
       }
-      if (Array.isArray(node?.children)) node.children.forEach(visit);
+      nodes.forEach(visit);
     }
-    nodes.forEach(visit);return normalized;
+    if (Array.isArray(ranges)) {
+      for (const r of ranges) {
+        if (r?.key === key) {
+          const grid = createRangeGrid(r);
+          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+        }
+      }
+    }
+    const dynRange = panel?.program ? v2Ranges.get(key) : null;
+    if (dynRange) {
+      const grid = createRangeGrid(dynRange);
+      if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+    }
+    return normalized;
   }
 
   function uiDefaults(nodes) {
@@ -599,14 +615,14 @@
     });
   }
 
-  function uiSetState(key, value, save = true) {
+  function uiSetState(key, value, save = true, rawValue = value) {
     if (!uiKey(key) || !uiStateValue(value)) return false;
     if (Array.isArray(value) && uiUtf8Bytes(value) > uiLimits.bytes) return false;
     if (panel?.program && uiAllowedKeys && !uiAllowedKeys.has(key)) {
       if (uiAllowedKeys.size >= uiLimits.stateKeys) return false;
       uiAllowedKeys.add(key);
     }
-    const raw = value;value = uiCloneStateValue(uiNormalizeStateValue(key, value));
+    const raw = rawValue;value = uiCloneStateValue(uiNormalizeStateValue(key, value));
     if (!save && uiStateBlocked(key, value)) return false;
     const unchanged = uiStateEqual(uiState.get(key), value);
     if (!unchanged) uiState.set(key, value);
@@ -994,11 +1010,23 @@
     if (type === "image") {
       const src = uiText(uiValue(node.src));
       const asset = uiText(uiValue(node.asset));
-      if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(src) && src.length <= 300000) uiAttr(element, "src", src);
-      else if (asset) {
-        const cached = resolveV2Asset(asset, url => { if (url) uiAttr(element, "src", url); });
-        if (cached) uiAttr(element, "src", cached);
-      } else if (element.hasAttribute?.("src")) element.removeAttribute("src");
+      const mediaSig = `${src}|${asset}`;
+      if (entry.signature !== mediaSig) {
+        entry.signature = mediaSig;
+        entry.assetSeq = (entry.assetSeq || 0) + 1;
+        const seq = entry.assetSeq;
+        entry.activeAsset = null;
+        if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(src) && src.length <= 300000) uiAttr(element, "src", src);
+        else if (asset) {
+          entry.activeAsset = asset;
+          const cached = resolveV2Asset(asset, url => {
+            if (entry.assetSeq !== seq || entry.activeAsset !== asset) return;
+            if (url) uiAttr(element, "src", url);
+          });
+          if (cached) uiAttr(element, "src", cached);
+          else if (element.hasAttribute?.("src")) element.removeAttribute("src");
+        } else if (element.hasAttribute?.("src")) element.removeAttribute("src");
+      }
       uiAttr(element, "alt", uiText(uiValue(node.alt ?? node.label)));
     }
     if (type === "diagram") {
@@ -1013,7 +1041,7 @@
   }
 
   let v2Sandbox = null, v2ProgramSig = "";
-  const v2Entries = new Map(), v2AssetCache = new Map(), v2AssetPending = new Map();
+  const v2Entries = new Map(), v2Ranges = new Map(), v2AssetCache = new Map(), v2AssetPending = new Map();
   function resolveV2Asset(assetId, onReady) {
     if (typeof assetId !== "string" || !assetId) return null;
     if (v2AssetCache.has(assetId)) return v2AssetCache.get(assetId);
@@ -1030,21 +1058,30 @@
     return null;
   }
   const v2Host = { zh, formatNumber, resolveAsset: resolveV2Asset };
+  function snapV2Range(min, max, step, val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return val;
+    const grid = createRangeGrid({ min, max, step });
+    if (!grid) return val;
+    return normalizeControlValue(Math.min(grid.max, Math.max(grid.min, val)), grid);
+  }
   function ensureV2Sandbox() {
     if (v2Sandbox || !globalThis.__ccuiSandbox) return v2Sandbox;
     v2Sandbox = globalThis.__ccuiSandbox.createInstance({
       readValue(key) { return uiState.has(key) ? uiCloneStateValue(uiState.get(key)) : undefined; },
-      writeValue(key, value, save) {
+      writeValue(key, value, save, meta) {
         if (!uiKey(key) || !uiStateValue(value, true)) return;
-        if (save) { uiSetState(key, value, true); return; }
-        if (!uiState.has(key)) {
+        const normalized = uiNormalizeStateValue(key, value);
+        if (save) { uiSetState(key, normalized, true, meta?.raw !== undefined ? meta.raw : value); return; }
+        if (meta?.force || !uiState.has(key)) {
           if (uiAllowedKeys && !uiAllowedKeys.has(key)) {
             if (uiAllowedKeys.size >= uiLimits.stateKeys) return;
             uiAllowedKeys.add(key);
           }
-          uiState.set(key, uiCloneStateValue(value));
+          uiState.set(key, uiCloneStateValue(normalized));
         }
       },
+      snapRange: snapV2Range,
+      registerRange(key, spec) { if (uiKey(key) && spec) v2Ranges.set(key, spec); },
       onAction(act) { void uiAction(act); },
       onRerender() { renderDynamic(); },
     });
@@ -1055,9 +1092,12 @@
   function renderDynamic() {
     if (!uiRoot) return;
     if (panel?.program && globalThis.__ccuiSandbox && globalThis.__ccuiPrimitives) {
+      const focused = document.activeElement;
+      v2Ranges.clear();
       const res = ensureV2Sandbox().evaluate(panel.program);
       if (res.ok) {
         globalThis.__ccuiPrimitives.mountTree(uiRoot, res.tree, v2Host, v2Entries);
+        if (focused && focused !== document.activeElement && uiRoot.contains?.(focused)) focused.focus?.({ preventScroll: true });
         uiRoot.hidden = false;
       } else if (!uiRoot.children.length) {
         uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
@@ -1075,10 +1115,21 @@
   function uiApplyProgram(data) {
     if (!uiRoot || !data?.program || data.program.version !== 2 || !Array.isArray(data.program.body)) return false;
     const sig = JSON.stringify(data.program);
-    if (sig === v2ProgramSig) return false;
+    const switchingFromUi = Array.isArray(panel?.ui);
+    if (!switchingFromUi && sig === v2ProgramSig) return false;
+    if (switchingFromUi) {
+      panel.ui = null;
+      uiSignature = "";
+      uiEntries.clear();
+      uiSeen = new Set();
+      uiRoot.replaceChildren();
+      v2Entries.clear();
+      v2Ranges.clear();
+    }
     v2ProgramSig = sig;
     panel.program = data.program;
     if (uiAllowedKeys) for (const k of data.program.keys || []) if (uiKey(k) && uiAllowedKeys.size < uiLimits.stateKeys) uiAllowedKeys.add(k);
+    for (const [key, value] of uiState) uiState.set(key, uiNormalizeStateValue(key, value, null, data.program.ranges));
     const legacy = document.getElementById("range-editor");
     if (legacy) legacy.hidden = true;
     calculation.hidden = true; rows.hidden = true;
@@ -1089,13 +1140,32 @@
   function uiApplyPanel(data) {
     if (!uiRoot || !data || !Array.isArray(data.ui)) return false;
     const signature = JSON.stringify(data.ui);
-    if (signature === uiSignature) return false;
+    const switchingFromProgram = Boolean(panel?.program);
+    if (!switchingFromProgram && signature === uiSignature) return false;
+    const nextBackendKeys = switchingFromProgram
+      ? new Set([...uiBackendStateKeys].filter(key => uiState.has(key) && uiScalar(uiState.get(key))))
+      : uiBackendStateKeys;
     if (panel.job && uiAllowedKeys) {
       const keys = uiCollectKeys(data.ui);
-      for (const key of uiBackendStateKeys) keys.add(key);
+      for (const key of nextBackendKeys) keys.add(key);
       if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) keys.add(key);
       if (keys.size > uiLimits.stateKeys) return false;
       uiAllowedKeys = keys;
+    }
+    if (switchingFromProgram) {
+      panel.program = null;
+      v2Sandbox?.reset?.();
+      v2ProgramSig = "";
+      v2Entries.clear();
+      v2Ranges.clear();
+      uiRoot.replaceChildren();
+      uiEntries.clear();
+      uiSeen = new Set();
+      uiSignature = "";
+      for (const [key, value] of [...uiState]) {
+        if (!uiScalar(value)) { uiState.delete(key); dirtyUiState.delete(key); }
+      }
+      uiBackendStateKeys = nextBackendKeys;
     }
     uiSignature = signature;panel.ui = data.ui;
     const defaults = uiDefaults(panel.ui);
@@ -1307,7 +1377,7 @@
 
   function uiClearDynamic() {
     if (!uiRoot) return;
-    v2Sandbox?.reset?.();v2ProgramSig = "";v2Entries.clear();
+    v2Sandbox?.reset?.();v2ProgramSig = "";v2Entries.clear();v2Ranges.clear();
     uiRoot.replaceChildren();uiEntries.clear();uiSeen = new Set();uiSignature = "";uiRoot.hidden = true;
   }
 
@@ -1335,9 +1405,9 @@
     uiState.clear();dirtyUiState.clear();recentUiState.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
     uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiStateValue(data.state[key], isProgram)) : []);
-    if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiStateValue(value, isProgram)) uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui)));
+    if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiStateValue(value, isProgram)) uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));
     if (Array.isArray(data.ui)) for (const key of uiDefaults(data.ui)) uiBackendStateKeys.add(key);
-    for (const [key, value] of edited) { uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui)));dirtyUiState.add(key);recentUiState.set(key, Date.now()); }
+    for (const [key, value] of edited) { uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));dirtyUiState.add(key);recentUiState.set(key, Date.now()); }
     panel = { ...data };
     if (data.program) uiApplyProgram(panel);
     else if (Array.isArray(data.ui)) uiApplyPanel(panel);

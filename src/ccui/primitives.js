@@ -469,7 +469,10 @@
       }));
       g.append(svgEl("text", { x: pt.x, y: sz.sub ? pt.y - 3 : pt.y + 4, "text-anchor": "middle", class: "ui-diagram-label" }, sz.label));
       if (sz.sub) g.append(svgEl("text", { x: pt.x, y: pt.y + 13, "text-anchor": "middle" }, sz.sub));
-      if (props.onSelect) g.addEventListener("click", () => props.onSelect(n.id, n));
+      if (props.onSelect) {
+        g.addEventListener("click", () => props.onSelect(n.id, n));
+        g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); props.onSelect(n.id, n); } });
+      }
       svg.append(g);
     }
     return svg;
@@ -705,15 +708,17 @@
     }
   }
 
+  const encId = s => String(s).replace(/[%#/:]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+
   function allocateNodeId(vnode, parentPath, idx, kindKey, siblingCounts) {
     const isRaw = typeof vnode === "string" || typeof vnode === "number";
     let base;
-    if (!isRaw && vnode.key !== undefined) base = `${parentPath}/k:${vnode.key}`;
-    else if (!isRaw && vnode.hint !== undefined) base = `${parentPath}/h:${kindKey}:${vnode.hint}`;
-    else base = `${parentPath}/i:${idx}:${kindKey}`;
+    if (!isRaw && vnode.key !== undefined) base = `${parentPath}/k:${encId(vnode.key)}`;
+    else if (!isRaw && vnode.hint !== undefined) base = `${parentPath}/h:${encId(kindKey)}:${encId(vnode.hint)}`;
+    else base = `${parentPath}/i:${idx}:${encId(kindKey)}`;
     const count = siblingCounts.get(base) || 0;
     siblingCounts.set(base, count + 1);
-    return count === 0 ? base : `${base}#${count}`;
+    return `${base}#${count}`;
   }
 
   function mountVNode(vnode, parentPath, idx, host, entries, seen, siblingCounts) {
@@ -1141,9 +1146,10 @@
       case "diagram":
       case "markdown":
       case "code": {
-        const sig = vnode.$p === "chart" ? JSON.stringify([p.kind, p.label, p.labels, p.series, p.data, p.height, p.unit, p.max])
-          : vnode.$p === "table" ? JSON.stringify([p.label, p.columns, p.rows, p.searchable, p.sortable, p.pageSize, p.compact, p.selectedRow])
-          : vnode.$p === "diagram" ? JSON.stringify([p.label, p.direction, p.nodes, p.edges, p.selectedId])
+        const hasSelect = Boolean(p.onSelect);
+        const sig = vnode.$p === "chart" ? JSON.stringify([p.kind, p.label, p.labels, p.series, p.data, p.height, p.unit, p.max, hasSelect])
+          : vnode.$p === "table" ? JSON.stringify([p.label, p.columns, p.rows, p.searchable, p.sortable, p.pageSize, p.compact, p.selectedRow, hasSelect])
+          : vnode.$p === "diagram" ? JSON.stringify([p.label, p.direction, p.nodes, p.edges, p.selectedId, hasSelect])
           : vnode.$p === "markdown" ? String(p.text ?? "")
           : JSON.stringify([p.kind, p.title, p.language, p.code, p.before, p.after, p.copyable]);
         if (fresh) {
@@ -1166,7 +1172,7 @@
       }
       case "media": {
         if (fresh) {
-          entry = { kindKey, el: el("img", "ui-node ui-image"), parts: {}, handlers: {}, sig: null };
+          entry = { kindKey, el: el("img", "ui-node ui-image"), parts: {}, handlers: {}, sig: null, reqSeq: 0, activeAsset: null };
           entries.set(nodeId, entry);
         }
         const img = entry.el;
@@ -1174,11 +1180,20 @@
         const mediaSig = `${p.src || ""}|${p.asset || ""}`;
         if (entry.sig !== mediaSig) {
           entry.sig = mediaSig;
+          entry.reqSeq = (entry.reqSeq || 0) + 1;
+          const seq = entry.reqSeq;
+          entry.activeAsset = null;
           if (typeof p.src === "string" && SAFE_DATA_IMG.test(p.src) && p.src.length <= 600000) {
             setAttr(img, "src", p.src);
           } else if (typeof p.asset === "string" && p.asset && host.resolveAsset) {
-            const cached = host.resolveAsset(p.asset, dataUrl => { if (dataUrl && SAFE_DATA_IMG.test(dataUrl)) setAttr(img, "src", dataUrl); });
+            const requested = p.asset;
+            entry.activeAsset = requested;
+            const cached = host.resolveAsset(requested, dataUrl => {
+              if (entry.reqSeq !== seq || entry.activeAsset !== requested) return;
+              if (dataUrl && SAFE_DATA_IMG.test(dataUrl)) setAttr(img, "src", dataUrl);
+            });
             if (cached && SAFE_DATA_IMG.test(cached)) setAttr(img, "src", cached);
+            else setAttr(img, "src", undefined);
           } else {
             setAttr(img, "src", undefined);
           }
@@ -1234,6 +1249,8 @@
     reconcileChildren(container, wanted);
     for (const [id, entry] of entries) {
       if (!seen.has(id)) {
+        entry.reqSeq = (entry.reqSeq || 0) + 1;
+        entry.activeAsset = null;
         entry.el.remove?.();
         entries.delete(id);
       }

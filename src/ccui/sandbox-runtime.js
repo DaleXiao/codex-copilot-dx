@@ -13,9 +13,39 @@
   const SAFE_STR = new Set(["trim", "trimStart", "trimEnd", "slice", "substring", "split", "toLowerCase", "toUpperCase", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "replace", "replaceAll", "padStart", "padEnd", "repeat", "at"]);
   const SAFE_NUM = new Set(["toFixed", "toPrecision", "toString"]);
   const SIGNAL = Object.freeze({ RET: Symbol("ret"), BRK: Symbol("brk"), CNT: Symbol("cnt") });
+  const STATE_KEY = Symbol("ccuiStateKey");
 
   const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
   const toNum = v => typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : 0);
+  const parseDec = n => {
+    const norm = Object.is(n, -0) ? "0" : String(n).toLowerCase();
+    const [m, e] = norm.split("e"), baseExp = e ? Number(e) : 0;
+    const dot = m.indexOf("."), digits = dot < 0 ? m : m.slice(0, dot) + m.slice(dot + 1);
+    return { digits: BigInt(digits), exp: baseExp - (dot < 0 ? 0 : m.length - dot - 1) };
+  };
+  const fmtDec = (scaled, scale) => {
+    if (scaled === 0n) return 0;
+    const neg = scaled < 0n, raw = (neg ? -scaled : scaled).toString();
+    let txt;
+    if (scale >= 0) txt = raw + "0".repeat(scale);
+    else { const sh = -scale; txt = raw.length > sh ? `${raw.slice(0, raw.length - sh)}.${raw.slice(raw.length - sh)}` : `0.${"0".repeat(sh - raw.length)}${raw}`; }
+    return Number(neg ? `-${txt}` : txt);
+  };
+  function snapToStepGrid(min, max, step, value) {
+    if (![min, max, step, value].every(v => typeof v === "number" && Number.isFinite(v)) || step <= 0 || min >= max) return value;
+    const clamped = Math.min(max, Math.max(min, value));
+    const parts = [min, max, step, clamped].map(parseDec), nonZero = parts.filter(p => p.digits !== 0n);
+    if (!nonZero.length) return clamped;
+    const minExp = Math.min(...nonZero.map(p => p.exp)), maxExp = Math.max(...nonZero.map(p => p.exp));
+    if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp) || maxExp - minExp > 24) return clamped;
+    const [minS, maxS, stepS, valS] = parts.map(p => p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp)));
+    if (stepS <= 0n || minS >= maxS || stepS > maxS - minS) return clamped;
+    const maxK = (maxS - minS) / stepS, diff = valS - minS, rem = diff % stepS;
+    let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
+    if (k > maxK) k = maxK;
+    const snapped = fmtDec(minS + k * stepS, minExp);
+    return Number.isFinite(snapped) ? (snapped === 0 ? 0 : snapped) : clamped;
+  }
   const prim = (p, props, children, key) => {
     const out = { $p: p, props: props || {}, children: flatKids(children) };
     const k = key !== undefined ? key : out.props.key;
@@ -33,11 +63,14 @@
     ? { label: String(o), value: o } : isObj(o) ? { label: String(o.label ?? o.value ?? ""), value: o.value } : null).filter(Boolean);
 
   // --- Declarative lowering of 66 public JSX components -> 14 atomic primitives ---
-  function lower(tag, props, children, rt) {
+  function lower(tag, props, children, rt, sid) {
     const p = props || {};
     const kids = flatKids(children);
     const explicitKey = p.key !== undefined ? String(p.key) : undefined;
-    const hint = p.valueKey ? `${tag}:${String(p.valueKey)}` : undefined;
+    const staticId = typeof sid === "string" && sid ? sid : "";
+    const hint = p.valueKey !== undefined && p.valueKey !== null && String(p.valueKey) !== ""
+      ? `${tag}:${String(p.valueKey)}${staticId ? `:${staticId}` : ""}`
+      : (staticId ? `${tag}::${staticId}` : undefined);
     const w = (node) => {
       if (!node || typeof node !== "object") return node;
       if (explicitKey !== undefined) return { ...node, key: explicitKey };
@@ -80,17 +113,32 @@
       case "Markdown": return w(prim("markdown", { text: String(p.text ?? textOf(kids)) }, []));
       // 3. Form Controls (16) -> field (+ composites)
       case "Slider": {
-        const [v, set] = bindVal(p.min ?? 0);
-        return w(prim("field", { kind: "slider", label: p.label, min: p.min ?? 0, max: p.max ?? 100, step: p.step ?? 1, unit: p.unit, value: v, disabled: p.disabled, onChange: set }, []));
+        const min = toNum(p.min ?? 0), max = toNum(p.max ?? 100), step = toNum(p.step ?? 1);
+        const [rawV, set] = bindVal(min);
+        const snap = rt.snapRange || snapToStepGrid;
+        const v = snap(min, max, step, toNum(rawV));
+        const boundKey = p.valueKey ? String(p.valueKey) : (typeof set === "function" ? set[STATE_KEY] : undefined);
+        if (boundKey) {
+          rt.registerRange?.(boundKey, { min, max, step });
+          if (typeof v === "number" && Number.isFinite(v) && !Object.is(v, rawV)) rt.scheduleNormalize?.(boundKey, v);
+        }
+        const onChange = set ? (val => {
+          const rawNum = toNum(val);
+          const snapped = snap(min, max, step, rawNum);
+          if (set[STATE_KEY]) set(snapped, rawNum);
+          else set(snapped);
+        }) : undefined;
+        return w(prim("field", { kind: "slider", label: p.label, min, max, step, unit: p.unit, value: v, disabled: p.disabled, onChange }, []));
       }
       case "RangeSlider": {
-        const [pair, set] = bindVal([p.min ?? 0, p.max ?? 100]);
-        const lo = Array.isArray(pair) ? toNum(pair[0]) : toNum(p.min ?? 0);
-        const hi = Array.isArray(pair) ? toNum(pair[1]) : toNum(p.max ?? 100);
         const min = toNum(p.min ?? 0), max = toNum(p.max ?? 100), step = toNum(p.step ?? 1) || 1;
+        const snap = rt.snapRange || snapToStepGrid;
+        const [pair, set] = bindVal([min, max]);
+        const lo = snap(min, max, step, Array.isArray(pair) ? toNum(pair[0]) : min);
+        const hi = snap(min, max, step, Array.isArray(pair) ? toNum(pair[1]) : max);
         return w(prim("box", { variant: "card", title: p.label, subtitle: `${lo}${p.unit ? " " + p.unit : ""} – ${hi}${p.unit ? " " + p.unit : ""}`, gap: 6 }, [
-          prim("field", { key: "lo", kind: "slider", label: p.minLabel || "Min", min, max, step, unit: p.unit, value: lo, disabled: p.disabled, onChange: v => set?.([Math.min(toNum(v), hi), hi]) }, []),
-          prim("field", { key: "hi", kind: "slider", label: p.maxLabel || "Max", min, max, step, unit: p.unit, value: hi, disabled: p.disabled, onChange: v => set?.([lo, Math.max(toNum(v), lo)]) }, []),
+          prim("field", { key: "lo", kind: "slider", label: p.minLabel || "Min", min, max, step, unit: p.unit, value: lo, disabled: p.disabled, onChange: v => set?.([Math.min(snap(min, max, step, toNum(v)), hi), hi]) }, []),
+          prim("field", { key: "hi", kind: "slider", label: p.maxLabel || "Max", min, max, step, unit: p.unit, value: hi, disabled: p.disabled, onChange: v => set?.([lo, Math.max(snap(min, max, step, toNum(v)), lo)]) }, []),
         ]));
       }
       case "Input": {
@@ -323,7 +371,7 @@
   }
 
   // --- Fuel-bounded AST evaluator ---
-  function createInstance({ readValue, writeValue, onAction, onRerender }) {
+  function createInstance({ readValue, writeValue, onAction, onRerender, snapRange, registerRange }) {
     let localSlots = [], memoSlots = [], timers = [];
     let currentProgram = null, inEvent = false;
 
@@ -340,14 +388,17 @@
         }
         let val = readValue(key);
         if (val === undefined && initial !== undefined) {
-          val = initial;
-          writeValue(key, val, false);
+          writeValue(key, initial, false);
+          val = readValue(key);
+          if (val === undefined) val = initial;
         }
-        return [val, next => {
+        const setter = (next, raw) => {
           const cur = readValue(key);
           const resolved = typeof next === "function" ? next(cur) : next;
-          writeValue(key, resolved, true);
-        }];
+          writeValue(key, resolved, true, raw !== undefined ? { raw } : undefined);
+        };
+        setter[STATE_KEY] = key;
+        return [val, setter];
       };
       env.useState = initial => {
         const idx = ctx.stateCursor++;
@@ -590,18 +641,22 @@
             } else {
               const val = evalExpr(pr.val, scope, ctx, depth + 1);
               // Wrap callback handlers so host actions are only permitted during user-triggered events
-              props[pr.name] = typeof val === "function" && pr.name.startsWith("on")
-                ? (...cbArgs) => {
+              if (typeof val === "function" && pr.name.startsWith("on")) {
+                const wrapped = (...cbArgs) => {
                   const prev = inEvent; inEvent = true;
                   const savedFuel = ctx.fuel, savedNodes = ctx.nodes;
                   ctx.fuel = 0; ctx.nodes = 0;
                   try { return val(...cbArgs); } finally { ctx.fuel = savedFuel; ctx.nodes = savedNodes; inEvent = prev; }
-                }
-                : val;
+                };
+                if (val[STATE_KEY]) wrapped[STATE_KEY] = val[STATE_KEY];
+                props[pr.name] = wrapped;
+              } else {
+                props[pr.name] = val;
+              }
             }
           }
           const kids = node.children.map(ch => evalExpr(ch, scope, ctx, depth + 1));
-          return lower(node.tag, props, kids, ctx.rt);
+          return lower(node.tag, props, kids, ctx.rt, node.sid);
         }
         default: return undefined;
       }
@@ -674,21 +729,35 @@
       evaluate(program) {
         if (!program || program.version !== 2 || !Array.isArray(program.body)) return { ok: false, error: "Invalid program" };
         if (currentProgram !== program) { currentProgram = program; }
-        const ctx = { fuel: 0, nodes: 0, stateCursor: 0, memoCursor: 0, newTimers: [] };
-        const base = createScope(null);
-        const env = makeEnv(ctx);
-        base.vars = env;
-        ctx.rt = { useValue: env.useValue, useState: env.useState };
-        try {
+        const runPass = () => {
+          const ctx = { fuel: 0, nodes: 0, stateCursor: 0, memoCursor: 0, newTimers: [], pendingNormalize: new Map() };
+          const base = createScope(null);
+          const env = makeEnv(ctx);
+          base.vars = env;
+          ctx.rt = {
+            useValue: env.useValue,
+            useState: env.useState,
+            snapRange: snapRange || snapToStepGrid,
+            registerRange,
+            scheduleNormalize: (k, v) => ctx.pendingNormalize.set(k, v),
+          };
           const result = evalBlock(program.body, base, ctx, 0);
+          return { result, ctx };
+        };
+        try {
+          let pass = runPass();
+          if (pass.ctx.pendingNormalize.size > 0) {
+            for (const [k, v] of pass.ctx.pendingNormalize) writeValue(k, v, false, { force: true });
+            pass = runPass();
+          }
           clearTimers();
           if (typeof setInterval === "function") {
-            for (const t of ctx.newTimers) timers.push(setInterval(() => {
-              ctx.fuel = 0; ctx.nodes = 0;
+            for (const t of pass.ctx.newTimers) timers.push(setInterval(() => {
+              pass.ctx.fuel = 0; pass.ctx.nodes = 0;
               try { t.fn(); } catch { clearTimers(); }
             }, t.delay));
           }
-          return { ok: true, tree: flatKids(result?.val) };
+          return { ok: true, tree: flatKids(pass.result?.val) };
         } catch (error) {
           return { ok: false, error: error?.message || "Render failed" };
         }

@@ -20,6 +20,21 @@ const FORBIDDEN_IDS = new Set([
 const FORBIDDEN_PROPS = new Set(["__proto__", "prototype", "constructor", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]);
 const HOOKS = new Set(["useValue", "useState", "useMemo", "useInterval"]);
 const KEYWORDS = new Set(["const", "let", "var", "function", "return", "if", "else", "for", "of", "in", "while", "true", "false", "null", "undefined", "typeof", "new", "break", "continue"]);
+const CONTROL_IDENTITY_TAGS = new Set([
+  "Slider", "RangeSlider", "Input", "NumberInput", "Textarea", "Checkbox", "Switch",
+  "Select", "RadioGroup", "SegmentedControl", "DatePicker", "TimePicker", "ColorPicker",
+  "Combobox", "MultiSelect", "TagInput", "Button", "IconButton", "CopyButton",
+  "ToggleButton", "EditableList",
+]);
+
+function readStaticNumber(expr) {
+  if (!expr || typeof expr !== "object") return undefined;
+  if (expr.k === "lit" && typeof expr.v === "number" && Number.isFinite(expr.v)) return expr.v;
+  if (expr.k === "un" && (expr.op === "-" || expr.op === "+") && expr.arg?.k === "lit" && typeof expr.arg.v === "number" && Number.isFinite(expr.arg.v)) {
+    return expr.op === "-" ? -expr.arg.v : expr.arg.v;
+  }
+  return undefined;
+}
 
 // --- Streaming pre-processor: strips incomplete trailing JSX/JS & closes open JSX tags ---
 
@@ -249,10 +264,12 @@ function unescapeChar(ch) {
   return ch ?? "";
 }
 
-function createParser(src) {
+function createParser(src, bindings = null) {
   const tokens = tokenize(src);
   let pos = 0, nodes = 0;
-  const keys = new Set(), components = new Set(), assets = new Set();
+  const keys = new Set(), components = new Set(), assets = new Set(), ranges = [];
+  const valVarToKey = new Map(bindings?.valVarToKey || []);
+  const setVarToKey = new Map(bindings?.setVarToKey || []);
 
   const node = (k, rest) => {
     if (++nodes > CCUI_JSX_MAX_AST_NODES) throw Error("CCUI JSX program exceeds AST limit");
@@ -284,7 +301,7 @@ function createParser(src) {
       if (eat("op", ";")) continue;
       body.push(parseStmt(0));
     }
-    return { body, keys, components, assets };
+    return { body, keys, components, assets, ranges };
   }
 
   function parseStmt(depth) {
@@ -296,6 +313,12 @@ function createParser(src) {
       do {
         const pat = parsePattern();
         const init = eat("op", "=") ? parseAssign(depth + 1) : null;
+        if (pat.p === "arr" && init?.k === "call" && init.callee?.k === "id" && init.callee.name === "useValue"
+          && init.args?.[0]?.expr?.k === "lit" && typeof init.args[0].expr.v === "string") {
+          const vk = init.args[0].expr.v;
+          if (pat.items[0]?.p === "id") valVarToKey.set(pat.items[0].name, vk);
+          if (pat.items[1]?.p === "id") setVarToKey.set(pat.items[1].name, vk);
+        }
         decls.push({ pat, init });
       } while (eat("op", ","));
       eat("op", ";");
@@ -542,11 +565,12 @@ function createParser(src) {
       pos++;
       const parts = cur.v.map(part => {
         if (part.k === "s") return node("lit", { v: part.v });
-        const sub = createParser(part.v);
+        const sub = createParser(part.v, { valVarToKey, setVarToKey });
         const parsed = sub.parseSingleExpr();
         for (const k of sub.keys) keys.add(k);
         for (const c of sub.components) components.add(c);
         for (const a of sub.assets) assets.add(a);
+        for (const r of sub.ranges) ranges.push(r);
         return parsed;
       });
       return node("tpl", { parts });
@@ -600,7 +624,7 @@ function createParser(src) {
   function parseJsx(depth) {
     if (depth > MAX_DEPTH) throw Error("JSX nesting too deep");
     const startTok = tokens[pos];
-    const parsed = parseJsxAt(src, startTok.p, depth, { node, keys, components, assets });
+    const parsed = parseJsxAt(src, startTok.p, depth, { node, keys, components, assets, ranges, valVarToKey, setVarToKey });
     // Advance token cursor past the consumed JSX source range
     while (pos < tokens.length - 1 && tokens[pos].p < parsed.end) pos++;
     return parsed.ast;
@@ -609,8 +633,37 @@ function createParser(src) {
   return {
     parseProgram,
     parseSingleExpr() { const e = parseExpr(0); return e; },
-    keys, components, assets,
+    keys, components, assets, ranges,
   };
+}
+
+function finalizeJsxMeta(tag, props, ctx) {
+  let sid;
+  const hasSpread = props.some(pr => pr.spread);
+  if (!hasSpread) {
+    if (CONTROL_IDENTITY_TAGS.has(tag) && !props.some(pr => pr.name === "key")) {
+      const labelProp = props.find(pr => pr.name === "label" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim())
+        || props.find(pr => pr.name === "ariaLabel" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim());
+      if (labelProp) sid = labelProp.val.v.trim().slice(0, 64);
+    }
+    if (tag === "Slider") {
+      const byName = new Map(props.map(pr => [pr.name, pr.val]));
+      let boundKey = null;
+      const vk = byName.get("valueKey");
+      if (vk?.k === "lit" && typeof vk.v === "string") boundKey = vk.v;
+      else if (byName.get("value")?.k === "id" && ctx.valVarToKey?.has(byName.get("value").name)) boundKey = ctx.valVarToKey.get(byName.get("value").name);
+      else if (byName.get("onChange")?.k === "id" && ctx.setVarToKey?.has(byName.get("onChange").name)) boundKey = ctx.setVarToKey.get(byName.get("onChange").name);
+      if (boundKey) {
+        const min = byName.has("min") ? readStaticNumber(byName.get("min")) : 0;
+        const max = byName.has("max") ? readStaticNumber(byName.get("max")) : 100;
+        const step = byName.has("step") ? readStaticNumber(byName.get("step")) : 1;
+        if (min !== undefined && max !== undefined && step !== undefined && step > 0 && min < max) {
+          ctx.ranges.push({ key: boundKey, min, max, step });
+        }
+      }
+    }
+  }
+  return sid;
 }
 
 function parseJsxAt(src, start, depth, ctx) {
@@ -642,7 +695,8 @@ function parseJsxAt(src, start, depth, ctx) {
     if (i >= n) throw Error(`Unclosed JSX start tag <${tag}>`);
     if (src[i] === "/" && src[i + 1] === ">") {
       i += 2;
-      return { ast: ctx.node("jsx", { tag, props, children: [] }), end: i };
+      const sid = finalizeJsxMeta(tag, props, ctx);
+      return { ast: ctx.node("jsx", { tag, props, children: [], ...(sid ? { sid } : {}) }), end: i };
     }
     if (src[i] === ">") { i++; break; }
     // Spread prop `{...obj}`
@@ -650,7 +704,7 @@ function parseJsxAt(src, start, depth, ctx) {
       const { slice, end } = readBracedExpr(src, i);
       const trimmed = slice.trim();
       if (!trimmed.startsWith("...")) throw Error("Expected JSX spread prop");
-      const sub = createParser(trimmed.slice(3));
+      const sub = createParser(trimmed.slice(3), ctx);
       const expr = sub.parseSingleExpr();
       mergeCtx(ctx, sub);
       props.push({ spread: true, expr });
@@ -674,7 +728,7 @@ function parseJsxAt(src, start, depth, ctx) {
         i++; val = ctx.node("lit", { v: text });
       } else if (src[i] === "{") {
         const { slice, end } = readBracedExpr(src, i);
-        const sub = createParser(slice);
+        const sub = createParser(slice, ctx);
         val = sub.parseSingleExpr();
         mergeCtx(ctx, sub);
         i = end;
@@ -698,7 +752,8 @@ function parseJsxAt(src, start, depth, ctx) {
       skipWs();
       if (src[i] !== ">" || closeTag !== tag) throw Error(`Mismatched closing tag </${closeTag}> for <${tag}>`);
       i++;
-      return { ast: ctx.node("jsx", { tag, props, children }), end: i };
+      const sid = finalizeJsxMeta(tag, props, ctx);
+      return { ast: ctx.node("jsx", { tag, props, children, ...(sid ? { sid } : {}) }), end: i };
     }
     const child = parseJsxChild(src, i, depth + 1, ctx);
     if (child.ast) children.push(child.ast);
@@ -714,7 +769,7 @@ function parseJsxChild(src, start, depth, ctx) {
     const { slice, end } = readBracedExpr(src, i);
     const trimmed = slice.trim();
     if (!trimmed || /^\/\*[\s\S]*\*\/$/.test(trimmed)) return { ast: null, end };
-    const sub = createParser(trimmed);
+    const sub = createParser(trimmed, ctx);
     const ast = sub.parseSingleExpr();
     mergeCtx(ctx, sub);
     return { ast, end };
@@ -756,18 +811,20 @@ function mergeCtx(target, sub) {
   for (const k of sub.keys) target.keys.add(k);
   for (const c of sub.components) target.components.add(c);
   for (const a of sub.assets) target.assets.add(a);
+  if (sub.ranges) for (const r of sub.ranges) target.ranges.push(r);
 }
 
 // Public entry point: compiles full or partial ccui-jsx source into a serializable Program IR.
 export function compileCcuiJsx(source, { final = true } = {}) {
   try {
     if (typeof source !== "string") throw Error("CCUI JSX source must be text");
-    if (Buffer.byteLength(source) > CCUI_JSX_MAX_BYTES) throw Error("CCUI JSX source exceeds size limit");
+    if (Buffer.byteLength(source) > CCUI_JSX_MAX_BYTES) throw Object.assign(Error("CCUI JSX source exceeds size limit"), { code: "size_limit" });
     const trimmed = source.trim();
     if (!trimmed) throw Error("CCUI JSX source is empty");
     const { code, streaming } = closeStreamingJsx(trimmed, { final });
     const parser = createParser(code);
     const parsed = parser.parseProgram();
+    if (parsed.keys.size > 64) throw Object.assign(Error("CCUI JSX program exceeds 64 named keys"), { code: "key_limit" });
     // If the author wrote a bare JSX expression as the final statement without `return`, promote it.
     const body = parsed.body.slice();
     if (body.length && !body.some(s => s.k === "ret")) {
@@ -784,9 +841,10 @@ export function compileCcuiJsx(source, { final = true } = {}) {
         keys: [...parsed.keys],
         components: [...parsed.components],
         assets: [...parsed.assets],
+        ...(parsed.ranges.length ? { ranges: parsed.ranges } : {}),
       },
     };
   } catch (error) {
-    return { ok: false, error: error?.message || "Invalid CCUI JSX" };
+    return { ok: false, error: error?.message || "Invalid CCUI JSX", ...(error?.code ? { code: error.code } : {}) };
   }
 }

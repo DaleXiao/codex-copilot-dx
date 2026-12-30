@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createRequestAbort, readJsonBody, sendJsonError } from "../http-transport.mjs";
 import { CCUI_LABEL_LIMIT, CCUI_MAX_KEYS, CCUI_MAX_TOTAL_UPDATES, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
+import { CCUI_UI_REQUEST_BYTES, ccuiStateSchema, ccuiUiSchema } from "./ui.mjs";
 
 export const CCUI_MCP_PATH = "/mcp/ccui";
 const resourceUri = "ui://ccui/panel.html";
@@ -13,9 +14,9 @@ const tools = [
   {
     name: "open_panel",
     description: [
-      "Open a live interactive numeric panel early—before further analysis or tool calls—when the user benefits from streaming metric updates or a local range control while results are being computed.",
-      "Use an ordinary Visualize card when all data is already ready for a single static delivery.",
-      "After this tool returns, stream updates in your visible assistant reply using the exact job-specific Markdown fence from the tool result. Reusing a key updates that row in place while keeping the user's local control state intact; updates can continue across intermediate tool calls until the final answer.",
+      "Open a live interactive answer early when the user benefits from controls, linked calculations, charts, tables, or streaming data. Declare a composable ui tree for general answers; range and calculation remain available for simple numeric panels.",
+      "Use stack/row/grid with children; slider, input, textarea, checkbox, switch, select, tabs and radio use a stable key. Charts take kind, labels and series; tables take columns and rows; diagrams take nodes and edges. Buttons can set or toggle state, explicitly share state, or request a follow-up.",
+      "Use ordinary prose for one-off facts. After this tool returns, stream updates in the visible assistant reply using the exact job-specific Markdown fence from the tool result. Keep node IDs stable across updates; user choices stay local unless an explicit action shares them.",
     ].join(" "),
     inputSchema: {
       type: "object", properties: {
@@ -30,6 +31,8 @@ const tools = [
           properties: { label, metricKey: { type: "string", pattern: CCUI_METRIC_KEY.source }, operation: { type: "string", enum: ["multiply"] } },
           required: ["label", "metricKey", "operation"], additionalProperties: false,
         },
+        ui: ccuiUiSchema,
+        state: ccuiStateSchema,
       }, required: ["title"], additionalProperties: false,
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -43,6 +46,13 @@ const tools = [
       required: ["job", "since"], additionalProperties: false,
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "save_state",
+    description: "Save bounded local choices for a mounted composable CCUI panel. This does not send choices to the model.",
+    inputSchema: { type: "object", properties: { job: { type: "string" }, state: ccuiStateSchema }, required: ["job", "state"], additionalProperties: false },
+    annotations: { readOnlyHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ["app"] } },
   },
 ];
@@ -68,8 +78,8 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
       case "tools/call": {
         const args = params?.arguments ?? {};
         try {
-          if (params?.name === "read_updates") {
-            const data = panels.read(args.job, args.since);
+          if (params?.name === "read_updates" || params?.name === "save_state") {
+            const data = params.name === "read_updates" ? panels.read(args.job, args.since) : panels.saveState(args.job, args.state);
             return { structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
           }
           if (params?.name !== "open_panel") throw Error("Unknown CCUI tool.");
@@ -83,6 +93,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
             `Emit one JSON object per line with fields "key", "label", and "value".`,
             `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys and ${CCUI_MAX_TOTAL_UPDATES} total updates per panel; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
             "Close with matching backticks (```) on its own line and keep prose explanations outside the fence. Updates stay live across intermediate tool calls until the final answer. Never claim local slider changes modified external data.",
+            'To stream a composable interface, emit {"ui":[...nodes]} or {"patch":{"id":"node-id","set":{...fields}}}. Keep IDs stable; use {"ref":"key"} and safe {"op":"multiply","args":[...]} expressions for linked values. Emit {"state":{"key":value}} to update named data. Do not emit HTML or JavaScript.',
             ...(data.calculation ? [`Publish the input for the declared calculation using the exact key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
             ...(adjustments?.snappedValueFrom !== undefined
               ? [`Initial range value was aligned from ${adjustments.snappedValueFrom} to ${data.range.value} to match min ${data.range.min} and step ${data.range.step}. Use ${data.range.value} in your prose.`]
@@ -111,7 +122,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
     const abort = createRequestAbort(req, res);
     abort.setTimeout(5000);
     try {
-      const msg = await readJsonBody(req, { maxBodyBytes: 16_384, maxDecodedBodyBytes: 16_384, signal: abort.signal });
+      const msg = await readJsonBody(req, { maxBodyBytes: CCUI_UI_REQUEST_BYTES, maxDecodedBodyBytes: CCUI_UI_REQUEST_BYTES, signal: abort.signal });
       if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string"
         || msg.id !== undefined && typeof msg.id !== "string" && !Number.isSafeInteger(msg.id)) {
         res.writeHead(400, { "Content-Type": "application/json" });

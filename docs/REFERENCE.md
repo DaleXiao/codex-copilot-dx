@@ -904,15 +904,16 @@ Conversation-source admission and Messages checkpoint commits wait asynchronousl
 
 ## CCUI for Codex Desktop
 
-CCUI opens a live numeric panel as a local MCP App. The existing CCDX
+CCUI opens a live interactive panel as a local MCP App. The existing CCDX
 Responses stream—including Chat Completions–bridged Codex models—delivers
 updates to the mounted panel while the answer continues, and keeps the panel
-live across intermediate client tool calls until the final answer finishes. At
-open time, the caller declares any range control and optional calculation that
-multiplies the control value by a named numeric row. If a range starting value
-does not align with `min` and `step`, CCDX aligns it to the slider's step grid
-and reports the effective value back to the caller so prose and UI stay in
-sync. The slider maximum is the highest value reachable on that step grid. Changes to the control remain local to the same panel.
+live across intermediate client tool calls until the final answer finishes.
+The model can declare a composable interface with layouts, linked controls,
+metrics, charts, tables and diagrams. Controls share named scalar state; safe
+expressions can calculate linked values without executing model-authored code.
+The legacy range and multiplication declaration remain supported. If a range
+starting value does not align with `min` and `step`, CCDX aligns it to the
+slider's step grid and reports the effective value back to the caller.
 
 Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
 default. Enabling the switch registers the local MCP endpoint in the Codex
@@ -921,11 +922,14 @@ Turning the switch off prevents new panels. Mounted panels can finish reading
 their updates. The gateway keeps panel state in memory for up to 30 minutes and
 tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card. A streamed completion keeps the card live for pending tool calls or completes it only after CCDX writes the terminal response to the client.
 
-Use CCUI for interactive numeric answers that can be opened before their data
-arrives. The panel tool supplies the response format, limits, and job key. CCDX
-keeps recognized CCUI data out of both streamed chat text and completed
-response items. Ordinary code examples are forwarded as written. Other
-interactive answers can still use Visualize.
+Use CCUI for interactive answers that can be opened before their data arrives.
+The panel tool supplies the response format, limits, and job key. Dynamic panels
+can stream a full interface or patch a stable node ID. The app-only `save_state`
+tool retains declared choices with the running gateway; it does not send them to
+the model. An explicit share action can send bounded state to a compatible host,
+and an explicit message action can request a follow-up. Unsupported host actions
+are reported locally. CCDX keeps recognized CCUI data out of both streamed chat
+text and completed response items. Ordinary code examples are forwarded as written.
 
 ## Native image generation
 

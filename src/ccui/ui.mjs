@@ -1,5 +1,7 @@
+import { CCUI_CHART_KINDS } from "./catalog.mjs";
+
 export const CCUI_UI_TYPES = Object.freeze([
-  "stack", "row", "grid", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram",
+  "stack", "row", "grid", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "tabPanel", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram",
 ]);
 export const CCUI_UI_NODES = 96;
 export const CCUI_UI_DEPTH = 8;
@@ -47,19 +49,20 @@ export function alignCcuiRange(min, max, step, value) {
   if (!numeric(snapped) || !numeric(effectiveMax)) return null;
   return { value: snapped, adjustedFrom: snappedS === valS ? null : value, effectiveMax, maxReachable: effectiveMaxS === maxS };
 }
-const layouts = new Set(["stack", "row", "grid"]);
+const layouts = new Set(["stack", "row", "grid", "tabPanel"]);
 const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
-const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "nodes", "edges"]);
+const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "visible", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "asset", "nodes", "edges", "direction", "searchable", "sortable"]);
 const byType = {
-  stack: ["children", "gap", "align"], row: ["children", "gap", "align", "wrap"], grid: ["children", "columns", "gap", "align"],
-  heading: ["text", "level", "tone"], text: ["text", "tone"], metric: ["label", "value", "unit", "tone", "key"],
-  slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled"],
-  input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled"], textarea: ["label", "key", "value", "placeholder", "disabled"],
-  checkbox: ["label", "key", "value", "disabled"], switch: ["label", "key", "value", "disabled"],
-  select: ["label", "key", "value", "options", "disabled"], tabs: ["label", "key", "value", "options", "disabled"], radio: ["label", "key", "value", "options", "disabled"],
-  button: ["label", "action", "variant", "disabled"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit"],
-  table: ["label", "columns", "rows"], progress: ["label", "value", "max", "tone"], badge: ["text", "tone"], divider: [],
-  accordion: ["title", "children", "open", "key"], image: ["src", "alt"], diagram: ["label", "nodes", "edges"],
+  stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
+  tabPanel: ["children", "key", "value", "gap", "visible"],
+  heading: ["text", "level", "tone", "visible"], text: ["text", "tone", "visible"], metric: ["label", "value", "unit", "tone", "key", "visible"],
+  slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled", "visible"],
+  input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled", "visible"], textarea: ["label", "key", "value", "placeholder", "disabled", "visible"],
+  checkbox: ["label", "key", "value", "disabled", "visible"], switch: ["label", "key", "value", "disabled", "visible"],
+  select: ["label", "key", "value", "options", "disabled", "visible"], tabs: ["label", "key", "value", "options", "disabled", "visible"], radio: ["label", "key", "value", "options", "disabled", "visible"],
+  button: ["label", "action", "variant", "disabled", "visible"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit", "visible"],
+  table: ["label", "columns", "rows", "searchable", "sortable", "visible"], progress: ["label", "value", "max", "tone", "visible"], badge: ["text", "tone", "visible"], divider: ["visible"],
+  accordion: ["title", "children", "open", "key", "visible"], image: ["src", "asset", "alt", "visible"], diagram: ["label", "direction", "nodes", "edges", "visible"],
 };
 
 function fail(message) { throw Error(message); }
@@ -88,7 +91,8 @@ function expression(value, keys, depth = 0) {
   if (names.length === 1 && names[0] === "ref") return { ref: ref(value.ref, keys) };
   if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !CCUI_UI_OPERATIONS.includes(value.op)
     || !Array.isArray(value.args) || value.args.length > 8) fail("CCUI expression is not supported.");
-  if (["not", "round"].includes(value.op) && value.args.length !== 1
+  if (value.op === "not" && value.args.length !== 1
+    || value.op === "round" && (value.args.length < 1 || value.args.length > 2)
     || ["subtract", "divide", "eq", "gt", "gte", "lt", "lte"].includes(value.op) && value.args.length !== 2
     || value.op === "clamp" && value.args.length !== 3
     || value.op === "if" && value.args.length !== 3
@@ -169,11 +173,22 @@ function diagramNodes(value) {
   if (!Array.isArray(value) || value.length > 32) fail("CCUI diagrams allow at most 32 nodes.");
   const seen = new Set();
   return value.map(item => {
-    if (!object(item) || Object.keys(item).some(name => !["id", "label", "x", "y"].includes(name)) || !key(item.id) || !string(item.label, 100)
-      || !numeric(item.x) || !numeric(item.y) || item.x < 0 || item.y < 0 || item.x > 1000 || item.y > 1000) fail("CCUI diagram node is invalid.");
+    if (!object(item) || Object.keys(item).some(name => !["id", "label", "subtitle", "group", "tone", "x", "y"].includes(name)) || !key(item.id) || !string(item.label, 100)
+      || (item.subtitle !== undefined && !string(item.subtitle, 100))
+      || (item.group !== undefined && !string(item.group, 64))
+      || (item.tone !== undefined && !tones.has(item.tone))
+      || (item.x !== undefined && (!numeric(item.x) || item.x < 0 || item.x > 1000))
+      || (item.y !== undefined && (!numeric(item.y) || item.y < 0 || item.y > 1000))
+      || (item.x !== undefined) !== (item.y !== undefined)) fail("CCUI diagram node is invalid.");
     if (seen.has(item.id)) fail("CCUI diagram node IDs must be distinct.");
     seen.add(item.id);
-    return { id: item.id, label: item.label, x: item.x, y: item.y };
+    return {
+      id: item.id, label: item.label,
+      ...(item.subtitle !== undefined ? { subtitle: item.subtitle } : {}),
+      ...(item.group !== undefined ? { group: item.group } : {}),
+      ...(item.tone !== undefined ? { tone: item.tone } : {}),
+      ...(item.x !== undefined ? { x: item.x, y: item.y } : {}),
+    };
   });
 }
 function diagramEdges(value, nodes) {
@@ -197,7 +212,7 @@ export function validateCcuiUi(value) {
     if (Object.keys(value).some(name => !fields.has(name) || !["id", "type", ...byType[value.type]].includes(name))) fail(`CCUI ${value.type} contains an unsupported field.`);
     const next = { id: value.id, type: value.type };
     if (value.key !== undefined) {
-      if (!controls.has(value.type) && !["chart", "metric", "accordion"].includes(value.type)) fail("CCUI key is only valid on a control, metric, chart, or accordion.");
+      if (!controls.has(value.type) && !["chart", "metric", "accordion", "tabPanel"].includes(value.type)) fail("CCUI key is only valid on a control, metric, chart, tabPanel, or accordion.");
       next.key = ref(value.key, keys);
     } else if (value.type === "accordion") ref(value.id, keys);
     if (value.children !== undefined) {
@@ -212,6 +227,16 @@ export function validateCcuiUi(value) {
     if (value.text !== undefined) next.text = expression(value.text, keys);
     if (value.value !== undefined) next.value = expression(value.value, keys);
     if (value.disabled !== undefined) next.disabled = expression(value.disabled, keys);
+    if (value.visible !== undefined) next.visible = expression(value.visible, keys);
+    if (value.direction !== undefined) {
+      if (!["LR", "TB"].includes(value.direction)) fail("CCUI diagram direction must be LR or TB.");
+      next.direction = value.direction;
+    }
+    for (const name of ["searchable", "sortable"]) if (value[name] !== undefined) {
+      if (typeof value[name] !== "boolean") fail(`CCUI ${name} must be boolean.`);
+      next[name] = value[name];
+    }
+    if (value.asset !== undefined) next.asset = field(value.asset, "asset", 512);
     for (const name of ["min", "max", "step", "height", "gap"]) if (value[name] !== undefined) next[name] = finite(value[name], name);
     if (value.step !== undefined && value.step <= 0) fail("CCUI step must be positive.");
     if (value.min !== undefined && value.max !== undefined && value.min >= value.max) fail("CCUI min must be smaller than max.");
@@ -222,7 +247,7 @@ export function validateCcuiUi(value) {
       next.inputType = value.inputType;
     }
     if (value.kind !== undefined) {
-      if (!["line", "bar"].includes(value.kind)) fail("CCUI chart kind is invalid.");
+      if (!CCUI_CHART_KINDS.includes(value.kind)) fail("CCUI chart kind is invalid.");
       next.kind = value.kind;
     }
     if (value.variant !== undefined) {
@@ -290,7 +315,7 @@ export function validateCcuiUi(value) {
     if (value.type === "button" && !next.label) fail("CCUI buttons require a label.");
     if (value.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
     if (value.type === "table" && !next.columns) fail("CCUI tables require columns.");
-    if (value.type === "image" && !next.src) fail("CCUI images require embedded data.");
+    if (value.type === "image" && !next.src && !next.asset) fail("CCUI images require embedded data or an asset reference.");
     if (value.type === "diagram" && !next.nodes) fail("CCUI diagrams require nodes.");
     return next;
   }
@@ -362,14 +387,14 @@ const optionSchema = { type: "object", properties: { label: { type: "string" }, 
 const seriesSchema = { type: "object", properties: { label: { type: "string" }, values: { type: "array", maxItems: 64, items: valueSchema } }, required: ["label", "values"], additionalProperties: false };
 const datumSchema = { type: "object", properties: { label: { type: "string" }, value: valueSchema }, required: ["label", "value"], additionalProperties: false };
 const columnSchema = { type: "object", properties: { key: { type: "string", pattern: keyPattern.source }, label: { type: "string" } }, required: ["key", "label"], additionalProperties: false };
-const diagramNodeSchema = { type: "object", properties: { id: { type: "string", pattern: keyPattern.source }, label: { type: "string" }, x: { type: "number" }, y: { type: "number" } }, required: ["id", "label", "x", "y"], additionalProperties: false };
+const diagramNodeSchema = { type: "object", properties: { id: { type: "string", pattern: keyPattern.source }, label: { type: "string" }, subtitle: { type: "string" }, group: { type: "string" }, tone: { type: "string", enum: [...tones] }, x: { type: "number" }, y: { type: "number" } }, required: ["id", "label"], additionalProperties: false };
 const edgeSchema = { type: "object", properties: { from: { type: "string" }, to: { type: "string" }, label: { type: "string" } }, required: ["from", "to"], additionalProperties: false };
 const actionSchema = { type: "object", properties: { set: { type: "object", additionalProperties: valueSchema }, toggle: { type: "string" }, share: { type: "boolean" }, message: valueSchema }, additionalProperties: false };
 export const ccuiUiSchema = { type: "array", maxItems: CCUI_UI_NODES, description: "Composable panel nodes. IDs are stable. Use children for layout and named state keys for linked controls.", items: { type: "object", properties: {
   id: { type: "string", pattern: keyPattern.source }, type: { type: "string", enum: CCUI_UI_TYPES }, children: { type: "array", items: { type: "object", additionalProperties: true } },
   label: { type: "string" }, text: valueSchema, value: valueSchema, key: { type: "string", pattern: keyPattern.source }, min: { type: "number" }, max: { type: "number" }, step: { type: "number" }, unit: { type: "string" },
-  placeholder: { type: "string" }, inputType: { type: "string", enum: ["text", "number", "date", "time"] }, options: { type: "array", items: { anyOf: [{ type: "string" }, optionSchema] } }, action: actionSchema, variant: { type: "string" }, disabled: valueSchema,
-  kind: { type: "string", enum: ["line", "bar"] }, labels: { type: "array", items: { type: "string" } }, series: { type: "array", items: seriesSchema }, data: { type: "array", items: datumSchema }, height: { type: "number" }, columns: { anyOf: [{ type: "integer" }, { type: "array", items: columnSchema }] }, rows: { type: "array", items: { type: "object", additionalProperties: true } },
-  tone: { type: "string", enum: [...tones] }, level: { type: "integer" }, gap: { type: "number" }, align: { type: "string" }, wrap: { type: "boolean" }, title: { type: "string" }, open: { type: "boolean" }, src: { type: "string" }, alt: { type: "string" }, nodes: { type: "array", items: diagramNodeSchema }, edges: { type: "array", items: edgeSchema },
+  placeholder: { type: "string" }, inputType: { type: "string", enum: ["text", "number", "date", "time"] }, options: { type: "array", items: { anyOf: [{ type: "string" }, optionSchema] } }, action: actionSchema, variant: { type: "string" }, disabled: valueSchema, visible: valueSchema,
+  kind: { type: "string", enum: CCUI_CHART_KINDS }, labels: { type: "array", items: { type: "string" } }, series: { type: "array", items: seriesSchema }, data: { type: "array", items: datumSchema }, height: { type: "number" }, columns: { anyOf: [{ type: "integer" }, { type: "array", items: columnSchema }] }, rows: { type: "array", items: { type: "object", additionalProperties: true } }, searchable: { type: "boolean" }, sortable: { type: "boolean" },
+  tone: { type: "string", enum: [...tones] }, level: { type: "integer" }, gap: { type: "number" }, align: { type: "string" }, wrap: { type: "boolean" }, title: { type: "string" }, open: { type: "boolean" }, src: { type: "string" }, asset: { type: "string" }, alt: { type: "string" }, direction: { type: "string", enum: ["LR", "TB"] }, nodes: { type: "array", items: diagramNodeSchema }, edges: { type: "array", items: edgeSchema },
 }, required: ["id", "type"], additionalProperties: false } };
 export const ccuiStateSchema = stateSchema;

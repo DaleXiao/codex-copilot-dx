@@ -908,16 +908,23 @@ CCUI opens a live interactive panel as a local MCP App. The existing CCDX
 Responses stream—including Chat Completions–bridged Codex models—delivers
 updates to the mounted panel while the answer continues, and keeps the panel
 live across intermediate client tool calls until the final answer finishes.
-The model can declare a composable interface with layouts, linked controls,
-metrics, charts, tables and diagrams. Controls share named scalar state; safe
-expressions can calculate linked values without executing model-authored code.
+The model can stream interactive JSX inside a job-qualified `ccui-jsx` fence
+(compiled server-side and executed in a zero-`eval`, fuel-bounded sandbox covering
+67 high-level components lowered onto 14 primitives, including 11 chart kinds,
+auto-layout diagrams, searchable/sortable tables, Markdown, code/diff views, and
+session-scoped Codex-generated images via app-only `read_asset`) or declare a
+composable JSON `ui` tree with linked controls and safe expressions.
 The legacy range and multiplication declaration remain supported. If a range
 starting value does not align with `min` and `step`, CCDX aligns it to the
 slider's step grid and reports the effective value back to the caller.
 
-Open **WebUI → Apps → Codex → CCUI Interactive Answers**. CCUI is off by
+Open **WebUI → Apps → Codex → CCUI Interactive Answers (Experimental)**. CCUI is off by
 default. Enabling the switch registers the local MCP endpoint in the Codex
 profile. Start a new Codex Desktop conversation to use the tools.
+When both Codex Visualize and CCUI are enabled, CCDX routes structured controls,
+calculators, tables, and standard charts to CCUI and freeform Canvas/WebGL/SVG
+visuals to native Visualize so the model never emits both in one reply. When
+native Visualize is off, CCUI also permits a CSP-isolated `HtmlSandbox` fallback.
 Turning the switch off prevents new panels. Mounted panels can finish reading
 their updates. The gateway keeps panel state in memory for up to 30 minutes and
 tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card. A streamed completion keeps the card live for pending tool calls or completes it only after CCDX writes the terminal response to the client.

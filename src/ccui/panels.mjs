@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { extractSessionImagePaths } from "./assets.mjs";
+import { compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
 import { alignCcuiRange, applyCcuiUiPatch, ccuiUiState, isCcuiStateKey, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
@@ -32,11 +34,50 @@ const numeric = value => Number.isFinite(value) && Math.abs(value) <= CCUI_VALUE
 
 const alignRange = alignCcuiRange;
 
-function panelDefinition({ title, range, calculation, ui, state } = {}) {
+function rewriteProgramAssets(stmts, resolveRef) {
+  if (!Array.isArray(stmts) || typeof resolveRef !== "function") return;
+  const visitExpr = node => {
+    if (!node || typeof node !== "object") return;
+    if (node.k === "jsx") {
+      for (const prop of node.props || []) {
+        if (!prop.spread && prop.name === "asset" && prop.val?.k === "lit" && typeof prop.val.v === "string") {
+          const id = resolveRef(prop.val.v);
+          prop.val = { k: "lit", v: id || "" };
+        } else {
+          visitExpr(prop.spread ? prop.expr : prop.val);
+        }
+      }
+      for (const ch of node.children || []) visitExpr(ch);
+      return;
+    }
+    for (const val of Object.values(node)) {
+      if (Array.isArray(val)) val.forEach(item => { if (item && typeof item === "object") visitExpr(item); });
+      else if (val && typeof val === "object") visitExpr(val);
+    }
+  };
+  for (const s of stmts) visitExpr(s);
+}
+
+function panelDefinition({ title, range, calculation, ui, state, jsx } = {}, { allowHtmlSandbox = false } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
   const definition = { title: title.trim() };
-  let adjustments = null, uiKeys = null;
-  if (ui !== undefined) {
+  let adjustments = null, uiKeys = null, program = null;
+  if (jsx !== undefined && ui !== undefined) throw Error("Specify either jsx or ui, not both.");
+  if (jsx !== undefined) {
+    if (typeof jsx !== "string" || !jsx.trim()) throw Error("Provide non-empty CCUI JSX source.");
+    const compiled = compileCcuiJsx(jsx, { final: true, allowHtmlSandbox });
+    if (!compiled.ok) throw Error(compiled.error || "Invalid CCUI JSX.");
+    program = compiled.program;
+    if (program.assets?.length) {
+      rewriteProgramAssets(program.body, () => null);
+      program.assets = [];
+    }
+    const initial = validateCcuiState(state);
+    uiKeys = new Set([...(program.keys || []), ...Object.keys(initial || {})]);
+    if (uiKeys.size > 64) throw Error("CCUI interface and initial state exceed 64 named keys.");
+    definition.program = program;
+    definition.state = { ...(initial || {}) };
+  } else if (ui !== undefined) {
     const validated = validateCcuiUi(ui);
     const initial = validateCcuiState(state);
     const defaults = ccuiUiState(validated.nodes, initial);
@@ -68,7 +109,7 @@ function panelDefinition({ title, range, calculation, ui, state } = {}) {
     }
     definition.calculation = { label: name.trim(), metricKey, operation };
   }
-  return { definition, adjustments, uiKeys };
+  return { definition, adjustments, uiKeys, program };
 }
 
 function dynamicPanel(panel) {
@@ -126,6 +167,7 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
+    sessionImagePaths: extractSessionImagePaths(input),
   };
 }
 
@@ -146,21 +188,30 @@ export function ccuiResponseOutcome(response) {
   return { status: "complete", continuation: null };
 }
 
-export function createCcuiPanels(now = Date.now) {
+export function createCcuiPanels(now = Date.now, options = {}) {
   const panels = new Map();
+  const assetStore = options.assetStore || null;
+  const resolveAllowHtml = () => typeof options.allowHtmlSandbox === "function"
+    ? Boolean(options.allowHtmlSandbox()) : Boolean(options.allowHtmlSandbox);
+  function notifyWaiters(panel) {
+    if (!panel?.waiters?.size) return;
+    for (const wake of panel.waiters) wake();
+    panel.waiters.clear();
+  }
   function prune() {
     for (const [id, panel] of panels) {
-      if (panel.expires <= now()) panels.delete(id);
+      if (panel.expires <= now()) { notifyWaiters(panel); panels.delete(id); }
     }
   }
   function get(id) {
     const panel = panels.get(id);
     if (panel && panel.expires > now()) return panel;
+    if (panel) notifyWaiters(panel);
     panels.delete(id);
     return null;
   }
   function openEntry(args = {}) {
-    const { definition, adjustments, uiKeys } = panelDefinition(args);
+    const { definition, adjustments, uiKeys, program } = panelDefinition(args, { allowHtmlSandbox: resolveAllowHtml() });
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const job = randomUUID();
@@ -176,9 +227,34 @@ export function createCcuiPanels(now = Date.now) {
       unclosed: false,
       scope: null,
       continuation: null,
+      waiters: new Set(),
       ...(Array.isArray(definition.ui) ? { ui: definition.ui, state: definition.state, stateKeys: uiKeys, uiRevision: 0, stateRevision: 0 } : {}),
+      ...(program ? { program, programRevision: 0, state: definition.state || {}, stateKeys: uiKeys || new Set(), stateRevision: 0, lastJsx: args.jsx || "" } : {}),
     });
     return { data: { job, ...definition }, adjustments };
+  }
+  function buildRead(panel, since) {
+    if (!panel) return { patches: [], status: "expired" };
+    const patches = [];
+    for (const row of panel.rows.values()) {
+      if (row.revision > since) patches.push(row);
+    }
+    patches.sort((a, b) => a.revision - b.revision);
+    const truncated = panel.dropped > 0;
+    const dynamic = Array.isArray(panel.ui);
+    const hasProgram = Boolean(panel.program);
+    const stateDynamic = dynamic || hasProgram;
+    return {
+      patches,
+      status: panel.status,
+      ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
+      ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
+      ...(panel.unclosed ? { unclosed: true } : {}),
+      ...(stateDynamic ? { revision: panel.revision } : {}),
+      ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
+      ...(hasProgram && (since === 0 || panel.programRevision > since) ? { program: panel.program } : {}),
+      ...(stateDynamic && (since === 0 || panel.stateRevision > since) ? { state: { ...(panel.state || {}) } } : {}),
+    };
   }
   return {
     open(args = {}) {
@@ -189,33 +265,55 @@ export function createCcuiPanels(now = Date.now) {
     },
     read(job, since) {
       if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
+      return buildRead(get(job), since);
+    },
+    readWait(job, since, waitMs = 0, signal = null) {
+      if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
       const panel = get(job);
-      if (!panel) return { patches: [], status: "expired" };
-      const patches = [];
-      for (const row of panel.rows.values()) {
-        if (row.revision > since) patches.push(row);
-      }
-      patches.sort((a, b) => a.revision - b.revision);
-      const truncated = panel.dropped > 0;
-      const dynamic = Array.isArray(panel.ui);
-      return {
-        patches,
-        status: panel.status,
-        ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
-        ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
-        ...(panel.unclosed ? { unclosed: true } : {}),
-        ...(dynamic ? { revision: panel.revision } : {}),
-        ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
-        ...(dynamic && (since === 0 || panel.stateRevision > since) ? { state: { ...panel.state } } : {}),
-      };
+      const hasImmediate = !panel || panel.status !== "live" || panel.revision > since || panel.unclosed || panel.ignored > 0 || panel.dropped > 0;
+      const timeout = Number.isSafeInteger(waitMs) ? Math.max(0, Math.min(15000, waitMs)) : 0;
+      if (hasImmediate || timeout <= 0 || signal?.aborted) return Promise.resolve(buildRead(panel, since));
+      return new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          panel.waiters.delete(done);
+          signal?.removeEventListener?.("abort", done);
+          resolve(buildRead(get(job), since));
+        };
+        const timer = setTimeout(done, timeout);
+        timer.unref?.();
+        panel.waiters.add(done);
+        signal?.addEventListener?.("abort", done, { once: true });
+      });
+    },
+    async readAsset(job, asset) {
+      if (typeof job !== "string" || typeof asset !== "string") throw Error("Invalid CCUI asset request.");
+      const panel = get(job);
+      if (!panel) throw Error("CCUI panel expired.");
+      if (!assetStore) throw Error("CCUI asset bridge unavailable.");
+      const result = await assetStore.readAsset(panel, asset);
+      if (!result) throw Error("CCUI asset not found.");
+      return result;
     },
     saveState(job, state) {
       if (typeof job !== "string") throw Error("Invalid CCUI panel.");
       const panel = get(job);
-      if (!panel || !Array.isArray(panel.ui)) return { status: panel ? "unavailable" : "expired" };
-      const value = validateCcuiState(state, panel.stateKeys);
+      if (!panel || (!Array.isArray(panel.ui) && !panel.program)) return { status: panel ? "unavailable" : "expired" };
+      const allowed = panel.program ? null : panel.stateKeys;
+      const value = validateCcuiState(state, allowed);
       if (!value) throw Error("CCUI state is required.");
-      changedState(panel, value);
+      if (panel.program) {
+        panel.stateKeys ??= new Set();
+        for (const k of Object.keys(value)) {
+          if (!panel.stateKeys.has(k) && panel.stateKeys.size >= 64) throw Error("CCUI state exceeds 64 named keys.");
+          panel.stateKeys.add(k);
+        }
+        panel.state ??= {};
+      }
+      if (changedState(panel, value)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
     projection(requestContext = null) {
@@ -245,6 +343,9 @@ export function createCcuiPanels(now = Date.now) {
           if (prevMatch || callMatch) {
             panel.owner = owner;
             claimed.set(job, panel);
+            if (assetStore && requestContext.sessionImagePaths?.length) {
+              assetStore.registerPaths(panel, requestContext.sessionImagePaths);
+            }
           }
         }
       }
@@ -260,11 +361,41 @@ export function createCcuiPanels(now = Date.now) {
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
           claimed.set(job, panel);
+          if (assetStore && requestContext?.sessionImagePaths?.length) {
+            assetStore.registerPaths(panel, requestContext.sessionImagePaths);
+          }
           return true;
         },
         patch(job, raw) {
           const panel = claimed.get(job);
           if (!panel || panel.status !== "live") return;
+          if (raw && typeof raw.jsx === "string") {
+            if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; notifyWaiters(panel); return; }
+            const isFinal = Boolean(raw.jsxFinal);
+            if (raw.jsx === panel.lastJsx && panel.program && Boolean(!panel.program.streaming) === isFinal) return;
+            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal, allowHtmlSandbox: resolveAllowHtml() });
+            if (!compiled.ok) {
+              if (isFinal) { panel.ignored += 1; notifyWaiters(panel); }
+              return;
+            }
+            if (compiled.program.assets?.length) {
+              const resolve = ref => assetStore ? assetStore.resolveRef(panel, ref) : null;
+              rewriteProgramAssets(compiled.program.body, resolve);
+              compiled.program.assets = compiled.program.assets.map(resolve).filter(Boolean);
+            }
+            panel.state ??= {};
+            panel.stateKeys ??= new Set();
+            for (const k of compiled.program.keys || []) {
+              if (panel.stateKeys.size < 64) panel.stateKeys.add(k);
+            }
+            panel.program = compiled.program;
+            panel.lastJsx = raw.jsx;
+            panel.totalUpdates += 1;
+            panel.revision += 1;
+            panel.programRevision = panel.revision;
+            notifyWaiters(panel);
+            return;
+          }
           const dynamic = raw && (raw.ui !== undefined || raw.patch !== undefined || raw.state !== undefined);
           if (dynamic) {
             if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1;return; }
@@ -302,17 +433,20 @@ export function createCcuiPanels(now = Date.now) {
                 panel.revision += 1;
                 if (uiChanged) panel.uiRevision = panel.revision;
                 if (stateChanged) panel.stateRevision = panel.revision;
+                notifyWaiters(panel);
               }
-            } catch { panel.ignored += 1; }
+            } catch { panel.ignored += 1; notifyWaiters(panel); }
             return;
           }
           const { key, label, value } = raw ?? {};
           if (typeof key !== "string" || !CCUI_METRIC_KEY.test(key) || !isLabel(label) || !numeric(value)) {
             panel.ignored += 1;
+            notifyWaiters(panel);
             return;
           }
           if (panel.totalUpdates >= maxTotalUpdates || (!panel.rows.has(key) && panel.rows.size >= CCUI_MAX_KEYS)) {
             panel.dropped += 1;
+            notifyWaiters(panel);
             return;
           }
           panel.totalUpdates += 1;
@@ -322,12 +456,14 @@ export function createCcuiPanels(now = Date.now) {
             panel.stateKeys.add(key);
             if (changedState(panel, { [key]: value }, false)) panel.stateRevision = panel.revision;
           }
+          notifyWaiters(panel);
         },
         warn(job, kind) {
           const panel = claimed.get(job);
           if (!panel || panel.status !== "live") return;
           if (kind === "unclosed_fence") panel.unclosed = true;
           else panel.ignored += 1;
+          notifyWaiters(panel);
         },
         finish(status, continuation = null) {
           for (const panel of claimed.values()) {
@@ -345,6 +481,7 @@ export function createCcuiPanels(now = Date.now) {
             }
             panel.continuation = null;
             panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
+            notifyWaiters(panel);
           }
           claimed.clear();
         },

@@ -705,12 +705,23 @@
     }
   }
 
-  function mountVNode(vnode, parentPath, idx, host, entries, seen) {
+  function allocateNodeId(vnode, parentPath, idx, kindKey, siblingCounts) {
+    const isRaw = typeof vnode === "string" || typeof vnode === "number";
+    let base;
+    if (!isRaw && vnode.key !== undefined) base = `${parentPath}/k:${vnode.key}`;
+    else if (!isRaw && vnode.hint !== undefined) base = `${parentPath}/h:${kindKey}:${vnode.hint}`;
+    else base = `${parentPath}/i:${idx}:${kindKey}`;
+    const count = siblingCounts.get(base) || 0;
+    siblingCounts.set(base, count + 1);
+    return count === 0 ? base : `${base}#${count}`;
+  }
+
+  function mountVNode(vnode, parentPath, idx, host, entries, seen, siblingCounts) {
     if (vnode === null || vnode === undefined || typeof vnode === "boolean") return null;
     const isRaw = typeof vnode === "string" || typeof vnode === "number";
     if (!isRaw && !vnode.$p) return null;
     const kindKey = vnodeKind(vnode);
-    const nodeId = (!isRaw && vnode.key !== undefined) ? `${parentPath}/k:${vnode.key}` : `${parentPath}/i:${idx}:${kindKey}`;
+    const nodeId = allocateNodeId(vnode, parentPath, idx, kindKey, siblingCounts);
     seen.add(nodeId);
 
     if (isRaw) {
@@ -726,8 +737,9 @@
     const p = vnode.props || {}, kids = vnode.children || [];
     const mountKids = (target, prefixEls = []) => {
       const wanted = [...prefixEls];
+      const childCounts = new Map();
       for (let i = 0; i < kids.length; i++) {
-        const childEl = mountVNode(kids[i], nodeId, i, host, entries, seen);
+        const childEl = mountVNode(kids[i], nodeId, i, host, entries, seen, childCounts);
         if (childEl) wanted.push(childEl);
       }
       reconcileChildren(target, wanted);
@@ -1214,8 +1226,9 @@
   function mountTree(container, vnodes, host, entries) {
     const seen = new Set();
     const wanted = [];
+    const rootCounts = new Map();
     for (let i = 0; i < (vnodes || []).length; i++) {
-      const nodeEl = mountVNode(vnodes[i], "root", i, host, entries, seen);
+      const nodeEl = mountVNode(vnodes[i], "root", i, host, entries, seen, rootCounts);
       if (nodeEl) wanted.push(nodeEl);
     }
     reconcileChildren(container, wanted);
@@ -1227,7 +1240,7 @@
     }
   }
 
-  const renderPrimitive = (vnode, host, path = "0") => mountVNode(vnode, path, 0, host, new Map(), new Set());
+  const renderPrimitive = (vnode, host, path = "0") => mountVNode(vnode, path, 0, host, new Map(), new Set(), new Map());
 
   root.__ccuiPrimitives = { mountTree, renderPrimitive, renderChart, renderDiagram, renderTable, renderMarkdown, renderCode };
 })(typeof globalThis !== "undefined" ? globalThis : self);

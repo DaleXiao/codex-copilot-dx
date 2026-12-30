@@ -36,8 +36,14 @@
   function lower(tag, props, children, rt) {
     const p = props || {};
     const kids = flatKids(children);
-    const key = p.key !== undefined ? String(p.key) : (p.valueKey ? `vk:${String(p.valueKey)}` : undefined);
-    const w = (node) => (key !== undefined && node && typeof node === "object" ? { ...node, key } : node);
+    const explicitKey = p.key !== undefined ? String(p.key) : undefined;
+    const hint = p.valueKey ? `${tag}:${String(p.valueKey)}` : undefined;
+    const w = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (explicitKey !== undefined) return { ...node, key: explicitKey };
+      if (hint !== undefined) return { ...node, hint };
+      return node;
+    };
     const bindVal = (fallback) => p.valueKey ? rt.useValue(String(p.valueKey), p.defaultValue ?? p.value ?? fallback)
       : [p.value ?? fallback, p.onChange];
 
@@ -211,8 +217,8 @@
           : (p.value !== undefined ? [p.value, p.onChange] : rt.useState(p.defaultValue ?? items[0]?.value ?? ""));
         const filtered = kids.filter(k => !k || k.$p !== "tabPanel" || k.props.value === cur);
         return w(prim("box", { variant: "stack", gap: 8 }, [
-          prim("switcher", { kind: "tabs", label: p.label, items, value: cur, onChange: set }, []),
-          ...filtered.map(k => (k?.$p === "tabPanel" ? prim("box", { variant: "stack", gap: 8 }, k.children) : k)),
+          prim("switcher", { key: "tabs-bar", kind: "tabs", label: p.label, items, value: cur, onChange: set }, []),
+          ...filtered.map((k, idx) => (k?.$p === "tabPanel" ? prim("box", { key: `tab:${String(k.props.value ?? idx)}`, variant: "stack", gap: 8 }, k.children) : k)),
         ]));
       }
       case "TabPanel": return w(prim("tabPanel", { value: p.value }, kids));

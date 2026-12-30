@@ -640,3 +640,116 @@ test("CCUI v2 reconciles JSX DOM in place preserving slider identity during drag
     harness.cleanup();
   }
 });
+
+test("CCUI v2 keeps distinct DOM identity and focus for sibling Slider and NumberInput sharing valueKey", async () => {
+  const jsx = `
+    const [qty, setQty] = useValue("qty", 2);
+    return (
+      <Row gap={8}>
+        <Slider label="Qty" valueKey="qty" min={1} max={20} step={1} />
+        <NumberInput label="Count" valueKey="qty" min={1} max={20} step={1} />
+      </Row>
+    );
+  `;
+  const compiled = compileCcuiJsx(jsx, { final: true });
+  assert.equal(compiled.ok, true, compiled.error);
+
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-shared-mixed", title: "SharedMixed", program: compiled.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const sliderBefore = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+    const numBefore = findAll(root, n => n.tagName === "INPUT" && n.type === "number")[0];
+    assert.ok(sliderBefore && numBefore, "both Slider and NumberInput must render");
+    assert.equal(sliderBefore.value, "2");
+    assert.equal(numBefore.value, "2");
+
+    // Focus slider and drag 2 -> 4 -> 7: BOTH controls must keep original DOM nodes & slider retains focus
+    sliderBefore.focus();
+    for (const nextVal of [4, 6, 7]) {
+      sliderBefore.value = String(nextVal);
+      sliderBefore.dispatch("input");
+      const sliderNow = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+      const numNow = findAll(root, n => n.tagName === "INPUT" && n.type === "number")[0];
+      assert.strictEqual(sliderNow, sliderBefore, `slider DOM replaced at ${nextVal}`);
+      assert.strictEqual(numNow, numBefore, `number input DOM replaced at ${nextVal}`);
+      assert.strictEqual(harness.context.document.activeElement, sliderBefore, `slider lost focus at ${nextVal}`);
+      assert.ok(root.contains(sliderBefore), "slider must remain attached to ui-root");
+      assert.equal(sliderNow.value, String(nextVal));
+      assert.equal(numNow.value, String(nextVal));
+    }
+
+    // Incrementing via NumberInput "+" button must also sync back to slider without replacing either DOM node
+    const incBtn = findAll(root, n => n.tagName === "BUTTON" && n.textContent === "+")[0];
+    assert.ok(incBtn);
+    incBtn.dispatch("click");
+    assert.strictEqual(findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0], sliderBefore);
+    assert.strictEqual(findAll(root, n => n.tagName === "INPUT" && n.type === "number")[0], numBefore);
+    assert.equal(sliderBefore.value, "8");
+    assert.equal(numBefore.value, "8");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI v2 renders and syncs two sibling Sliders sharing the same valueKey in one Row", async () => {
+  const jsx = `
+    const [qty, setQty] = useValue("qty", 2);
+    return (
+      <Row gap={8}>
+        <Slider label="Primary" valueKey="qty" min={1} max={20} step={1} />
+        <Slider label="Mirror" valueKey="qty" min={1} max={20} step={1} />
+      </Row>
+    );
+  `;
+  const compiled = compileCcuiJsx(jsx, { final: true });
+  assert.equal(compiled.ok, true, compiled.error);
+
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-shared-sliders", title: "TwinSliders", program: compiled.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const slidersBefore = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
+    assert.equal(slidersBefore.length, 2, "both sibling sliders must render");
+    const [firstBefore, secondBefore] = slidersBefore;
+    assert.notStrictEqual(firstBefore, secondBefore);
+    assert.equal(firstBefore.value, "2");
+    assert.equal(secondBefore.value, "2");
+
+    // Drag first slider 2 -> 7: both stay mounted with original DOM identity and sync to 7
+    firstBefore.focus();
+    firstBefore.value = "7";
+    firstBefore.dispatch("input");
+    const slidersAfterFirst = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
+    assert.equal(slidersAfterFirst.length, 2);
+    assert.strictEqual(slidersAfterFirst[0], firstBefore);
+    assert.strictEqual(slidersAfterFirst[1], secondBefore);
+    assert.strictEqual(harness.context.document.activeElement, firstBefore);
+    assert.equal(firstBefore.value, "7");
+    assert.equal(secondBefore.value, "7");
+
+    // Drag second slider 7 -> 4: both stay mounted with original DOM identity and sync to 4
+    secondBefore.focus();
+    secondBefore.value = "4";
+    secondBefore.dispatch("input");
+    const slidersAfterSecond = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
+    assert.equal(slidersAfterSecond.length, 2);
+    assert.strictEqual(slidersAfterSecond[0], firstBefore);
+    assert.strictEqual(slidersAfterSecond[1], secondBefore);
+    assert.strictEqual(harness.context.document.activeElement, secondBefore);
+    assert.equal(firstBefore.value, "4");
+    assert.equal(secondBefore.value, "4");
+  } finally {
+    harness.cleanup();
+  }
+});

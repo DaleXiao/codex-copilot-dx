@@ -1,7 +1,7 @@
-# CCDX 1.8.5
+# CCDX 1.8.6
 
-- Use each provider's prompt limit when advertising input capacity to Codex, Claude, and Antigravity. Antigravity's WebUI shows the total context window.
-- Reserve output tokens against the total context window while honoring a separate prompt limit during context summaries.
-- Report streaming Responses context overflows in the format Codex recognizes, so it can compact the conversation on the next turn. Keep the upstream HTTP status in request diagnostics.
+- Build CCUI cards from linked inputs, charts, tables, and diagrams. Update the mounted card as results arrive and restore saved choices when it reopens within the current gateway session.
+- Let users explicitly share choices with the conversation. Show a confirmation when a fallback message needs shortening.
+- Recover from additional Responses context overflow errors. Use the source's reported prompt limit when the model catalog lacks it, and keep images in requests that hit a context limit.
 
-Unverified: Long conversations against live providers in desktop clients and checks on physical Windows hardware.
+Unverified: End-to-end CCUI interaction in Codex Desktop, long conversations against live providers, and physical Windows hardware.

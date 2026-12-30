@@ -1096,6 +1096,8 @@ For Responses requests forwarded through Chat Completions, an upstream HTTP `413
 
 A confirmed upstream context overflow on a streaming Responses request reaches Codex as a terminal `response.failed` event with `context_length_exceeded`. This also applies when CCDX uses Chat Completions upstream. Codex can then compact on the next turn. Request diagnostics retain the upstream HTTP status. Non-streaming Responses errors retain their HTTP status and receive the canonical JSON error code for confirmed overflow.
 
+A confirmed context-overflow `413` takes the context error path before image adaptation. If the source reports a prompt limit when it rejects a compression request, the gateway can use that limit to size recovery when catalog metadata is missing.
+
 For `/v1/responses/compact`, CCDX sends one terminal `compaction_trigger`, validates completed compaction state, and preserves the complete returned window as the canonical next context. Only a validated window becomes a new local history root. Existing older branches remain available until normal history eviction.
 
 Changing the model or transport of a continuation can require removing incompatible encrypted history from the forwarded request. A specific upstream encrypted-state verification failure can also trigger one sanitized retry, including when a nominally successful HTTP response ends with `response.failed`. CCDX withholds only the pre-output prelude of an encrypted continuation while evaluating that terminal event; it never retries after visible model output, so it cannot duplicate an already-started answer. Unrelated failures are not retried. CCDX does not decrypt that state locally.

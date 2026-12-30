@@ -791,6 +791,8 @@ Antigravity retains its shared body reservation while reading, decoding, masking
 
 Responses streaming drops temporary request and masked-body references when retry eligibility ends. The Chat bridge drops its temporary outbound body once the upstream attempt is final. Retained history and the response restoration map remain available for the active turn. CCUI keeps its projection through a pre-output Responses retry so it can finalize the card if the retried HTTP response fails or cannot open as SSE. The streaming proxy uses completion for card state only after it writes the terminal frame to the downstream response. An upstream completion parsed before a timeout or failed write interrupts the card.
 
+CCUI binds a local MCP App to its existing Responses projection. `ui.mjs` validates composable nodes, scalar state, and expressions. `panels.mjs` commits a dynamic update only after validation and serves revisioned snapshots. `panel.html` renders the allowed components and saves edited keys through the app-only tool. Explicit card actions hand state or follow-up text to a compatible host.
+
 ## Installation and release delivery
 
 `release-install.mjs` is a standalone helper with built-in static imports, shared by the updater

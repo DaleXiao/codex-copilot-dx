@@ -534,9 +534,8 @@ export function createAdapterHandler(options = {}) {
     || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1");
   const codexCcuiEnabled = options.dashboardOptions?.serviceControl?.codexCcuiEnabled || (() => false);
   const ccuiAssets = createCcuiAssetStore({ home: options.dashboardOptions?.home, env: options.env });
-  const ccuiAllowHtml = () => !codexVisualizeEnabled();
-  const ccui = createCcuiPanels(undefined, { assetStore: ccuiAssets, allowHtmlSandbox: ccuiAllowHtml });
-  const ccuiMcp = createCcuiMcpHandler(ccui, codexCcuiEnabled, { allowHtmlSandbox: ccuiAllowHtml });
+  const ccui = createCcuiPanels(undefined, { assetStore: ccuiAssets });
+  const ccuiMcp = createCcuiMcpHandler(ccui, codexCcuiEnabled);
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,

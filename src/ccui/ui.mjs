@@ -74,9 +74,43 @@ function finite(value, name) {
   if (!numeric(value)) fail(`CCUI ${name} must be a finite number within ±1e12.`);
   return value;
 }
-function scalar(value, name = "state value") {
-  if (typeof value === "boolean" || numeric(value) || string(value)) return value;
+const CCUI_UI_LIST_ITEMS = 48;
+function scalar(value, name = "state value", textLimit = CCUI_UI_TEXT) {
+  if (typeof value === "boolean" || numeric(value) || string(value, textLimit)) return value;
   fail(`CCUI ${name} must be text, a finite number, or a boolean.`);
+}
+function boundedListItem(item) {
+  if (typeof item === "boolean" || numeric(item) || string(item, 200)) return item;
+  if (object(item)
+    && Object.keys(item).every(k => k === "id" || k === "text" || k === "done")
+    && string(item.text, 200)
+    && typeof item.done === "boolean"
+    && (item.id === undefined || string(item.id, 64))) {
+    return item.id !== undefined ? { id: item.id, text: item.text, done: item.done } : { text: item.text, done: item.done };
+  }
+  fail("CCUI state list items must be bounded scalars or checklist entries.");
+}
+function stateEntryValue(value, allowLists = false) {
+  if (typeof value === "boolean" || numeric(value) || string(value)) return value;
+  if (allowLists && Array.isArray(value) && value.length <= CCUI_UI_LIST_ITEMS) {
+    return value.map(boundedListItem);
+  }
+  fail("CCUI state value must be text, a finite number, a boolean, or a bounded list.");
+}
+export function cloneCcuiStateValue(value) {
+  if (!Array.isArray(value)) return value;
+  return value.map(item => (item && typeof item === "object" ? { ...item } : item));
+}
+export function ccuiStateValueEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    if (Object.is(x, y)) continue;
+    if (!x || !y || typeof x !== "object" || typeof y !== "object") return false;
+    if (x.id !== y.id || x.text !== y.text || x.done !== y.done) return false;
+  }
+  return true;
 }
 function ref(value, keys) {
   if (!key(value)) fail("CCUI state keys must match [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63} and cannot be reserved names.");
@@ -99,14 +133,15 @@ function expression(value, keys, depth = 0) {
     || ["add", "multiply", "min", "max", "and", "or"].includes(value.op) && value.args.length < 2) fail("CCUI expression has invalid arguments.");
   return { op: value.op, args: value.args.map(item => expression(item, keys, depth + 1)) };
 }
-function state(value, keys = new Set()) {
+function state(value, keys = new Set(), { allowLists = false } = {}) {
   if (value === undefined) return undefined;
-  if (!object(value) || Object.keys(value).length > CCUI_UI_STATE_KEYS) fail("CCUI state must contain at most 64 named scalar values.");
+  if (!object(value) || Object.keys(value).length > CCUI_UI_STATE_KEYS) fail("CCUI state must contain at most 64 named values.");
   const output = Object.create(null);
   for (const [name, item] of Object.entries(value)) {
     ref(name, keys);
-    output[name] = scalar(item);
+    output[name] = stateEntryValue(item, allowLists);
   }
+  if (allowLists && Buffer.byteLength(JSON.stringify(output)) > CCUI_UI_BYTES) fail("CCUI state exceeds its byte limit.");
   return output;
 }
 function options(value) {
@@ -324,9 +359,9 @@ export function validateCcuiUi(value) {
   return { nodes, keys };
 }
 
-export function validateCcuiState(value, allowed) {
+export function validateCcuiState(value, allowed, options = {}) {
   const keys = new Set();
-  const output = state(value, keys);
+  const output = state(value, keys, options);
   if (output && allowed) for (const name of keys) if (!allowed.has(name)) fail(`CCUI state key ${name} is not declared by this panel.`);
   return output;
 }
@@ -382,7 +417,9 @@ export function applyCcuiUiPatch(nodes, patch) {
 }
 
 const valueSchema = { anyOf: [{ type: "string", maxLength: CCUI_UI_TEXT }, { type: "number" }, { type: "boolean" }, { type: "null" }, { type: "object", properties: { ref: { type: "string" }, op: { type: "string", enum: CCUI_UI_OPERATIONS }, args: { type: "array", maxItems: 8, items: { type: "object", additionalProperties: true } } }, additionalProperties: false }] };
-const stateSchema = { type: "object", maxProperties: CCUI_UI_STATE_KEYS, additionalProperties: { anyOf: [{ type: "string", maxLength: CCUI_UI_TEXT }, { type: "number" }, { type: "boolean" }] } };
+const checklistItemSchema = { type: "object", properties: { id: { type: "string", maxLength: 64 }, text: { type: "string", maxLength: 200 }, done: { type: "boolean" } }, required: ["text", "done"], additionalProperties: false };
+const listValueSchema = { type: "array", maxItems: CCUI_UI_LIST_ITEMS, items: { anyOf: [{ type: "string", maxLength: 200 }, { type: "number" }, { type: "boolean" }, checklistItemSchema] } };
+const stateSchema = { type: "object", maxProperties: CCUI_UI_STATE_KEYS, additionalProperties: { anyOf: [{ type: "string", maxLength: CCUI_UI_TEXT }, { type: "number" }, { type: "boolean" }, listValueSchema] } };
 const optionSchema = { type: "object", properties: { label: { type: "string" }, value: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] } }, required: ["label", "value"], additionalProperties: false };
 const seriesSchema = { type: "object", properties: { label: { type: "string" }, values: { type: "array", maxItems: 64, items: valueSchema } }, required: ["label", "values"], additionalProperties: false };
 const datumSchema = { type: "object", properties: { label: { type: "string" }, value: valueSchema }, required: ["label", "value"], additionalProperties: false };

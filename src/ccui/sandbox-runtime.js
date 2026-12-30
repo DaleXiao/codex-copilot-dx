@@ -1,6 +1,6 @@
-// Zero-eval, CSP-proof, fuel-bounded CCUI v2 sandbox runtime + 67-component composite lowering.
+// Zero-eval, CSP-proof, fuel-bounded CCUI v2 sandbox runtime + 66-component composite lowering.
 // Runs directly inside panel.html with zero eval / new Function / network / DOM / prototype access.
-// All 67 high-level JSX components lower cleanly to 14 atomic host primitives.
+// All 66 high-level JSX components lower cleanly to 14 atomic host primitives.
 
 (function initCcuiSandbox(root) {
   const MAX_FUEL = 35000;
@@ -16,7 +16,12 @@
 
   const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
   const toNum = v => typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : 0);
-  const prim = (p, props, children) => ({ $p: p, props: props || {}, children: flatKids(children) });
+  const prim = (p, props, children, key) => {
+    const out = { $p: p, props: props || {}, children: flatKids(children) };
+    const k = key !== undefined ? key : out.props.key;
+    if (k !== undefined) out.key = String(k);
+    return out;
+  };
   function flatKids(list, out = []) {
     if (list === null || list === undefined || typeof list === "boolean") return out;
     if (Array.isArray(list)) { for (const item of list) flatKids(item, out); return out; }
@@ -27,11 +32,11 @@
   const normOpts = opts => (Array.isArray(opts) ? opts : []).slice(0, 64).map(o => typeof o === "string" || typeof o === "number"
     ? { label: String(o), value: o } : isObj(o) ? { label: String(o.label ?? o.value ?? ""), value: o.value } : null).filter(Boolean);
 
-  // --- Declarative lowering of 67 public JSX components -> 14 atomic primitives ---
+  // --- Declarative lowering of 66 public JSX components -> 14 atomic primitives ---
   function lower(tag, props, children, rt) {
     const p = props || {};
     const kids = flatKids(children);
-    const key = p.key !== undefined ? String(p.key) : undefined;
+    const key = p.key !== undefined ? String(p.key) : (p.valueKey ? `vk:${String(p.valueKey)}` : undefined);
     const w = (node) => (key !== undefined && node && typeof node === "object" ? { ...node, key } : node);
     const bindVal = (fallback) => p.valueKey ? rt.useValue(String(p.valueKey), p.defaultValue ?? p.value ?? fallback)
       : [p.value ?? fallback, p.onChange];
@@ -78,8 +83,8 @@
         const hi = Array.isArray(pair) ? toNum(pair[1]) : toNum(p.max ?? 100);
         const min = toNum(p.min ?? 0), max = toNum(p.max ?? 100), step = toNum(p.step ?? 1) || 1;
         return w(prim("box", { variant: "card", title: p.label, subtitle: `${lo}${p.unit ? " " + p.unit : ""} – ${hi}${p.unit ? " " + p.unit : ""}`, gap: 6 }, [
-          prim("field", { kind: "slider", label: p.minLabel || "Min", min, max, step, unit: p.unit, value: lo, disabled: p.disabled, onChange: v => set?.([Math.min(toNum(v), hi), hi]) }, []),
-          prim("field", { kind: "slider", label: p.maxLabel || "Max", min, max, step, unit: p.unit, value: hi, disabled: p.disabled, onChange: v => set?.([lo, Math.max(toNum(v), lo)]) }, []),
+          prim("field", { key: "lo", kind: "slider", label: p.minLabel || "Min", min, max, step, unit: p.unit, value: lo, disabled: p.disabled, onChange: v => set?.([Math.min(toNum(v), hi), hi]) }, []),
+          prim("field", { key: "hi", kind: "slider", label: p.maxLabel || "Max", min, max, step, unit: p.unit, value: hi, disabled: p.disabled, onChange: v => set?.([lo, Math.max(toNum(v), lo)]) }, []),
         ]));
       }
       case "Input": {
@@ -96,9 +101,9 @@
           return Number(out.toFixed(8));
         };
         return w(prim("box", { variant: "row", gap: 6, align: "end", wrap: false }, [
-          prim("field", { kind: "number", label: p.label, value: v, min: p.min, max: p.max, step, unit: p.unit, disabled: p.disabled, onChange: val => set?.(clampN(val)) }, []),
-          prim("button", { label: "−", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) - step)) }, []),
-          prim("button", { label: "+", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) + step)) }, []),
+          prim("field", { key: "num", kind: "number", label: p.label, value: v, min: p.min, max: p.max, step, unit: p.unit, disabled: p.disabled, onChange: val => set?.(clampN(val)) }, []),
+          prim("button", { key: "dec", label: "−", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) - step)) }, []),
+          prim("button", { key: "inc", label: "+", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) + step)) }, []),
         ]));
       }
       case "Textarea": {
@@ -146,8 +151,8 @@
         const [v, set] = bindVal(opts[0]?.value ?? "");
         const filtered = q ? opts.filter(o => o.label.toLowerCase().includes(String(q).toLowerCase())) : opts;
         return w(prim("box", { variant: "stack", gap: 6 }, [
-          prim("field", { kind: "text", label: p.label, placeholder: p.placeholder || "Filter…", value: q, onChange: setQ }, []),
-          prim("field", { kind: "select", label: "", options: filtered.length ? filtered : opts, value: v, disabled: p.disabled, onChange: set }, []),
+          prim("field", { key: "filter", kind: "text", label: p.label, placeholder: p.placeholder || "Filter…", value: q, onChange: setQ }, []),
+          prim("field", { key: "select", kind: "select", label: "", options: filtered.length ? filtered : opts, value: v, disabled: p.disabled, onChange: set }, []),
         ]));
       }
       case "MultiSelect": {
@@ -159,9 +164,9 @@
           set?.(has ? selected.filter(x => x !== val) : [...selected, val]);
         };
         return w(prim("box", { variant: "stack", gap: 6 }, [
-          ...(p.label ? [prim("text", { variant: "muted", text: String(p.label) }, [])] : []),
-          prim("box", { variant: "row", gap: 6, wrap: true }, opts.map(o =>
-            prim("button", { label: o.label, variant: selected.includes(o.value) ? "primary" : "secondary", pressed: selected.includes(o.value), disabled: p.disabled, onClick: () => toggle(o.value) }, []))),
+          ...(p.label ? [prim("text", { key: "lbl", variant: "muted", text: String(p.label) }, [])] : []),
+          prim("box", { key: "opts", variant: "row", gap: 6, wrap: true }, opts.map(o =>
+            prim("button", { key: `opt:${String(o.value)}`, label: o.label, variant: selected.includes(o.value) ? "primary" : "secondary", pressed: selected.includes(o.value), disabled: p.disabled, onClick: () => toggle(o.value) }, []))),
         ]));
       }
       case "TagInput": {
@@ -169,17 +174,17 @@
         const [cur, set] = bindVal([]);
         const tags = Array.isArray(cur) ? cur : [];
         const add = () => {
-          const clean = String(draft || "").trim();
+          const clean = String(draft || "").trim().slice(0, 200);
           if (!clean || tags.includes(clean) || tags.length >= 32) return;
           set?.([...tags, clean]); setDraft("");
         };
         return w(prim("box", { variant: "stack", gap: 6 }, [
-          prim("box", { variant: "row", gap: 6, align: "end", wrap: false }, [
-            prim("field", { kind: "text", label: p.label, placeholder: p.placeholder || "Add tag…", value: draft, onChange: setDraft }, []),
-            prim("button", { label: p.addLabel || "Add", variant: "secondary", onClick: add }, []),
+          prim("box", { key: "bar", variant: "row", gap: 6, align: "end", wrap: false }, [
+            prim("field", { key: "draft", kind: "text", label: p.label, placeholder: p.placeholder || "Add tag…", value: draft, onChange: setDraft }, []),
+            prim("button", { key: "add", label: p.addLabel || "Add", variant: "secondary", onClick: add }, []),
           ]),
-          prim("box", { variant: "row", gap: 6, wrap: true }, tags.map((t, i) =>
-            prim("text", { variant: "tag", key: String(i), text: String(t), onRemove: () => set?.(tags.filter((_, idx) => idx !== i)) }, []))),
+          prim("box", { key: "tags", variant: "row", gap: 6, wrap: true }, tags.map((t, i) =>
+            prim("text", { variant: "tag", key: `tag:${String(t)}:${i}`, text: String(t), onRemove: () => set?.(tags.filter((_, idx) => idx !== i)) }, []))),
         ]));
       }
       // 4. Actions (5) -> button / box
@@ -287,27 +292,26 @@
         const [list, set] = bindVal([]);
         const items = Array.isArray(list) ? list : [];
         const add = () => {
-          const clean = String(draft || "").trim();
+          const clean = String(draft || "").trim().slice(0, 200);
           if (!clean || items.length >= 48) return;
           set?.([...items, { id: String(Date.now()), text: clean, done: false }]); setDraft("");
         };
         return w(prim("box", { variant: "stack", gap: 8 }, [
-          prim("box", { variant: "row", gap: 6, align: "end", wrap: false }, [
-            prim("field", { kind: "text", label: p.label, placeholder: p.placeholder || "Add item…", value: draft, onChange: setDraft }, []),
-            prim("button", { label: p.addLabel || "Add", variant: "primary", onClick: add }, []),
+          prim("box", { key: "bar", variant: "row", gap: 6, align: "end", wrap: false }, [
+            prim("field", { key: "draft", kind: "text", label: p.label, placeholder: p.placeholder || "Add item…", value: draft, onChange: setDraft }, []),
+            prim("button", { key: "add", label: p.addLabel || "Add", variant: "primary", onClick: add }, []),
           ]),
           ...items.map((it, i) => {
             const label = isObj(it) ? String(it.text ?? it.label ?? "") : String(it);
             const done = isObj(it) ? Boolean(it.done) : false;
             return prim("box", { variant: "row", gap: 6, justify: "between", key: String(isObj(it) && it.id ? it.id : i) }, [
-              prim("field", { kind: "checkbox", label, value: done, onChange: v => set?.(items.map((x, j) => j === i ? (isObj(x) ? { ...x, done: Boolean(v) } : { text: String(x), done: Boolean(v) }) : x)) }, []),
-              prim("button", { label: "×", variant: "ghost", ariaLabel: "Remove", onClick: () => set?.(items.filter((_, j) => j !== i)) }, []),
+              prim("field", { key: "chk", kind: "checkbox", label, value: done, onChange: v => set?.(items.map((x, j) => j === i ? (isObj(x) ? { ...x, done: Boolean(v) } : { text: String(x), done: Boolean(v) }) : x)) }, []),
+              prim("button", { key: "rm", label: "×", variant: "ghost", ariaLabel: "Remove", onClick: () => set?.(items.filter((_, j) => j !== i)) }, []),
             ]);
           }),
         ]));
       }
       case "Image": return w(prim("media", { kind: "image", src: p.src, asset: p.asset, alt: p.alt || p.label || "", loading: Boolean(p.loading) }, []));
-      case "HtmlSandbox": return w(prim("media", { kind: "html", html: String(p.html || ""), height: p.height ?? 280, title: p.title || "Interactive view" }, []));
       default: return null;
     }
   }

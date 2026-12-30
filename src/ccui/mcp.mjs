@@ -71,10 +71,8 @@ const tools = [
   },
 ];
 
-export function createCcuiMcpHandler(panels, enabled = () => false, options = {}) {
+export function createCcuiMcpHandler(panels, enabled = () => false) {
   let html;
-  const allowHtmlSandbox = () => typeof options.allowHtmlSandbox === "function"
-    ? Boolean(options.allowHtmlSandbox()) : Boolean(options.allowHtmlSandbox);
   function loadPanelHtml() {
     if (html) return html;
     const raw = readFileSync(new URL("./panel.html", import.meta.url), "utf8");
@@ -124,7 +122,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false, options = {}
           const lines = [
             "The panel is ready for live updates. Preferred mode — stream interactive JSX inside this exact fence:",
             "```ccui-jsx " + data.job,
-            ccuiJsxPromptGuide({ allowHtmlSandbox: allowHtmlSandbox() }),
+            ccuiJsxPromptGuide(),
             "Or stream JSON updates inside this exact fence:",
             "```ccui " + data.job,
             `Emit one JSON object per line with fields "key", "label", and "value".`,

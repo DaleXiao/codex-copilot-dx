@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { extractSessionImagePaths } from "./assets.mjs";
 import { compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
-import { alignCcuiRange, applyCcuiUiPatch, ccuiUiState, isCcuiStateKey, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
+import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -58,25 +58,25 @@ function rewriteProgramAssets(stmts, resolveRef) {
   for (const s of stmts) visitExpr(s);
 }
 
-function panelDefinition({ title, range, calculation, ui, state, jsx } = {}, { allowHtmlSandbox = false } = {}) {
+function panelDefinition({ title, range, calculation, ui, state, jsx } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
   const definition = { title: title.trim() };
   let adjustments = null, uiKeys = null, program = null;
   if (jsx !== undefined && ui !== undefined) throw Error("Specify either jsx or ui, not both.");
   if (jsx !== undefined) {
     if (typeof jsx !== "string" || !jsx.trim()) throw Error("Provide non-empty CCUI JSX source.");
-    const compiled = compileCcuiJsx(jsx, { final: true, allowHtmlSandbox });
+    const compiled = compileCcuiJsx(jsx, { final: true });
     if (!compiled.ok) throw Error(compiled.error || "Invalid CCUI JSX.");
     program = compiled.program;
     if (program.assets?.length) {
       rewriteProgramAssets(program.body, () => null);
       program.assets = [];
     }
-    const initial = validateCcuiState(state);
+    const initial = validateCcuiState(state, undefined, { allowLists: true });
     uiKeys = new Set([...(program.keys || []), ...Object.keys(initial || {})]);
     if (uiKeys.size > 64) throw Error("CCUI interface and initial state exceed 64 named keys.");
     definition.program = program;
-    definition.state = { ...(initial || {}) };
+    definition.state = Object.fromEntries(Object.entries(initial || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)]));
   } else if (ui !== undefined) {
     const validated = validateCcuiUi(ui);
     const initial = validateCcuiState(state);
@@ -139,8 +139,8 @@ function changedState(panel, value, bump = true) {
   const next = { ...panel.state };
   let changed = false;
   for (const [name, item] of Object.entries(value)) {
-    if (Object.hasOwn(next, name) && next[name] === item) continue;
-    next[name] = item;
+    if (Object.hasOwn(next, name) && ccuiStateValueEqual(next[name], item)) continue;
+    next[name] = cloneCcuiStateValue(item);
     changed = true;
   }
   if (!changed) return false;
@@ -191,8 +191,6 @@ export function ccuiResponseOutcome(response) {
 export function createCcuiPanels(now = Date.now, options = {}) {
   const panels = new Map();
   const assetStore = options.assetStore || null;
-  const resolveAllowHtml = () => typeof options.allowHtmlSandbox === "function"
-    ? Boolean(options.allowHtmlSandbox()) : Boolean(options.allowHtmlSandbox);
   function notifyWaiters(panel) {
     if (!panel?.waiters?.size) return;
     for (const wake of panel.waiters) wake();
@@ -211,7 +209,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     return null;
   }
   function openEntry(args = {}) {
-    const { definition, adjustments, uiKeys, program } = panelDefinition(args, { allowHtmlSandbox: resolveAllowHtml() });
+    const { definition, adjustments, uiKeys, program } = panelDefinition(args);
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const job = randomUUID();
@@ -253,7 +251,8 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       ...(stateDynamic ? { revision: panel.revision } : {}),
       ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
       ...(hasProgram && (since === 0 || panel.programRevision > since) ? { program: panel.program } : {}),
-      ...(stateDynamic && (since === 0 || panel.stateRevision > since) ? { state: { ...(panel.state || {}) } } : {}),
+      ...(stateDynamic && (since === 0 || panel.stateRevision > since)
+        ? { state: Object.fromEntries(Object.entries(panel.state || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)])) } : {}),
     };
   }
   return {
@@ -302,17 +301,21 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       if (typeof job !== "string") throw Error("Invalid CCUI panel.");
       const panel = get(job);
       if (!panel || (!Array.isArray(panel.ui) && !panel.program)) return { status: panel ? "unavailable" : "expired" };
-      const allowed = panel.program ? null : panel.stateKeys;
-      const value = validateCcuiState(state, allowed);
-      if (!value) throw Error("CCUI state is required.");
       if (panel.program) {
-        panel.stateKeys ??= new Set();
-        for (const k of Object.keys(value)) {
-          if (!panel.stateKeys.has(k) && panel.stateKeys.size >= 64) throw Error("CCUI state exceeds 64 named keys.");
-          panel.stateKeys.add(k);
-        }
+        const value = validateCcuiState(state, null, { allowLists: true });
+        if (!value) throw Error("CCUI state is required.");
+        const nextKeys = new Set(panel.stateKeys || []);
+        for (const k of Object.keys(value)) nextKeys.add(k);
+        if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
+        const merged = { ...(panel.state || {}), ...value };
+        if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
+        panel.stateKeys = nextKeys;
         panel.state ??= {};
+        if (changedState(panel, value)) notifyWaiters(panel);
+        return { status: panel.status, revision: panel.revision };
       }
+      const value = validateCcuiState(state, panel.stateKeys);
+      if (!value) throw Error("CCUI state is required.");
       if (changedState(panel, value)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
@@ -373,7 +376,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; notifyWaiters(panel); return; }
             const isFinal = Boolean(raw.jsxFinal);
             if (raw.jsx === panel.lastJsx && panel.program && Boolean(!panel.program.streaming) === isFinal) return;
-            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal, allowHtmlSandbox: resolveAllowHtml() });
+            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal });
             if (!compiled.ok) {
               if (isFinal) { panel.ignored += 1; notifyWaiters(panel); }
               return;
@@ -385,8 +388,9 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             }
             panel.state ??= {};
             panel.stateKeys ??= new Set();
+            panel.stateRevision ??= 0;
             for (const k of compiled.program.keys || []) {
-              if (panel.stateKeys.size < 64) panel.stateKeys.add(k);
+              if (panel.stateKeys.size < CCUI_MAX_KEYS) panel.stateKeys.add(k);
             }
             panel.program = compiled.program;
             panel.lastJsx = raw.jsx;
@@ -418,15 +422,29 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 uiChanged = true;
               }
               if (raw.state !== undefined) {
-                dynamicPanel(candidate);
-                const explicit = validateCcuiState(raw.state);
-                if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
-                if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
-                const accepted = validateCcuiState(explicit, candidate.stateKeys);
-                stateChanged = changedState(candidate, accepted || {}, false);
+                if (candidate.program && raw.ui === undefined && raw.patch === undefined) {
+                  candidate.state ??= {};
+                  candidate.stateKeys ??= new Set();
+                  candidate.stateRevision ??= 0;
+                  const explicit = validateCcuiState(raw.state, null, { allowLists: true });
+                  const nextKeys = new Set(candidate.stateKeys);
+                  for (const name of Object.keys(explicit || {})) nextKeys.add(name);
+                  if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
+                  const merged = { ...candidate.state, ...(explicit || {}) };
+                  if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
+                  candidate.stateKeys = nextKeys;
+                  stateChanged = changedState(candidate, explicit || {}, false);
+                } else {
+                  dynamicPanel(candidate);
+                  const explicit = validateCcuiState(raw.state);
+                  if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
+                  if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
+                  const accepted = validateCcuiState(explicit, candidate.stateKeys);
+                  stateChanged = changedState(candidate, accepted || {}, false);
+                }
               }
               if (uiChanged || stateChanged) {
-                panel.ui = candidate.ui;
+                if (candidate.ui !== undefined) panel.ui = candidate.ui;
                 panel.state = candidate.state;
                 panel.stateKeys = candidate.stateKeys;
                 panel.totalUpdates += 1;

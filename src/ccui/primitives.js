@@ -1,5 +1,6 @@
 // 14-primitive DOM/SVG host renderer for CCUI v2 (zero dependencies, zero innerHTML).
-// Drives all 67 catalog components lowered by sandbox-runtime.js with consistent theming,
+// Drives all 66 catalog components lowered by sandbox-runtime.js with consistent theming,
+// in-place keyed DOM reconciliation (preserving slider drag & input focus),
 // 11 chart kinds (auto Y-margin + cross-series hover + toggleable legend), auto-layout layered
 // Diagram with arrows, sortable/searchable/paginated DataTable, safe Markdown, CodeBlock & DiffViewer.
 
@@ -666,19 +667,84 @@
     return wrap;
   }
 
-  // --- 6. Master 14-Primitive Renderer ---
-  function renderPrimitive(vnode, host, path = "0") {
+  // --- 6. In-Place Keyed Reconciler across the 14 Atomic Primitives ---
+  const setText = (node, val) => { const s = val === undefined || val === null ? "" : String(val); if (node.textContent !== s) node.textContent = s; };
+  const setAttr = (node, key, val) => {
+    if (val === undefined || val === null || (val === false && !key.startsWith("aria-"))) {
+      if (node.hasAttribute?.(key)) node.removeAttribute(key);
+    } else if (node.getAttribute?.(key) !== String(val)) {
+      node.setAttribute(key, String(val));
+    }
+  };
+  const setProp = (node, key, val) => { if (node[key] !== val) node[key] = val; };
+
+  function reconcileChildren(container, wanted) {
+    const keep = new Set(wanted);
+    for (const child of Array.from(container.children || [])) {
+      if (!keep.has(child)) child.remove?.();
+    }
+    for (let i = 0; i < wanted.length; i++) {
+      const next = wanted[i];
+      const cur = container.children?.[i] || null;
+      if (cur !== next) container.insertBefore(next, cur);
+    }
+  }
+
+  function vnodeKind(vnode) {
+    if (typeof vnode === "string" || typeof vnode === "number") return "raw";
+    const p = vnode.props || {};
+    switch (vnode.$p) {
+      case "box": return `box:${p.variant || "stack"}`;
+      case "text": return `text:${p.variant || "body"}`;
+      case "divider": return p.label ? "divider:labeled" : "divider:hr";
+      case "field": return `field:${p.kind || "text"}`;
+      case "disclosure": return p.kind === "tooltip" ? "disclosure:tooltip" : "disclosure:details";
+      case "switcher": return `switcher:${p.kind || "tabs"}`;
+      case "metric": return `metric:${p.kind || "metric"}`;
+      default: return vnode.$p;
+    }
+  }
+
+  function mountVNode(vnode, parentPath, idx, host, entries, seen) {
     if (vnode === null || vnode === undefined || typeof vnode === "boolean") return null;
-    if (typeof vnode === "string" || typeof vnode === "number") return el("span", "", String(vnode));
-    if (!vnode.$p) return null;
+    const isRaw = typeof vnode === "string" || typeof vnode === "number";
+    if (!isRaw && !vnode.$p) return null;
+    const kindKey = vnodeKind(vnode);
+    const nodeId = (!isRaw && vnode.key !== undefined) ? `${parentPath}/k:${vnode.key}` : `${parentPath}/i:${idx}:${kindKey}`;
+    seen.add(nodeId);
+
+    if (isRaw) {
+      let entry = entries.get(nodeId);
+      if (!entry || entry.kindKey !== kindKey) {
+        entry = { kindKey, el: el("span", "", String(vnode)), parts: {}, handlers: {}, sig: null };
+        entries.set(nodeId, entry);
+      }
+      setText(entry.el, String(vnode));
+      return entry.el;
+    }
+
     const p = vnode.props || {}, kids = vnode.children || [];
-    const nodePath = vnode.key !== undefined ? `${path}:${vnode.key}` : path;
-    const appendKids = target => { kids.forEach((k, i) => { const d = renderPrimitive(k, host, `${nodePath}.${i}`); if (d) target.append(d); }); };
+    const mountKids = (target, prefixEls = []) => {
+      const wanted = [...prefixEls];
+      for (let i = 0; i < kids.length; i++) {
+        const childEl = mountVNode(kids[i], nodeId, i, host, entries, seen);
+        if (childEl) wanted.push(childEl);
+      }
+      reconcileChildren(target, wanted);
+    };
+
+    let entry = entries.get(nodeId);
+    const fresh = !entry || entry.kindKey !== kindKey;
 
     switch (vnode.$p) {
       case "box": {
         const variant = p.variant || "stack";
-        const box = el("div", `ui-node ui-${variant}${toneCls(p.tone)}`);
+        if (fresh) {
+          entry = { kindKey, el: el("div", `ui-node ui-${variant}`), parts: {}, handlers: {}, sig: null };
+          entries.set(nodeId, entry);
+        }
+        const box = entry.el;
+        setProp(box, "className", `ui-node ui-${variant}${toneCls(p.tone)}`);
         if (p.gap !== undefined) box.style.gap = `${Math.max(0, Math.min(32, num(p.gap) ?? 8))}px`;
         if (variant === "grid") box.style.setProperty("--ui-columns", String(Math.max(1, Math.min(4, num(p.columns) ?? 2))));
         if (variant === "split") box.style.gridTemplateColumns = /^[0-9.]+fr\s+[0-9.]+fr$/.test(String(p.ratio || "")) ? p.ratio : "1fr 1fr";
@@ -689,206 +755,421 @@
         else if (p.justify === "end") box.style.justifyContent = "flex-end";
         else if (p.justify === "center") box.style.justifyContent = "center";
         if (variant === "row" && p.wrap === false) box.style.flexWrap = "nowrap";
-        if (p.title) box.append(el("div", "ui-card-title", p.title));
-        if (p.subtitle) box.append(el("div", "ui-card-sub", p.subtitle));
-        appendKids(box);
+        const prefix = [];
+        if (p.title) {
+          entry.parts.title ||= el("div", "ui-card-title");
+          setText(entry.parts.title, p.title);
+          prefix.push(entry.parts.title);
+        }
+        if (p.subtitle) {
+          entry.parts.subtitle ||= el("div", "ui-card-sub");
+          setText(entry.parts.subtitle, p.subtitle);
+          prefix.push(entry.parts.subtitle);
+        }
+        mountKids(box, prefix);
         return box;
       }
       case "text": {
         const v = p.variant || "body";
         if (v === "heading") {
-          const h = el("h3", `ui-node ui-heading${toneCls(p.tone)}`, p.text);
-          h.dataset.level = String(Math.max(1, Math.min(3, num(p.level) ?? 2)));
-          return h;
+          if (fresh) { entry = { kindKey, el: el("h3", "ui-node ui-heading"), parts: {}, handlers: {}, sig: null }; entries.set(nodeId, entry); }
+          setProp(entry.el, "className", `ui-node ui-heading${toneCls(p.tone)}`);
+          entry.el.dataset.level = String(Math.max(1, Math.min(3, num(p.level) ?? 2)));
+          setText(entry.el, p.text);
+          return entry.el;
         }
         if (v === "badge" || v === "tag") {
-          const span = el("span", `ui-node ui-badge${toneCls(p.tone)}`, p.text);
-          if (v === "tag" && typeof p.onRemove === "function") {
-            const x = el("button", "ui-tag-x", "×"); x.type = "button"; x.addEventListener("click", () => p.onRemove()); span.append(x);
+          if (fresh) {
+            const span = el("span", "ui-node ui-badge");
+            entry = { kindKey, el: span, parts: {}, handlers: {}, sig: null };
+            entries.set(nodeId, entry);
           }
-          return span;
+          setProp(entry.el, "className", `ui-node ui-badge${toneCls(p.tone)}`);
+          entry.handlers.onRemove = p.onRemove;
+          if (v === "tag" && typeof p.onRemove === "function") {
+            if (!entry.parts.label) {
+              entry.el.textContent = "";
+              entry.parts.label = el("span", "");
+              entry.parts.rm = el("button", "ui-tag-x", "×");
+              entry.parts.rm.type = "button";
+              entry.parts.rm.addEventListener("click", () => entry.handlers.onRemove?.());
+              entry.el.append(entry.parts.label, entry.parts.rm);
+            }
+            setText(entry.parts.label, p.text);
+          } else {
+            if (entry.parts.label) { entry.el.replaceChildren(); entry.parts.label = null; entry.parts.rm = null; }
+            setText(entry.el, p.text);
+          }
+          return entry.el;
         }
-        if (v === "kbd") return el("kbd", "ui-node ui-kbd", p.text);
-        if (v === "code") return el("code", "ui-node ui-inline-code", p.text);
-        const cls = `ui-node ui-text${v === "muted" ? " ui-tone-muted" : toneCls(p.tone)}${p.bold ? " ui-bold" : ""}${p.mono ? " ui-mono" : ""}`;
-        return el("p", cls, p.text);
+        if (v === "kbd" || v === "code") {
+          if (fresh) {
+            entry = { kindKey, el: el(v === "kbd" ? "kbd" : "code", v === "kbd" ? "ui-node ui-kbd" : "ui-node ui-inline-code"), parts: {}, handlers: {}, sig: null };
+            entries.set(nodeId, entry);
+          }
+          setText(entry.el, p.text);
+          return entry.el;
+        }
+        if (fresh) { entry = { kindKey, el: el("p", "ui-node ui-text"), parts: {}, handlers: {}, sig: null }; entries.set(nodeId, entry); }
+        setProp(entry.el, "className", `ui-node ui-text${v === "muted" ? " ui-tone-muted" : toneCls(p.tone)}${p.bold ? " ui-bold" : ""}${p.mono ? " ui-mono" : ""}`);
+        setText(entry.el, p.text);
+        return entry.el;
       }
       case "divider": {
-        if (!p.label) return el("hr", "ui-node ui-divider");
-        const row = el("div", "ui-node ui-divider-label");
-        row.append(el("span", "", p.label));
-        return row;
+        if (!p.label) {
+          if (fresh) { entry = { kindKey, el: el("hr", "ui-node ui-divider"), parts: {}, handlers: {}, sig: null }; entries.set(nodeId, entry); }
+          return entry.el;
+        }
+        if (fresh) {
+          const row = el("div", "ui-node ui-divider-label"), lbl = el("span", "");
+          row.append(lbl);
+          entry = { kindKey, el: row, parts: { lbl }, handlers: {}, sig: null };
+          entries.set(nodeId, entry);
+        }
+        setText(entry.parts.lbl, p.label);
+        return entry.el;
       }
       case "field": {
         const kind = p.kind || "text";
         if (kind === "checkbox" || kind === "switch") {
-          const wrap = el("label", "ui-node ui-choice");
-          const input = el("input"); input.type = "checkbox"; input.checked = Boolean(p.value); input.disabled = Boolean(p.disabled);
-          if (kind === "switch") { input.setAttribute("role", "switch"); input.setAttribute("aria-checked", String(input.checked)); }
-          input.addEventListener("change", () => p.onChange?.(input.checked));
-          wrap.append(input, el("span", "", p.label ?? ""));
-          return wrap;
+          if (fresh) {
+            const wrap = el("label", "ui-node ui-choice");
+            const input = el("input"); input.type = "checkbox";
+            if (kind === "switch") input.setAttribute("role", "switch");
+            const lbl = el("span", "");
+            wrap.append(input, lbl);
+            entry = { kindKey, el: wrap, parts: { input, lbl }, handlers: {}, sig: null };
+            input.addEventListener("change", () => entry.handlers.onChange?.(input.checked));
+            entries.set(nodeId, entry);
+          }
+          entry.handlers.onChange = p.onChange;
+          setProp(entry.parts.input, "checked", Boolean(p.value));
+          setProp(entry.parts.input, "disabled", Boolean(p.disabled));
+          if (kind === "switch") setAttr(entry.parts.input, "aria-checked", String(Boolean(p.value)));
+          setText(entry.parts.lbl, p.label ?? "");
+          return entry.el;
         }
         if (kind === "radio") {
-          const fs = el("fieldset", "ui-node ui-control");
-          if (p.label) fs.append(el("legend", "", p.label));
-          const list = el("div", "ui-options");
-          const name = "ccui-r-" + Math.random().toString(36).slice(2, 8);
-          for (const opt of p.options || []) {
-            const lbl = el("label", "ui-choice");
-            const inp = el("input"); inp.type = "radio"; inp.name = name; inp.checked = opt.value === p.value; inp.disabled = Boolean(p.disabled);
-            inp.addEventListener("change", () => { if (inp.checked) p.onChange?.(opt.value); });
-            lbl.append(inp, el("span", "", opt.label)); list.append(lbl);
+          if (fresh) {
+            const fs = el("fieldset", "ui-node ui-control");
+            const legend = el("legend", "");
+            const list = el("div", "ui-options");
+            const name = "ccui-r-" + Math.random().toString(36).slice(2, 8);
+            fs.append(list);
+            entry = { kindKey, el: fs, parts: { legend, list, name, items: new Map() }, handlers: {}, sig: null };
+            entries.set(nodeId, entry);
           }
-          fs.append(list); return fs;
+          entry.handlers.onChange = p.onChange;
+          const prefix = [];
+          if (p.label) { setText(entry.parts.legend, p.label); prefix.push(entry.parts.legend); }
+          reconcileChildren(entry.el, [...prefix, entry.parts.list]);
+          const wanted = [], activeKeys = new Set();
+          for (const opt of p.options || []) {
+            const ok = String(opt.value ?? "");
+            activeKeys.add(ok);
+            let item = entry.parts.items.get(ok);
+            if (!item) {
+              const lbl = el("label", "ui-choice"), inp = el("input"), txt = el("span", "");
+              inp.type = "radio"; inp.name = entry.parts.name;
+              lbl.append(inp, txt);
+              item = { lbl, inp, txt, value: opt.value };
+              inp.addEventListener("change", () => { if (inp.checked) entry.handlers.onChange?.(item.value); });
+              entry.parts.items.set(ok, item);
+            }
+            item.value = opt.value;
+            setProp(item.inp, "checked", opt.value === p.value);
+            setProp(item.inp, "disabled", Boolean(p.disabled));
+            setText(item.txt, opt.label);
+            wanted.push(item.lbl);
+          }
+          for (const k of [...entry.parts.items.keys()]) if (!activeKeys.has(k)) entry.parts.items.delete(k);
+          reconcileChildren(entry.parts.list, wanted);
+          return entry.el;
         }
-        const wrap = el("div", "ui-node ui-control");
         if (kind === "slider") {
-          const head = el("div", "ui-control-head");
-          head.append(el("label", "", p.label ?? ""), el("output", "", `${host.formatNumber(num(p.value) ?? num(p.min) ?? 0)}${p.unit ? " " + p.unit : ""}`));
-          const input = el("input"); input.type = "range"; input.dataset.ccuiFocus = nodePath;
-          input.min = String(p.min ?? 0); input.max = String(p.max ?? 100); input.step = String(p.step ?? 1);
-          input.value = String(p.value ?? p.min ?? 0); input.disabled = Boolean(p.disabled);
-          input.addEventListener("input", () => p.onChange?.(Number(input.value)));
-          wrap.append(head, input); return wrap;
-        }
-        if (p.label) wrap.append(el("label", "", p.label));
-        const input = el(kind === "textarea" ? "textarea" : kind === "select" ? "select" : "input");
-        input.dataset.ccuiFocus = nodePath;
-        if (kind === "select") {
-          for (const opt of p.options || []) {
-            const o = el("option", "", opt.label); o.value = String(opt.value ?? "");
-            if (opt.value === p.value) o.selected = true;
-            input.append(o);
+          if (fresh) {
+            const wrap = el("div", "ui-node ui-control");
+            const head = el("div", "ui-control-head");
+            const lbl = el("label", ""), out = el("output", "");
+            head.append(lbl, out);
+            const input = el("input"); input.type = "range";
+            wrap.append(head, input);
+            entry = { kindKey, el: wrap, parts: { lbl, out, input }, handlers: {}, sig: null };
+            input.addEventListener("input", () => entry.handlers.onChange?.(Number(input.value)));
+            entries.set(nodeId, entry);
           }
-          input.addEventListener("change", () => {
-            const matched = (p.options || []).find(o => String(o.value ?? "") === input.value);
-            p.onChange?.(matched ? matched.value : input.value);
-          });
-        } else {
-          if (kind !== "textarea") input.type = ["text", "number", "date", "time", "color"].includes(kind) ? kind : "text";
-          if (p.placeholder) input.placeholder = String(p.placeholder);
-          if (p.min !== undefined) input.min = String(p.min);
-          if (p.max !== undefined) input.max = String(p.max);
-          if (p.step !== undefined) input.step = String(p.step);
-          input.value = p.value === undefined || p.value === null ? "" : String(p.value);
-          input.addEventListener("input", () => p.onChange?.(kind === "number" ? Number(input.value) : input.value));
+          entry.handlers.onChange = p.onChange;
+          setText(entry.parts.lbl, p.label ?? "");
+          const curNum = num(p.value) ?? num(p.min) ?? 0;
+          setText(entry.parts.out, `${host.formatNumber(curNum)}${p.unit ? " " + p.unit : ""}`);
+          setProp(entry.parts.input, "min", String(p.min ?? 0));
+          setProp(entry.parts.input, "max", String(p.max ?? 100));
+          setProp(entry.parts.input, "step", String(p.step ?? 1));
+          const nextStr = String(p.value ?? p.min ?? 0);
+          if (entry.parts.input.value === "" || Number(entry.parts.input.value) !== Number(nextStr)) {
+            entry.parts.input.value = nextStr;
+          }
+          setProp(entry.parts.input, "disabled", Boolean(p.disabled));
+          return entry.el;
         }
-        input.disabled = Boolean(p.disabled);
-        wrap.append(input); return wrap;
+        if (kind === "select") {
+          if (fresh) {
+            const wrap = el("div", "ui-node ui-control");
+            const lbl = el("label", ""), input = el("select");
+            wrap.append(input);
+            entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null };
+            input.addEventListener("change", () => {
+              const matched = (entry.handlers.options || []).find(o => String(o.value ?? "") === input.value);
+              entry.handlers.onChange?.(matched ? matched.value : input.value);
+            });
+            entries.set(nodeId, entry);
+          }
+          entry.handlers.onChange = p.onChange;
+          entry.handlers.options = p.options || [];
+          const children = [];
+          if (p.label) { setText(entry.parts.lbl, p.label); children.push(entry.parts.lbl); }
+          children.push(entry.parts.input);
+          reconcileChildren(entry.el, children);
+          const optSig = JSON.stringify(p.options || []);
+          if (entry.sig !== optSig) {
+            entry.sig = optSig;
+            entry.parts.input.replaceChildren();
+            for (const opt of p.options || []) {
+              const o = el("option", "", opt.label); o.value = String(opt.value ?? "");
+              entry.parts.input.append(o);
+            }
+          }
+          const nextSel = String(p.value ?? "");
+          for (const optEl of entry.parts.input.children || []) optEl.selected = optEl.value === nextSel;
+          setProp(entry.parts.input, "value", nextSel);
+          setProp(entry.parts.input, "disabled", Boolean(p.disabled));
+          return entry.el;
+        }
+        // text | number | date | time | color | textarea
+        if (fresh) {
+          const wrap = el("div", "ui-node ui-control");
+          const lbl = el("label", "");
+          const input = el(kind === "textarea" ? "textarea" : "input");
+          if (kind !== "textarea") input.type = ["text", "number", "date", "time", "color"].includes(kind) ? kind : "text";
+          wrap.append(input);
+          entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null, inInput: false };
+          input.addEventListener("input", () => {
+            entry.inInput = true;
+            try { entry.handlers.onChange?.(kind === "number" ? Number(input.value) : input.value); }
+            finally { entry.inInput = false; }
+          });
+          entries.set(nodeId, entry);
+        }
+        entry.handlers.onChange = p.onChange;
+        const fieldChildren = [];
+        if (p.label) { setText(entry.parts.lbl, p.label); fieldChildren.push(entry.parts.lbl); }
+        fieldChildren.push(entry.parts.input);
+        reconcileChildren(entry.el, fieldChildren);
+        if (p.placeholder !== undefined) setProp(entry.parts.input, "placeholder", String(p.placeholder || ""));
+        if (p.min !== undefined) setProp(entry.parts.input, "min", String(p.min));
+        if (p.max !== undefined) setProp(entry.parts.input, "max", String(p.max));
+        if (p.step !== undefined) setProp(entry.parts.input, "step", String(p.step));
+        const nextVal = p.value === undefined || p.value === null ? "" : String(p.value);
+        if (entry.parts.input.value !== nextVal && (document.activeElement !== entry.parts.input || (nextVal === "" && !entry.inInput))) {
+          entry.parts.input.value = nextVal;
+        }
+        setProp(entry.parts.input, "disabled", Boolean(p.disabled));
+        return entry.el;
       }
       case "button": {
-        const btn = el("button", "ui-node ui-button", p.label ?? "");
-        btn.type = "button";
-        btn.dataset.variant = ["primary", "secondary", "ghost", "danger"].includes(p.variant) ? p.variant : "secondary";
-        if (p.ariaLabel) btn.setAttribute("aria-label", String(p.ariaLabel));
-        if (p.pressed !== undefined) btn.setAttribute("aria-pressed", String(Boolean(p.pressed)));
-        btn.disabled = Boolean(p.disabled);
-        if (p.copyText !== undefined) {
+        if (fresh) {
+          const btn = el("button", "ui-node ui-button"); btn.type = "button";
+          entry = { kindKey, el: btn, parts: {}, handlers: {}, sig: null };
           btn.addEventListener("click", () => {
-            navigator.clipboard?.writeText?.(String(p.copyText)).then(() => { btn.textContent = host.zh ? "已复制" : "Copied"; }).catch(() => {});
+            if (entry.handlers.copyText !== undefined) {
+              navigator.clipboard?.writeText?.(String(entry.handlers.copyText)).then(() => { btn.textContent = host.zh ? "已复制" : "Copied"; }).catch(() => {});
+            } else {
+              entry.handlers.onClick?.();
+            }
           });
-        } else if (typeof p.onClick === "function") {
-          btn.addEventListener("click", () => p.onClick());
+          entries.set(nodeId, entry);
         }
-        return btn;
+        entry.handlers.onClick = p.onClick;
+        entry.handlers.copyText = p.copyText;
+        setText(entry.el, p.label ?? "");
+        entry.el.dataset.variant = ["primary", "secondary", "ghost", "danger"].includes(p.variant) ? p.variant : "secondary";
+        setAttr(entry.el, "aria-label", p.ariaLabel ? String(p.ariaLabel) : undefined);
+        setAttr(entry.el, "aria-pressed", p.pressed !== undefined ? String(Boolean(p.pressed)) : undefined);
+        setProp(entry.el, "disabled", Boolean(p.disabled));
+        return entry.el;
       }
       case "disclosure": {
         if (p.kind === "tooltip") {
-          const span = el("span", "ui-node ui-tooltip-wrap");
-          span.title = String(p.text || p.title || "");
-          span.append(el("span", "ui-badge", p.triggerLabel || "?"));
-          return span;
+          if (fresh) {
+            const span = el("span", "ui-node ui-tooltip-wrap"), badge = el("span", "ui-badge");
+            span.append(badge);
+            entry = { kindKey, el: span, parts: { badge }, handlers: {}, sig: null };
+            entries.set(nodeId, entry);
+          }
+          entry.el.title = String(p.text || p.title || "");
+          setText(entry.parts.badge, p.triggerLabel || "?");
+          return entry.el;
         }
-        const details = el("details", `ui-node ui-accordion${p.kind === "modal" || p.kind === "drawer" ? " ui-sheet" : ""}`);
-        details.open = Boolean(p.open);
-        details.append(el("summary", "", p.title || p.triggerLabel || "Details"));
-        const body = el("div", "ui-accordion-body");
-        appendKids(body); details.append(body);
-        if (typeof p.onToggle === "function") details.addEventListener("toggle", () => p.onToggle(details.open));
-        return details;
+        if (fresh) {
+          const details = el("details", "ui-node ui-accordion");
+          const summary = el("summary", ""), body = el("div", "ui-accordion-body");
+          details.append(summary, body);
+          entry = { kindKey, el: details, parts: { summary, body }, handlers: {}, sig: null };
+          details.addEventListener("toggle", () => entry.handlers.onToggle?.(details.open));
+          entries.set(nodeId, entry);
+        }
+        entry.handlers.onToggle = p.onToggle;
+        setProp(entry.el, "className", `ui-node ui-accordion${p.kind === "modal" || p.kind === "drawer" ? " ui-sheet" : ""}`);
+        if (Boolean(p.open) !== Boolean(entry.el.open)) entry.el.open = Boolean(p.open);
+        setText(entry.parts.summary, p.title || p.triggerLabel || "Details");
+        mountKids(entry.parts.body);
+        return entry.el;
       }
       case "switcher": {
-        const wrap = el("div", "ui-node ui-control");
-        if (p.label) wrap.append(el("span", "ui-tone-muted", p.label));
-        const bar = el("div", p.kind === "segmented" ? "ui-segmented" : "ui-tabs");
-        bar.setAttribute("role", p.kind === "tabs" ? "tablist" : "group");
-        (p.items || []).forEach((it, idx) => {
-          const val = p.kind === "stepper" ? idx : it.value;
-          const active = val === p.value;
-          const btn = el("button", "ui-button", p.kind === "stepper" ? `${idx + 1}. ${it.label}` : it.label);
-          btn.type = "button";
-          btn.setAttribute(p.kind === "tabs" ? "aria-selected" : "aria-pressed", String(active));
-          btn.addEventListener("click", () => p.onChange?.(val));
-          bar.append(btn);
+        if (fresh) {
+          const wrap = el("div", "ui-node ui-control"), lbl = el("span", "ui-tone-muted");
+          const bar = el("div", p.kind === "segmented" ? "ui-segmented" : "ui-tabs");
+          bar.setAttribute("role", p.kind === "tabs" ? "tablist" : "group");
+          const body = el("div", "ui-stack");
+          wrap.append(bar);
+          entry = { kindKey, el: wrap, parts: { lbl, bar, body, buttons: new Map() }, handlers: {}, sig: null };
+          entries.set(nodeId, entry);
+        }
+        entry.handlers.onChange = p.onChange;
+        const wantedWrap = [];
+        if (p.label) { setText(entry.parts.lbl, p.label); wantedWrap.push(entry.parts.lbl); }
+        wantedWrap.push(entry.parts.bar);
+        if (kids.length) wantedWrap.push(entry.parts.body);
+        reconcileChildren(entry.el, wantedWrap);
+        const wantedBtns = [], activeKeys = new Set();
+        (p.items || []).forEach((it, i) => {
+          const val = p.kind === "stepper" ? i : it.value;
+          const bk = String(val ?? i);
+          activeKeys.add(bk);
+          let b = entry.parts.buttons.get(bk);
+          if (!b) {
+            const btn = el("button", "ui-button"); btn.type = "button";
+            b = { btn, val };
+            btn.addEventListener("click", () => entry.handlers.onChange?.(b.val));
+            entry.parts.buttons.set(bk, b);
+          }
+          b.val = val;
+          setText(b.btn, p.kind === "stepper" ? `${i + 1}. ${it.label}` : it.label);
+          setAttr(b.btn, p.kind === "tabs" ? "aria-selected" : "aria-pressed", String(val === p.value));
+          setProp(b.btn, "disabled", Boolean(p.disabled));
+          wantedBtns.push(b.btn);
         });
-        wrap.append(bar); appendKids(wrap); return wrap;
+        for (const k of [...entry.parts.buttons.keys()]) if (!activeKeys.has(k)) entry.parts.buttons.delete(k);
+        reconcileChildren(entry.parts.bar, wantedBtns);
+        if (kids.length) mountKids(entry.parts.body);
+        return entry.el;
       }
       case "metric": {
         if (p.kind === "progress") {
-          const box = el("div", "ui-node ui-progress");
-          const v = num(p.value) ?? 0, m = Math.max(1, num(p.max) ?? 100);
-          const head = el("div", "ui-control-head");
-          head.append(el("span", "ui-tone-muted", p.label ?? ""), el("span", "", `${host.formatNumber((v / m) * 100)}%`));
-          const prog = el("progress"); prog.max = m; prog.value = Math.max(0, Math.min(m, v));
-          box.append(head, prog); return box;
-        }
-        if (p.kind === "ring") {
-          const v = num(p.value) ?? 0, m = Math.max(1, num(p.max) ?? 100), pct = Math.max(0, Math.min(1, v / m));
-          const c = 2 * Math.PI * 26;
-          const box = el("div", "ui-node ui-ring-card");
-          const s = svgEl("svg", { width: 68, height: 68, viewBox: "0 0 68 68" });
-          s.append(svgEl("circle", { cx: 34, cy: 34, r: 26, fill: "none", stroke: "var(--border)", "stroke-width": 6 }));
-          s.append(svgEl("circle", { cx: 34, cy: 34, r: 26, fill: "none", stroke: "var(--accent)", "stroke-width": 6, "stroke-dasharray": `${(c * pct).toFixed(1)} ${c.toFixed(1)}`, transform: "rotate(-90 34 34)", "stroke-linecap": "round" }));
-          s.append(svgEl("text", { x: 34, y: 38, "text-anchor": "middle", class: "ui-caption" }, `${Math.round(pct * 100)}%`));
-          box.append(s);
-          if (p.label) box.append(el("span", "ui-metric-label", p.label));
-          return box;
-        }
-        if (p.kind === "sparkline") {
-          const vals = (Array.isArray(p.values) ? p.values : []).map(num).filter(v => v !== undefined);
-          const box = el("div", "ui-node ui-metric");
-          if (p.label) box.append(el("span", "ui-metric-label", p.label));
-          if (vals.length >= 2) {
-            const min = Math.min(...vals), max = Math.max(...vals), sp = max - min || 1;
-            const d = vals.map((v, i) => `${i ? "L" : "M"}${(i * 140) / (vals.length - 1)},${30 - ((v - min) / sp) * 26}`).join(" ");
-            const s = svgEl("svg", { viewBox: "0 0 140 34", height: 34, class: "ui-sparkline" });
-            s.append(svgEl("path", { d, fill: "none", stroke: "var(--ui-series-1)", "stroke-width": 2 }));
-            box.append(s);
+          if (fresh) {
+            const box = el("div", "ui-node ui-progress"), head = el("div", "ui-control-head");
+            const lbl = el("span", "ui-tone-muted"), pct = el("span", ""), prog = el("progress");
+            head.append(lbl, pct); box.append(head, prog);
+            entry = { kindKey, el: box, parts: { lbl, pct, prog }, handlers: {}, sig: null };
+            entries.set(nodeId, entry);
           }
-          return box;
+          const v = num(p.value) ?? 0, m = Math.max(1, num(p.max) ?? 100);
+          setText(entry.parts.lbl, p.label ?? "");
+          setText(entry.parts.pct, `${host.formatNumber((v / m) * 100)}%`);
+          setProp(entry.parts.prog, "max", m);
+          setProp(entry.parts.prog, "value", Math.max(0, Math.min(m, v)));
+          return entry.el;
         }
-        const box = el("div", `ui-node ui-metric${toneCls(p.tone)}`);
-        if (p.label) box.append(el("span", "ui-metric-label", p.label));
+        if (p.kind === "ring" || p.kind === "sparkline") {
+          const sig = JSON.stringify([p.kind, p.label, p.value, p.max, p.values, p.tone]);
+          if (fresh || entry.sig !== sig) {
+            const rendered = renderSvgMetric(p);
+            if (fresh) {
+              entry = { kindKey, el: rendered, parts: {}, handlers: {}, sig };
+              entries.set(nodeId, entry);
+            } else {
+              entry.sig = sig;
+              entry.el.replaceChildren(...Array.from(rendered.children || []));
+            }
+          }
+          return entry.el;
+        }
+        if (fresh) {
+          const box = el("div", "ui-node ui-metric");
+          const lbl = el("span", "ui-metric-label"), val = el("strong", "ui-metric-value");
+          const delta = el("span", "ui-metric-delta");
+          box.append(val);
+          entry = { kindKey, el: box, parts: { lbl, val, delta, spark: null }, handlers: {}, sig: null };
+          entries.set(nodeId, entry);
+        }
+        setProp(entry.el, "className", `ui-node ui-metric${toneCls(p.tone)}`);
+        const wanted = [];
+        if (p.label) { setText(entry.parts.lbl, p.label); wanted.push(entry.parts.lbl); }
         const valText = (typeof p.value === "number" ? host.formatNumber(p.value) : String(p.value ?? "")) + (p.unit ? ` ${p.unit}` : "");
-        box.append(el("strong", "ui-metric-value", valText));
-        if (p.delta !== undefined && p.delta !== null) box.append(el("span", `ui-metric-delta${toneCls(p.tone)}`, String(p.delta)));
-        if (Array.isArray(p.values) && p.values.length >= 2) box.append(renderPrimitive({ $p: "metric", props: { kind: "sparkline", values: p.values }, children: [] }, host));
-        return box;
-      }
-      case "chart": return renderChart(p, host);
-      case "table": return renderTable(p, host);
-      case "diagram": return renderDiagram(p, host);
-      case "markdown": return renderMarkdown(p.text);
-      case "code": return renderCode(p, host);
-      case "media": {
-        if (p.kind === "html") {
-          const frame = el("iframe", "ui-node ui-html-sandbox");
-          frame.setAttribute("sandbox", "allow-scripts");
-          frame.setAttribute("title", String(p.title || "Interactive view"));
-          frame.style.height = `${Math.max(120, Math.min(640, num(p.height) ?? 280))}px`;
-          const themeCss = `<style>:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif;--surface:color-mix(in srgb,CanvasText 4.5%,transparent);--border:color-mix(in srgb,CanvasText 13%,transparent);--muted:color-mix(in srgb,CanvasText 62%,transparent);--accent:AccentColor;}body{margin:0;color:CanvasText;background:transparent;}</style>`;
-          const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">`;
-          frame.setAttribute("srcdoc", `<!doctype html><html><head><meta charset="utf-8">${csp}${themeCss}</head><body>${String(p.html || "")}</body></html>`);
-          return frame;
+        setText(entry.parts.val, valText);
+        wanted.push(entry.parts.val);
+        if (p.delta !== undefined && p.delta !== null) {
+          setProp(entry.parts.delta, "className", `ui-metric-delta${toneCls(p.tone)}`);
+          setText(entry.parts.delta, String(p.delta));
+          wanted.push(entry.parts.delta);
         }
-        const img = el("img", "ui-node ui-image");
-        img.setAttribute("alt", String(p.alt || ""));
-        if (typeof p.src === "string" && SAFE_DATA_IMG.test(p.src) && p.src.length <= 600000) {
-          img.setAttribute("src", p.src);
-        } else if (typeof p.asset === "string" && p.asset && host.resolveAsset) {
-          const cached = host.resolveAsset(p.asset, dataUrl => { if (dataUrl && SAFE_DATA_IMG.test(dataUrl)) img.setAttribute("src", dataUrl); });
-          if (cached && SAFE_DATA_IMG.test(cached)) img.setAttribute("src", cached);
+        if (Array.isArray(p.values) && p.values.length >= 2) {
+          const sparkSig = JSON.stringify(p.values);
+          if (!entry.parts.spark || entry.sig !== sparkSig) {
+            entry.sig = sparkSig;
+            entry.parts.spark = renderSvgMetric({ kind: "sparkline", values: p.values });
+          }
+          wanted.push(entry.parts.spark);
+        }
+        reconcileChildren(entry.el, wanted);
+        return entry.el;
+      }
+      case "chart":
+      case "table":
+      case "diagram":
+      case "markdown":
+      case "code": {
+        const sig = vnode.$p === "chart" ? JSON.stringify([p.kind, p.label, p.labels, p.series, p.data, p.height, p.unit, p.max])
+          : vnode.$p === "table" ? JSON.stringify([p.label, p.columns, p.rows, p.searchable, p.sortable, p.pageSize, p.compact, p.selectedRow])
+          : vnode.$p === "diagram" ? JSON.stringify([p.label, p.direction, p.nodes, p.edges, p.selectedId])
+          : vnode.$p === "markdown" ? String(p.text ?? "")
+          : JSON.stringify([p.kind, p.title, p.language, p.code, p.before, p.after, p.copyable]);
+        if (fresh) {
+          const handlers = { onSelect: p.onSelect };
+          const wrappedProps = { ...p, ...(p.onSelect ? { onSelect: (...args) => handlers.onSelect?.(...args) } : {}) };
+          const rendered = renderWidget(vnode.$p, wrappedProps, host);
+          entry = { kindKey, el: rendered, parts: {}, handlers, sig };
+          entries.set(nodeId, entry);
+          return entry.el;
+        }
+        entry.handlers.onSelect = p.onSelect;
+        if (entry.sig !== sig) {
+          entry.sig = sig;
+          const wrappedProps = { ...p, ...(p.onSelect ? { onSelect: (...args) => entry.handlers.onSelect?.(...args) } : {}) };
+          const rendered = renderWidget(vnode.$p, wrappedProps, host);
+          if (vnode.$p === "diagram") setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
+          entry.el.replaceChildren(...Array.from(rendered.children || []));
+        }
+        return entry.el;
+      }
+      case "media": {
+        if (fresh) {
+          entry = { kindKey, el: el("img", "ui-node ui-image"), parts: {}, handlers: {}, sig: null };
+          entries.set(nodeId, entry);
+        }
+        const img = entry.el;
+        setAttr(img, "alt", String(p.alt || ""));
+        const mediaSig = `${p.src || ""}|${p.asset || ""}`;
+        if (entry.sig !== mediaSig) {
+          entry.sig = mediaSig;
+          if (typeof p.src === "string" && SAFE_DATA_IMG.test(p.src) && p.src.length <= 600000) {
+            setAttr(img, "src", p.src);
+          } else if (typeof p.asset === "string" && p.asset && host.resolveAsset) {
+            const cached = host.resolveAsset(p.asset, dataUrl => { if (dataUrl && SAFE_DATA_IMG.test(dataUrl)) setAttr(img, "src", dataUrl); });
+            if (cached && SAFE_DATA_IMG.test(cached)) setAttr(img, "src", cached);
+          } else {
+            setAttr(img, "src", undefined);
+          }
         }
         return img;
       }
@@ -896,5 +1177,57 @@
     }
   }
 
-  root.__ccuiPrimitives = { renderPrimitive, renderChart, renderDiagram, renderTable, renderMarkdown, renderCode };
+  function renderSvgMetric(p) {
+    if (p.kind === "ring") {
+      const v = num(p.value) ?? 0, m = Math.max(1, num(p.max) ?? 100), pct = Math.max(0, Math.min(1, v / m));
+      const c = 2 * Math.PI * 26;
+      const box = el("div", "ui-node ui-ring-card");
+      const s = svgEl("svg", { width: 68, height: 68, viewBox: "0 0 68 68" });
+      s.append(svgEl("circle", { cx: 34, cy: 34, r: 26, fill: "none", stroke: "var(--border)", "stroke-width": 6 }));
+      s.append(svgEl("circle", { cx: 34, cy: 34, r: 26, fill: "none", stroke: "var(--accent)", "stroke-width": 6, "stroke-dasharray": `${(c * pct).toFixed(1)} ${c.toFixed(1)}`, transform: "rotate(-90 34 34)", "stroke-linecap": "round" }));
+      s.append(svgEl("text", { x: 34, y: 38, "text-anchor": "middle", class: "ui-caption" }, `${Math.round(pct * 100)}%`));
+      box.append(s);
+      if (p.label) box.append(el("span", "ui-metric-label", p.label));
+      return box;
+    }
+    const vals = (Array.isArray(p.values) ? p.values : []).map(num).filter(v => v !== undefined);
+    const box = el("div", "ui-node ui-metric");
+    if (p.label) box.append(el("span", "ui-metric-label", p.label));
+    if (vals.length >= 2) {
+      const min = Math.min(...vals), max = Math.max(...vals), sp = max - min || 1;
+      const d = vals.map((v, i) => `${i ? "L" : "M"}${(i * 140) / (vals.length - 1)},${30 - ((v - min) / sp) * 26}`).join(" ");
+      const s = svgEl("svg", { viewBox: "0 0 140 34", height: 34, class: "ui-sparkline" });
+      s.append(svgEl("path", { d, fill: "none", stroke: "var(--ui-series-1)", "stroke-width": 2 }));
+      box.append(s);
+    }
+    return box;
+  }
+
+  function renderWidget(kind, props, host) {
+    if (kind === "chart") return renderChart(props, host);
+    if (kind === "table") return renderTable(props, host);
+    if (kind === "diagram") return renderDiagram(props, host);
+    if (kind === "markdown") return renderMarkdown(props.text);
+    return renderCode(props, host);
+  }
+
+  function mountTree(container, vnodes, host, entries) {
+    const seen = new Set();
+    const wanted = [];
+    for (let i = 0; i < (vnodes || []).length; i++) {
+      const nodeEl = mountVNode(vnodes[i], "root", i, host, entries, seen);
+      if (nodeEl) wanted.push(nodeEl);
+    }
+    reconcileChildren(container, wanted);
+    for (const [id, entry] of entries) {
+      if (!seen.has(id)) {
+        entry.el.remove?.();
+        entries.delete(id);
+      }
+    }
+  }
+
+  const renderPrimitive = (vnode, host, path = "0") => mountVNode(vnode, path, 0, host, new Map(), new Set());
+
+  root.__ccuiPrimitives = { mountTree, renderPrimitive, renderChart, renderDiagram, renderTable, renderMarkdown, renderCode };
 })(typeof globalThis !== "undefined" ? globalThis : self);

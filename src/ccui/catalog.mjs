@@ -30,11 +30,11 @@ export const CCUI_COMPONENTS = Object.freeze({
   Tabs: "composite", TabPanel: "composite", Accordion: "composite", Collapsible: "composite",
   Stepper: "composite", Carousel: "composite", Modal: "composite", Drawer: "composite",
   Popover: "composite", Tooltip: "composite",
-  // Data Viz, Developer & Media (16)
+  // Data Viz, Developer & Media (15)
   Metric: "primitive", StatCard: "composite", Progress: "composite", RingProgress: "composite",
   Sparkline: "composite", Chart: "primitive", DataTable: "primitive", ComparisonMatrix: "composite",
   Diagram: "primitive", CodeBlock: "composite", DiffViewer: "composite", TreeView: "composite",
-  Timeline: "composite", EditableList: "composite", Image: "composite", HtmlSandbox: "composite",
+  Timeline: "composite", EditableList: "composite", Image: "composite",
 });
 
 export const CCUI_COMPONENT_NAMES = Object.freeze(Object.keys(CCUI_COMPONENTS));
@@ -46,7 +46,7 @@ export function isCcuiComponent(name) {
 
 // Compact .d.ts-style reference returned by open_panel. Gives frontier models exact
 // prop names in ~500 tokens without wasting schema space.
-export function ccuiJsxPromptGuide({ allowHtmlSandbox = false } = {}) {
+export function ccuiJsxPromptGuide() {
   const lines = [
     "JSX interactive mode (recommended for rich or linked UIs): open a multi-line fence:",
     "```ccui-jsx <job>",
@@ -59,7 +59,6 @@ export function ccuiJsxPromptGuide({ allowHtmlSandbox = false } = {}) {
     "Nav/Overlays: <Tabs value onChange items={[{value,label}]}><TabPanel value='...'>...</TabPanel></Tabs> <Accordion|Collapsible title defaultOpen> <Stepper steps active onChange/> <Carousel items/> <Modal|Drawer|Popover|Tooltip triggerLabel title>",
     "Data/Dev: <Metric|StatCard label value delta unit tone/> <Progress|RingProgress label value max tone/> <Sparkline values={[]}/> <Chart kind='line|area|bar|stackedBar|horizontalBar|pie|donut|scatter|radar|heatmap|gauge' label labels series={[{label,values}]} data={[{label,value}]} height unit onSelect/> <DataTable label columns={[{key,label,format?}]} rows searchable sortable pageSize onSelect/> <ComparisonMatrix columns rows/> <Diagram label direction='LR|TB' nodes={[{id,label,group?,tone?}]} edges={[{from,to,label?,dashed?}]} onSelect/> <CodeBlock code language title/> <DiffViewer before after title/> <TreeView data/> <Timeline items={[{title,time,detail,tone}]}/> <EditableList items onChange placeholder/>",
     "Media: <Image asset={savedPathFromImagegen} alt/> (reuse native ccdx_images.imagegen savedPath; do not invent base64).",
-    ...(allowHtmlSandbox ? ["Fallback escape hatch (only when native Visualize is unavailable and primitives cannot draw Canvas/3D/custom SVG): <HtmlSandbox html={...} height={320}/>."] : []),
     "Keep code concise and pure; close fence with ``` on its own line. Partial JSX streams render progressively.",
   ];
   return lines.join("\n");

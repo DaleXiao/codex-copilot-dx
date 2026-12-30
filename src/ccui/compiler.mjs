@@ -759,7 +759,7 @@ function mergeCtx(target, sub) {
 }
 
 // Public entry point: compiles full or partial ccui-jsx source into a serializable Program IR.
-export function compileCcuiJsx(source, { final = true, allowHtmlSandbox = false } = {}) {
+export function compileCcuiJsx(source, { final = true } = {}) {
   try {
     if (typeof source !== "string") throw Error("CCUI JSX source must be text");
     if (Buffer.byteLength(source) > CCUI_JSX_MAX_BYTES) throw Error("CCUI JSX source exceeds size limit");
@@ -768,9 +768,6 @@ export function compileCcuiJsx(source, { final = true, allowHtmlSandbox = false 
     const { code, streaming } = closeStreamingJsx(trimmed, { final });
     const parser = createParser(code);
     const parsed = parser.parseProgram();
-    if (!allowHtmlSandbox && parsed.components.has("HtmlSandbox")) {
-      throw Error("HtmlSandbox is disabled when native Visualize is active");
-    }
     // If the author wrote a bare JSX expression as the final statement without `return`, promote it.
     const body = parsed.body.slice();
     if (body.length && !body.some(s => s.k === "ret")) {

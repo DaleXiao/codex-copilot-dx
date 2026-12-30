@@ -101,11 +101,12 @@ async function loadPanelHtml() {
   finally { handler.cleanup?.(); }
 }
 
-test("CCUI v2 catalog exposes 67 components mapped onto 14 atomic primitives and 11 chart kinds", () => {
+test("CCUI v2 catalog exposes 66 components mapped onto 14 atomic primitives and 11 chart kinds without HtmlSandbox", () => {
   assert.equal(CCUI_PRIMITIVES.length, 14);
   assert.equal(CCUI_CHART_KINDS.length, 11);
-  assert.ok(CCUI_COMPONENT_NAMES.length >= 65, `expected >=65 components, got ${CCUI_COMPONENT_NAMES.length}`);
+  assert.equal(CCUI_COMPONENT_NAMES.length, 66);
   assert.equal(new Set(CCUI_COMPONENT_NAMES).size, CCUI_COMPONENT_NAMES.length);
+  assert.equal(CCUI_COMPONENT_NAMES.includes("HtmlSandbox"), false);
 });
 
 test("CCUI v2 streaming JSX compiler supports implicit tag closure and preserves error boundary on broken partial chunks", () => {
@@ -178,7 +179,7 @@ test("CCUI v2 streaming JSX fence strips protocol, remaps citations, and leaves 
   assert.equal(panels.read(exJob, 0).program, undefined);
 });
 
-test("CCUI v2 compiles and renders all 67 catalog components inside panel.html including interactivity", async () => {
+test("CCUI v2 compiles and renders all 66 catalog components inside panel.html including interactivity", async () => {
   const jsx = `
     const [qty, setQty] = useValue("qty", 4);
     const [tab, setTab] = useValue("tab", "charts");
@@ -192,7 +193,7 @@ test("CCUI v2 compiles and renders all 67 catalog components inside panel.html i
       <Stack gap={8}>
         <Heading level={1}>CCUI v2 Showcase</Heading>
         <Row>
-          <Badge tone="good">67 Components</Badge>
+          <Badge tone="good">66 Components</Badge>
           <Tag tone="info" onRemove={() => setClicked(clicked + 1)}>Removable</Tag>
           <Kbd>⌘K</Kbd>
           <CopyButton label="Copy" text="copied-val" />
@@ -226,7 +227,7 @@ test("CCUI v2 compiles and renders all 67 catalog components inside panel.html i
             <Progress label="Done" value={65} max={100} />
             <RingProgress label="Score" value={80} max={100} />
             <Sparkline label="Trend" values={[2, 4, 3, 8, 6]} />
-            <Callout title="Tip" tone="info">All 67 components lower cleanly.</Callout>
+            <Callout title="Tip" tone="info">All 66 components lower cleanly.</Callout>
             <Alert title="Notice" tone="warn">Local only unless shared.</Alert>
             <EmptyState title="Empty" description="Nothing pending" />
             <KeyValue items={[{ label: "Engine", value: "IR v2" }]} />
@@ -272,11 +273,10 @@ test("CCUI v2 compiles and renders all 67 catalog components inside panel.html i
         <Popover title="Info"><Text>Pop</Text></Popover>
         <Tooltip text="Hint" triggerLabel="?" />
         <Image src="data:image/png;base64,iVBORw0KGgo=" alt="Pixel" />
-        <HtmlSandbox title="Canvas" html="<p>Isolated</p>" height={160} />
       </Stack>
     );
   `;
-  const compiled = compileCcuiJsx(jsx, { final: true, allowHtmlSandbox: true });
+  const compiled = compileCcuiJsx(jsx, { final: true });
   assert.equal(compiled.ok, true, compiled.error);
   // Verify EVERY catalog component was recognized and compiled
   for (const name of CCUI_COMPONENT_NAMES) {
@@ -294,14 +294,11 @@ test("CCUI v2 compiles and renders all 67 catalog components inside panel.html i
     const root = harness.elements.get("ui-root");
     assert.equal(root.hidden, false);
     assert.ok(root.children.length > 0);
-    // Verify all 11 charts rendered SVGs and auto-layout diagram computed a viewBox
+    // Verify all 11 charts rendered SVGs, auto-layout diagram computed a viewBox, and zero iframes exist
     assert.equal(findAll(root, n => n.getAttribute("class") === "ui-chart").length, 11);
+    assert.equal(findAll(root, n => n.tagName === "IFRAME").length, 0);
     const diagramSvg = findAll(root, n => n.getAttribute("class") === "ui-node ui-diagram")[0];
     assert.ok(diagramSvg && diagramSvg.getAttribute("viewBox"), "auto-layout diagram should compute viewBox");
-    // Verify HtmlSandbox uses strict sandbox="allow-scripts" and CSP srcdoc
-    const iframe = findAll(root, n => n.tagName === "IFRAME")[0];
-    assert.equal(iframe.getAttribute("sandbox"), "allow-scripts");
-    assert.match(iframe.getAttribute("srcdoc"), /Content-Security-Policy/);
     // Verify interactive click updates state & derived Metric (qty 4 -> 5, total 50 -> 62.5)
     const metricVals = () => findAll(root, n => n.className === "ui-metric-value").map(n => n.textContent);
     assert.ok(metricVals().includes("50 USD"), `expected 50 USD in ${metricVals()}`);
@@ -314,7 +311,7 @@ test("CCUI v2 compiles and renders all 67 catalog components inside panel.html i
   }
 });
 
-test("CCUI v2 security red-team blocks forbidden globals, prototype access, infinite loops, render-time actions, and HtmlSandbox policy", async () => {
+test("CCUI v2 security red-team blocks forbidden globals, prototype access, infinite loops, render-time actions, and HtmlSandbox", async () => {
   for (const dangerous of [
     `const x = window.location; <Text>{x}</Text>`,
     `fetch("https://evil.example"); <Text>x</Text>`,
@@ -325,7 +322,7 @@ test("CCUI v2 security red-team blocks forbidden globals, prototype access, infi
     `parent.postMessage("x", "*"); <Text>x</Text>`,
     `<HtmlSandbox html="<script>alert(1)</script>" />`,
   ]) {
-    const res = compileCcuiJsx(dangerous, { final: true, allowHtmlSandbox: false });
+    const res = compileCcuiJsx(dangerous, { final: true });
     assert.equal(res.ok, false, `Expected compile failure for: ${dangerous}`);
   }
 
@@ -461,4 +458,185 @@ test("WebUI labels CCUI Interactive Answers as experimental in English and Chine
   const lang = fs.readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8");
   assert.match(html, /CCUI INTERACTIVE ANSWERS \(EXPERIMENTAL\)/);
   assert.match(lang, /codex_ccui_answers:\s*\["CCUI INTERACTIVE ANSWERS \(EXPERIMENTAL\)",\s*"CCUI 交互式回答（实验功能）"\]/);
+});
+
+test("CCUI v2 persists MultiSelect bounded list state across save_state, remount, and explicit share", async () => {
+  const panels = createCcuiPanels();
+  const jsx = `
+    const [pick, setPick] = useValue("pick", ["a"]);
+    const [qty, setQty] = useValue("qty", 2);
+    return (
+      <Stack gap={8}>
+        <MultiSelect label="Pick" valueKey="pick" options={[{ label: "A", value: "a" }, { label: "B", value: "b" }]} />
+        <Slider label="Qty" valueKey="qty" min={1} max={20} step={1} />
+        <Button label="Share" variant="primary" onClick={() => actions.share()} />
+      </Stack>
+    );
+  `;
+  const opened = panels.open({ title: "ListSync", jsx });
+  const html = await loadPanelHtml();
+
+  // 1. Mount panel, select "B" AND change qty -> 7, verify save_state persists BOTH
+  const h1 = createPanelHarness(html);
+  try {
+    h1.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
+    const root1 = h1.elements.get("ui-root");
+    const btnB = findAll(root1, n => n.tagName === "BUTTON" && n.textContent === "B")[0];
+    const slider = findAll(root1, n => n.tagName === "INPUT" && n.type === "range")[0];
+    assert.ok(btnB && slider);
+    btnB.dispatch("click");
+    slider.value = "7";
+    slider.dispatch("input");
+
+    await new Promise(resolve => setTimeout(resolve, 320));
+    const saveCall = h1.sent.find(m => m.method === "tools/call" && m.params?.name === "save_state");
+    assert.ok(saveCall, "debounced save_state should be sent");
+    const saveStatePayload = JSON.parse(JSON.stringify(saveCall.params.arguments.state));
+    assert.deepEqual(saveStatePayload, { pick: ["a", "b"], qty: 7 });
+
+    const saved = panels.saveState(opened.job, saveStatePayload);
+    h1.postFromParent({ jsonrpc: "2.0", id: saveCall.id, result: { structuredContent: saved } });
+    assert.deepEqual(panels.read(opened.job, 0).state, { pick: ["a", "b"], qty: 7 });
+  } finally {
+    h1.cleanup();
+  }
+
+  // 2. Remount fresh panel from backend snapshot and verify "B" and qty=7 are restored + explicit share matches
+  const snapshot = panels.read(opened.job, 0);
+  const h2 = createPanelHarness(html);
+  try {
+    h2.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: opened.job, title: opened.title, program: snapshot.program, state: snapshot.state } },
+    });
+    const root2 = h2.elements.get("ui-root");
+    const btnB2 = findAll(root2, n => n.tagName === "BUTTON" && n.textContent === "B")[0];
+    const slider2 = findAll(root2, n => n.tagName === "INPUT" && n.type === "range")[0];
+    assert.equal(btnB2.getAttribute("aria-pressed"), "true", "remount must preserve MultiSelect B selection");
+    assert.equal(slider2.value, "7", "remount must preserve slider qty");
+
+    // 2a. Explicit share via ui/update-model-context
+    const shareBtn = findAll(root2, n => n.tagName === "BUTTON" && n.textContent === "Share")[0];
+    shareBtn.dispatch("click");
+    const ctxMsg = h2.sent.find(m => m.method === "ui/update-model-context");
+    assert.ok(ctxMsg, "actions.share should send ui/update-model-context");
+    assert.deepEqual(JSON.parse(JSON.stringify(ctxMsg.params.structuredContent.ccui.state)), { pick: ["a", "b"], qty: 7 });
+
+    // 2b. Host declines update-model-context -> fallback ui/message text must also include B and qty=7
+    h2.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: { isError: true } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const fallbackMsg = h2.sent.find(m => m.method === "ui/message");
+    assert.ok(fallbackMsg, "declined model-context should fall back to ui/message");
+    assert.match(fallbackMsg.params.content.text, /pick=\[a, b\]/);
+    assert.match(fallbackMsg.params.content.text, /qty=7/);
+  } finally {
+    h2.cleanup();
+  }
+
+  // 3. Oversized lists and arbitrary objects remain rejected
+  assert.throws(() => panels.saveState(opened.job, { pick: Array.from({ length: 49 }, (_, i) => `v${i}`) }), /bounded list|list/i);
+  assert.throws(() => panels.saveState(opened.job, { pick: [{ nested: { evil: true } }] }), /checklist|bounded/i);
+});
+
+test("CCUI v2 saveState validates 64-key quota atomically without mutating stateKeys on rejection", () => {
+  const panels = createCcuiPanels();
+  const initial = Object.fromEntries(Array.from({ length: 63 }, (_, i) => [`k${i}`, i]));
+  const opened = panels.open({ title: "Quota", jsx: `<Text>Quota</Text>`, state: initial });
+  assert.equal(Object.keys(panels.read(opened.job, 0).state).length, 63);
+
+  // Saving 2 new keys exceeds 64 -> must throw WITHOUT consuming the remaining 1-key slot
+  assert.throws(() => panels.saveState(opened.job, { extra1: 1, extra2: 2 }), /64/);
+  const afterReject = panels.read(opened.job, 0);
+  assert.equal(afterReject.revision, 0);
+  assert.equal(Object.keys(afterReject.state).length, 63);
+  assert.equal(afterReject.state.extra1, undefined);
+
+  // Subsequent valid 1-key save must still succeed
+  const ok = panels.saveState(opened.job, { extra3: 3 });
+  assert.equal(ok.revision, 1);
+  const afterAccept = panels.read(opened.job, 0);
+  assert.equal(Object.keys(afterAccept.state).length, 64);
+  assert.equal(afterAccept.state.extra3, 3);
+});
+
+test("CCUI v2 reconciles JSX DOM in place preserving slider identity during drag and text input focus across streaming updates", async () => {
+  const jsxV1 = `
+    const [qty, setQty] = useValue("qty", 2);
+    const [note, setNote] = useValue("note", "");
+    return (
+      <Stack gap={8}>
+        <Slider label="Qty" valueKey="qty" min={1} max={10} step={1} />
+        <Input label="Note" valueKey="note" placeholder="Type..." />
+        <Metric label="Double" value={qty * 2} />
+      </Stack>
+    );
+  `;
+  const jsxV2 = `
+    const [qty, setQty] = useValue("qty", 2);
+    const [note, setNote] = useValue("note", "");
+    return (
+      <Stack gap={8}>
+        <Alert title="Streaming">Inserted banner above live inputs</Alert>
+        <Slider label="Qty" valueKey="qty" min={1} max={10} step={1} />
+        <Input label="Note" valueKey="note" placeholder="Type..." />
+        <Metric label="Double" value={qty * 2} />
+      </Stack>
+    );
+  `;
+  const c1 = compileCcuiJsx(jsxV1, { final: false });
+  const c2 = compileCcuiJsx(jsxV2, { final: true });
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-reconcile", title: "Live", program: c1.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const sliderBefore = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+    const inputBefore = findAll(root, n => n.tagName === "INPUT" && n.type === "text")[0];
+    assert.ok(sliderBefore && inputBefore);
+
+    // Drag slider across 5 consecutive input events -> DOM node identity MUST remain identical
+    for (const nextVal of [3, 4, 5, 6, 7]) {
+      sliderBefore.value = String(nextVal);
+      sliderBefore.dispatch("input");
+      const sliderAfter = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+      assert.strictEqual(sliderAfter, sliderBefore, `slider DOM node replaced at value ${nextVal}`);
+      const metricVal = findAll(root, n => n.className === "ui-metric-value")[0]?.textContent;
+      assert.equal(metricVal, String(nextVal * 2));
+    }
+
+    // Focus text input, type into it, then deliver a streaming ccui-jsx update inserting <Alert> above it
+    inputBefore.focus();
+    inputBefore.value = "live typing";
+    inputBefore.dispatch("input");
+    assert.strictEqual(harness.context.document.activeElement, inputBefore);
+
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const readCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    assert.ok(readCall, "panel should poll read_updates");
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      id: readCall.id,
+      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: c2.program } },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const alertBanner = findAll(root, n => n.className?.includes("ui-alert"))[0];
+    assert.ok(alertBanner, "streaming update should mount Alert banner");
+    const sliderAfterStream = findAll(root, n => n.tagName === "INPUT" && n.type === "range")[0];
+    const inputAfterStream = findAll(root, n => n.tagName === "INPUT" && n.type === "text")[0];
+    assert.strictEqual(sliderAfterStream, sliderBefore, "slider DOM identity must survive streaming insert above it");
+    assert.strictEqual(inputAfterStream, inputBefore, "text input DOM identity must survive streaming insert above it");
+    assert.strictEqual(harness.context.document.activeElement, inputBefore, "text input focus must survive streaming insert");
+    assert.equal(inputAfterStream.value, "live typing");
+  } finally {
+    harness.cleanup();
+  }
 });

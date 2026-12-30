@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
+import { CCUI_UI_BYTES } from "./ui.mjs";
 
 const header = /^(?: {0,3})(`{3,}|~{3,})ccui ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})[ \t]*\r?$/;
 const legacyHeader = /^(?: {0,3})(`{3,}|~{3,})ccui[ \t]*\r?$/;
 const fence = /^(?: {0,3})(`{3,}|~{3,})/;
 const ccuiMarkerPattern = /[`~]{3}ccui/;
 const maxMarker = 96;
-const maxRecord = 2048;
+const legacyRecord = 2048;
+const maxRecord = CCUI_UI_BYTES;
+const dynamicRecord = value => value && typeof value === "object" && ["ui", "patch", "state"].some(key => Object.hasOwn(value, key));
 
 function openingFence(line) {
   const match = fence.exec(line);
@@ -64,6 +67,8 @@ function createReader(claim, publish, warn) {
   let job = null;
   let ccuiFence = null;
   let record = "";
+  let recordBytes = 0;
+  let recordHighSurrogate = false;
   let oversized = false;
   let offset = 0;
   let highSurrogate = false;
@@ -91,6 +96,19 @@ function createReader(claim, publish, warn) {
     } catch { return null; }
   }
 
+  function addRecord(part, keep = false) {
+    if (oversized) return false;
+    const first = part.charCodeAt(0), last = part.charCodeAt(part.length - 1);
+    recordBytes += Buffer.byteLength(part) - (recordHighSurrogate && first >= 0xdc00 && first <= 0xdfff ? 2 : 0);
+    recordHighSurrogate = last >= 0xd800 && last <= 0xdbff;
+    if (recordBytes <= maxRecord) { record += part;return true; }
+    record = keep ? record + part : "";oversized = true;return false;
+  }
+
+  function resetRecord() {
+    record = "";recordBytes = 0;recordHighSurrogate = false;oversized = false;
+  }
+
   function finishRecord() {
     if (oversized) {
       warn?.(job, "oversized_record");
@@ -100,11 +118,11 @@ function createReader(claim, publish, warn) {
     } else if (record.trim() !== "" && publish) {
       const value = parse(record);
       if (!value) warn?.(job, "invalid_json");
+      else if (record.length > legacyRecord && !dynamicRecord(value)) warn?.(job, "oversized_record");
       else if (value.job !== undefined && value.job !== job) warn?.(job, "job_mismatch");
       else publish(job, value);
     }
-    record = "";
-    oversized = false;
+    resetRecord();
   }
 
   function removedBefore(index, exclusiveEnd = false) {
@@ -137,12 +155,15 @@ function createReader(claim, publish, warn) {
       const emit = value => { advance(value); output += value; };
       const finishCandidate = (newline, complete = true) => {
         const raw = candidate + record + newline;
-        const value = record.length <= maxRecord ? parse(record) : null;
-        if (value?.job && claim(value.job)) {
-          job = value.job;
+        const overflow = oversized, value = !overflow ? parse(record) : null;
+        const id = overflow ? /^\s*\{\s*"job"\s*:\s*"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"/.exec(record)?.[1] : value?.job;
+        const claimed = id && (overflow || record.length <= legacyRecord || dynamicRecord(value)) && claim(id);
+        if (claimed) {
+          job = id;
           ccuiFence = candidateFence;
           advance(raw, true);
-          publish?.(job, value);
+          if (overflow) { if (complete) warn?.(job, "oversized_record"); }
+          else publish?.(job, value);
         } else {
           emit(raw);
           if (complete) {
@@ -154,7 +175,8 @@ function createReader(claim, publish, warn) {
         }
         candidate = "";
         candidateFence = null;
-        record = "";
+        resetRecord();
+        if (claimed && overflow && !complete) oversized = true;
       };
       const readLine = (line, newline, complete) => {
         const raw = line + newline;
@@ -192,16 +214,15 @@ function createReader(claim, publish, warn) {
         const complete = Boolean(newline) || final;
         cursor = newline ? end + 1 : end;
         if (candidate) {
-          record += part;
-          if (!complete && record.length <= maxRecord) continue;
+          const fits = addRecord(part, true);
+          if (!complete && fits) continue;
           finishCandidate(newline, complete);
           atStart = Boolean(newline);
           continue;
         }
         if (job) {
           advance(part + newline, true);
-          if (!oversized && record.length + part.length <= maxRecord) record += part;
-          else { record = ""; oversized = true; }
+          addRecord(part);
           if (complete) finishRecord();
           atStart = Boolean(newline);
           continue;

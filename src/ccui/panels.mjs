@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createCcuiProjection } from "./stream.mjs";
+import { alignCcuiRange, applyCcuiUiPatch, ccuiUiState, isCcuiStateKey, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -9,8 +10,6 @@ const maxTotalUpdates = CCUI_MAX_TOTAL_UPDATES;
 export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
 export const CCUI_METRIC_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
-const MAX_DECIMAL_EXPONENT_SPREAD = 24;
-
 const CLIENT_TOOL_CALL_TYPES = new Set([
   "function_call",
   "custom_tool_call",
@@ -31,70 +30,21 @@ const CLIENT_TOOL_OUTPUT_TYPES = new Set([
 const isLabel = value => typeof value === "string" && value.trim().length > 0 && value.length <= CCUI_LABEL_LIMIT;
 const numeric = value => Number.isFinite(value) && Math.abs(value) <= CCUI_VALUE_LIMIT;
 
-function parseDecimal(num) {
-  const normalized = Object.is(num, -0) ? "0" : String(num).toLowerCase();
-  const [mantissa, expPart] = normalized.split("e");
-  const baseExp = expPart ? Number(expPart) : 0;
-  const dot = mantissa.indexOf(".");
-  const digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
-  const fracLen = dot < 0 ? 0 : mantissa.length - dot - 1;
-  return { digits: BigInt(digits), exp: baseExp - fracLen };
-}
+const alignRange = alignCcuiRange;
 
-function formatDecimal(scaled, scale) {
-  if (scaled === 0n) return 0;
-  const negative = scaled < 0n;
-  const raw = (negative ? -scaled : scaled).toString();
-  let text;
-  if (scale >= 0) {
-    text = raw + "0".repeat(scale);
-  } else {
-    const shift = -scale;
-    text = raw.length > shift
-      ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}`
-      : `0.${"0".repeat(shift - raw.length)}${raw}`;
-  }
-  return Number(negative ? `-${text}` : text);
-}
-
-// Match the WHATWG HTML <input type="range"> step-mismatch sanitization algorithm
-// using exact base-10 arithmetic so server, model instructions, and browser agree.
-function alignRange(min, max, step, value) {
-  const parts = [min, max, step, value].map(parseDecimal);
-  const nonZero = parts.filter(p => p.digits !== 0n);
-  if (!nonZero.length) return null;
-  const minExp = Math.min(...nonZero.map(p => p.exp));
-  const maxExp = Math.max(...nonZero.map(p => p.exp));
-  if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp)
-    || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
-  const [minS, maxS, stepS, valS] = parts.map(p => (
-    p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp))
-  ));
-  if (stepS <= 0n || minS >= maxS || valS < minS || valS > maxS) return null;
-  const span = maxS - minS;
-  if (stepS > span) return null;
-  const maxK = span / stepS;
-  const diff = valS - minS;
-  const rem = diff % stepS;
-  let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
-  if (k > maxK) k = maxK;
-  const snappedS = minS + k * stepS;
-  const effectiveMaxS = minS + maxK * stepS;
-  const snapped = formatDecimal(snappedS, minExp);
-  const effectiveMax = formatDecimal(effectiveMaxS, minExp);
-  if (!numeric(snapped) || !numeric(effectiveMax)) return null;
-  return {
-    value: snapped,
-    adjustedFrom: snappedS === valS ? null : value,
-    effectiveMax,
-    maxReachable: effectiveMaxS === maxS,
-  };
-}
-
-function panelDefinition({ title, range, calculation } = {}) {
+function panelDefinition({ title, range, calculation, ui, state } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
   const definition = { title: title.trim() };
-  let adjustments = null;
+  let adjustments = null, uiKeys = null;
+  if (ui !== undefined) {
+    const validated = validateCcuiUi(ui);
+    const initial = validateCcuiState(state);
+    const defaults = ccuiUiState(validated.nodes, initial);
+    uiKeys = new Set([...validated.keys, ...defaults.keys]);
+    if (uiKeys.size > 64) throw Error("CCUI interface and initial state exceed 64 named keys.");
+    definition.ui = validated.nodes;
+    definition.state = { ...defaults.state };
+  } else if (state !== undefined) throw Error("CCUI state requires a composable interface.");
   if (range !== undefined) {
     const { label: name, min, max, step, value } = range ?? {};
     if (!isLabel(name) || ![min, max, step, value].every(numeric)) {
@@ -118,7 +68,44 @@ function panelDefinition({ title, range, calculation } = {}) {
     }
     definition.calculation = { label: name.trim(), metricKey, operation };
   }
-  return { definition, adjustments };
+  return { definition, adjustments, uiKeys };
+}
+
+function dynamicPanel(panel) {
+  if (Array.isArray(panel.ui)) return;
+  panel.ui = [];
+  panel.state = Object.fromEntries([...panel.rows].filter(([name]) => isCcuiStateKey(name)).map(([name, row]) => [name, row.value]));
+  panel.stateKeys = new Set(Object.keys(panel.state));
+  panel.uiRevision = 0;
+  panel.stateRevision = 0;
+}
+
+function mergeUi(panel, validated, { preserve = true } = {}) {
+  const defaults = ccuiUiState(validated.nodes);
+  const current = new Set([...validated.keys, ...defaults.keys]);
+  if (preserve) for (const name of panel.stateKeys || []) if (isCcuiStateKey(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
+  if (current.size > 64) throw Error("CCUI interface and state exceed 64 named keys.");
+  const next = {};
+  for (const name of current) if (panel.state && Object.hasOwn(panel.state, name)) next[name] = panel.state[name];
+  for (const [name, value] of Object.entries(defaults.state)) if (!Object.hasOwn(next, name)) next[name] = value;
+  panel.ui = validated.nodes;
+  panel.state = normalizeCcuiState(validated.nodes, next);
+  panel.stateKeys = current;
+}
+
+function changedState(panel, value, bump = true) {
+  value = normalizeCcuiState(panel.ui, value);
+  const next = { ...panel.state };
+  let changed = false;
+  for (const [name, item] of Object.entries(value)) {
+    if (Object.hasOwn(next, name) && next[name] === item) continue;
+    next[name] = item;
+    changed = true;
+  }
+  if (!changed) return false;
+  panel.state = next;
+  if (bump) panel.stateRevision = ++panel.revision;
+  return true;
 }
 
 export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input } = {}) {
@@ -173,7 +160,7 @@ export function createCcuiPanels(now = Date.now) {
     return null;
   }
   function openEntry(args = {}) {
-    const { definition, adjustments } = panelDefinition(args);
+    const { definition, adjustments, uiKeys } = panelDefinition(args);
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const job = randomUUID();
@@ -189,6 +176,7 @@ export function createCcuiPanels(now = Date.now) {
       unclosed: false,
       scope: null,
       continuation: null,
+      ...(Array.isArray(definition.ui) ? { ui: definition.ui, state: definition.state, stateKeys: uiKeys, uiRevision: 0, stateRevision: 0 } : {}),
     });
     return { data: { job, ...definition }, adjustments };
   }
@@ -209,13 +197,26 @@ export function createCcuiPanels(now = Date.now) {
       }
       patches.sort((a, b) => a.revision - b.revision);
       const truncated = panel.dropped > 0;
+      const dynamic = Array.isArray(panel.ui);
       return {
         patches,
         status: panel.status,
         ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
         ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
         ...(panel.unclosed ? { unclosed: true } : {}),
+        ...(dynamic ? { revision: panel.revision } : {}),
+        ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
+        ...(dynamic && (since === 0 || panel.stateRevision > since) ? { state: { ...panel.state } } : {}),
       };
+    },
+    saveState(job, state) {
+      if (typeof job !== "string") throw Error("Invalid CCUI panel.");
+      const panel = get(job);
+      if (!panel || !Array.isArray(panel.ui)) return { status: panel ? "unavailable" : "expired" };
+      const value = validateCcuiState(state, panel.stateKeys);
+      if (!value) throw Error("CCUI state is required.");
+      changedState(panel, value);
+      return { status: panel.status, revision: panel.revision };
     },
     projection(requestContext = null) {
       if (!panels.size) return null;
@@ -264,6 +265,47 @@ export function createCcuiPanels(now = Date.now) {
         patch(job, raw) {
           const panel = claimed.get(job);
           if (!panel || panel.status !== "live") return;
+          const dynamic = raw && (raw.ui !== undefined || raw.patch !== undefined || raw.state !== undefined);
+          if (dynamic) {
+            if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1;return; }
+            try {
+              const candidate = { ...panel, state: panel.state ? { ...panel.state } : undefined,
+                stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined };
+              let uiChanged = false, stateChanged = false;
+              if (raw.ui !== undefined) {
+                const validated = validateCcuiUi(raw.ui);
+                dynamicPanel(candidate);
+                if (JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
+                  mergeUi(candidate, validated);
+                  uiChanged = true;
+                }
+              }
+              if (raw.patch !== undefined) {
+                if (!Array.isArray(candidate.ui)) throw Error("CCUI patch requires an interface.");
+                const validated = applyCcuiUiPatch(candidate.ui, raw.patch);
+                mergeUi(candidate, validated);
+                uiChanged = true;
+              }
+              if (raw.state !== undefined) {
+                dynamicPanel(candidate);
+                const explicit = validateCcuiState(raw.state);
+                if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
+                if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
+                const accepted = validateCcuiState(explicit, candidate.stateKeys);
+                stateChanged = changedState(candidate, accepted || {}, false);
+              }
+              if (uiChanged || stateChanged) {
+                panel.ui = candidate.ui;
+                panel.state = candidate.state;
+                panel.stateKeys = candidate.stateKeys;
+                panel.totalUpdates += 1;
+                panel.revision += 1;
+                if (uiChanged) panel.uiRevision = panel.revision;
+                if (stateChanged) panel.stateRevision = panel.revision;
+              }
+            } catch { panel.ignored += 1; }
+            return;
+          }
           const { key, label, value } = raw ?? {};
           if (typeof key !== "string" || !CCUI_METRIC_KEY.test(key) || !isLabel(label) || !numeric(value)) {
             panel.ignored += 1;
@@ -276,6 +318,10 @@ export function createCcuiPanels(now = Date.now) {
           panel.totalUpdates += 1;
           panel.revision += 1;
           panel.rows.set(key, { revision: panel.revision, key, label: label.trim(), value });
+          if (Array.isArray(panel.ui) && isCcuiStateKey(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
+            panel.stateKeys.add(key);
+            if (changedState(panel, { [key]: value }, false)) panel.stateRevision = panel.revision;
+          }
         },
         warn(job, kind) {
           const panel = claimed.get(job);

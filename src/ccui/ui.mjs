@@ -1,0 +1,375 @@
+export const CCUI_UI_TYPES = Object.freeze([
+  "stack", "row", "grid", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram",
+]);
+export const CCUI_UI_NODES = 96;
+export const CCUI_UI_DEPTH = 8;
+export const CCUI_UI_BYTES = 32 * 1024;
+export const CCUI_UI_REQUEST_BYTES = 64 * 1024;
+export const CCUI_UI_STATE_KEYS = 64;
+export const CCUI_UI_TEXT = 1000;
+export const CCUI_UI_OPERATIONS = Object.freeze(["add", "subtract", "multiply", "divide", "min", "max", "round", "clamp", "if", "eq", "gt", "gte", "lt", "lte", "and", "or", "not"]);
+
+const keyPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const reserved = new Set(["constructor", "prototype", "__proto__"]);
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const numeric = value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 1e12;
+const string = (value, max = CCUI_UI_TEXT) => typeof value === "string" && value.length <= max;
+const key = value => typeof value === "string" && keyPattern.test(value) && !reserved.has(value.toLowerCase());
+export const isCcuiStateKey = key;
+const tones = new Set(["muted", "good", "warn", "bad"]);
+const MAX_DECIMAL_EXPONENT_SPREAD = 24;
+
+function parseDecimal(num) {
+  const normalized = Object.is(num, -0) ? "0" : String(num).toLowerCase();
+  const [mantissa, expPart] = normalized.split("e"), baseExp = expPart ? Number(expPart) : 0;
+  const dot = mantissa.indexOf("."), digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+  return { digits: BigInt(digits), exp: baseExp - (dot < 0 ? 0 : mantissa.length - dot - 1) };
+}
+function formatDecimal(scaled, scale) {
+  if (scaled === 0n) return 0;
+  const negative = scaled < 0n, raw = (negative ? -scaled : scaled).toString();
+  let text;
+  if (scale >= 0) text = raw + "0".repeat(scale);
+  else { const shift = -scale;text = raw.length > shift ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}` : `0.${"0".repeat(shift - raw.length)}${raw}`; }
+  return Number(negative ? `-${text}` : text);
+}
+export function alignCcuiRange(min, max, step, value) {
+  const parts = [min, max, step, value].map(parseDecimal), nonZero = parts.filter(part => part.digits !== 0n);
+  if (!nonZero.length) return null;
+  const minExp = Math.min(...nonZero.map(part => part.exp)), maxExp = Math.max(...nonZero.map(part => part.exp));
+  if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp) || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
+  const [minS, maxS, stepS, valS] = parts.map(part => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp)));
+  if (stepS <= 0n || minS >= maxS || valS < minS || valS > maxS || stepS > maxS - minS) return null;
+  const maxK = (maxS - minS) / stepS, diff = valS - minS, rem = diff % stepS;
+  let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);if (k > maxK) k = maxK;
+  const snappedS = minS + k * stepS, effectiveMaxS = minS + maxK * stepS;
+  const snapped = formatDecimal(snappedS, minExp), effectiveMax = formatDecimal(effectiveMaxS, minExp);
+  if (!numeric(snapped) || !numeric(effectiveMax)) return null;
+  return { value: snapped, adjustedFrom: snappedS === valS ? null : value, effectiveMax, maxReachable: effectiveMaxS === maxS };
+}
+const layouts = new Set(["stack", "row", "grid"]);
+const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
+const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "nodes", "edges"]);
+const byType = {
+  stack: ["children", "gap", "align"], row: ["children", "gap", "align", "wrap"], grid: ["children", "columns", "gap", "align"],
+  heading: ["text", "level", "tone"], text: ["text", "tone"], metric: ["label", "value", "unit", "tone", "key"],
+  slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled"],
+  input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled"], textarea: ["label", "key", "value", "placeholder", "disabled"],
+  checkbox: ["label", "key", "value", "disabled"], switch: ["label", "key", "value", "disabled"],
+  select: ["label", "key", "value", "options", "disabled"], tabs: ["label", "key", "value", "options", "disabled"], radio: ["label", "key", "value", "options", "disabled"],
+  button: ["label", "action", "variant", "disabled"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit"],
+  table: ["label", "columns", "rows"], progress: ["label", "value", "max", "tone"], badge: ["text", "tone"], divider: [],
+  accordion: ["title", "children", "open", "key"], image: ["src", "alt"], diagram: ["label", "nodes", "edges"],
+};
+
+function fail(message) { throw Error(message); }
+function field(value, name, limit = CCUI_UI_TEXT) {
+  if (!string(value, limit)) fail(`CCUI ${name} must be text of at most ${limit} characters.`);
+  return value;
+}
+function finite(value, name) {
+  if (!numeric(value)) fail(`CCUI ${name} must be a finite number within ±1e12.`);
+  return value;
+}
+function scalar(value, name = "state value") {
+  if (typeof value === "boolean" || numeric(value) || string(value)) return value;
+  fail(`CCUI ${name} must be text, a finite number, or a boolean.`);
+}
+function ref(value, keys) {
+  if (!key(value)) fail("CCUI state keys must match [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63} and cannot be reserved names.");
+  keys?.add(value);
+  return value;
+}
+function expression(value, keys, depth = 0) {
+  if (depth > 8) fail("CCUI expressions are too deep.");
+  if (typeof value === "boolean" || numeric(value) || string(value) || value === null) return value;
+  if (!object(value)) fail("CCUI values must be text, numbers, booleans, state references, or safe expressions.");
+  const names = Object.keys(value);
+  if (names.length === 1 && names[0] === "ref") return { ref: ref(value.ref, keys) };
+  if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !CCUI_UI_OPERATIONS.includes(value.op)
+    || !Array.isArray(value.args) || value.args.length > 8) fail("CCUI expression is not supported.");
+  if (["not", "round"].includes(value.op) && value.args.length !== 1
+    || ["subtract", "divide", "eq", "gt", "gte", "lt", "lte"].includes(value.op) && value.args.length !== 2
+    || value.op === "clamp" && value.args.length !== 3
+    || value.op === "if" && value.args.length !== 3
+    || ["add", "multiply", "min", "max", "and", "or"].includes(value.op) && value.args.length < 2) fail("CCUI expression has invalid arguments.");
+  return { op: value.op, args: value.args.map(item => expression(item, keys, depth + 1)) };
+}
+function state(value, keys = new Set()) {
+  if (value === undefined) return undefined;
+  if (!object(value) || Object.keys(value).length > CCUI_UI_STATE_KEYS) fail("CCUI state must contain at most 64 named scalar values.");
+  const output = Object.create(null);
+  for (const [name, item] of Object.entries(value)) {
+    ref(name, keys);
+    output[name] = scalar(item);
+  }
+  return output;
+}
+function options(value) {
+  if (!Array.isArray(value) || !value.length || value.length > 32) fail("CCUI choices must contain 1–32 options.");
+  const seen = new Set();
+  return value.map(item => {
+    const entry = typeof item === "string" ? { label: item, value: item } : item;
+    if (!object(entry) || Object.keys(entry).some(name => !["label", "value"].includes(name)) || !string(entry.label, 100) || !entry.label.trim()
+      || !(string(entry.value, 100) || numeric(entry.value) || typeof entry.value === "boolean")) fail("CCUI choice has invalid fields.");
+    const id = String(entry.value);
+    if (seen.has(id)) fail("CCUI choices must have distinct values.");
+    seen.add(id);
+    return { label: entry.label, value: entry.value };
+  });
+}
+function action(value, keys) {
+  if (!object(value) || Object.keys(value).some(name => !["set", "toggle", "share", "message"].includes(name))
+    || !Object.keys(value).length) fail("CCUI action is invalid.");
+  const result = {};
+  if (value.set !== undefined) {
+    if (!object(value.set) || Object.keys(value.set).length > CCUI_UI_STATE_KEYS) fail("CCUI action state is invalid.");
+    result.set = Object.create(null);
+    for (const [name, item] of Object.entries(value.set)) result.set[ref(name, keys)] = expression(item, keys);
+  }
+  if (value.toggle !== undefined) result.toggle = ref(value.toggle, keys);
+  if (value.share !== undefined) {
+    if (typeof value.share !== "boolean") fail("CCUI share action must be boolean.");
+    result.share = value.share;
+  }
+  if (value.message !== undefined) result.message = typeof value.message === "string" ? field(value.message, "action message", 500) : expression(value.message, keys);
+  return result;
+}
+function series(value, keys) {
+  if (!Array.isArray(value) || value.length > 8) fail("CCUI chart series must contain at most 8 series.");
+  return value.map(item => {
+    if (!object(item) || Object.keys(item).some(name => !["label", "values"].includes(name)) || !string(item.label, 100)
+      || !Array.isArray(item.values) || item.values.length > 64) fail("CCUI chart series is invalid.");
+    return { label: item.label, values: item.values.map(entry => expression(entry, keys)) };
+  });
+}
+function columns(value) {
+  if (!Array.isArray(value) || !value.length || value.length > 12) fail("CCUI tables need 1–12 columns.");
+  const seen = new Set();
+  return value.map(item => {
+    if (!object(item) || Object.keys(item).some(name => !["key", "label"].includes(name)) || !key(item.key) || !string(item.label, 100)) fail("CCUI table column is invalid.");
+    if (seen.has(item.key)) fail("CCUI table columns must be distinct.");
+    seen.add(item.key);
+    return { key: item.key, label: item.label };
+  });
+}
+function rows(value, columns, keys) {
+  if (!Array.isArray(value) || value.length > 64) fail("CCUI tables allow at most 64 rows.");
+  return value.map(item => {
+    if (!object(item) || Object.keys(item).length > columns.length) fail("CCUI table row is invalid.");
+    const output = Object.create(null);
+    for (const [name, entry] of Object.entries(item)) {
+      if (!columns.some(column => column.key === name)) fail("CCUI table row names must match a column.");
+      output[name] = expression(entry, keys);
+    }
+    return output;
+  });
+}
+function diagramNodes(value) {
+  if (!Array.isArray(value) || value.length > 32) fail("CCUI diagrams allow at most 32 nodes.");
+  const seen = new Set();
+  return value.map(item => {
+    if (!object(item) || Object.keys(item).some(name => !["id", "label", "x", "y"].includes(name)) || !key(item.id) || !string(item.label, 100)
+      || !numeric(item.x) || !numeric(item.y) || item.x < 0 || item.y < 0 || item.x > 1000 || item.y > 1000) fail("CCUI diagram node is invalid.");
+    if (seen.has(item.id)) fail("CCUI diagram node IDs must be distinct.");
+    seen.add(item.id);
+    return { id: item.id, label: item.label, x: item.x, y: item.y };
+  });
+}
+function diagramEdges(value, nodes) {
+  if (!Array.isArray(value) || value.length > 64) fail("CCUI diagrams allow at most 64 edges.");
+  const ids = new Set(nodes.map(item => item.id));
+  return value.map(item => {
+    if (!object(item) || Object.keys(item).some(name => !["from", "to", "label"].includes(name)) || !ids.has(item.from) || !ids.has(item.to)
+      || item.label !== undefined && !string(item.label, 100)) fail("CCUI diagram edge is invalid.");
+    return { from: item.from, to: item.to, ...(item.label !== undefined ? { label: item.label } : {}) };
+  });
+}
+
+export function validateCcuiUi(value) {
+  if (!Array.isArray(value) || value.length > CCUI_UI_NODES || Buffer.byteLength(JSON.stringify(value)) > CCUI_UI_BYTES) fail("CCUI interface exceeds its node or byte limit.");
+  const ids = new Set(), keys = new Set();let count = 0;
+  function node(value, depth) {
+    if (!object(value) || depth > CCUI_UI_DEPTH || ++count > CCUI_UI_NODES) fail("CCUI interface is too deep or has too many nodes.");
+    if (!key(value.id) || !CCUI_UI_TYPES.includes(value.type)) fail("CCUI node needs a unique ID and a supported type.");
+    if (ids.has(value.id)) fail("CCUI node IDs must be unique.");
+    ids.add(value.id);
+    if (Object.keys(value).some(name => !fields.has(name) || !["id", "type", ...byType[value.type]].includes(name))) fail(`CCUI ${value.type} contains an unsupported field.`);
+    const next = { id: value.id, type: value.type };
+    if (value.key !== undefined) {
+      if (!controls.has(value.type) && !["chart", "metric", "accordion"].includes(value.type)) fail("CCUI key is only valid on a control, metric, chart, or accordion.");
+      next.key = ref(value.key, keys);
+    } else if (value.type === "accordion") ref(value.id, keys);
+    if (value.children !== undefined) {
+      if (!Array.isArray(value.children)) fail("CCUI children must be an array.");
+      next.children = value.children.map(child => node(child, depth + 1));
+    }
+    if (value.label !== undefined) next.label = field(value.label, "label", 100);
+    if (value.title !== undefined) next.title = field(value.title, "title", 100);
+    if (value.alt !== undefined) next.alt = field(value.alt, "alt", 200);
+    if (value.placeholder !== undefined) next.placeholder = field(value.placeholder, "placeholder", 200);
+    if (value.unit !== undefined) next.unit = field(value.unit, "unit", 32);
+    if (value.text !== undefined) next.text = expression(value.text, keys);
+    if (value.value !== undefined) next.value = expression(value.value, keys);
+    if (value.disabled !== undefined) next.disabled = expression(value.disabled, keys);
+    for (const name of ["min", "max", "step", "height", "gap"]) if (value[name] !== undefined) next[name] = finite(value[name], name);
+    if (value.step !== undefined && value.step <= 0) fail("CCUI step must be positive.");
+    if (value.min !== undefined && value.max !== undefined && value.min >= value.max) fail("CCUI min must be smaller than max.");
+    if (value.height !== undefined && (value.height < 100 || value.height > 400)) fail("CCUI chart height must be 100–400.");
+    if (value.gap !== undefined && (value.gap < 0 || value.gap > 32)) fail("CCUI gap must be 0–32.");
+    if (value.inputType !== undefined) {
+      if (!["text", "number", "date", "time"].includes(value.inputType)) fail("CCUI input type is invalid.");
+      next.inputType = value.inputType;
+    }
+    if (value.kind !== undefined) {
+      if (!["line", "bar"].includes(value.kind)) fail("CCUI chart kind is invalid.");
+      next.kind = value.kind;
+    }
+    if (value.variant !== undefined) {
+      if (!["primary", "secondary", "ghost"].includes(value.variant)) fail("CCUI button variant is invalid.");
+      next.variant = value.variant;
+    }
+    if (value.tone !== undefined) {
+      if (!tones.has(value.tone)) fail("CCUI tone is invalid.");
+      next.tone = value.tone;
+    }
+    if (value.level !== undefined) {
+      if (![1, 2, 3].includes(value.level)) fail("CCUI heading level must be 1–3.");
+      next.level = value.level;
+    }
+    if (value.columns !== undefined) {
+      if (value.type === "table") next.columns = columns(value.columns);
+      else if (value.type === "grid" && Number.isInteger(value.columns) && value.columns >= 1 && value.columns <= 4) next.columns = value.columns;
+      else fail("CCUI columns are invalid for this node.");
+    }
+    if (value.align !== undefined) {
+      if (!["start", "center", "end", "stretch"].includes(value.align)) fail("CCUI alignment is invalid.");
+      next.align = value.align;
+    }
+    for (const name of ["wrap", "open"]) if (value[name] !== undefined) {
+      if (typeof value[name] !== "boolean") fail(`CCUI ${name} must be boolean.`);
+      next[name] = value[name];
+    }
+    if (value.options !== undefined) next.options = options(value.options);
+    if (value.action !== undefined) next.action = action(value.action, keys);
+    if (value.labels !== undefined) {
+      if (!Array.isArray(value.labels) || value.labels.length > 64 || value.labels.some(item => !string(item, 100))) fail("CCUI chart labels are invalid.");
+      next.labels = value.labels.slice();
+    }
+    if (value.series !== undefined) next.series = series(value.series, keys);
+    if (value.data !== undefined) {
+      if (!Array.isArray(value.data) || value.data.length > 64) fail("CCUI chart data is invalid.");
+      next.data = value.data.map(item => {
+        if (!object(item) || Object.keys(item).some(name => !["label", "value"].includes(name)) || !string(item.label, 100)) fail("CCUI chart datum is invalid.");
+        return { label: item.label, value: expression(item.value, keys) };
+      });
+    }
+    if (value.rows !== undefined) {
+      if (!next.columns) fail("CCUI table rows require columns.");
+      next.rows = rows(value.rows, next.columns, keys);
+    }
+    if (value.nodes !== undefined) next.nodes = diagramNodes(value.nodes);
+    if (value.edges !== undefined) {
+      if (!next.nodes) fail("CCUI diagram edges require nodes.");
+      next.edges = diagramEdges(value.edges, next.nodes);
+    }
+    if (value.src !== undefined) {
+      if (!string(value.src, 32 * 1024) || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(value.src)) fail("CCUI images must be embedded PNG, JPEG, WebP, or GIF data.");
+      next.src = value.src;
+    }
+    if (layouts.has(value.type) && !Array.isArray(value.children)) fail("CCUI layout needs children.");
+    if (controls.has(value.type) && (!key(value.key) || value.label === undefined)) fail("CCUI controls require a key and label.");
+    if (value.type === "slider") {
+      if (value.min === undefined || value.max === undefined || value.step === undefined) fail("CCUI sliders require min, max, and step.");
+      const aligned = alignCcuiRange(value.min, value.max, value.step, numeric(value.value) ? Math.min(value.max, Math.max(value.min, value.value)) : value.min);
+      if (!aligned) fail("CCUI slider has an invalid step grid.");
+      if (numeric(value.value)) next.value = aligned.value;
+      next.max = aligned.effectiveMax;
+    }
+    if (["select", "tabs", "radio"].includes(value.type) && !next.options) fail("CCUI choices require options.");
+    if (value.type === "button" && !next.label) fail("CCUI buttons require a label.");
+    if (value.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
+    if (value.type === "table" && !next.columns) fail("CCUI tables require columns.");
+    if (value.type === "image" && !next.src) fail("CCUI images require embedded data.");
+    if (value.type === "diagram" && !next.nodes) fail("CCUI diagrams require nodes.");
+    return next;
+  }
+  const nodes = value.map(item => node(item, 1));
+  if (keys.size > CCUI_UI_STATE_KEYS) fail("CCUI interface references more than 64 state keys.");
+  return { nodes, keys };
+}
+
+export function validateCcuiState(value, allowed) {
+  const keys = new Set();
+  const output = state(value, keys);
+  if (output && allowed) for (const name of keys) if (!allowed.has(name)) fail(`CCUI state key ${name} is not declared by this panel.`);
+  return output;
+}
+
+export function normalizeCcuiState(nodes, state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  const next = { ...state };
+  function visit(node) {
+    if (node?.type === "slider" && key(node.key) && numeric(next[node.key]) && numeric(node.min) && numeric(node.max) && numeric(node.step)) {
+      const aligned = alignCcuiRange(node.min, node.max, node.step, Math.min(node.max, Math.max(node.min, next[node.key])));
+      if (aligned) next[node.key] = aligned.value;
+    }
+    if (Array.isArray(node?.children)) node.children.forEach(visit);
+  }
+  if (Array.isArray(nodes)) nodes.forEach(visit);
+  return next;
+}
+
+export function ccuiUiState(nodes, initial) {
+  const keys = new Set();
+  const defaults = Object.create(null);
+  function visit(node) {
+    if (node.key) keys.add(node.key);
+    if (node.type === "accordion" && !node.key) { keys.add(node.id);defaults[node.id] = node.open === true; }
+    if (node.type === "accordion" && node.key && node.open !== undefined) defaults[node.key] = node.open;
+    if (node.key && node.value !== undefined && (typeof node.value === "boolean" || numeric(node.value) || string(node.value))) defaults[node.key] = node.value;
+    if (node.key && node.value === undefined && node.type === "slider" && numeric(node.min)) defaults[node.key] = node.min;
+    if (node.key && node.value === undefined && ["checkbox", "switch"].includes(node.type)) defaults[node.key] = false;
+    if (node.key && node.value === undefined && ["select", "tabs", "radio"].includes(node.type) && node.options?.length) defaults[node.key] = node.options[0].value;
+    if (node.children) node.children.forEach(visit);
+  }
+  nodes.forEach(visit);
+  if (initial) for (const [name, value] of Object.entries(initial)) { ref(name, keys); defaults[name] = value; }
+  const normalized = normalizeCcuiState(nodes, defaults);
+  for (const [name, value] of Object.entries(normalized)) defaults[name] = value;
+  return { state: defaults, keys };
+}
+
+export function applyCcuiUiPatch(nodes, patch) {
+  if (!object(patch) || Object.keys(patch).some(name => !["id", "set"].includes(name)) || !key(patch.id) || !object(patch.set) || !Object.keys(patch.set).length) fail("CCUI patch must name a node and provide fields.");
+  let found = false;
+  function visit(node) {
+    if (node.id === patch.id) {
+      found = true;
+      if (patch.set.id !== undefined && patch.set.id !== node.id || patch.set.type !== undefined && patch.set.type !== node.type) fail("CCUI patches cannot change node IDs or types.");
+      return { ...node, ...patch.set };
+    }
+    return node.children ? { ...node, children: node.children.map(visit) } : node;
+  }
+  const next = nodes.map(visit);
+  if (!found) fail("CCUI patch node does not exist.");
+  return validateCcuiUi(next);
+}
+
+const valueSchema = { anyOf: [{ type: "string", maxLength: CCUI_UI_TEXT }, { type: "number" }, { type: "boolean" }, { type: "null" }, { type: "object", properties: { ref: { type: "string" }, op: { type: "string", enum: CCUI_UI_OPERATIONS }, args: { type: "array", maxItems: 8, items: { type: "object", additionalProperties: true } } }, additionalProperties: false }] };
+const stateSchema = { type: "object", maxProperties: CCUI_UI_STATE_KEYS, additionalProperties: { anyOf: [{ type: "string", maxLength: CCUI_UI_TEXT }, { type: "number" }, { type: "boolean" }] } };
+const optionSchema = { type: "object", properties: { label: { type: "string" }, value: { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] } }, required: ["label", "value"], additionalProperties: false };
+const seriesSchema = { type: "object", properties: { label: { type: "string" }, values: { type: "array", maxItems: 64, items: valueSchema } }, required: ["label", "values"], additionalProperties: false };
+const datumSchema = { type: "object", properties: { label: { type: "string" }, value: valueSchema }, required: ["label", "value"], additionalProperties: false };
+const columnSchema = { type: "object", properties: { key: { type: "string", pattern: keyPattern.source }, label: { type: "string" } }, required: ["key", "label"], additionalProperties: false };
+const diagramNodeSchema = { type: "object", properties: { id: { type: "string", pattern: keyPattern.source }, label: { type: "string" }, x: { type: "number" }, y: { type: "number" } }, required: ["id", "label", "x", "y"], additionalProperties: false };
+const edgeSchema = { type: "object", properties: { from: { type: "string" }, to: { type: "string" }, label: { type: "string" } }, required: ["from", "to"], additionalProperties: false };
+const actionSchema = { type: "object", properties: { set: { type: "object", additionalProperties: valueSchema }, toggle: { type: "string" }, share: { type: "boolean" }, message: valueSchema }, additionalProperties: false };
+export const ccuiUiSchema = { type: "array", maxItems: CCUI_UI_NODES, description: "Composable panel nodes. IDs are stable. Use children for layout and named state keys for linked controls.", items: { type: "object", properties: {
+  id: { type: "string", pattern: keyPattern.source }, type: { type: "string", enum: CCUI_UI_TYPES }, children: { type: "array", items: { type: "object", additionalProperties: true } },
+  label: { type: "string" }, text: valueSchema, value: valueSchema, key: { type: "string", pattern: keyPattern.source }, min: { type: "number" }, max: { type: "number" }, step: { type: "number" }, unit: { type: "string" },
+  placeholder: { type: "string" }, inputType: { type: "string", enum: ["text", "number", "date", "time"] }, options: { type: "array", items: { anyOf: [{ type: "string" }, optionSchema] } }, action: actionSchema, variant: { type: "string" }, disabled: valueSchema,
+  kind: { type: "string", enum: ["line", "bar"] }, labels: { type: "array", items: { type: "string" } }, series: { type: "array", items: seriesSchema }, data: { type: "array", items: datumSchema }, height: { type: "number" }, columns: { anyOf: [{ type: "integer" }, { type: "array", items: columnSchema }] }, rows: { type: "array", items: { type: "object", additionalProperties: true } },
+  tone: { type: "string", enum: [...tones] }, level: { type: "integer" }, gap: { type: "number" }, align: { type: "string" }, wrap: { type: "boolean" }, title: { type: "string" }, open: { type: "boolean" }, src: { type: "string" }, alt: { type: "string" }, nodes: { type: "array", items: diagramNodeSchema }, edges: { type: "array", items: edgeSchema },
+}, required: ["id", "type"], additionalProperties: false } };
+export const ccuiStateSchema = stateSchema;

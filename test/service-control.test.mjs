@@ -201,7 +201,9 @@ test("the WebUI keeps CCUI off by default, registers Codex on enable, and blocks
   assert.ok(enabled.startsWith(original));
   assert.equal(parseCodexToml(enabled).mcp_servers.ccui.url, "http://127.0.0.1:2077/mcp/ccui");
   assert.equal(createServiceControl({ home, env, adapterPort: 2077 }).codexCcuiEnabled(), true);
-  assert.equal((await mcp("tools/list")).result.tools.length, 2);
+  const tools = (await mcp("tools/list")).result.tools;
+  assert.deepEqual(tools.map(tool => tool.name), ["open_panel", "read_updates", "save_state"]);
+  assert.deepEqual(tools.find(tool => tool.name === "save_state")._meta.ui.visibility, ["app"]);
   const { job } = (await open()).result.structuredContent;
   assert.ok(job);
   assert.equal((await set(false)).effective.codex_ccui_enabled.value, false);

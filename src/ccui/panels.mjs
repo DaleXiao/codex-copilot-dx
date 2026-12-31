@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { extractSessionImagePaths, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
+import { extractSessionImageClaims, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
 import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
@@ -203,12 +203,22 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     }
   }
   const effectiveAssetInput = Array.isArray(assetInput) ? assetInput : input;
+  const sessionImageClaims = extractSessionImageClaims(effectiveAssetInput);
+  const sessionImagePaths = [];
+  const seenPaths = new Set();
+  for (const { savedPath } of sessionImageClaims) {
+    if (!seenPaths.has(savedPath)) {
+      seenPaths.add(savedPath);
+      sessionImagePaths.push(savedPath);
+    }
+  }
   return {
     sourceScope: typeof sourceScope === "string" ? sourceScope : "",
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
-    sessionImagePaths: extractSessionImagePaths(effectiveAssetInput),
+    sessionImageClaims,
+    sessionImagePaths,
     toolOutputSavedPaths: extractToolOutputSavedPaths(input),
   };
 }
@@ -248,8 +258,11 @@ export function ccuiResponseOutcome(response) {
       const id = item.call_id || item.id;
       if (typeof id === "string" && id) {
         (pendingCallIds ??= new Set()).add(id);
-        if (isCcuiImagegenCall(item) && typeof item.call_id === "string" && item.call_id) {
-          (pendingImagegenCallIds ??= new Set()).add(item.call_id);
+        if (isCcuiImagegenCall(item) && typeof item.call_id === "string") {
+          const normalizedImagegenCallId = item.call_id.trim();
+          if (normalizedImagegenCallId && normalizedImagegenCallId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(normalizedImagegenCallId)) {
+            (pendingImagegenCallIds ??= new Set()).add(normalizedImagegenCallId);
+          }
         }
       }
     }
@@ -473,25 +486,28 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       const registerPanelAssets = (panel, pendingImagegenCallIds = null) => {
         if (!assetStore) return;
         const effectiveSession = panel.scope?.sessionId ?? reqSession;
-        const paths = [];
+        const claims = [];
         const seen = new Set();
-        const addPath = value => {
-          if (typeof value === "string" && value && !seen.has(value)) {
-            seen.add(value);
-            paths.push(value);
-          }
+        const addClaim = (callId, savedPath) => {
+          if (typeof callId !== "string" || !callId || typeof savedPath !== "string" || !savedPath) return;
+          const key = `${callId}\0${savedPath}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          claims.push({ callId, savedPath });
         };
-        if (Array.isArray(requestContext?.sessionImagePaths)) {
-          for (const p of requestContext.sessionImagePaths) addPath(p);
+        if (Array.isArray(requestContext?.sessionImageClaims)) {
+          for (const claim of requestContext.sessionImageClaims) {
+            if (claim && typeof claim === "object") addClaim(claim.callId, claim.savedPath);
+          }
         }
         if (pendingImagegenCallIds?.size && requestContext?.toolOutputSavedPaths?.size) {
           for (const callId of pendingImagegenCallIds) {
             const callPaths = requestContext.toolOutputSavedPaths.get(callId);
-            if (Array.isArray(callPaths)) for (const p of callPaths) addPath(p);
+            if (Array.isArray(callPaths)) for (const p of callPaths) addClaim(callId, p);
           }
         }
-        if (paths.length) {
-          assetStore.registerPaths(panel, paths, effectiveSession);
+        if (claims.length) {
+          assetStore.registerPaths(panel, claims, effectiveSession);
         }
       };
       if (requestContext && reqSource !== null) {

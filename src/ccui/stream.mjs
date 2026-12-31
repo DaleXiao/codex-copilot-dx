@@ -349,13 +349,16 @@ function createReader(claim, publish, warn) {
 
 export function createCcuiProjection({ claim, patch, warn, finish }) {
   const readers = new Map();
+  let mutated = false;
+  const wrappedPatch = typeof patch === "function" ? (...args) => { mutated = true; return patch(...args); } : patch;
+  const wrappedWarn = typeof warn === "function" ? (...args) => { mutated = true; return warn(...args); } : warn;
   const readerFor = ({ output_index, item_id, content_index = 0 }, create = true) => {
     const indexKey = Number.isSafeInteger(output_index) ? `index:${output_index}:${content_index}` : null;
     const idKey = item_id ? `id:${item_id}:${content_index}` : null;
     const key = indexKey ?? idKey ?? `index:0:${content_index}`;
     let state = readers.get(key) ?? readers.get(idKey);
     if (!state && create) {
-      state = { reader: createReader(claim, patch, warn), hash: createHash("sha256"), received: 0, streamed: false, omittedAnnotations: null };
+      state = { reader: createReader(claim, wrappedPatch, wrappedWarn), hash: createHash("sha256"), received: 0, streamed: false, omittedAnnotations: null };
     }
     if (state) {
       readers.set(key, state);
@@ -406,6 +409,7 @@ export function createCcuiProjection({ claim, patch, warn, finish }) {
     return output.some((entry, i) => entry !== value.output[i]) ? { ...envelope, output } : envelope;
   };
   return {
+    get mutated() { return mutated; },
     response,
     finish,
     event(type, original, prepend) {

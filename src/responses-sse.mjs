@@ -26,6 +26,29 @@ const MESSAGE_CONTENT_EVENT_TYPES = new Set([
   "response.refusal.done",
 ]);
 
+function hasNonEmptyText(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+function hasCommittedMessagePart(part) {
+  return (part?.type === "output_text" && hasNonEmptyText(part.text))
+    || (part?.type === "refusal" && hasNonEmptyText(part.refusal));
+}
+
+export function isResponsesOutputCommitment(event, eventType = event?.type) {
+  if (isResponsesOutputEvent(event, eventType)) return true;
+  if (eventType === "response.output_text.done") return hasNonEmptyText(event?.text);
+  if (eventType === "response.refusal.done") return hasNonEmptyText(event?.refusal);
+  if (eventType === "response.content_part.done") return hasCommittedMessagePart(event?.part);
+  if (eventType === "response.output_item.done") {
+    return event?.item?.type === "message"
+      && event.item.role === "assistant"
+      && Array.isArray(event.item.content)
+      && event.item.content.some(hasCommittedMessagePart);
+  }
+  return false;
+}
+
 function replaceFieldId(object, field, id) {
   if (id && typeof object?.[field] === "string" && object[field] !== id) {
     object[field] = id;
@@ -158,7 +181,7 @@ function inspectResponseSseEvent(state, eventName, event) {
       markFirstOutput(timingSource);
     }
   }
-  if (!state.sawOutput && isResponsesOutputEvent(event, eventType)) {
+  if (!state.sawOutput && isResponsesOutputCommitment(event, eventType)) {
     state.sawOutput = true;
   }
   if (eventType === "response.function_call_arguments.delta" || eventType === "response.custom_tool_call_input.delta") {
@@ -235,14 +258,16 @@ export function createResponseSseTransformer(state) {
   const forwardEvent = (frame, contentLength, chunk, eventName, event, changed = false) => {
     let prefix;
     if (state.ccui) {
+      const eventType = event.type || eventName;
       // Hiding CCUI text must not reopen the pre-output retry window.
-      if (!state.sawOutput && isResponsesOutputEvent(event, event.type || eventName)) state.sawOutput = true;
-      const visible = state.ccui.event(event.type || eventName, event, delta => {
+      if (!state.sawOutput && isResponsesOutputCommitment(event, eventType)) state.sawOutput = true;
+      const visible = state.ccui.event(eventType, event, delta => {
         reorder = true;
         delta.sequence_number = state.lastSequence + 1;
         const output = inspectResponseSseEvent(state, delta.type, delta) || delta;
         (prefix ??= []).push(Buffer.from(`event: ${delta.type}\ndata: ${JSON.stringify(output)}\n\n`));
       });
+      if (!state.sawOutput && state.ccui.mutated) state.sawOutput = true;
       if (!visible) return null;
       changed ||= visible !== event;
       event = visible;

@@ -555,7 +555,8 @@
           if (["select", "tabs", "radio"].includes(node.type) && uiOptions(node.options).length) backend.add(key);
         }
         if (node.type === "accordion" && (!uiKey(node.key) || node.open !== undefined)) backend.add(key);
-        let value = uiValue(node.value);
+        const isExpr = node.value !== null && typeof node.value === "object";
+        let value = isExpr ? undefined : uiValue(node.value);
         if (node.value === undefined && node.type === "slider") value = uiNumber(node.min) ?? 0;
         if (node.value === undefined && ["checkbox", "switch"].includes(node.type)) value = false;
         if (node.value === undefined && node.type === "accordion" && (!node.key || node.open !== undefined)) value = node.open === true;
@@ -952,7 +953,7 @@
     uiAttr(element, "data-ui-id", id);
     if (type === "heading") { uiAttr(element, "data-level", String(Math.min(3, Math.max(1, uiNumber(node.level) ?? 2))));uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "text") { uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
-    if (type === "metric") { uiSetText(parts.label, uiValue(node.label));const value = uiValue(node.value), unit = uiText(uiValue(node.unit));uiSetText(parts.value, uiText(value) + (unit ? " " + unit : "")); }
+    if (type === "metric") { uiSetText(parts.label, uiValue(node.label));const isExpr = node.value !== null && typeof node.value === "object", value = uiKey(node.key) && !isExpr && uiState.has(node.key) ? uiState.get(node.key) : uiValue(node.value), unit = uiText(uiValue(node.unit));uiSetText(parts.value, uiText(value) + (unit ? " " + unit : "")); }
     if (["stack", "row", "grid", "tabPanel"].includes(type)) {
       const gap = uiNumber(node.gap);if (gap !== undefined) element.style.gap = Math.min(32, Math.max(0, gap)) + "px";
       if (type === "grid") element.style.setProperty("--ui-columns", String(Math.min(4, Math.max(1, uiNumber(node.columns) ?? 2))));

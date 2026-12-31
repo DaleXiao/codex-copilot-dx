@@ -151,6 +151,18 @@ function changedState(panel, value, bump = true) {
   return true;
 }
 
+function findCcuiNodeById(nodes, id) {
+  if (!Array.isArray(nodes)) return null;
+  for (const node of nodes) {
+    if (node?.id === id) return node;
+    if (Array.isArray(node?.children)) {
+      const found = findCcuiNodeById(node.children, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
   const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -528,9 +540,19 @@ export function createCcuiPanels(now = Date.now, options = {}) {
               }
               if (raw.patch !== undefined) {
                 if (!Array.isArray(candidate.ui)) throw Error("CCUI patch requires an interface.");
+                const prevState = candidate.state;
                 const validated = applyCcuiUiPatch(candidate.ui, raw.patch);
                 mergeUi(candidate, validated);
                 uiChanged = true;
+                if (raw.patch?.set && Object.hasOwn(raw.patch.set, "value")) {
+                  const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
+                  if (patchedNode?.type === "metric" && isCcuiStateKey(patchedNode.key)
+                    && (typeof patchedNode.value === "boolean" || numeric(patchedNode.value) || typeof patchedNode.value === "string")) {
+                    const changed = changedState(candidate, { [patchedNode.key]: patchedNode.value }, false);
+                    const prevHad = Boolean(prevState && Object.hasOwn(prevState, patchedNode.key));
+                    if (changed || !prevHad || !ccuiStateValueEqual(prevState[patchedNode.key], candidate.state[patchedNode.key])) stateChanged = true;
+                  }
+                }
               }
               if (raw.state !== undefined) {
                 if (candidate.program && raw.ui === undefined && raw.patch === undefined) {

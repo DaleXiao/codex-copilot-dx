@@ -12,6 +12,7 @@ export const CCUI_UI_TEXT = 1000;
 export const CCUI_UI_OPERATIONS = Object.freeze(["add", "subtract", "multiply", "divide", "min", "max", "round", "clamp", "if", "eq", "gt", "gte", "lt", "lte", "and", "or", "not"]);
 
 const keyPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const numericStringPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const reserved = new Set(["constructor", "prototype", "__proto__"]);
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const numeric = value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 1e12;
@@ -20,6 +21,19 @@ const key = value => typeof value === "string" && keyPattern.test(value) && !res
 export const isCcuiStateKey = key;
 const tones = new Set(["muted", "good", "warn", "bad"]);
 const MAX_DECIMAL_EXPONENT_SPREAD = 24;
+
+export function parseCcuiNumericValue(value) {
+  if (numeric(value)) return { ok: true, empty: false, value: Object.is(value, -0) ? 0 : value };
+  if (value === "") return { ok: true, empty: true, value: "" };
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (t !== "" && numericStringPattern.test(t)) {
+      const num = Number(t);
+      if (numeric(num)) return { ok: true, empty: false, value: Object.is(num, -0) ? 0 : num };
+    }
+  }
+  return { ok: false };
+}
 
 function parseDecimal(num) {
   const normalized = Object.is(num, -0) ? "0" : String(num).toLowerCase();
@@ -35,19 +49,118 @@ function formatDecimal(scaled, scale) {
   else { const shift = -scale;text = raw.length > shift ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}` : `0.${"0".repeat(shift - raw.length)}${raw}`; }
   return Number(negative ? `-${text}` : text);
 }
+function floorDiv(a, b) {
+  const q = a / b;
+  return a % b !== 0n && a < 0n ? q - 1n : q;
+}
+function ceilDiv(a, b) {
+  const q = a / b;
+  return a % b !== 0n && a > 0n ? q + 1n : q;
+}
+export function alignCcuiNumberInput(node, value) {
+  if (!numeric(value)) return value;
+  const hasMin = numeric(node?.min), hasMax = numeric(node?.max), hasStep = numeric(node?.step) && node.step > 0;
+  if (!hasMin && !hasMax && !hasStep) return value === 0 ? 0 : value;
+  if (hasMin && hasMax && node.min > node.max) return value;
+  let clamped = value;
+  if (hasMin && clamped < node.min) clamped = node.min;
+  if (hasMax && clamped > node.max) clamped = node.max;
+  if (clamped === 0) clamped = 0;
+  if (!hasStep) return clamped;
+  const base = hasMin ? node.min : 0;
+  const rawParts = [clamped, base, node.step, ...(hasMin ? [node.min] : []), ...(hasMax ? [node.max] : [])].map(parseDecimal);
+  const nonZero = rawParts.filter(part => part.digits !== 0n);
+  const scaleTo = (part, minExp) => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp));
+  const minExp = nonZero.length ? Math.min(...nonZero.map(part => part.exp)) : 0;
+  const maxExp = nonZero.length ? Math.max(...nonZero.map(part => part.exp)) : 0;
+  if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+    const valS = scaleTo(rawParts[0], minExp), baseS = scaleTo(rawParts[1], minExp), stepS = scaleTo(rawParts[2], minExp);
+    const minS = hasMin ? scaleTo(rawParts[3], minExp) : null;
+    const maxS = hasMax ? scaleTo(rawParts[hasMin ? 4 : 3], minExp) : null;
+    const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+    const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+    if (minK !== null && maxK !== null && minK > maxK) return clamped;
+    let k = floorDiv((valS - baseS) * 2n + stepS, stepS * 2n);
+    if (minK !== null && k < minK) k = minK;
+    if (maxK !== null && k > maxK) k = maxK;
+    let snapped = formatDecimal(baseS + k * stepS, minExp);
+    if (!numeric(snapped)) {
+      const altK = k > 0n ? k - 1n : k + 1n;
+      if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+        snapped = formatDecimal(baseS + altK * stepS, minExp);
+      }
+    }
+    if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
+  } else {
+    const gridParts = rawParts.slice(1);
+    const gridNonZero = gridParts.filter(part => part.digits !== 0n);
+    const gridMinExp = gridNonZero.length ? Math.min(...gridNonZero.map(part => part.exp)) : 0;
+    const gridMaxExp = gridNonZero.length ? Math.max(...gridNonZero.map(part => part.exp)) : 0;
+    const rawK = Math.round((clamped - base) / node.step);
+    if (Number.isSafeInteger(gridMinExp) && Number.isSafeInteger(gridMaxExp)
+      && gridMaxExp - gridMinExp <= MAX_DECIMAL_EXPONENT_SPREAD
+      && Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
+      const baseS = scaleTo(gridParts[0], gridMinExp), stepS = scaleTo(gridParts[1], gridMinExp);
+      const minS = hasMin ? scaleTo(gridParts[2], gridMinExp) : null;
+      const maxS = hasMax ? scaleTo(gridParts[hasMin ? 3 : 2], gridMinExp) : null;
+      const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+      const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+      if (minK === null || maxK === null || minK <= maxK) {
+        let k = BigInt(rawK);
+        if (minK !== null && k < minK) k = minK;
+        if (maxK !== null && k > maxK) k = maxK;
+        let snapped = formatDecimal(baseS + k * stepS, gridMinExp);
+        if (!numeric(snapped)) {
+          const altK = k > 0n ? k - 1n : k + 1n;
+          if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+            snapped = formatDecimal(baseS + altK * stepS, gridMinExp);
+          }
+        }
+        if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
+      }
+    }
+  }
+  return clamped;
+}
 export function alignCcuiRange(min, max, step, value) {
-  const parts = [min, max, step, value].map(parseDecimal), nonZero = parts.filter(part => part.digits !== 0n);
-  if (!nonZero.length) return null;
-  const minExp = Math.min(...nonZero.map(part => part.exp)), maxExp = Math.max(...nonZero.map(part => part.exp));
-  if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp) || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
-  const [minS, maxS, stepS, valS] = parts.map(part => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp)));
-  if (stepS <= 0n || minS >= maxS || valS < minS || valS > maxS || stepS > maxS - minS) return null;
-  const maxK = (maxS - minS) / stepS, diff = valS - minS, rem = diff % stepS;
-  let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);if (k > maxK) k = maxK;
-  const snappedS = minS + k * stepS, effectiveMaxS = minS + maxK * stepS;
-  const snapped = formatDecimal(snappedS, minExp), effectiveMax = formatDecimal(effectiveMaxS, minExp);
-  if (!numeric(snapped) || !numeric(effectiveMax)) return null;
-  return { value: snapped, adjustedFrom: snappedS === valS ? null : value, effectiveMax, maxReachable: effectiveMaxS === maxS };
+  const gridParts = [min, max, step].map(parseDecimal), gridNonZero = gridParts.filter(part => part.digits !== 0n);
+  if (!gridNonZero.length) return null;
+  const gridMinExp = Math.min(...gridNonZero.map(part => part.exp)), gridMaxExp = Math.max(...gridNonZero.map(part => part.exp));
+  if (!Number.isSafeInteger(gridMinExp) || !Number.isSafeInteger(gridMaxExp) || gridMaxExp - gridMinExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
+  const [minG, maxG, stepG] = gridParts.map(part => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - gridMinExp)));
+  if (stepG <= 0n || minG >= maxG || stepG > maxG - minG) return null;
+  if (!numeric(value) || value < min || value > max) return null;
+  const maxK = (maxG - minG) / stepG;
+  const effectiveMaxS = minG + maxK * stepG;
+  const effectiveMax = formatDecimal(effectiveMaxS, gridMinExp);
+  if (!numeric(effectiveMax)) return null;
+  const valPart = parseDecimal(value);
+  const valExp = valPart.digits === 0n ? gridMinExp : valPart.exp;
+  const minExp = Math.min(gridMinExp, valExp), maxExp = Math.max(gridMaxExp, valExp);
+  let k = null, exact = false;
+  if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+    const scaleGrid = 10n ** BigInt(gridMinExp - minExp);
+    const minS = minG * scaleGrid, maxS = maxG * scaleGrid, stepS = stepG * scaleGrid;
+    const valS = valPart.digits === 0n ? 0n : valPart.digits * (10n ** BigInt(valExp - minExp));
+    if (valS < minS || valS > maxS) return null;
+    const diff = valS - minS, rem = diff % stepS;
+    k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
+    if (k > maxK) k = maxK;
+    exact = (minS + k * stepS) === valS;
+  } else {
+    const rawK = Math.round((value - min) / step);
+    if (Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
+      let bk = BigInt(rawK);
+      if (bk < 0n) bk = 0n;
+      if (bk > maxK) bk = maxK;
+      k = bk;
+    }
+  }
+  if (k === null) return null;
+  const snappedS = minG + k * stepG;
+  const snapped = formatDecimal(snappedS, gridMinExp);
+  if (!numeric(snapped)) return null;
+  return { value: snapped, adjustedFrom: exact ? null : (snapped === value ? null : value), effectiveMax, maxReachable: effectiveMaxS === maxG };
 }
 const layouts = new Set(["stack", "row", "grid", "tabPanel"]);
 const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
@@ -341,10 +454,25 @@ export function validateCcuiUi(value) {
     if (controls.has(value.type) && (!key(value.key) || value.label === undefined)) fail("CCUI controls require a key and label.");
     if (value.type === "slider") {
       if (value.min === undefined || value.max === undefined || value.step === undefined) fail("CCUI sliders require min, max, and step.");
-      const aligned = alignCcuiRange(value.min, value.max, value.step, numeric(value.value) ? Math.min(value.max, Math.max(value.min, value.value)) : value.min);
+      let initial = value.min;
+      const hasLiteralValue = value.value !== undefined && !object(value.value);
+      if (hasLiteralValue) {
+        const parsed = parseCcuiNumericValue(value.value);
+        if (!parsed.ok || parsed.empty) fail("CCUI slider value must be a finite number.");
+        initial = Math.min(value.max, Math.max(value.min, parsed.value));
+      }
+      const aligned = alignCcuiRange(value.min, value.max, value.step, initial);
       if (!aligned) fail("CCUI slider has an invalid step grid.");
-      if (numeric(value.value)) next.value = aligned.value;
+      if (hasLiteralValue) next.value = aligned.value;
       next.max = aligned.effectiveMax;
+    }
+    if (value.type === "input" && value.inputType === "number" && value.value !== undefined && !object(value.value)) {
+      const parsed = parseCcuiNumericValue(value.value);
+      if (!parsed.ok) fail("CCUI number input value must be a finite number or empty string.");
+      if (parsed.empty) next.value = "";
+      else next.value = (value.min !== undefined || value.max !== undefined || value.step !== undefined)
+        ? alignCcuiNumberInput(next, parsed.value)
+        : parsed.value;
     }
     if (["select", "tabs", "radio"].includes(value.type) && !next.options) fail("CCUI choices require options.");
     if (value.type === "button" && !next.label) fail("CCUI buttons require a label.");
@@ -356,6 +484,28 @@ export function validateCcuiUi(value) {
   }
   const nodes = value.map(item => node(item, 1));
   if (keys.size > CCUI_UI_STATE_KEYS) fail("CCUI interface references more than 64 state keys.");
+  const numericControls = new Map();
+  function collectNumericControls(item) {
+    if (item.type === "slider" && key(item.key)) numericControls.set(item.key, "slider");
+    else if (item.type === "input" && item.inputType === "number" && key(item.key) && !numericControls.has(item.key)) numericControls.set(item.key, "number");
+    if (Array.isArray(item.children)) item.children.forEach(collectNumericControls);
+  }
+  nodes.forEach(collectNumericControls);
+  if (numericControls.size) {
+    function validateActionSets(item) {
+      if (item.action?.set) {
+        for (const [targetKey, entry] of Object.entries(item.action.set)) {
+          const kind = numericControls.get(targetKey);
+          if (!kind || object(entry)) continue;
+          const parsed = parseCcuiNumericValue(entry);
+          if (kind === "slider" && (!parsed.ok || parsed.empty)) fail(`CCUI action state key ${targetKey} requires a finite number.`);
+          if (kind === "number" && !parsed.ok) fail(`CCUI action state key ${targetKey} requires a finite number or empty string.`);
+        }
+      }
+      if (Array.isArray(item.children)) item.children.forEach(validateActionSets);
+    }
+    nodes.forEach(validateActionSets);
+  }
   return { nodes, keys };
 }
 
@@ -370,9 +520,26 @@ export function normalizeCcuiState(nodes, state) {
   if (!state || typeof state !== "object" || Array.isArray(state)) return state;
   const next = { ...state };
   function visit(node) {
-    if (node?.type === "slider" && key(node.key) && numeric(next[node.key]) && numeric(node.min) && numeric(node.max) && numeric(node.step)) {
-      const aligned = alignCcuiRange(node.min, node.max, node.step, Math.min(node.max, Math.max(node.min, next[node.key])));
-      if (aligned) next[node.key] = aligned.value;
+    if (node?.type === "slider" && key(node.key) && Object.hasOwn(next, node.key)) {
+      const parsed = parseCcuiNumericValue(next[node.key]);
+      if (!parsed.ok || parsed.empty) fail(`CCUI state key ${node.key} requires a finite number.`);
+      if (numeric(node.min) && numeric(node.max) && numeric(node.step)) {
+        const clamped = Math.min(node.max, Math.max(node.min, parsed.value));
+        const aligned = alignCcuiRange(node.min, node.max, node.step, clamped);
+        next[node.key] = aligned ? aligned.value : clamped;
+      } else {
+        next[node.key] = parsed.value;
+      }
+    } else if (node?.type === "input" && node.inputType === "number" && key(node.key) && Object.hasOwn(next, node.key)) {
+      const parsed = parseCcuiNumericValue(next[node.key]);
+      if (!parsed.ok) fail(`CCUI state key ${node.key} requires a finite number or empty string.`);
+      if (parsed.empty) {
+        next[node.key] = "";
+      } else {
+        next[node.key] = (numeric(node.min) || numeric(node.max) || (numeric(node.step) && node.step > 0))
+          ? alignCcuiNumberInput(node, parsed.value)
+          : parsed.value;
+      }
     }
     if (Array.isArray(node?.children)) node.children.forEach(visit);
   }
@@ -384,9 +551,16 @@ export function normalizeCcuiRanges(ranges, state) {
   if (!Array.isArray(ranges) || !ranges.length || !state || typeof state !== "object" || Array.isArray(state)) return state;
   const next = { ...state };
   for (const r of ranges) {
-    if (r && key(r.key) && numeric(next[r.key]) && numeric(r.min) && numeric(r.max) && numeric(r.step)) {
-      const aligned = alignCcuiRange(r.min, r.max, r.step, Math.min(r.max, Math.max(r.min, next[r.key])));
-      if (aligned) next[r.key] = aligned.value;
+    if (r && key(r.key) && Object.hasOwn(next, r.key)) {
+      const parsed = parseCcuiNumericValue(next[r.key]);
+      if (!parsed.ok || parsed.empty) fail(`CCUI state key ${r.key} requires a finite number.`);
+      if (numeric(r.min) && numeric(r.max) && numeric(r.step)) {
+        const clamped = Math.min(r.max, Math.max(r.min, parsed.value));
+        const aligned = alignCcuiRange(r.min, r.max, r.step, clamped);
+        next[r.key] = aligned ? aligned.value : clamped;
+      } else {
+        next[r.key] = parsed.value;
+      }
     }
   }
   return next;

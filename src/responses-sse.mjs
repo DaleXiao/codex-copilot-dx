@@ -30,17 +30,21 @@ function hasNonEmptyText(value) {
   return typeof value === "string" && value.length > 0;
 }
 
+function hasCommittedMessagePart(part) {
+  return (part?.type === "output_text" && hasNonEmptyText(part.text))
+    || (part?.type === "refusal" && hasNonEmptyText(part.refusal));
+}
+
 export function isResponsesOutputCommitment(event, eventType = event?.type) {
   if (isResponsesOutputEvent(event, eventType)) return true;
   if (eventType === "response.output_text.done") return hasNonEmptyText(event?.text);
-  if (eventType === "response.content_part.done") {
-    return event?.part?.type === "output_text" && hasNonEmptyText(event.part.text);
-  }
+  if (eventType === "response.refusal.done") return hasNonEmptyText(event?.refusal);
+  if (eventType === "response.content_part.done") return hasCommittedMessagePart(event?.part);
   if (eventType === "response.output_item.done") {
     return event?.item?.type === "message"
       && event.item.role === "assistant"
       && Array.isArray(event.item.content)
-      && event.item.content.some(part => part?.type === "output_text" && hasNonEmptyText(part.text));
+      && event.item.content.some(hasCommittedMessagePart);
   }
   return false;
 }

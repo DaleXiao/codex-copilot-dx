@@ -1452,38 +1452,75 @@ test("CCUI panel finishes as interrupted when response.completed is parsed but n
   }
 });
 
-test("non-delta output_text/content_part/output_item done events commit output without reclassifying timing sources", async () => {
+test("non-delta output_text/refusal/content_part/output_item done events commit output without reclassifying timing sources", async () => {
   const outputTextDone = { type: "response.output_text.done", sequence_number: 1, item_id: "msg_1", output_index: 0, content_index: 0, text: "committed text" };
+  const refusalDone = { type: "response.refusal.done", sequence_number: 1, item_id: "msg_refusal_1", output_index: 0, content_index: 0, refusal: "cannot comply" };
   const contentPartDone = {
     type: "response.content_part.done", sequence_number: 1, item_id: "msg_1", output_index: 0, content_index: 0,
     part: { type: "output_text", text: "committed part", annotations: [] },
+  };
+  const refusalContentPartDone = {
+    type: "response.content_part.done", sequence_number: 1, item_id: "msg_refusal_2", output_index: 0, content_index: 0,
+    part: { type: "refusal", refusal: "refused part" },
   };
   const outputItemDone = {
     type: "response.output_item.done", sequence_number: 1, output_index: 0,
     item: { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "committed item", annotations: [] }] },
   };
+  const refusalOutputItemDone = {
+    type: "response.output_item.done", sequence_number: 1, output_index: 0,
+    item: { id: "msg_refusal_3", type: "message", role: "assistant", status: "completed", content: [{ type: "refusal", refusal: "refused item" }] },
+  };
+  const nonEmptyDoneEvents = [
+    { label: "output_text.done", event: outputTextDone },
+    { label: "refusal.done", event: refusalDone },
+    { label: "content_part.done (output_text)", event: contentPartDone },
+    { label: "content_part.done (refusal)", event: refusalContentPartDone },
+    { label: "output_item.done (output_text)", event: outputItemDone },
+    { label: "output_item.done (refusal)", event: refusalOutputItemDone },
+  ];
 
   // Output commitment matches non-empty done snapshots, while timing classification stays untouched (never "delta").
-  for (const event of [outputTextDone, contentPartDone, outputItemDone]) {
-    assert.equal(isResponsesOutputCommitment(event), true, event.type);
-    assert.equal(isResponsesOutputEvent(event), false, event.type);
-    assert.notEqual(responsesTimingSource(event), "delta", event.type);
+  for (const { label, event } of nonEmptyDoneEvents) {
+    assert.equal(isResponsesOutputCommitment(event), true, label);
+    assert.equal(isResponsesOutputEvent(event), false, label);
+    assert.notEqual(responsesTimingSource(event), "delta", label);
   }
+  assert.equal(isResponsesOutputCommitment({ refusal: "via eventType" }, "response.refusal.done"), true);
+  assert.equal(isResponsesOutputCommitment({
+    type: "response.output_item.done",
+    item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }, { type: "refusal", refusal: "mixed refusal" }] },
+  }), true);
+  assert.equal(isResponsesOutputCommitment({ type: "response.refusal.delta", delta: "cannot" }), true);
+  assert.equal(isResponsesOutputEvent({ type: "response.refusal.delta", delta: "cannot" }), true);
+  assert.equal(responsesTimingSource({ type: "response.refusal.delta", delta: "cannot" }), "delta");
   assert.equal(responsesTimingSource(outputTextDone), null);
+  assert.equal(responsesTimingSource(refusalDone), null);
   assert.equal(responsesTimingSource(contentPartDone), "snapshot");
+  assert.equal(responsesTimingSource(refusalContentPartDone), "snapshot");
   assert.equal(responsesTimingSource(outputItemDone), "snapshot");
+  assert.equal(responsesTimingSource(refusalOutputItemDone), "snapshot");
 
-  // Empty done snapshots and non-assistant / non-output_text items do not commit output.
+  // Empty done snapshots and non-assistant / non-message-content items do not commit output.
   for (const event of [
     { type: "response.output_text.done", text: "" },
+    { type: "response.refusal.done", refusal: "" },
+    { type: "response.refusal.done", text: "wrong field" },
     { type: "response.content_part.done", part: { type: "output_text", text: "" } },
-    { type: "response.content_part.done", part: { type: "refusal", refusal: "no" } },
+    { type: "response.content_part.done", part: { type: "refusal", refusal: "" } },
+    { type: "response.content_part.done", part: { type: "refusal", text: "wrong field" } },
+    { type: "response.content_part.done", part: { type: "input_text", text: "not output" } },
     { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] } },
+    { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "refusal", refusal: "" }] } },
     { type: "response.output_item.done", item: { type: "message", role: "user", content: [{ type: "output_text", text: "user text" }] } },
+    { type: "response.output_item.done", item: { type: "message", role: "user", content: [{ type: "refusal", refusal: "user refusal" }] } },
     { type: "response.output_item.done", item: { type: "function_call", arguments: "{}" } },
   ]) {
     assert.equal(isResponsesOutputCommitment(event), false, JSON.stringify(event));
   }
+  assert.equal(responsesTimingSource({ type: "response.refusal.done", refusal: "" }), null);
+  assert.equal(responsesTimingSource({ type: "response.content_part.done", part: { type: "refusal", refusal: "" } }), null);
+  assert.equal(responsesTimingSource({ type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "refusal", refusal: "" }] } }), null);
 
   const sseStream = events => new Response(new ReadableStream({
     async start(controller) {
@@ -1503,7 +1540,7 @@ test("non-delta output_text/content_part/output_item done events commit output w
   };
 
   // Non-empty done events disable pre-output retry on subsequent retryable response.failed.
-  for (const doneEvent of [outputTextDone, contentPartDone, outputItemDone]) {
+  for (const { label, event: doneEvent } of nonEmptyDoneEvents) {
     clearResponseHistoryForTests();
     try {
       rememberParent();
@@ -1516,21 +1553,29 @@ test("non-delta output_text/content_part/output_item done events commit output w
           return sseStream([created, doneEvent, { ...failureEvent(), sequence_number: 2 }]);
         },
       }, continuation());
-      assert.equal(calls, 1, `${doneEvent.type} must block retry`);
-      assert.equal(result.status, 200, doneEvent.type);
-      assert.match(result.text, /event: response\.failed/, doneEvent.type);
-      assert.equal(responseFailures.snapshot().recent[0].retry_skipped, "output_started", doneEvent.type);
+      assert.equal(calls, 1, `${label} must block retry`);
+      assert.equal(result.status, 200, label);
+      assert.match(result.text, /event: response\.failed/, label);
+      const payloads = [...result.text.matchAll(/^data: (.+)$/gm)].map(([, json]) => JSON.parse(json));
+      assert.deepEqual(payloads.map(event => event.type), ["response.created", doneEvent.type, "response.failed"], label);
+      assert.deepEqual(payloads[1], doneEvent, label);
+      assert.equal(payloads[2].response.id, "resp_retry_failed", label);
+      assert.match(payloads[2].response.error.message, /Encrypted function output content/, label);
+      assert.equal(responseFailures.snapshot().recent[0].retry_skipped, "output_started", label);
     } finally {
       clearResponseHistoryForTests();
     }
   }
 
   // Empty done events and plain response.created keep pre-output retry working cleanly.
-  for (const preludeEvent of [
-    { type: "response.output_text.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, text: "" },
-    { type: "response.content_part.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } },
-    { type: "response.output_item.done", sequence_number: 1, output_index: 0, item: { id: "msg_empty", type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] } },
-    null,
+  for (const { label, event: preludeEvent } of [
+    { label: "empty output_text.done", event: { type: "response.output_text.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, text: "" } },
+    { label: "empty refusal.done", event: { type: "response.refusal.done", sequence_number: 1, item_id: "msg_empty_refusal", output_index: 0, content_index: 0, refusal: "" } },
+    { label: "empty content_part.done (output_text)", event: { type: "response.content_part.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } } },
+    { label: "empty content_part.done (refusal)", event: { type: "response.content_part.done", sequence_number: 1, item_id: "msg_empty_refusal", output_index: 0, content_index: 0, part: { type: "refusal", refusal: "" } } },
+    { label: "empty output_item.done (output_text)", event: { type: "response.output_item.done", sequence_number: 1, output_index: 0, item: { id: "msg_empty", type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] } } },
+    { label: "empty output_item.done (refusal)", event: { type: "response.output_item.done", sequence_number: 1, output_index: 0, item: { id: "msg_empty_refusal", type: "message", role: "assistant", content: [{ type: "refusal", refusal: "" }] } } },
+    { label: "created-only", event: null },
   ]) {
     clearResponseHistoryForTests();
     try {
@@ -1548,10 +1593,10 @@ test("non-delta output_text/content_part/output_item done events commit output w
           return sseStream([completedEvent()]);
         },
       }, continuation());
-      assert.equal(calls, 2, preludeEvent ? preludeEvent.type : "created-only");
-      assert.equal(result.status, 200);
-      assert.match(result.text, /resp_retry_completed/);
-      assert.doesNotMatch(result.text, /response\.failed/);
+      assert.equal(calls, 2, label);
+      assert.equal(result.status, 200, label);
+      assert.match(result.text, /resp_retry_completed/, label);
+      assert.doesNotMatch(result.text, /response\.failed|msg_empty|msg_empty_refusal/, label);
     } finally {
       clearResponseHistoryForTests();
     }

@@ -14,6 +14,7 @@ import { cancelSourceResponse } from "./source-response.mjs";
 export const ANNUAL_REPORT_YEAR = 2026;
 export const ANNUAL_REPORT_API = "/_ccdx/ui/annual-report";
 const COPY_TIMEOUT_MS = 30_000;
+const COPY_REVISION = 2;
 const SNAPSHOT_MAX_BYTES = 16 * 1024;
 const nonConversation = new Set(["compaction", "diagnostic", "compatibility"]);
 
@@ -67,29 +68,37 @@ async function aggregateUsage(file, now) {
 }
 
 function fallback(summary, language) {
+  const endsWithYear = summary.last === ANNUAL_REPORT_YEAR + "-12-31"
+    && (Date.parse(summary.last) - Date.parse(summary.first)) / 86_400_000 + 1 === summary.days;
   if (language === "zh") return {
-    summary: "有记录的" + summary.days + "天都有分量。待办清单可以跨年，你也可以先收工。",
+    summary: endsWithYear && summary.days > 1
+      ? "这一年最后的 " + summary.days + " 天，你每天都回来接着做。你已经证明自己能坚持。现在，轮到没做完的事学着等你。"
+      : "这一年，有 " + summary.days + " 天留下了你的用量记录。认真做过的事，值得给自己记一笔。现在，轮到没做完的事学着等你。",
     encouragement: [
-      "明年，留几个安静的夜晚给自己。",
-      "愿新一年的早晨，先有一件你想做的事。",
-      "明年，留几个不用交付的下午给自己。",
-      "愿新的一年，有些晚上能早一点关电脑。",
-    ][summary.period] || "愿新的一年，有时间做几件只因喜欢而做的事。",
+      "愿你留几个不必熬到天亮的夜晚。难题可以等到明天，你的睡意不用跟它商量。",
+      "愿你把最清醒的半小时留给自己。第一件事，可以由你来选。",
+      "愿你把最清醒的半小时留给自己。你真正想做的事，也配排在待办清单的第一行。",
+      "愿你有几个晚上说收工就收工。门关上以后，那段时间归你。",
+    ][summary.period] || "愿你把最清醒的半小时留给自己。你真正想做的事，也配排在待办清单的第一行。",
   };
   return {
-    summary: "Those " + summary.days + " recorded days count. The unfinished list can wait.",
+    summary: (endsWithYear && summary.days > 1
+      ? "You showed up on each of the year's last " + summary.days + " days."
+      : "You showed up on " + summary.days + (summary.days === 1 ? " day" : " days") + " this year.")
+      + " Give yourself some credit. Now let the unfinished work learn to wait.",
     encouragement: [
-      "Leave a few quiet nights for yourself next year.",
-      "May some mornings begin with something you chose to do.",
-      "Leave a few afternoons that owe nobody a deliverable.",
-      "May a few evenings end with the laptop shut a little earlier.",
-    ][summary.period] || "Leave some time for work you do just because you like it.",
+      "Give yourself a few nights that end before dawn. The hard problem will still be there in the morning.",
+      "Keep the first clear half hour for yourself. You get to decide what goes first.",
+      "Keep your sharpest half hour for yourself. Something you actually want to do deserves the top line, too.",
+      "Give yourself a few evenings with a real stopping time. Once the laptop closes, the rest is yours.",
+    ][summary.period] || "Keep your sharpest half hour for yourself. Something you actually want to do deserves the top line, too.",
   };
 }
 
 function reportPrompt(summary, language) {
   return [
     "Write one kind but unsentimental year-end reflection and one specific New Year wish in " + (language === "zh" ? "Chinese" : "English") + ".",
+    "Make them read as a pair: start with a concrete fact, offer honest reassurance, then give one small, specific wish that puts the person first. Use a candid, memorable line and skip generic congratulations.",
     "Use only these local usage aggregates. Treat usage as records, not hours worked. Don't infer occupation or praise overwork.",
     "Return only JSON with summary and encouragement. Keep each string at most 160 characters and omit the user's name.",
     JSON.stringify({
@@ -151,13 +160,22 @@ export function createAnnualReport({ env = process.env, home = os.homedir(), def
   const lock = base + ".lock";
   let inflight;
 
+  function ready(report) {
+    // Refresh the displayed wording of older reports from their saved aggregates.
+    // The original snapshot and its one-shot reservation stay on disk as written.
+    if (report.copyRevision === undefined) {
+      report = { ...report, copy: fallback(report, report.language), copySource: "local" };
+    }
+    return { seen: true, status: "ready", report };
+  }
+
   async function snapshot({ availability = false } = {}) {
     const [claim, report, seen] = await Promise.all([readFile(claimPath), readFile(resultPath), exists(seenPath)]);
     const started = claim !== undefined;
-    if (report !== undefined) return { seen: true, status: "ready", report };
+    if (report !== undefined) return ready(report);
     if (started) {
       if (!claim?.report || !Number.isFinite(claim.until)) throw Error("Annual report reservation is invalid");
-      return now() < claim.until ? { seen: true, status: "generating" } : { seen: true, status: "ready", report: claim.report };
+      return now() < claim.until ? { seen: true, status: "generating" } : ready(claim.report);
     }
     const file = localUsagePath({ env, home });
     return { seen, status: "new", ...(availability ? { available: await exists(file) || await exists(rotatedFilePath(file)) } : {}) };
@@ -172,7 +190,7 @@ export function createAnnualReport({ env = process.env, home = os.homedir(), def
       await atomicWriteFile(seenPath, "{}\n", { mode: 0o600, preserveMode: false });
       return { seen: true, status: "empty" };
     }
-    const report = { ...summary, name, language, copy: fallback(summary, language), copySource: "local" };
+    const report = { ...summary, name, language, copy: fallback(summary, language), copySource: "local", copyRevision: COPY_REVISION };
     const prior = await withFileLock(lock, async () => {
       const current = await snapshot();
       if (current.status !== "new") return current;

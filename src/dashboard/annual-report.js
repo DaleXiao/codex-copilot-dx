@@ -105,15 +105,19 @@
     const orbitDisplay=round(orbitNumber,orbitNumber<1 ? 2 : 1);
     const bookNumber=Math.round(stats.tokens/80_000);
     const bookDisplay=chinese && bookNumber>=10_000 ? round(bookNumber/10_000,1)+" 万" : nf.format(bookNumber);
-    const geometry=get("geometry"), plot=get("plot"), closingCanvas=get("closing-motion");
+    const geometry=get("geometry"), plot=get("plot");
     const styles=getComputedStyle(root);
     const palette={fg:styles.getPropertyValue("--fg").trim(),border:styles.getPropertyValue("--line").trim(),strong:styles.getPropertyValue("--line-strong").trim()};
     const tau=Math.PI*2;
     const ease=n=>1-(1-n)**3, mix=(a,b,t)=>a+(b-a)*t;
     const lerpPoint=(a,b,t)=>[mix(a[0],b[0],t),mix(a[1],b[1],t)];
     let story="orbit",shape=0,targetShape=0,shapeFrom=0,born=performance.now(),geomStart=0;
-    let geomFrame=0,chartFrame=0,totalsFrame=0,closingFrame=0,closingProgress=0,closingVisible=false;
-    const closingDuration=1480;
+    let geomFrame=0,chartFrame=0,totalsFrame=0;
+    const closingMotion=get("closing-motion"), closingTail=get("closing-tail");
+    let closingPlayed=false;
+    closingMotion.addEventListener("animationend", event=>{
+      if (event.animationName==="staff-fade") closingMotion.setAttribute("hidden","");
+    });
     let chosenMonth=months.reduce((best,value,index)=>value.tokens>months[best].tokens?index:best,0),metric="tokens";
     let cursorFrom=chosenMonth,cursorTo=chosenMonth,cursorStart=0,chartStart=0,scaleFrom=[],scaleTo=[];
     let globe=[],stack=[], geometryVisible=false, revealObserver;
@@ -121,7 +125,10 @@
     get("report-range").textContent=data.first+" — "+data.last;
     get("report-zone").textContent=data.timeZone;
     get("year-summary").textContent=data.copy.summary;
-    get("closing-title").textContent=data.copy.encouragement;
+    const encouragement=data.copy.encouragement.trimEnd();
+    const last=encouragement.match(chinese ? /.{1,3}$/u : /\S{1,12}$/u)?.[0] ?? "";
+    get("closing-lead").textContent=encouragement.slice(0,encouragement.length-last.length);
+    get("closing-last").textContent=last;
     get("report-partial").hidden=!data.partial;
   function resizeCanvas(canvas) {
     const w=canvas.clientWidth, h=canvas.clientHeight, ratio=Math.min(devicePixelRatio || 1,2);
@@ -133,84 +140,6 @@
     ctx.setTransform(ratio,0,0,ratio,0,0);
     ctx.clearRect(0,0,w,h);
     return {ctx,w,h};
-  }
-
-  function staffAt(progress) {
-    const time = Math.max(0, Math.min(1, progress));
-    const speed = ease(time);
-    const angle = -Math.PI / 2 + (tau + 1.07) * speed;
-    const center = [mix(44, 197, speed), 57 - 13 * Math.sin(tau * speed) * (1 - speed)];
-    const arm = mix(12, 31, ease(Math.min(1, time * 4)));
-    const dx = Math.cos(angle) * arm, dy = Math.sin(angle) * arm;
-    return { center, ends:[[center[0]-dx, center[1]-dy], [center[0]+dx, center[1]+dy]] };
-  }
-
-  function drawClosing(progress) {
-    const frame = resizeCanvas(closingCanvas);
-    if (!frame) return;
-    const {ctx,w,h} = frame;
-    const ratio = Math.min(w/260,h/110);
-    ctx.translate((w-260*ratio)/2,(h-110*ratio)/2);
-    ctx.scale(ratio,ratio);
-    ctx.lineCap = "round";
-    const settle = Math.max(0,(progress-.64)/.36);
-    const time = Math.min(1,progress/.85);
-
-    ctx.strokeStyle=palette.strong;
-    ctx.lineWidth=.85;
-    for (let side=0;side<2;side++) {
-      ctx.globalAlpha=(side ? .45 : .68)*(1-settle);
-      ctx.beginPath();
-      for (let sample=0;sample<=22;sample++) {
-        const [x,y]=staffAt(time-(22-sample)*.012).ends[side];
-        if (sample) ctx.lineTo(x,y); else ctx.moveTo(x,y);
-      }
-      ctx.stroke();
-    }
-
-    ctx.globalAlpha=.78*ease(settle);
-    for (const offset of [-9,0,9]) {
-      ctx.beginPath();
-      ctx.moveTo(20,57+offset);
-      ctx.bezierCurveTo(58,57+offset,83,33+offset,108,49+offset);
-      ctx.bezierCurveTo(134,65+offset,149,67+offset/2,172,57+offset/2);
-      ctx.stroke();
-    }
-
-    const staff=staffAt(time), [start,end]=staff.ends;
-    ctx.globalAlpha=1;
-    ctx.strokeStyle=palette.fg;
-    ctx.lineWidth=1.65;
-    ctx.beginPath(); ctx.moveTo(...start); ctx.lineTo(...end); ctx.stroke();
-    ctx.fillStyle=palette.fg;
-    for (const point of [start,staff.center,end]) {
-      ctx.beginPath(); ctx.arc(...point,point===staff.center ? 1.5 : 2.5,0,tau); ctx.fill();
-    }
-  }
-
-  function playClosing() {
-    if (!motion || !closingVisible || closingFrame || closingProgress >= 1 || document.hidden) return;
-    const start=performance.now() - closingProgress*closingDuration;
-    closingFrame=requestAnimationFrame(function tick(now) {
-      closingProgress=Math.min(1,(now-start)/closingDuration);
-      drawClosing(closingProgress);
-      closingFrame=closingProgress<1 ? requestAnimationFrame(tick) : 0;
-    });
-  }
-
-  function updateClosingVisibility(ratio) {
-    if (ratio >= .72) {
-      closingVisible=true;
-      playClosing();
-    } else if (ratio < .08) {
-      closingVisible=false;
-      if (closingProgress < 1) {
-        cancelAnimationFrame(closingFrame);
-        closingFrame=0;
-        closingProgress=0;
-        drawClosing(0);
-      }
-    }
   }
 
   function ellipse(cx,cy,rx,ry,angle=0) {
@@ -322,7 +251,10 @@
   }
 
   function paintTotals(progress) {
-    get("tokens").textContent=formatTokens(stats.tokens*progress);
+    const tokenScale=chinese && stats.tokens>=1e8 ? 1e8 : chinese && stats.tokens>=1e4 ? 1e4 : 1;
+    const tokens=stats.tokens*progress;
+    get("tokens").textContent=tokenScale===1 ? formatTokens(tokens) : round(tokens/tokenScale,1);
+    get("token-unit").textContent=tokenScale===1e8 ? " 亿" : tokenScale===1e4 ? " 万" : "";
     get("days").textContent=nf.format(Math.round(stats.days*progress));
     get("records").textContent=nf.format(Math.round(stats.records*progress));
   }
@@ -444,8 +376,8 @@
   }
 
   function stopFrames() {
-    [geomFrame,chartFrame,totalsFrame,closingFrame].forEach(cancelAnimationFrame);
-    geomFrame=chartFrame=totalsFrame=closingFrame=0;
+    [geomFrame,chartFrame,totalsFrame].forEach(cancelAnimationFrame);
+    geomFrame=chartFrame=totalsFrame=0;
   }
 
 
@@ -510,29 +442,28 @@
     function observeReveals() {
       revealObserver?.disconnect();
       stopFrames();
-      closingVisible=false;
+      if (!motion) closingMotion.setAttribute("hidden","");
       geometryVisible=false;
-      const closing=get("closing"),hours=get("hours"),totals=document.querySelector(".totals");
+      const hours=get("hours"),totals=document.querySelector(".totals");
       const rails=[...get("models").querySelectorAll(".rail")];
       const canAnimate=motion && "IntersectionObserver" in window;
-      closingProgress=canAnimate ? 0 : 1;
       shape=targetShape;
-      drawClosing(closingProgress);drawChart(performance.now());drawGeometry(performance.now());
-      closing.classList.toggle("in-view",!canAnimate);
+      drawChart(performance.now());drawGeometry(performance.now());
       get("hours-panel").classList.toggle("in-view",!canAnimate);
       for(const rail of rails) {rail.classList.toggle("in-view",!canAnimate);delete rail.dataset.played;}
       if(!canAnimate) return;
       revealObserver=new IntersectionObserver(entries=>{
         for(const {target,intersectionRatio:ratio} of entries) {
-          if(target===closingCanvas) updateClosingVisibility(ratio);
-          else if(target===geometry) {
+          if(target===closingTail && ratio>=.9 && !closingPlayed) {
+            closingPlayed=true;
+            closingMotion.removeAttribute("hidden");
+            revealObserver.unobserve(target);
+          } else if(target===geometry) {
             geometryVisible=ratio>=.55;
             if(geometryVisible) runGeometry();else cancelAnimationFrame(geomFrame),geomFrame=0;
           } else if(target.classList.contains("rail")) {
             if(ratio>=.9) target.classList.add("in-view");
             else if(ratio<.08 && !target.dataset.played) target.classList.remove("in-view");
-          } else if(target===closing && ratio>=.24) {
-            closing.classList.add("in-view");revealObserver.unobserve(target);
           } else if(target===hours && ratio>=.72) {
             get("hours-panel").classList.add("in-view");revealObserver.unobserve(target);
           } else if(target===totals && ratio>=.72) {
@@ -540,12 +471,13 @@
           }
         }
       },{threshold:[.08,.24,.55,.72,.9]});
-      for(const target of [geometry,closing,closingCanvas,hours,totals,...rails]) revealObserver.observe(target);
+      for(const target of [geometry,hours,totals,...rails]) revealObserver.observe(target);
+      if (!closingPlayed) revealObserver.observe(closingTail);
     }
-    window.addEventListener("resize",()=>{drawGeometry(performance.now());drawChart(performance.now());drawClosing(closingProgress);});
+    window.addEventListener("resize",()=>{drawGeometry(performance.now());drawChart(performance.now());});
     document.addEventListener("visibilitychange",()=>{
       if(document.hidden) stopFrames();
-      else {runGeometry();playClosing();}
+      else runGeometry();
     });
     window.addEventListener("pagehide",()=>{stopFrames();revealObserver?.disconnect();});
     window.addEventListener("pageshow",event=>{if(event.persisted) observeReveals();});

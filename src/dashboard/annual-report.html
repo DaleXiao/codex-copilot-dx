@@ -9,7 +9,7 @@
 </head>
 <body>
   <header class="report-header">
-    <a href="/#overview" class="report-brand"><span aria-hidden="true">&gt;_</span>CCDX</a>
+    <a href="/#overview" class="report-brand"><svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><ellipse cx="32" cy="32" rx="26" ry="10"/><ellipse cx="32" cy="32" rx="26" ry="10" transform="rotate(60 32 32)"/><ellipse cx="32" cy="32" rx="26" ry="10" transform="rotate(120 32 32)"/></g><circle cx="32" cy="32" r="4.5" fill="currentColor"/></svg>CCDX</a>
     <div class="report-actions">
       <button id="annual-motion" type="button" class="quiet" aria-pressed="true" data-copy="motionOff">Turn motion off</button>
       <a href="/#system" class="button" data-copy="settings">Settings</a>
@@ -43,9 +43,9 @@
         <div class="hero-visual" aria-hidden="true"><canvas id="geometry"></canvas><span id="visual-caption"></span></div>
       </section>
       <section class="panel totals" data-label="totals">
-        <div><small data-copy="tokens">Total tokens</small><strong id="tokens"></strong></div>
-        <div><small data-copy="activeDays">Active days</small><strong id="days"></strong></div>
-        <div><small data-copy="records">Usage records</small><strong id="records"></strong></div>
+        <div class="total"><small data-copy="tokens">Total tokens</small><strong><span id="tokens"></span><span id="token-unit"></span></strong></div>
+        <div class="total"><small data-copy="activeDays">Active days</small><strong id="days"></strong></div>
+        <div class="total"><small data-copy="records">Usage records</small><strong id="records"></strong></div>
       </section>
       <section aria-labelledby="pace-title">
         <div class="section-head"><h2 id="pace-title" data-copy="pace">Your year by month</h2></div>
@@ -76,11 +76,21 @@
         <div class="section-head"><h2 id="models-title" data-copy="models">Most-used models</h2><span data-copy="byRecords">By usage records</span></div>
         <div class="panel models" id="models"></div>
       </section>
-      <section class="panel closing" aria-labelledby="closing-title" id="closing">
-        <div class="closing-row"><span class="closing-label" data-copy="past">Looking back</span><div><p id="year-summary"></p></div></div>
+      <section class="panel closing" aria-labelledby="closing-past closing-future">
         <div class="closing-row">
-          <span class="closing-label" data-copy="future">For the new year</span>
-          <div class="closing-message"><h2 id="closing-title"></h2><canvas class="closing-motion" id="closing-motion" aria-hidden="true"></canvas></div>
+          <h2 class="closing-label" id="closing-past" data-copy="past">Looking back</h2>
+          <p class="closing-copy" id="year-summary"></p>
+        </div>
+        <div class="closing-row">
+          <h2 class="closing-label" id="closing-future" data-copy="future">For the new year</h2>
+          <p class="closing-copy" id="closing-title"><span id="closing-lead"></span><span class="closing-ending"><span id="closing-last"></span><span class="closing-tail" id="closing-tail" aria-hidden="true"><svg class="closing-motion" id="closing-motion" viewBox="0 0 44 44" focusable="false" hidden>
+            <g transform="translate(22 22)"><g class="staff-shaft">
+              <line x1="-15" y1="0" x2="15" y2="0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              <circle cx="-15" cy="0" r="2.2" fill="currentColor"/>
+              <circle cx="0" cy="0" r="1.55" fill="currentColor"/>
+              <circle cx="15" cy="0" r="2.2" fill="currentColor"/>
+            </g></g>
+          </svg></span></span></p>
         </div>
       </section>
       <footer class="footer"><span data-copy="retained">Based on records retained on this device.</span><span id="report-partial" data-copy="partial" hidden>Some usage data was incomplete.</span></footer>

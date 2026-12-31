@@ -1065,7 +1065,7 @@ The summary reads the current log, the last rotated backup, and verified compres
 
 Open **Settings → Other → 2026 Annual report** or visit `http://127.0.0.1:2026/report2026`. `/#report2026` opens the same page. The report uses only usage records retained on this device and shows the covered dates. The optional display name is saved locally and excluded from the model input.
 
-After you choose **Generate report**, CCDX saves a one-time reservation for the local profile and report year, then sends summary statistics to the default Codex model in one request. It saves the generated text or uses a local message if the call fails or is interrupted. Opening the report again, changing models, or restarting CCDX uses the saved result.
+After you choose **Generate report**, CCDX saves a one-time reservation for the local profile and report year, then sends summary statistics to the default Codex model in one request. It saves the generated text or uses a local message if the call fails or is interrupted. Opening the report again, changing models, or restarting CCDX uses the saved result. For reports generated before 1.8.10, CCDX displays revised closing messages based on the saved aggregates without rewriting the report or calling a model.
 
 M365 preserves system instructions at their original mid-conversation position. This avoids moving each new reminder ahead of the already cached history. Other Claude App API endpoints keep legacy behavior unless the model's `mid_conversation_system` capability is explicitly true. A false override selects legacy hoisting; Responses and Chat use their existing paths. This preserves instruction priority rather than converting system messages to user text.
 

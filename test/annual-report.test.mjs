@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -97,6 +97,39 @@ test("one-shot transport rejects a second dispatch and stores local copy after m
   assert.equal(failed.report.copySource, "local");
   assert.deepEqual(await createAnnualReport(configuration).action(input), failed);
   assert.equal(sends, 2);
+});
+
+test("legacy report wording is refreshed locally without rewriting the report or reserving another call", async t => {
+  const options = await profile(t);
+  const folder = path.join(options.env.XDG_CONFIG_HOME, "codex-copilot-dx", "annual-report");
+  const resultPath = path.join(folder, "2026.report.json");
+  const claimPath = path.join(folder, "2026.claim.json");
+  const legacy = { ...fixture(), first: "2026-11-11", last: "2026-12-31", days: 51,
+    name: input.name, language: input.language, copy: generatedCopy, copySource: "model" };
+  const original = JSON.stringify(legacy);
+  const reservation = JSON.stringify({ until: 1, report: legacy });
+  await mkdir(folder, { recursive: true });
+  await writeFile(resultPath, original);
+  await writeFile(claimPath, reservation);
+  let modelSelections = 0;
+  Object.assign(options, {
+    summarize() { assert.fail("A saved report must not read the usage log again"); },
+    defaultModel() { modelSelections++; },
+  });
+  const ready = await createAnnualReport(options).read();
+  assert.equal(ready.status, "ready");
+  assert.match(ready.report.copy.summary, /最后的 51 天.*轮到没做完的事学着等你。$/);
+  assert.match(ready.report.copy.encouragement, /待办清单的第一行。$/);
+  assert.equal(ready.report.copySource, "local");
+  assert.equal(ready.report.name, legacy.name);
+  assert.equal(ready.report.tokens, legacy.tokens);
+  assert.deepEqual(await createAnnualReport(options).action(input), ready);
+  assert.equal(await readFile(resultPath, "utf8"), original);
+  await unlink(resultPath);
+  assert.deepEqual(await createAnnualReport(options).action(input), ready);
+  assert.equal(await readFile(claimPath, "utf8"), reservation);
+  await assert.rejects(readFile(resultPath), { code: "ENOENT" });
+  assert.equal(modelSelections, 0);
 });
 
 test("annual report status uses the default home directory in foreground service configuration", async t => {

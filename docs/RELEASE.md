@@ -1,5 +1,6 @@
-# CCDX 1.8.9
+# CCDX 1.8.10
 
-- Fix “Report unavailable” on standard installations. The annual report now finds the local usage log when CCDX uses the default home directory.
+- The annual report uses the CCDX atom icon and gives annual totals more space. The closing messages share the same type size. A spinning staff appears at the end of the New Year message when it comes into view, then fades away.
+- The year-end reflection and New Year message are more direct and personal. Existing reports show revised wording from their saved statistics without making another model call.
 
-Unverified: End-to-end use in a live Codex Desktop window, annual report copy generation against live providers, and physical Windows hardware.
+Unverified: Annual report copy generation against live providers and physical Windows hardware.

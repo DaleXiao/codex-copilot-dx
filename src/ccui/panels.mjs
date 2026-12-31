@@ -138,15 +138,20 @@ function mergeUi(panel, validated, { preserve = true } = {}) {
   const next = {};
   for (const name of current) if (panel.state && Object.hasOwn(panel.state, name)) next[name] = panel.state[name];
   for (const [name, value] of Object.entries(defaults.state)) if (!Object.hasOwn(next, name)) next[name] = value;
+  const normalizedState = normalizeCcuiState(validated.nodes, next);
   panel.ui = validated.nodes;
-  panel.state = normalizeCcuiState(validated.nodes, next);
+  panel.state = normalizedState;
   panel.stateKeys = current;
   panel.retiredKeys = retired;
 }
 
-function changedState(panel, value, bump = true) {
-  value = normalizeCcuiState(panel.ui, value);
-  if (panel.program?.ranges?.length) value = normalizeCcuiRanges(panel.program.ranges, value);
+function normalizePanelState(panel, value) {
+  let normalized = normalizeCcuiState(panel.ui, value);
+  if (panel.program?.ranges?.length) normalized = normalizeCcuiRanges(panel.program.ranges, normalized);
+  return normalized;
+}
+
+function applyNormalizedState(panel, value, bump = true) {
   const next = { ...panel.state };
   let changed = false;
   for (const [name, item] of Object.entries(value)) {
@@ -158,6 +163,10 @@ function changedState(panel, value, bump = true) {
   panel.state = next;
   if (bump) panel.stateRevision = ++panel.revision;
   return true;
+}
+
+function changedState(panel, value, bump = true) {
+  return applyNormalizedState(panel, normalizePanelState(panel, value), bump);
 }
 
 function findCcuiNodeById(nodes, id) {
@@ -417,14 +426,15 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       if (panel.program) {
         const value = validateCcuiState(state, null, { allowLists: true });
         if (!value) throw Error("CCUI state is required.");
+        const normalized = normalizePanelState(panel, value);
         const nextKeys = new Set(panel.stateKeys || []);
-        for (const k of Object.keys(value)) nextKeys.add(k);
+        for (const k of Object.keys(normalized)) nextKeys.add(k);
         if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
-        const merged = { ...(panel.state || {}), ...value };
+        const merged = { ...(panel.state || {}), ...normalized };
         if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
         panel.stateKeys = nextKeys;
         panel.state ??= {};
-        if (changedState(panel, value)) notifyWaiters(panel);
+        if (applyNormalizedState(panel, normalized)) notifyWaiters(panel);
         return { status: panel.status, revision: panel.revision };
       }
       const raw = validateCcuiState(state);
@@ -438,11 +448,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         }
       }
       const value = validateCcuiState(state, allowed);
+      const normalized = normalizePanelState(panel, value);
       if (promoted.length) {
         panel.stateKeys = allowed;
         for (const name of promoted) panel.retiredKeys.delete(name);
       }
-      if (changedState(panel, value)) notifyWaiters(panel);
+      if (applyNormalizedState(panel, normalized)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
     projection(requestContext = null) {
@@ -523,6 +534,15 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             const nextKeys = new Set(Object.keys(baseState || {}));
             for (const k of Object.keys(panel.state || {})) nextKeys.add(k);
             for (const k of compiled.program.keys || []) nextKeys.add(k);
+            let normalizedRanges = null;
+            if (compiled.program.ranges?.length && panel.state) {
+              try {
+                normalizedRanges = normalizeCcuiRanges(compiled.program.ranges, panel.state);
+              } catch {
+                if (isFinal) { rollbackJsxFence(panel); panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel); }
+                return;
+              }
+            }
             if (nextKeys.size > CCUI_MAX_KEYS) {
               if (isFinal) { rollbackJsxFence(panel); panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel); }
               return;
@@ -556,9 +576,8 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             panel.stateRevision ??= 0;
             panel.program = compiled.program;
             let normalizedChanged = false;
-            if (compiled.program.ranges?.length) {
-              const normalized = normalizeCcuiRanges(compiled.program.ranges, panel.state);
-              for (const [k, v] of Object.entries(normalized)) {
+            if (normalizedRanges) {
+              for (const [k, v] of Object.entries(normalizedRanges)) {
                 if (!ccuiStateValueEqual(panel.state[k], v)) { panel.state[k] = v; normalizedChanged = true; }
               }
             }
@@ -632,13 +651,14 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   candidate.stateKeys ??= new Set();
                   candidate.stateRevision ??= 0;
                   const explicit = validateCcuiState(raw.state, null, { allowLists: true });
+                  const normalized = normalizePanelState(candidate, explicit || {});
                   const nextKeys = new Set(candidate.stateKeys);
-                  for (const name of Object.keys(explicit || {})) nextKeys.add(name);
+                  for (const name of Object.keys(normalized)) nextKeys.add(name);
                   if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
-                  const merged = { ...candidate.state, ...(explicit || {}) };
+                  const merged = { ...candidate.state, ...normalized };
                   if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
                   candidate.stateKeys = nextKeys;
-                  stateChanged = changedState(candidate, explicit || {}, false);
+                  stateChanged = applyNormalizedState(candidate, normalized, false);
                 } else {
                   if (!Array.isArray(candidate.ui)) throw Error("CCUI state requires a composable interface.");
                   const explicit = validateCcuiState(raw.state);

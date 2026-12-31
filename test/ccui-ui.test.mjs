@@ -1019,3 +1019,98 @@ test("CCUI #8: parseCcuiNumericValue and all numeric state entry points enforce 
   assert.throws(() => normalizeCcuiRanges([{ key: "v", min: 0, max: 10, step: 2 }], { v: "" }), /finite number/i);
   assert.throws(() => normalizeCcuiRanges([{ key: "v", min: 0, max: 10, step: 2 }], { v: "abc" }), /finite number/i);
 });
+
+test("rejected saveState preserves state, revision, key quota, and retired keys atomically", () => {
+  const panels = createCcuiPanels();
+
+  // Scenario A: JSX Program panel with Slider + 63 existing keys.
+  // A rejected save containing an invalid slider value AND a new draft key must NOT consume the 64th key slot.
+  const jsx = `
+    const [level, setLevel] = useValue("level", 4);
+    return <Slider label="Level" valueKey="level" min={0} max={10} step={2} />;
+  `;
+  const prog = panels.open({ title: "Quota Program Panel", jsx, state: { level: 4 } });
+  const seed = {};
+  for (let i = 1; i <= 62; i++) seed[`k${i}`] = i;
+  panels.saveState(prog.job, seed);
+  const beforeProg = panels.read(prog.job, 0);
+  assert.equal(Object.keys(beforeProg.state).length, 63);
+  assert.equal(beforeProg.state.level, 4);
+
+  assert.throws(
+    () => panels.saveState(prog.job, { level: "not-a-number", badDraft64: "nope" }),
+    /finite number/i,
+  );
+  const afterBadProg = panels.read(prog.job, 0);
+  assert.deepEqual(afterBadProg.state, beforeProg.state);
+  assert.equal(afterBadProg.revision, beforeProg.revision);
+  assert.equal(Object.hasOwn(afterBadProg.state, "badDraft64"), false);
+
+  // The 64th valid key must still succeed, and a 65th must still be rejected.
+  const saved64 = panels.saveState(prog.job, { level: "11", valid64: "ok" });
+  assert.equal(saved64.revision, beforeProg.revision + 1);
+  const afterGoodProg = panels.read(prog.job, 0);
+  assert.equal(afterGoodProg.state.level, 10);
+  assert.equal(afterGoodProg.state.valid64, "ok");
+  assert.equal(Object.keys(afterGoodProg.state).length, 64);
+  assert.throws(() => panels.saveState(prog.job, { overflow65: "too-many" }), /exceeds 64 named keys/i);
+  assert.equal(panels.read(prog.job, 0).revision, beforeProg.revision + 1);
+
+  // Scenario B: Normal JSON UI panel with 63 active keys + retired keys.
+  // A rejected save that includes a retired key and an invalid numeric value must NOT promote the retired key.
+  const makeUi = (extraKeys) => [
+    { id: "sl", type: "slider", label: "Count", key: "count", min: 0, max: 10, step: 2, value: 4 },
+    ...extraKeys.map(k => ({ id: `n_${k}`, type: "input", label: k, key: k })),
+  ];
+  const activeExtras = Array.from({ length: 62 }, (_, i) => `a${i + 1}`);
+  const jsonPanel = panels.open({
+    title: "Quota JSON Panel",
+    ui: makeUi(["ret1", "ret2"]),
+  });
+  const projection = panels.projection();
+  // Replace UI so valueless ret1 and ret2 retire while count + a1..a62 occupy 63 active key slots.
+  publish(projection, jsonPanel.job, {
+    ui: makeUi(activeExtras),
+  });
+  const beforeJson = panels.read(jsonPanel.job, 0);
+  assert.equal(beforeJson.state.count, 4);
+  assert.equal(Object.hasOwn(beforeJson.state, "ret1"), false);
+  assert.equal(Object.hasOwn(beforeJson.state, "ret2"), false);
+
+  // Rejected save with invalid slider value + ret1 must keep state, revision, and quota intact (ret1 NOT promoted).
+  assert.throws(
+    () => panels.saveState(jsonPanel.job, { count: "abc", ret1: "should-not-promote" }),
+    /finite number/i,
+  );
+  const afterBadJson = panels.read(jsonPanel.job, 0);
+  assert.deepEqual(afterBadJson.state, beforeJson.state);
+  assert.equal(afterBadJson.revision, beforeJson.revision);
+
+  // Because ret1 was NOT promoted, ret2 can still be promoted into the 64th slot alongside a valid numeric update.
+  const promotedRet2 = panels.saveState(jsonPanel.job, { count: "3", ret2: "promoted-ok" });
+  assert.equal(promotedRet2.revision, beforeJson.revision + 1);
+  const afterGoodJson = panels.read(jsonPanel.job, 0);
+  assert.equal(afterGoodJson.state.count, 4);
+  assert.equal(afterGoodJson.state.ret2, "promoted-ok");
+  assert.equal(Object.hasOwn(afterGoodJson.state, "ret1"), false);
+
+  // Now all 64 slots are occupied, so promoting ret1 must fail cleanly without mutating state or revision.
+  assert.throws(() => panels.saveState(jsonPanel.job, { ret1: "overflow" }), /not declared/i);
+  assert.equal(panels.read(jsonPanel.job, 0).revision, beforeJson.revision + 1);
+
+  // Scenario C: Streaming JSX range transition with incompatible pre-existing scalar state ignores cleanly without crashing or half-mutating.
+  const streamPanel = panels.open({
+    title: "Stream Atomicity",
+    ui: [{ id: "txt", type: "input", label: "Val", key: "val", value: "not-a-number" }],
+  });
+  const beforeStream = panels.read(streamPanel.job, 0);
+  projection.event("response.output_text.delta", {
+    delta: `\`\`\`ccui-jsx ${streamPanel.job}\nconst [val, setVal] = useValue("val", 4);\nreturn <Slider label="Val" valueKey="val" min={0} max={10} step={2} />;\n\`\`\`\n`,
+  });
+  const afterStream = panels.read(streamPanel.job, 0);
+  assert.deepEqual(afterStream.ui, beforeStream.ui);
+  assert.deepEqual(afterStream.state, beforeStream.state);
+  assert.equal(afterStream.revision, beforeStream.revision);
+  assert.equal(afterStream.ignored, 1);
+  projection.finish("complete");
+});

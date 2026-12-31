@@ -21,48 +21,133 @@
   }
 
   function safeSig(val) {
-    let budget = 4000, len = 0;
+    let budget = 8192, len = 0, truncated = false;
     const ancestors = new Set();
     const take = s => {
       len += s.length;
-      if (len > 131072) { budget = -1; return ""; }
+      if (len > 131072) { truncated = true; budget = -1; return ""; }
       return s;
     };
+    const takeLen = n => {
+      len += n;
+      if (len > 131072) { truncated = true; budget = -1; return false; }
+      return true;
+    };
     function ser(v, depth) {
-      if (--budget < 0) return "";
+      if (truncated || --budget < 0) { truncated = true; return ""; }
       if (v === null) return take("null");
       const t = typeof v;
       if (t === "undefined") return take("undefined");
       if (t === "boolean") return take(v ? "true" : "false");
-      if (t === "number") return take(Number.isFinite(v) ? String(v) : "null");
-      if (t === "string") return take(JSON.stringify(v.length > 65536 ? v.slice(0, 65536) : v));
-      if (t !== "object") return take("null");
-      if (depth > 16) return take("\"[deep]\"");
+      if (t === "number") return take(Object.is(v, -0) ? "-0" : String(v));
+      if (t === "string") {
+        if (v.length > 65536) { truncated = true; return ""; }
+        return take(JSON.stringify(v));
+      }
+      if (t === "bigint") return take(`${v}n`);
+      if (t !== "object") { truncated = true; return ""; }
+      if (depth > 16) { truncated = true; return ""; }
       if (ancestors.has(v)) return take("\"[circular]\"");
       ancestors.add(v);
       try {
         if (Array.isArray(v)) {
-          const lim = Math.min(v.length, 256);
+          if (v.length > 256) { truncated = true; return ""; }
           const parts = [];
-          for (let i = 0; i < lim && budget >= 0; i++) parts.push(ser(v[i], depth + 1));
-          if (v.length > lim) parts.push(take(`"...+${v.length - lim}"`));
+          for (let i = 0; i < v.length && !truncated && budget >= 0; i++) parts.push(ser(v[i], depth + 1));
+          if (truncated || !takeLen(parts.length + 2)) return "";
           return `[${parts.join(",")}]`;
         }
+        if (Object.prototype.toString.call(v) !== "[object Object]") { truncated = true; return ""; }
         const keys = Object.keys(v);
-        const lim = Math.min(keys.length, 64);
+        if (keys.length > 64) { truncated = true; return ""; }
         const parts = [];
-        for (let i = 0; i < lim && budget >= 0; i++) {
+        for (let i = 0; i < keys.length && !truncated && budget >= 0; i++) {
           const k = keys[i];
+          if (k.length > 65536) { truncated = true; return ""; }
           parts.push(`${take(JSON.stringify(k))}:${ser(v[k], depth + 1)}`);
         }
-        if (keys.length > lim) parts.push(take(`"...":${keys.length - lim}`));
+        if (truncated || !takeLen(parts.length * 2 + 2)) return "";
         return `{${parts.join(",")}}`;
       } finally {
         ancestors.delete(v);
       }
     }
     const out = ser(val, 0);
-    return budget < 0 ? `#[overflow:${++sigOverflowSeq}]` : out;
+    return (budget < 0 || truncated) ? `#[truncated:${++sigOverflowSeq}]` : out;
+  }
+
+  function normalizeTableColumns(rawCols) {
+    return (Array.isArray(rawCols) ? rawCols : []).slice(0, 16)
+      .map(c => typeof c === "string"
+        ? { key: c, label: c, format: undefined }
+        : c && typeof c === "object"
+          ? { key: String(c.key ?? ""), label: String(c.label ?? c.key ?? ""), format: c.format }
+          : null)
+      .filter(Boolean);
+  }
+
+  function projectChartSig(p, hasSelect) {
+    const rawData = Array.isArray(p.data) ? p.data.slice(0, 64) : [];
+    const labels = Array.isArray(p.labels)
+      ? p.labels.slice(0, 64)
+      : rawData.map(d => d?.label);
+    const series = Array.isArray(p.series) && p.series.length
+      ? p.series.slice(0, 8).map(s => [s?.label, Array.isArray(s?.values) ? s.values.slice(0, 64).map(num) : []])
+      : rawData.length
+        ? [[p.label, rawData.map(d => num(d?.value))]]
+        : [];
+    const height = Math.min(420, Math.max(140, num(p.height) ?? 220));
+    const max = Math.max(1, num(p.max) ?? 100);
+    return [p.kind || "line", p.label, labels, series, height, p.unit, max, hasSelect];
+  }
+
+  function projectTableSig(p, hasSelect) {
+    const columns = normalizeTableColumns(p.columns);
+    const rawRows = (Array.isArray(p.rows) ? p.rows : []).slice(0, 256);
+    const pageSize = Math.max(1, Math.min(64, num(p.pageSize) ?? 12));
+    return [
+      p.label,
+      columns.map(c => [c.key, c.label, c.format]),
+      rawRows.map(row => columns.map((col, ci) => (Array.isArray(row) ? row[ci] : row?.[col.key]))),
+      Boolean(p.searchable),
+      Boolean(p.sortable),
+      pageSize,
+      Boolean(p.compact),
+      p.selectedRow,
+      hasSelect,
+    ];
+  }
+
+  function projectDiagramSig(p, hasSelect) {
+    const nodes = (Array.isArray(p.nodes) ? p.nodes : []).slice(0, 32).filter(n => n && typeof n.id === "string");
+    const nodeIds = new Set(nodes.map(n => n.id));
+    const edges = (Array.isArray(p.edges) ? p.edges : []).slice(0, 64).filter(e => e && nodeIds.has(e.from) && nodeIds.has(e.to));
+    return [
+      p.label,
+      p.direction === "TB" ? "TB" : "LR",
+      nodes.map(n => [n.id, n.label, n.subtitle, num(n.x), num(n.y), TONES.has(n.tone) ? n.tone : ""]),
+      edges.map(e => [e.from, e.to, e.label, Boolean(e.dashed)]),
+      p.selectedId,
+      hasSelect,
+    ];
+  }
+
+  function projectCodeSig(p) {
+    if (p.kind === "diff") return ["diff", p.title, p.language, p.before, p.after];
+    return ["code", p.title, p.language, p.code, p.copyable !== false];
+  }
+
+  function makeWidgetSelect(kind, handlers) {
+    return (...args) => {
+      if (kind === "table" && Array.isArray(handlers.rows) && typeof args[1] === "number" && args[1] >= 0 && args[1] < handlers.rows.length) {
+        return handlers.onSelect?.(handlers.rows[args[1]], args[1]);
+      }
+      if (kind === "diagram" && Array.isArray(handlers.nodes) && typeof args[0] === "string") {
+        const latest = handlers.nodes.slice(0, 32).find(n => n && n.id === args[0]);
+        return handlers.onSelect?.(args[0], latest || args[1]);
+      }
+      return handlers.onSelect?.(...args);
+    };
   }
 
   const el = (tag, cls, text) => {
@@ -537,8 +622,7 @@
   // --- 3. Interactive DataTable (search + sort + pagination + formats) ---
   function renderTable(props, host) {
     const wrap = el("div", "ui-node ui-table-block");
-    const columns = (Array.isArray(props.columns) ? props.columns : []).slice(0, 16)
-      .map(c => typeof c === "string" ? { key: c, label: c } : c && typeof c === "object" ? { key: String(c.key ?? ""), label: String(c.label ?? c.key ?? ""), format: c.format } : null).filter(Boolean);
+    const columns = normalizeTableColumns(props.columns);
     const rawRows = (Array.isArray(props.rows) ? props.rows : []).slice(0, 256);
     const pageSize = Math.max(1, Math.min(64, num(props.pageSize) ?? 12));
     let query = "", sortKey = null, sortAsc = true, page = 0;
@@ -1000,18 +1084,19 @@
             });
             entries.set(nodeId, entry);
           }
+          const opts = Array.isArray(p.options) ? p.options : [];
           entry.handlers.onChange = p.onChange;
-          entry.handlers.options = p.options || [];
+          entry.handlers.options = opts;
           const children = [];
           if (p.label) { setText(entry.parts.lbl, p.label); children.push(entry.parts.lbl); }
           children.push(entry.parts.input);
           reconcileChildren(entry.el, children);
-          const optSig = safeSig(p.options || []);
+          const optSig = safeSig(opts.map(opt => [opt?.label, opt?.value]));
           if (entry.sig !== optSig) {
             entry.sig = optSig;
             entry.parts.input.replaceChildren();
-            for (const opt of p.options || []) {
-              const o = el("option", "", opt.label); o.value = String(opt.value ?? "");
+            for (const opt of opts) {
+              const o = el("option", "", opt?.label); o.value = String(opt?.value ?? "");
               entry.parts.input.append(o);
             }
           }
@@ -1172,7 +1257,9 @@
           return entry.el;
         }
         if (p.kind === "ring" || p.kind === "sparkline") {
-          const sig = safeSig([p.kind, p.label, p.value, p.max, p.values, p.tone]);
+          const sig = p.kind === "ring"
+            ? safeSig(["ring", p.label, num(p.value) ?? 0, Math.max(1, num(p.max) ?? 100)])
+            : safeSig(["sparkline", p.label, (Array.isArray(p.values) ? p.values : []).map(num).filter(v => v !== undefined)]);
           if (fresh || entry.sig !== sig) {
             const rendered = renderSvgMetric(p);
             if (fresh) {
@@ -1205,10 +1292,11 @@
           wanted.push(entry.parts.delta);
         }
         if (Array.isArray(p.values) && p.values.length >= 2) {
-          const sparkSig = safeSig(p.values);
+          const sparkVals = p.values.map(num).filter(v => v !== undefined);
+          const sparkSig = safeSig(sparkVals);
           if (!entry.parts.spark || entry.sig !== sparkSig) {
             entry.sig = sparkSig;
-            entry.parts.spark = renderSvgMetric({ kind: "sparkline", values: p.values });
+            entry.parts.spark = renderSvgMetric({ kind: "sparkline", values: sparkVals });
           }
           wanted.push(entry.parts.spark);
         }
@@ -1221,25 +1309,30 @@
       case "markdown":
       case "code": {
         const hasSelect = typeof p.onSelect === "function";
-        const sig = vnode.$p === "chart" ? safeSig([p.kind, p.label, p.labels, p.series, p.data, p.height, p.unit, p.max, hasSelect])
-          : vnode.$p === "table" ? safeSig([p.label, p.columns, p.rows, p.searchable, p.sortable, p.pageSize, p.compact, p.selectedRow, hasSelect])
-          : vnode.$p === "diagram" ? safeSig([p.label, p.direction, p.nodes, p.edges, p.selectedId, hasSelect])
+        const sig = vnode.$p === "chart" ? safeSig(projectChartSig(p, hasSelect))
+          : vnode.$p === "table" ? safeSig(projectTableSig(p, hasSelect))
+          : vnode.$p === "diagram" ? safeSig(projectDiagramSig(p, hasSelect))
           : vnode.$p === "markdown" ? String(p.text ?? "")
-          : safeSig([p.kind, p.title, p.language, p.code, p.before, p.after, p.copyable]);
+          : safeSig(projectCodeSig(p));
         if (fresh) {
-          const handlers = { onSelect: p.onSelect };
-          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: (...args) => handlers.onSelect?.(...args) } : { onSelect: undefined }) };
+          const handlers = { onSelect: p.onSelect, rows: p.rows, nodes: p.nodes };
+          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: makeWidgetSelect(vnode.$p, handlers) } : { onSelect: undefined }) };
           const rendered = renderWidget(vnode.$p, wrappedProps, host);
           entry = { kindKey, el: rendered, parts: {}, handlers, sig };
           entries.set(nodeId, entry);
           return entry.el;
         }
         entry.handlers.onSelect = p.onSelect;
+        entry.handlers.rows = p.rows;
+        entry.handlers.nodes = p.nodes;
         if (entry.sig !== sig) {
           entry.sig = sig;
-          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: (...args) => entry.handlers.onSelect?.(...args) } : { onSelect: undefined }) };
+          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: makeWidgetSelect(vnode.$p, entry.handlers) } : { onSelect: undefined }) };
           const rendered = renderWidget(vnode.$p, wrappedProps, host);
-          if (vnode.$p === "diagram") setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
+          if (vnode.$p === "diagram") {
+            setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
+            setAttr(entry.el, "aria-label", rendered.getAttribute?.("aria-label"));
+          }
           entry.el.replaceChildren(...Array.from(rendered.children || []));
         }
         return entry.el;

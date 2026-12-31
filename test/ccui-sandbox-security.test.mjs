@@ -668,3 +668,224 @@ test("Security #5: built-in facades are frozen/isolated from host Math/Number/St
   assert.equal(isolated.res.tree[0].props.text, "999");
   assert.deepEqual(hostBacking, [1, 2, 3], "host backing array must remain unmutated");
 });
+
+test("Security #6a: DataTable with 64+ leading hidden keys keeps DOM stable on unchanged rerender and updates trailing visible column total 3 -> 7", async () => {
+  const html = await loadPanelHtml();
+  const filler64 = Array.from({ length: 64 }, (_, i) => `f${i}: ${i}`).join(", ");
+  const filler70 = Array.from({ length: 70 }, (_, i) => `h${i}: ${i}`).join(", ");
+  const jsx = `
+    const [total, setTotal] = useState(3);
+    const [tick, setTick] = useState(0);
+    const row = { ${filler64}, total };
+    const manyRows = range(10).map(i => ({ ${filler70}, total: i === 0 ? total : i + 10 }));
+    return (
+      <Stack>
+        <DataTable label="ExactRepro" searchable sortable columns={[{ key: "total", label: "Total" }]} rows={[row]} />
+        <DataTable label="TenRows70Hidden" searchable columns={[{ key: "total", label: "Total" }]} rows={manyRows} />
+        <Button label="Tick" onClick={() => setTick(tick + 1)} />
+        <Button label="Set7" onClick={() => setTotal(7)} />
+        <Text>{tick}</Text>
+      </Stack>
+    );
+  `;
+  const compiled = compileCcuiJsx(jsx, { final: true });
+  assert.equal(compiled.ok, true, compiled.error);
+
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-table-trailing-col", title: "TrailingCol", program: compiled.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const tables = () => findAll(root, n => n.tagName === "TABLE");
+    const searches = () => findAll(root, n => n.className === "ui-table-search");
+    const firstCells = tbl => findAll(tbl, n => n.tagName === "TD").map(td => td.textContent);
+
+    const [tbl1Before, tbl2Before] = tables();
+    const [search1Before, search2Before] = searches();
+    assert.ok(tbl1Before && tbl2Before && search1Before && search2Before);
+    assert.deepEqual(firstCells(tbl1Before), ["3"]);
+    assert.equal(firstCells(tbl2Before)[0], "3");
+
+    // Re-render with identical DataTable props (unrelated state bump) MUST preserve DOM nodes in place (non-truncated deterministic signature)
+    const tickBtn = findAll(root, n => n.tagName === "BUTTON" && n.textContent === "Tick")[0];
+    tickBtn.dispatch("click", { isTrusted: true });
+    const [tbl1AfterTick, tbl2AfterTick] = tables();
+    const [search1AfterTick, search2AfterTick] = searches();
+    assert.strictEqual(tbl1AfterTick, tbl1Before, "DataTable with 64 leading hidden keys must not thrash DOM when props are unchanged");
+    assert.strictEqual(tbl2AfterTick, tbl2Before, "10-row DataTable with 70 hidden keys must not thrash DOM when props are unchanged");
+    assert.strictEqual(search1AfterTick, search1Before);
+    assert.strictEqual(search2AfterTick, search2Before);
+
+    // Updating ONLY trailing visible column total from 3 -> 7 (keeping all 64/70 other fields identical) MUST update DOM cells to "7"
+    const set7Btn = findAll(root, n => n.tagName === "BUTTON" && n.textContent === "Set7")[0];
+    set7Btn.dispatch("click", { isTrusted: true });
+    const [tbl1AfterUpdate, tbl2AfterUpdate] = tables();
+    assert.deepEqual(firstCells(tbl1AfterUpdate), ["7"]);
+    assert.equal(firstCells(tbl2AfterUpdate)[0], "7");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Security #6b: Chart, Diagram, and Select with 65+ leading extra keys keep DOM stable on unchanged rerender and update visible fields", async () => {
+  const html = await loadPanelHtml();
+  const extra65 = Array.from({ length: 65 }, (_, i) => `x${i}: ${i}`).join(", ");
+  const jsx = `
+    const [val, setVal] = useState(3);
+    const [lbl, setLbl] = useState("OldNode");
+    const [tick, setTick] = useState(0);
+    return (
+      <Stack>
+        <Chart kind="gauge" label="Gauge" data={[{ ${extra65}, label: lbl, value: val }]} />
+        <Chart kind="pie" label="Pie" data={[{ ${extra65}, label: lbl, value: val }]} />
+        <Chart kind="line" label="Line" labels={["Q1"]} series={[{ ${extra65}, label: lbl, values: [val] }]} />
+        <Diagram
+          label="Diag"
+          direction="LR"
+          nodes={[{ ${extra65}, id: "n1", label: lbl }, { ${extra65}, id: "n2", label: "Target" }]}
+          edges={[{ ${extra65}, from: "n1", to: "n2", label: "edge-" + val }]}
+        />
+        <Button label="Tick" onClick={() => setTick(tick + 1)} />
+        <Button label="Update" onClick={() => { setVal(7); setLbl("NewNode"); }} />
+        <Text>{tick}</Text>
+      </Stack>
+    );
+  `;
+  const compiled = compileCcuiJsx(jsx, { final: true });
+  assert.equal(compiled.ok, true, compiled.error);
+
+  const harness = createPanelHarness(html);
+  try {
+    harness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "job-chart-diag-65keys", title: "ChartDiag65", program: compiled.program, state: {} } },
+    });
+    const root = harness.elements.get("ui-root");
+    const charts = () => findAll(root, n => n.getAttribute("class") === "ui-chart");
+    const diagram = () => findAll(root, n => n.getAttribute("class") === "ui-node ui-diagram")[0];
+    const svgTexts = el => findAll(el, n => n.tagName === "TEXT").map(t => t.textContent);
+
+    const [gaugeBefore, pieBefore, lineBefore] = charts();
+    const diagNodeBefore = findAll(diagram(), n => (n.getAttribute("class") || "").includes("ui-diagram-node"))[0];
+    assert.ok(gaugeBefore && pieBefore && lineBefore && diagNodeBefore);
+    assert.ok(svgTexts(gaugeBefore).includes("3"), `gauge should initially show 3, got ${svgTexts(gaugeBefore)}`);
+    assert.ok(findAll(pieBefore, n => n.tagName === "PATH")[0].getAttribute("aria-label").includes("OldNode: 3"));
+    assert.ok(svgTexts(diagram()).includes("OldNode"));
+    assert.ok(svgTexts(diagram()).includes("edge-3"));
+
+    // Unrelated rerender must preserve chart & diagram inner DOM nodes (non-truncated projected signatures)
+    findAll(root, n => n.tagName === "BUTTON" && n.textContent === "Tick")[0].dispatch("click", { isTrusted: true });
+    const [gaugeAfterTick, pieAfterTick, lineAfterTick] = charts();
+    const diagNodeAfterTick = findAll(diagram(), n => (n.getAttribute("class") || "").includes("ui-diagram-node"))[0];
+    assert.strictEqual(gaugeAfterTick, gaugeBefore);
+    assert.strictEqual(pieAfterTick, pieBefore);
+    assert.strictEqual(lineAfterTick, lineBefore);
+    assert.strictEqual(diagNodeAfterTick, diagNodeBefore);
+
+    // Updating ONLY visible value/label (keeping all 65 leading fields identical) MUST update charts & diagram
+    findAll(root, n => n.tagName === "BUTTON" && n.textContent === "Update")[0].dispatch("click", { isTrusted: true });
+    const [gaugeAfter, pieAfter, lineAfter] = charts();
+    assert.ok(svgTexts(gaugeAfter).includes("7"), `gauge should update to 7, got ${svgTexts(gaugeAfter)}`);
+    assert.ok(findAll(pieAfter, n => n.tagName === "PATH")[0].getAttribute("aria-label").includes("NewNode: 7"));
+    const lineDataBox = findAll(lineAfter.parentNode, n => n.tagName === "DETAILS")[0];
+    lineDataBox.open = true;
+    lineDataBox.dispatch("toggle", { isTrusted: true });
+    const lineDataText = findAll(lineDataBox, n => n.tagName === "TH" || n.tagName === "TD").map(n => n.textContent);
+    assert.ok(lineDataText.includes("NewNode") && lineDataText.includes("7"), `line chart series should update to NewNode/7, got ${lineDataText}`);
+    assert.ok(svgTexts(diagram()).includes("NewNode"));
+    assert.ok(svgTexts(diagram()).includes("edge-7"));
+
+    // Direct mountTree Select with 65+ leading extra keys on option objects also updates option text cleanly
+    const prims = harness.context.__ccuiPrimitives;
+    const host = { zh: false, formatNumber: String };
+    const entries = new Map();
+    const container = harness.makeElement("div");
+    const makeOpt = (label) => {
+      const o = {};
+      for (let i = 0; i < 65; i++) o[`k${i}`] = i;
+      o.label = label;
+      o.value = "v1";
+      return o;
+    };
+    prims.mountTree(container, [{ $p: "field", props: { kind: "select", value: "v1", options: [makeOpt("Alpha")] }, children: [] }], host, entries);
+    assert.equal(findAll(container, n => n.tagName === "OPTION")[0].textContent, "Alpha");
+    prims.mountTree(container, [{ $p: "field", props: { kind: "select", value: "v1", options: [makeOpt("Beta")] }, children: [] }], host, entries);
+    assert.equal(findAll(container, n => n.tagName === "OPTION")[0].textContent, "Beta");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Security #6c: safeSig conservatively triggers redraw whenever any bound truncates rendered data", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const prims = harness.context.__ccuiPrimitives;
+    const host = { zh: false, formatNumber: String };
+
+    // 1. Rendered cell value is itself an object with >64 keys differing after key #64 -> conservative redraw updates DOM
+    const makeBigCell = tailVal => {
+      const o = {};
+      for (let i = 0; i < 65; i++) o[`k${i}`] = i;
+      o.tail = tailVal;
+      Object.defineProperty(o, "toString", { value: () => `tail:${o.tail}`, enumerable: false });
+      return o;
+    };
+    const tblEntries = new Map();
+    const tblContainer = harness.makeElement("div");
+    prims.mountTree(tblContainer, [{ $p: "table", props: { columns: [{ key: "meta", label: "Meta" }], rows: [{ meta: makeBigCell(3) }] }, children: [] }], host, tblEntries);
+    assert.equal(findAll(tblContainer, n => n.tagName === "TD")[0].textContent, "tail:3");
+    prims.mountTree(tblContainer, [{ $p: "table", props: { columns: [{ key: "meta", label: "Meta" }], rows: [{ meta: makeBigCell(7) }] }, children: [] }], host, tblEntries);
+    assert.equal(findAll(tblContainer, n => n.tagName === "TD")[0].textContent, "tail:7");
+
+    // 2. Rendered string >65536 chars differing ONLY after the 65536-char cutoff -> conservative redraw updates DOM
+    const prefix = "a".repeat(65536);
+    const codeEntries = new Map();
+    const codeContainer = harness.makeElement("div");
+    prims.mountTree(codeContainer, [{ $p: "code", props: { kind: "code", code: `${prefix}3` }, children: [] }], host, codeEntries);
+    assert.ok(findAll(codeContainer, n => n.tagName === "CODE")[0].textContent.endsWith("3"));
+    prims.mountTree(codeContainer, [{ $p: "code", props: { kind: "code", code: `${prefix}7` }, children: [] }], host, codeEntries);
+    assert.ok(findAll(codeContainer, n => n.tagName === "CODE")[0].textContent.endsWith("7"));
+
+    // 3. Combined serialized length >131072 (each string <=65536) -> conservative redraw updates DiffViewer DOM
+    const chunk = "b".repeat(65535);
+    const diffEntries = new Map();
+    const diffContainer = harness.makeElement("div");
+    prims.mountTree(diffContainer, [{ $p: "code", props: { kind: "diff", before: `${chunk}0`, after: `${chunk}3` }, children: [] }], host, diffEntries);
+    assert.ok(findAll(diffContainer, n => n.className.includes("ui-diff-add"))[0].textContent.endsWith("3"));
+    prims.mountTree(diffContainer, [{ $p: "code", props: { kind: "diff", before: `${chunk}0`, after: `${chunk}7` }, children: [] }], host, diffEntries);
+    assert.ok(findAll(diffContainer, n => n.className.includes("ui-diff-add"))[0].textContent.endsWith("7"));
+
+    // 4. Rendered array >256 elements (Sparkline values) differing ONLY after index 256 -> conservative redraw updates SVG path
+    const valsA = Array.from({ length: 260 }, () => 1);
+    const valsB = [...valsA];
+    valsB[259] = 100;
+    const sparkEntries = new Map();
+    const sparkContainer = harness.makeElement("div");
+    prims.mountTree(sparkContainer, [{ $p: "metric", props: { kind: "sparkline", label: "Long", values: valsA }, children: [] }], host, sparkEntries);
+    const dBefore = findAll(sparkContainer, n => n.tagName === "PATH")[0].getAttribute("d");
+    prims.mountTree(sparkContainer, [{ $p: "metric", props: { kind: "sparkline", label: "Long", values: valsB }, children: [] }], host, sparkEntries);
+    const dAfter = findAll(sparkContainer, n => n.tagName === "PATH")[0].getAttribute("d");
+    assert.notEqual(dAfter, dBefore, "sparkline with >256 points must redraw when value after index 256 changes");
+
+    // 5. Deeply nested object (depth >16) inside a rendered cell -> conservative redraw updates DOM
+    const makeDeepCell = leafVal => {
+      let cur = { leaf: leafVal };
+      for (let i = 0; i < 20; i++) cur = { next: cur };
+      Object.defineProperty(cur, "toString", { value: () => `deep:${leafVal}`, enumerable: false });
+      return cur;
+    };
+    const deepEntries = new Map();
+    const deepContainer = harness.makeElement("div");
+    prims.mountTree(deepContainer, [{ $p: "table", props: { columns: ["d"], rows: [{ d: makeDeepCell(3) }] }, children: [] }], host, deepEntries);
+    assert.equal(findAll(deepContainer, n => n.tagName === "TD")[0].textContent, "deep:3");
+    prims.mountTree(deepContainer, [{ $p: "table", props: { columns: ["d"], rows: [{ d: makeDeepCell(7) }] }, children: [] }], host, deepEntries);
+    assert.equal(findAll(deepContainer, n => n.tagName === "TD")[0].textContent, "deep:7");
+  } finally {
+    harness.cleanup();
+  }
+});

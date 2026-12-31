@@ -5,6 +5,7 @@ export const DASHBOARD_API_PATHS = new Set(["/_ccdx/ui/animation", "/_ccdx/ui/mo
 
 DASHBOARD_API_PATHS.add("/_ccdx/ui/gemini");
 DASHBOARD_API_PATHS.add("/_ccdx/ui/copilot/billing");
+DASHBOARD_API_PATHS.add("/_ccdx/ui/annual-report");
 
 export const WELL_KNOWN_DISCOVERY_PREFIXES = Object.freeze([
   "/.well-known/oauth-authorization-server",
@@ -47,6 +48,7 @@ export function isOptionalRoute(method, pathname) {
 // shared HTTP dispatcher and cannot initialize or change core inference.
 export function createOptionalRoutes(options = {}) {
   let tools = null;
+  let annualReport = null;
   let pending = 0;
   return {
     dispose() { tools?.dispose(); },
@@ -65,7 +67,12 @@ export function createOptionalRoutes(options = {}) {
           const { createDashboardTools } = await import("./dashboard-tools.mjs");
           tools ||= createDashboardTools(options.dashboardOptions);
         }
-        return await handleDashboardApi(req, res, pathname, { ...options.dashboardOptions, tools });
+        if (pathname === "/_ccdx/ui/annual-report" && !annualReport) {
+          const { createAnnualReport } = await import("./annual-report.mjs");
+          annualReport ||= createAnnualReport({ env: options.dashboardOptions?.env || options.env,
+            home: options.dashboardOptions?.home, defaultModel: options.dashboardOptions?.annualReportModel });
+        }
+        return await handleDashboardApi(req, res, pathname, { ...options.dashboardOptions, tools, annualReport });
       }
       if ((req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(pathname)) {
         const { serveDashboard } = await import("./dashboard.mjs");

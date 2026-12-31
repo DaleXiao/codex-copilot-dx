@@ -75,7 +75,7 @@ function asset(name) {
       const [file, contentType] = DASHBOARD_ASSETS.get(name);
       type = contentType;
       body = await readFile(new URL(file, import.meta.url));
-      if (name === "/") body = Buffer.from(body.toString().replace(/(src|href)="(\/[a-z-]+\.(?:js|css))"/g, `$1="$2?v=${ADAPTER_VERSION}"`));
+      if (type.startsWith("text/html")) body = Buffer.from(body.toString().replace(/(src|href)="(\/[a-z-]+\.(?:js|css))"/g, `$1="$2?v=${ADAPTER_VERSION}"`));
     }
     // A cold asset may be requested after the on-disk package was replaced.
     await checkVersion();
@@ -137,7 +137,7 @@ export async function serveDashboard(req, res, pathname) {
   const [filename, type] = DASHBOARD_ASSETS.get(pathname) || [];
   if (!type || !isStreamedMedia(type)) {
     const entry = await asset(pathname);
-    const unchanged = sendAssetHeaders(req, res, pathname, entry);
+    const unchanged = sendAssetHeaders(req, res, entry);
     res.end(unchanged || req.method === "HEAD" ? undefined : entry.body);
     return;
   }
@@ -152,18 +152,19 @@ export async function serveDashboard(req, res, pathname) {
       mediaChecksums.set(pathname, known);
     }
     await checkVersion();
-    const unchanged = sendAssetHeaders(req, res, pathname, { type, size: Number(info.size), etag: known.etag });
+    const unchanged = sendAssetHeaders(req, res, { type, size: Number(info.size), etag: known.etag });
     if (unchanged || req.method === "HEAD") res.end();
     else await streamFileToResponse(file, res);
   } finally { await file.close(); }
 }
 
-function sendAssetHeaders(req, res, pathname, { type: contentType, size, etag }) {
-  const unchanged = pathname !== "/" && String(req.headers?.["if-none-match"] || "").split(/\s*,\s*/).includes(etag);
+function sendAssetHeaders(req, res, { type: contentType, size, etag }) {
+  const html = contentType.startsWith("text/html");
+  const unchanged = !html && String(req.headers?.["if-none-match"] || "").split(/\s*,\s*/).includes(etag);
   res.writeHead(unchanged ? 304 : 200, {
     "Content-Type": contentType,
-    "Cache-Control": pathname === "/" ? "no-store" : "no-cache",
-    ...(pathname === "/" ? {} : { ETag: etag }),
+    "Cache-Control": html ? "no-store" : "no-cache",
+    ...(html ? {} : { ETag: etag }),
     ...(!unchanged && Number.isFinite(size) ? { "Content-Length": String(size) } : {}),
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; img-src data:; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",

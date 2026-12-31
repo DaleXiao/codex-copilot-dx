@@ -163,6 +163,7 @@ export async function handleDashboardApi(req, res, pathname, {
   applyAnimation,
   privacy,
   tools,
+  annualReport,
 } = {}) {
   if (!isLoopbackAddress(req.socket?.remoteAddress)
     || req.headers?.host === undefined
@@ -172,6 +173,28 @@ export async function handleDashboardApi(req, res, pathname, {
   }
   if (req.headers?.["x-ccdx-dashboard"] !== "1") {
     sendJson(res, 403, { error: "Dashboard API requires a same-origin page request" });
+    return;
+  }
+  if (pathname === "/_ccdx/ui/annual-report") {
+    if (req.headers["sec-fetch-site"] === "cross-site" || req.headers.origin !== undefined && !sameOrigin(req)) {
+      sendJson(res, 403, { code: "ccdx_annual_report_origin_required" });return;
+    }
+    try {
+      if (req.method === "GET") { sendJson(res, 200, await annualReport.read());return; }
+      if (req.method !== "POST") { sendJson(res, 405, { error: "Use GET or POST" });return; }
+      if (!sameOrigin(req) || !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+        sendJson(res, 403, { code: "ccdx_annual_report_origin_required" });return;
+      }
+      const abort = createRequestAbort(req, res);abort.setTimeout(5000, "request_body_timeout");
+      let input;
+      try { input = await readJsonBody(req, { maxBodyBytes: 1024, maxDecodedBodyBytes: 1024, signal: abort.signal }); }
+      finally { abort.cleanup(); }
+      // Generation belongs to the saved report, independent of the browser request lifecycle.
+      const report = await annualReport.action(input);
+      if (!res.destroyed && !res.writableEnded) sendJson(res, 200, report);
+    } catch (error) {
+      if (!res.destroyed && !res.writableEnded) sendJson(res, error.statusCode || 503, { code: "ccdx_annual_report_unavailable" });
+    }
     return;
   }
   if (pathname === "/_ccdx/ui/gemini") {

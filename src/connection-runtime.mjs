@@ -431,6 +431,15 @@ export function createConnectionRuntime({
     },
     source: getSource,
     connections: snapshot,
+    annualReportTarget() {
+      const { routes, defaultModel } = plan("codex");
+      const model = routes.get(defaultModel);
+      if (!model) return null;
+      const { upstreamModel } = model;
+      const provider = requireSource("codex", model.source);
+      const route = provider.route({ model: upstreamModel }, { requestedModel: upstreamModel, upstreamModel, surface: "responses" });
+      return { client: provider.client, model: upstreamModel, protocol: route.protocol };
+    },
     errorCaptureSnapshot: () => errorCapture.snapshot(),
     captureUpstreamError({ operation, source, model }) {
       if (operation === "cancel") return errorCapture.cancel();

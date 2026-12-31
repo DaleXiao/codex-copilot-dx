@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CCDX 2026 Annual report</title>
+  <link rel="stylesheet" href="/annual-report.css">
+  <script defer src="/annual-report.js"></script>
+</head>
+<body>
+  <header class="report-header">
+    <a href="/#overview" class="report-brand"><span aria-hidden="true">&gt;_</span>CCDX</a>
+    <div class="report-actions">
+      <button id="annual-motion" type="button" class="quiet" aria-pressed="true" data-copy="motionOff">Turn motion off</button>
+      <a href="/#system" class="button" data-copy="settings">Settings</a>
+    </div>
+  </header>
+  <main>
+    <div class="report-title">
+      <h1 id="report-title" tabindex="-1" data-copy="heading">2026 Annual report</h1>
+      <span id="report-range" class="muted"></span>
+    </div>
+    <section id="report-onboarding" class="panel onboarding" aria-live="polite">
+      <p id="report-status" data-copy="loading">Opening report…</p>
+      <form id="report-generate" hidden>
+        <label for="report-name" data-copy="name">Name (optional)</label>
+        <input id="report-name" type="text" maxlength="32" autocomplete="off">
+        <p data-copy="consent">CCDX sends only summary statistics to your default Codex model, once.</p>
+        <button type="submit" class="primary" data-copy="generate">Generate report</button>
+      </form>
+    </section>
+    <div id="report-data" hidden>
+      <section class="panel hero" aria-labelledby="story-title">
+        <div class="hero-copy story-display" id="story-display">
+          <p data-copy="tokenStory">Your tokens</p>
+          <h2 id="story-title"><span id="story-word"></span><br><span id="story-number"></span><small id="story-unit"></small></h2>
+          <p id="story-scale"></p>
+          <div class="segment" id="story-switch" role="group" data-label="storySwitch">
+            <button type="button" data-story="orbit" aria-pressed="true" data-copy="distance">Distance</button>
+            <button type="button" data-story="books" aria-pressed="false" data-copy="books">Books</button>
+          </div>
+        </div>
+        <div class="hero-visual" aria-hidden="true"><canvas id="geometry"></canvas><span id="visual-caption"></span></div>
+      </section>
+      <section class="panel totals" data-label="totals">
+        <div><small data-copy="tokens">Total tokens</small><strong id="tokens"></strong></div>
+        <div><small data-copy="activeDays">Active days</small><strong id="days"></strong></div>
+        <div><small data-copy="records">Usage records</small><strong id="records"></strong></div>
+      </section>
+      <section aria-labelledby="pace-title">
+        <div class="section-head"><h2 id="pace-title" data-copy="pace">Your year by month</h2></div>
+        <div class="panel pace">
+          <div class="panel-heading">
+            <div class="reading" aria-live="polite"><b id="month-label"></b><span id="month-value"></span></div>
+            <div class="segment" id="metric-switch" role="group" data-label="chartUnit">
+              <button type="button" data-metric="tokens" aria-pressed="true">Token</button>
+              <button type="button" data-metric="records" aria-pressed="false" data-copy="records">Usage records</button>
+            </div>
+          </div>
+          <div class="plot">
+            <canvas id="plot" aria-hidden="true"></canvas>
+            <div class="plot-selectors" id="month-select" role="group" data-label="chooseMonth"></div>
+          </div>
+        </div>
+      </section>
+      <section aria-labelledby="habit-title">
+        <div class="section-head"><h2 id="habit-title" data-copy="habit">When you used CCDX</h2><span id="report-zone"></span></div>
+        <div class="panel hours-panel" id="hours-panel">
+          <div class="reading"><b id="peak-period"></b><span id="peak-share"></span></div>
+          <div class="hours" id="hours" role="group" data-label="chooseHour"></div>
+          <div class="hour-axis" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+          <div class="hour-reading" id="hour-reading" aria-live="polite"></div>
+        </div>
+      </section>
+      <section aria-labelledby="models-title">
+        <div class="section-head"><h2 id="models-title" data-copy="models">Most-used models</h2><span data-copy="byRecords">By usage records</span></div>
+        <div class="panel models" id="models"></div>
+      </section>
+      <section class="panel closing" aria-labelledby="closing-title" id="closing">
+        <div class="closing-row"><span class="closing-label" data-copy="past">Looking back</span><div><p id="year-summary"></p></div></div>
+        <div class="closing-row">
+          <span class="closing-label" data-copy="future">For the new year</span>
+          <div class="closing-message"><h2 id="closing-title"></h2><canvas class="closing-motion" id="closing-motion" aria-hidden="true"></canvas></div>
+        </div>
+      </section>
+      <footer class="footer"><span data-copy="retained">Based on records retained on this device.</span><span id="report-partial" data-copy="partial" hidden>Some usage data was incomplete.</span></footer>
+    </div>
+  </main>
+</body>
+</html>

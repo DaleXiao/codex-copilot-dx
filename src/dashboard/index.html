@@ -757,10 +757,25 @@
           <dl id="preferences-dialog-scope"><div><dt data-i18n="preferences_scope">Restore</dt><dd data-i18n="preferences_scope_value">Web and terminal appearance, animation, startup and update preferences.</dd></div><div><dt data-i18n="preferences_keep">Keep</dt><dd data-i18n="preferences_keep_value">Accounts and keys, models and sources, app connections, chats, usage, image and prediction access.</dd></div></dl>
           <p id="preferences-dialog-note" class="hint"></p><div class="section-actions"><button id="preferences-dialog-cancel" type="button" data-i18n="cancel">Cancel</button><button id="preferences-dialog-confirm" type="button"></button></div>
         </dialog>
+        <details class="panel dashboard-section annual-report-settings">
+          <summary><span data-i18n="annual_report_other">Other</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+          <div class="annual-report-settings-row">
+            <h2 data-i18n="annual_report_title">2026 Annual report</h2>
+            <a class="button-link" href="/report2026" data-i18n="annual_report_view">View report</a>
+          </div>
+        </details>
         </div>
       </main>
 
     </div>
+    <dialog id="annual-report-welcome" class="preferences-dialog" aria-labelledby="annual-report-welcome-title">
+      <h2 id="annual-report-welcome-title" data-i18n="annual_report_title">2026 Annual report</h2>
+      <p data-i18n="annual_report_welcome">A look back at the year in your local usage records.</p>
+      <div class="section-actions">
+        <button id="annual-report-later" type="button" data-i18n="annual_report_later">Later</button>
+        <a id="annual-report-open" class="button-link" href="/report2026" data-i18n="annual_report_view">View report</a>
+      </div>
+    </dialog>
     <dialog id="action-confirm" class="preferences-dialog" aria-labelledby="action-confirm-title" aria-describedby="action-confirm-detail">
       <h2 id="action-confirm-title"></h2><p id="action-confirm-detail"></p>
       <form method="dialog" class="section-actions"><button id="action-confirm-cancel" value="cancel" data-i18n="cancel" autofocus>Cancel</button><button id="action-confirm-apply" value="confirm"></button></form>

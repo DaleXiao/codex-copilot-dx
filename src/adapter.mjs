@@ -487,6 +487,7 @@ export function createAdapterHandler(options = {}) {
     ...options,
     dashboardOptions: {
       ...options.dashboardOptions,
+      annualReportModel: options.dashboardOptions?.annualReportModel || (() => options.providerRuntime?.annualReportTarget?.()),
       geminiFn: async (input, baseUrl) => (await geminiRuntime()).action(input, baseUrl),
       privacy,
       contextSnapshotFn: () => {

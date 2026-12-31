@@ -51,6 +51,7 @@
     void change({ action: "provider", operation: "account", account_id: el("m365-account-choice").value }, el("m365-account-apply"));
   });
   function navigate() {
+    if (location.hash === "#report2026") { location.replace("/report2026");return; }
     const route = location.hash.slice(1), next = Object.hasOwn(titles, route) ? route : "overview";
     current = next;
     if (next !== "codex") sourceGeneration++;

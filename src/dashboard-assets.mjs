@@ -1,5 +1,9 @@
 export const DASHBOARD_ASSETS = new Map([
   ["/", ["./dashboard/index.html", "text/html; charset=utf-8"]],
+  ["/report2026", ["./dashboard/annual-report.html", "text/html; charset=utf-8"]],
+  ["/annual-report.js", ["./dashboard/annual-report.js", "text/javascript; charset=utf-8"]],
+  ["/annual-report.css", ["./dashboard/annual-report.css", "text/css; charset=utf-8"]],
+  ["/annual-report-prompt.js", ["./dashboard/annual-report-prompt.js", "text/javascript; charset=utf-8"]],
   ["/ui.css", ["./dashboard/ui.css", "text/css; charset=utf-8"]],
   ["/inter-latin.woff2", ["./dashboard/fonts/inter-latin.woff2", "font/woff2"]],
   ["/geist.woff2", ["./dashboard/fonts/geist.woff2", "font/woff2"]],
@@ -46,7 +50,7 @@ export const DASHBOARD_ASSETS = new Map([
   ["/privacy.js", ["./dashboard/privacy.js", "text/javascript; charset=utf-8"]],
   ["/gemini.js", ["./dashboard/gemini.js", "text/javascript; charset=utf-8"]],
 ]);
-const STANDALONE = new Set(["/language.js", "/language-en.js", "/language-boot.js", "/theme.js", "/connections.js", "/usage.js", "/context.js", "/flow.js",
+const STANDALONE = new Set(["/annual-report.js", "/language.js", "/language-en.js", "/language-boot.js", "/theme.js", "/connections.js", "/usage.js", "/context.js", "/flow.js",
   "/tool-activity.js", "/animation.js", "/tools.js", "/gemini.js", "/privacy.js", "/features.js", "/updates.js", "/bark.js",
   "/tool-activity-machines.js", "/tool-activity-arm.js", "/tool-activity-warehouse.js", "/tool-activity-delivery.js", "/tool-activity-loader.js", "/tool-activity-vinyl.js", "/tool-activity-robot.js", "/tool-activity-pit-stop.js", "/tool-activity-siege-tank.js"]);
 export const DASHBOARD_BUNDLE_ASSETS = [...DASHBOARD_ASSETS].filter(([name, [, type]]) =>

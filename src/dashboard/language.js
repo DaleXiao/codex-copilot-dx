@@ -1,5 +1,10 @@
 (() => {
   const translations = {
+    annual_report_other: ["Other", "其他"],
+    annual_report_title: ["2026 Annual report", "2026 年度报告"],
+    annual_report_view: ["View report", "查看报告"],
+    annual_report_welcome: ["A look back at the year in your local usage records.", "用本机记录回看你这一年的 AI 使用。"],
+    annual_report_later: ["Later", "稍后"],
     skip_to_content: ["Skip to content", "跳到主要内容"],
     bark_heading: ["Bark notifications", "Bark 通知"],
     bark_enable: ["Notify when a task finishes", "任务完成时通知"],

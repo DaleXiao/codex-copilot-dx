@@ -1172,3 +1172,12 @@ table:has(> #provider-requests) { min-width: 425px; }
 @media (pointer:coarse) {
   .source-directory .provider-tabs button, .source-detail-tabs button { min-height:44px; }
 }
+
+.annual-report-settings { min-height: 0; }
+.annual-report-settings > summary { display: flex; align-items: center; justify-content: space-between; }
+.annual-report-settings > summary::before { content: none; }
+.annual-report-settings > summary::before { content: none; }
+.annual-report-settings > summary svg { width: 16px; height: 16px; fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform 180ms ease-out; }
+.annual-report-settings[open] > summary svg { transform: rotate(180deg); }
+.annual-report-settings-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); }
+@media (prefers-reduced-motion: reduce) { .annual-report-settings > summary svg { transition: none; } }

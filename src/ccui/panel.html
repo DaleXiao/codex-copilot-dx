@@ -1174,7 +1174,12 @@
     }).catch(() => {}).finally(() => v2AssetPending.delete(assetId));
     return null;
   }
-  const v2Host = { zh, formatNumber, resolveAsset: resolveV2Asset };
+  const v2Host = {
+    zh,
+    formatNumber,
+    resolveAsset: resolveV2Asset,
+    runEvent: (fn, ...args) => ensureV2Sandbox()?.runEvent?.(fn, ...args),
+  };
   function snapV2Range(min, max, step, val) {
     if (typeof val !== "number" || !Number.isFinite(val)) return val;
     const grid = createRangeGrid({ min, max, step });
@@ -1211,11 +1216,18 @@
     if (panel?.program && globalThis.__ccuiSandbox && globalThis.__ccuiPrimitives) {
       const focused = document.activeElement;
       v2Ranges.clear();
-      const res = ensureV2Sandbox().evaluate(panel.program);
+      const sandbox = ensureV2Sandbox();
+      const res = sandbox.evaluate(panel.program);
       if (res.ok) {
-        globalThis.__ccuiPrimitives.mountTree(uiRoot, res.tree, v2Host, v2Entries);
-        if (focused && focused !== document.activeElement && uiRoot.contains?.(focused)) focused.focus?.({ preventScroll: true });
-        uiRoot.hidden = false;
+        try {
+          globalThis.__ccuiPrimitives.mountTree(uiRoot, res.tree, v2Host, v2Entries);
+          if (focused && focused !== document.activeElement && uiRoot.contains?.(focused)) focused.focus?.({ preventScroll: true });
+          uiRoot.hidden = false;
+        } catch {
+          if (!uiRoot.children.length) {
+            uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
+          }
+        }
       } else if (!uiRoot.children.length) {
         uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
       }

@@ -1,3 +1,4 @@
+"use strict";
 // 14-primitive DOM/SVG host renderer for CCUI v2 (zero dependencies, zero innerHTML).
 // Drives all 66 catalog components lowered by sandbox-runtime.js with consistent theming,
 // in-place keyed DOM reconciliation (preserving slider drag & input focus),
@@ -5,9 +6,149 @@
 // Diagram with arrows, sortable/searchable/paginated DataTable, safe Markdown, CodeBlock & DiffViewer.
 
 (function initCcuiPrimitives(root) {
+  "use strict";
   const TONES = new Set(["muted", "good", "warn", "bad", "info"]);
   const DASHES = ["", "6 3", "2 3", "10 3 2 3", "12 4", "3 3 7 3", "8 3 2 3 2 3", "1 4"];
   const SAFE_DATA_IMG = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+  const MAX_MOUNT_NODES = 2000;
+  const MAX_MOUNT_DEPTH = 32;
+  let sigOverflowSeq = 0;
+
+  function dispatchEvent(host, ev, fn, ...args) {
+    if (ev && ev.isTrusted === false) return undefined;
+    if (typeof fn !== "function") return undefined;
+    return host && typeof host.runEvent === "function" ? host.runEvent(fn, ...args) : fn(...args);
+  }
+
+  function safeSig(val) {
+    let budget = 8192, len = 0, truncated = false;
+    const ancestors = new Set();
+    const take = s => {
+      len += s.length;
+      if (len > 131072) { truncated = true; budget = -1; return ""; }
+      return s;
+    };
+    const takeLen = n => {
+      len += n;
+      if (len > 131072) { truncated = true; budget = -1; return false; }
+      return true;
+    };
+    function ser(v, depth) {
+      if (truncated || --budget < 0) { truncated = true; return ""; }
+      if (v === null) return take("null");
+      const t = typeof v;
+      if (t === "undefined") return take("undefined");
+      if (t === "boolean") return take(v ? "true" : "false");
+      if (t === "number") return take(Object.is(v, -0) ? "-0" : String(v));
+      if (t === "string") {
+        if (v.length > 65536) { truncated = true; return ""; }
+        return take(JSON.stringify(v));
+      }
+      if (t === "bigint") return take(`${v}n`);
+      if (t !== "object") { truncated = true; return ""; }
+      if (depth > 16) { truncated = true; return ""; }
+      if (ancestors.has(v)) return take("\"[circular]\"");
+      ancestors.add(v);
+      try {
+        if (Array.isArray(v)) {
+          if (v.length > 256) { truncated = true; return ""; }
+          const parts = [];
+          for (let i = 0; i < v.length && !truncated && budget >= 0; i++) parts.push(ser(v[i], depth + 1));
+          if (truncated || !takeLen(parts.length + 2)) return "";
+          return `[${parts.join(",")}]`;
+        }
+        if (Object.prototype.toString.call(v) !== "[object Object]") { truncated = true; return ""; }
+        const keys = Object.keys(v);
+        if (keys.length > 64) { truncated = true; return ""; }
+        const parts = [];
+        for (let i = 0; i < keys.length && !truncated && budget >= 0; i++) {
+          const k = keys[i];
+          if (k.length > 65536) { truncated = true; return ""; }
+          parts.push(`${take(JSON.stringify(k))}:${ser(v[k], depth + 1)}`);
+        }
+        if (truncated || !takeLen(parts.length * 2 + 2)) return "";
+        return `{${parts.join(",")}}`;
+      } finally {
+        ancestors.delete(v);
+      }
+    }
+    const out = ser(val, 0);
+    return (budget < 0 || truncated) ? `#[truncated:${++sigOverflowSeq}]` : out;
+  }
+
+  function normalizeTableColumns(rawCols) {
+    return (Array.isArray(rawCols) ? rawCols : []).slice(0, 16)
+      .map(c => typeof c === "string"
+        ? { key: c, label: c, format: undefined }
+        : c && typeof c === "object"
+          ? { key: String(c.key ?? ""), label: String(c.label ?? c.key ?? ""), format: c.format }
+          : null)
+      .filter(Boolean);
+  }
+
+  function projectChartSig(p, hasSelect) {
+    const rawData = Array.isArray(p.data) ? p.data.slice(0, 64) : [];
+    const labels = Array.isArray(p.labels)
+      ? p.labels.slice(0, 64)
+      : rawData.map(d => d?.label);
+    const series = Array.isArray(p.series) && p.series.length
+      ? p.series.slice(0, 8).map(s => [s?.label, Array.isArray(s?.values) ? s.values.slice(0, 64).map(num) : []])
+      : rawData.length
+        ? [[p.label, rawData.map(d => num(d?.value))]]
+        : [];
+    const height = Math.min(420, Math.max(140, num(p.height) ?? 220));
+    const max = Math.max(1, num(p.max) ?? 100);
+    return [p.kind || "line", p.label, labels, series, height, p.unit, max, hasSelect];
+  }
+
+  function projectTableSig(p, hasSelect) {
+    const columns = normalizeTableColumns(p.columns);
+    const rawRows = (Array.isArray(p.rows) ? p.rows : []).slice(0, 256);
+    const pageSize = Math.max(1, Math.min(64, num(p.pageSize) ?? 12));
+    return [
+      p.label,
+      columns.map(c => [c.key, c.label, c.format]),
+      rawRows.map(row => columns.map((col, ci) => (Array.isArray(row) ? row[ci] : row?.[col.key]))),
+      Boolean(p.searchable),
+      Boolean(p.sortable),
+      pageSize,
+      Boolean(p.compact),
+      p.selectedRow,
+      hasSelect,
+    ];
+  }
+
+  function projectDiagramSig(p, hasSelect) {
+    const nodes = (Array.isArray(p.nodes) ? p.nodes : []).slice(0, 32).filter(n => n && typeof n.id === "string");
+    const nodeIds = new Set(nodes.map(n => n.id));
+    const edges = (Array.isArray(p.edges) ? p.edges : []).slice(0, 64).filter(e => e && nodeIds.has(e.from) && nodeIds.has(e.to));
+    return [
+      p.label,
+      p.direction === "TB" ? "TB" : "LR",
+      nodes.map(n => [n.id, n.label, n.subtitle, num(n.x), num(n.y), TONES.has(n.tone) ? n.tone : ""]),
+      edges.map(e => [e.from, e.to, e.label, Boolean(e.dashed)]),
+      p.selectedId,
+      hasSelect,
+    ];
+  }
+
+  function projectCodeSig(p) {
+    if (p.kind === "diff") return ["diff", p.title, p.language, p.before, p.after];
+    return ["code", p.title, p.language, p.code, p.copyable !== false];
+  }
+
+  function makeWidgetSelect(kind, handlers) {
+    return (...args) => {
+      if (kind === "table" && Array.isArray(handlers.rows) && typeof args[1] === "number" && args[1] >= 0 && args[1] < handlers.rows.length) {
+        return handlers.onSelect?.(handlers.rows[args[1]], args[1]);
+      }
+      if (kind === "diagram" && Array.isArray(handlers.nodes) && typeof args[0] === "string") {
+        const latest = handlers.nodes.slice(0, 32).find(n => n && n.id === args[0]);
+        return handlers.onSelect?.(args[0], latest || args[1]);
+      }
+      return handlers.onSelect?.(...args);
+    };
+  }
 
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -96,7 +237,7 @@
           const slice = svgEl("path", { d, fill: color, stroke: "Canvas", "stroke-width": 1.5, tabindex: 0, role: "button", "aria-label": text });
           slice.addEventListener("pointerenter", () => showTip(text));
           slice.addEventListener("pointerleave", hideTip);
-          slice.addEventListener("click", () => props.onSelect?.({ seriesIndex: 0, pointIndex: i, label: labels[i], value: v }));
+          slice.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: 0, pointIndex: i, label: labels[i], value: v }));
           svg.append(slice);
           if (i < 8) {
             const ly = 36 + i * 21;
@@ -177,7 +318,7 @@
             const tip = `${s.label} · ${labels[c] || c + 1}: ${v === undefined ? "-" : host.formatNumber(v)}${unit}`;
             rect.addEventListener("pointerenter", () => showTip(tip));
             rect.addEventListener("pointerleave", hideTip);
-            rect.addEventListener("click", () => props.onSelect?.({ seriesIndex: s.idx, pointIndex: c, label: labels[c], value: v }));
+            rect.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: s.idx, pointIndex: c, label: labels[c], value: v }));
             svg.append(rect);
           }
         });
@@ -208,7 +349,7 @@
             const bar = svgEl("rect", { x: left, y: y0 + 3 + si * barH, width: w, height: barH - 2, rx: 3, fill: color });
             bar.addEventListener("pointerenter", () => showTip(tip));
             bar.addEventListener("pointerleave", hideTip);
-            bar.addEventListener("click", () => props.onSelect?.({ seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
+            bar.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
             svg.append(bar);
           });
         }
@@ -259,7 +400,7 @@
             const rect = svgEl("rect", { x: xAt(i) - w / 2, y: yTop, width: w, height: Math.max(1, yBot - yTop), rx: 2, fill: color });
             rect.addEventListener("pointerenter", () => showTip(tip));
             rect.addEventListener("pointerleave", hideTip);
-            rect.addEventListener("click", () => props.onSelect?.({ seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
+            rect.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
             svg.append(rect);
           }
         }
@@ -276,7 +417,7 @@
             const rect = svgEl("rect", { x, y: Math.min(yv, y0), width: barW, height: Math.max(1, Math.abs(y0 - yv)), rx: Math.min(4, barW / 2), fill: color });
             rect.addEventListener("pointerenter", () => showTip(tip));
             rect.addEventListener("pointerleave", hideTip);
-            rect.addEventListener("click", () => props.onSelect?.({ seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
+            rect.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: s.idx, pointIndex: i, label: labels[i], value: v }));
             svg.append(rect);
           });
         });
@@ -295,7 +436,7 @@
           }
           pts.forEach(pt => {
             const dot = svgEl("circle", { cx: pt.x, cy: pt.y, r: kind === "scatter" ? 5 : 3.5, fill: color, class: "ui-series-point" });
-            dot.addEventListener("click", () => props.onSelect?.({ seriesIndex: s.idx, pointIndex: pt.i, label: labels[pt.i], value: pt.v }));
+            dot.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, { seriesIndex: s.idx, pointIndex: pt.i, label: labels[pt.i], value: pt.v }));
             svg.append(dot);
           });
         });
@@ -470,8 +611,8 @@
       g.append(svgEl("text", { x: pt.x, y: sz.sub ? pt.y - 3 : pt.y + 4, "text-anchor": "middle", class: "ui-diagram-label" }, sz.label));
       if (sz.sub) g.append(svgEl("text", { x: pt.x, y: pt.y + 13, "text-anchor": "middle" }, sz.sub));
       if (props.onSelect) {
-        g.addEventListener("click", () => props.onSelect(n.id, n));
-        g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); props.onSelect(n.id, n); } });
+        g.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, n.id, n));
+        g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); dispatchEvent(host, ev, props.onSelect, n.id, n); } });
       }
       svg.append(g);
     }
@@ -481,8 +622,7 @@
   // --- 3. Interactive DataTable (search + sort + pagination + formats) ---
   function renderTable(props, host) {
     const wrap = el("div", "ui-node ui-table-block");
-    const columns = (Array.isArray(props.columns) ? props.columns : []).slice(0, 16)
-      .map(c => typeof c === "string" ? { key: c, label: c } : c && typeof c === "object" ? { key: String(c.key ?? ""), label: String(c.label ?? c.key ?? ""), format: c.format } : null).filter(Boolean);
+    const columns = normalizeTableColumns(props.columns);
     const rawRows = (Array.isArray(props.rows) ? props.rows : []).slice(0, 256);
     const pageSize = Math.max(1, Math.min(64, num(props.pageSize) ?? 12));
     let query = "", sortKey = null, sortAsc = true, page = 0;
@@ -547,7 +687,7 @@
       slice.forEach(({ row, origIdx }) => {
         const tr = el("tr");
         if (props.selectedRow === origIdx) tr.dataset.selected = "true";
-        if (props.onSelect) { tr.style.cursor = "pointer"; tr.addEventListener("click", () => props.onSelect(row, origIdx)); }
+        if (props.onSelect) { tr.style.cursor = "pointer"; tr.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, row, origIdx)); }
         columns.forEach((col, ci) => {
           const raw = Array.isArray(row) ? row[ci] : row?.[col.key];
           const td = el("td");
@@ -721,8 +861,10 @@
     return `${base}#${count}`;
   }
 
-  function mountVNode(vnode, parentPath, idx, host, entries, seen, siblingCounts) {
+  function mountVNode(vnode, parentPath, idx, host, entries, seen, siblingCounts, mountBudget, depth = 0) {
     if (vnode === null || vnode === undefined || typeof vnode === "boolean") return null;
+    if (depth > MAX_MOUNT_DEPTH) throw Error("CCUI mount depth limit exceeded.");
+    if (mountBudget && ++mountBudget.count > MAX_MOUNT_NODES) throw Error("CCUI mount node limit exceeded.");
     const isRaw = typeof vnode === "string" || typeof vnode === "number";
     if (!isRaw && !vnode.$p) return null;
     const kindKey = vnodeKind(vnode);
@@ -744,7 +886,7 @@
       const wanted = [...prefixEls];
       const childCounts = new Map();
       for (let i = 0; i < kids.length; i++) {
-        const childEl = mountVNode(kids[i], nodeId, i, host, entries, seen, childCounts);
+        const childEl = mountVNode(kids[i], nodeId, i, host, entries, seen, childCounts, mountBudget, depth + 1);
         if (childEl) wanted.push(childEl);
       }
       reconcileChildren(target, wanted);
@@ -809,7 +951,7 @@
               entry.parts.label = el("span", "");
               entry.parts.rm = el("button", "ui-tag-x", "×");
               entry.parts.rm.type = "button";
-              entry.parts.rm.addEventListener("click", () => entry.handlers.onRemove?.());
+              entry.parts.rm.addEventListener("click", ev => dispatchEvent(host, ev, entry.handlers.onRemove));
               entry.el.append(entry.parts.label, entry.parts.rm);
             }
             setText(entry.parts.label, p.text);
@@ -856,7 +998,7 @@
             const lbl = el("span", "");
             wrap.append(input, lbl);
             entry = { kindKey, el: wrap, parts: { input, lbl }, handlers: {}, sig: null };
-            input.addEventListener("change", () => entry.handlers.onChange?.(input.checked));
+            input.addEventListener("change", ev => { if (input.disabled) return; dispatchEvent(host, ev, entry.handlers.onChange, input.checked); });
             entries.set(nodeId, entry);
           }
           entry.handlers.onChange = p.onChange;
@@ -890,7 +1032,7 @@
               inp.type = "radio"; inp.name = entry.parts.name;
               lbl.append(inp, txt);
               item = { lbl, inp, txt, value: opt.value };
-              inp.addEventListener("change", () => { if (inp.checked) entry.handlers.onChange?.(item.value); });
+              inp.addEventListener("change", ev => { if (inp.disabled || !inp.checked) return; dispatchEvent(host, ev, entry.handlers.onChange, item.value); });
               entry.parts.items.set(ok, item);
             }
             item.value = opt.value;
@@ -912,7 +1054,7 @@
             const input = el("input"); input.type = "range";
             wrap.append(head, input);
             entry = { kindKey, el: wrap, parts: { lbl, out, input }, handlers: {}, sig: null };
-            input.addEventListener("input", () => entry.handlers.onChange?.(Number(input.value)));
+            input.addEventListener("input", ev => { if (input.disabled) return; dispatchEvent(host, ev, entry.handlers.onChange, Number(input.value)); });
             entries.set(nodeId, entry);
           }
           entry.handlers.onChange = p.onChange;
@@ -935,24 +1077,26 @@
             const lbl = el("label", ""), input = el("select");
             wrap.append(input);
             entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null };
-            input.addEventListener("change", () => {
+            input.addEventListener("change", ev => {
+              if (input.disabled) return;
               const matched = (entry.handlers.options || []).find(o => String(o.value ?? "") === input.value);
-              entry.handlers.onChange?.(matched ? matched.value : input.value);
+              dispatchEvent(host, ev, entry.handlers.onChange, matched ? matched.value : input.value);
             });
             entries.set(nodeId, entry);
           }
+          const opts = Array.isArray(p.options) ? p.options : [];
           entry.handlers.onChange = p.onChange;
-          entry.handlers.options = p.options || [];
+          entry.handlers.options = opts;
           const children = [];
           if (p.label) { setText(entry.parts.lbl, p.label); children.push(entry.parts.lbl); }
           children.push(entry.parts.input);
           reconcileChildren(entry.el, children);
-          const optSig = JSON.stringify(p.options || []);
+          const optSig = safeSig(opts.map(opt => [opt?.label, opt?.value]));
           if (entry.sig !== optSig) {
             entry.sig = optSig;
             entry.parts.input.replaceChildren();
-            for (const opt of p.options || []) {
-              const o = el("option", "", opt.label); o.value = String(opt.value ?? "");
+            for (const opt of opts) {
+              const o = el("option", "", opt?.label); o.value = String(opt?.value ?? "");
               entry.parts.input.append(o);
             }
           }
@@ -970,9 +1114,10 @@
           if (kind !== "textarea") input.type = ["text", "number", "date", "time", "color"].includes(kind) ? kind : "text";
           wrap.append(input);
           entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null, inInput: false };
-          input.addEventListener("input", () => {
+          input.addEventListener("input", ev => {
+            if (input.disabled) return;
             entry.inInput = true;
-            try { entry.handlers.onChange?.(kind === "number" ? Number(input.value) : input.value); }
+            try { dispatchEvent(host, ev, entry.handlers.onChange, kind === "number" ? Number(input.value) : input.value); }
             finally { entry.inInput = false; }
           });
           entries.set(nodeId, entry);
@@ -997,11 +1142,13 @@
         if (fresh) {
           const btn = el("button", "ui-node ui-button"); btn.type = "button";
           entry = { kindKey, el: btn, parts: {}, handlers: {}, sig: null };
-          btn.addEventListener("click", () => {
+          btn.addEventListener("click", ev => {
+            if (btn.disabled) return;
+            if (ev && ev.isTrusted === false) return;
             if (entry.handlers.copyText !== undefined) {
               navigator.clipboard?.writeText?.(String(entry.handlers.copyText)).then(() => { btn.textContent = host.zh ? "已复制" : "Copied"; }).catch(() => {});
             } else {
-              entry.handlers.onClick?.();
+              dispatchEvent(host, ev, entry.handlers.onClick);
             }
           });
           entries.set(nodeId, entry);
@@ -1031,13 +1178,20 @@
           const details = el("details", "ui-node ui-accordion");
           const summary = el("summary", ""), body = el("div", "ui-accordion-body");
           details.append(summary, body);
-          entry = { kindKey, el: details, parts: { summary, body }, handlers: {}, sig: null };
-          details.addEventListener("toggle", () => entry.handlers.onToggle?.(details.open));
+          entry = { kindKey, el: details, parts: { summary, body }, handlers: {}, sig: null, syncedOpen: Boolean(details.open) };
+          details.addEventListener("toggle", ev => {
+            if (ev && ev.isTrusted === false) return;
+            if (details.open === entry.syncedOpen) return;
+            entry.syncedOpen = details.open;
+            dispatchEvent(host, ev, entry.handlers.onToggle, details.open);
+          });
           entries.set(nodeId, entry);
         }
         entry.handlers.onToggle = p.onToggle;
         setProp(entry.el, "className", `ui-node ui-accordion${p.kind === "modal" || p.kind === "drawer" ? " ui-sheet" : ""}`);
-        if (Boolean(p.open) !== Boolean(entry.el.open)) entry.el.open = Boolean(p.open);
+        const nextOpen = Boolean(p.open);
+        entry.syncedOpen = nextOpen;
+        if (nextOpen !== Boolean(entry.el.open)) entry.el.open = nextOpen;
         setText(entry.parts.summary, p.title || p.triggerLabel || "Details");
         mountKids(entry.parts.body);
         return entry.el;
@@ -1053,6 +1207,7 @@
           entries.set(nodeId, entry);
         }
         entry.handlers.onChange = p.onChange;
+        entry.handlers.disabled = Boolean(p.disabled);
         const wantedWrap = [];
         if (p.label) { setText(entry.parts.lbl, p.label); wantedWrap.push(entry.parts.lbl); }
         wantedWrap.push(entry.parts.bar);
@@ -1066,14 +1221,18 @@
           let b = entry.parts.buttons.get(bk);
           if (!b) {
             const btn = el("button", "ui-button"); btn.type = "button";
-            b = { btn, val };
-            btn.addEventListener("click", () => entry.handlers.onChange?.(b.val));
+            b = { btn, val, disabled: false };
+            btn.addEventListener("click", ev => {
+              if (entry.handlers.disabled || b.disabled || btn.disabled) return;
+              dispatchEvent(host, ev, entry.handlers.onChange, b.val);
+            });
             entry.parts.buttons.set(bk, b);
           }
           b.val = val;
+          b.disabled = Boolean(it.disabled);
           setText(b.btn, p.kind === "stepper" ? `${i + 1}. ${it.label}` : it.label);
           setAttr(b.btn, p.kind === "tabs" ? "aria-selected" : "aria-pressed", String(val === p.value));
-          setProp(b.btn, "disabled", Boolean(p.disabled));
+          setProp(b.btn, "disabled", Boolean(p.disabled || it.disabled));
           wantedBtns.push(b.btn);
         });
         for (const k of [...entry.parts.buttons.keys()]) if (!activeKeys.has(k)) entry.parts.buttons.delete(k);
@@ -1098,7 +1257,9 @@
           return entry.el;
         }
         if (p.kind === "ring" || p.kind === "sparkline") {
-          const sig = JSON.stringify([p.kind, p.label, p.value, p.max, p.values, p.tone]);
+          const sig = p.kind === "ring"
+            ? safeSig(["ring", p.label, num(p.value) ?? 0, Math.max(1, num(p.max) ?? 100)])
+            : safeSig(["sparkline", p.label, (Array.isArray(p.values) ? p.values : []).map(num).filter(v => v !== undefined)]);
           if (fresh || entry.sig !== sig) {
             const rendered = renderSvgMetric(p);
             if (fresh) {
@@ -1131,10 +1292,11 @@
           wanted.push(entry.parts.delta);
         }
         if (Array.isArray(p.values) && p.values.length >= 2) {
-          const sparkSig = JSON.stringify(p.values);
+          const sparkVals = p.values.map(num).filter(v => v !== undefined);
+          const sparkSig = safeSig(sparkVals);
           if (!entry.parts.spark || entry.sig !== sparkSig) {
             entry.sig = sparkSig;
-            entry.parts.spark = renderSvgMetric({ kind: "sparkline", values: p.values });
+            entry.parts.spark = renderSvgMetric({ kind: "sparkline", values: sparkVals });
           }
           wanted.push(entry.parts.spark);
         }
@@ -1146,26 +1308,31 @@
       case "diagram":
       case "markdown":
       case "code": {
-        const hasSelect = Boolean(p.onSelect);
-        const sig = vnode.$p === "chart" ? JSON.stringify([p.kind, p.label, p.labels, p.series, p.data, p.height, p.unit, p.max, hasSelect])
-          : vnode.$p === "table" ? JSON.stringify([p.label, p.columns, p.rows, p.searchable, p.sortable, p.pageSize, p.compact, p.selectedRow, hasSelect])
-          : vnode.$p === "diagram" ? JSON.stringify([p.label, p.direction, p.nodes, p.edges, p.selectedId, hasSelect])
+        const hasSelect = typeof p.onSelect === "function";
+        const sig = vnode.$p === "chart" ? safeSig(projectChartSig(p, hasSelect))
+          : vnode.$p === "table" ? safeSig(projectTableSig(p, hasSelect))
+          : vnode.$p === "diagram" ? safeSig(projectDiagramSig(p, hasSelect))
           : vnode.$p === "markdown" ? String(p.text ?? "")
-          : JSON.stringify([p.kind, p.title, p.language, p.code, p.before, p.after, p.copyable]);
+          : safeSig(projectCodeSig(p));
         if (fresh) {
-          const handlers = { onSelect: p.onSelect };
-          const wrappedProps = { ...p, ...(p.onSelect ? { onSelect: (...args) => handlers.onSelect?.(...args) } : {}) };
+          const handlers = { onSelect: p.onSelect, rows: p.rows, nodes: p.nodes };
+          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: makeWidgetSelect(vnode.$p, handlers) } : { onSelect: undefined }) };
           const rendered = renderWidget(vnode.$p, wrappedProps, host);
           entry = { kindKey, el: rendered, parts: {}, handlers, sig };
           entries.set(nodeId, entry);
           return entry.el;
         }
         entry.handlers.onSelect = p.onSelect;
+        entry.handlers.rows = p.rows;
+        entry.handlers.nodes = p.nodes;
         if (entry.sig !== sig) {
           entry.sig = sig;
-          const wrappedProps = { ...p, ...(p.onSelect ? { onSelect: (...args) => entry.handlers.onSelect?.(...args) } : {}) };
+          const wrappedProps = { ...p, ...(hasSelect ? { onSelect: makeWidgetSelect(vnode.$p, entry.handlers) } : { onSelect: undefined }) };
           const rendered = renderWidget(vnode.$p, wrappedProps, host);
-          if (vnode.$p === "diagram") setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
+          if (vnode.$p === "diagram") {
+            setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
+            setAttr(entry.el, "aria-label", rendered.getAttribute?.("aria-label"));
+          }
           entry.el.replaceChildren(...Array.from(rendered.children || []));
         }
         return entry.el;
@@ -1242,8 +1409,9 @@
     const seen = new Set();
     const wanted = [];
     const rootCounts = new Map();
+    const mountBudget = { count: 0 };
     for (let i = 0; i < (vnodes || []).length; i++) {
-      const nodeEl = mountVNode(vnodes[i], "root", i, host, entries, seen, rootCounts);
+      const nodeEl = mountVNode(vnodes[i], "root", i, host, entries, seen, rootCounts, mountBudget, 0);
       if (nodeEl) wanted.push(nodeEl);
     }
     reconcileChildren(container, wanted);
@@ -1257,7 +1425,7 @@
     }
   }
 
-  const renderPrimitive = (vnode, host, path = "0") => mountVNode(vnode, path, 0, host, new Map(), new Set(), new Map());
+  const renderPrimitive = (vnode, host, path = "0") => mountVNode(vnode, path, 0, host, new Map(), new Set(), new Map(), { count: 0 }, 0);
 
   root.__ccuiPrimitives = { mountTree, renderPrimitive, renderChart, renderDiagram, renderTable, renderMarkdown, renderCode };
 })(typeof globalThis !== "undefined" ? globalThis : self);

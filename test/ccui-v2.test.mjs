@@ -6,7 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import vm from "node:vm";
 import { createAdapterHandler } from "../src/adapter.mjs";
-import { createCcuiAssetStore, extractSessionImagePaths } from "../src/ccui/assets.mjs";
+import { ccuiThreadAssetDirectory, createCcuiAssetStore, extractSessionImagePaths } from "../src/ccui/assets.mjs";
 import { CCUI_CHART_KINDS, CCUI_COMPONENT_NAMES, CCUI_PRIMITIVES } from "../src/ccui/catalog.mjs";
 import { CCUI_JSX_MAX_BYTES, closeStreamingJsx, compileCcuiJsx } from "../src/ccui/compiler.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
@@ -362,28 +362,32 @@ test("CCUI v2 security red-team blocks forbidden globals, prototype access, infi
 test("CCUI v2 asset store serves only verified session generated_images/ccdx files and blocks traversal/symlinks", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-ccui-assets-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const genDir = path.join(home, ".codex", "generated_images", "ccdx");
-  fs.mkdirSync(genDir, { recursive: true });
+  const genRoot = path.join(home, ".codex", "generated_images", "ccdx");
+  const threadDir = ccuiThreadAssetDirectory(genRoot, "s1");
+  fs.mkdirSync(threadDir, { recursive: true });
   const png1x1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZcAAAAASUVORK5CYII=", "base64");
-  const validFile = path.join(genDir, "demo.png");
+  const validFile = path.join(threadDir, "demo.png");
   const outsideFile = path.join(home, "secret.png");
-  const symlinkEscape = path.join(genDir, "escape.png");
+  const symlinkEscape = path.join(threadDir, "escape.png");
   fs.writeFileSync(validFile, png1x1);
   fs.writeFileSync(outsideFile, png1x1);
   fs.symlinkSync(outsideFile, symlinkEscape);
 
-  const extracted = extractSessionImagePaths([
-    { type: "function_call_output", output: JSON.stringify({ savedPath: validFile }) },
-    { type: "function_call_output", output: `Saved to ${outsideFile} and ${symlinkEscape}` },
-  ]);
-  assert.ok(extracted.includes(validFile));
+  const imagegenTurn = [
+    { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_img_1", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_img_1", output: JSON.stringify({ savedPath: validFile }) },
+    { type: "function_call", name: "shell", call_id: "call_sh_1", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_sh_1", output: `Saved to ${outsideFile} and ${symlinkEscape}` },
+  ];
+  const extracted = extractSessionImagePaths(imagegenTurn);
+  assert.deepEqual(extracted, [validFile]);
 
   const store = createCcuiAssetStore({ home, env: {} });
   const panels = createCcuiPanels(Date.now, { assetStore: store });
   const { job } = panels.open({ title: "Media" });
   const continuation = extractCcuiRequestContinuation({
     sourceScope: "test", sessionId: "s1",
-    input: [{ type: "function_call_output", output: JSON.stringify({ savedPath: validFile }) }],
+    input: imagegenTurn,
   });
   const proj = panels.projection(continuation);
   // Single-chunk claim + JSX referencing the generated image path must resolve synchronously with zero race

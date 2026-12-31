@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { extractSessionImagePaths } from "./assets.mjs";
+import { extractSessionImagePaths, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
 import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
@@ -189,7 +189,7 @@ function hasInteractiveUiKey(nodes, key) {
   return false;
 }
 
-export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input } = {}) {
+export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input, assetInput } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
   const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
   const session = trimmedSession && trimmedSession.length <= 264 && !/[\u0000-\u001f\u007f]/.test(trimmedSession)
@@ -202,12 +202,14 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
       if (typeof id === "string" && id) (answeredCallIds ??= new Set()).add(id);
     }
   }
+  const effectiveAssetInput = Array.isArray(assetInput) ? assetInput : input;
   return {
     sourceScope: typeof sourceScope === "string" ? sourceScope : "",
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
-    sessionImagePaths: extractSessionImagePaths(input),
+    sessionImagePaths: extractSessionImagePaths(effectiveAssetInput),
+    toolOutputSavedPaths: extractToolOutputSavedPaths(input),
   };
 }
 
@@ -239,16 +241,29 @@ function interactiveUiKeys(nodes) {
 export function ccuiResponseOutcome(response) {
   if (!response || response.status !== "completed") return { status: "interrupted", continuation: null };
   let pendingCallIds = null;
+  let pendingImagegenCallIds = null;
   if (Array.isArray(response.output)) {
     for (const item of response.output) {
       if (!item || typeof item !== "object" || !CLIENT_TOOL_CALL_TYPES.has(item.type)) continue;
       const id = item.call_id || item.id;
-      if (typeof id === "string" && id) (pendingCallIds ??= new Set()).add(id);
+      if (typeof id === "string" && id) {
+        (pendingCallIds ??= new Set()).add(id);
+        if (isCcuiImagegenCall(item) && typeof item.call_id === "string" && item.call_id) {
+          (pendingImagegenCallIds ??= new Set()).add(item.call_id);
+        }
+      }
     }
   }
   if (pendingCallIds) {
     const responseId = typeof response.id === "string" && response.id ? response.id : null;
-    return { status: "live", continuation: { responseId, pendingCallIds } };
+    return {
+      status: "live",
+      continuation: {
+        responseId,
+        pendingCallIds,
+        ...(pendingImagegenCallIds ? { pendingImagegenCallIds } : {}),
+      },
+    };
   }
   return { status: "complete", continuation: null };
 }
@@ -455,10 +470,35 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       if (![...panels.values()].some(panel => (panel.status === "live" && !panel.owner) || isSuppressibleTerminal(panel))) return null;
       const owner = {};
       const claimed = new Map();
+      const registerPanelAssets = (panel, pendingImagegenCallIds = null) => {
+        if (!assetStore) return;
+        const effectiveSession = panel.scope?.sessionId ?? reqSession;
+        const paths = [];
+        const seen = new Set();
+        const addPath = value => {
+          if (typeof value === "string" && value && !seen.has(value)) {
+            seen.add(value);
+            paths.push(value);
+          }
+        };
+        if (Array.isArray(requestContext?.sessionImagePaths)) {
+          for (const p of requestContext.sessionImagePaths) addPath(p);
+        }
+        if (pendingImagegenCallIds?.size && requestContext?.toolOutputSavedPaths?.size) {
+          for (const callId of pendingImagegenCallIds) {
+            const callPaths = requestContext.toolOutputSavedPaths.get(callId);
+            if (Array.isArray(callPaths)) for (const p of callPaths) addPath(p);
+          }
+        }
+        if (paths.length) {
+          assetStore.registerPaths(panel, paths, effectiveSession);
+        }
+      };
       if (requestContext && reqSource !== null) {
         for (const [job, panel] of panels) {
           if (panel.status !== "live" || panel.owner || !panel.continuation) continue;
           if (!scopeMatches(panel.continuation)) continue;
+          if (panel.scope && !scopeMatches(panel.scope)) continue;
           const prevMatch = Boolean(requestContext.previousResponseId
             && panel.continuation.responseId
             && requestContext.previousResponseId === panel.continuation.responseId);
@@ -470,11 +510,10 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             }
           }
           if (prevMatch || callMatch) {
+            panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
             panel.owner = owner;
             claimed.set(job, panel);
-            if (assetStore && requestContext.sessionImagePaths?.length) {
-              assetStore.registerPaths(panel, requestContext.sessionImagePaths);
-            }
+            registerPanelAssets(panel, panel.continuation.pendingImagegenCallIds);
           }
         }
       }
@@ -490,9 +529,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
           claimed.set(job, panel);
-          if (assetStore && requestContext?.sessionImagePaths?.length) {
-            assetStore.registerPaths(panel, requestContext.sessionImagePaths);
-          }
+          registerPanelAssets(panel);
           return true;
         },
         patch(job, raw) {
@@ -530,7 +567,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             if (compiled.program.assets?.length) {
               const resolve = ref => assetStore ? assetStore.resolveRef(panel, ref) : null;
               rewriteProgramAssets(compiled.program.body, resolve);
-              compiled.program.assets = compiled.program.assets.map(resolve).filter(Boolean);
+              compiled.program.assets = [...new Set(compiled.program.assets.map(resolve).filter(Boolean))];
             }
             if (!isFinal && !panel.jsxFenceActive) {
               panel.jsxFenceActive = true;
@@ -717,6 +754,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 sessionId: reqSession,
                 responseId: continuation?.responseId ?? null,
                 pendingCallIds: continuation?.pendingCallIds ?? null,
+                pendingImagegenCallIds: continuation?.pendingImagegenCallIds ?? null,
               };
               continue;
             }

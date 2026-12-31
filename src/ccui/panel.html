@@ -118,6 +118,10 @@
       width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: .45rem;
       padding: .48rem .6rem; color: CanvasText; background: var(--surface); font: inherit;
     }
+    .ui-control input[aria-invalid="true"] { border-color: color-mix(in srgb, #b91c1c 70%, var(--border)); }
+    .ui-control-hint { font-size: .78rem; color: color-mix(in srgb, #b91c1c 78%, CanvasText); }
+    .ui-control input:disabled, .ui-control textarea:disabled, .ui-control select:disabled { opacity: .55; cursor: not-allowed; }
+    fieldset.ui-control:disabled .ui-choice { opacity: .55; cursor: not-allowed; }
     .ui-control input[type="range"] { padding: 0; border: 0; background: transparent; }
     .ui-control textarea { min-height: 5rem; resize: vertical; }
     .ui-control input[type="checkbox"], .ui-control input[type="radio"] { accent-color: var(--accent); }
@@ -258,7 +262,7 @@
   const uiShareField = document.getElementById("ui-share-text"), uiShareSend = document.getElementById("ui-share-send"), uiShareCancel = document.getElementById("ui-share-cancel");
   const pending = new Map(), metrics = new Map(), uiEntries = new Map(), uiState = new Map();
   const dirtyUiState = new Set(), recentUiState = new Map(), savedKeyRevision = new Map();
-  let uiSignature = "", uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSavePromise = null, uiSaveNotice = false, uiSharePending = null, uiShareAction = null;
+  let uiSignature = "", uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSavePromise = null, uiSaveNotice = false, uiSharePending = null, uiShareAction = null, uiActiveInputEntry = null;
   let uiAllowedKeys = null, uiBackendStateKeys = new Set();
   const zh = navigator.language.startsWith("zh");
   const SMALL_NUMBER_THRESHOLD = 1e-6;
@@ -536,6 +540,152 @@
     return Number.isFinite(result) ? result : undefined;
   }
 
+  function floorDiv(a, b) {
+    const q = a / b;
+    return a % b !== 0n && a < 0n ? q - 1n : q;
+  }
+
+  function ceilDiv(a, b) {
+    const q = a / b;
+    return a % b !== 0n && a > 0n ? q + 1n : q;
+  }
+
+  const uiInputType = node => node?.inputType ?? node?.input_type ?? node?.kind ?? node?.format;
+
+  function uiNumericLimit(value) {
+    return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value;
+  }
+
+  function validateNumberInput(node, value) {
+    if (!uiNumericLimit(value)) return false;
+    const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
+    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
+    if (hasMin && hasMax && min > max) return false;
+    if (hasMin && value < min) return false;
+    if (hasMax && value > max) return false;
+    if (!hasStep) return true;
+    const base = hasMin ? min : 0;
+    const parts = [value, base, step].map(parseDecimal);
+    const nonZero = parts.filter(p => p.digits !== 0n);
+    if (!nonZero.length) return true;
+    const minExp = Math.min(...nonZero.map(p => p.exp));
+    const maxExp = Math.max(...nonZero.map(p => p.exp));
+    if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+      const scaleTo = p => p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp));
+      const valS = scaleTo(parts[0]), baseS = scaleTo(parts[1]), stepS = scaleTo(parts[2]);
+      return (valS - baseS) % stepS === 0n;
+    }
+    const gridParts = parts.slice(1).filter(p => p.digits !== 0n);
+    const gridMinExp = gridParts.length ? Math.min(...gridParts.map(p => p.exp)) : 0;
+    if (parts[0].digits !== 0n && parts[0].exp < gridMinExp) return false;
+    const diff = (value - base) / step;
+    return Number.isFinite(diff) && Math.abs(diff - Math.round(diff)) <= 1e-9;
+  }
+
+  function normalizeNumberInput(node, value) {
+    if (!uiNumericLimit(value)) return value;
+    const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
+    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
+    if (!hasMin && !hasMax && !hasStep) return value === 0 ? 0 : value;
+    if (hasMin && hasMax && min > max) return value;
+    let clamped = value;
+    if (hasMin && clamped < min) clamped = min;
+    if (hasMax && clamped > max) clamped = max;
+    if (clamped === 0) clamped = 0;
+    if (!hasStep) return clamped;
+    const base = hasMin ? min : 0;
+    const rawParts = [clamped, base, step, ...(hasMin ? [min] : []), ...(hasMax ? [max] : [])].map(parseDecimal);
+    const nonZero = rawParts.filter(part => part.digits !== 0n);
+    const scaleTo = (part, minExp) => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp));
+    const minExp = nonZero.length ? Math.min(...nonZero.map(part => part.exp)) : 0;
+    const maxExp = nonZero.length ? Math.max(...nonZero.map(part => part.exp)) : 0;
+    if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+      const valS = scaleTo(rawParts[0], minExp), baseS = scaleTo(rawParts[1], minExp), stepS = scaleTo(rawParts[2], minExp);
+      const minS = hasMin ? scaleTo(rawParts[3], minExp) : null;
+      const maxS = hasMax ? scaleTo(rawParts[hasMin ? 4 : 3], minExp) : null;
+      const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+      const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+      if (minK !== null && maxK !== null && minK > maxK) return clamped;
+      let k = floorDiv((valS - baseS) * 2n + stepS, stepS * 2n);
+      if (minK !== null && k < minK) k = minK;
+      if (maxK !== null && k > maxK) k = maxK;
+      let snapped = formatDecimal(baseS + k * stepS, minExp);
+      if (!uiNumericLimit(snapped)) {
+        const altK = k > 0n ? k - 1n : k + 1n;
+        if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+          snapped = formatDecimal(baseS + altK * stepS, minExp);
+        }
+      }
+      if (uiNumericLimit(snapped)) return snapped === 0 ? 0 : snapped;
+    } else {
+      const gridParts = rawParts.slice(1);
+      const gridNonZero = gridParts.filter(part => part.digits !== 0n);
+      const gridMinExp = gridNonZero.length ? Math.min(...gridNonZero.map(part => part.exp)) : 0;
+      const gridMaxExp = gridNonZero.length ? Math.max(...gridNonZero.map(part => part.exp)) : 0;
+      const rawK = Math.round((clamped - base) / step);
+      if (Number.isSafeInteger(gridMinExp) && Number.isSafeInteger(gridMaxExp)
+        && gridMaxExp - gridMinExp <= MAX_DECIMAL_EXPONENT_SPREAD
+        && Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
+        const baseS = scaleTo(gridParts[0], gridMinExp), stepS = scaleTo(gridParts[1], gridMinExp);
+        const minS = hasMin ? scaleTo(gridParts[2], gridMinExp) : null;
+        const maxS = hasMax ? scaleTo(gridParts[hasMin ? 3 : 2], gridMinExp) : null;
+        const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+        const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+        if (minK === null || maxK === null || minK <= maxK) {
+          let k = BigInt(rawK);
+          if (minK !== null && k < minK) k = minK;
+          if (maxK !== null && k > maxK) k = maxK;
+          let snapped = formatDecimal(baseS + k * stepS, gridMinExp);
+          if (!uiNumericLimit(snapped)) {
+            const altK = k > 0n ? k - 1n : k + 1n;
+            if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+              snapped = formatDecimal(baseS + altK * stepS, gridMinExp);
+            }
+          }
+          if (uiNumericLimit(snapped)) return snapped === 0 ? 0 : snapped;
+        }
+      }
+    }
+    return clamped;
+  }
+
+  function uiNumberConstraintHint(node) {
+    const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
+    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
+    const stepText = hasStep ? (zh ? `（步长 ${formatNumber(step)}）` : ` (step ${formatNumber(step)})`) : "";
+    if (hasMin && hasMax) return zh ? `请输入 ${formatNumber(min)} 到 ${formatNumber(max)} 之间的数值${stepText}。` : `Enter a value between ${formatNumber(min)} and ${formatNumber(max)}${stepText}.`;
+    if (hasMin) return zh ? `请输入不小于 ${formatNumber(min)} 的数值${stepText}。` : `Enter a value ≥ ${formatNumber(min)}${stepText}.`;
+    if (hasMax) return zh ? `请输入不大于 ${formatNumber(max)} 的数值${stepText}。` : `Enter a value ≤ ${formatNumber(max)}${stepText}.`;
+    if (hasStep) return zh ? `请输入 ${formatNumber(step)} 的倍数。` : `Enter a multiple of ${formatNumber(step)}.`;
+    return zh ? "请输入有效数字。" : "Enter a valid number.";
+  }
+
+  function uiClearInputDraft(entry) {
+    if (!entry) return;
+    entry.invalidDraft = false;
+    entry.draftText = null;
+    entry.draftBadInput = false;
+    entry.draftAnchor = undefined;
+    if (entry.parts?.field) {
+      uiAttr(entry.parts.field, "aria-invalid", undefined);
+      uiAttr(entry.parts.field, "aria-describedby", undefined);
+    }
+    if (entry.parts?.hint) {
+      entry.parts.hint.textContent = "";
+      entry.parts.hint.hidden = true;
+    }
+  }
+
+  function uiSetInputDraftInvalid(entry, node) {
+    if (!entry?.parts?.field) return;
+    uiAttr(entry.parts.field, "aria-invalid", "true");
+    if (entry.parts.hint) {
+      uiAttr(entry.parts.field, "aria-describedby", entry.parts.hint.id);
+      uiSetText(entry.parts.hint, uiNumberConstraintHint(node));
+      entry.parts.hint.hidden = false;
+    }
+  }
+
   function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
     if (typeof value !== "number" || !Number.isFinite(value)) return value;
     let normalized = value;
@@ -544,6 +694,8 @@
         if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
           const grid = createRangeGrid(node);
           if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+        } else if (node?.type === "input" && uiInputType(node) === "number" && (uiKey(node.key) ? node.key : node.id) === key) {
+          normalized = normalizeNumberInput(node, normalized);
         }
         if (Array.isArray(node?.children)) node.children.forEach(visit);
       }
@@ -715,13 +867,25 @@
     const raw = rawValue;value = uiCloneStateValue(uiNormalizeStateValue(key, value));
     if (!save && uiStateBlocked(key, value)) return false;
     const unchanged = uiStateEqual(uiState.get(key), value);
+    let clearedDraft = false;
+    for (const [entryId, entry] of uiEntries) {
+      if (entry.type === "input" && entry !== uiActiveInputEntry && (uiKey(entry.node?.key) ? entry.node.key : entryId) === key) {
+        if (entry.invalidDraft) {
+          uiClearInputDraft(entry);
+          entry.forceSync = true;
+          clearedDraft = true;
+        } else if (!unchanged) {
+          entry.forceSync = true;
+        }
+      }
+    }
     if (!unchanged) uiState.set(key, value);
     if (save && (!unchanged || !uiStateEqual(raw, value))) {
       dirtyUiState.add(key);recentUiState.set(key, Date.now());
       clearTimeout(uiSaveTimer);
       uiSaveTimer = setTimeout(uiSaveState, 250);
     }
-    if (save || !unchanged) renderDynamic();return true;
+    if (save || !unchanged || clearedDraft) renderDynamic();return true;
   }
 
   function uiFormatShareValue(value) {
@@ -1022,26 +1186,73 @@
         parts.field = uiElement(type === "textarea" ? "textarea" : type === "select" ? "select" : "input");
         if (type === "slider") parts.field.type = "range";
         parts.field.id = "ccui-ui-" + id;parts.label.htmlFor = parts.field.id;element.append(parts.field);
+        if (type === "input") {
+          parts.hint = uiElement("span", "ui-control-hint");
+          parts.hint.id = "ccui-ui-" + id + "-hint";
+          parts.hint.hidden = true;
+          parts.hint.setAttribute("role", "alert");
+          element.append(parts.hint);
+        }
         parts.field.addEventListener(type === "select" ? "change" : "input", () => {
           const current = entry.node, key = uiKey(current.key) ? current.key : id;
+          if (uiValue(current.disabled) === true) {
+            if (type === "slider") {
+              const bound = uiBoundValue(current);
+              const min = uiNumber(current.min) ?? 0;
+              uiControlValue(parts.field, normalizeControlValue(uiNumber(bound) ?? min, entry.grid), true);
+            } else if (type === "input" && entry.invalidDraft && entry.draftText !== null) {
+              uiControlValue(parts.field, entry.draftText, true);
+            } else {
+              uiControlValue(parts.field, uiBoundValue(current), true);
+            }
+            return;
+          }
           let value = parts.field.value;
-          if (type === "input" && (current.inputType ?? current.input_type ?? current.kind ?? current.format) === "number") {
-            value = parts.field.value === "" ? "" : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(parts.field.value));
+          if (type === "input" && uiInputType(current) === "number") {
+            const rawText = parts.field.value;
+            const badInput = Boolean(parts.field.validity?.badInput);
+            if (rawText === "" && !badInput) {
+              uiClearInputDraft(entry);
+              uiActiveInputEntry = entry;
+              try { uiSetState(key, ""); } finally { uiActiveInputEntry = null; }
+              return;
+            }
+            const parsed = badInput || !rawText.trim() ? undefined : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(rawText));
+            if (parsed !== undefined && validateNumberInput(current, parsed)) {
+              uiClearInputDraft(entry);
+              uiActiveInputEntry = entry;
+              try { uiSetState(key, parsed); } finally { uiActiveInputEntry = null; }
+            } else {
+              entry.invalidDraft = true;
+              entry.draftText = rawText;
+              entry.draftBadInput = badInput;
+              entry.draftAnchor = uiBoundValue(current);
+              uiSetInputDraftInvalid(entry, current);
+            }
+            return;
           } else if (type === "slider") {
             value = Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(parts.field.value);
           }
           if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
-          uiSetState(key, value);
+          uiActiveInputEntry = type === "input" ? entry : null;
+          try { uiSetState(key, value); } finally { uiActiveInputEntry = null; }
         });
       } else if (["checkbox", "switch"].includes(type)) {
         element = uiElement("div", "ui-node ui-choice");parts.field = uiElement("input");parts.field.type = "checkbox";parts.field.id = "ccui-ui-" + id;parts.label = uiElement("label");parts.label.htmlFor = parts.field.id;element.append(parts.field, parts.label);
         if (type === "switch") parts.field.setAttribute("role", "switch");
-        parts.field.addEventListener("change", () => uiSetState(uiKey(entry.node.key) ? entry.node.key : id, parts.field.checked));
+        parts.field.addEventListener("change", () => {
+          if (uiValue(entry.node.disabled) === true) {
+            parts.field.checked = Boolean(uiBoundValue(entry.node));
+            if (type === "switch") uiAttr(parts.field, "aria-checked", parts.field.checked);
+            return;
+          }
+          uiSetState(uiKey(entry.node.key) ? entry.node.key : id, parts.field.checked);
+        });
       } else if (["tabs", "radio"].includes(type)) {
         element = uiElement(type === "tabs" ? "div" : "fieldset", "ui-node ui-control");parts.label = uiElement(type === "tabs" ? "span" : "legend");parts.options = uiElement("div", type === "tabs" ? "ui-tabs" : "ui-options");element.append(parts.label, parts.options);
         if (type === "tabs") parts.options.setAttribute("role", "tablist");
       } else if (type === "button") {
-        element = uiElement("button", "ui-node ui-button");element.type = "button";element.addEventListener("click", () => { void uiAction(entry.node.action); });
+        element = uiElement("button", "ui-node ui-button");element.type = "button";element.addEventListener("click", () => { if (uiValue(entry.node.disabled) === true) return;void uiAction(entry.node.action); });
       } else if (type === "chart") {
         element = uiElement("div", "ui-node ui-chart-wrap");parts.svg = uiSvg("svg", { class: "ui-chart" });parts.legend = uiElement("div", "ui-chart-legend");parts.tooltip = uiElement("div", "ui-chart-tooltip");parts.tooltip.hidden = true;
         parts.data = uiElement("details", "ui-chart-data");parts.data.hidden = true;parts.dataBody = uiElement("div", "ui-table-wrap");parts.data.append(uiElement("summary", "", zh ? "数据" : "Data"), parts.dataBody);
@@ -1085,11 +1296,36 @@
         const normalized = normalizeControlValue(uiNumber(value) ?? min, entry.grid);
         uiControlValue(parts.field, normalized, true);uiSetText(parts.output, formatWithDecimals(normalized, entry.grid?.decimals ?? 0) + (node.unit ? " " + uiText(uiValue(node.unit)) : ""));
       } else if (type === "input") {
-        const inputType = node.inputType ?? node.input_type ?? node.kind ?? node.format;
+        const inputType = uiInputType(node);
         uiAttr(parts.field, "type", ["text", "number", "date", "time"].includes(inputType) ? inputType : "text");
         uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));
-        for (const key of ["min", "max", "step"]) if (uiNumber(node[key]) !== undefined) uiAttr(parts.field, key, uiNumber(node[key]));
-        uiControlValue(parts.field, value);
+        for (const attr of ["min", "max", "step"]) {
+          const num = uiNumber(node[attr]);
+          uiAttr(parts.field, attr, attr === "step" ? (num !== undefined && num > 0 ? num : undefined) : num);
+        }
+        if (inputType === "number") {
+          if (entry.invalidDraft) {
+            const parsedDraft = !entry.draftBadInput && entry.draftText !== null && entry.draftText !== "" ? uiNumber(entry.draftText) : undefined;
+            const draftNowValid = parsedDraft !== undefined && validateNumberInput(node, parsedDraft);
+            if (!uiStateEqual(value, entry.draftAnchor) || draftNowValid) {
+              uiClearInputDraft(entry);
+              entry.forceSync = false;
+              uiControlValue(parts.field, value, true);
+            } else {
+              uiSetInputDraftInvalid(entry, node);
+            }
+          } else {
+            uiClearInputDraft(entry);
+            const force = Boolean(entry.forceSync);
+            entry.forceSync = false;
+            uiControlValue(parts.field, value, force);
+          }
+        } else {
+          if (entry.invalidDraft) uiClearInputDraft(entry);
+          const force = Boolean(entry.forceSync);
+          entry.forceSync = false;
+          uiControlValue(parts.field, value, force);
+        }
       } else if (type === "textarea") { uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));uiControlValue(parts.field, value); }
       else {
         const options = uiOptions(node.options), signature = JSON.stringify(options);
@@ -1105,11 +1341,35 @@
         entry.signature = signature;parts.options.replaceChildren();entry.options = [];
         for (const option of options) {
           const key = () => uiKey(entry.node.key) ? entry.node.key : id;
-          if (type === "tabs") { const button = uiElement("button", "ui-button", uiText(option.label));button.type = "button";button.setAttribute("role", "tab");button.addEventListener("click", () => uiSetState(key(), option.value));parts.options.append(button);entry.options.push({ element: button, value: option.value }); }
-          else { const label = uiElement("label", "ui-choice"), field = uiElement("input");field.type = "radio";field.name = "ccui-ui-" + id;field.value = String(option.value ?? "");field.addEventListener("change", () => { if (field.checked) uiSetState(key(), option.value); });label.append(field, uiElement("span", "", uiText(option.label)));parts.options.append(label);entry.options.push({ element: field, value: option.value }); }
+          if (type === "tabs") {
+            const button = uiElement("button", "ui-button", uiText(option.label));button.type = "button";button.setAttribute("role", "tab");
+            button.addEventListener("click", () => { if (uiValue(entry.node.disabled) === true) return;uiSetState(key(), option.value); });
+            parts.options.append(button);entry.options.push({ element: button, value: option.value });
+          } else {
+            const label = uiElement("label", "ui-choice"), field = uiElement("input");field.type = "radio";field.name = "ccui-ui-" + id;field.value = String(option.value ?? "");
+            field.addEventListener("change", () => {
+              if (uiValue(entry.node.disabled) === true) {
+                const bound = uiBoundValue(entry.node);
+                for (const opt of entry.options || []) opt.element.checked = opt.value === bound;
+                return;
+              }
+              if (field.checked) uiSetState(key(), option.value);
+            });
+            label.append(field, uiElement("span", "", uiText(option.label)));parts.options.append(label);entry.options.push({ element: field, value: option.value });
+          }
         }
       }
-      for (const option of entry.options || []) if (type === "tabs") uiAttr(option.element, "aria-selected", option.value === value);else option.element.checked = option.value === value;
+      const disabled = uiValue(node.disabled) === true;
+      if (type === "radio") element.disabled = disabled;
+      for (const option of entry.options || []) {
+        option.element.disabled = disabled;
+        if (type === "tabs") {
+          uiAttr(option.element, "aria-selected", option.value === value);
+          uiAttr(option.element, "aria-disabled", disabled ? "true" : undefined);
+        } else {
+          option.element.checked = option.value === value;
+        }
+      }
     }
     if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", ["primary", "secondary", "ghost"].includes(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
     if (type === "chart") {
@@ -1568,6 +1828,7 @@
     if (Array.isArray(data.program?.keys)) for (const k of data.program.keys) if (uiKey(k) && allowed.size < uiLimits.stateKeys) allowed.add(k);
     const edited = new Map();
     for (const key of dirtyUiState) if (allowed.has(key) && uiState.has(key) && uiStateValue(uiState.get(key), isProgram)) edited.set(key, uiCloneStateValue(uiState.get(key)));
+    for (const entry of uiEntries.values()) if (entry.invalidDraft) { uiClearInputDraft(entry);entry.forceSync = true; }
     uiState.clear();dirtyUiState.clear();recentUiState.clear();savedKeyRevision.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
     uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiStateValue(data.state[key], isProgram)) : []);

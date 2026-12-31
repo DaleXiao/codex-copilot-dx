@@ -602,3 +602,241 @@ test("CCUI advances read revision cleanly when a follow-up read confirms saved s
     harness.cleanup();
   }
 });
+
+test("CCUI #8: number input rejects invalid drafts without mutating state/metrics/save, preserves draft across re-render, supports clearing and external actions", async () => {
+  const panels = createCcuiPanels();
+  const countInput = { id: "count", type: "input", key: "count", label: "Count", inputType: "number", min: 0, max: 10, step: 2, value: 4 };
+  const derived = { id: "scaled", type: "metric", label: "Scaled", value: { op: "multiply", args: [{ ref: "count" }, 10] } };
+  const otherInput = { id: "note", type: "input", key: "note", label: "Note", value: "ok" };
+  const setValidBtn = { id: "setEight", type: "button", label: "Set 8", action: { set: { count: 8 } } };
+  const resetSameBtn = { id: "keepEight", type: "button", label: "Keep 8", action: { set: { count: 8 } } };
+  const clampBtn = { id: "setNinetyNine", type: "button", label: "Set 99", action: { set: { count: 99 } } };
+  const opened = panels.open({
+    title: "Constrained Number Input",
+    ui: [countInput, derived, otherInput, setValidBtn, resetSameBtn, clampBtn],
+  });
+  const harness = await mountDynamic(await panelHtml(), opened);
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), panels.read(opened.job, 0));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const field = findId(root, "ccui-ui-count");
+    const hint = findId(root, "ccui-ui-count-hint");
+    const metricValue = () => findAll(root, node => node.className === "ui-metric-value")[0].textContent;
+    const byUiId = id => findAll(root, node => node.getAttribute("data-ui-id") === id)[0];
+
+    assert.equal(field.value, "4");
+    assert.equal(field.getAttribute("min"), "0");
+    assert.equal(field.getAttribute("max"), "10");
+    assert.equal(field.getAttribute("step"), "2");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+    assert.equal(hint.hidden, true);
+    assert.equal(metricValue(), "40");
+
+    // Above max (12), below min (-2), off step (3), partial draft ("-")
+    for (const draft of ["12", "-2", "3", "-"]) {
+      field.focus();
+      field.value = draft;
+      field.dispatch("input");
+
+      assert.equal(harness.api.getState().count, 4, `draft "${draft}" must not mutate uiState`);
+      assert.equal(metricValue(), "40", `draft "${draft}" must not mutate derived metric`);
+      assert.deepEqual(plain(harness.api.getDirty()), [], `draft "${draft}" must not mark dirty`);
+      harness.advanceTimers(250);
+      assert.equal(hostCall(harness, "save_state"), undefined, `draft "${draft}" must not call save_state`);
+      assert.equal(field.getAttribute("aria-invalid"), "true");
+      assert.equal(field.getAttribute("aria-describedby"), hint.id);
+      assert.equal(hint.hidden, false);
+      assert.match(hint.textContent, /0.*10/);
+
+      // Re-rendering (even after blur or unrelated input edit) must NOT clobber the user's draft
+      field.blur();
+      harness.api.renderDynamic();
+      assert.equal(field.value, draft);
+      assert.equal(field.getAttribute("aria-invalid"), "true");
+      assert.equal(hint.hidden, false);
+    }
+
+    // Real-browser incomplete input (value === "" with validity.badInput === true) is treated as invalid draft, NOT clear
+    field.focus();
+    field.value = "";
+    field.validity = { badInput: true };
+    field.dispatch("input");
+    assert.equal(harness.api.getState().count, 4);
+    assert.equal(metricValue(), "40");
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    assert.equal(hint.hidden, false);
+    assert.deepEqual(plain(harness.api.getDirty()), []);
+    field.validity = { badInput: false };
+
+    // Valid input (6) clears aria-invalid and hint, updates state & metric, and triggers save_state
+    field.value = "6";
+    field.dispatch("input");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+    assert.equal(field.getAttribute("aria-describedby"), null);
+    assert.equal(hint.hidden, true);
+    assert.equal(harness.api.getState().count, 6);
+    assert.equal(metricValue(), "60");
+    assert.deepEqual(plain(harness.api.getDirty()), ["count"]);
+
+    harness.advanceTimers(250);
+    const saveValid = hostCall(harness, "save_state");
+    assert.ok(saveValid);
+    assert.deepEqual({ ...saveValid.params.arguments.state }, { count: 6 });
+    hostReply(harness, saveValid, panels.saveState(opened.job, saveValid.params.arguments.state));
+    await settle();
+    assert.equal(panels.read(opened.job, 0).state.count, 6);
+    assert.deepEqual(plain(harness.api.getDirty()), []);
+
+    // Clearing to "" clears invalid state, sets uiState to "", saves "", and stays empty (PR #201 contract)
+    field.value = "12";
+    field.dispatch("input");
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    field.value = "";
+    field.dispatch("input");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+    assert.equal(hint.hidden, true);
+    assert.equal(harness.api.getState().count, "");
+    assert.equal(metricValue(), "");
+    harness.advanceTimers(250);
+    const saveEmpty = hostCall(harness, "save_state");
+    assert.deepEqual({ ...saveEmpty.params.arguments.state }, { count: "" });
+    hostReply(harness, saveEmpty, panels.saveState(opened.job, saveEmpty.params.arguments.state));
+    await settle();
+    assert.equal(panels.read(opened.job, 0).state.count, "");
+    field.blur();
+    harness.api.renderDynamic();
+    assert.equal(field.value, "");
+
+    // External button action while invalid draft "12" is shown (even while focused) clears draft & updates to 8
+    field.focus();
+    field.value = "12";
+    field.dispatch("input");
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    byUiId("setEight").dispatch("click");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+    assert.equal(hint.hidden, true);
+    assert.equal(field.value, "8");
+    assert.equal(harness.api.getState().count, 8);
+    assert.equal(metricValue(), "80");
+
+    // External button setting the SAME value (8) while invalid draft "12" is shown still clears the draft
+    field.focus();
+    field.value = "12";
+    field.dispatch("input");
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+    byUiId("keepEight").dispatch("click");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+    assert.equal(hint.hidden, true);
+    assert.equal(field.value, "8");
+    assert.equal(harness.api.getState().count, 8);
+
+    // External button action setting out-of-range 99 normalizes to 10 (Scheme A)
+    byUiId("setNinetyNine").dispatch("click");
+    assert.equal(harness.api.getState().count, 10);
+    assert.equal(field.value, "10");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI #8: number input handles decimal steps, partial constraints, negative ranges, and dynamic constraint patches", async () => {
+  const panels = createCcuiPanels();
+  const opened = panels.open({
+    title: "Number Input Variants",
+    ui: [
+      { id: "dec", type: "input", key: "dec", label: "Decimal", inputType: "number", min: 0, max: 1, step: 0.1, value: 0.2 },
+      { id: "minOnly", type: "input", key: "minOnly", label: "Min Only", inputType: "number", min: 5, value: 6 },
+      { id: "maxOnly", type: "input", key: "maxOnly", label: "Max Only", inputType: "number", max: 10, value: 4 },
+      { id: "stepOnly", type: "input", key: "stepOnly", label: "Step Only", inputType: "number", step: 0.5, value: 1 },
+      { id: "negRange", type: "input", key: "negRange", label: "Negative", inputType: "number", min: -10, max: -2, step: 2, value: -6 },
+    ],
+  });
+  const projection = panels.projection();
+  const harness = await mountDynamic(await panelHtml(), opened);
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), panels.read(opened.job, 0));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+
+    // Decimal step precision: 0.3 accepted (no float modulo bug), 0.35 rejected
+    const dec = findId(root, "ccui-ui-dec");
+    dec.value = "0.3";
+    dec.dispatch("input");
+    assert.equal(harness.api.getState().dec, 0.3);
+    assert.equal(dec.getAttribute("aria-invalid"), null);
+
+    dec.value = "0.35";
+    dec.dispatch("input");
+    assert.equal(harness.api.getState().dec, 0.3);
+    assert.equal(dec.getAttribute("aria-invalid"), "true");
+    assert.equal(findId(root, "ccui-ui-dec-hint").hidden, false);
+
+    // Only min
+    const minOnly = findId(root, "ccui-ui-minOnly");
+    minOnly.value = "4";
+    minOnly.dispatch("input");
+    assert.equal(harness.api.getState().minOnly, 6);
+    assert.equal(minOnly.getAttribute("aria-invalid"), "true");
+    minOnly.value = "7.3";
+    minOnly.dispatch("input");
+    assert.equal(harness.api.getState().minOnly, 7.3);
+    assert.equal(minOnly.getAttribute("aria-invalid"), null);
+
+    // Only max
+    const maxOnly = findId(root, "ccui-ui-maxOnly");
+    maxOnly.value = "12";
+    maxOnly.dispatch("input");
+    assert.equal(harness.api.getState().maxOnly, 4);
+    assert.equal(maxOnly.getAttribute("aria-invalid"), "true");
+    maxOnly.value = "-5.5";
+    maxOnly.dispatch("input");
+    assert.equal(harness.api.getState().maxOnly, -5.5);
+    assert.equal(maxOnly.getAttribute("aria-invalid"), null);
+
+    // Only step
+    const stepOnly = findId(root, "ccui-ui-stepOnly");
+    stepOnly.value = "1.2";
+    stepOnly.dispatch("input");
+    assert.equal(harness.api.getState().stepOnly, 1);
+    assert.equal(stepOnly.getAttribute("aria-invalid"), "true");
+    stepOnly.value = "-1.5";
+    stepOnly.dispatch("input");
+    assert.equal(harness.api.getState().stepOnly, -1.5);
+    assert.equal(stepOnly.getAttribute("aria-invalid"), null);
+
+    // Negative range
+    const negRange = findId(root, "ccui-ui-negRange");
+    for (const bad of ["-12", "-5", "0"]) {
+      negRange.value = bad;
+      negRange.dispatch("input");
+      assert.equal(harness.api.getState().negRange, -6);
+      assert.equal(negRange.getAttribute("aria-invalid"), "true");
+    }
+    negRange.value = "-4";
+    negRange.dispatch("input");
+    assert.equal(harness.api.getState().negRange, -4);
+    assert.equal(negRange.getAttribute("aria-invalid"), null);
+
+    // Dynamic patch changing inputType to "text" clears invalid draft & hint, and removing max removes max attribute
+    publish(projection, opened.job, {
+      ui: [
+        { id: "dec", type: "input", key: "dec", label: "Decimal", inputType: "text", value: "0.3" },
+        { id: "maxOnly", type: "input", key: "maxOnly", label: "Max Only", inputType: "number", value: -5.5 },
+      ],
+    });
+    harness.advanceTimers(300);
+    await settle();
+    const read = hostCall(harness, "read_updates");
+    hostReply(harness, read, panels.read(opened.job, read.params.arguments.since));
+    await settle();
+
+    assert.equal(dec.getAttribute("aria-invalid"), null);
+    assert.equal(findId(root, "ccui-ui-dec-hint").hidden, true);
+    assert.equal(maxOnly.getAttribute("max"), null);
+  } finally {
+    harness.cleanup();
+  }
+});

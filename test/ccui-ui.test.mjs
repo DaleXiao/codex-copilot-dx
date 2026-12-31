@@ -6,7 +6,7 @@ import Ajv from "ajv";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels } from "../src/ccui/panels.mjs";
-import { CCUI_UI_BYTES, ccuiUiSchema, validateCcuiUi } from "../src/ccui/ui.mjs";
+import { alignCcuiNumberInput, CCUI_UI_BYTES, ccuiUiSchema, normalizeCcuiState, validateCcuiUi } from "../src/ccui/ui.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
 
 const slider = { id: "quantity", type: "slider", key: "quantity", label: "Quantity", min: 1, max: 10, step: 1, value: 2 };
@@ -569,4 +569,244 @@ test("CCUI MCP exposes composable panels and app-only state saving", async () =>
     const read = await mcp(handler, "tools/call", { name: "read_updates", arguments: { job: opened.structuredContent.job, since: 0 } });
     assert.deepEqual(read.structuredContent.state, { quantity: 4, price: 5 });
   } finally { handler.cleanup?.(); }
+});
+
+test("CCUI #7: enforces disabled on tabs, radio, dynamic expressions, and other legacy controls without blocking external actions", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const ui = [
+    { id: "modeTabs", type: "tabs", key: "mode", label: "Mode Tabs", options: ["a", "b"], disabled: true },
+    { id: "modeRadio", type: "radio", key: "mode", label: "Mode Radio", options: ["a", "b"], disabled: true },
+    { id: "modeMetric", type: "metric", label: "Selected", value: { ref: "mode" } },
+    { id: "setModeB", type: "button", label: "Set B", action: { set: { mode: "b" } } },
+    { id: "lockToggle", type: "checkbox", key: "locked", label: "Locked", value: true },
+    { id: "dynTabs", type: "tabs", key: "dynMode", label: "Dynamic Tabs", options: ["x", "y"], disabled: { op: "eq", args: [{ ref: "locked" }, true] } },
+    { id: "dynRadio", type: "radio", key: "dynMode", label: "Dynamic Radio", options: ["x", "y"], disabled: { op: "eq", args: [{ ref: "locked" }, true] } },
+    { id: "dynMetric", type: "metric", label: "Dynamic", value: { ref: "dynMode" } },
+    { id: "disabledBtn", type: "button", label: "No-op", disabled: true, action: { set: { mode: "a" } } },
+    { id: "disabledChk", type: "checkbox", key: "flag", label: "Flag", value: false, disabled: true },
+    { id: "disabledSwitch", type: "switch", key: "sw", label: "Switch", value: true, disabled: true },
+    { id: "disabledSlider", type: "slider", key: "sl", label: "Slider", min: 0, max: 10, step: 1, value: 3, disabled: true },
+    { id: "disabledInput", type: "input", key: "txt", label: "Text", value: "keep", disabled: true },
+    { id: "disabledSelect", type: "select", key: "sel", label: "Select", options: ["p", "q"], value: "p", disabled: true },
+  ];
+  const opened = panels.open({ title: "Disabled Controls", ui });
+  const harness = await mountDynamic(html, opened);
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), panels.read(opened.job, 0));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const byUiId = id => findAll(root, node => node.getAttribute("data-ui-id") === id)[0];
+
+    // Static disabled tabs
+    const tabButtons = findAll(byUiId("modeTabs"), node => node.tagName === "BUTTON");
+    assert.equal(tabButtons.length, 2);
+    for (const btn of tabButtons) {
+      assert.equal(btn.disabled, true);
+      assert.equal(btn.getAttribute("aria-disabled"), "true");
+    }
+    assert.equal(tabButtons[0].getAttribute("aria-selected"), "true");
+    tabButtons[1].dispatch("click");
+    harness.advanceTimers(250);
+    assert.equal(harness.api.getState().mode, "a");
+    assert.deepEqual([...harness.api.getDirty()], []);
+    assert.equal(hostCall(harness, "save_state"), undefined);
+
+    // Static disabled radio (fieldset + inputs) + synthetic change restoration
+    const radioFieldset = byUiId("modeRadio");
+    const radioInputs = findAll(radioFieldset, node => node.tagName === "INPUT" && node.type === "radio");
+    assert.equal(radioFieldset.disabled, true);
+    assert.equal(radioInputs.length, 2);
+    for (const radio of radioInputs) assert.equal(radio.disabled, true);
+    assert.equal(radioInputs[0].checked, true);
+    assert.equal(radioInputs[1].checked, false);
+    radioInputs[0].checked = false;
+    radioInputs[1].checked = true;
+    radioInputs[1].dispatch("change");
+    harness.advanceTimers(250);
+    assert.equal(harness.api.getState().mode, "a");
+    assert.equal(radioInputs[0].checked, true);
+    assert.equal(radioInputs[1].checked, false);
+    assert.equal(hostCall(harness, "save_state"), undefined);
+
+    // Enabled button action MUST still update state bound to disabled tabs/radio
+    const setModeB = byUiId("setModeB");
+    setModeB.dispatch("click");
+    assert.equal(harness.api.getState().mode, "b");
+    assert.equal(findAll(byUiId("modeMetric"), node => node.className === "ui-metric-value")[0].textContent, "b");
+    assert.equal(tabButtons[1].getAttribute("aria-selected"), "true");
+    assert.equal(tabButtons[1].disabled, true);
+    assert.equal(tabButtons[1].getAttribute("aria-disabled"), "true");
+    assert.equal(radioInputs[1].checked, true);
+    assert.equal(radioInputs[1].disabled, true);
+
+    // Defensive disabled guards on button, checkbox, switch, slider, input, select
+    byUiId("disabledBtn").dispatch("click");
+    assert.equal(harness.api.getState().mode, "b");
+
+    const disabledChk = findId(root, "ccui-ui-disabledChk");
+    disabledChk.checked = true;
+    disabledChk.dispatch("change");
+    assert.equal(harness.api.getState().flag, false);
+    assert.equal(disabledChk.checked, false);
+
+    const disabledSwitch = findId(root, "ccui-ui-disabledSwitch");
+    disabledSwitch.checked = false;
+    disabledSwitch.dispatch("change");
+    assert.equal(harness.api.getState().sw, true);
+    assert.equal(disabledSwitch.checked, true);
+    assert.equal(disabledSwitch.getAttribute("aria-checked"), "true");
+
+    const disabledSlider = findId(root, "ccui-ui-disabledSlider");
+    disabledSlider.value = "9";
+    disabledSlider.dispatch("input");
+    assert.equal(harness.api.getState().sl, 3);
+    assert.equal(disabledSlider.value, "3");
+
+    const disabledInput = findId(root, "ccui-ui-disabledInput");
+    disabledInput.value = "changed";
+    disabledInput.dispatch("input");
+    assert.equal(harness.api.getState().txt, "keep");
+    assert.equal(disabledInput.value, "keep");
+
+    const disabledSelect = findId(root, "ccui-ui-disabledSelect");
+    disabledSelect.value = "q";
+    disabledSelect.dispatch("change");
+    assert.equal(harness.api.getState().sel, "p");
+    assert.equal(disabledSelect.value, "p");
+
+    // Flush the mode="b" save before testing dynamic disable toggle
+    harness.advanceTimers(250);
+    const modeSave = hostCall(harness, "save_state");
+    assert.deepEqual({ ...modeSave.params.arguments.state }, { mode: "b" });
+    hostReply(harness, modeSave, panels.saveState(opened.job, modeSave.params.arguments.state));
+    await settle();
+
+    // Dynamic disabled expression on tabs & radio (initially locked=true)
+    const dynTabButtons = findAll(byUiId("dynTabs"), node => node.tagName === "BUTTON");
+    const dynRadioFieldset = byUiId("dynRadio");
+    const dynRadioInputs = findAll(dynRadioFieldset, node => node.tagName === "INPUT" && node.type === "radio");
+    assert.equal(dynTabButtons.every(btn => btn.disabled && btn.getAttribute("aria-disabled") === "true"), true);
+    assert.equal(dynRadioFieldset.disabled, true);
+    assert.equal(dynRadioInputs.every(input => input.disabled), true);
+
+    dynTabButtons[1].dispatch("click");
+    dynRadioInputs[1].checked = true;
+    dynRadioInputs[1].dispatch("change");
+    assert.equal(harness.api.getState().dynMode, "x");
+    assert.equal(dynRadioInputs[0].checked, true);
+    assert.equal(dynRadioInputs[1].checked, false);
+
+    // Unlock via checkbox -> both tabs & radio become enabled dynamically
+    const lockChk = findId(root, "ccui-ui-lockToggle");
+    lockChk.checked = false;
+    lockChk.dispatch("change");
+    assert.equal(dynTabButtons.every(btn => !btn.disabled && btn.getAttribute("aria-disabled") === null), true);
+    assert.equal(dynRadioFieldset.disabled, false);
+    assert.equal(dynRadioInputs.every(input => !input.disabled), true);
+
+    // Now clicking tab "y" updates state and derived metric
+    dynTabButtons[1].dispatch("click");
+    assert.equal(harness.api.getState().dynMode, "y");
+    assert.equal(findAll(byUiId("dynMetric"), node => node.className === "ui-metric-value")[0].textContent, "y");
+
+    // And changing radio back to "x" works while unlocked
+    dynRadioInputs[1].checked = false;
+    dynRadioInputs[0].checked = true;
+    dynRadioInputs[0].dispatch("change");
+    assert.equal(harness.api.getState().dynMode, "x");
+
+    // Re-lock -> disabled again and blocks interaction
+    lockChk.checked = true;
+    lockChk.dispatch("change");
+    assert.equal(dynTabButtons.every(btn => btn.disabled && btn.getAttribute("aria-disabled") === "true"), true);
+    assert.equal(dynRadioFieldset.disabled, true);
+    assert.equal(dynRadioInputs.every(input => input.disabled), true);
+    dynTabButtons[1].dispatch("click");
+    assert.equal(harness.api.getState().dynMode, "x");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI #8: backend alignCcuiNumberInput and normalizeCcuiState clamp and snap numeric inputs across all constraint subsets", () => {
+  // Full bounds + step
+  const bounded = { id: "n", type: "input", key: "n", label: "N", inputType: "number", min: 0, max: 10, step: 2 };
+  assert.equal(alignCcuiNumberInput(bounded, 4), 4);
+  assert.equal(alignCcuiNumberInput(bounded, 12), 10);
+  assert.equal(alignCcuiNumberInput(bounded, -2), 0);
+  assert.equal(alignCcuiNumberInput(bounded, 3), 4);
+  assert.equal(alignCcuiNumberInput(bounded, 1), 2);
+  assert.equal(Object.is(alignCcuiNumberInput(bounded, -0), 0), true);
+
+  // Decimal step precision (no IEEE-754 modulo drift)
+  const dec = { id: "d", type: "input", key: "d", label: "D", inputType: "number", min: 0, max: 1, step: 0.1 };
+  assert.equal(alignCcuiNumberInput(dec, 0.3), 0.3);
+  assert.equal(alignCcuiNumberInput(dec, 0.35), 0.4);
+  assert.equal(alignCcuiNumberInput(dec, 0.05), 0.1);
+  assert.equal(alignCcuiNumberInput(dec, 1.2), 1);
+
+  // Non-zero decimal min + step where max is unreachable on step grid
+  const offsetDec = { id: "od", type: "input", key: "od", label: "OD", inputType: "number", min: 0.05, max: 1, step: 0.1 };
+  assert.equal(alignCcuiNumberInput(offsetDec, 0.15), 0.15);
+  assert.equal(alignCcuiNumberInput(offsetDec, 0.1), 0.15);
+  assert.equal(alignCcuiNumberInput(offsetDec, 1), 0.95);
+
+  // Partial constraints
+  assert.equal(alignCcuiNumberInput({ min: 5 }, 3), 5);
+  assert.equal(alignCcuiNumberInput({ min: 5 }, 7.3), 7.3);
+  assert.equal(alignCcuiNumberInput({ max: 10 }, 12), 10);
+  assert.equal(alignCcuiNumberInput({ max: 10 }, -99.5), -99.5);
+  assert.equal(alignCcuiNumberInput({ step: 0.5 }, 1.5), 1.5);
+  assert.equal(alignCcuiNumberInput({ step: 0.5 }, -1.5), -1.5);
+  assert.equal(alignCcuiNumberInput({ step: 0.5 }, 1.25), 1.5);
+  assert.equal(alignCcuiNumberInput({ step: 0.5 }, -1.25), -1);
+  assert.equal(alignCcuiNumberInput({ step: 0.5 }, -1.3), -1.5);
+  assert.equal(alignCcuiNumberInput({ max: 11, step: 3 }, 11), 9);
+  assert.equal(alignCcuiNumberInput({ max: -2, step: 3 }, -2), -3);
+  assert.equal(alignCcuiNumberInput({ max: -2, step: 3 }, 5), -3);
+
+  // Negative range with step
+  const neg = { id: "neg", type: "input", key: "neg", label: "Neg", inputType: "number", min: -10, max: -2, step: 2 };
+  assert.equal(alignCcuiNumberInput(neg, -12), -10);
+  assert.equal(alignCcuiNumberInput(neg, -6), -6);
+  assert.equal(alignCcuiNumberInput(neg, -5), -4);
+  assert.equal(alignCcuiNumberInput(neg, 0), -2);
+
+  // Large exponent spread fallback and ±1e12 boundary guard
+  assert.equal(alignCcuiNumberInput(bounded, 1e-30), 0);
+  assert.equal(alignCcuiNumberInput({ step: 3 }, 999999999999.9), 999999999999);
+
+  // normalizeCcuiState normalizes numbers and preserves empty string "" (PR #201)
+  assert.deepEqual(normalizeCcuiState([bounded, dec, neg], { n: 12, d: 0.35, neg: -5 }), { n: 10, d: 0.4, neg: -4 });
+  assert.deepEqual(normalizeCcuiState([bounded], { n: "" }), { n: "" });
+
+  // End-to-end backend panels.open, validateCcuiUi, patch, and saveState (Scheme A)
+  const panels = createCcuiPanels();
+  const opened = panels.open({
+    title: "Number Constraints",
+    ui: [
+      { ...bounded, value: 12 },
+      { ...dec, value: 0.3 },
+    ],
+  });
+  assert.equal(opened.ui[0].value, 10);
+  assert.deepEqual(opened.state, { n: 10, d: 0.3 });
+
+  panels.saveState(opened.job, { n: -2, d: 0.35 });
+  assert.deepEqual(panels.read(opened.job, 0).state, { n: 0, d: 0.4 });
+
+  panels.saveState(opened.job, { n: 3 });
+  assert.deepEqual(panels.read(opened.job, 0).state, { n: 4, d: 0.4 });
+
+  // Empty string cleared value remains untouched by saveState
+  panels.saveState(opened.job, { n: "" });
+  assert.deepEqual(panels.read(opened.job, 0).state, { n: "", d: 0.4 });
+
+  // Streamed patch narrowing max re-normalizes state
+  const projection = panels.projection();
+  panels.saveState(opened.job, { n: 8 });
+  publish(projection, opened.job, { patch: { id: "n", set: { max: 6 } } });
+  assert.equal(panels.read(opened.job, 0).state.n, 6);
 });

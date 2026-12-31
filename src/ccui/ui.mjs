@@ -35,6 +35,79 @@ function formatDecimal(scaled, scale) {
   else { const shift = -scale;text = raw.length > shift ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}` : `0.${"0".repeat(shift - raw.length)}${raw}`; }
   return Number(negative ? `-${text}` : text);
 }
+function floorDiv(a, b) {
+  const q = a / b;
+  return a % b !== 0n && a < 0n ? q - 1n : q;
+}
+function ceilDiv(a, b) {
+  const q = a / b;
+  return a % b !== 0n && a > 0n ? q + 1n : q;
+}
+export function alignCcuiNumberInput(node, value) {
+  if (!numeric(value)) return value;
+  const hasMin = numeric(node?.min), hasMax = numeric(node?.max), hasStep = numeric(node?.step) && node.step > 0;
+  if (!hasMin && !hasMax && !hasStep) return value === 0 ? 0 : value;
+  if (hasMin && hasMax && node.min > node.max) return value;
+  let clamped = value;
+  if (hasMin && clamped < node.min) clamped = node.min;
+  if (hasMax && clamped > node.max) clamped = node.max;
+  if (clamped === 0) clamped = 0;
+  if (!hasStep) return clamped;
+  const base = hasMin ? node.min : 0;
+  const rawParts = [clamped, base, node.step, ...(hasMin ? [node.min] : []), ...(hasMax ? [node.max] : [])].map(parseDecimal);
+  const nonZero = rawParts.filter(part => part.digits !== 0n);
+  const scaleTo = (part, minExp) => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp));
+  const minExp = nonZero.length ? Math.min(...nonZero.map(part => part.exp)) : 0;
+  const maxExp = nonZero.length ? Math.max(...nonZero.map(part => part.exp)) : 0;
+  if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
+    const valS = scaleTo(rawParts[0], minExp), baseS = scaleTo(rawParts[1], minExp), stepS = scaleTo(rawParts[2], minExp);
+    const minS = hasMin ? scaleTo(rawParts[3], minExp) : null;
+    const maxS = hasMax ? scaleTo(rawParts[hasMin ? 4 : 3], minExp) : null;
+    const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+    const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+    if (minK !== null && maxK !== null && minK > maxK) return clamped;
+    let k = floorDiv((valS - baseS) * 2n + stepS, stepS * 2n);
+    if (minK !== null && k < minK) k = minK;
+    if (maxK !== null && k > maxK) k = maxK;
+    let snapped = formatDecimal(baseS + k * stepS, minExp);
+    if (!numeric(snapped)) {
+      const altK = k > 0n ? k - 1n : k + 1n;
+      if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+        snapped = formatDecimal(baseS + altK * stepS, minExp);
+      }
+    }
+    if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
+  } else {
+    const gridParts = rawParts.slice(1);
+    const gridNonZero = gridParts.filter(part => part.digits !== 0n);
+    const gridMinExp = gridNonZero.length ? Math.min(...gridNonZero.map(part => part.exp)) : 0;
+    const gridMaxExp = gridNonZero.length ? Math.max(...gridNonZero.map(part => part.exp)) : 0;
+    const rawK = Math.round((clamped - base) / node.step);
+    if (Number.isSafeInteger(gridMinExp) && Number.isSafeInteger(gridMaxExp)
+      && gridMaxExp - gridMinExp <= MAX_DECIMAL_EXPONENT_SPREAD
+      && Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
+      const baseS = scaleTo(gridParts[0], gridMinExp), stepS = scaleTo(gridParts[1], gridMinExp);
+      const minS = hasMin ? scaleTo(gridParts[2], gridMinExp) : null;
+      const maxS = hasMax ? scaleTo(gridParts[hasMin ? 3 : 2], gridMinExp) : null;
+      const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
+      const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
+      if (minK === null || maxK === null || minK <= maxK) {
+        let k = BigInt(rawK);
+        if (minK !== null && k < minK) k = minK;
+        if (maxK !== null && k > maxK) k = maxK;
+        let snapped = formatDecimal(baseS + k * stepS, gridMinExp);
+        if (!numeric(snapped)) {
+          const altK = k > 0n ? k - 1n : k + 1n;
+          if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
+            snapped = formatDecimal(baseS + altK * stepS, gridMinExp);
+          }
+        }
+        if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
+      }
+    }
+  }
+  return clamped;
+}
 export function alignCcuiRange(min, max, step, value) {
   const parts = [min, max, step, value].map(parseDecimal), nonZero = parts.filter(part => part.digits !== 0n);
   if (!nonZero.length) return null;
@@ -346,6 +419,10 @@ export function validateCcuiUi(value) {
       if (numeric(value.value)) next.value = aligned.value;
       next.max = aligned.effectiveMax;
     }
+    if (value.type === "input" && value.inputType === "number" && numeric(value.value)
+      && (value.min !== undefined || value.max !== undefined || value.step !== undefined)) {
+      next.value = alignCcuiNumberInput(next, value.value);
+    }
     if (["select", "tabs", "radio"].includes(value.type) && !next.options) fail("CCUI choices require options.");
     if (value.type === "button" && !next.label) fail("CCUI buttons require a label.");
     if (value.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
@@ -373,6 +450,10 @@ export function normalizeCcuiState(nodes, state) {
     if (node?.type === "slider" && key(node.key) && numeric(next[node.key]) && numeric(node.min) && numeric(node.max) && numeric(node.step)) {
       const aligned = alignCcuiRange(node.min, node.max, node.step, Math.min(node.max, Math.max(node.min, next[node.key])));
       if (aligned) next[node.key] = aligned.value;
+    } else if (node?.type === "input" && node.inputType === "number" && key(node.key)
+      && typeof next[node.key] === "number" && Number.isFinite(next[node.key])
+      && (numeric(node.min) || numeric(node.max) || (numeric(node.step) && node.step > 0))) {
+      next[node.key] = alignCcuiNumberInput(node, next[node.key]);
     }
     if (Array.isArray(node?.children)) node.children.forEach(visit);
   }

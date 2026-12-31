@@ -888,4 +888,57 @@ test("compaction budgets apply outputAllowance to contextWindow without subtract
     }, { status: 400 }),
     summarize: async () => ({ text: "must not run", usage: {} }),
   }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
+
+  // Unit-suffixed upstream limits (128k / 1M) are not truncated to 128/1 and fall back safely to catalog limits instead of 422.
+  for (const [label, payload] of [
+    ["exceeds 128k", { error: { code: "context_length_exceeded", message: "prompt token count exceeds the limit of 128k" } }],
+    ["maximum context length 128k", { error: { code: "context_length_exceeded", message: "This model's maximum context length is 128k tokens." } }],
+    ["at most 1M tokens", { error: { code: "context_length_exceeded", message: "Your input must be at most 1M tokens." } }],
+  ]) {
+    let calls = 0;
+    const response = await createContextCompactionService({ recordUsageFn() {} }).run({
+      body: history("verified work"),
+      protocol: "chat",
+      scope: `client:source:revision:suffixed-${label}`,
+      source: "github",
+      client: "codex",
+      promptLimit: 100_000,
+      contextWindow: 128_000,
+      outputAllowance: 12_000,
+      native: async () => ++calls === 1
+        ? Response.json(payload, { status: 400 })
+        : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+      summarize: async () => ({ text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } }),
+    });
+    assert.equal(response.status, 200, label);
+    assert.equal(calls, 2, label);
+  }
+
+  // Mixed context-window + prompt-limit message tightens promptLimit only (without subtracting outputAllowance: 12000).
+  const mixedClauseChunkSizes = [];
+  const mixedClauseResponse = await createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("a".repeat(14_000)),
+    protocol: "chat",
+    scope: "client:source:revision:mixed-context-and-prompt-clause",
+    source: "github",
+    client: "codex",
+    promptLimit: 100_000,
+    contextWindow: 128_000,
+    outputAllowance: 12_000,
+    native: async () => mixedClauseChunkSizes.length === 0
+      ? Response.json({
+        error: {
+          code: "invalid_request_body",
+          message: "The model context window is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+        },
+      }, { status: 400 })
+      : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+    summarize: async (chunk) => {
+      mixedClauseChunkSizes.push(Buffer.byteLength(chunk));
+      return { text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } };
+    },
+  });
+  assert.equal(mixedClauseResponse.status, 200);
+  // Two segment summaries + one combine summary confirms 16000 tightened promptLimit without failing 422 against outputAllowance: 12000.
+  assert.equal(mixedClauseChunkSizes.length, 3);
 });

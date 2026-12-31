@@ -889,43 +889,75 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
   }
 
   // Ordinary byte-limit 413 with historical images still adapts and learns the byte ceiling.
-  let byteCalls = 0;
-  const bytePressure = createResponsesImagePressureController();
-  const byteHandler = createAdapterHandler({
-    privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
-    imagePressure: bytePressure,
-    responsesPayloadOptions: { optimizeImage: async (url) => url },
-    getCachedModelEndpointsFn: () => ["/chat/completions"],
-    chatCompletionsFn: async () => {
-      byteCalls += 1;
-      if (byteCalls === 1) {
-        return new Response("Request Entity Too Large", {
-          status: 413,
-          headers: { "content-type": "text/plain" },
-        });
-      }
-      return Response.json({
-        id: "chatcmpl_recovered",
-        object: "chat.completion",
-        created: 1,
-        model: "gpt-4o",
-        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
-      });
+  for (const byte413 of [
+    { label: "Request Entity Too Large", body: "Request Entity Too Large", contentType: "text/plain" },
+    { label: "bare context in plain payload 413", body: "Payload size exceeded in request context", contentType: "text/plain" },
+    {
+      label: "bare context in JSON gateway payload 413",
+      body: JSON.stringify({ error: { code: "payload_too_large", message: "Request body size exceeds limit in gateway context" } }),
+      contentType: "application/json",
     },
-  });
-  try {
-    const reply = await invokeHandler(byteHandler, "POST", "/v1/responses", {
-      model: "gpt-4o",
-      stream: false,
-      prompt_cache_key: "session-413-byte",
-      input: imageHistoryInput(),
+    {
+      label: "413 payload byte-unit context size rejection",
+      body: JSON.stringify({ error: { message: "Payload exceeds maximum context size of 10 MB" } }),
+      contentType: "application/json",
+    },
+  ]) {
+    assert.equal(normalizeResponsesUpstreamErrorBody(413, byte413.body), null, byte413.label);
+    let byteCalls = 0;
+    const bytePressure = createResponsesImagePressureController();
+    const byteHandler = createAdapterHandler({
+      privacy: { wrap: fn => fn, restoreResponse: (_res, value) => value, close() {} },
+      imagePressure: bytePressure,
+      responsesPayloadOptions: { optimizeImage: async (url) => url },
+      getCachedModelEndpointsFn: () => ["/chat/completions"],
+      chatCompletionsFn: async () => {
+        byteCalls += 1;
+        if (byteCalls === 1) {
+          return new Response(byte413.body, {
+            status: 413,
+            headers: { "content-type": byte413.contentType },
+          });
+        }
+        return Response.json({
+          id: "chatcmpl_recovered",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4o",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        });
+      },
     });
-    assert.equal(byteCalls, 2);
-    assert.equal(reply.status, 200);
-    assert.equal(bytePressure.snapshot().payload_413_recorded, 1);
-  } finally {
-    byteHandler.cleanup?.();
+    try {
+      const reply = await invokeHandler(byteHandler, "POST", "/v1/responses", {
+        model: "gpt-4o",
+        stream: false,
+        prompt_cache_key: `session-413-byte-${byte413.label}`,
+        input: imageHistoryInput(),
+      });
+      assert.equal(byteCalls, 2, byte413.label);
+      assert.equal(reply.status, 200, byte413.label);
+      assert.equal(bytePressure.snapshot().payload_413_recorded, 1, byte413.label);
+    } finally {
+      byteHandler.cleanup?.();
+    }
   }
+
+  // Streaming HTTP 413 payload error mentioning bare "context" is NOT rewritten to HTTP 200 SSE context_length_exceeded.
+  const payload413Body = JSON.stringify({
+    error: { code: "payload_too_large", message: "Payload size exceeded in request context" },
+  });
+  const stream413 = await invokeAdapter({
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => new Response(payload413Body, {
+      status: 413,
+      headers: { "content-type": "application/json" },
+    }),
+  }, {
+    body: { model: "gpt-6.2-sol", stream: true, input: "hello" },
+  });
+  assert.equal(stream413.status, 413);
+  assert.equal(stream413.text, payload413Body);
 });
 
 test("content policy rejections take priority over prompt-too-long prose and conflicting aliases across Responses and compaction", async () => {

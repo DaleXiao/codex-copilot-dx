@@ -257,8 +257,8 @@
   const uiShareConfirm = document.getElementById("ui-share-confirm"), uiShareLabel = document.getElementById("ui-share-label");
   const uiShareField = document.getElementById("ui-share-text"), uiShareSend = document.getElementById("ui-share-send"), uiShareCancel = document.getElementById("ui-share-cancel");
   const pending = new Map(), metrics = new Map(), uiEntries = new Map(), uiState = new Map();
-  const dirtyUiState = new Set(), recentUiState = new Map();
-  let uiSignature = "", uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSaveNotice = false, uiSharePending = null, uiShareAction = null;
+  const dirtyUiState = new Set(), recentUiState = new Map(), savedKeyRevision = new Map();
+  let uiSignature = "", uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSavePromise = null, uiSaveNotice = false, uiSharePending = null, uiShareAction = null;
   let uiAllowedKeys = null, uiBackendStateKeys = new Set();
   const zh = navigator.language.startsWith("zh");
   const SMALL_NUMBER_THRESHOLD = 1e-6;
@@ -595,24 +595,69 @@
   }
 
   function uiSaveState() {
-    if (!uiRoot || !panel?.job || !dirtyUiState.size) return;
-    if (uiSaving) { uiSaveAgain = true;return; }
-    const keys = [...dirtyUiState].filter(key => uiState.has(key) && (!uiAllowedKeys || uiAllowedKeys.has(key)));
-    if (!keys.length) return;
+    if (!uiRoot || !panel?.job || !dirtyUiState.size) return uiSavePromise || Promise.resolve();
+    if (uiSaving) { uiSaveAgain = true;return uiSavePromise; }
+    const initialKeys = [...dirtyUiState].filter(key => uiState.has(key) && (!uiAllowedKeys || uiAllowedKeys.has(key)));
+    if (!initialKeys.length) return Promise.resolve();
     uiSaving = true;
-    const snapshot = Object.fromEntries(keys.map(key => [key, uiCloneStateValue(uiState.get(key))]));
-    request("tools/call", { name: "save_state", arguments: { job: panel.job, state: snapshot } }).then(result => {
-      if (result?.isError || ["expired", "unavailable"].includes(result?.structuredContent?.status)
-        || !Number.isSafeInteger(result?.structuredContent?.revision) || result.structuredContent.revision < 0) throw Error("State save failed");
-      for (const key of keys) { uiBackendStateKeys.add(key);if (uiStateEqual(uiState.get(key), snapshot[key])) dirtyUiState.delete(key); }
-      if (uiSaveNotice) { uiSaveNotice = false;uiNoticeText(""); }
-    }).catch(() => {
-      if (!hasDynamicUi()) return;
-      uiSaveNotice = true;
-      uiNoticeText(zh ? "暂时无法保存选择；当前面板仍可继续操作。" : "Choices could not be saved yet; this panel still works.", true);
-    }).finally(() => {
-      uiSaving = false;
-      if (uiSaveAgain) { uiSaveAgain = false;uiSaveState(); }
+    let resolveSave;
+    const run = new Promise(resolve => { resolveSave = resolve; });
+    uiSavePromise = run;
+    (async () => {
+      try {
+        while (true) {
+          clearTimeout(uiSaveTimer);
+          uiSaveTimer = null;
+          const keys = [...dirtyUiState].filter(key => uiState.has(key) && (!uiAllowedKeys || uiAllowedKeys.has(key)));
+          if (!keys.length || !uiRoot || !panel?.job) break;
+          const saveJob = panel.job;
+          const snapshot = Object.fromEntries(keys.map(key => [key, uiCloneStateValue(uiState.get(key))]));
+          try {
+            const result = await request("tools/call", { name: "save_state", arguments: { job: saveJob, state: snapshot } });
+            if (result?.isError || ["expired", "unavailable"].includes(result?.structuredContent?.status)
+              || !Number.isSafeInteger(result?.structuredContent?.revision) || result.structuredContent.revision < 0) throw Error("State save failed");
+            if (panel?.job === saveJob && hasDynamicUi()) {
+              const savedRev = result.structuredContent.revision;
+              for (const key of keys) {
+                uiBackendStateKeys.add(key);
+                if (uiStateEqual(uiState.get(key), snapshot[key])) {
+                  dirtyUiState.delete(key);
+                  savedKeyRevision.set(key, Math.max(savedKeyRevision.get(key) ?? 0, savedRev));
+                }
+              }
+              if (uiSaveNotice) { uiSaveNotice = false;uiNoticeText(""); }
+            }
+          } catch {
+            if (hasDynamicUi()) {
+              uiSaveNotice = true;
+              uiNoticeText(zh ? "暂时无法保存选择；当前面板仍可继续操作。" : "Choices could not be saved yet; this panel still works.", true);
+            }
+          }
+          if (!uiSaveAgain) break;
+          uiSaveAgain = false;
+        }
+      } finally {
+        uiSaving = false;
+        if (uiSavePromise === run) uiSavePromise = null;
+        resolveSave();
+      }
+    })();
+    return run;
+  }
+
+  function uiFlushSave(timeoutMs = 1500) {
+    const hadTimer = uiSaveTimer !== null;
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = null;
+    if (dirtyUiState.size > 0 && (!uiSaving || hadTimer)) uiSaveState();
+    if (!uiSavePromise) return Promise.resolve();
+    const pendingSave = uiSavePromise;
+    let timer = null;
+    return Promise.race([
+      pendingSave,
+      new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+    ]).finally(() => {
+      if (timer !== null) { clearTimeout(timer);timer = null; }
     });
   }
 
@@ -913,7 +958,11 @@
         parts.field.addEventListener(type === "select" ? "change" : "input", () => {
           const current = entry.node, key = uiKey(current.key) ? current.key : id;
           let value = parts.field.value;
-          if (type === "slider" || type === "input" && (current.inputType ?? current.input_type ?? current.kind ?? current.format) === "number") value = uiNumber(parts.field.valueAsNumber ?? parts.field.value);
+          if (type === "input" && (current.inputType ?? current.input_type ?? current.kind ?? current.format) === "number") {
+            value = parts.field.value === "" ? "" : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(parts.field.value));
+          } else if (type === "slider") {
+            value = Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(parts.field.value);
+          }
           if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
           uiSetState(key, value);
         });
@@ -1159,6 +1208,7 @@
     uiState.clear();
     dirtyUiState.clear();
     recentUiState.clear();
+    savedKeyRevision.clear();
     clearTimeout(uiSaveTimer);
     uiSaveTimer = null;
     uiSaveAgain = false;
@@ -1437,7 +1487,7 @@
     if (Array.isArray(data.program?.keys)) for (const k of data.program.keys) if (uiKey(k) && allowed.size < uiLimits.stateKeys) allowed.add(k);
     const edited = new Map();
     for (const key of dirtyUiState) if (allowed.has(key) && uiState.has(key) && uiStateValue(uiState.get(key), isProgram)) edited.set(key, uiCloneStateValue(uiState.get(key)));
-    uiState.clear();dirtyUiState.clear();recentUiState.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
+    uiState.clear();dirtyUiState.clear();recentUiState.clear();savedKeyRevision.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
     uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiStateValue(data.state[key], isProgram)) : []);
     if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiStateValue(value, isProgram)) uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));
@@ -1604,6 +1654,7 @@
 
   async function follow() {
     const canLongPoll = typeof window !== "undefined";
+    let catchUpUsed = false;
     while (!stopped) {
       const readArgs = canLongPoll ? { job: panel.job, since: revision, waitMs: 12000 } : { job: panel.job, since: revision };
       const result = await request("tools/call", {
@@ -1612,28 +1663,56 @@
       if (stopped) return;
       const data = result.structuredContent;
       if (result.isError || !data || !Array.isArray(data.patches)) throw Error("CCUI updates are unavailable.");
+      const dataRev = Number.isSafeInteger(data.revision) ? data.revision : null;
       let applied = false, blocked = false;
       for (const patch of data.patches) {
         if (!Number.isSafeInteger(patch?.revision) || patch.revision <= revision) continue;
+        if (!Array.isArray(patch.ui) && !patch.state && typeof patch.key === "string"
+          && savedKeyRevision.has(patch.key) && patch.revision < savedKeyRevision.get(patch.key)) {
+          if (!blocked) revision = patch.revision;
+          continue;
+        }
         if (!apply(patch)) { blocked = true;continue; }
         applied = true;
         if (!blocked) revision = patch.revision;
       }
-      if (uiRoot && (!Number.isSafeInteger(data.revision) || data.revision >= revision)) {
-        if (data.program && uiApplyProgram(data)) applied = true;
+      if (uiRoot && (dataRev === null || dataRev >= revision)) {
+        const confirmedKeys = [];
+        if (dataRev !== null && savedKeyRevision.size) {
+          for (const [key, rev] of savedKeyRevision) {
+            if (dataRev >= rev) { savedKeyRevision.delete(key); confirmedKeys.push(key); }
+          }
+        }
+        let filteredState = null;
+        if (data.state && typeof data.state === "object" && !Array.isArray(data.state)) {
+          filteredState = {};
+          for (const [key, value] of Object.entries(data.state)) {
+            if (savedKeyRevision.has(key)) continue;
+            filteredState[key] = value;
+          }
+        }
+        if (data.program && uiApplyProgram(filteredState ? { ...data, state: filteredState } : data)) applied = true;
         else if (data.program === null && uiClearProgram()) applied = true;
         else if (Array.isArray(data.ui) && uiApplyPanel(data)) applied = true;
-        if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && Object.keys(data.state).length) {
-          blocked ||= Object.entries(data.state).some(([key, value]) => uiKey(key) && uiStateValue(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));
-          if (uiMergeState(data.state)) { renderDynamic();applied = true; }
+        if (filteredState && Object.keys(filteredState).length) {
+          blocked ||= Object.entries(filteredState).some(([key, value]) => uiKey(key) && uiStateValue(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));
+          if (uiMergeState(filteredState)) { renderDynamic();applied = true; }
+          else if (Object.keys(filteredState).length <= uiLimits.stateKeys
+            && confirmedKeys.some(key => Object.hasOwn(filteredState, key) && uiStateEqual(uiState.get(key), uiNormalizeStateValue(key, filteredState[key])))) applied = true;
         }
       }
-      if (applied && !blocked && Number.isSafeInteger(data.revision) && data.revision > revision) revision = data.revision;
+      if (applied && !blocked && dataRev !== null && dataRev > revision) revision = dataRev;
       syncDiagnostics(data);
       currentStatus = data.status;
       renderControls();
       renderStatus();
-      if (data.status !== "live") return;
+      if (data.status !== "live") {
+        if (savedKeyRevision.size > 0 && !catchUpUsed && (dataRev === null || dataRev < Math.max(...savedKeyRevision.values()))) {
+          catchUpUsed = true;
+          continue;
+        }
+        return;
+      }
       await new Promise(resolve => setTimeout(resolve, canLongPoll ? 50 : 300));
     }
   }
@@ -1701,8 +1780,17 @@
       send({ id: msg.id, result: {} });
     } else if (msg.method === "ui/resource-teardown" && "id" in msg) {
       stopped = true;
-      v2Sandbox?.dispose?.();
-      send({ id: msg.id, result: {} });
+      if (!dirtyUiState.size && !uiSaving) {
+        clearTimeout(uiSaveTimer);
+        uiSaveTimer = null;
+        v2Sandbox?.dispose?.();
+        send({ id: msg.id, result: {} });
+      } else {
+        uiFlushSave(1500).catch(() => {}).finally(() => {
+          v2Sandbox?.dispose?.();
+          send({ id: msg.id, result: {} });
+        });
+      }
     }
   });
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -97,6 +97,24 @@ test("one-shot transport rejects a second dispatch and stores local copy after m
   assert.equal(failed.report.copySource, "local");
   assert.deepEqual(await createAnnualReport(configuration).action(input), failed);
   assert.equal(sends, 2);
+});
+
+test("annual report status uses the default home directory in foreground service configuration", async t => {
+  const { home, env } = await profile(t);
+  const usageDirectory = path.join(home, ".local", "share", "codex-copilot-dx");
+  await mkdir(usageDirectory, { recursive: true });
+  await writeFile(path.join(usageDirectory, "usage.jsonl"), "{}\n");
+  t.mock.method(os, "homedir", () => home);
+  const dashboardEnv = { XDG_CONFIG_HOME: env.XDG_CONFIG_HOME };
+  const handler = createAdapterHandler({ env: dashboardEnv, dashboardOptions: {
+    env: dashboardEnv, annualReportModel() { assert.fail("Reading status must not choose a model"); },
+  } });
+  t.after(() => handler.cleanup());
+  const req = Readable.from([]);
+  Object.assign(req, { method: "GET", url: ANNUAL_REPORT_API, headers: { host: "127.0.0.1:2026", "x-ccdx-dashboard": "1" }, socket: { remoteAddress: "127.0.0.1" } });
+  const result = await invokeAdapterRequest({}, req, handler);
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.text), { seen: false, status: "new", available: true });
 });
 
 test("adapter report route requires the loopback dashboard and sends aggregates only on explicit POST", async t => {

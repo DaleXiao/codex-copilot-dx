@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import { stat } from "node:fs/promises";
 import { atomicWriteFile } from "./atomic-file.mjs";
@@ -143,7 +144,7 @@ async function exists(file) {
   catch (error) { if (error.code === "ENOENT") return false; throw error; }
 }
 
-export function createAnnualReport({ env = process.env, home, defaultModel, now = Date.now, summarize = aggregateUsage } = {}) {
+export function createAnnualReport({ env = process.env, home = os.homedir(), defaultModel, now = Date.now, summarize = aggregateUsage } = {}) {
   const folder = path.join(path.dirname(userSettingsPath({ env, home })), "annual-report");
   const base = path.join(folder, String(ANNUAL_REPORT_YEAR));
   const claimPath = base + ".claim.json", resultPath = base + ".report.json", seenPath = base + ".seen.json";

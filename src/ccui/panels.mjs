@@ -127,12 +127,21 @@ function mergeUi(panel, validated, { preserve = true } = {}) {
   const current = new Set([...validated.keys, ...defaults.keys]);
   if (preserve) for (const name of panel.stateKeys || []) if (isCcuiStateKey(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
   if (current.size > 64) throw Error("CCUI interface and state exceed 64 named keys.");
+  const retired = panel.retiredKeys ? new Set(panel.retiredKeys) : new Set();
+  for (const name of current) retired.delete(name);
+  for (const name of panel.stateKeys || []) {
+    if (!isCcuiStateKey(name) || current.has(name)) continue;
+    retired.delete(name);
+    retired.add(name);
+    while (retired.size > CCUI_MAX_KEYS) retired.delete(retired.values().next().value);
+  }
   const next = {};
   for (const name of current) if (panel.state && Object.hasOwn(panel.state, name)) next[name] = panel.state[name];
   for (const [name, value] of Object.entries(defaults.state)) if (!Object.hasOwn(next, name)) next[name] = value;
   panel.ui = validated.nodes;
   panel.state = normalizeCcuiState(validated.nodes, next);
   panel.stateKeys = current;
+  panel.retiredKeys = retired;
 }
 
 function changedState(panel, value, bump = true) {
@@ -272,6 +281,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       scope: null,
       continuation: null,
       waiters: new Set(),
+      retiredKeys: new Set(),
       ...(Array.isArray(definition.ui) ? { ui: definition.ui, state: definition.state, stateKeys: uiKeys, uiRevision: 0, stateRevision: 0 } : {}),
       ...(program ? { program, programRevision: 0, state: definition.state || {}, stateKeys: uiKeys || new Set(), stateRevision: 0, lastJsx: args.jsx || "" } : {}),
     });
@@ -363,8 +373,21 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         if (changedState(panel, value)) notifyWaiters(panel);
         return { status: panel.status, revision: panel.revision };
       }
-      const value = validateCcuiState(state, panel.stateKeys);
-      if (!value) throw Error("CCUI state is required.");
+      const raw = validateCcuiState(state);
+      if (!raw) throw Error("CCUI state is required.");
+      const allowed = new Set(panel.stateKeys || []);
+      const promoted = [];
+      for (const name of Object.keys(raw)) {
+        if (!allowed.has(name) && panel.retiredKeys?.has(name) && allowed.size < CCUI_MAX_KEYS) {
+          allowed.add(name);
+          promoted.push(name);
+        }
+      }
+      const value = validateCcuiState(state, allowed);
+      if (promoted.length) {
+        panel.stateKeys = allowed;
+        for (const name of promoted) panel.retiredKeys.delete(name);
+      }
       if (changedState(panel, value)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
@@ -498,7 +521,8 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; bumpDiag(panel); notifyWaiters(panel); return; }
             try {
               const candidate = { ...panel, state: panel.state ? { ...panel.state } : undefined,
-                stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined };
+                stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined,
+                retiredKeys: panel.retiredKeys ? new Set(panel.retiredKeys) : new Set() };
               let uiChanged = false, stateChanged = false, switchedFromProgram = false;
               if (raw.ui !== undefined) {
                 const validated = validateCcuiUi(raw.ui);
@@ -566,6 +590,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 if (candidate.ui !== undefined) panel.ui = candidate.ui;
                 panel.state = candidate.state;
                 panel.stateKeys = candidate.stateKeys;
+                panel.retiredKeys = candidate.retiredKeys;
                 panel.totalUpdates += 1;
                 panel.revision += 1;
                 if (uiChanged || clearedTransition) panel.uiRevision = panel.revision;

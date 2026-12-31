@@ -1131,6 +1131,9 @@
         if (keys.size <= uiLimits.stateKeys) uiBackendStateKeys = stateKeys;
       }
       if (keys.size > uiLimits.stateKeys) return false;
+      for (const key of dirtyUiState) {
+        if (uiKey(key) && uiAllowedKeys.has(key) && uiState.has(key) && uiStateValue(uiState.get(key), true) && !keys.has(key) && keys.size < uiLimits.stateKeys) keys.add(key);
+      }
       uiAllowedKeys = keys;
     }
     if (switchingFromUi) {
@@ -1185,6 +1188,9 @@
       for (const key of nextBackendKeys) keys.add(key);
       if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) keys.add(key);
       if (keys.size > uiLimits.stateKeys) return false;
+      for (const key of dirtyUiState) {
+        if (uiKey(key) && uiAllowedKeys.has(key) && uiState.has(key) && uiScalar(uiState.get(key)) && !keys.has(key) && keys.size < uiLimits.stateKeys) keys.add(key);
+      }
       uiAllowedKeys = keys;
     }
     if (switchingFromProgram) {

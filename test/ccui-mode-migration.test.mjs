@@ -86,7 +86,7 @@ function createPanelHarness(html, { locale = "en-US", initialNow = 1_000_000 } =
     setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id);scheduled.delete(id);fn(); }, ms);timers.add(id);scheduled.set(id, { fn, ms });return id; },
     clearTimeout(id) { timers.delete(id);scheduled.delete(id);globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, uiSaveState, uiSetState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getPanel() { return panel; } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, uiInteractiveKeys, uiSaveState, uiSetState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getPanel() { return panel; } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     advanceClock(ms) { nowMs += ms; },
@@ -396,14 +396,16 @@ test("CCUI protects all interactive controls, accordion fallback IDs, and button
         { id: "accFallback", type: "accordion", title: "Fallback", open: true, children: [] },
         { id: "n8", type: "accordion", key: "accExplicit", title: "Explicit", open: true, children: [] },
         { id: "n9", type: "button", label: "Act", action: { set: { btnSet: 9 }, toggle: "btnToggle" } },
+        { id: "c1", type: "chart", key: "chartPoint", label: "Chart", data: [{ label: "A", value: 1 }, { label: "B", value: 2 }] },
+        { id: "chartNoKey", type: "chart", label: "Static Chart", data: [{ label: "A", value: 1 }, { label: "B", value: 2 }] },
         { id: "m1", type: "metric", key: "revenue", label: "Revenue", value: { ref: "revenue" } },
       ],
     },
   ];
-  const panel = panels.open({ title: "Controls", ui, state: { btnSet: 9, btnToggle: true, revenue: 10 } });
+  const panel = panels.open({ title: "Controls", ui, state: { btnSet: 9, btnToggle: true, chartPoint: 1, revenue: 10 } });
   const projection = panels.projection();
 
-  const protectedKeys = ["inKey", "taKey", "cbKey", "swKey", "selKey", "tabKey", "radKey", "accFallback", "accExplicit", "btnSet", "btnToggle"];
+  const protectedKeys = ["inKey", "taKey", "cbKey", "swKey", "selKey", "tabKey", "radKey", "accFallback", "accExplicit", "btnSet", "btnToggle", "chartPoint"];
   const before = { ...panels.read(panel.job, 0).state };
 
   const mounted = await mountPanel(html, panel);
@@ -414,10 +416,12 @@ test("CCUI protects all interactive controls, accordion fallback IDs, and button
 
     for (const key of protectedKeys) publish(projection, panel.job, { key, label: key, value: 999 });
     publish(projection, panel.job, { key: "revenue", label: "Revenue", value: 55 });
+    publish(projection, panel.job, { key: "chartNoKey", label: "Static Chart", value: 77 });
 
     const backendState = panels.read(panel.job, 0).state;
     for (const key of protectedKeys) assert.equal(backendState[key], before[key], `backend protected key ${key} should not be overwritten`);
     assert.equal(backendState.revenue, 55);
+    assert.equal(backendState.chartNoKey, 77);
 
     mounted.advanceTimers(300);await settle();
     const second = hostCall(mounted, "read_updates");
@@ -427,7 +431,166 @@ test("CCUI protects all interactive controls, accordion fallback IDs, and button
     const frontendState = mounted.api.getState();
     for (const key of protectedKeys) assert.equal(frontendState[key], before[key], `frontend protected key ${key} should not be overwritten`);
     assert.equal(frontendState.revenue, 55);
+    assert.equal(frontendState.chartNoKey, 77);
+
+    // Frontend uiInteractiveKeys also falls back to node.id when !node.key for all 9 controls, but NOT for chart
+    const fallbackNodes = [
+      { id: "slId", type: "slider", label: "S", min: 0, max: 10, step: 1, value: 3 },
+      { id: "inId", type: "input", label: "I", value: "x" },
+      { id: "taId", type: "textarea", label: "T", value: "y" },
+      { id: "cbId", type: "checkbox", label: "C", value: true },
+      { id: "swId", type: "switch", label: "W", value: true },
+      { id: "selId", type: "select", label: "L", options: ["a", "b"], value: "b" },
+      { id: "tabId", type: "tabs", label: "B", options: ["a", "b"], value: "b" },
+      { id: "radId", type: "radio", label: "R", options: ["a", "b"], value: "b" },
+      { id: "accId", type: "accordion", title: "A", open: true, children: [] },
+      { id: "chartIdOnly", type: "chart", label: "No Key", data: [{ label: "A", value: 1 }] },
+    ];
+    const fallbackKeys = mounted.api.uiInteractiveKeys(fallbackNodes);
+    for (const id of ["slId", "inId", "taId", "cbId", "swId", "selId", "tabId", "radId", "accId"]) {
+      assert.equal(fallbackKeys.has(id), true, `uiInteractiveKeys should fall back to id for ${id}`);
+    }
+    assert.equal(fallbackKeys.has("chartIdOnly"), false, "chart without key should not fall back to id");
   } finally { mounted.cleanup(); }
+});
+
+test("CCUI protects selectable chart key from legacy metric mirroring across click, keyboard, save, and remount (#12)", async () => {
+  const html = await panelHtml();
+  const chartPoints = root => findAll(root, node => node.tagName === "G" && node.getAttribute("role") === "button");
+  const metricById = (root, id) => {
+    const node = findAll(root, el => el.getAttribute("data-ui-id") === id)[0];
+    return findAll(node, el => el.className === "ui-metric-value")[0]?.textContent;
+  };
+
+  for (const interaction of ["click", "Enter", " "]) {
+    const panels = createCcuiPanels();
+    const ui = [
+      {
+        id: "c1",
+        type: "chart",
+        key: "point",
+        label: "Trend",
+        data: [
+          { label: "First", value: 10 },
+          { label: "Second", value: 20 },
+        ],
+      },
+      { id: "selectedMetric", type: "metric", label: "Selected", value: { ref: "point" } },
+      { id: "otherMetric", type: "metric", label: "Other", value: { ref: "other" } },
+    ];
+    const panel = panels.open({ title: `Chart (${interaction})`, ui, state: { other: 5 } });
+    const projection = panels.projection();
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      const points = chartPoints(mounted.elements.get("ui-root"));
+      assert.equal(points.length, 2);
+      assert.equal(points[0].getAttribute("aria-pressed"), "false");
+      assert.equal(points[1].getAttribute("aria-pressed"), "false");
+
+      // Select point index 1 via click or Enter / Space keyboard handler
+      if (interaction === "click") {
+        points[1].dispatch("click");
+      } else {
+        let prevented = false;
+        points[1].dispatch("keydown", { key: interaction, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+      }
+
+      assert.equal(mounted.api.getState().point, 1);
+      assert.equal(points[0].getAttribute("aria-pressed"), "false");
+      assert.equal(points[1].getAttribute("aria-pressed"), "true");
+      assert.equal(metricById(mounted.elements.get("ui-root"), "selectedMetric"), "1");
+
+      // Persist selected point index via save_state
+      mounted.api.uiSaveState();
+      const save = hostCall(mounted, "save_state");
+      assert.deepEqual({ ...save.params.arguments.state }, { point: 1 });
+      const savedResult = panels.saveState(panel.job, save.params.arguments.state);
+      hostReply(mounted, save, savedResult);
+      await settle();
+      assert.deepEqual([...mounted.api.getDirty()], []);
+      assert.equal(panels.read(panel.job, 0).state.point, 1);
+
+      // Expire the 1s recent-edit grace window before legacy metric arrives
+      mounted.advanceClock(2500);
+
+      // Publish legacy metric colliding with chart key "point"
+      publish(projection, panel.job, { key: "point", label: "Metric", value: 0 });
+      assert.equal(panels.read(panel.job, 0).state.point, 1);
+      const afterLegacy = panels.read(panel.job, savedResult.revision);
+      assert.equal(afterLegacy.state, undefined);
+      assert.equal(afterLegacy.patches.length, 1);
+      assert.equal(afterLegacy.patches[0].key, "point");
+      assert.equal(afterLegacy.patches[0].label, "Metric");
+      assert.equal(afterLegacy.patches[0].value, 0);
+
+      mounted.advanceTimers(300);await settle();
+      const pollAfterLegacy = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollAfterLegacy, afterLegacy);
+      await settle();
+
+      // Legacy row updates while live UI state and rendered chart preserve index 1
+      const rowsEl = mounted.elements.get("rows");
+      assert.equal(rowsEl.children.length, 1);
+      assert.equal(rowsEl.children[0].children[0].textContent, "Metric");
+      assert.equal(rowsEl.children[0].children[1].textContent, "0");
+      assert.equal(mounted.api.getState().point, 1);
+      assert.equal(points[0].getAttribute("aria-pressed"), "false");
+      assert.equal(points[1].getAttribute("aria-pressed"), "true");
+      assert.equal(metricById(mounted.elements.get("ui-root"), "selectedMetric"), "1");
+      assert.equal(mounted.api.getRevision(), afterLegacy.revision);
+
+      // Remount (since: 0) also preserves point === 1 and receives the legacy row
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        assert.equal(read.params.arguments.since, 0);
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.equal(remounted.api.getState().point, 1);
+        const remountedPoints = chartPoints(remounted.elements.get("ui-root"));
+        assert.equal(remountedPoints.length, 2);
+        assert.equal(remountedPoints[0].getAttribute("aria-pressed"), "false");
+        assert.equal(remountedPoints[1].getAttribute("aria-pressed"), "true");
+        assert.equal(metricById(remounted.elements.get("ui-root"), "selectedMetric"), "1");
+        const remountedRows = remounted.elements.get("rows");
+        assert.equal(remountedRows.children.length, 1);
+        assert.equal(remountedRows.children[0].children[0].textContent, "Metric");
+        assert.equal(remountedRows.children[0].children[1].textContent, "0");
+      } finally { remounted.cleanup(); }
+
+      // Ordinary non-interactive legacy metric still mirrors into state and updates dynamic UI
+      publish(projection, panel.job, { key: "other", label: "Other", value: 42 });
+      assert.equal(panels.read(panel.job, 0).state.other, 42);
+      assert.equal(panels.read(panel.job, 0).state.point, 1);
+
+      mounted.advanceTimers(300);await settle();
+      const pollOther = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollOther, panels.read(panel.job, pollOther.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getState().other, 42);
+      assert.equal(mounted.api.getState().point, 1);
+      assert.equal(metricById(mounted.elements.get("ui-root"), "otherMetric"), "42");
+
+      // Explicit dynamic { state: { point: 0 } } still updates chart selection to 0
+      publish(projection, panel.job, { state: { point: 0 } });
+      assert.equal(panels.read(panel.job, 0).state.point, 0);
+
+      mounted.advanceTimers(300);await settle();
+      const pollExplicit = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollExplicit, panels.read(panel.job, pollExplicit.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getState().point, 0);
+      assert.equal(points[0].getAttribute("aria-pressed"), "true");
+      assert.equal(points[1].getAttribute("aria-pressed"), "false");
+      assert.equal(metricById(mounted.elements.get("ui-root"), "selectedMetric"), "0");
+    } finally { mounted.cleanup(); }
+  }
 });
 
 test("CCUI holds revision while an interactive edit is dirty and advances cleanly after save without overwriting (#12)", async () => {

@@ -182,7 +182,9 @@ function interactiveUiKeys(nodes) {
     if (!node || typeof node !== "object") return;
     if (INTERACTIVE_UI_CONTROLS.has(node.type)) {
       if (isCcuiStateKey(node.key)) keys.add(node.key);
-      else if (node.type === "accordion" && isCcuiStateKey(node.id)) keys.add(node.id);
+      else if (isCcuiStateKey(node.id)) keys.add(node.id);
+    } else if (node.type === "chart" && isCcuiStateKey(node.key)) {
+      keys.add(node.key);
     }
     if (node.type === "button" && node.action && typeof node.action === "object") {
       if (node.action.set && typeof node.action.set === "object" && !Array.isArray(node.action.set)) {

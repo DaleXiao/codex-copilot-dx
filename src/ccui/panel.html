@@ -754,7 +754,9 @@
       if (!node || typeof node !== "object") return;
       if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type)) {
         if (uiKey(node.key)) keys.add(node.key);
-        else if (node.type === "accordion" && uiKey(node.id)) keys.add(node.id);
+        else if (uiKey(node.id)) keys.add(node.id);
+      } else if (node.type === "chart" && uiKey(node.key)) {
+        keys.add(node.key);
       }
       if (node.type === "button" && node.action && typeof node.action === "object") {
         if (node.action.set && typeof node.action.set === "object" && !Array.isArray(node.action.set)) {

@@ -186,9 +186,10 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
           bytes,
           createdAt: now(),
         }));
-      } catch (error) {
-        await fs.unlink(savedPath).catch(() => {});
-        throw error;
+      } catch {
+        // Best-effort CCUI receipt persistence: never discard or fail an already-succeeded
+        // native image generation when receipt storage hits an I/O error. Without a receipt,
+        // CCUI asset registration continues to fail closed.
       }
       if (signal.aborted) {
         await fs.unlink(savedPath).catch(() => {});

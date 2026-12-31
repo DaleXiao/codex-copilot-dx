@@ -698,13 +698,54 @@ test("native host writes 0o600 CCUI asset receipts when callId is present and in
   assert.equal(otherThreadPanel.assets?.size ?? 0, 0);
 });
 
-test("native host unlinks orphaned image on receipt write failure and removes both image and receipt on abort", async t => {
+test("native host preserves generated image when receipt storage fails while keeping CCUI fail-closed, and cleans both on abort", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-receipt-abort-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const workspace = path.join(root, "project");
   await fs.mkdir(workspace);
 
-  // Part A: receipt write fails (symlinked .receipts dir) -> savedPath is unlinked and call fails
+  // Part A1: receipt storage hits a normal I/O error (.receipts blocked by a regular file) ->
+  // native image still displays and persists on disk, while CCUI still refuses registration.
+  {
+    const codexHome = path.join(root, "profile-io-fail");
+    const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
+    await fs.mkdir(generatedRoot, { recursive: true });
+    await fs.writeFile(ccuiAssetReceiptsDirectory(generatedRoot), "not-a-directory");
+
+    const events = new EventEmitter();
+    const bridge = createImageHostBridge({
+      baseUrl: "http://127.0.0.1:1/v1",
+      codexHome,
+      imageEnabled: async () => true,
+      sendToCodex: value => events.emit("response", value),
+      fetchImpl: async () => Response.json({ data: [{ b64_json: png.toString("base64") }] }),
+    });
+    t.after(() => bridge.close());
+    await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+    await bridge.client({ id: 2, method: "thread/start", params: { cwd: workspace } });
+    bridge.codex({ id: 2, result: { thread: { id: "thread-io-fail", cwd: workspace } } });
+
+    const waiting = once(events, "response");
+    bridge.codex({
+      id: 3,
+      method: "item/tool/call",
+      params: { namespace: "ccdx_images", tool: "imagegen", threadId: "thread-io-fail", callId: "call_io_1", arguments: { mode: "generate", prompt: "Keep native image" } },
+    });
+    const [{ result }] = await waiting;
+    assert.equal(result.success, true, "native imagegen must still deliver the generated image when receipt storage fails");
+    assert.equal(result.contentItems[0].type, "inputImage");
+    const { savedPath } = JSON.parse(result.contentItems[1].text);
+    assert.deepEqual(await fs.readFile(savedPath), png, "generated image must remain on disk when receipt storage fails");
+
+    const store = createCcuiAssetStore({ env: { CODEX_HOME: codexHome } });
+    const panel = { scope: { sourceScope: "codex", sessionId: "session:thread-io-fail" } };
+    store.registerPaths(panel, [{ callId: "call_io_1", savedPath }]);
+    assert.equal(panel.assets?.size ?? 0, 0, "CCUI must continue rejecting receiptless images");
+    assert.equal(store.resolveRef(panel, savedPath), null);
+    assert.equal(await store.readAsset(panel, savedPath), null);
+  }
+
+  // Part A2: symlinked .receipts dir -> native image still succeeds, nothing written outside, CCUI fails closed
   {
     const codexHome = path.join(root, "profile-fail");
     const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
@@ -733,13 +774,18 @@ test("native host unlinks orphaned image on receipt write failure and removes bo
       params: { namespace: "ccdx_images", tool: "imagegen", threadId: "thread-fail", callId: "call_fail_1", arguments: { mode: "generate", prompt: "Fail" } },
     });
     const [{ result }] = await waiting;
-    assert.equal(result.success, false);
-    const threadDir = path.join(generatedRoot, ccuiThreadHash("thread-fail"));
-    assert.deepEqual(await fs.readdir(threadDir), [], "orphaned image must be unlinked when receipt write fails");
+    assert.equal(result.success, true, "native imagegen still succeeds even when .receipts is rejected");
+    const { savedPath } = JSON.parse(result.contentItems[1].text);
+    assert.deepEqual(await fs.readFile(savedPath), png);
     assert.deepEqual(await fs.readdir(outsideDir), [], "receipt must not be written through symlinked .receipts");
+
+    const store = createCcuiAssetStore({ env: { CODEX_HOME: codexHome } });
+    const panel = { scope: { sourceScope: "codex", sessionId: "session:thread-fail" } };
+    store.registerPaths(panel, [{ callId: "call_fail_1", savedPath }]);
+    assert.equal(panel.assets?.size ?? 0, 0, "CCUI must reject images with no valid receipt");
   }
 
-  // Part B: abort occurs right as receipt is written -> BOTH image and receipt are unlinked
+  // Part B: user abort occurs right as receipt is written -> BOTH image and receipt are unlinked
   {
     const codexHome = path.join(root, "profile-abort");
     const generatedRoot = path.join(codexHome, "generated_images", "ccdx");

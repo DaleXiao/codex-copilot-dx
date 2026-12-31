@@ -172,7 +172,12 @@ export async function writeCcuiAssetReceipt({
     sha256,
     createdAt,
   };
-  await fs.writeFile(receiptPath, JSON.stringify(receipt) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+  try {
+    await fs.writeFile(receiptPath, JSON.stringify(receipt) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if (error?.code !== "EEXIST") await fs.unlink(receiptPath).catch(() => {});
+    throw error;
+  }
   return { receiptPath, receipt };
 }
 

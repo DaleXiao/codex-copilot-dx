@@ -779,6 +779,8 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
     { error: { code: "context_window_exceeded", message: "Prompt exceeds maximum context length" } },
     { error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 872000" } },
     { error: { code: "invalid_request_body", message: "Your input exceeds the context window of this model." } },
+    { error: { code: "invalid_request_body", message: "Request exceeds the model context window of 128000 tokens." } },
+    { error: { code: "invalid_request_body", message: "Request body exceeds 20 MB; prompt token count of 140000 exceeds the model context window of 128000 tokens." } },
   ];
 
   for (const stream of [true, false]) {
@@ -902,6 +904,16 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
       body: JSON.stringify({ error: { message: "Payload exceeds maximum context size of 10 MB" } }),
       contentType: "application/json",
     },
+    {
+      label: "cross-clause 413 body size with informational context window",
+      body: JSON.stringify({ error: { message: "Request body exceeds 20 MB; context window is 128000 tokens." } }),
+      contentType: "application/json",
+    },
+    {
+      label: "cross-clause 413 payload context limit with informational context window",
+      body: JSON.stringify({ error: { message: "Payload exceeds context limit (4 MiB); context window is 128000 tokens." } }),
+      contentType: "application/json",
+    },
   ]) {
     assert.equal(normalizeResponsesUpstreamErrorBody(413, byte413.body), null, byte413.label);
     let byteCalls = 0;
@@ -943,21 +955,27 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
     }
   }
 
-  // Streaming HTTP 413 payload error mentioning bare "context" is NOT rewritten to HTTP 200 SSE context_length_exceeded.
-  const payload413Body = JSON.stringify({
-    error: { code: "payload_too_large", message: "Payload size exceeded in request context" },
-  });
-  const stream413 = await invokeAdapter({
-    getCachedModelEndpointsFn: () => ["/responses"],
-    responsesFn: async () => new Response(payload413Body, {
-      status: 413,
-      headers: { "content-type": "application/json" },
+  // Streaming HTTP 413 payload errors mentioning bare "context" or an informational context-window clause are NOT rewritten to HTTP 200 SSE context_length_exceeded.
+  for (const payload413Body of [
+    JSON.stringify({
+      error: { code: "payload_too_large", message: "Payload size exceeded in request context" },
     }),
-  }, {
-    body: { model: "gpt-6.2-sol", stream: true, input: "hello" },
-  });
-  assert.equal(stream413.status, 413);
-  assert.equal(stream413.text, payload413Body);
+    JSON.stringify({
+      error: { code: "payload_too_large", message: "Request body exceeds 20 MB; context window is 128000 tokens." },
+    }),
+  ]) {
+    const stream413 = await invokeAdapter({
+      getCachedModelEndpointsFn: () => ["/responses"],
+      responsesFn: async () => new Response(payload413Body, {
+        status: 413,
+        headers: { "content-type": "application/json" },
+      }),
+    }, {
+      body: { model: "gpt-6.2-sol", stream: true, input: "hello" },
+    });
+    assert.equal(stream413.status, 413);
+    assert.equal(stream413.text, payload413Body);
+  }
 });
 
 test("content policy rejections take priority over prompt-too-long prose and conflicting aliases across Responses and compaction", async () => {

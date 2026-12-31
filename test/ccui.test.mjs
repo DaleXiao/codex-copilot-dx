@@ -10,8 +10,9 @@ import {
 } from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels, extractCcuiRequestContinuation } from "../src/ccui/panels.mjs";
+import { createCcuiProjection } from "../src/ccui/stream.mjs";
 import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
-import { createResponseSseTransformer } from "../src/responses-sse.mjs";
+import { createResponseSseTransformer, isResponsesOutputCommitment } from "../src/responses-sse.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
 
 const sse = event => new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
@@ -2377,6 +2378,250 @@ test("CCUI strips protocol fences from non-streaming failed Responses JSON and r
     assert.doesNotMatch(replayed, /ccui |TOKEN_1/);
     assert.ok(!replayed.includes(privacyJob));
   } finally {
+    clearResponseHistoryForTests();
+  }
+});
+
+test("non-delta CCUI done events lock the Responses retry boundary while empty done events allow pre-output retry", async () => {
+  // 1. Direct transformer + projection checks for output_text.done, content_part.done, and output_item.done.
+  const buildDoneCases = job => {
+    const raw = priceFence(job);
+    const part = { type: "output_text", text: raw, annotations: [] };
+    const item = { id: "msg_done_ccui", type: "message", role: "assistant", status: "completed", content: [part] };
+    return [
+      {
+        label: "response.output_text.done",
+        event: { type: "response.output_text.done", sequence_number: 0, item_id: item.id, output_index: 0, content_index: 0, text: raw },
+      },
+      {
+        label: "response.content_part.done",
+        event: { type: "response.content_part.done", sequence_number: 0, item_id: item.id, output_index: 0, content_index: 0, part },
+      },
+      {
+        label: "response.output_item.done",
+        event: { type: "response.output_item.done", sequence_number: 0, output_index: 0, item },
+      },
+    ];
+  };
+
+  for (const kind of [0, 1, 2]) {
+    const panels = createCcuiPanels();
+    const { job } = panels.open({ title: "Done boundary" });
+    const entry = buildDoneCases(job)[kind];
+    const projection = panels.projection();
+    assert.equal(projection.mutated, false, entry.label);
+    const state = { ccui: projection, response: {}, lastSequence: -1, messageIds: new Map(), sawOutput: false };
+    const frame = createResponseSseTransformer(state).push(sse(entry.event));
+    assert.doesNotMatch(frame.toString(), /unit_price|ccui /, entry.label);
+    assert.equal(panels.read(job, 0).patches[0].value, 38, entry.label);
+    assert.equal(projection.mutated, true, entry.label);
+    assert.equal(state.sawOutput, true, entry.label);
+  }
+
+  // Warn-only CCUI mutation (invalid JSON / unclosed fence) also marks projection.mutated and state.sawOutput.
+  {
+    const panels = createCcuiPanels();
+    const { job } = panels.open({ title: "Warn mutation" });
+    const projection = panels.projection();
+    const state = { ccui: projection, response: {}, lastSequence: -1, messageIds: new Map(), sawOutput: false };
+    const warnRaw = "```ccui " + job + "\nnot-valid-json\n";
+    createResponseSseTransformer(state).push(sse({
+      type: "response.output_text.done", sequence_number: 0, item_id: "msg_warn", output_index: 0, content_index: 0, text: warnRaw,
+    }));
+    assert.equal(projection.mutated, true);
+    assert.equal(state.sawOutput, true);
+    assert.equal(panels.read(job, 0).ignored, 1);
+    assert.equal(panels.read(job, 0).unclosed, true);
+  }
+
+  // Structural guard: any CCUI projection mutation sets state.sawOutput even for an unrecognized event type or null return.
+  {
+    let customMutated = false;
+    const state = {
+      ccui: {
+        get mutated() { return customMutated; },
+        event() { customMutated = true; return null; },
+      },
+      response: {},
+      lastSequence: -1,
+      messageIds: new Map(),
+      sawOutput: false,
+    };
+    const event = { type: "response.unknown.custom_mutation", sequence_number: 0 };
+    assert.equal(isResponsesOutputCommitment(event), false);
+    const frame = createResponseSseTransformer(state).push(sse(event));
+    assert.equal(frame, null);
+    assert.equal(state.sawOutput, true);
+  }
+
+  // createCcuiProjection tracks warn/patch mutations independently and remains unmutated for empty done events.
+  {
+    const calls = [];
+    const projection = createCcuiProjection({
+      claim: () => true,
+      patch: (job, value) => calls.push(["patch", job, value]),
+      warn: (job, kind) => calls.push(["warn", job, kind]),
+      finish: () => {},
+    });
+    const state = { ccui: projection, response: {}, lastSequence: -1, messageIds: new Map(), sawOutput: false };
+    const transformer = createResponseSseTransformer(state);
+    transformer.push(sse({ type: "response.output_text.done", sequence_number: 0, item_id: "msg_empty", output_index: 0, content_index: 0, text: "" }));
+    transformer.push(sse({
+      type: "response.content_part.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
+    }));
+    transformer.push(sse({
+      type: "response.output_item.done", sequence_number: 2, output_index: 0,
+      item: { id: "msg_empty", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "" }] },
+    }));
+    assert.deepEqual(calls, []);
+    assert.equal(projection.mutated, false);
+    assert.equal(state.sawOutput, false);
+  }
+
+  // 2. End-to-end encrypted-state Responses stream: non-delta CCUI done event prevents retry on retryable response.failed,
+  //    while empty response.output_text.done keeps pre-output retry enabled without leaking mutations.
+  clearResponseHistoryForTests();
+  const encryptedFailure = id => ({
+    type: "response.failed",
+    response: {
+      id,
+      status: "failed",
+      output: [],
+      error: { message: "Encrypted function output content could not be decrypted or decoded." },
+    },
+  });
+  const sseResponse = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+
+  const script = [];
+  let upstreamCalls = 0;
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => {
+      upstreamCalls += 1;
+      const next = script.shift();
+      assert.ok(next, "unexpected extra upstream retry call");
+      return sseResponse(next);
+    },
+  });
+  const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
+
+  try {
+    const startEncryptedContinuation = async ({ title, session, parentId, callId }) => {
+      const { structuredContent: { job } } = await call("open_panel", { title });
+      const t1Raw = "Step 1.\n```ccui " + job + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
+      const t1Msg = { id: `msg_${callId}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: t1Raw }] };
+      const t1Reason = { type: "reasoning", encrypted_content: `enc_${callId}`, summary: [] };
+      const t1Call = { id: `fc_${callId}`, type: "function_call", call_id: callId, name: "lookup", arguments: "{}", status: "completed" };
+      script.push([
+        { type: "response.output_text.delta", item_id: t1Msg.id, output_index: 0, content_index: 0, delta: t1Raw },
+        { type: "response.completed", response: { id: parentId, status: "completed", output: [t1Reason, t1Msg, t1Call] } },
+      ]);
+      const r1 = await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `Start ${title}` },
+        { originator: "codex_desktop", session_id: session });
+      assert.equal(r1.status, 200);
+      return job;
+    };
+
+    const doneEventCases = [
+      {
+        label: "output_text.done",
+        session: "sess_done_text",
+        parentId: "resp_done_text_parent",
+        callId: "call_done_text",
+        buildEvent: raw => ({ type: "response.output_text.done", item_id: "msg_done_text", output_index: 0, content_index: 0, text: raw }),
+      },
+      {
+        label: "content_part.done",
+        session: "sess_done_part",
+        parentId: "resp_done_part_parent",
+        callId: "call_done_part",
+        buildEvent: raw => ({
+          type: "response.content_part.done", item_id: "msg_done_part", output_index: 0, content_index: 0,
+          part: { type: "output_text", text: raw, annotations: [] },
+        }),
+      },
+      {
+        label: "output_item.done",
+        session: "sess_done_item",
+        parentId: "resp_done_item_parent",
+        callId: "call_done_item",
+        buildEvent: raw => ({
+          type: "response.output_item.done", output_index: 0,
+          item: { id: "msg_done_item", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: raw, annotations: [] }] },
+        }),
+      },
+    ];
+
+    for (const entry of doneEventCases) {
+      const job = await startEncryptedContinuation({ ...entry, title: `CCUI ${entry.label}` });
+      const raw = "```ccui " + job + '\n{"key":"stage","label":"MutatedOnce","value":2}\n```\n';
+      upstreamCalls = 0;
+      script.push([
+        { type: "response.created", response: { id: `resp_fail_${entry.callId}`, status: "in_progress", output: [] } },
+        entry.buildEvent(raw),
+        encryptedFailure(`resp_fail_${entry.callId}`),
+      ]);
+      const reply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: entry.parentId,
+        input: [{ type: "function_call_output", call_id: entry.callId, output: '{"ok":true}' }],
+      }, { originator: "codex_desktop", session_id: entry.session });
+      assert.equal(upstreamCalls, 1, `${entry.label} must not retry after CCUI mutation`);
+      assert.equal(reply.status, 200, entry.label);
+      assert.match(reply.text, /event: response\.failed/, entry.label);
+      assert.doesNotMatch(reply.text, /ccui |MutatedOnce/, entry.label);
+      assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, {
+        status: "interrupted",
+        patches: [{ revision: 2, key: "stage", label: "MutatedOnce", value: 2 }],
+      }, entry.label);
+    }
+
+    // Empty response.output_text.done keeps sawOutput === false and allows pre-output retry cleanly.
+    const emptyDoneJob = await startEncryptedContinuation({
+      title: "Empty output_text.done retry",
+      session: "sess_empty_done_retry",
+      parentId: "resp_empty_done_parent",
+      callId: "call_empty_done",
+    });
+    const recoveredRaw = "```ccui " + emptyDoneJob + '\n{"key":"stage","label":"RetriedClean","value":3}\n```\nRecovered after empty done.';
+    const recoveredMsg = { id: "msg_empty_retry", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: recoveredRaw }] };
+    upstreamCalls = 0;
+    script.push([
+      { type: "response.created", response: { id: "resp_empty_done_fail", status: "in_progress", output: [] } },
+      { type: "response.output_text.done", item_id: "msg_empty_fail", output_index: 0, content_index: 0, text: "" },
+      encryptedFailure("resp_empty_done_fail"),
+    ]);
+    script.push([
+      { type: "response.output_text.delta", item_id: recoveredMsg.id, output_index: 0, content_index: 0, delta: recoveredRaw },
+      { type: "response.completed", response: { id: "resp_empty_done_ok", status: "completed", output: [recoveredMsg] } },
+    ]);
+    const emptyDoneReply = await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      previous_response_id: "resp_empty_done_parent",
+      input: [{ type: "function_call_output", call_id: "call_empty_done", output: '{"ok":true}' }],
+    }, { originator: "codex_desktop", session_id: "sess_empty_done_retry" });
+    assert.equal(upstreamCalls, 2);
+    assert.equal(emptyDoneReply.status, 200);
+    assert.match(emptyDoneReply.text, /Recovered after empty done\./);
+    assert.doesNotMatch(emptyDoneReply.text, /ccui |response\.failed/);
+    assert.deepEqual((await call("read_updates", { job: emptyDoneJob, since: 0 })).structuredContent, {
+      status: "complete",
+      patches: [{ revision: 2, key: "stage", label: "RetriedClean", value: 3 }],
+    });
+
+    assert.equal(script.length, 0);
+  } finally {
+    handler.cleanup?.();
     clearResponseHistoryForTests();
   }
 });

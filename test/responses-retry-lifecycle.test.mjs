@@ -13,8 +13,10 @@ import {
 } from "../src/adapter.mjs";
 import { materializeResponseHistory } from "../src/response-history.mjs";
 import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
+import { isResponsesOutputCommitment } from "../src/responses-sse.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
+import { isResponsesOutputEvent, responsesTimingSource } from "../src/stream-performance.mjs";
 
 function failureEvent() {
   return {
@@ -1446,6 +1448,112 @@ test("CCUI panel finishes as interrupted when response.completed is parsed but n
       }
     } finally {
       abort.cleanup();
+    }
+  }
+});
+
+test("non-delta output_text/content_part/output_item done events commit output without reclassifying timing sources", async () => {
+  const outputTextDone = { type: "response.output_text.done", sequence_number: 1, item_id: "msg_1", output_index: 0, content_index: 0, text: "committed text" };
+  const contentPartDone = {
+    type: "response.content_part.done", sequence_number: 1, item_id: "msg_1", output_index: 0, content_index: 0,
+    part: { type: "output_text", text: "committed part", annotations: [] },
+  };
+  const outputItemDone = {
+    type: "response.output_item.done", sequence_number: 1, output_index: 0,
+    item: { id: "msg_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "committed item", annotations: [] }] },
+  };
+
+  // Output commitment matches non-empty done snapshots, while timing classification stays untouched (never "delta").
+  for (const event of [outputTextDone, contentPartDone, outputItemDone]) {
+    assert.equal(isResponsesOutputCommitment(event), true, event.type);
+    assert.equal(isResponsesOutputEvent(event), false, event.type);
+    assert.notEqual(responsesTimingSource(event), "delta", event.type);
+  }
+  assert.equal(responsesTimingSource(outputTextDone), null);
+  assert.equal(responsesTimingSource(contentPartDone), "snapshot");
+  assert.equal(responsesTimingSource(outputItemDone), "snapshot");
+
+  // Empty done snapshots and non-assistant / non-output_text items do not commit output.
+  for (const event of [
+    { type: "response.output_text.done", text: "" },
+    { type: "response.content_part.done", part: { type: "output_text", text: "" } },
+    { type: "response.content_part.done", part: { type: "refusal", refusal: "no" } },
+    { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] } },
+    { type: "response.output_item.done", item: { type: "message", role: "user", content: [{ type: "output_text", text: "user text" }] } },
+    { type: "response.output_item.done", item: { type: "function_call", arguments: "{}" } },
+  ]) {
+    assert.equal(isResponsesOutputCommitment(event), false, JSON.stringify(event));
+  }
+
+  const sseStream = events => new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      const encoder = new TextEncoder();
+      for (const event of events) {
+        controller.enqueue(encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+      }
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+
+  const created = {
+    type: "response.created",
+    sequence_number: 0,
+    response: { id: "resp_retry_done", status: "in_progress", output: [] },
+  };
+
+  // Non-empty done events disable pre-output retry on subsequent retryable response.failed.
+  for (const doneEvent of [outputTextDone, contentPartDone, outputItemDone]) {
+    clearResponseHistoryForTests();
+    try {
+      rememberParent();
+      const responseFailures = createResponseFailureDiagnostics();
+      let calls = 0;
+      const result = await invoke({
+        responseFailures,
+        responsesFn: async () => {
+          calls += 1;
+          return sseStream([created, doneEvent, { ...failureEvent(), sequence_number: 2 }]);
+        },
+      }, continuation());
+      assert.equal(calls, 1, `${doneEvent.type} must block retry`);
+      assert.equal(result.status, 200, doneEvent.type);
+      assert.match(result.text, /event: response\.failed/, doneEvent.type);
+      assert.equal(responseFailures.snapshot().recent[0].retry_skipped, "output_started", doneEvent.type);
+    } finally {
+      clearResponseHistoryForTests();
+    }
+  }
+
+  // Empty done events and plain response.created keep pre-output retry working cleanly.
+  for (const preludeEvent of [
+    { type: "response.output_text.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, text: "" },
+    { type: "response.content_part.done", sequence_number: 1, item_id: "msg_empty", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } },
+    { type: "response.output_item.done", sequence_number: 1, output_index: 0, item: { id: "msg_empty", type: "message", role: "assistant", content: [{ type: "output_text", text: "" }] } },
+    null,
+  ]) {
+    clearResponseHistoryForTests();
+    try {
+      rememberParent();
+      let calls = 0;
+      const result = await invoke({
+        responsesFn: async () => {
+          calls += 1;
+          if (calls === 1) {
+            const firstAttempt = preludeEvent
+              ? [created, preludeEvent, { ...failureEvent(), sequence_number: 2 }]
+              : [created, { ...failureEvent(), sequence_number: 1 }];
+            return sseStream(firstAttempt);
+          }
+          return sseStream([completedEvent()]);
+        },
+      }, continuation());
+      assert.equal(calls, 2, preludeEvent ? preludeEvent.type : "created-only");
+      assert.equal(result.status, 200);
+      assert.match(result.text, /resp_retry_completed/);
+      assert.doesNotMatch(result.text, /response\.failed/);
+    } finally {
+      clearResponseHistoryForTests();
     }
   }
 });

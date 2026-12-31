@@ -819,7 +819,7 @@ export function createResponsesHandler(options) {
         && currentRequestContext()?.purpose === "conversation" && requestApplication(req.headers) === "codex_app";
       const { primaryFn: responsesFn, chatFn: chatCompletionsFn } = wrapCompactionAndPrivacy(options, res, lifecycle, active, prepared, compactionContext, {
         compactKind: inlineCompacting ? "inline" : null, forceResponses, idleTimeoutMs: streamIdleTimeoutMs,
-        primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body), requestOptions) : upstreamResponses,
+        primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body, { ccuiEnabled: Boolean(options.codexCcuiEnabled?.()) }), requestOptions) : upstreamResponses,
         wrapChat: true,
       });
       const resolvedCcuiProtocol = routePlan.protocol === "openai-chat-completions" ? "chat" : "responses";

@@ -25,7 +25,7 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body { margin: 0; color: CanvasText; background: transparent; }
-    main { padding: .875rem; max-width: 36rem; display: grid; gap: .75rem; }
+    main { padding: .875rem; width: 100%; max-width: 56rem; display: grid; gap: .75rem; container-type: inline-size; }
     header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
     h2 { font-size: 1rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
     .badge {
@@ -82,14 +82,33 @@
     .ui-share-confirm textarea { width: 100%; min-height: 6rem; resize: vertical; padding: .5rem; color: CanvasText; background: var(--surface); border: 1px solid var(--border); border-radius: .4rem; font: inherit; }
     .ui-share-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
     .ui-node { min-width: 0; }
-    .ui-stack, .ui-row, .ui-grid { display: grid; gap: .65rem; align-items: start; }
+    .ui-stack, .ui-row, .ui-grid, .ui-card, .ui-section, .ui-split, .ui-scroll, .ui-center, .ui-callout, .ui-alert, .ui-empty, .ui-kv, .ui-timeline { display: grid; gap: .65rem; align-items: start; }
     .ui-row { display: flex; flex-wrap: wrap; align-items: center; }
     .ui-grid { grid-template-columns: repeat(var(--ui-columns, 2), minmax(0, 1fr)); }
+    .ui-split { grid-template-columns: 1fr 1fr; }
+    .ui-card, .ui-callout, .ui-alert, .ui-empty { padding: .7rem .8rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--surface); }
+    .ui-callout { border-left: 3px solid var(--accent); }
+    .ui-alert { background: var(--warn-bg); border-color: var(--warn-border); }
+    .ui-empty { text-align: center; justify-items: center; padding: 1.2rem; color: var(--muted); }
+    .ui-center { justify-items: center; text-align: center; }
+    .ui-scroll { overflow-y: auto; padding-right: .25rem; }
+    .ui-card-title { font-weight: 650; font-size: .95rem; }
+    .ui-card-sub { font-size: .82rem; color: var(--muted); margin-top: -.25rem; }
+    .ui-kvRow { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem; padding: .2rem 0; border-bottom: 1px solid var(--border); }
+    .ui-kvRow:last-child { border-bottom: 0; }
+    .ui-timeline { border-left: 2px solid var(--border); padding-left: .85rem; margin-left: .3rem; }
+    .ui-timelineItem { position: relative; display: grid; gap: .2rem; }
+    .ui-timelineItem::before { content: ""; position: absolute; left: -1.2rem; top: .35rem; width: .5rem; height: .5rem; border-radius: 50%; background: var(--accent); }
     .ui-heading { margin: 0; font-size: 1rem; font-weight: 650; overflow-wrap: anywhere; }
-    .ui-heading[data-level="1"] { font-size: 1.12rem; }
+    .ui-heading[data-level="1"] { font-size: 1.15rem; }
     .ui-heading[data-level="3"] { font-size: .9rem; }
     .ui-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .ui-bold { font-weight: 600; }
+    .ui-mono, .ui-inline-code, .ui-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .85em; }
+    .ui-inline-code { padding: .1rem .35rem; border-radius: .3rem; background: var(--surface-strong); }
+    .ui-kbd { display: inline-flex; padding: .1rem .4rem; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: .35rem; background: var(--surface); }
     .ui-tone-muted { color: var(--muted); }
+    .ui-tone-info { color: var(--accent); }
     .ui-tone-good { color: color-mix(in srgb, #15803d 72%, CanvasText); }
     .ui-tone-warn { color: color-mix(in srgb, #b45309 78%, CanvasText); }
     .ui-tone-bad { color: color-mix(in srgb, #b91c1c 78%, CanvasText); }
@@ -107,18 +126,25 @@
     .ui-choice { display: flex; align-items: center; gap: .45rem; }
     .ui-choice > label { color: CanvasText; }
     .ui-options { display: flex; flex-wrap: wrap; gap: .4rem; }
-    .ui-tabs { display: flex; flex-wrap: wrap; gap: .3rem; }
+    .ui-tabs, .ui-segmented { display: flex; flex-wrap: wrap; gap: .3rem; }
+    .ui-segmented { padding: .2rem; border-radius: .5rem; background: var(--surface); border: 1px solid var(--border); width: fit-content; }
+    .ui-segmented .ui-button { border: 0; padding: .35rem .65rem; background: transparent; }
     .ui-button { border: 1px solid var(--border); border-radius: .45rem; padding: .45rem .75rem;
       background: var(--surface); color: CanvasText; font: inherit; cursor: pointer; }
+    .ui-button-sm { padding: .2rem .5rem; font-size: .78rem; }
     .ui-button[data-variant="primary"], .ui-button[aria-pressed="true"], .ui-button[aria-selected="true"] {
       background: var(--accent); color: Canvas; border-color: var(--accent);
     }
+    .ui-button[data-variant="danger"] { background: #b91c1c; color: #fff; border-color: #b91c1c; }
     .ui-button[data-variant="ghost"] { background: transparent; }
     .ui-button:disabled { opacity: .55; cursor: not-allowed; }
     .ui-node :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .ui-metric { display: grid; gap: .15rem; padding: .6rem .75rem; border: 1px solid var(--border); border-radius: .55rem; background: var(--surface); }
     .ui-metric-label { color: var(--muted); font-size: .8rem; }
     .ui-metric-value { font-size: 1.15rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .ui-metric-delta { font-size: .78rem; font-weight: 500; }
+    .ui-ring-card { display: grid; justify-items: center; gap: .3rem; padding: .6rem; border: 1px solid var(--border); border-radius: .55rem; background: var(--surface); }
+    .ui-sparkline { width: 100%; display: block; margin-top: .2rem; }
     .ui-chart-wrap { position: relative; display: grid; gap: .35rem; }
     .ui-chart { width: 100%; display: block; overflow: visible; }
     .ui-chart text, .ui-diagram text { fill: var(--muted); font: 11px system-ui, sans-serif; }
@@ -129,29 +155,54 @@
     .ui-chart .ui-series { stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
     .ui-chart .ui-series-point { cursor: pointer; stroke: Canvas; stroke-width: 2; }
     .ui-chart-legend { display: flex; flex-wrap: wrap; gap: .3rem .8rem; padding: 0 .25rem; color: CanvasText; font-size: .8rem; }
-    .ui-chart-legend-item { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: 100%; }
+    .ui-chart-legend-item { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: 100%; background: transparent; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+    .ui-chart-legend-item.is-hidden { opacity: .4; text-decoration: line-through; }
     .ui-chart-legend-item span { overflow-wrap: anywhere; }
     .ui-chart-key { flex: 0 0 auto; width: 1rem; height: .7rem; }
     .ui-chart-tooltip { position: absolute; top: .25rem; right: .25rem; max-width: calc(100% - .5rem); padding: .3rem .5rem; border: 1px solid var(--border); border-radius: .4rem; background: Canvas; color: CanvasText; font-size: .8rem; pointer-events: none; overflow-wrap: anywhere; }
     .ui-chart-data { font-size: .8rem; color: var(--muted); }
     .ui-chart-data summary { width: fit-content; cursor: pointer; }
     .ui-chart-data .ui-table-wrap { margin-top: .3rem; }
+    .ui-table-block { display: grid; gap: .4rem; }
+    .ui-table-bar { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+    .ui-table-title { font-size: .9rem; }
+    .ui-table-search { border: 1px solid var(--border); border-radius: .4rem; padding: .3rem .55rem; background: var(--surface); color: CanvasText; font: inherit; font-size: .82rem; min-width: 10rem; }
+    .ui-table-pager { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; font-size: .8rem; }
+    .ui-sort-btn { background: transparent; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; font-weight: 500; }
     .ui-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: .55rem; }
     .ui-table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    .ui-table-compact th, .ui-table-compact td { padding: .35rem .5rem; }
     .ui-table th, .ui-table td { text-align: left; padding: .5rem .65rem; border-bottom: 1px solid var(--border); }
+    .ui-table td.ui-num { text-align: right; font-variant-numeric: tabular-nums; }
+    .ui-table tr[data-selected="true"] td { background: var(--surface-strong); }
     .ui-table th { color: var(--muted); font-weight: 500; }
     .ui-table-caption { text-align: left; padding: .5rem .65rem; font-weight: 600; }
     .ui-table tr:last-child td { border-bottom: 0; }
     .ui-progress { display: grid; gap: .3rem; }
     .ui-progress progress { width: 100%; accent-color: var(--accent); }
-    .ui-badge { display: inline-flex; width: fit-content; padding: .15rem .5rem; border: 1px solid var(--border); border-radius: 999px; font-size: .75rem; }
+    .ui-badge { display: inline-flex; align-items: center; gap: .3rem; width: fit-content; padding: .15rem .5rem; border: 1px solid var(--border); border-radius: 999px; font-size: .75rem; }
+    .ui-tag-x { background: transparent; border: 0; color: inherit; cursor: pointer; padding: 0 .1rem; font: inherit; line-height: 1; }
     .ui-divider { border: 0; border-top: 1px solid var(--border); margin: .15rem 0; }
+    .ui-divider-label { display: flex; align-items: center; gap: .6rem; color: var(--muted); font-size: .78rem; }
+    .ui-divider-label::before, .ui-divider-label::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
     .ui-accordion { border: 1px solid var(--border); border-radius: .55rem; padding: .5rem .65rem; }
-    .ui-accordion summary { cursor: pointer; }
+    .ui-sheet { background: var(--surface); }
+    .ui-accordion summary { cursor: pointer; font-weight: 500; }
     .ui-accordion > .ui-accordion-body { display: grid; gap: .55rem; margin-top: .55rem; }
+    .ui-md { display: grid; gap: .45rem; }
+    .ui-md-quote { margin: 0; padding: .35rem .65rem; border-left: 3px solid var(--border); color: var(--muted); }
+    .ui-md-list { margin: 0; padding-left: 1.25rem; display: grid; gap: .2rem; }
+    .ui-code-card { border: 1px solid var(--border); border-radius: .55rem; overflow: hidden; background: var(--surface); }
+    .ui-code-head { display: flex; align-items: center; justify-content: space-between; padding: .35rem .65rem; border-bottom: 1px solid var(--border); font-size: .78rem; }
+    .ui-code-pre { margin: 0; padding: .6rem .75rem; overflow-x: auto; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .ui-diff-line { white-space: pre; padding: 0 .25rem; }
+    .ui-diff-add { background: color-mix(in srgb, #15803d 18%, transparent); }
+    .ui-diff-del { background: color-mix(in srgb, #b91c1c 18%, transparent); }
     .ui-image { display: block; max-width: 100%; height: auto; border-radius: .55rem; }
     .ui-diagram { width: 100%; display: block; min-height: 140px; }
-    @media (max-width: 420px) { .ui-grid { grid-template-columns: 1fr; } }
+    .ui-diagram-label { fill: CanvasText; font-weight: 500; }
+    @media (max-width: 420px) { .ui-grid, .ui-split { grid-template-columns: 1fr; } }
+    @container (max-width: 440px) { .ui-grid, .ui-split { grid-template-columns: 1fr; } }
     @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
   </style>
 </head>
@@ -190,6 +241,7 @@
   <small id="status" class="status" role="status"></small>
 </main>
 <script>
+/*__CCUI_V2_BUNDLE__*/
   const slider = document.getElementById("range-input");
   const rangeValue = document.getElementById("range-value");
   const rangeMin = document.getElementById("range-min");
@@ -366,23 +418,47 @@
   }
 
   const uiOperations = new Set(["add", "subtract", "multiply", "divide", "min", "max", "round", "clamp", "if", "eq", "gt", "gte", "lt", "lte", "and", "or", "not"]);
-  const uiPreviewTypes = new Set(["stack", "row", "grid", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram"]);
+  const uiChartKinds = new Set(["line", "area", "bar", "stackedBar", "horizontalBar", "pie", "donut", "scatter", "radar", "heatmap", "gauge"]);
+  const uiPreviewTypes = new Set(["stack", "row", "grid", "tabPanel", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram"]);
   const uiPreviewFields = {
-    stack: ["children", "gap", "align"], row: ["children", "gap", "align", "wrap"], grid: ["children", "columns", "gap", "align"],
-    heading: ["text", "level", "tone"], text: ["text", "tone"], metric: ["label", "value", "unit", "tone", "key"],
-    slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled"],
-    input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled"], textarea: ["label", "key", "value", "placeholder", "disabled"],
-    checkbox: ["label", "key", "value", "disabled"], switch: ["label", "key", "value", "disabled"],
-    select: ["label", "key", "value", "options", "disabled"], tabs: ["label", "key", "value", "options", "disabled"], radio: ["label", "key", "value", "options", "disabled"],
-    button: ["label", "action", "variant", "disabled"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit"],
-    table: ["label", "columns", "rows"], progress: ["label", "value", "max", "tone"], badge: ["text", "tone"], divider: [],
-    accordion: ["title", "children", "open", "key"], image: ["src", "alt"], diagram: ["label", "nodes", "edges"],
+    stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
+    tabPanel: ["children", "value", "key", "gap", "visible"],
+    heading: ["text", "level", "tone", "visible"], text: ["text", "tone", "visible"], metric: ["label", "value", "unit", "tone", "key", "visible"],
+    slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled", "visible"],
+    input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled", "visible"], textarea: ["label", "key", "value", "placeholder", "disabled", "visible"],
+    checkbox: ["label", "key", "value", "disabled", "visible"], switch: ["label", "key", "value", "disabled", "visible"],
+    select: ["label", "key", "value", "options", "disabled", "visible"], tabs: ["label", "key", "value", "options", "disabled", "visible"], radio: ["label", "key", "value", "options", "disabled", "visible"],
+    button: ["label", "action", "variant", "disabled", "visible"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit", "visible"],
+    table: ["label", "columns", "rows", "searchable", "sortable", "visible"], progress: ["label", "value", "max", "tone", "visible"], badge: ["text", "tone", "visible"], divider: ["visible"],
+    accordion: ["title", "children", "open", "key", "visible"], image: ["src", "asset", "alt", "visible"], diagram: ["label", "direction", "nodes", "edges", "visible"],
   };
   const uiLimits = { nodes: 96, depth: 8, bytes: 32 * 1024, stateKeys: 64, text: 1000, value: 1e12 };
   const uiKey = key => typeof key === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(key)
     && !["constructor", "prototype", "__proto__"].includes(key.toLowerCase());
   const uiScalar = value => typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value
     || typeof value === "string" && value.length <= uiLimits.text;
+  const uiBoundedListItem = item => typeof item === "boolean"
+    || (typeof item === "number" && Number.isFinite(item) && Math.abs(item) <= uiLimits.value)
+    || (typeof item === "string" && item.length <= 200)
+    || (item !== null && typeof item === "object" && !Array.isArray(item)
+      && Object.keys(item).every(k => k === "id" || k === "text" || k === "done")
+      && typeof item.text === "string" && item.text.length <= 200
+      && typeof item.done === "boolean"
+      && (item.id === undefined || (typeof item.id === "string" && item.id.length <= 64)));
+  const uiBoundedList = value => Array.isArray(value) && value.length <= 48 && value.every(uiBoundedListItem);
+  const uiStateValue = (value, allowLists = Boolean(panel?.program)) => uiScalar(value) || (allowLists && uiBoundedList(value));
+  const uiCloneStateValue = value => Array.isArray(value) ? value.map(item => (item && typeof item === "object" ? { ...item } : item)) : value;
+  function uiStateEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i], y = b[i];
+      if (Object.is(x, y)) continue;
+      if (!x || !y || typeof x !== "object" || typeof y !== "object") return false;
+      if (x.id !== y.id || x.text !== y.text || x.done !== y.done) return false;
+    }
+    return true;
+  }
   const uiNumber = value => typeof value === "number" && Number.isFinite(value) ? value
     : typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : undefined;
   const uiText = value => value === undefined || value === null ? "" : typeof value === "number" && Number.isFinite(value)
@@ -436,17 +512,33 @@
     return Number.isFinite(result) ? result : undefined;
   }
 
-  function uiNormalizeStateValue(key, value, nodes = panel?.ui) {
-    if (typeof value !== "number" || !Number.isFinite(value) || !Array.isArray(nodes)) return value;
+  function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return value;
     let normalized = value;
-    function visit(node) {
-      if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
-        const grid = createRangeGrid(node);
-        if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+    if (Array.isArray(nodes)) {
+      function visit(node) {
+        if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
+          const grid = createRangeGrid(node);
+          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+        }
+        if (Array.isArray(node?.children)) node.children.forEach(visit);
       }
-      if (Array.isArray(node?.children)) node.children.forEach(visit);
+      nodes.forEach(visit);
     }
-    nodes.forEach(visit);return normalized;
+    if (Array.isArray(ranges)) {
+      for (const r of ranges) {
+        if (r?.key === key) {
+          const grid = createRangeGrid(r);
+          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+        }
+      }
+    }
+    const dynRange = panel?.program ? v2Ranges.get(key) : null;
+    if (dynRange) {
+      const grid = createRangeGrid(dynRange);
+      if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+    }
+    return normalized;
   }
 
   function uiDefaults(nodes) {
@@ -478,18 +570,18 @@
   }
 
   function uiStateBlocked(key, value) {
-    return !Object.is(uiState.get(key), value) && (dirtyUiState.has(key) || (recentUiState.has(key) && Date.now() - recentUiState.get(key) < 1000));
+    return !uiStateEqual(uiState.get(key), value) && (dirtyUiState.has(key) || (recentUiState.has(key) && Date.now() - recentUiState.get(key) < 1000));
   }
 
-  function uiMergeState(state) {
+  function uiMergeState(state, allowLists = Boolean(panel?.program)) {
     if (!state || typeof state !== "object" || Array.isArray(state) || Object.keys(state).length > uiLimits.stateKeys) return false;
-    if (panel?.job && uiAllowedKeys && new Set([...uiAllowedKeys, ...Object.keys(state).filter(key => uiKey(key) && uiScalar(state[key]))]).size > uiLimits.stateKeys) return false;
+    if (panel?.job && uiAllowedKeys && new Set([...uiAllowedKeys, ...Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists))]).size > uiLimits.stateKeys) return false;
     let changed = false;
     for (const [key, raw] of Object.entries(state)) {
-      if (!uiKey(key) || !uiScalar(raw)) continue;
-      const value = uiNormalizeStateValue(key, raw);
+      if (!uiKey(key) || !uiStateValue(raw, allowLists)) continue;
+      const value = uiCloneStateValue(uiNormalizeStateValue(key, raw));
       if (panel?.job && uiAllowedKeys) { uiAllowedKeys.add(key);uiBackendStateKeys.add(key); }
-      if (uiStateBlocked(key, value) || Object.is(uiState.get(key), value)) continue;
+      if (uiStateBlocked(key, value) || uiStateEqual(uiState.get(key), value)) continue;
       uiState.set(key, value);changed = true;
     }
     return changed;
@@ -508,13 +600,14 @@
     const keys = [...dirtyUiState].filter(key => uiState.has(key) && (!uiAllowedKeys || uiAllowedKeys.has(key)));
     if (!keys.length) return;
     uiSaving = true;
-    const snapshot = Object.fromEntries(keys.map(key => [key, uiState.get(key)]));
+    const snapshot = Object.fromEntries(keys.map(key => [key, uiCloneStateValue(uiState.get(key))]));
     request("tools/call", { name: "save_state", arguments: { job: panel.job, state: snapshot } }).then(result => {
       if (result?.isError || ["expired", "unavailable"].includes(result?.structuredContent?.status)
         || !Number.isSafeInteger(result?.structuredContent?.revision) || result.structuredContent.revision < 0) throw Error("State save failed");
-      for (const key of keys) { uiBackendStateKeys.add(key);if (Object.is(uiState.get(key), snapshot[key])) dirtyUiState.delete(key); }
+      for (const key of keys) { uiBackendStateKeys.add(key);if (uiStateEqual(uiState.get(key), snapshot[key])) dirtyUiState.delete(key); }
       if (uiSaveNotice) { uiSaveNotice = false;uiNoticeText(""); }
     }).catch(() => {
+      if (!hasDynamicUi()) return;
       uiSaveNotice = true;
       uiNoticeText(zh ? "暂时无法保存选择；当前面板仍可继续操作。" : "Choices could not be saved yet; this panel still works.", true);
     }).finally(() => {
@@ -523,13 +616,18 @@
     });
   }
 
-  function uiSetState(key, value, save = true) {
-    if (!uiKey(key) || !uiScalar(value)) return false;
-    const raw = value;value = uiNormalizeStateValue(key, value);
+  function uiSetState(key, value, save = true, rawValue = value) {
+    if (!uiKey(key) || !uiStateValue(value)) return false;
+    if (Array.isArray(value) && uiUtf8Bytes(value) > uiLimits.bytes) return false;
+    if (panel?.program && uiAllowedKeys && !uiAllowedKeys.has(key)) {
+      if (uiAllowedKeys.size >= uiLimits.stateKeys) return false;
+      uiAllowedKeys.add(key);
+    }
+    const raw = rawValue;value = uiCloneStateValue(uiNormalizeStateValue(key, value));
     if (!save && uiStateBlocked(key, value)) return false;
-    const unchanged = Object.is(uiState.get(key), value);
+    const unchanged = uiStateEqual(uiState.get(key), value);
     if (!unchanged) uiState.set(key, value);
-    if (save && (!unchanged || !Object.is(raw, value))) {
+    if (save && (!unchanged || !uiStateEqual(raw, value))) {
       dirtyUiState.add(key);recentUiState.set(key, Date.now());
       clearTimeout(uiSaveTimer);
       uiSaveTimer = setTimeout(uiSaveState, 250);
@@ -537,13 +635,21 @@
     if (save || !unchanged) renderDynamic();return true;
   }
 
+  function uiFormatShareValue(value) {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map(item => (item && typeof item === "object"
+      ? `${item.text} (${item.done ? (zh ? "已完成" : "done") : (zh ? "未完成" : "todo")})`
+      : String(item))).join(", ") + "]";
+  }
+
   function uiShareText(limit = 500) {
     const title = uiText(panel?.title).slice(0, 80);
     const selected = [...dirtyUiState].reverse();
     const entries = Object.entries(uiFilteredState());
-    const rank = ([key, value]) => selected.includes(key) ? selected.indexOf(key) : selected.length + (value === false || value === "" || value === null || value === undefined ? 1 : 0);
+    const isEmpty = value => value === false || value === "" || value === null || value === undefined || (Array.isArray(value) && value.length === 0);
+    const rank = ([key, value]) => selected.includes(key) ? selected.indexOf(key) : selected.length + (isEmpty(value) ? 1 : 0);
     entries.sort((a, b) => rank(a) - rank(b));
-    const values = entries.map(([key, value]) => `${key}=${String(value)}`).join("; ");
+    const values = entries.map(([key, value]) => `${key}=${uiFormatShareValue(value)}`).join("; ");
     const text = zh ? `CCUI 选择${title ? `（${title}）` : ""}：${values}` : `CCUI choices${title ? ` (${title})` : ""}: ${values}`;
     let end = Math.min(limit, text.length);
     if (end < text.length && /[\ud800-\udbff]/.test(text[end - 1]) && /[\udc00-\udfff]/.test(text[end])) end--;
@@ -787,11 +893,13 @@
 
   function uiRenderNode(node, parent, index) {
     if (!node || typeof node !== "object" || typeof node.type !== "string") return null;
+    if (node.visible !== undefined && !uiValue(node.visible)) return null;
+    if (node.type === "tabPanel" && uiKey(node.key) && node.value !== undefined && uiState.get(node.key) !== uiValue(node.value)) return null;
     const type = node.type, id = uiId(node, parent, index);
     let entry = uiEntries.get(id);
     if (!entry || entry.type !== type) {
       let element, parts = {};
-      if (["stack", "row", "grid"].includes(type)) element = uiElement("div", "ui-node ui-" + type);
+      if (["stack", "row", "grid", "tabPanel"].includes(type)) element = uiElement("div", "ui-node ui-" + (type === "tabPanel" ? "stack" : type));
       else if (type === "heading") element = uiElement("h3", "ui-node ui-heading");
       else if (type === "text") element = uiElement("p", "ui-node ui-text");
       else if (type === "metric") { element = uiElement("div", "ui-node ui-metric");parts.label = uiElement("span", "ui-metric-label");parts.value = uiElement("strong", "ui-metric-value");element.append(parts.label, parts.value); }
@@ -845,7 +953,7 @@
     if (type === "heading") { uiAttr(element, "data-level", String(Math.min(3, Math.max(1, uiNumber(node.level) ?? 2))));uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "text") { uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "metric") { uiSetText(parts.label, uiValue(node.label));const value = uiValue(node.value), unit = uiText(uiValue(node.unit));uiSetText(parts.value, uiText(value) + (unit ? " " + unit : "")); }
-    if (["stack", "row", "grid"].includes(type)) {
+    if (["stack", "row", "grid", "tabPanel"].includes(type)) {
       const gap = uiNumber(node.gap);if (gap !== undefined) element.style.gap = Math.min(32, Math.max(0, gap)) + "px";
       if (type === "grid") element.style.setProperty("--ui-columns", String(Math.min(4, Math.max(1, uiNumber(node.columns) ?? 2))));
       if (["start", "center", "end", "stretch"].includes(node.align)) element.style.alignItems = node.align;
@@ -888,18 +996,116 @@
       for (const option of entry.options || []) if (type === "tabs") uiAttr(option.element, "aria-selected", option.value === value);else option.element.checked = option.value === value;
     }
     if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", ["primary", "secondary", "ghost"].includes(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
-    if (type === "chart") uiChart(entry, node);
+    if (type === "chart") {
+      if (node.kind && node.kind !== "line" && node.kind !== "bar" && globalThis.__ccuiPrimitives?.renderChart) {
+        const evaluatedSeries = Array.isArray(node.series) ? node.series.map(s => ({ label: uiText(s.label), values: (s.values || []).map(v => uiValue(v)) })) : undefined;
+        const evaluatedData = Array.isArray(node.data) ? node.data.map(d => ({ label: uiText(d.label), value: uiValue(d.value) })) : undefined;
+        const rendered = globalThis.__ccuiPrimitives.renderChart({ ...node, label: uiText(uiValue(node.label)), series: evaluatedSeries, data: evaluatedData }, v2Host);
+        element.replaceChildren(...rendered.children);
+      } else uiChart(entry, node);
+    }
     if (type === "table") uiTable(entry, node);
     if (type === "progress") { const value = uiNumber(uiValue(node.value)) ?? 0, max = uiNumber(uiValue(node.max)) ?? 100;uiSetText(parts.label, uiValue(node.label));parts.field.max = Math.max(1, max);parts.field.value = Math.min(max, Math.max(0, value));uiSetText(parts.value, formatNumber(max ? value / max * 100 : 0) + "%"); }
     if (type === "badge") { uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "accordion") { uiSetText(parts.label, uiValue(node.title));const key = uiKey(node.key) ? node.key : id;const open = uiState.has(key) ? uiState.get(key) : uiValue(node.open ?? node.value);if (typeof open === "boolean" && element.open !== open) element.open = open;uiChildren(parts.body, node.children, id); }
-    if (type === "image") { const src = uiText(uiValue(node.src));if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(src) && src.length <= 300000) uiAttr(element, "src", src);else if (element.hasAttribute?.("src")) element.removeAttribute("src");uiAttr(element, "alt", uiText(uiValue(node.alt ?? node.label))); }
-    if (type === "diagram") uiDiagram(entry, node);
+    if (type === "image") {
+      const src = uiText(uiValue(node.src));
+      const asset = uiText(uiValue(node.asset));
+      const mediaSig = `${src}|${asset}`;
+      if (entry.signature !== mediaSig) {
+        entry.signature = mediaSig;
+        entry.assetSeq = (entry.assetSeq || 0) + 1;
+        const seq = entry.assetSeq;
+        entry.activeAsset = null;
+        if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(src) && src.length <= 300000) uiAttr(element, "src", src);
+        else if (asset) {
+          entry.activeAsset = asset;
+          const cached = resolveV2Asset(asset, url => {
+            if (entry.assetSeq !== seq || entry.activeAsset !== asset) return;
+            if (url) uiAttr(element, "src", url);
+          });
+          if (cached) uiAttr(element, "src", cached);
+          else if (element.hasAttribute?.("src")) element.removeAttribute("src");
+        } else if (element.hasAttribute?.("src")) element.removeAttribute("src");
+      }
+      uiAttr(element, "alt", uiText(uiValue(node.alt ?? node.label)));
+    }
+    if (type === "diagram") {
+      const autoLayout = Array.isArray(node.nodes) && node.nodes.some(n => n.x === undefined || n.y === undefined);
+      if (autoLayout && globalThis.__ccuiPrimitives?.renderDiagram) {
+        const rendered = globalThis.__ccuiPrimitives.renderDiagram(node, v2Host);
+        element.replaceChildren(...rendered.children);
+        uiAttr(element, "viewBox", rendered.getAttribute("viewBox"));
+      } else uiDiagram(entry, node);
+    }
     return entry;
   }
 
+  let v2Sandbox = null, v2ProgramSig = "";
+  const v2Entries = new Map(), v2Ranges = new Map(), v2AssetCache = new Map(), v2AssetPending = new Map();
+  function resolveV2Asset(assetId, onReady) {
+    if (typeof assetId !== "string" || !assetId) return null;
+    if (v2AssetCache.has(assetId)) return v2AssetCache.get(assetId);
+    if (!panel?.job) return null;
+    let waiters = v2AssetPending.get(assetId);
+    if (waiters) { if (onReady) waiters.push(onReady); return null; }
+    waiters = onReady ? [onReady] : [];
+    v2AssetPending.set(assetId, waiters);
+    request("tools/call", { name: "read_asset", arguments: { job: panel.job, asset: assetId } }).then(res => {
+      const url = res?.structuredContent?.dataUrl || null;
+      if (url) v2AssetCache.set(assetId, url);
+      for (const cb of v2AssetPending.get(assetId) || []) cb(url);
+    }).catch(() => {}).finally(() => v2AssetPending.delete(assetId));
+    return null;
+  }
+  const v2Host = { zh, formatNumber, resolveAsset: resolveV2Asset };
+  function snapV2Range(min, max, step, val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return val;
+    const grid = createRangeGrid({ min, max, step });
+    if (!grid) return val;
+    return normalizeControlValue(Math.min(grid.max, Math.max(grid.min, val)), grid);
+  }
+  function ensureV2Sandbox() {
+    if (v2Sandbox || !globalThis.__ccuiSandbox) return v2Sandbox;
+    v2Sandbox = globalThis.__ccuiSandbox.createInstance({
+      readValue(key) { return uiState.has(key) ? uiCloneStateValue(uiState.get(key)) : undefined; },
+      writeValue(key, value, save, meta) {
+        if (!uiKey(key) || !uiStateValue(value, true)) return;
+        const normalized = uiNormalizeStateValue(key, value);
+        if (save) { uiSetState(key, normalized, true, meta?.raw !== undefined ? meta.raw : value); return; }
+        if (meta?.force || !uiState.has(key)) {
+          if (uiAllowedKeys && !uiAllowedKeys.has(key)) {
+            if (uiAllowedKeys.size >= uiLimits.stateKeys) return;
+            uiAllowedKeys.add(key);
+          }
+          uiState.set(key, uiCloneStateValue(normalized));
+        }
+      },
+      snapRange: snapV2Range,
+      registerRange(key, spec) { if (uiKey(key) && spec) v2Ranges.set(key, spec); },
+      onAction(act) { void uiAction(act); },
+      onRerender() { renderDynamic(); },
+    });
+    return v2Sandbox;
+  }
+  function hasDynamicUi() { return Array.isArray(panel?.ui) || Boolean(panel?.program); }
+
   function renderDynamic() {
-    if (!uiRoot || !Array.isArray(panel?.ui)) return;
+    if (!uiRoot) return;
+    if (panel?.program && globalThis.__ccuiSandbox && globalThis.__ccuiPrimitives) {
+      const focused = document.activeElement;
+      v2Ranges.clear();
+      const res = ensureV2Sandbox().evaluate(panel.program);
+      if (res.ok) {
+        globalThis.__ccuiPrimitives.mountTree(uiRoot, res.tree, v2Host, v2Entries);
+        if (focused && focused !== document.activeElement && uiRoot.contains?.(focused)) focused.focus?.({ preventScroll: true });
+        uiRoot.hidden = false;
+      } else if (!uiRoot.children.length) {
+        uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
+      }
+      return;
+    }
+    if (!Array.isArray(panel?.ui)) return;
     const focused = document.activeElement;
     uiSeen = new Set();uiChildren(uiRoot, panel.ui, "root");
     for (const [id, entry] of uiEntries) if (!uiSeen.has(id)) { entry.element.remove?.();uiEntries.delete(id); }
@@ -907,16 +1113,94 @@
     uiRoot.hidden = false;
   }
 
+  function uiApplyProgram(data) {
+    if (!uiRoot || !data?.program || data.program.version !== 2 || !Array.isArray(data.program.body)) return false;
+    const sig = JSON.stringify(data.program);
+    const switchingFromUi = Array.isArray(panel?.ui);
+    if (!switchingFromUi && sig === v2ProgramSig) return true;
+    if (panel?.job && uiAllowedKeys) {
+      const programKeys = new Set();
+      for (const k of data.program.keys || []) if (uiKey(k)) programKeys.add(k);
+      const stateKeys = new Set();
+      if (uiPreviewObject(data.state)) {
+        for (const [k, v] of Object.entries(data.state)) if (uiKey(k) && uiStateValue(v, true)) stateKeys.add(k);
+      }
+      let keys = new Set([...programKeys, ...uiBackendStateKeys, ...stateKeys]);
+      if (keys.size > uiLimits.stateKeys && uiPreviewObject(data.state)) {
+        keys = new Set([...programKeys, ...stateKeys]);
+        if (keys.size <= uiLimits.stateKeys) uiBackendStateKeys = stateKeys;
+      }
+      if (keys.size > uiLimits.stateKeys) return false;
+      uiAllowedKeys = keys;
+    }
+    if (switchingFromUi) {
+      panel.ui = null;
+      uiSignature = "";
+      uiEntries.clear();
+      uiSeen = new Set();
+      uiRoot.replaceChildren();
+      v2Entries.clear();
+      v2Ranges.clear();
+    }
+    v2ProgramSig = sig;
+    panel.program = data.program;
+    for (const [key, value] of uiState) uiState.set(key, uiNormalizeStateValue(key, value, null, data.program.ranges));
+    if (uiPreviewObject(data.state)) uiMergeState(data.state, true);
+    const legacy = document.getElementById("range-editor");
+    if (legacy) legacy.hidden = true;
+    calculation.hidden = true; rows.hidden = true;
+    renderDynamic();
+    return true;
+  }
+
+  function uiClearProgram() {
+    if (!uiRoot || !panel) return false;
+    panel.program = null;
+    uiState.clear();
+    dirtyUiState.clear();
+    recentUiState.clear();
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = null;
+    uiSaveAgain = false;
+    uiAllowedKeys = new Set();
+    uiBackendStateKeys = new Set();
+    uiSaveNotice = false;
+    uiNoticeText("");
+    if (uiSharePending) { const resolve = uiSharePending; uiSharePending = null; uiShareAction = null; if (uiShareConfirm) uiShareConfirm.hidden = true; resolve(null); }
+    uiClearDynamic();
+    uiConfigureLegacy();
+    return true;
+  }
+
   function uiApplyPanel(data) {
     if (!uiRoot || !data || !Array.isArray(data.ui)) return false;
     const signature = JSON.stringify(data.ui);
-    if (signature === uiSignature) return false;
+    const switchingFromProgram = Boolean(panel?.program);
+    if (!switchingFromProgram && signature === uiSignature) return false;
+    const nextBackendKeys = switchingFromProgram
+      ? new Set([...uiBackendStateKeys].filter(key => uiState.has(key) && uiScalar(uiState.get(key))))
+      : uiBackendStateKeys;
     if (panel.job && uiAllowedKeys) {
       const keys = uiCollectKeys(data.ui);
-      for (const key of uiBackendStateKeys) keys.add(key);
+      for (const key of nextBackendKeys) keys.add(key);
       if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) keys.add(key);
       if (keys.size > uiLimits.stateKeys) return false;
       uiAllowedKeys = keys;
+    }
+    if (switchingFromProgram) {
+      panel.program = null;
+      v2Sandbox?.reset?.();
+      v2ProgramSig = "";
+      v2Entries.clear();
+      v2Ranges.clear();
+      uiRoot.replaceChildren();
+      uiEntries.clear();
+      uiSeen = new Set();
+      uiSignature = "";
+      for (const [key, value] of [...uiState]) {
+        if (!uiScalar(value)) { uiState.delete(key); dirtyUiState.delete(key); }
+      }
+      uiBackendStateKeys = nextBackendKeys;
     }
     uiSignature = signature;panel.ui = data.ui;
     const defaults = uiDefaults(panel.ui);
@@ -932,18 +1216,20 @@
 
   function uiDiagramValid(node) {
     if (!uiPreviewObject(node) || node.label !== undefined && !uiPreviewString(node.label, 100)
+      || node.direction !== undefined && !["LR", "TB"].includes(node.direction)
       || !Array.isArray(node.nodes) || node.nodes.length > 32) return false;
     const ids = new Set();
     for (const item of node.nodes) {
-      if (!uiPreviewObject(item) || Object.keys(item).some(key => !["id", "label", "x", "y"].includes(key)) || !uiKey(item.id) || ids.has(item.id)
-        || !uiPreviewString(item.label, 100) || !uiPreviewNumber(item.x) || !uiPreviewNumber(item.y)
-        || item.x < 0 || item.y < 0 || item.x > 1000 || item.y > 1000) return false;
+      if (!uiPreviewObject(item) || Object.keys(item).some(key => !["id", "label", "x", "y", "subtitle", "group", "tone"].includes(key)) || !uiKey(item.id) || ids.has(item.id)
+        || !uiPreviewString(item.label, 100)) return false;
+      if (item.x !== undefined && (!uiPreviewNumber(item.x) || item.x < 0 || item.x > 1000)) return false;
+      if (item.y !== undefined && (!uiPreviewNumber(item.y) || item.y < 0 || item.y > 1000)) return false;
       ids.add(item.id);
     }
     if (node.edges !== undefined) {
       if (!Array.isArray(node.edges) || node.edges.length > 64) return false;
       for (const edge of node.edges) {
-        if (!uiPreviewObject(edge) || Object.keys(edge).some(key => !["from", "to", "label"].includes(key))
+        if (!uiPreviewObject(edge) || Object.keys(edge).some(key => !["from", "to", "label", "dashed"].includes(key))
           || !ids.has(edge.from) || !ids.has(edge.to) || edge.label !== undefined && !uiPreviewString(edge.label, 100)) return false;
       }
     }
@@ -974,7 +1260,8 @@
     if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !uiOperations.has(value.op)
       || !Array.isArray(value.args) || value.args.length > 8) return false;
     const count = value.args.length;
-    if (["not", "round"].includes(value.op) && count !== 1
+    if (value.op === "not" && count !== 1
+      || value.op === "round" && count !== 1 && count !== 2
       || ["subtract", "divide", "eq", "gt", "gte", "lt", "lte"].includes(value.op) && count !== 2
       || ["clamp", "if"].includes(value.op) && count !== 3
       || ["add", "multiply", "min", "max", "and", "or"].includes(value.op) && count < 2) return false;
@@ -1080,7 +1367,7 @@
       if (node.action !== undefined && !uiPreviewActionValid(node.action)) return false;
       if (node.type === "grid" && node.columns !== undefined && (!Number.isInteger(node.columns) || node.columns < 1 || node.columns > 4)) return false;
       if (node.type === "chart") {
-        if (!Array.isArray(node.series) && !Array.isArray(node.data) || node.kind !== undefined && !["line", "bar"].includes(node.kind)) return false;
+        if (!Array.isArray(node.series) && !Array.isArray(node.data) || node.kind !== undefined && !uiChartKinds.has(node.kind)) return false;
         if (node.labels !== undefined && (!Array.isArray(node.labels) || node.labels.length > 64 || node.labels.some(item => !uiPreviewString(item, 100)))) return false;
         if (node.series !== undefined && (!Array.isArray(node.series) || node.series.length > 8 || node.series.some(item => !uiPreviewObject(item)
           || Object.keys(item).some(key => !["label", "values"].includes(key)) || !uiPreviewString(item.label, 100) || !Array.isArray(item.values)
@@ -1099,7 +1386,11 @@
         if (node.rows !== undefined && (!Array.isArray(node.rows) || node.rows.length > 64 || node.rows.some(row => !uiPreviewObject(row)
           || Object.keys(row).length > keys.size || !Object.entries(row).every(([key, value]) => keys.has(key) && uiPreviewExpressionValid(value))))) return false;
       }
-      if (node.type === "image" && (!uiPreviewString(node.src, uiLimits.bytes) || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(node.src))) return false;
+      if (node.type === "image") {
+        const hasSrc = uiPreviewString(node.src, uiLimits.bytes) && /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(node.src);
+        const hasAsset = uiPreviewString(node.asset, 64) && node.asset.length > 0;
+        if (!hasSrc && !hasAsset) return false;
+      }
       if (node.type === "diagram" && !uiDiagramValid(node)) return false;
     }
     return true;
@@ -1116,17 +1407,18 @@
   }
 
   function uiFilteredState() {
-    return Object.fromEntries([...uiState].filter(([key]) => !panel?.job || !uiAllowedKeys || uiAllowedKeys.has(key)));
+    return Object.fromEntries([...uiState].filter(([key]) => !panel?.job || !uiAllowedKeys || uiAllowedKeys.has(key)).map(([key, value]) => [key, uiCloneStateValue(value)]));
   }
 
   function uiClearDynamic() {
     if (!uiRoot) return;
+    v2Sandbox?.reset?.();v2ProgramSig = "";v2Entries.clear();v2Ranges.clear();
     uiRoot.replaceChildren();uiEntries.clear();uiSeen = new Set();uiSignature = "";uiRoot.hidden = true;
   }
 
   function uiConfigureLegacy() {
     const editor = document.getElementById("range-editor");
-    if (Array.isArray(panel?.ui)) { editor.hidden = true;calculation.hidden = true;rows.hidden = true;return; }
+    if (hasDynamicUi()) { editor.hidden = true;calculation.hidden = true;rows.hidden = true;return; }
     if (panel?.range) {
       const { label, min, max, step, value } = panel.range;
       rangeGrid = createRangeGrid(panel.range);
@@ -1140,17 +1432,21 @@
 
   function uiTakeover(data) {
     if (panel?.job === data.job && !Number.isSafeInteger(data.revision)) return;
+    const isProgram = Boolean(data.program);
     const allowed = uiCollectKeys(Array.isArray(data.ui) ? data.ui : [], data.state);
+    if (Array.isArray(data.program?.keys)) for (const k of data.program.keys) if (uiKey(k) && allowed.size < uiLimits.stateKeys) allowed.add(k);
     const edited = new Map();
-    for (const key of dirtyUiState) if (allowed.has(key) && uiState.has(key) && uiScalar(uiState.get(key))) edited.set(key, uiState.get(key));
+    for (const key of dirtyUiState) if (allowed.has(key) && uiState.has(key) && uiStateValue(uiState.get(key), isProgram)) edited.set(key, uiCloneStateValue(uiState.get(key)));
     uiState.clear();dirtyUiState.clear();recentUiState.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
-    uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiScalar(data.state[key])) : []);
-    if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) uiState.set(key, uiNormalizeStateValue(key, value, data.ui));
+    uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiStateValue(data.state[key], isProgram)) : []);
+    if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiStateValue(value, isProgram)) uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));
     if (Array.isArray(data.ui)) for (const key of uiDefaults(data.ui)) uiBackendStateKeys.add(key);
-    for (const [key, value] of edited) { uiState.set(key, uiNormalizeStateValue(key, value, data.ui));dirtyUiState.add(key);recentUiState.set(key, Date.now()); }
+    for (const [key, value] of edited) { uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));dirtyUiState.add(key);recentUiState.set(key, Date.now()); }
     panel = { ...data };
-    if (Array.isArray(data.ui)) uiApplyPanel(panel);else uiClearDynamic();
+    if (data.program) uiApplyProgram(panel);
+    else if (Array.isArray(data.ui)) uiApplyPanel(panel);
+    else uiClearDynamic();
     uiConfigureLegacy();
     if (started) { document.getElementById("title").textContent = panel.title;renderControls();renderStatus(); }
     start();
@@ -1194,7 +1490,7 @@
     if (currentStatus === "live") {
       badge.dataset.state = warnTone ? "warn" : "live";
       badge.textContent = panel && !panel.job ? (zh ? "预览" : "Preview") : (zh ? "实时更新" : "Live");
-      status.textContent = notes.length ? notes.join(" ") : (metrics.size || Array.isArray(panel?.ui) ? "" : (zh ? "等待更新" : "Waiting for updates"));
+      status.textContent = notes.length ? notes.join(" ") : (metrics.size || hasDynamicUi() ? "" : (zh ? "等待更新" : "Waiting for updates"));
       status.dataset.tone = warnTone ? "warn" : "";
       return;
     }
@@ -1204,7 +1500,7 @@
       if (notes.length) {
         status.textContent = notes.join(" ");
         status.dataset.tone = "warn";
-      } else if (!metrics.size && !Array.isArray(panel?.ui)) {
+      } else if (!metrics.size && !hasDynamicUi()) {
         status.textContent = zh ? "未收到更新" : "No updates received.";
         status.dataset.tone = "";
       } else {
@@ -1247,7 +1543,7 @@
   }
 
   function renderControls() {
-    if (uiRoot && Array.isArray(panel?.ui)) renderDynamic();
+    if (uiRoot && hasDynamicUi()) renderDynamic();
     const controlValue = panel?.range ? normalizeControlValue(slider.valueAsNumber) : NaN;
     if (panel?.range) rangeValue.value = formatControlValue(controlValue);
     const rule = panel?.calculation;
@@ -1307,10 +1603,12 @@
   }
 
   async function follow() {
+    const canLongPoll = typeof window !== "undefined";
     while (!stopped) {
+      const readArgs = canLongPoll ? { job: panel.job, since: revision, waitMs: 12000 } : { job: panel.job, since: revision };
       const result = await request("tools/call", {
-        name: "read_updates", arguments: { job: panel.job, since: revision },
-      });
+        name: "read_updates", arguments: readArgs,
+      }, canLongPoll ? 18000 : 8000);
       if (stopped) return;
       const data = result.structuredContent;
       if (result.isError || !data || !Array.isArray(data.patches)) throw Error("CCUI updates are unavailable.");
@@ -1322,9 +1620,11 @@
         if (!blocked) revision = patch.revision;
       }
       if (uiRoot && (!Number.isSafeInteger(data.revision) || data.revision >= revision)) {
-        if (Array.isArray(data.ui) && uiApplyPanel(data)) applied = true;
+        if (data.program && uiApplyProgram(data)) applied = true;
+        else if (data.program === null && uiClearProgram()) applied = true;
+        else if (Array.isArray(data.ui) && uiApplyPanel(data)) applied = true;
         if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && Object.keys(data.state).length) {
-          blocked ||= Object.entries(data.state).some(([key, value]) => uiKey(key) && uiScalar(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));
+          blocked ||= Object.entries(data.state).some(([key, value]) => uiKey(key) && uiStateValue(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));
           if (uiMergeState(data.state)) { renderDynamic();applied = true; }
         }
       }
@@ -1334,7 +1634,7 @@
       renderControls();
       renderStatus();
       if (data.status !== "live") return;
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise(resolve => setTimeout(resolve, canLongPoll ? 50 : 300));
     }
   }
 
@@ -1348,8 +1648,10 @@
     if (started) { if (panel.job && !following) { following = true;follow().catch(failed); }return; }
     started = true;
     document.getElementById("title").textContent = panel.title;
-    if (uiRoot && Array.isArray(panel.ui)) {
-      uiMergeState(panel.state);uiDefaults(panel.ui);uiApplyPanel(panel);
+    if (uiRoot && hasDynamicUi()) {
+      uiMergeState(panel.state);
+      if (panel.program) uiApplyProgram(panel);
+      else if (Array.isArray(panel.ui)) { uiDefaults(panel.ui);uiApplyPanel(panel); }
       document.getElementById("range-editor").hidden = true;
       calculation.hidden = true;rows.hidden = true;
     }
@@ -1365,9 +1667,9 @@
       slider.disabled = false;
       rangeMin.textContent = formatControlValue(min);
       rangeMax.textContent = formatControlValue(max);
-      document.getElementById("range-editor").hidden = Boolean(uiRoot && Array.isArray(panel.ui));
+      document.getElementById("range-editor").hidden = Boolean(uiRoot && hasDynamicUi());
     }
-    calculation.hidden = Boolean(uiRoot && Array.isArray(panel.ui)) || !panel.calculation;
+    calculation.hidden = Boolean(uiRoot && hasDynamicUi()) || !panel.calculation;
     currentStatus = "live";
     renderControls();
     renderStatus();
@@ -1390,10 +1692,16 @@
       if (!data?.job) { if (!panel?.job) failed();return; }
       if (panel?.job && panel.job !== data.job) return;
       uiTakeover(data);
+    } else if (msg.method === "ui/notifications/host-context-changed") {
+      const vars = msg.params?.styles?.variables;
+      if (vars && typeof vars === "object" && document.documentElement?.style?.setProperty) {
+        for (const [k, v] of Object.entries(vars)) if (k.startsWith("--") && typeof v === "string" && v.length <= 128) document.documentElement.style.setProperty(k, v);
+      }
     } else if (msg.method === "ping" && "id" in msg) {
       send({ id: msg.id, result: {} });
     } else if (msg.method === "ui/resource-teardown" && "id" in msg) {
       stopped = true;
+      v2Sandbox?.dispose?.();
       send({ id: msg.id, result: {} });
     }
   });
@@ -1405,8 +1713,8 @@
   } })).observe(document.querySelector("main"));
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "CCDX CCUI", version: "1.0.0" },
-    appCapabilities: { availableDisplayModes: ["inline"] },
+    appInfo: { name: "CCDX CCUI", version: "2.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
   }).then(() => {
     initialized = true;
     send({ method: "ui/notifications/initialized" });

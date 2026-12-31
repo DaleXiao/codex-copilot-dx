@@ -35,6 +35,7 @@ import { PROVIDER_MANAGEMENT_PATH, handleProviderManagement } from "./provider-m
 import { isLoopbackAddress, isLoopbackHostHeader } from "./security.mjs";
 import { createContextCompactionService } from "./context-compaction.mjs";
 import { readClientGatewayKeys } from "./client-gateway-keys.mjs";
+import { createCcuiAssetStore } from "./ccui/assets.mjs";
 import { createCcuiPanels } from "./ccui/panels.mjs";
 import { CCUI_MCP_PATH, createCcuiMcpHandler } from "./ccui/mcp.mjs";
 
@@ -529,14 +530,18 @@ export function createAdapterHandler(options = {}) {
       ...options.responsesPayloadOptions,
     }
     : undefined;
-  const ccui = createCcuiPanels();
-  const ccuiMcp = createCcuiMcpHandler(ccui, options.dashboardOptions?.serviceControl?.codexCcuiEnabled);
+  const codexVisualizeEnabled = options.dashboardOptions?.serviceControl?.codexVisualizeEnabled
+    || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1");
+  const codexCcuiEnabled = options.dashboardOptions?.serviceControl?.codexCcuiEnabled || (() => false);
+  const ccuiAssets = createCcuiAssetStore({ home: options.dashboardOptions?.home, env: options.env });
+  const ccui = createCcuiPanels(undefined, { assetStore: ccuiAssets });
+  const ccuiMcp = createCcuiMcpHandler(ccui, codexCcuiEnabled);
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
     ccuiProjection: (req, continuation) => isNativeLocalRequest(req) ? ccui.projection(continuation) : null,
-    codexVisualizeEnabled: options.dashboardOptions?.serviceControl?.codexVisualizeEnabled
-      || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1"),
+    codexVisualizeEnabled,
+    codexCcuiEnabled,
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
     resolveProvider: (body, req) => options.providerRuntime?.resolveCodex?.(body, req),
     providerPreference: id => options.providerRuntime?.providerPreference?.(id),

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { extractSessionImagePaths } from "./assets.mjs";
+import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
-import { alignCcuiRange, applyCcuiUiPatch, ccuiUiState, isCcuiStateKey, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
+import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -32,11 +34,51 @@ const numeric = value => Number.isFinite(value) && Math.abs(value) <= CCUI_VALUE
 
 const alignRange = alignCcuiRange;
 
-function panelDefinition({ title, range, calculation, ui, state } = {}) {
+function rewriteProgramAssets(stmts, resolveRef) {
+  if (!Array.isArray(stmts) || typeof resolveRef !== "function") return;
+  const visitExpr = node => {
+    if (!node || typeof node !== "object") return;
+    if (node.k === "jsx") {
+      for (const prop of node.props || []) {
+        if (!prop.spread && prop.name === "asset" && prop.val?.k === "lit" && typeof prop.val.v === "string") {
+          const id = resolveRef(prop.val.v);
+          prop.val = { k: "lit", v: id || "" };
+        } else {
+          visitExpr(prop.spread ? prop.expr : prop.val);
+        }
+      }
+      for (const ch of node.children || []) visitExpr(ch);
+      return;
+    }
+    for (const val of Object.values(node)) {
+      if (Array.isArray(val)) val.forEach(item => { if (item && typeof item === "object") visitExpr(item); });
+      else if (val && typeof val === "object") visitExpr(val);
+    }
+  };
+  for (const s of stmts) visitExpr(s);
+}
+
+function panelDefinition({ title, range, calculation, ui, state, jsx } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
   const definition = { title: title.trim() };
-  let adjustments = null, uiKeys = null;
-  if (ui !== undefined) {
+  let adjustments = null, uiKeys = null, program = null;
+  if (jsx !== undefined && ui !== undefined) throw Error("Specify either jsx or ui, not both.");
+  if (jsx !== undefined) {
+    if (typeof jsx !== "string" || !jsx.trim()) throw Error("Provide non-empty CCUI JSX source.");
+    const compiled = compileCcuiJsx(jsx, { final: true });
+    if (!compiled.ok) throw Error(compiled.error || "Invalid CCUI JSX.");
+    program = compiled.program;
+    if (program.assets?.length) {
+      rewriteProgramAssets(program.body, () => null);
+      program.assets = [];
+    }
+    const initial = validateCcuiState(state, undefined, { allowLists: true });
+    uiKeys = new Set([...(program.keys || []), ...Object.keys(initial || {})]);
+    if (uiKeys.size > 64) throw Error("CCUI interface and initial state exceed 64 named keys.");
+    definition.program = program;
+    const normalizedInitial = normalizeCcuiRanges(program.ranges, initial || {});
+    definition.state = Object.fromEntries(Object.entries(normalizedInitial).map(([k, v]) => [k, cloneCcuiStateValue(v)]));
+  } else if (ui !== undefined) {
     const validated = validateCcuiUi(ui);
     const initial = validateCcuiState(state);
     const defaults = ccuiUiState(validated.nodes, initial);
@@ -68,7 +110,7 @@ function panelDefinition({ title, range, calculation, ui, state } = {}) {
     }
     definition.calculation = { label: name.trim(), metricKey, operation };
   }
-  return { definition, adjustments, uiKeys };
+  return { definition, adjustments, uiKeys, program };
 }
 
 function dynamicPanel(panel) {
@@ -95,11 +137,12 @@ function mergeUi(panel, validated, { preserve = true } = {}) {
 
 function changedState(panel, value, bump = true) {
   value = normalizeCcuiState(panel.ui, value);
+  if (panel.program?.ranges?.length) value = normalizeCcuiRanges(panel.program.ranges, value);
   const next = { ...panel.state };
   let changed = false;
   for (const [name, item] of Object.entries(value)) {
-    if (Object.hasOwn(next, name) && next[name] === item) continue;
-    next[name] = item;
+    if (Object.hasOwn(next, name) && ccuiStateValueEqual(next[name], item)) continue;
+    next[name] = cloneCcuiStateValue(item);
     changed = true;
   }
   if (!changed) return false;
@@ -126,6 +169,7 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
+    sessionImagePaths: extractSessionImagePaths(input),
   };
 }
 
@@ -146,21 +190,67 @@ export function ccuiResponseOutcome(response) {
   return { status: "complete", continuation: null };
 }
 
-export function createCcuiPanels(now = Date.now) {
+export function createCcuiPanels(now = Date.now, options = {}) {
   const panels = new Map();
+  const assetStore = options.assetStore || null;
+  function notifyWaiters(panel) {
+    if (!panel?.waiters?.size) return;
+    for (const wake of panel.waiters) wake();
+    panel.waiters.clear();
+  }
+  function bumpDiag(panel) {
+    panel.diagVersion += 1;
+  }
+  function rollbackJsxFence(panel) {
+    if (!panel.jsxFenceActive || !panel.jsxBaseline) return;
+    const base = panel.jsxBaseline;
+    panel.program = base.program;
+    panel.ui = base.ui;
+    panel.lastJsx = base.lastJsx;
+    panel.uiRevision = base.uiRevision;
+    panel.programRevision = base.programRevision;
+    panel.stateRevision = base.stateRevision;
+    panel.stateKeys = base.stateKeys ? new Set(base.stateKeys) : undefined;
+    if (base.program || Array.isArray(base.ui)) {
+      const restored = Object.fromEntries(Object.entries(base.state || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)]));
+      if (panel.state && base.stateKeys) {
+        for (const [k, v] of Object.entries(panel.state)) {
+          if (base.stateKeys.has(k)) restored[k] = cloneCcuiStateValue(v);
+        }
+      }
+      panel.state = restored;
+      if (panel.revision > base.revision) {
+        panel.revision += 1;
+        if (panel.program) panel.programRevision = panel.revision;
+        else if (Array.isArray(panel.ui)) panel.uiRevision = panel.revision;
+        panel.stateRevision = panel.revision;
+      }
+    } else {
+      panel.state = base.state;
+      if (panel.revision > base.revision) {
+        panel.revision += 1;
+        panel.clearRevision = panel.revision;
+      } else {
+        panel.revision = base.revision;
+      }
+    }
+    panel.jsxFenceActive = false;
+    panel.jsxBaseline = null;
+  }
   function prune() {
     for (const [id, panel] of panels) {
-      if (panel.expires <= now()) panels.delete(id);
+      if (panel.expires <= now()) { notifyWaiters(panel); panels.delete(id); }
     }
   }
   function get(id) {
     const panel = panels.get(id);
     if (panel && panel.expires > now()) return panel;
+    if (panel) notifyWaiters(panel);
     panels.delete(id);
     return null;
   }
   function openEntry(args = {}) {
-    const { definition, adjustments, uiKeys } = panelDefinition(args);
+    const { definition, adjustments, uiKeys, program } = panelDefinition(args);
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const job = randomUUID();
@@ -174,11 +264,45 @@ export function createCcuiPanels(now = Date.now) {
       ignored: 0,
       dropped: 0,
       unclosed: false,
+      diagVersion: 0,
+      deliveredDiagVersion: 0,
+      clearRevision: 0,
+      jsxFenceActive: false,
+      jsxBaseline: null,
       scope: null,
       continuation: null,
+      waiters: new Set(),
       ...(Array.isArray(definition.ui) ? { ui: definition.ui, state: definition.state, stateKeys: uiKeys, uiRevision: 0, stateRevision: 0 } : {}),
+      ...(program ? { program, programRevision: 0, state: definition.state || {}, stateKeys: uiKeys || new Set(), stateRevision: 0, lastJsx: args.jsx || "" } : {}),
     });
     return { data: { job, ...definition }, adjustments };
+  }
+  function buildRead(panel, since, ackDiag = true) {
+    if (!panel) return { patches: [], status: "expired" };
+    if (ackDiag && panel.deliveredDiagVersion < panel.diagVersion) panel.deliveredDiagVersion = panel.diagVersion;
+    const patches = [];
+    for (const row of panel.rows.values()) {
+      if (row.revision > since) patches.push(row);
+    }
+    patches.sort((a, b) => a.revision - b.revision);
+    const truncated = panel.dropped > 0;
+    const dynamic = Array.isArray(panel.ui);
+    const hasProgram = Boolean(panel.program);
+    const stateDynamic = dynamic || hasProgram;
+    const clearedProgram = !stateDynamic && panel.clearRevision > 0;
+    return {
+      patches,
+      status: panel.status,
+      ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
+      ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
+      ...(panel.unclosed ? { unclosed: true } : {}),
+      ...(stateDynamic || clearedProgram ? { revision: panel.revision } : {}),
+      ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
+      ...(hasProgram && (since === 0 || panel.programRevision > since) ? { program: panel.program } : {}),
+      ...(clearedProgram && panel.clearRevision > since ? { program: null } : {}),
+      ...(stateDynamic && (since === 0 || panel.stateRevision > since)
+        ? { state: Object.fromEntries(Object.entries(panel.state || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)])) } : {}),
+    };
   }
   return {
     open(args = {}) {
@@ -189,33 +313,59 @@ export function createCcuiPanels(now = Date.now) {
     },
     read(job, since) {
       if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
+      return buildRead(get(job), since);
+    },
+    readWait(job, since, waitMs = 0, signal = null) {
+      if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
       const panel = get(job);
-      if (!panel) return { patches: [], status: "expired" };
-      const patches = [];
-      for (const row of panel.rows.values()) {
-        if (row.revision > since) patches.push(row);
-      }
-      patches.sort((a, b) => a.revision - b.revision);
-      const truncated = panel.dropped > 0;
-      const dynamic = Array.isArray(panel.ui);
-      return {
-        patches,
-        status: panel.status,
-        ...(truncated ? { truncated: true, dropped: panel.dropped } : {}),
-        ...(panel.ignored > 0 ? { ignored: panel.ignored } : {}),
-        ...(panel.unclosed ? { unclosed: true } : {}),
-        ...(dynamic ? { revision: panel.revision } : {}),
-        ...(dynamic && (since === 0 || panel.uiRevision > since) ? { ui: panel.ui } : {}),
-        ...(dynamic && (since === 0 || panel.stateRevision > since) ? { state: { ...panel.state } } : {}),
-      };
+      const hasImmediate = !panel || panel.status !== "live" || panel.revision > since || panel.diagVersion > panel.deliveredDiagVersion;
+      const timeout = Number.isSafeInteger(waitMs) ? Math.max(0, Math.min(15000, waitMs)) : 0;
+      if (hasImmediate || timeout <= 0 || signal?.aborted) return Promise.resolve(buildRead(panel, since, !signal?.aborted));
+      return new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          panel.waiters.delete(done);
+          signal?.removeEventListener?.("abort", done);
+          resolve(buildRead(get(job), since, !signal?.aborted));
+        };
+        const timer = setTimeout(done, timeout);
+        timer.unref?.();
+        panel.waiters.add(done);
+        signal?.addEventListener?.("abort", done, { once: true });
+      });
+    },
+    async readAsset(job, asset) {
+      if (typeof job !== "string" || typeof asset !== "string") throw Error("Invalid CCUI asset request.");
+      const panel = get(job);
+      if (!panel) throw Error("CCUI panel expired.");
+      if (!assetStore) throw Error("CCUI asset bridge unavailable.");
+      const result = await assetStore.readAsset(panel, asset);
+      if (!result) throw Error("CCUI asset not found.");
+      return result;
     },
     saveState(job, state) {
       if (typeof job !== "string") throw Error("Invalid CCUI panel.");
       const panel = get(job);
-      if (!panel || !Array.isArray(panel.ui)) return { status: panel ? "unavailable" : "expired" };
+      if (!panel || (!Array.isArray(panel.ui) && !panel.program)) return { status: panel ? "unavailable" : "expired" };
+      if (panel.program) {
+        const value = validateCcuiState(state, null, { allowLists: true });
+        if (!value) throw Error("CCUI state is required.");
+        const nextKeys = new Set(panel.stateKeys || []);
+        for (const k of Object.keys(value)) nextKeys.add(k);
+        if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
+        const merged = { ...(panel.state || {}), ...value };
+        if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
+        panel.stateKeys = nextKeys;
+        panel.state ??= {};
+        if (changedState(panel, value)) notifyWaiters(panel);
+        return { status: panel.status, revision: panel.revision };
+      }
       const value = validateCcuiState(state, panel.stateKeys);
       if (!value) throw Error("CCUI state is required.");
-      changedState(panel, value);
+      if (changedState(panel, value)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
     projection(requestContext = null) {
@@ -245,6 +395,9 @@ export function createCcuiPanels(now = Date.now) {
           if (prevMatch || callMatch) {
             panel.owner = owner;
             claimed.set(job, panel);
+            if (assetStore && requestContext.sessionImagePaths?.length) {
+              assetStore.registerPaths(panel, requestContext.sessionImagePaths);
+            }
           }
         }
       }
@@ -260,22 +413,115 @@ export function createCcuiPanels(now = Date.now) {
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
           claimed.set(job, panel);
+          if (assetStore && requestContext?.sessionImagePaths?.length) {
+            assetStore.registerPaths(panel, requestContext.sessionImagePaths);
+          }
           return true;
         },
         patch(job, raw) {
           const panel = claimed.get(job);
           if (!panel || panel.status !== "live") return;
+          if (raw && typeof raw.jsx === "string") {
+            const isFinal = Boolean(raw.jsxFinal);
+            if (Buffer.byteLength(raw.jsx) > CCUI_JSX_MAX_BYTES) {
+              rollbackJsxFence(panel);
+              panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel);
+              return;
+            }
+            if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; bumpDiag(panel); notifyWaiters(panel); return; }
+            if (raw.jsx === panel.lastJsx && panel.program && Boolean(!panel.program.streaming) === isFinal) {
+              if (isFinal) { panel.jsxFenceActive = false; panel.jsxBaseline = null; }
+              return;
+            }
+            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal });
+            if (!compiled.ok) {
+              if (isFinal) {
+                if (compiled.code === "key_limit" || compiled.code === "size_limit") rollbackJsxFence(panel);
+                else { panel.jsxFenceActive = false; panel.jsxBaseline = null; }
+                panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel);
+              }
+              return;
+            }
+            const baseState = panel.jsxFenceActive && panel.jsxBaseline ? panel.jsxBaseline.state : panel.state;
+            const nextKeys = new Set(Object.keys(baseState || {}));
+            for (const k of Object.keys(panel.state || {})) nextKeys.add(k);
+            for (const k of compiled.program.keys || []) nextKeys.add(k);
+            if (nextKeys.size > CCUI_MAX_KEYS) {
+              if (isFinal) { rollbackJsxFence(panel); panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel); }
+              return;
+            }
+            if (compiled.program.assets?.length) {
+              const resolve = ref => assetStore ? assetStore.resolveRef(panel, ref) : null;
+              rewriteProgramAssets(compiled.program.body, resolve);
+              compiled.program.assets = compiled.program.assets.map(resolve).filter(Boolean);
+            }
+            if (!isFinal && !panel.jsxFenceActive) {
+              panel.jsxFenceActive = true;
+              panel.jsxBaseline = {
+                program: panel.program || null,
+                ui: panel.ui,
+                state: panel.state ? Object.fromEntries(Object.entries(panel.state).map(([k, v]) => [k, cloneCcuiStateValue(v)])) : undefined,
+                stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined,
+                lastJsx: panel.lastJsx || "",
+                revision: panel.revision,
+                uiRevision: panel.uiRevision || 0,
+                programRevision: panel.programRevision || 0,
+                stateRevision: panel.stateRevision || 0,
+              };
+            } else if (isFinal) {
+              panel.jsxFenceActive = false;
+              panel.jsxBaseline = null;
+            }
+            const switchedFromUi = Array.isArray(panel.ui);
+            if (switchedFromUi) { panel.ui = null; panel.uiRevision = 0; }
+            panel.state ??= {};
+            panel.stateKeys = nextKeys;
+            panel.stateRevision ??= 0;
+            panel.program = compiled.program;
+            let normalizedChanged = false;
+            if (compiled.program.ranges?.length) {
+              const normalized = normalizeCcuiRanges(compiled.program.ranges, panel.state);
+              for (const [k, v] of Object.entries(normalized)) {
+                if (!ccuiStateValueEqual(panel.state[k], v)) { panel.state[k] = v; normalizedChanged = true; }
+              }
+            }
+            panel.lastJsx = raw.jsx;
+            panel.totalUpdates += 1;
+            panel.revision += 1;
+            panel.programRevision = panel.revision;
+            if (normalizedChanged || switchedFromUi) panel.stateRevision = panel.revision;
+            notifyWaiters(panel);
+            return;
+          }
           const dynamic = raw && (raw.ui !== undefined || raw.patch !== undefined || raw.state !== undefined);
           if (dynamic) {
-            if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1;return; }
+            if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; bumpDiag(panel); notifyWaiters(panel); return; }
             try {
               const candidate = { ...panel, state: panel.state ? { ...panel.state } : undefined,
                 stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined };
-              let uiChanged = false, stateChanged = false;
+              let uiChanged = false, stateChanged = false, switchedFromProgram = false;
               if (raw.ui !== undefined) {
                 const validated = validateCcuiUi(raw.ui);
-                dynamicPanel(candidate);
-                if (JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
+                if (candidate.program) {
+                  const scalarState = Object.fromEntries(
+                    Object.entries(candidate.state || {}).filter(([k, v]) => isCcuiStateKey(k)
+                      && (typeof v === "boolean" || numeric(v) || (typeof v === "string" && v.length <= 1000))),
+                  );
+                  for (const [name, row] of panel.rows) {
+                    if (isCcuiStateKey(name) && !Object.hasOwn(scalarState, name)) scalarState[name] = row.value;
+                  }
+                  candidate.ui = [];
+                  candidate.state = scalarState;
+                  candidate.stateKeys = new Set(Object.keys(scalarState));
+                  candidate.program = null;
+                  candidate.lastJsx = "";
+                  candidate.uiRevision = 0;
+                  candidate.stateRevision = 0;
+                  switchedFromProgram = true;
+                } else {
+                  dynamicPanel(candidate);
+                }
+                if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
                   mergeUi(candidate, validated);
                   uiChanged = true;
                 }
@@ -287,32 +533,59 @@ export function createCcuiPanels(now = Date.now) {
                 uiChanged = true;
               }
               if (raw.state !== undefined) {
-                dynamicPanel(candidate);
-                const explicit = validateCcuiState(raw.state);
-                if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
-                if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
-                const accepted = validateCcuiState(explicit, candidate.stateKeys);
-                stateChanged = changedState(candidate, accepted || {}, false);
+                if (candidate.program && raw.ui === undefined && raw.patch === undefined) {
+                  candidate.state ??= {};
+                  candidate.stateKeys ??= new Set();
+                  candidate.stateRevision ??= 0;
+                  const explicit = validateCcuiState(raw.state, null, { allowLists: true });
+                  const nextKeys = new Set(candidate.stateKeys);
+                  for (const name of Object.keys(explicit || {})) nextKeys.add(name);
+                  if (nextKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
+                  const merged = { ...candidate.state, ...(explicit || {}) };
+                  if (Buffer.byteLength(JSON.stringify(merged)) > CCUI_UI_BYTES) throw Error("CCUI state exceeds its byte limit.");
+                  candidate.stateKeys = nextKeys;
+                  stateChanged = changedState(candidate, explicit || {}, false);
+                } else {
+                  dynamicPanel(candidate);
+                  const explicit = validateCcuiState(raw.state);
+                  if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
+                  if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
+                  const accepted = validateCcuiState(explicit, candidate.stateKeys);
+                  stateChanged = changedState(candidate, accepted || {}, false);
+                }
               }
               if (uiChanged || stateChanged) {
-                panel.ui = candidate.ui;
+                const clearedTransition = !Array.isArray(panel.ui) && panel.clearRevision > 0;
+                if (switchedFromProgram) {
+                  panel.program = null;
+                  panel.lastJsx = "";
+                  panel.programRevision = 0;
+                  panel.jsxFenceActive = false;
+                  panel.jsxBaseline = null;
+                }
+                if (candidate.ui !== undefined) panel.ui = candidate.ui;
                 panel.state = candidate.state;
                 panel.stateKeys = candidate.stateKeys;
                 panel.totalUpdates += 1;
                 panel.revision += 1;
-                if (uiChanged) panel.uiRevision = panel.revision;
-                if (stateChanged) panel.stateRevision = panel.revision;
+                if (uiChanged || clearedTransition) panel.uiRevision = panel.revision;
+                if (stateChanged || switchedFromProgram) panel.stateRevision = panel.revision;
+                notifyWaiters(panel);
               }
-            } catch { panel.ignored += 1; }
+            } catch { panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel); }
             return;
           }
           const { key, label, value } = raw ?? {};
           if (typeof key !== "string" || !CCUI_METRIC_KEY.test(key) || !isLabel(label) || !numeric(value)) {
             panel.ignored += 1;
+            bumpDiag(panel);
+            notifyWaiters(panel);
             return;
           }
           if (panel.totalUpdates >= maxTotalUpdates || (!panel.rows.has(key) && panel.rows.size >= CCUI_MAX_KEYS)) {
             panel.dropped += 1;
+            bumpDiag(panel);
+            notifyWaiters(panel);
             return;
           }
           panel.totalUpdates += 1;
@@ -322,18 +595,27 @@ export function createCcuiPanels(now = Date.now) {
             panel.stateKeys.add(key);
             if (changedState(panel, { [key]: value }, false)) panel.stateRevision = panel.revision;
           }
+          notifyWaiters(panel);
         },
         warn(job, kind) {
           const panel = claimed.get(job);
           if (!panel || panel.status !== "live") return;
-          if (kind === "unclosed_fence") panel.unclosed = true;
-          else panel.ignored += 1;
+          if (kind === "oversized_record") rollbackJsxFence(panel);
+          if (kind === "unclosed_fence") {
+            if (!panel.unclosed) { panel.unclosed = true; bumpDiag(panel); }
+          } else {
+            panel.ignored += 1;
+            bumpDiag(panel);
+          }
+          notifyWaiters(panel);
         },
         finish(status, continuation = null) {
           for (const panel of claimed.values()) {
             if (panel.owner === owner) panel.owner = null;
             if (panel.status !== "live") continue;
             if (status === "retry") continue;
+            panel.jsxFenceActive = false;
+            panel.jsxBaseline = null;
             if (status === "live") {
               panel.continuation = {
                 sourceScope: reqSource,
@@ -345,6 +627,7 @@ export function createCcuiPanels(now = Date.now) {
             }
             panel.continuation = null;
             panel.status = status === "complete" && panel.unclosed ? "incomplete" : status;
+            notifyWaiters(panel);
           }
           claimed.clear();
         },

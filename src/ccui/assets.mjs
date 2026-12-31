@@ -42,6 +42,7 @@ const RECEIPT_KEYS = Object.freeze([
   "createdAt",
 ]);
 const NOFOLLOW_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+const realpathNativeSync = realpathSync.native || realpathSync;
 
 function sha256Hex(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -425,30 +426,30 @@ export function createCcuiAssetStore(options = {}) {
     const receiptsRoot = ccuiAssetReceiptsDirectory(generatedRoot);
     if (!receiptsRoot) return null;
     try {
-      const rootReal = realpathSync(generatedRoot);
+      const rootReal = realpathNativeSync(generatedRoot);
       const threadLstat = lstatSync(threadRoot);
       if (!threadLstat.isDirectory() || threadLstat.isSymbolicLink()) return null;
-      const threadReal = realpathSync(threadRoot);
+      const threadReal = realpathNativeSync(threadRoot);
       if (threadReal !== path.join(rootReal, threadHash) || !isInside(rootReal, threadReal)) return null;
 
       const resolvedCandidate = path.resolve(candidate);
       const candidateLstat = lstatSync(resolvedCandidate);
       if (!candidateLstat.isFile() || candidateLstat.isSymbolicLink() || candidateLstat.size <= 0 || candidateLstat.size > MAX_SOURCE_BYTES) return null;
-      const fileReal = realpathSync(resolvedCandidate);
+      const fileReal = realpathNativeSync(resolvedCandidate);
       if (path.dirname(fileReal) !== threadReal || !isStrictlyInside(threadReal, fileReal)) return null;
       const fileName = normalizeReceiptFileName(path.basename(fileReal));
       if (!fileName) return null;
 
       const receiptsLstat = lstatSync(receiptsRoot);
       if (!receiptsLstat.isDirectory() || receiptsLstat.isSymbolicLink()) return null;
-      const receiptsReal = realpathSync(receiptsRoot);
+      const receiptsReal = realpathNativeSync(receiptsRoot);
       if (receiptsReal !== path.join(rootReal, ".receipts") || !isInside(rootReal, receiptsReal)) return null;
       const receiptKey = ccuiAssetReceiptKey(threadHash, normalizedCallId, fileName);
       if (!receiptKey) return null;
       const receiptPath = path.join(receiptsReal, receiptKey);
       const receiptLstat = lstatSync(receiptPath);
       if (!receiptLstat.isFile() || receiptLstat.isSymbolicLink() || receiptLstat.size <= 0 || receiptLstat.size > MAX_RECEIPT_BYTES) return null;
-      const receiptReal = realpathSync(receiptPath);
+      const receiptReal = realpathNativeSync(receiptPath);
       if (path.dirname(receiptReal) !== receiptsReal || !isStrictlyInside(receiptsReal, receiptReal)) return null;
       const receiptBytes = readRegularFileSync(receiptReal, MAX_RECEIPT_BYTES);
       if (!receiptBytes) return null;

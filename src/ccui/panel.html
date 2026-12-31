@@ -598,15 +598,34 @@
     return !uiStateEqual(uiState.get(key), value) && (dirtyUiState.has(key) || (recentUiState.has(key) && Date.now() - recentUiState.get(key) < 1000));
   }
 
+  const uiRetainedDraftKeys = new Set();
+
   function uiMergeState(state, allowLists = Boolean(panel?.program)) {
     if (!state || typeof state !== "object" || Array.isArray(state) || Object.keys(state).length > uiLimits.stateKeys) return false;
-    if (panel?.job && uiAllowedKeys && new Set([...uiAllowedKeys, ...Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists))]).size > uiLimits.stateKeys) return false;
     let changed = false;
+    if (panel?.job && uiAllowedKeys) {
+      const incoming = Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists));
+      const overflow = new Set([...uiAllowedKeys, ...incoming]).size - uiLimits.stateKeys;
+      if (overflow > 0) {
+        const incomingSet = new Set(incoming);
+        const evictable = [...uiRetainedDraftKeys].filter(key => uiAllowedKeys.has(key) && !uiBackendStateKeys.has(key) && !incomingSet.has(key));
+        if (evictable.length < overflow) return false;
+        for (const key of evictable.slice(-overflow)) {
+          uiAllowedKeys.delete(key);
+          dirtyUiState.delete(key);
+          recentUiState.delete(key);
+          uiRetainedDraftKeys.delete(key);
+          changed = true;
+        }
+      }
+    }
     for (const [key, raw] of Object.entries(state)) {
       if (!uiKey(key) || !uiStateValue(raw, allowLists)) continue;
       const value = uiCloneStateValue(uiNormalizeStateValue(key, raw));
-      if (panel?.job && uiAllowedKeys) { uiAllowedKeys.add(key);uiBackendStateKeys.add(key); }
-      if (uiStateBlocked(key, value) || uiStateEqual(uiState.get(key), value)) continue;
+      const hadKey = Boolean(panel?.job && uiAllowedKeys && uiAllowedKeys.has(key));
+      if (panel?.job && uiAllowedKeys) { uiAllowedKeys.add(key);uiBackendStateKeys.add(key);uiRetainedDraftKeys.delete(key); }
+      if (uiStateBlocked(key, value)) continue;
+      if (uiStateEqual(uiState.get(key), value)) { if (panel?.job && uiAllowedKeys && !hadKey) changed = true;continue; }
       uiState.set(key, value);changed = true;
     }
     return changed;
@@ -1228,6 +1247,13 @@
         if (keys.size <= uiLimits.stateKeys) uiBackendStateKeys = stateKeys;
       }
       if (keys.size > uiLimits.stateKeys) return false;
+      uiRetainedDraftKeys.clear();
+      for (const key of dirtyUiState) {
+        if (uiKey(key) && uiAllowedKeys.has(key) && uiState.has(key) && uiStateValue(uiState.get(key), true) && !keys.has(key) && keys.size < uiLimits.stateKeys) {
+          keys.add(key);
+          if (!uiBackendStateKeys.has(key)) uiRetainedDraftKeys.add(key);
+        }
+      }
       uiAllowedKeys = keys;
     }
     if (switchingFromUi) {
@@ -1283,6 +1309,13 @@
       for (const key of nextBackendKeys) keys.add(key);
       if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) keys.add(key);
       if (keys.size > uiLimits.stateKeys) return false;
+      uiRetainedDraftKeys.clear();
+      for (const key of dirtyUiState) {
+        if (uiKey(key) && uiAllowedKeys.has(key) && uiState.has(key) && uiScalar(uiState.get(key)) && !keys.has(key) && keys.size < uiLimits.stateKeys) {
+          keys.add(key);
+          if (!uiBackendStateKeys.has(key)) uiRetainedDraftKeys.add(key);
+        }
+      }
       uiAllowedKeys = keys;
     }
     if (switchingFromProgram) {

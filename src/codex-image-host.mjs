@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { StringDecoder } from "node:string_decoder";
+import { CCUI_MAX_SOURCE_BYTES, writeCcuiAssetReceipt } from "./ccui/assets.mjs";
 
 const IMAGE_HOST_NAMESPACE = "ccdx_images";
 const IMAGE_HOST_TOOL = Object.freeze({
@@ -57,6 +58,16 @@ function imageType(bytes) {
 }
 
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
+
+function imageHostCallId(params) {
+  const raw = typeof params?.callId === "string" && params.callId.trim()
+    ? params.callId
+    : (typeof params?.call_id === "string" && params.call_id.trim() ? params.call_id : null);
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
 
 const MAX_THREADS = 64;
 const MAX_PENDING_REQUESTS = 256;
@@ -158,11 +169,34 @@ export function createImageHostBridge({ baseUrl, codexHome, sendToCodex, fetchIm
     const bytes = Buffer.from(pixels, "base64");
     if (!bytes.length || bytes.length > 32 * 1024 * 1024 || bytes.toString("base64") !== pixels) throw new Error("Image backend returned invalid image data");
     const [ext, mime] = imageType(bytes);
+    const callId = imageHostCallId(params);
     signal.throwIfAborted();
     const directory = folder(id);await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const savedPath = path.join(directory, String(now()).padStart(16, "0") + "-" + String(sequence++).padStart(6, "0") + "-" + randomUUID() + "." + ext);
     await fs.writeFile(savedPath, bytes, { mode: 0o600, flag: "wx" });
-    if (signal.aborted) { await fs.unlink(savedPath);signal.throwIfAborted(); }
+    if (signal.aborted) { await fs.unlink(savedPath).catch(() => {}); signal.throwIfAborted(); }
+    let receiptPath = null;
+    if (callId && bytes.length <= CCUI_MAX_SOURCE_BYTES) {
+      try {
+        ({ receiptPath } = await writeCcuiAssetReceipt({
+          generatedRoot: root,
+          threadId: id,
+          callId,
+          savedPath,
+          bytes,
+          createdAt: now(),
+        }));
+      } catch {
+        // Best-effort CCUI receipt persistence: never discard or fail an already-succeeded
+        // native image generation when receipt storage hits an I/O error. Without a receipt,
+        // CCUI asset registration continues to fail closed.
+      }
+      if (signal.aborted) {
+        await fs.unlink(savedPath).catch(() => {});
+        if (receiptPath) await fs.unlink(receiptPath).catch(() => {});
+        signal.throwIfAborted();
+      }
+    }
     recordGenerated(context, savedPath);
     return { success: true, contentItems: [{ type: "inputImage", imageUrl: "data:" + mime + ";base64," + pixels },
       { type: "inputText", text: JSON.stringify({ savedPath, model: response.headers.get("x-ccdx-image-model") || "selected GitHub image model" }) }] };

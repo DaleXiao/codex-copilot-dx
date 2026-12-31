@@ -13,6 +13,12 @@ import { prepareImageHostLaunch, inspectImageHostLauncher, imageHostLauncherPath
 import { createClientIntegration } from "../src/client-integration.mjs";
 import { controlImage } from "../src/image-control.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
+import {
+  ccuiAssetReceiptKey,
+  ccuiAssetReceiptsDirectory,
+  ccuiThreadHash,
+  createCcuiAssetStore,
+} from "../src/ccui/assets.mjs";
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJ1sAAAAASUVORK5CYII=", "base64");
 test("host registration preserves existing native tools and rejects namespace collisions", () => {
@@ -585,5 +591,238 @@ test("runCodexImageHost reports host source, strips CCDX_IMAGE_HOST_SOURCE from 
     child.stderr.end();
     child.emit("close", 0, null);
     assert.equal(await pending, 0);
+  }
+});
+
+test("native host writes 0o600 CCUI asset receipts when callId is present and integrates with createCcuiAssetStore", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-receipt-test-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "project");
+  const codexHome = path.join(root, "profile");
+  await fs.mkdir(workspace);
+  const events = new EventEmitter();
+  const bridge = createImageHostBridge({
+    baseUrl: "http://127.0.0.1:1/v1",
+    codexHome,
+    imageEnabled: async () => true,
+    now: () => 1700000001234,
+    sendToCodex: value => events.emit("response", value),
+    fetchImpl: async () => Response.json(
+      { data: [{ b64_json: png.toString("base64") }] },
+      { headers: { "X-CCDX-Image-Model": "gpt-image-2" } },
+    ),
+  });
+  t.after(() => bridge.close());
+
+  await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+  await bridge.client({ id: 2, method: "thread/start", params: { cwd: workspace } });
+  bridge.codex({ id: 2, result: { thread: { id: "thread-secret-id", cwd: workspace } } });
+
+  const invoke = async (id, extraParams) => {
+    const waiting = once(events, "response");
+    assert.equal(bridge.codex({
+      id,
+      method: "item/tool/call",
+      params: {
+        namespace: "ccdx_images",
+        tool: "imagegen",
+        threadId: "thread-secret-id",
+        arguments: { mode: "generate", prompt: "Sensitive prompt sentinel" },
+        ...extraParams,
+      },
+    }), true);
+    return (await waiting)[0].result;
+  };
+
+  // 1. With params.callId: writes 0o600 receipt with exact schema and no raw threadId/prompt/path
+  const res1 = await invoke(3, { callId: "call_native_1" });
+  assert.equal(res1.success, true);
+  const { savedPath: saved1 } = JSON.parse(res1.contentItems[1].text);
+  const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
+  const receiptsDir = ccuiAssetReceiptsDirectory(generatedRoot);
+  const expectedKey = ccuiAssetReceiptKey(ccuiThreadHash("thread-secret-id"), "call_native_1", path.basename(saved1));
+  const receiptPath = path.join(receiptsDir, expectedKey);
+  const receiptRaw = await fs.readFile(receiptPath, "utf8");
+  assert.ok(!receiptRaw.includes("thread-secret-id"));
+  assert.ok(!receiptRaw.includes("Sensitive prompt sentinel"));
+  assert.ok(!receiptRaw.includes(root));
+  if (process.platform !== "win32") {
+    assert.equal((await fs.stat(receiptPath)).mode & 0o777, 0o600);
+  }
+  const receipt = JSON.parse(receiptRaw);
+  assert.deepEqual(Object.keys(receipt).sort(), [
+    "callId",
+    "createdAt",
+    "fileName",
+    "namespace",
+    "sha256",
+    "threadHash",
+    "tool",
+    "version",
+  ]);
+  assert.equal(receipt.version, 1);
+  assert.equal(receipt.namespace, "ccdx_images");
+  assert.equal(receipt.tool, "imagegen");
+  assert.equal(receipt.threadHash, ccuiThreadHash("thread-secret-id"));
+  assert.equal(receipt.callId, "call_native_1");
+  assert.equal(receipt.fileName, path.basename(saved1));
+  assert.equal(receipt.createdAt, 1700000001234);
+
+  // 2. With params.call_id (snake_case fallback): also writes verifiable receipt
+  const res2 = await invoke(4, { call_id: "call_native_snake" });
+  assert.equal(res2.success, true);
+  const { savedPath: saved2 } = JSON.parse(res2.contentItems[1].text);
+
+  // 3. Without callId: still succeeds, writes NO receipt
+  const beforeFiles = (await fs.readdir(receiptsDir)).length;
+  const res3 = await invoke(5, {});
+  assert.equal(res3.success, true);
+  const { savedPath: saved3 } = JSON.parse(res3.contentItems[1].text);
+  assert.equal((await fs.readdir(receiptsDir)).length, beforeFiles);
+
+  // 4. Seamless verification through createCcuiAssetStore
+  const store = createCcuiAssetStore({ env: { CODEX_HOME: codexHome } });
+  const sameThreadPanel = { scope: { sourceScope: "codex", sessionId: "session:thread-secret-id" } };
+  store.registerPaths(sameThreadPanel, [
+    { callId: "call_native_1", savedPath: saved1 },
+    { callId: "call_native_snake", savedPath: saved2 },
+    { callId: "call_forged", savedPath: saved3 },
+  ]);
+  assert.equal(sameThreadPanel.assets.size, 2);
+  assert.ok(await store.readAsset(sameThreadPanel, saved1));
+  assert.ok(await store.readAsset(sameThreadPanel, saved2));
+  assert.equal(store.resolveRef(sameThreadPanel, saved3), null);
+
+  const otherThreadPanel = { scope: { sourceScope: "codex", sessionId: "session:other-thread" } };
+  store.registerPaths(otherThreadPanel, [{ callId: "call_native_1", savedPath: saved1 }]);
+  assert.equal(otherThreadPanel.assets?.size ?? 0, 0);
+});
+
+test("native host preserves generated image when receipt storage fails while keeping CCUI fail-closed, and cleans both on abort", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-receipt-abort-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "project");
+  await fs.mkdir(workspace);
+
+  // Part A1: receipt storage hits a normal I/O error (.receipts blocked by a regular file) ->
+  // native image still displays and persists on disk, while CCUI still refuses registration.
+  {
+    const codexHome = path.join(root, "profile-io-fail");
+    const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
+    await fs.mkdir(generatedRoot, { recursive: true });
+    await fs.writeFile(ccuiAssetReceiptsDirectory(generatedRoot), "not-a-directory");
+
+    const events = new EventEmitter();
+    const bridge = createImageHostBridge({
+      baseUrl: "http://127.0.0.1:1/v1",
+      codexHome,
+      imageEnabled: async () => true,
+      sendToCodex: value => events.emit("response", value),
+      fetchImpl: async () => Response.json({ data: [{ b64_json: png.toString("base64") }] }),
+    });
+    t.after(() => bridge.close());
+    await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+    await bridge.client({ id: 2, method: "thread/start", params: { cwd: workspace } });
+    bridge.codex({ id: 2, result: { thread: { id: "thread-io-fail", cwd: workspace } } });
+
+    const waiting = once(events, "response");
+    bridge.codex({
+      id: 3,
+      method: "item/tool/call",
+      params: { namespace: "ccdx_images", tool: "imagegen", threadId: "thread-io-fail", callId: "call_io_1", arguments: { mode: "generate", prompt: "Keep native image" } },
+    });
+    const [{ result }] = await waiting;
+    assert.equal(result.success, true, "native imagegen must still deliver the generated image when receipt storage fails");
+    assert.equal(result.contentItems[0].type, "inputImage");
+    const { savedPath } = JSON.parse(result.contentItems[1].text);
+    assert.deepEqual(await fs.readFile(savedPath), png, "generated image must remain on disk when receipt storage fails");
+
+    const store = createCcuiAssetStore({ env: { CODEX_HOME: codexHome } });
+    const panel = { scope: { sourceScope: "codex", sessionId: "session:thread-io-fail" } };
+    store.registerPaths(panel, [{ callId: "call_io_1", savedPath }]);
+    assert.equal(panel.assets?.size ?? 0, 0, "CCUI must continue rejecting receiptless images");
+    assert.equal(store.resolveRef(panel, savedPath), null);
+    assert.equal(await store.readAsset(panel, savedPath), null);
+  }
+
+  // Part A2: symlinked .receipts dir -> native image still succeeds, nothing written outside, CCUI fails closed
+  {
+    const codexHome = path.join(root, "profile-fail");
+    const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
+    const outsideDir = path.join(root, "outside-receipts");
+    await fs.mkdir(generatedRoot, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.symlink(outsideDir, ccuiAssetReceiptsDirectory(generatedRoot));
+
+    const events = new EventEmitter();
+    const bridge = createImageHostBridge({
+      baseUrl: "http://127.0.0.1:1/v1",
+      codexHome,
+      imageEnabled: async () => true,
+      sendToCodex: value => events.emit("response", value),
+      fetchImpl: async () => Response.json({ data: [{ b64_json: png.toString("base64") }] }),
+    });
+    t.after(() => bridge.close());
+    await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+    await bridge.client({ id: 2, method: "thread/start", params: { cwd: workspace } });
+    bridge.codex({ id: 2, result: { thread: { id: "thread-fail", cwd: workspace } } });
+
+    const waiting = once(events, "response");
+    bridge.codex({
+      id: 3,
+      method: "item/tool/call",
+      params: { namespace: "ccdx_images", tool: "imagegen", threadId: "thread-fail", callId: "call_fail_1", arguments: { mode: "generate", prompt: "Fail" } },
+    });
+    const [{ result }] = await waiting;
+    assert.equal(result.success, true, "native imagegen still succeeds even when .receipts is rejected");
+    const { savedPath } = JSON.parse(result.contentItems[1].text);
+    assert.deepEqual(await fs.readFile(savedPath), png);
+    assert.deepEqual(await fs.readdir(outsideDir), [], "receipt must not be written through symlinked .receipts");
+
+    const store = createCcuiAssetStore({ env: { CODEX_HOME: codexHome } });
+    const panel = { scope: { sourceScope: "codex", sessionId: "session:thread-fail" } };
+    store.registerPaths(panel, [{ callId: "call_fail_1", savedPath }]);
+    assert.equal(panel.assets?.size ?? 0, 0, "CCUI must reject images with no valid receipt");
+  }
+
+  // Part B: user abort occurs right as receipt is written -> BOTH image and receipt are unlinked
+  {
+    const codexHome = path.join(root, "profile-abort");
+    const generatedRoot = path.join(codexHome, "generated_images", "ccdx");
+    const events = new EventEmitter();
+    let nowCalls = 0;
+    let bridge;
+    bridge = createImageHostBridge({
+      baseUrl: "http://127.0.0.1:1/v1",
+      codexHome,
+      imageEnabled: async () => true,
+      now: () => {
+        nowCalls += 1;
+        if (nowCalls === 2) {
+          // Interrupt after savedPath has been written, right as writeCcuiAssetReceipt is invoked.
+          bridge.client({ method: "turn/interrupt", params: { threadId: "thread-abort" } });
+        }
+        return 1700000005000 + nowCalls;
+      },
+      sendToCodex: value => events.emit("response", value),
+      fetchImpl: async () => Response.json({ data: [{ b64_json: png.toString("base64") }] }),
+    });
+    t.after(() => bridge.close());
+    await bridge.client({ id: 1, method: "initialize", params: { capabilities: { experimentalApi: true } } });
+    await bridge.client({ id: 2, method: "thread/start", params: { cwd: workspace } });
+    bridge.codex({ id: 2, result: { thread: { id: "thread-abort", cwd: workspace } } });
+
+    const waiting = once(events, "response");
+    bridge.codex({
+      id: 3,
+      method: "item/tool/call",
+      params: { namespace: "ccdx_images", tool: "imagegen", threadId: "thread-abort", callId: "call_abort_1", arguments: { mode: "generate", prompt: "Abort" } },
+    });
+    const [{ result }] = await waiting;
+    assert.equal(result.success, false);
+    assert.equal(nowCalls, 2);
+    const threadDir = path.join(generatedRoot, ccuiThreadHash("thread-abort"));
+    assert.deepEqual(await fs.readdir(threadDir), [], "saved image must be unlinked on abort");
+    assert.deepEqual(await fs.readdir(ccuiAssetReceiptsDirectory(generatedRoot)), [], "host receipt must also be unlinked on abort");
   }
 });

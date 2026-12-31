@@ -840,6 +840,7 @@ export function createResponsesHandler(options) {
           && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
           ? prepared.body.input.slice(prepared.currentInputStart)
           : prepared.body?.input,
+        assetInput: prepared.body?.input,
       });
       const ccuiProjection = !inlineCompacting && ccuiContext?.purpose === "conversation"
         && requestApplication(req.headers) === "codex_app"

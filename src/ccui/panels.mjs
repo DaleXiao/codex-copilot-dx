@@ -163,6 +163,23 @@ function findCcuiNodeById(nodes, id) {
   return null;
 }
 
+function hasInteractiveUiKey(nodes, key) {
+  if (!Array.isArray(nodes) || !isCcuiStateKey(key)) return false;
+  for (const node of nodes) {
+    if (!node || typeof node !== "object") continue;
+    if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion", "chart"].includes(node.type)) {
+      if (node.key === key) return true;
+      if (!isCcuiStateKey(node.key) && node.type !== "chart" && node.id === key) return true;
+    }
+    if (node.type === "button" && node.action && typeof node.action === "object") {
+      if (node.action.toggle === key) return true;
+      if (node.action.set && typeof node.action.set === "object" && Object.hasOwn(node.action.set, key)) return true;
+    }
+    if (Array.isArray(node.children) && hasInteractiveUiKey(node.children, key)) return true;
+  }
+  return false;
+}
+
 export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
   const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -547,6 +564,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 if (raw.patch?.set && Object.hasOwn(raw.patch.set, "value")) {
                   const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
                   if (patchedNode?.type === "metric" && isCcuiStateKey(patchedNode.key)
+                    && !hasInteractiveUiKey(validated.nodes, patchedNode.key)
                     && (typeof patchedNode.value === "boolean" || numeric(patchedNode.value) || typeof patchedNode.value === "string")) {
                     const changed = changedState(candidate, { [patchedNode.key]: patchedNode.value }, false);
                     const prevHad = Boolean(prevState && Object.hasOwn(prevState, patchedNode.key));

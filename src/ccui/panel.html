@@ -482,12 +482,36 @@
   const uiOptions = value => Array.isArray(value) ? value.slice(0, 32).map(item => typeof item === "string" || typeof item === "number"
     ? { label: String(item), value: item } : item && typeof item === "object" ? { label: item.label ?? String(item.value ?? ""), value: item.value } : null).filter(Boolean) : [];
 
-  function uiValue(value, depth = 0) {
+  function uiDerivedValue(key, depth, seen) {
+    if (depth > 8 || !Array.isArray(panel?.ui) || uiState.has(key) || seen?.has(key)) return undefined;
+    let expr = null, fallback = null;
+    function visit(node) {
+      if (expr || !node || typeof node !== "object") return;
+      if (node.value !== null && typeof node.value === "object" && !Array.isArray(node.value)) {
+        if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type)) {
+          const nodeKey = uiKey(node.key) ? node.key : uiKey(node.id) ? node.id : null;
+          if (nodeKey === key) { expr = node.value; return; }
+        } else if (!fallback && node.type !== "tabPanel" && node.key === key) {
+          fallback = node.value;
+        }
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    panel.ui.forEach(visit);
+    const target = expr ?? fallback;
+    if (!target) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(key);
+    const raw = uiValue(target, depth + 1, nextSeen);
+    return uiScalar(raw) ? uiNormalizeStateValue(key, raw) : undefined;
+  }
+
+  function uiValue(value, depth = 0, seen = null) {
     if (depth > 8 || value === null || typeof value !== "object") return typeof value === "string" && value.length <= 300000 || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) ? value : undefined;
     if (Array.isArray(value)) return undefined;
-    if (typeof value.ref === "string") return uiKey(value.ref) ? uiState.get(value.ref) : undefined;
+    if (typeof value.ref === "string") return uiKey(value.ref) ? (uiState.has(value.ref) ? uiState.get(value.ref) : uiDerivedValue(value.ref, depth, seen)) : undefined;
     if (!uiOperations.has(value.op) || !Array.isArray(value.args) || value.args.length > 12) return undefined;
-    const args = value.args.map(item => uiValue(item, depth + 1));
+    const args = value.args.map(item => uiValue(item, depth + 1, seen));
     if (value.op === "if") return args[0] ? args[1] : args[2];
     if (value.op === "and") return args.every(Boolean);
     if (value.op === "or") return args.some(Boolean);

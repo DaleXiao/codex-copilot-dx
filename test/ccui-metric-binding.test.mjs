@@ -358,3 +358,184 @@ test("CCUI control value expressions stay reactive until user edits, then user o
     remounted.cleanup();
   }
 });
+
+test("CCUI downstream expressions read expression-backed controls without saving until user edits, and guard against cycles", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const panel = panels.open({
+    title: "Derived Downstream Expressions",
+    ui: [
+      { id: "qtySlider", type: "slider", key: "quantity", label: "Quantity", min: 0, max: 100, step: 1, value: { ref: "price" } },
+      { id: "mTotal", type: "metric", label: "Doubled Quantity", value: { op: "multiply", args: [{ ref: "quantity" }, 2] } },
+      { id: "mSubtotal", type: "metric", key: "subtotal", label: "Subtotal", value: { op: "multiply", args: [{ ref: "price" }, 3] } },
+      { id: "mGrand", type: "metric", label: "Grand", value: { op: "add", args: [{ ref: "subtotal" }, 1] } },
+    ],
+    state: { price: 10 },
+  });
+  const saveCalls = harness => harness.sent.filter(msg => msg.method === "tools/call" && msg.params?.name === "save_state");
+  const projection = panels.projection();
+  const harness = await mountDynamic(html, panel);
+  try {
+    const root = harness.elements.get("ui-root");
+    await pollOnce(harness, panels, panel.job);
+
+    const sliderEl = findId(root, "ccui-ui-qtySlider");
+    assert.equal(sliderEl.value, "10");
+    assert.equal(metricText(root, "mTotal"), "20");
+    assert.equal(metricText(root, "mSubtotal"), "30");
+    assert.equal(metricText(root, "mGrand"), "31");
+    assert.equal(Object.hasOwn(harness.api.getState(), "quantity"), false);
+    assert.deepEqual([...harness.api.getDirty()], []);
+    assert.equal(saveCalls(harness).length, 0);
+
+    publish(projection, panel.job, { state: { price: 25 } });
+    harness.advanceTimers(300); await settle();
+    await pollOnce(harness, panels, panel.job);
+    harness.advanceTimers(250); await settle();
+
+    assert.equal(sliderEl.value, "25");
+    assert.equal(metricText(root, "mTotal"), "50");
+    assert.equal(metricText(root, "mSubtotal"), "75");
+    assert.equal(metricText(root, "mGrand"), "76");
+    assert.equal(Object.hasOwn(harness.api.getState(), "quantity"), false);
+    assert.deepEqual([...harness.api.getDirty()], []);
+    assert.equal(saveCalls(harness).length, 0);
+
+    sliderEl.value = "12";
+    sliderEl.dispatch("input");
+    assert.equal(metricText(root, "mTotal"), "24");
+    harness.advanceTimers(250); await settle();
+
+    const saves = saveCalls(harness);
+    assert.equal(saves.length, 1);
+    assert.deepEqual({ ...saves[0].params.arguments.state }, { quantity: 12 });
+    hostReply(harness, saves[0], panels.saveState(panel.job, saves[0].params.arguments.state));
+    await settle();
+
+    publish(projection, panel.job, { state: { price: 40 } });
+    harness.advanceTimers(300); await settle();
+    await pollOnce(harness, panels, panel.job);
+
+    assert.equal(sliderEl.value, "12");
+    assert.equal(metricText(root, "mTotal"), "24");
+    assert.equal(harness.api.getState().price, 40);
+    assert.equal(harness.api.getState().quantity, 12);
+  } finally {
+    harness.cleanup();
+  }
+
+  const cyclePanel = panels.open({
+    title: "Cyclic Derived Expressions",
+    ui: [
+      { id: "cycA", type: "slider", key: "a", label: "A", min: 1, max: 10, step: 1, value: { ref: "b" } },
+      { id: "cycB", type: "slider", key: "b", label: "B", min: 2, max: 10, step: 1, value: { ref: "a" } },
+      { id: "cycSelf", type: "input", key: "selfKey", label: "Self", value: { ref: "selfKey" } },
+      { id: "mCycA", type: "metric", label: "A x 2", value: { op: "multiply", args: [{ ref: "a" }, 2] } },
+      { id: "mCycSelf", type: "metric", label: "Self Mirror", value: { ref: "selfKey" } },
+      { id: "mHealthy", type: "metric", label: "Healthy", value: { op: "add", args: [{ ref: "base" }, 1] } },
+    ],
+    state: { base: 5 },
+  });
+  const cycleHarness = await mountDynamic(html, cyclePanel);
+  try {
+    const root = cycleHarness.elements.get("ui-root");
+    await pollOnce(cycleHarness, panels, cyclePanel.job);
+    assert.equal(findId(root, "ccui-ui-cycA").value, "1");
+    assert.equal(findId(root, "ccui-ui-cycB").value, "2");
+    assert.equal(findId(root, "ccui-ui-cycSelf").value, "");
+    assert.equal(metricText(root, "mCycA"), "");
+    assert.equal(metricText(root, "mCycSelf"), "");
+    assert.equal(metricText(root, "mHealthy"), "6");
+    assert.equal(saveCalls(cycleHarness).length, 0);
+  } finally {
+    cycleHarness.cleanup();
+  }
+});
+
+test("CCUI metric patch sharing key with an interactive control preserves saved control state while dedicated metric keys still sync", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const panel = panels.open({
+    title: "Shared Interactive Key Protection",
+    ui: [
+      { id: "qtySlider", type: "slider", key: "qty", label: "Quantity", min: 1, max: 10, step: 1, value: 2 },
+      { id: "m1", type: "metric", key: "qty", label: "Qty Metric", value: 2 },
+      { id: "mDedicated", type: "metric", key: "revenue", label: "Revenue", value: 100 },
+      { id: "revenue", type: "chart", kind: "bar", labels: ["Q1"], data: [{ label: "Q1", value: 100 }] },
+      { id: "acc1", type: "accordion", title: "Details", open: false, children: [
+        { id: "mAcc", type: "metric", key: "acc1", label: "Acc Open", value: false },
+      ] },
+      { id: "btnToggle", type: "button", label: "Toggle Flag", action: { toggle: "flag" } },
+      { id: "mFlag", type: "metric", key: "flag", label: "Flag", value: false },
+      { id: "btnSet", type: "button", label: "Set Mode", action: { set: { mode: "pro" } } },
+      { id: "mMode", type: "metric", key: "mode", label: "Mode", value: "basic" },
+      { id: "cInteractive", type: "chart", key: "selectedIdx", kind: "bar", labels: ["A", "B"], data: [{ label: "A", value: 1 }, { label: "B", value: 2 }] },
+      { id: "mChartSel", type: "metric", key: "selectedIdx", label: "Selected", value: 0 },
+    ],
+  });
+  const projection = panels.projection();
+
+  assert.deepEqual(
+    panels.saveState(panel.job, { qty: 7, acc1: true, flag: true, mode: "pro", selectedIdx: 1 }),
+    { status: "live", revision: 1 },
+  );
+
+  const mounted = await mountDynamic(html, panel);
+  try {
+    const root = mounted.elements.get("ui-root");
+    await pollOnce(mounted, panels, panel.job);
+    assert.equal(findId(root, "ccui-ui-qtySlider").value, "7");
+    assert.equal(metricText(root, "m1"), "7");
+    assert.equal(metricText(root, "mDedicated"), "100");
+
+    assert.equal(publish(projection, panel.job, { patch: { id: "m1", set: { value: 3 } } }).delta, "");
+    const sharedPatchRead = panels.read(panel.job, 1);
+    assert.equal(sharedPatchRead.revision, 2);
+    assert.equal(sharedPatchRead.state, undefined);
+    assert.equal(panels.read(panel.job, 0).state.qty, 7);
+
+    mounted.advanceTimers(300); await settle();
+    await pollOnce(mounted, panels, panel.job);
+    assert.equal(findId(root, "ccui-ui-qtySlider").value, "7");
+    assert.equal(metricText(root, "m1"), "7");
+    assert.equal(mounted.api.getState().qty, 7);
+
+    assert.equal(publish(projection, panel.job, { patch: { id: "mAcc", set: { value: false } } }).delta, "");
+    assert.equal(publish(projection, panel.job, { patch: { id: "mFlag", set: { value: false } } }).delta, "");
+    assert.equal(publish(projection, panel.job, { patch: { id: "mMode", set: { value: "basic" } } }).delta, "");
+    assert.equal(publish(projection, panel.job, { patch: { id: "mChartSel", set: { value: 0 } } }).delta, "");
+    const afterInteractivePatches = panels.read(panel.job, 0).state;
+    assert.equal(afterInteractivePatches.acc1, true);
+    assert.equal(afterInteractivePatches.flag, true);
+    assert.equal(afterInteractivePatches.mode, "pro");
+    assert.equal(afterInteractivePatches.selectedIdx, 1);
+
+    const revBeforeDedicated = panels.read(panel.job, 0).revision;
+    assert.equal(publish(projection, panel.job, { patch: { id: "mDedicated", set: { value: 250 } } }).delta, "");
+    const dedicatedRead = panels.read(panel.job, revBeforeDedicated);
+    assert.equal(dedicatedRead.revision, revBeforeDedicated + 1);
+    assert.equal(dedicatedRead.state.revenue, 250);
+    assert.equal(dedicatedRead.state.qty, 7);
+
+    mounted.advanceTimers(300); await settle();
+    await pollOnce(mounted, panels, panel.job);
+    assert.equal(findId(root, "ccui-ui-qtySlider").value, "7");
+    assert.equal(metricText(root, "m1"), "7");
+    assert.equal(metricText(root, "mDedicated"), "250");
+  } finally {
+    mounted.cleanup();
+  }
+
+  const remounted = await mountDynamic(html, panel);
+  try {
+    const root = remounted.elements.get("ui-root");
+    await pollOnce(remounted, panels, panel.job);
+    assert.equal(findId(root, "ccui-ui-qtySlider").value, "7");
+    assert.equal(metricText(root, "m1"), "7");
+    assert.equal(metricText(root, "mDedicated"), "250");
+    assert.equal(remounted.api.getState().qty, 7);
+    assert.equal(remounted.api.getState().revenue, 250);
+  } finally {
+    remounted.cleanup();
+  }
+});

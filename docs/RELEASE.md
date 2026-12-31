@@ -1,7 +1,7 @@
-# CCDX 1.8.7
+# CCDX 1.8.8
 
-- Stream interactive JSX panels with linked controls, charts, tables, diagrams, and session images through the experimental CCUI setting. When both features are enabled, CCDX routes structured interactions to CCUI and freeform visuals to native Visualize.
-- Keep saved choices when an older update arrives and retain eligible drafts when a layout changes. Keep keyed metrics and derived controls in sync, allow clearing numeric inputs, and accept larger encoded CCUI requests within panel limits.
-- Distinguish upstream request-size errors from context overflows so oversized image requests can use image reduction. Use the reported prompt limit for compaction when available and prevent retries after Responses output or panel updates have been committed.
+- Open your 2026 annual report from Settings → Other. Review activity by month, time of day, and model using retained local records. The closing note uses at most one call to your default Codex model, then CCDX saves the report on this device.
+- Keep CCUI tables up to date as data changes. Apply numeric limits before saving, preserve disabled choices, and keep rejected values from consuming a state slot.
+- Keep native generated images available when a CCUI receipt cannot be saved. CCUI checks the thread and the image host's receipt before displaying an image. Panel actions require a trusted host interaction, and rendering work is bounded.
 
-Unverified: End-to-end CCUI interaction in Codex Desktop, long conversations against live providers, and physical Windows hardware.
+Unverified: End-to-end use in a live Codex Desktop window, annual report copy generation against live providers, and physical Windows hardware.

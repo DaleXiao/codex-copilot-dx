@@ -747,6 +747,27 @@
     if (element.value !== next && (force || document.activeElement !== element)) element.value = next;
   }
 
+  function uiInteractiveKeys(nodes) {
+    const keys = new Set();
+    if (!Array.isArray(nodes)) return keys;
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type)) {
+        if (uiKey(node.key)) keys.add(node.key);
+        else if (node.type === "accordion" && uiKey(node.id)) keys.add(node.id);
+      }
+      if (node.type === "button" && node.action && typeof node.action === "object") {
+        if (node.action.set && typeof node.action.set === "object" && !Array.isArray(node.action.set)) {
+          for (const name of Object.keys(node.action.set)) if (uiKey(name)) keys.add(name);
+        }
+        if (uiKey(node.action.toggle)) keys.add(node.action.toggle);
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    nodes.forEach(visit);
+    return keys;
+  }
+
   function uiChartTable(entry, labels, series) {
     if (!entry.parts.data.open) return;
     const table = uiElement("table", "ui-table"), head = uiElement("thead"), body = uiElement("tbody");
@@ -1573,10 +1594,14 @@
     if (typeof patch.key !== "string") return false;
     let applied = true;
     if (uiRoot && Array.isArray(panel?.ui) && uiKey(patch.key) && uiScalar(patch.value)) {
-      if (uiAllowedKeys && !uiAllowedKeys.has(patch.key) && uiAllowedKeys.size < uiLimits.stateKeys) uiAllowedKeys.add(patch.key);
-      if (!uiAllowedKeys || uiAllowedKeys.has(patch.key)) {
-        if (panel.job) uiBackendStateKeys.add(patch.key);
-        applied = uiSetState(patch.key, patch.value, false);
+      if (uiInteractiveKeys(panel.ui).has(patch.key)) {
+        if (dirtyUiState.has(patch.key) && !uiStateEqual(uiState.get(patch.key), uiNormalizeStateValue(patch.key, patch.value))) applied = false;
+      } else {
+        if (uiAllowedKeys && !uiAllowedKeys.has(patch.key) && uiAllowedKeys.size < uiLimits.stateKeys) uiAllowedKeys.add(patch.key);
+        if (!uiAllowedKeys || uiAllowedKeys.has(patch.key)) {
+          if (panel.job) uiBackendStateKeys.add(patch.key);
+          applied = uiSetState(patch.key, patch.value, false);
+        }
       }
     }
     if (!metrics.has(patch.key)) {

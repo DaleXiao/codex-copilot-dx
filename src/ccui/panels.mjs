@@ -173,6 +173,29 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
   };
 }
 
+const INTERACTIVE_UI_CONTROLS = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"]);
+
+function interactiveUiKeys(nodes) {
+  const keys = new Set();
+  if (!Array.isArray(nodes)) return keys;
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (INTERACTIVE_UI_CONTROLS.has(node.type)) {
+      if (isCcuiStateKey(node.key)) keys.add(node.key);
+      else if (node.type === "accordion" && isCcuiStateKey(node.id)) keys.add(node.id);
+    }
+    if (node.type === "button" && node.action && typeof node.action === "object") {
+      if (node.action.set && typeof node.action.set === "object" && !Array.isArray(node.action.set)) {
+        for (const name of Object.keys(node.action.set)) if (isCcuiStateKey(name)) keys.add(name);
+      }
+      if (isCcuiStateKey(node.action.toggle)) keys.add(node.action.toggle);
+    }
+    if (Array.isArray(node.children)) node.children.forEach(visit);
+  }
+  nodes.forEach(visit);
+  return keys;
+}
+
 export function ccuiResponseOutcome(response) {
   if (!response || response.status !== "completed") return { status: "interrupted", continuation: null };
   let pendingCallIds = null;
@@ -519,7 +542,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   candidate.stateRevision = 0;
                   switchedFromProgram = true;
                 } else {
+                  const migratedFromLegacy = !Array.isArray(candidate.ui);
                   dynamicPanel(candidate);
+                  if (migratedFromLegacy) {
+                    uiChanged = true;
+                    if (Object.keys(candidate.state || {}).length > 0) stateChanged = true;
+                  }
                 }
                 if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
                   mergeUi(candidate, validated);
@@ -546,12 +574,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   candidate.stateKeys = nextKeys;
                   stateChanged = changedState(candidate, explicit || {}, false);
                 } else {
-                  dynamicPanel(candidate);
+                  if (!Array.isArray(candidate.ui)) throw Error("CCUI state requires a composable interface.");
                   const explicit = validateCcuiState(raw.state);
                   if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
                   if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
                   const accepted = validateCcuiState(explicit, candidate.stateKeys);
-                  stateChanged = changedState(candidate, accepted || {}, false);
+                  if (changedState(candidate, accepted || {}, false)) stateChanged = true;
                 }
               }
               if (uiChanged || stateChanged) {
@@ -591,7 +619,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           panel.totalUpdates += 1;
           panel.revision += 1;
           panel.rows.set(key, { revision: panel.revision, key, label: label.trim(), value });
-          if (Array.isArray(panel.ui) && isCcuiStateKey(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
+          if (Array.isArray(panel.ui) && isCcuiStateKey(key) && !interactiveUiKeys(panel.ui).has(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
             panel.stateKeys.add(key);
             if (changedState(panel, { [key]: value }, false)) panel.stateRevision = panel.revision;
           }

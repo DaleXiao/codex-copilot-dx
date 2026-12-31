@@ -458,3 +458,238 @@ test("Copilot exceeds-the-limit wording extracts the positive limit and separate
     assert.equal(classified?.[UPSTREAM_LIMIT_KIND], undefined, message);
   }
 });
+
+test("HTTP 413 payload/byte rejections and bare context prose never false-positive as context_length_exceeded", () => {
+  // Bare "context" nouns do not trigger context_length_exceeded across 400, 413, or 422.
+  for (const status of [400, 413, 422]) {
+    for (const payload of [
+      "Payload size exceeded in request context",
+      { error: { message: "Payload size exceeded in request context" } },
+      { error: { code: "payload_too_large", message: "Request body size exceeds limit in gateway context" } },
+      { error: { message: "Request exceeded timeout in execution context" } },
+    ]) {
+      assert.notEqual(
+        classifyUpstreamError(payload, status)?.code,
+        "context_length_exceeded",
+        `status=${status} payload=${JSON.stringify(payload)}`,
+      );
+    }
+  }
+
+  // HTTP 413 byte/payload/entity/Content-Length size rejections stay non-context unless explicit token/context-window wording is present in the overflow clause.
+  for (const message of [
+    "Payload exceeds maximum context size of 10 MB",
+    "Request body exceeds context limit (4 MiB)",
+    "Request entity too large: exceeds context size",
+    "Content-Length exceeds context budget (10485760 bytes)",
+    "Request exceeds 512 KiB context capacity",
+    "Request exceeds 2 GB context limit",
+    "Request exceeds 100 KB context size",
+    "Request exceeds 1 GiB context size",
+    "请求体超过上下文限制",
+    "Request body exceeds 20 MB; context window is 128000 tokens.",
+    "Request body exceeds 20 MB, and the context window is 128000 tokens.",
+    "Request body exceeds 20 MB, while the context window is 128000 tokens.",
+    "Request body exceeds 20 MB, context window is 128000 tokens.",
+    "Request body exceeds 20 MB (context window is 128000 tokens).",
+    "Request body exceeds 20 MB: context window is 128000 tokens.",
+    "Request body exceeds 20 MB — context window is 128000 tokens.",
+    "Request body exceeds 20 MB and the context window is 128000 tokens.",
+    "Request body exceeds maximum size, and the context window is 128000 tokens.",
+    "Request body exceeds maximum size and the context window is 128000 tokens.",
+    "Maximum context length is 128000 tokens; request body exceeds 20 MB.",
+    "The context window is 128000 tokens, and the request body exceeds 20 MB.",
+    "The context window is 128000 tokens, request body exceeds 20 MB.",
+    "The context window is 128000 tokens and the request body exceeds 20 MB.",
+    "Request body exceeds 20 MB. Context window is 128000 tokens.",
+    "Request body exceeds 20 MB\nContext window is 128000 tokens.",
+    "Payload exceeds context limit (4 MiB); context window is 128000 tokens.",
+    "Payload exceeds context limit (4 MiB), and the context window is 128000 tokens.",
+    "Payload exceeds context limit (4 MiB), context window is 128000 tokens.",
+    "Payload exceeds context limit (4 MiB), with context window of 128000 tokens.",
+    "Payload exceeds context limit (4 MiB), even though the context window is 128000 tokens.",
+    "Payload exceeds context limit (4 MiB) (context window is 128000 tokens).",
+    "Payload exceeds context limit (4 MiB) (context window: 128000 tokens).",
+    "Payload exceeds context limit (4 MiB) and the context window is 128000 tokens.",
+    "The context window is 128000 tokens, despite that the request is too large (20 MB).",
+    "请求体超过 20 MB；上下文窗口为 128000 tokens。",
+    "请求体超过 20 MB，上下文窗口为 128000 tokens。",
+    "请求体超过 20 MB（上下文窗口为 128000 tokens）。",
+    "上下文窗口为 128000 tokens，请求体超过 20 MB。",
+    "请求体超过 20 MB 且上下文窗口为 128000 tokens。",
+    "Context window is 128000 tokens.",
+  ]) {
+    assert.equal(classifyUpstreamError({ error: { message } }, 413), null, message);
+    assert.equal(classifyUpstreamError({ error: { code: "request_too_large", message } }, 413), null, `request_too_large: ${message}`);
+  }
+
+  // Informational background clauses and cross-clause payload errors do not classify as context_length_exceeded on 400/422 either.
+  for (const status of [400, 422]) {
+    for (const message of [
+      "Request body exceeds 20 MB; context window is 128000 tokens.",
+      "Request body exceeds 20 MB, and the context window is 128000 tokens.",
+      "The context window is 128000 tokens, and the request body exceeds 20 MB.",
+      "Request body exceeds 20 MB (context window is 128000 tokens).",
+      "Context window is 128000 tokens.",
+    ]) {
+      assert.equal(classifyUpstreamError({ error: { message } }, status), null, `${status} ${message}`);
+    }
+  }
+
+  // Structured 413 codes and legitimate context-window/prompt-token overflow messages remain intact.
+  assert.equal(
+    classifyUpstreamError({ error: { code: "context_window_exceeded", message: "too long" } }, 413)?.code,
+    "context_window_exceeded",
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { code: "context_length_exceeded", message: "Payload too large" } }, 413)?.code,
+    "context_length_exceeded",
+  );
+  const structuredPrompt413 = classifyUpstreamError({
+    error: { code: "model_max_prompt_tokens_exceeded", message: "prompt token count of 1118193 exceeds the limit of 872000" },
+  }, 413);
+  assert.equal(structuredPrompt413?.code, "context_length_exceeded");
+  assert.equal(structuredPrompt413?.maximum, 872000);
+  assert.equal(structuredPrompt413?.[UPSTREAM_LIMIT_KIND], "prompt");
+
+  for (const message of [
+    "Your input exceeds the context window of this model.",
+    "Prompt exceeds maximum context length",
+    "prompt token count of 1118193 exceeds the limit of 872000",
+    "Request payload exceeds the model's context window of 128000 tokens.",
+    "Request exceeds the model context window of 128000 tokens.",
+    "Request body exceeds 20 MB; prompt token count of 140000 exceeds the model context window of 128000 tokens.",
+    "Request body exceeds 20 MB, and prompt token count of 140000 exceeds the model context window of 128000 tokens.",
+    "Request body exceeds 20 MB (prompt token count of 140000 exceeds the model context window of 128000 tokens).",
+    "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.",
+    "This model's maximum context length is 128000 tokens, however your messages resulted in 140000 tokens.",
+    "Context length (128000 tokens) exceeded",
+    "Input token count: 140000 exceeds the limit of 128000.",
+    "Your input tokens, including tools, exceed the limit of 128000.",
+    "Your input tokens, system prompt, and tools exceed the limit of 128000.",
+    "Your request (prompt token count: 140000) exceeds the limit of 128000.",
+    "Your input exceeds the 128,000-token context window.",
+  ]) {
+    assert.equal(
+      classifyUpstreamError({ error: { code: "invalid_request_body", message } }, 413)?.code,
+      "context_length_exceeded",
+      message,
+    );
+  }
+
+  // Qualified Chinese and English context nouns still classify on 400.
+  for (const message of [
+    "Your request exceeds context limit",
+    "超过上下文窗口",
+    "超过上下文长度",
+  ]) {
+    assert.equal(classifyUpstreamError({ error: { message } }, 400)?.code, "context_length_exceeded", message);
+  }
+});
+
+test("maximum extraction refuses to truncate unit suffixes, percentages, or decimals while preserving exact integers", () => {
+  for (const [body, expectedCode] of [
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 128k" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 128K" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "maximum context length is 128k tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "maximum context length is 128K tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "at most 1m tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "at most 1M tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "at most 1 M tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 128 k tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 128,000k" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 10s" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 10ms" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 10 ms" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 50%" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "exceeds the limit of 50 %" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "maximum context length is 128.5 tokens" } }, "context_length_exceeded"],
+    [{ error: { code: "context_length_exceeded", message: "maximum number of tokens allowed (128k)" } }, "context_length_exceeded"],
+    [{ error: { message: "max_output_tokens invalid; at most 16k" } }, "output_limit_invalid"],
+  ]) {
+    const classified = classifyUpstreamError(body, 400);
+    assert.equal(classified?.code, expectedCode, JSON.stringify(body));
+    assert.equal(classified?.maximum, undefined, JSON.stringify(body));
+    assert.equal(classified?.[UPSTREAM_LIMIT_KIND], undefined, JSON.stringify(body));
+  }
+
+  // Exact integers, comma-separated integers, and parenthesized integers remain intact.
+  assert.equal(
+    classifyUpstreamError({ error: { code: "context_length_exceeded", message: "exceeds the limit of 872,000, please shorten input" } }, 400)?.maximum,
+    872000,
+  );
+  assert.equal(
+    classifyUpstreamError({ error: { message: "max_output_tokens invalid; at most 32,768." } }, 400)?.maximum,
+    32768,
+  );
+  const allowedParen = classifyUpstreamError({
+    error: { message: "The input token count (20000) exceeds the maximum number of tokens allowed (16000)." },
+  }, 400);
+  assert.equal(allowedParen?.maximum, 16000);
+  assert.equal(allowedParen?.[UPSTREAM_LIMIT_KIND], "prompt");
+});
+
+test("UPSTREAM_LIMIT_KIND tracks the clause that produced bounds.maximum in mixed context/prompt messages", () => {
+  // Explicit rejection limits win over generic descriptive maximum bounds and label prompt clauses as "prompt".
+  for (const body of [
+    { error: { code: "invalid_request_body", message: "The model context window is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "context_length_exceeded", message: "The model context window is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "context_window_exceeded", message: "The model context window is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "The model context window is 128000. Prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "The model context window is 128000 tokens, but prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Context window exceeded: prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "context_length_exceeded", message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "context_window_exceeded", message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens. Prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens, and prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens, but prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens, prompt token count of 140000 exceeds the limit of 16000." } },
+    { error: { code: "invalid_request_body", message: "Prompt token count of 140000 exceeds the limit of 16000, and the model context window is 128000 tokens." } },
+    { error: { code: "invalid_request_body", message: "Prompt token count of 140000 exceeds the limit of 16000, model context window is 128000 tokens." } },
+    { error: { code: "invalid_request_body", message: "Prompt token count of 140000 exceeds the limit of 16000 (model context window is 128000 tokens)." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens; the input token count (20000) exceeds the maximum number of tokens allowed (16000)." } },
+    { error: { code: "invalid_request_body", message: "Maximum context length is 128000 tokens, and the input token count (20000) exceeds the maximum number of tokens allowed (16000)." } },
+    { error: { code: "invalid_request_body", message: "The input token count (20000) exceeds the maximum number of tokens allowed (16000), and the model context window is 128000 tokens." } },
+  ]) {
+    const classified = classifyUpstreamError(body, 400);
+    assert.equal(classified?.maximum, 16000, JSON.stringify(body));
+    assert.equal(classified?.[UPSTREAM_LIMIT_KIND], "prompt", JSON.stringify(body));
+  }
+
+  // Structured error.maximum retains highest priority over all prose bound patterns.
+  const structuredOverridesMixed = classifyUpstreamError({
+    error: {
+      code: "context_length_exceeded",
+      maximum: 200000,
+      message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+    },
+  }, 400);
+  assert.equal(structuredOverridesMixed?.maximum, 200000);
+  assert.equal(structuredOverridesMixed?.[UPSTREAM_LIMIT_KIND], undefined);
+
+  const structuredPromptOverridesMixed = classifyUpstreamError({
+    error: {
+      code: "model_max_prompt_tokens_exceeded",
+      maximum: 64000,
+      message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+    },
+  }, 400);
+  assert.equal(structuredPromptOverridesMixed?.maximum, 64000);
+  assert.equal(structuredPromptOverridesMixed?.[UPSTREAM_LIMIT_KIND], "prompt");
+
+  // Context-only and context-window rejection bounds retain total-context semantics (UPSTREAM_LIMIT_KIND === undefined).
+  for (const [body, expectedMaximum] of [
+    [{ error: { code: "context_length_exceeded", message: "Maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens." } }, 128000],
+    [{ error: { type: "invalid_request_error", message: "Maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens." } }, 128000],
+    [{ error: { code: "context_window_exceeded", message: "Your request exceeds the context window limit of 16000 tokens." } }, 16000],
+    [{ error: { code: "invalid_request_body", message: "Your input exceeds the context window limit of 16000 tokens." } }, 16000],
+    [{ error: { code: "context_length_exceeded", message: "The input token count of 140000 exceeds the context window limit of 16000." } }, 16000],
+    [{ error: { code: "context_length_exceeded", message: "The model context window is 128000 tokens; prompt token count exceeds the context length limit of 16000." } }, 16000],
+    [{ error: { code: "context_length_exceeded", message: "Maximum context length is 128000 tokens; prompt token count exceeds the context length limit of 16000." } }, 16000],
+  ]) {
+    const classified = classifyUpstreamError(body, 400);
+    assert.equal(classified?.maximum, expectedMaximum, JSON.stringify(body));
+    assert.equal(classified?.[UPSTREAM_LIMIT_KIND], undefined, JSON.stringify(body));
+  }
+});

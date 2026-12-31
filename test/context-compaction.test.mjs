@@ -888,4 +888,92 @@ test("compaction budgets apply outputAllowance to contextWindow without subtract
     }, { status: 400 }),
     summarize: async () => ({ text: "must not run", usage: {} }),
   }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
+
+  // Unit-suffixed upstream limits (128k / 1M) are not truncated to 128/1 and fall back safely to catalog limits instead of 422.
+  for (const [label, payload] of [
+    ["exceeds 128k", { error: { code: "context_length_exceeded", message: "prompt token count exceeds the limit of 128k" } }],
+    ["maximum context length 128k", { error: { code: "context_length_exceeded", message: "This model's maximum context length is 128k tokens." } }],
+    ["at most 1M tokens", { error: { code: "context_length_exceeded", message: "Your input must be at most 1M tokens." } }],
+  ]) {
+    let calls = 0;
+    const response = await createContextCompactionService({ recordUsageFn() {} }).run({
+      body: history("verified work"),
+      protocol: "chat",
+      scope: `client:source:revision:suffixed-${label}`,
+      source: "github",
+      client: "codex",
+      promptLimit: 100_000,
+      contextWindow: 128_000,
+      outputAllowance: 12_000,
+      native: async () => ++calls === 1
+        ? Response.json(payload, { status: 400 })
+        : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+      summarize: async () => ({ text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } }),
+    });
+    assert.equal(response.status, 200, label);
+    assert.equal(calls, 2, label);
+  }
+
+  // Mixed context-window / maximum-context-length + prompt-limit messages tighten promptLimit only (without subtracting outputAllowance: 12000).
+  for (const [label, payload] of [
+    ["context window + prompt limit", {
+      error: {
+        code: "invalid_request_body",
+        message: "The model context window is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+      },
+    }],
+    ["maximum context length + prompt limit (invalid_request_body)", {
+      error: {
+        code: "invalid_request_body",
+        message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+      },
+    }],
+    ["maximum context length + prompt limit (context_length_exceeded)", {
+      error: {
+        code: "context_length_exceeded",
+        message: "Maximum context length is 128000 tokens; prompt token count of 140000 exceeds the limit of 16000.",
+      },
+    }],
+  ]) {
+    const mixedClauseChunkSizes = [];
+    const mixedClauseResponse = await createContextCompactionService({ recordUsageFn() {} }).run({
+      body: history("a".repeat(14_000)),
+      protocol: "chat",
+      scope: `client:source:revision:mixed-${label}`,
+      source: "github",
+      client: "codex",
+      promptLimit: 100_000,
+      contextWindow: 128_000,
+      outputAllowance: 12_000,
+      native: async () => mixedClauseChunkSizes.length === 0
+        ? Response.json(payload, { status: 400 })
+        : Response.json({ choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] }),
+      summarize: async (chunk) => {
+        mixedClauseChunkSizes.push(Buffer.byteLength(chunk));
+        return { text: "condensed", usage: { input_tokens: 5, output_tokens: 2 } };
+      },
+    });
+    assert.equal(mixedClauseResponse.status, 200, label);
+    // Two segment summaries + one combine summary confirms 16000 tightened promptLimit without failing 422 against outputAllowance: 12000.
+    assert.equal(mixedClauseChunkSizes.length, 3, label);
+  }
+
+  // Context-only multi-sentence OpenAI maximum context length still tightens contextWindow and subtracts outputAllowance (16000 - 12000 - 4096 < 1024 -> 422).
+  await assert.rejects(() => createContextCompactionService({ recordUsageFn() {} }).run({
+    body: history("verified work"),
+    protocol: "chat",
+    scope: "client:source:revision:context-only-multi-sentence",
+    source: "github",
+    client: "codex",
+    promptLimit: 25_000,
+    contextWindow: 32_000,
+    outputAllowance: 12_000,
+    native: async () => Response.json({
+      error: {
+        type: "invalid_request_error",
+        message: "Maximum context length is 16000 tokens. However, your messages resulted in 20000 tokens.",
+      },
+    }, { status: 400 }),
+    summarize: async () => ({ text: "must not run", usage: {} }),
+  }), { code: "ccdx_compaction_budget_unavailable", statusCode: 422 });
 });

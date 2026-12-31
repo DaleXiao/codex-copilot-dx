@@ -203,6 +203,111 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
 }
 
 const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
+const CLAUSE_BOUNDARY_PATTERN = /(?:[;；\r\n]+|[.!?]+(?:\s+|$)|[。！？]+)/;
+const CLAUSE_BOUNDARY_GLOBAL_PATTERN = new RegExp(CLAUSE_BOUNDARY_PATTERN.source, "g");
+const CLAUSE_HARD_SPLIT_PATTERN = /(?:[;；\r\n]+|[.!?]+(?:\s+|$)|[。！？，|]+|\s+[—–-]\s+|[:：]\s*(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:context[\s_-]+(?:length|window)|(?:input|prompt)\s+tokens?(?:\s+count)?|request[\s_-]+(?:body|entity|size)|http[\s_-]+body|payload|body|content[\s_-]*length|size)\b|上下文|请求体)|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:context[\s_-]+(?:length|window)\s+(?:is|are|was|were)\b|(?:request[\s_-]+(?:body|entity|size)|http[\s_-]+body|payload|body)\s+(?:exceed(?:s|ed|ing)?|is\s+too\s+(?:big|large))\b|(?:input|prompt)\s+tokens?(?:\s+count)?\s+(?:of\s+\d[\d,]*\s+)?exceed(?:s|ed|ing)?\b)))/i;
+const CLAUSE_PREDICATE_PATTERN = /(?:\b(?:is|are|was|were|has|have|had|exceed(?:s|ed|ing)?|rejected|failed|too\s+(?:long|large|big|many))\b|[><=]|超过?|太大|过长|过大)/i;
+const PARENTHETICAL_CLAUSE_PATTERN = /[（(]([^()（）]{1,240})[)）]/g;
+const PARENTHETICAL_HAS_CLAUSE_PREDICATE = /(?:\b(?:is|are|was|were|exceed(?:s|ed|ing)?|too\s+(?:long|large))\b|(?:\bcontext[\s_-]*(?:length|window)|上下文(?:长度|窗口)?)\s*[:：]|(?:为|是|超过?))/i;
+const EXTRACT_PREFIX_SEPARATOR_GLOBAL_PATTERN = /(?:[:：]|[，|]+|\s+[—–-]\s+|,\s+(?:(?:and|but|yet|so|nor|or|however|while|whereas|although|though)\b)?|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:input|prompt)\s+tokens?(?:\s+count)?\b))/gi;
+const EXTRACT_SUFFIX_SEPARATOR_PATTERN = /(?:[，|]+|\s+[—–-]\s+|,\s+(?!(?:which|that)\b)|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}context[\s_-]+(?:length|window)\s+(?:is|are|was|were)\b))/i;
+const CLAUSE_CONTEXT_OVERFLOW_PROSE_TEXT = /(?:context[\s_-]+(?:length|window)|(?:input|prompt)\s+tokens?|(?:input|prompt)\s+token\s+count|上下文)(?:(?!\b(?:[kmgt]i?b|bytes?)\b|\b(?:payload|request[\s_-]+body|http[\s_-]+body|body[\s_-]+(?:size|length|limit)|(?:request[\s_-]+)?entity|content[\s_-]*length|request[\s_-]+size)\b|请求体|负载大小|实体过大|字节).){0,80}(?:exceed(?!\w*\s+(?:the\s+)?(?:(?:maximum|max|allowed)\s+)?\d[\d.,]*\s*(?:[kmgt]i?b|bytes?)\b)|too (?:long|large)|超(?!过?\s*\d[\d.,]*\s*(?:[kmgt]i?b|bytes?|字节))|超过(?!\s*\d[\d.,]*\s*(?:[kmgt]i?b|bytes?|字节)))|(?:exceed|超)(?:(?!,\s|[:：]|\b(?:[kmgt]i?b|bytes?)\b).){0,60}(?:\bcontext[\s_-]*(?:length|window|limit|size|budget|capacity|tokens?)\b(?!\s+(?:is|are|was|were)\b)|上下文(?:长度|窗口|上限|限制)(?!\s*(?:为|是)))|\bprompt is too long\b/i;
+const MULTI_SENTENCE_CONTEXT_OVERFLOW_PROSE_TEXT = /maximum context length is \d[\d,]{0,11}(?:\.\d+)?[km]? tokens[\s\S]{0,80}resulted in \d[\d,]{0,11}(?:\.\d+)?[km]? tokens/i;
+const HTTP_413_PAYLOAD_OR_BYTE_SIZE_TEXT = /(?:(?:\b\d[\d.,]*\s*|\b)(?:[kmgt]i?b|bytes?)\b|\b(?:payload|request[\s_-]+body|http[\s_-]+body|body[\s_-]+(?:size|length|limit)|(?:request[\s_-]+)?entity|content[\s_-]*length|request[\s_-]+size)\b|请求体|负载大小|实体过大|字节)/i;
+const EXPLICIT_TOKEN_OR_CONTEXT_WINDOW_TEXT = /(?:\b(?:tokens?|context[\s_-]*(?:length|window))\b|上下文(?:长度|窗口))/i;
+const MAXIMUM_ALLOWED_TOKENS_PATTERN = /maximum number of tokens allowed\s*\(\s*(\d(?:,?\d){0,11})(?![\da-zA-Z_%])(?!,\d)(?!\.\d)\s*\)/i;
+const MAXIMUM_BOUND_PATTERN = /(?:maximum(?: (?:context length|number of tools|tokens))?(?: is| of)?|at most|must be (?:less than or equal to|<=)|最多|上限(?:为)?)\s*[:=]?\s*(\d(?:,?\d){0,11})(?![\da-zA-Z_%])(?!,\d)(?!\.\d)(?!\s*(?:[kmgt](?:i?b)?|bytes?|m?s)\b)(?!\s*%)/i;
+const EXCEED_LIMIT_BOUND_PATTERN = /(?:exceed(?:s|ed|ing)?|over)\s+(?:the\s+)?(?:(?:model(?:'s)?|maximum|max|allowed|context(?:\s+(?:window|length))?|prompt|input|output|token|tokens|tool|tools)\s+){0,4}limit(?:\s+of)?\s*[:=]?\s*(\d(?:,?\d){0,11})(?![\da-zA-Z_%])(?!,\d)(?!\.\d)(?!\s*(?:[kmgt](?:i?b)?|bytes?|m?s)\b)(?!\s*%)/i;
+const CLAUSE_PROMPT_LIMIT_TEXT = /\b(?:input|prompt)\s+(?:tokens?(?:\s+(?:count|limit))?|limit)\b/i;
+const CLAUSE_CONTEXT_LIMIT_TEXT = /\bcontext[\s_-]+(?:length|window)\b/i;
+
+function splitProseClauses(text) {
+  const extracted = [];
+  const stripped = text.replace(PARENTHETICAL_CLAUSE_PATTERN, (full, inner) => {
+    if (!PARENTHETICAL_HAS_CLAUSE_PREDICATE.test(inner)) return full;
+    extracted.push(inner);
+    return " ";
+  });
+  const clauses = [];
+  for (const segment of [stripped, ...extracted]) {
+    for (const part of segment.split(CLAUSE_HARD_SPLIT_PATTERN)) {
+      let current = "";
+      for (const piece of part.split(/,\s+/)) {
+        const trimmed = piece.trim();
+        if (!trimmed) continue;
+        if (!current) {
+          current = trimmed;
+        } else if (CLAUSE_PREDICATE_PATTERN.test(current)) {
+          clauses.push(current);
+          current = trimmed;
+        } else {
+          current = `${current}, ${trimmed}`;
+        }
+      }
+      if (current) clauses.push(current);
+    }
+  }
+  return clauses;
+}
+
+function isContextOverflowProse(text, status) {
+  if (MULTI_SENTENCE_CONTEXT_OVERFLOW_PROSE_TEXT.test(text)) return true;
+  for (const clause of splitProseClauses(text)) {
+    if (status === 413
+      && HTTP_413_PAYLOAD_OR_BYTE_SIZE_TEXT.test(clause)
+      && !EXPLICIT_TOKEN_OR_CONTEXT_WINDOW_TEXT.test(clause)) {
+      continue;
+    }
+    if (CLAUSE_CONTEXT_OVERFLOW_PROSE_TEXT.test(clause)) return true;
+  }
+  return false;
+}
+
+function extractMatchClause(text, match) {
+  const matchStart = match.index;
+  const matchEnd = matchStart + match[0].length;
+  const before = text.slice(0, matchStart);
+  const after = text.slice(matchEnd);
+
+  let start = 0;
+  for (const boundary of before.matchAll(CLAUSE_BOUNDARY_GLOBAL_PATTERN)) {
+    start = boundary.index + boundary[0].length;
+  }
+
+  let end = text.length;
+  const afterBoundary = CLAUSE_BOUNDARY_PATTERN.exec(after);
+  if (afterBoundary) end = matchEnd + afterBoundary.index;
+
+  let clause = text.slice(start, end);
+  const suffixInClause = text.slice(matchEnd, end);
+  const suffixSeparator = EXTRACT_SUFFIX_SEPARATOR_PATTERN.exec(suffixInClause);
+  if (suffixSeparator) {
+    const trimmed = text.slice(start, matchEnd + suffixSeparator.index);
+    if (CLAUSE_PROMPT_LIMIT_TEXT.test(trimmed) || CLAUSE_CONTEXT_LIMIT_TEXT.test(trimmed)) {
+      end = matchEnd + suffixSeparator.index;
+      clause = trimmed;
+    }
+  }
+  for (const paren of text.slice(matchEnd, end).matchAll(PARENTHETICAL_CLAUSE_PATTERN)) {
+    if (!PARENTHETICAL_HAS_CLAUSE_PREDICATE.test(paren[1])) continue;
+    const trimmed = text.slice(start, matchEnd + paren.index);
+    if (CLAUSE_PROMPT_LIMIT_TEXT.test(trimmed) || CLAUSE_CONTEXT_LIMIT_TEXT.test(trimmed)) {
+      end = matchEnd + paren.index;
+      clause = trimmed;
+    }
+    break;
+  }
+
+  const prefixInClause = text.slice(start, matchStart);
+  const separators = [...prefixInClause.matchAll(EXTRACT_PREFIX_SEPARATOR_GLOBAL_PATTERN)];
+  for (let i = separators.length - 1; i >= 0; i--) {
+    const subClause = clause.slice(separators[i].index + separators[i][0].length);
+    if (CLAUSE_PROMPT_LIMIT_TEXT.test(subClause) || CLAUSE_CONTEXT_LIMIT_TEXT.test(subClause)) {
+      return subClause;
+    }
+  }
+  return clause;
+}
 
 export function classifyUpstreamError(value,status){
   const error=value?.error??value,text=typeof error==="string"?error:typeof error?.message==="string"?error.message:"";
@@ -224,7 +329,7 @@ export function classifyUpstreamError(value,status){
     if([400,403,422].includes(status)&&(CONTENT_FILTER_REJECTION_TEXT.test(text)||/(?:output|response|request|content|prompt|message).{0,40}(?:blocked|rejected|flagged|filtered).{0,40}(?:content filter(?:ing)?|usage policy|safety policy|content(?: management)? policy|safeguards?)|(?:violat(?:es?|ing)|against).{0,25}(?:our |the )?(?:usage|content|safety) policy|\bcontent_policy_violation\b/i.test(text)))code="content_policy_violation";
     else if(isAnthropicThinkingBindingMismatchError(status,text))code="thinking_binding_mismatch";
     else if([400,413,422].includes(status)&&range&&Number(range[1])>0&&Number(range[1])<=100000000)code="input_length_invalid";
-    else if([400,413,422].includes(status)&&/(context (?:length|window)|(?:input|prompt) tokens?|(?:input|prompt) token count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:context|上下文)|\bprompt is too long\b|maximum context length is \d[\d,]{0,11} tokens.{0,80}resulted in \d[\d,]{0,11} tokens/i.test(text))code="context_length_exceeded";
+    else if([400,413,422].includes(status)&&isContextOverflowProse(text,status))code="context_length_exceeded";
     else if([400,422].includes(status)&&/max_(?:completion_)?tokens|max_output_tokens|output token limit|输出.{0,12}(?:上限|限制)/i.test(text)&&/(?:maximum|at most|less than|exceed|between|invalid|unsupported|最多|超过|不支持)/i.test(text))code="output_limit_invalid";
     else if([400,422].includes(status)&&/(?:too many|maximum number of|at most).{0,40}tools|工具.{0,20}(?:过多|超过)/i.test(text))code="tool_limit_exceeded";
     else if([400,422].includes(status)&&/(?:effort|thinking|reasoning).{0,60}(?:not support|unsupported)|not support.{0,60}(?:effort|thinking|reasoning)/i.test(text))code="reasoning_parameter_unsupported";
@@ -269,23 +374,35 @@ export function classifyUpstreamError(value,status){
       : !param && inputSchemaParam && ["invalid_request_error", "unsupported_parameter"].includes(selected.code) ? inputSchemaParam
         : undefined;
   const bounds = {};
+  let maximumMatch = null;
   if (selected.code === "input_length_invalid" && range && Number(range[1]) > 0 && Number(range[1]) <= 100000000) bounds.maximum = Number(range[1]);
   if (["input_length_invalid", "output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)
     && Number.isSafeInteger(error?.maximum) && error.maximum > 0 && error.maximum <= 100000000) bounds.maximum = error.maximum;
   if (!bounds.maximum && ["output_limit_invalid", "tool_limit_exceeded", "context_length_exceeded", "context_window_exceeded"].includes(selected.code)) {
-    const maximum = /maximum number of tokens allowed\s*\((\d[\d,]{0,11})\)/i.exec(text)?.[1]
-      || /(?:maximum(?: (?:context length|number of tools|tokens))?(?: is| of)?|at most|must be (?:less than or equal to|<=)|最多|上限(?:为)?)\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])(?!\.\d)(?!\s*(?:[kmgt]i?b|bytes?)\b)/i.exec(text)?.[1]
-      || /(?:exceed(?:s|ed|ing)?|over)\s+(?:the\s+)?(?:(?:model(?:'s)?|maximum|max|allowed|context(?:\s+window)?|prompt|input|output|token|tokens|tool|tools)\s+){0,4}limit(?:\s+of)?\s*[:=]?\s*(\d[\d,]{0,11})(?![\d,])(?!\.\d)(?!\s*(?:[kmgt]i?b|bytes?)\b)/i.exec(text)?.[1];
-    const n = maximum && Number(maximum.replaceAll(",", ""));
-    if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) bounds.maximum = n;
+    const match = MAXIMUM_ALLOWED_TOKENS_PATTERN.exec(text)
+      || EXCEED_LIMIT_BOUND_PATTERN.exec(text)
+      || MAXIMUM_BOUND_PATTERN.exec(text);
+    const n = match && Number(match[1].replaceAll(",", ""));
+    if (Number.isSafeInteger(n) && n > 0 && n <= 100000000) {
+      bounds.maximum = n;
+      maximumMatch = match;
+    }
   }
   const result = { ...selected, ...(param || inferred ? { parameter: param || inferred } : {}), ...bounds,
     message: selected.code === "input_length_invalid" && bounds.maximum ? `Range of input length should be [1, ${bounds.maximum}].`
       : selected.message + (param ? " Parameter: " + param + "." : "") + (bounds.maximum ? " Reported maximum: " + bounds.maximum + "." : "") };
+  const maximumClause = maximumMatch ? extractMatchClause(text, maximumMatch) : null;
   const promptMaximum = bounds.maximum !== undefined && (
     selected.code === "input_length_invalid"
     || rawCodes.includes("model_max_prompt_tokens_exceeded")
-    || (selected.code === "context_length_exceeded" && !/\bcontext\s+(?:length|window)\b/i.test(text) && /\b(?:input|prompt)\s+token(?:s|\s+count)\b/i.test(text))
+    || (maximumClause !== null
+      && ["context_length_exceeded", "context_window_exceeded"].includes(selected.code)
+      && !CLAUSE_CONTEXT_LIMIT_TEXT.test(maximumClause)
+      && CLAUSE_PROMPT_LIMIT_TEXT.test(maximumClause))
+    || (maximumClause === null
+      && selected.code === "context_length_exceeded"
+      && !CLAUSE_CONTEXT_LIMIT_TEXT.test(text)
+      && CLAUSE_PROMPT_LIMIT_TEXT.test(text))
   );
   if (promptMaximum) Object.defineProperty(result, UPSTREAM_LIMIT_KIND, { value: "prompt" });
   return result;

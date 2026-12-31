@@ -781,6 +781,7 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
     { error: { code: "invalid_request_body", message: "Your input exceeds the context window of this model." } },
     { error: { code: "invalid_request_body", message: "Request exceeds the model context window of 128000 tokens." } },
     { error: { code: "invalid_request_body", message: "Request body exceeds 20 MB; prompt token count of 140000 exceeds the model context window of 128000 tokens." } },
+    { error: { code: "invalid_request_body", message: "Request body exceeds 20 MB, and prompt token count of 140000 exceeds the model context window of 128000 tokens." } },
   ];
 
   for (const stream of [true, false]) {
@@ -905,13 +906,23 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
       contentType: "application/json",
     },
     {
-      label: "cross-clause 413 body size with informational context window",
-      body: JSON.stringify({ error: { message: "Request body exceeds 20 MB; context window is 128000 tokens." } }),
+      label: "cross-clause 413 body size with informational context window (semicolon)",
+      body: JSON.stringify({ error: { code: "request_too_large", message: "Request body exceeds 20 MB; context window is 128000 tokens." } }),
+      contentType: "application/json",
+    },
+    {
+      label: "cross-clause 413 body size with informational context window (comma and)",
+      body: JSON.stringify({ error: { code: "request_too_large", message: "Request body exceeds 20 MB, and the context window is 128000 tokens." } }),
+      contentType: "application/json",
+    },
+    {
+      label: "cross-clause 413 body size with informational context window (comma splice)",
+      body: JSON.stringify({ error: { code: "request_too_large", message: "Request body exceeds 20 MB, context window is 128000 tokens." } }),
       contentType: "application/json",
     },
     {
       label: "cross-clause 413 payload context limit with informational context window",
-      body: JSON.stringify({ error: { message: "Payload exceeds context limit (4 MiB); context window is 128000 tokens." } }),
+      body: JSON.stringify({ error: { message: "Payload exceeds context limit (4 MiB), and the context window is 128000 tokens." } }),
       contentType: "application/json",
     },
   ]) {
@@ -962,6 +973,9 @@ test("Chat-bridged HTTP 413 explicit context overflow skips image retries and ce
     }),
     JSON.stringify({
       error: { code: "payload_too_large", message: "Request body exceeds 20 MB; context window is 128000 tokens." },
+    }),
+    JSON.stringify({
+      error: { code: "request_too_large", message: "Request body exceeds 20 MB, and the context window is 128000 tokens." },
     }),
   ]) {
     const stream413 = await invokeAdapter({

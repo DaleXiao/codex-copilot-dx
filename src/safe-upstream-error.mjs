@@ -205,7 +205,13 @@ export function isResponsesCompactionInputRejection(status, text, { value, class
 const GENERIC_STRUCTURED_CODES = new Set(["invalid_request_error", "unsupported_parameter"]);
 const CLAUSE_BOUNDARY_PATTERN = /(?:[;；\r\n]+|[.!?]+(?:\s+|$)|[。！？]+)/;
 const CLAUSE_BOUNDARY_GLOBAL_PATTERN = new RegExp(CLAUSE_BOUNDARY_PATTERN.source, "g");
-const CLAUSE_CONTEXT_OVERFLOW_PROSE_TEXT = /(?:context[\s_-]+(?:length|window)|(?:input|prompt)\s+tokens?|(?:input|prompt)\s+token\s+count|上下文).{0,80}(?:exceed|too (?:long|large)|超|超过)|(?:exceed|超).{0,60}(?:\bcontext[\s_-]*(?:length|window|limit|size|budget|capacity|tokens?)\b|上下文(?:长度|窗口|上限|限制))|\bprompt is too long\b/i;
+const CLAUSE_HARD_SPLIT_PATTERN = /(?:[;；\r\n]+|[.!?]+(?:\s+|$)|[。！？，|]+|\s+[—–-]\s+|[:：]\s*(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:context[\s_-]+(?:length|window)|(?:input|prompt)\s+tokens?(?:\s+count)?|request[\s_-]+(?:body|entity|size)|http[\s_-]+body|payload|body|content[\s_-]*length|size)\b|上下文|请求体)|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:context[\s_-]+(?:length|window)\s+(?:is|are|was|were)\b|(?:request[\s_-]+(?:body|entity|size)|http[\s_-]+body|payload|body)\s+(?:exceed(?:s|ed|ing)?|is\s+too\s+(?:big|large))\b|(?:input|prompt)\s+tokens?(?:\s+count)?\s+(?:of\s+\d[\d,]*\s+)?exceed(?:s|ed|ing)?\b)))/i;
+const CLAUSE_PREDICATE_PATTERN = /(?:\b(?:is|are|was|were|has|have|had|exceed(?:s|ed|ing)?|rejected|failed|too\s+(?:long|large|big|many))\b|[><=]|超过?|太大|过长|过大)/i;
+const PARENTHETICAL_CLAUSE_PATTERN = /[（(]([^()（）]{1,240})[)）]/g;
+const PARENTHETICAL_HAS_CLAUSE_PREDICATE = /(?:\b(?:is|are|was|were|exceed(?:s|ed|ing)?|too\s+(?:long|large))\b|(?:\bcontext[\s_-]*(?:length|window)|上下文(?:长度|窗口)?)\s*[:：]|(?:为|是|超过?))/i;
+const EXTRACT_PREFIX_SEPARATOR_GLOBAL_PATTERN = /(?:[:：]|[，|]+|\s+[—–-]\s+|,\s+(?:(?:and|but|yet|so|nor|or|however|while|whereas|although|though)\b)?|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}(?:input|prompt)\s+tokens?(?:\s+count)?\b))/gi;
+const EXTRACT_SUFFIX_SEPARATOR_PATTERN = /(?:[，|]+|\s+[—–-]\s+|,\s+(?!(?:which|that)\b)|\s+(?:and|but|while|whereas|although|though)\s+(?=(?:(?:the|this|that|your|our|its|model(?:'s)?|maximum|max)\s+){0,4}context[\s_-]+(?:length|window)\s+(?:is|are|was|were)\b))/i;
+const CLAUSE_CONTEXT_OVERFLOW_PROSE_TEXT = /(?:context[\s_-]+(?:length|window)|(?:input|prompt)\s+tokens?|(?:input|prompt)\s+token\s+count|上下文)(?:(?!\b(?:[kmgt]i?b|bytes?)\b|\b(?:payload|request[\s_-]+body|http[\s_-]+body|body[\s_-]+(?:size|length|limit)|(?:request[\s_-]+)?entity|content[\s_-]*length|request[\s_-]+size)\b|请求体|负载大小|实体过大|字节).){0,80}(?:exceed(?!\w*\s+(?:the\s+)?(?:(?:maximum|max|allowed)\s+)?\d[\d.,]*\s*(?:[kmgt]i?b|bytes?)\b)|too (?:long|large)|超(?!过?\s*\d[\d.,]*\s*(?:[kmgt]i?b|bytes?|字节))|超过(?!\s*\d[\d.,]*\s*(?:[kmgt]i?b|bytes?|字节)))|(?:exceed|超)(?:(?!,\s|[:：]|\b(?:[kmgt]i?b|bytes?)\b).){0,60}(?:\bcontext[\s_-]*(?:length|window|limit|size|budget|capacity|tokens?)\b(?!\s+(?:is|are|was|were)\b)|上下文(?:长度|窗口|上限|限制)(?!\s*(?:为|是)))|\bprompt is too long\b/i;
 const MULTI_SENTENCE_CONTEXT_OVERFLOW_PROSE_TEXT = /maximum context length is \d[\d,]{0,11}(?:\.\d+)?[km]? tokens[\s\S]{0,80}resulted in \d[\d,]{0,11}(?:\.\d+)?[km]? tokens/i;
 const HTTP_413_PAYLOAD_OR_BYTE_SIZE_TEXT = /(?:(?:\b\d[\d.,]*\s*|\b)(?:[kmgt]i?b|bytes?)\b|\b(?:payload|request[\s_-]+body|http[\s_-]+body|body[\s_-]+(?:size|length|limit)|(?:request[\s_-]+)?entity|content[\s_-]*length|request[\s_-]+size)\b|请求体|负载大小|实体过大|字节)/i;
 const EXPLICIT_TOKEN_OR_CONTEXT_WINDOW_TEXT = /(?:\b(?:tokens?|context[\s_-]*(?:length|window))\b|上下文(?:长度|窗口))/i;
@@ -215,10 +221,38 @@ const EXCEED_LIMIT_BOUND_PATTERN = /(?:exceed(?:s|ed|ing)?|over)\s+(?:the\s+)?(?
 const CLAUSE_PROMPT_LIMIT_TEXT = /\b(?:input|prompt)\s+(?:tokens?(?:\s+(?:count|limit))?|limit)\b/i;
 const CLAUSE_CONTEXT_LIMIT_TEXT = /\bcontext[\s_-]+(?:length|window)\b/i;
 
+function splitProseClauses(text) {
+  const extracted = [];
+  const stripped = text.replace(PARENTHETICAL_CLAUSE_PATTERN, (full, inner) => {
+    if (!PARENTHETICAL_HAS_CLAUSE_PREDICATE.test(inner)) return full;
+    extracted.push(inner);
+    return " ";
+  });
+  const clauses = [];
+  for (const segment of [stripped, ...extracted]) {
+    for (const part of segment.split(CLAUSE_HARD_SPLIT_PATTERN)) {
+      let current = "";
+      for (const piece of part.split(/,\s+/)) {
+        const trimmed = piece.trim();
+        if (!trimmed) continue;
+        if (!current) {
+          current = trimmed;
+        } else if (CLAUSE_PREDICATE_PATTERN.test(current)) {
+          clauses.push(current);
+          current = trimmed;
+        } else {
+          current = `${current}, ${trimmed}`;
+        }
+      }
+      if (current) clauses.push(current);
+    }
+  }
+  return clauses;
+}
+
 function isContextOverflowProse(text, status) {
   if (MULTI_SENTENCE_CONTEXT_OVERFLOW_PROSE_TEXT.test(text)) return true;
-  for (const clause of text.split(CLAUSE_BOUNDARY_PATTERN)) {
-    if (!clause) continue;
+  for (const clause of splitProseClauses(text)) {
     if (status === 413
       && HTTP_413_PAYLOAD_OR_BYTE_SIZE_TEXT.test(clause)
       && !EXPLICIT_TOKEN_OR_CONTEXT_WINDOW_TEXT.test(clause)) {
@@ -244,9 +278,28 @@ function extractMatchClause(text, match) {
   const afterBoundary = CLAUSE_BOUNDARY_PATTERN.exec(after);
   if (afterBoundary) end = matchEnd + afterBoundary.index;
 
-  const clause = text.slice(start, end);
+  let clause = text.slice(start, end);
+  const suffixInClause = text.slice(matchEnd, end);
+  const suffixSeparator = EXTRACT_SUFFIX_SEPARATOR_PATTERN.exec(suffixInClause);
+  if (suffixSeparator) {
+    const trimmed = text.slice(start, matchEnd + suffixSeparator.index);
+    if (CLAUSE_PROMPT_LIMIT_TEXT.test(trimmed) || CLAUSE_CONTEXT_LIMIT_TEXT.test(trimmed)) {
+      end = matchEnd + suffixSeparator.index;
+      clause = trimmed;
+    }
+  }
+  for (const paren of text.slice(matchEnd, end).matchAll(PARENTHETICAL_CLAUSE_PATTERN)) {
+    if (!PARENTHETICAL_HAS_CLAUSE_PREDICATE.test(paren[1])) continue;
+    const trimmed = text.slice(start, matchEnd + paren.index);
+    if (CLAUSE_PROMPT_LIMIT_TEXT.test(trimmed) || CLAUSE_CONTEXT_LIMIT_TEXT.test(trimmed)) {
+      end = matchEnd + paren.index;
+      clause = trimmed;
+    }
+    break;
+  }
+
   const prefixInClause = text.slice(start, matchStart);
-  const separators = [...prefixInClause.matchAll(/(?::|,\s+(?:and|but|however|while|whereas)\b)/gi)];
+  const separators = [...prefixInClause.matchAll(EXTRACT_PREFIX_SEPARATOR_GLOBAL_PATTERN)];
   for (let i = separators.length - 1; i >= 0; i--) {
     const subClause = clause.slice(separators[i].index + separators[i][0].length);
     if (CLAUSE_PROMPT_LIMIT_TEXT.test(subClause) || CLAUSE_CONTEXT_LIMIT_TEXT.test(subClause)) {

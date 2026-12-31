@@ -88,7 +88,7 @@ function createPanelHarness(html, { locale = "en-US" } = {}) {
     },
     clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiShareText, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getAllowed() { return [...(uiAllowedKeys || [])]; } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiShareText, uiMergeState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getAllowed() { return [...(uiAllowedKeys || [])]; }, getRetained() { return [...uiRetainedDraftKeys]; } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
@@ -378,4 +378,252 @@ test("CCUI JSX program replacement retains unsaved dirty draft within 64-key bud
     await settle();
     assert.equal(hostCall(fullHarness, "save_state"), undefined);
   } finally { fullHarness.cleanup(); }
+});
+
+test("CCUI evicts tentative retained JSX draft when authoritative backend state fills the 64th key before save debounce", async () => {
+  const panels = createCcuiPanels();
+  const panel = panels.open({ title: "Authoritative priority", jsx: `<Stack><Input label="Memo" valueKey="memo" /></Stack>` });
+  const projection = panels.projection();
+  const html = await panelHtml();
+  const harness = await mountDynamic(html, panel);
+  try {
+    const first = hostCall(harness, "read_updates");
+    hostReply(harness, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+
+    // User writes an unsaved draft in the JSX memo input before debounce fires.
+    const root = harness.elements.get("ui-root");
+    const memoField = findAll(root, node => node.tagName === "INPUT")[0];
+    assert.ok(memoField, "JSX memo input should be rendered");
+    memoField.value = "unsaved note";
+    memoField.dispatch("input");
+    assert.deepEqual([...harness.api.getDirty()], ["memo"]);
+    assert.equal(hostCall(harness, "save_state"), undefined);
+
+    // Replace with a 63-key JSX layout (without memo) that reads dynamic key `fresh` via non-literal useValue.
+    const inputs63 = Array.from({ length: 63 }, (_, i) => `<Input label="K${i}" valueKey="k${i}" />`).join("");
+    const jsx63 = `const dynKey = "fr" + "esh"; const [fresh] = useValue(dynKey); return <Stack><Metric label="Fresh" value={fresh ?? "pending"} />${inputs63}</Stack>;`;
+    publishJsx(projection, panel.job, jsx63);
+    harness.advanceTimers(300);
+    await settle();
+    const layoutRead = hostCall(harness, "read_updates");
+    hostReply(harness, layoutRead, panels.read(panel.job, layoutRead.params.arguments.since));
+    await settle();
+
+    // Frontend tentatively retains `memo` as the 64th allowed key while backend still has 63 keys.
+    assert.equal(harness.api.getRevision(), 1);
+    assert.equal(harness.api.getAllowed().length, 64);
+    assert.equal(harness.api.getAllowed().includes("memo"), true);
+    assert.deepEqual([...harness.api.getDirty()], ["memo"]);
+    assert.deepEqual([...harness.api.getRetained()], ["memo"]);
+    assert.ok(findAll(root, node => node.textContent === "pending").length >= 1);
+
+    // Before the 250ms debounce fires, authoritative `{ state: { fresh: 42 } }` arrives from backend.
+    publish(projection, panel.job, { state: { fresh: 42 } });
+    assert.equal(panels.read(panel.job, 0).ignored, undefined);
+    assert.deepEqual(panels.read(panel.job, 0).state, { fresh: 42 });
+
+    harness.advanceTimers(300);
+    await settle();
+    const stateRead = hostCall(harness, "read_updates");
+    assert.equal(stateRead.params.arguments.since, 1);
+    hostReply(harness, stateRead, panels.read(panel.job, stateRead.params.arguments.since));
+    await settle();
+
+    // Frontend evicts tentative `memo`, accepts & renders `fresh: 42`, and advances read revision cleanly.
+    assert.equal(harness.api.getState().fresh, 42);
+    assert.ok(findAll(root, node => node.textContent === "42").length >= 1, "rendered DOM should display fresh: 42");
+    assert.equal(harness.api.getRevision(), 2);
+    assert.equal(harness.api.getAllowed().length, 64);
+    assert.equal(harness.api.getAllowed().includes("fresh"), true);
+    assert.equal(harness.api.getAllowed().includes("memo"), false);
+    assert.deepEqual([...harness.api.getDirty()], []);
+    assert.deepEqual([...harness.api.getRetained()], []);
+
+    // Next read_updates poll uses the advanced cursor (since: 2).
+    harness.advanceTimers(300);
+    await settle();
+    const nextRead = hostCall(harness, "read_updates");
+    assert.equal(nextRead.params.arguments.since, 2);
+
+    // When the 250ms save debounce fires, no doomed save_state({ memo }) is sent and no error notice appears.
+    harness.advanceTimers(250);
+    await settle();
+    assert.equal(hostCall(harness, "save_state"), undefined);
+    const notice = harness.elements.get("ui-notice");
+    assert.equal(notice.hidden, true);
+    assert.equal(notice.textContent, "");
+  } finally { harness.cleanup(); }
+
+  // v1 JSON UI: 63-key layout retains `memo` as 64th key, then authoritative metric `fresh: 42` arrives before debounce.
+  const v1Panels = createCcuiPanels();
+  const v1Panel = v1Panels.open({ title: "V1 authoritative priority", ui: [{ id: "memo", type: "input", key: "memo", label: "Memo" }] });
+  const v1Proj = v1Panels.projection();
+  const v1Harness = await mountDynamic(html, v1Panel);
+  try {
+    const first = hostCall(v1Harness, "read_updates");
+    hostReply(v1Harness, first, v1Panels.read(v1Panel.job, first.params.arguments.since));
+    await settle();
+
+    v1Harness.api.uiSetState("memo", "v1 unsaved");
+    const refs63 = Array.from({ length: 63 }, (_, i) => ({ id: `m${i}`, type: "metric", label: `M${i}`, value: { ref: `k${i}` } }));
+    publish(v1Proj, v1Panel.job, { ui: refs63 });
+    v1Harness.advanceTimers(300);
+    await settle();
+    const layoutRead = hostCall(v1Harness, "read_updates");
+    hostReply(v1Harness, layoutRead, v1Panels.read(v1Panel.job, layoutRead.params.arguments.since));
+    await settle();
+
+    assert.equal(v1Harness.api.getAllowed().length, 64);
+    assert.deepEqual([...v1Harness.api.getRetained()], ["memo"]);
+
+    publish(v1Proj, v1Panel.job, { key: "fresh", label: "Fresh", value: 42 });
+    assert.equal(v1Panels.read(v1Panel.job, 0).ignored, undefined);
+    assert.deepEqual(v1Panels.read(v1Panel.job, 0).state, { fresh: 42 });
+
+    v1Harness.advanceTimers(300);
+    await settle();
+    const metricRead = hostCall(v1Harness, "read_updates");
+    hostReply(v1Harness, metricRead, v1Panels.read(v1Panel.job, metricRead.params.arguments.since));
+    await settle();
+
+    assert.equal(v1Harness.api.getState().fresh, 42);
+    assert.equal(v1Harness.api.getRevision(), 2);
+    assert.equal(v1Harness.api.getAllowed().length, 64);
+    assert.equal(v1Harness.api.getAllowed().includes("fresh"), true);
+    assert.equal(v1Harness.api.getAllowed().includes("memo"), false);
+    assert.deepEqual([...v1Harness.api.getDirty()], []);
+    assert.deepEqual([...v1Harness.api.getRetained()], []);
+
+    v1Harness.advanceTimers(250);
+    await settle();
+    assert.equal(hostCall(v1Harness, "save_state"), undefined);
+    assert.equal(v1Harness.elements.get("ui-notice").hidden, true);
+  } finally { v1Harness.cleanup(); }
+});
+
+test("CCUI partially evicts retained drafts on 62+2->62+1+1 arrival and atomically rejects over-64 authoritative state without evicting drafts", async () => {
+  const html = await panelHtml();
+
+  // Case 1: 2 retained drafts in a 62-key layout + 1 new authoritative key (`fresh: 42`) -> keeps 1 draft + accepts `fresh: 42`.
+  const panels = createCcuiPanels();
+  const panel = panels.open({
+    title: "Two drafts partial eviction",
+    jsx: `<Stack><Input label="D1" valueKey="draft1" /><Input label="D2" valueKey="draft2" /></Stack>`,
+  });
+  const projection = panels.projection();
+  const harness = await mountDynamic(html, panel);
+  try {
+    const first = hostCall(harness, "read_updates");
+    hostReply(harness, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+
+    harness.api.uiSetState("draft1", "first");
+    harness.api.uiSetState("draft2", "second");
+    assert.deepEqual([...harness.api.getDirty()], ["draft1", "draft2"]);
+
+    const inputs62 = Array.from({ length: 62 }, (_, i) => `<Input label="K${i}" valueKey="k${i}" />`).join("");
+    const jsx62 = `const dynKey = "fr" + "esh"; const [fresh] = useValue(dynKey); return <Stack><Metric label="Fresh" value={fresh ?? "pending"} />${inputs62}</Stack>;`;
+    publishJsx(projection, panel.job, jsx62);
+    harness.advanceTimers(300);
+    await settle();
+    const layoutRead = hostCall(harness, "read_updates");
+    hostReply(harness, layoutRead, panels.read(panel.job, layoutRead.params.arguments.since));
+    await settle();
+
+    assert.equal(harness.api.getAllowed().length, 64);
+    assert.deepEqual([...harness.api.getRetained()], ["draft1", "draft2"]);
+
+    // Authoritative `{ state: { fresh: 42 } }` arrives before 250ms debounce.
+    publish(projection, panel.job, { state: { fresh: 42 } });
+    harness.advanceTimers(300);
+    await settle();
+    const stateRead = hostCall(harness, "read_updates");
+    hostReply(harness, stateRead, panels.read(panel.job, stateRead.params.arguments.since));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    assert.equal(harness.api.getState().fresh, 42);
+    assert.ok(findAll(root, node => node.textContent === "42").length >= 1);
+    assert.equal(harness.api.getRevision(), 2);
+    assert.equal(harness.api.getAllowed().length, 64);
+    assert.equal(harness.api.getAllowed().includes("fresh"), true);
+    const remainingDrafts = ["draft1", "draft2"].filter(k => harness.api.getAllowed().includes(k));
+    assert.equal(remainingDrafts.length, 1, "exactly 1 retained draft should remain alongside fresh and 62 layout keys");
+    assert.deepEqual([...harness.api.getDirty()], remainingDrafts);
+    assert.deepEqual([...harness.api.getRetained()], remainingDrafts);
+
+    // Debounce saves only the surviving draft cleanly (62 + fresh + 1 draft = 64 keys on backend).
+    harness.advanceTimers(250);
+    await settle();
+    const save = hostCall(harness, "save_state");
+    assert.ok(save, "surviving draft should be saved");
+    const [kept] = remainingDrafts;
+    assert.deepEqual({ ...save.params.arguments.state }, { [kept]: kept === "draft1" ? "first" : "second" });
+    hostReply(harness, save, panels.saveState(panel.job, save.params.arguments.state));
+    await settle();
+    assert.deepEqual([...harness.api.getDirty()], []);
+    assert.deepEqual(panels.read(panel.job, 0).state, { fresh: 42, [kept]: kept === "draft1" ? "first" : "second" });
+    assert.equal(harness.elements.get("ui-notice").hidden, true);
+  } finally { harness.cleanup(); }
+
+  // Case 2: Atomic rejection when incoming authoritative state itself exceeds 64 keys (63 + 2 = 65) without evicting tentative drafts.
+  const panels2 = createCcuiPanels();
+  const panel2 = panels2.open({ title: "Atomic over-budget reject", jsx: `<Stack><Input label="Memo" valueKey="memo" /></Stack>` });
+  const proj2 = panels2.projection();
+  const harness2 = await mountDynamic(html, panel2);
+  try {
+    const first = hostCall(harness2, "read_updates");
+    hostReply(harness2, first, panels2.read(panel2.job, first.params.arguments.since));
+    await settle();
+
+    harness2.api.uiSetState("memo", "keep intact");
+    const inputs63 = Array.from({ length: 63 }, (_, i) => `<Input label="K${i}" valueKey="k${i}" />`).join("");
+    publishJsx(proj2, panel2.job, `<Stack>${inputs63}</Stack>`);
+    harness2.advanceTimers(300);
+    await settle();
+    const layoutRead = hostCall(harness2, "read_updates");
+    hostReply(harness2, layoutRead, panels2.read(panel2.job, layoutRead.params.arguments.since));
+    await settle();
+
+    assert.equal(harness2.api.getRevision(), 1);
+    assert.equal(harness2.api.getAllowed().length, 64);
+    assert.deepEqual([...harness2.api.getRetained()], ["memo"]);
+
+    // Incoming state has 2 new keys on top of 63 layout keys (63 + 2 = 65 > 64 even after evicting memo).
+    harness2.advanceTimers(300);
+    await settle();
+    const overRead = hostCall(harness2, "read_updates");
+    hostReply(harness2, overRead, { patches: [], status: "live", revision: 2, state: { fresh1: 1, fresh2: 2 } });
+    await settle();
+
+    assert.equal(harness2.api.getState().fresh1, undefined);
+    assert.equal(harness2.api.getState().fresh2, undefined);
+    assert.equal(harness2.api.getRevision(), 1);
+    assert.equal(harness2.api.getAllowed().length, 64);
+    assert.equal(harness2.api.getAllowed().includes("memo"), true);
+    assert.equal(harness2.api.getAllowed().includes("fresh1"), false);
+    assert.equal(harness2.api.getAllowed().includes("fresh2"), false);
+    assert.deepEqual([...harness2.api.getDirty()], ["memo"]);
+    assert.deepEqual([...harness2.api.getRetained()], ["memo"]);
+
+    // Incoming state overlapping the retained draft plus 1 extra key (63 + memo + fresh = 65) also rejects atomically.
+    assert.equal(harness2.api.uiMergeState({ memo: "server", fresh: 42 }, true), false);
+    assert.equal(harness2.api.getAllowed().length, 64);
+    assert.equal(harness2.api.getAllowed().includes("memo"), true);
+    assert.equal(harness2.api.getAllowed().includes("fresh"), false);
+    assert.deepEqual([...harness2.api.getDirty()], ["memo"]);
+    assert.deepEqual([...harness2.api.getRetained()], ["memo"]);
+
+    // Because `memo` was NOT evicted, the 250ms debounce still persists `memo` cleanly to the 63-key backend.
+    harness2.advanceTimers(250);
+    await settle();
+    const save = hostCall(harness2, "save_state");
+    assert.ok(save);
+    assert.deepEqual({ ...save.params.arguments.state }, { memo: "keep intact" });
+    hostReply(harness2, save, panels2.saveState(panel2.job, save.params.arguments.state));
+    await settle();
+    assert.deepEqual(panels2.read(panel2.job, 0).state, { memo: "keep intact" });
+    assert.equal(harness2.elements.get("ui-notice").hidden, true);
+  } finally { harness2.cleanup(); }
 });

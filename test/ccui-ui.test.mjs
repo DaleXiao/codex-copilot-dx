@@ -73,7 +73,7 @@ function createPanelHarness(html, { locale = "en-US" } = {}) {
       dispatch(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event); },
       getBoundingClientRect() { return { width: 320, height: 120 }; },
     };
-    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return Number(el.value); } });
+    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return el.value === "" ? NaN : Number(el.value); } });
     return el;
   };
   const elements = new Map([

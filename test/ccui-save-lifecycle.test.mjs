@@ -1,0 +1,604 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import vm from "node:vm";
+import { createAdapterHandler } from "../src/adapter.mjs";
+import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
+import { createCcuiPanels } from "../src/ccui/panels.mjs";
+import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+
+const slider = { id: "quantity", type: "slider", key: "quantity", label: "Quantity", min: 1, max: 10, step: 1, value: 2 };
+const metric = { id: "total", type: "metric", label: "Total", value: { op: "multiply", args: [{ ref: "quantity" }, { ref: "price" }] } };
+const findAll = (root, predicate) => !root ? [] : [...(predicate(root) ? [root] : []), ...(root.children || []).flatMap(child => findAll(child, predicate))];
+const findId = (root, id) => findAll(root, node => node.id === id)[0];
+
+function fence(job, raw) { return `\`\`\`ccui ${job}\n${JSON.stringify(raw)}\n\`\`\`\n`; }
+function publish(projection, job, raw) { return projection.event("response.output_text.delta", { delta: fence(job, raw) }); }
+
+async function mcp(handler, method, params) {
+  const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
+  Object.assign(req, { method: "POST", url: CCUI_MCP_PATH, socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
+  const response = await invokeAdapterRequest({}, req, handler);
+  assert.equal(response.status, 200);
+  return JSON.parse(response.text).result;
+}
+
+async function panelHtml() {
+  const handler = createAdapterHandler({ dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } } });
+  try { return (await mcp(handler, "resources/read", { uri: "ui://ccui/panel.html" })).contents[0].text; }
+  finally { handler.cleanup?.(); }
+}
+
+function createPanelHarness(html, { locale = "en-US" } = {}) {
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "panel.html should include an inline script");
+  let activeElement = null;
+  let now = 1_700_000_000_000;
+  const makeElement = (tag, id = "") => {
+    const attributes = new Map(), classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(), id, className: "", dataset: {}, hidden: false, disabled: false,
+      textContent: "", value: "", min: "", max: "", step: "", children: [], parentNode: null,
+      listeners: new Map(), style: { setProperty(name, value) { this[name] = value; } },
+      classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } },
+      append(...nodes) { for (const node of nodes) { node.parentNode = this; this.children.push(node); } },
+      insertBefore(node, reference) {
+        if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(item => item !== node);
+        const index = reference ? this.children.indexOf(reference) : -1;
+        if (index < 0) this.children.push(node); else this.children.splice(index, 0, node);
+        node.parentNode = this;
+      },
+      replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this); this.parentNode = null; },
+      contains(node) { return node === this || this.children.some(child => child.contains?.(node)); },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      hasAttribute(name) { return attributes.has(name); },
+      removeAttribute(name) { attributes.delete(name); },
+      focus() { activeElement = this; },
+      blur() { if (activeElement === this) activeElement = null; },
+      addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); },
+      dispatch(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event); },
+      getBoundingClientRect() { return { width: 320, height: 120 }; },
+    };
+    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return el.value === "" ? NaN : Number(el.value); } });
+    return el;
+  };
+  const elements = new Map([
+    ["title", makeElement("h2", "title")], ["live-badge", makeElement("span", "live-badge")],
+    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })], ["range-label", makeElement("label", "range-label")],
+    ["range-value", makeElement("output", "range-value")], ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
+    ["range-min", makeElement("span", "range-min")], ["range-max", makeElement("span", "range-max")],
+    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })], ["calc-label", makeElement("span", "calc-label")],
+    ["calc-value", makeElement("strong", "calc-value")], ["rows", makeElement("dl", "rows")], ["status", makeElement("small", "status")],
+    ["ui-root", Object.assign(makeElement("div", "ui-root"), { hidden: true })], ["ui-notice", Object.assign(makeElement("small", "ui-notice"), { hidden: true })],
+    ["ui-share-confirm", Object.assign(makeElement("div", "ui-share-confirm"), { hidden: true })], ["ui-share-label", makeElement("label", "ui-share-label")],
+    ["ui-share-text", makeElement("textarea", "ui-share-text")], ["ui-share-send", makeElement("button", "ui-share-send")], ["ui-share-cancel", makeElement("button", "ui-share-cancel")],
+  ]);
+  const main = makeElement("main"), windowListeners = new Map(), sent = [], timers = new Set(), scheduled = new Map();
+  const parent = { postMessage(msg) { sent.push(msg); } };
+  const FakeDate = Object.assign(function (...args) { return args.length ? new Date(...args) : new Date(now); }, { now: () => now, parse: Date.parse, UTC: Date.UTC });
+  FakeDate.prototype = Date.prototype;
+  const context = vm.createContext({
+    Date: FakeDate,
+    Intl: { ...Intl, NumberFormat: function NumberFormat(locales, options) { return new Intl.NumberFormat(locales ?? locale, options); } },
+    navigator: { language: locale },
+    document: {
+      documentElement: { lang: "en", scrollWidth: 320 },
+      get activeElement() { return activeElement; },
+      getElementById: id => elements.get(id) ?? null,
+      querySelector: selector => selector === "main" ? main : null,
+      createElement: tag => makeElement(tag),
+      createElementNS: (_namespace, tag) => makeElement(tag),
+    },
+    parent, ResizeObserver: class { observe() {} },
+    addEventListener(type, fn) { const list = windowListeners.get(type) ?? []; list.push(fn); windowListeners.set(type, list); },
+    setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms); timers.add(id); scheduled.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
+  });
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiFlushSave, uiSetState, renderDynamic, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
+  return {
+    elements, sent, api: context.__ccuiTest,
+    advanceClock(ms) { now += ms; },
+    scheduledMs() { return [...scheduled.values()].map(item => item.ms); },
+    postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
+    advanceTimers(ms) {
+      for (const [id, timer] of [...scheduled]) {
+        if (timer.ms === ms) {
+          globalThis.clearTimeout(id);
+          timers.delete(id);
+          scheduled.delete(id);
+          timer.fn();
+        }
+      }
+    },
+    cleanup() { for (const id of timers) globalThis.clearTimeout(id); timers.clear(); scheduled.clear(); },
+  };
+}
+
+async function mountDynamic(html, data) {
+  const harness = createPanelHarness(html);
+  const init = harness.sent.find(msg => msg.method === "ui/initialize");
+  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });
+  await Promise.resolve();
+  harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: data } });
+  await Promise.resolve();
+  return harness;
+}
+
+const hostReply = (harness, request, data) => harness.postFromParent({ jsonrpc: "2.0", id: request.id, result: { structuredContent: data } });
+const hostCalls = (harness, name) => harness.sent.filter(msg => msg.method === "tools/call" && msg.params?.name === name);
+const hostCall = (harness, name) => hostCalls(harness, name).at(-1);
+const plain = value => JSON.parse(JSON.stringify(value));
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("CCUI #4: stale read_updates (>1s after save_state) preserves saved choice and catches up once on complete", async () => {
+  const html = await panelHtml();
+  const harness = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000401",
+    title: "Stale Snapshot",
+    ui: [slider, metric],
+    state: { quantity: 2, price: 5 },
+  });
+  try {
+    const initialRead = hostCall(harness, "read_updates");
+    assert.ok(initialRead);
+    assert.equal(initialRead.params.arguments.since, 0);
+
+    // User saves quantity=7 -> backend bumps to revision 2 while initialRead is still in flight.
+    harness.api.uiSetState("quantity", 7);
+    harness.api.uiSaveState();
+    const saveReq = hostCall(harness, "save_state");
+    assert.deepEqual({ ...saveReq.params.arguments.state }, { quantity: 7 });
+    hostReply(harness, saveReq, { status: "complete", revision: 2 });
+    await settle();
+    assert.deepEqual(plain(harness.api.getDirty()), []);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), { quantity: 2 });
+    // Global read cursor must NOT jump to savedRev (2).
+    assert.equal(harness.api.getRevision(), 0);
+
+    // Expire the 1000ms recentUiState window before the stale rev-1 snapshot arrives.
+    harness.advanceClock(2500);
+    hostReply(harness, initialRead, {
+      patches: [],
+      state: { quantity: 2, price: 10 },
+      status: "complete",
+      revision: 1,
+    });
+    await settle();
+
+    // Saved key stays 7, non-saved key updates to 10, and follow() issues one catch-up read.
+    assert.equal(harness.api.getState().quantity, 7);
+    assert.equal(harness.api.getState().price, 10);
+    assert.equal(harness.api.getRevision(), 1);
+    const readsAfterStale = hostCalls(harness, "read_updates");
+    assert.equal(readsAfterStale.length, 2);
+    assert.equal(readsAfterStale[1].params.arguments.since, 1);
+
+    // Catch-up read delivers any model update that raced between rev 1 and rev 2.
+    hostReply(harness, readsAfterStale[1], {
+      patches: [],
+      ui: [slider, metric, { id: "raced", type: "badge", text: "Synced" }],
+      state: { quantity: 7, price: 10 },
+      status: "complete",
+      revision: 2,
+    });
+    await settle();
+
+    assert.equal(harness.api.getState().quantity, 7);
+    assert.equal(harness.api.getState().price, 10);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), {});
+    assert.equal(findAll(harness.elements.get("ui-root"), node => node.textContent === "Synced").length, 1);
+    assert.equal(hostCalls(harness, "read_updates").length, 2);
+  } finally {
+    harness.cleanup();
+  }
+
+  // Catch-up must never loop more than once even if the catch-up reply is also stale.
+  const bounded = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000402",
+    title: "Bounded Catch-Up",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    const firstRead = hostCall(bounded, "read_updates");
+    bounded.api.uiSetState("quantity", 8);
+    bounded.api.uiSaveState();
+    hostReply(bounded, hostCall(bounded, "save_state"), { status: "complete", revision: 2 });
+    await settle();
+    bounded.advanceClock(2500);
+    hostReply(bounded, firstRead, { patches: [], state: { quantity: 2 }, status: "complete", revision: 1 });
+    await settle();
+    assert.equal(hostCalls(bounded, "read_updates").length, 2);
+    hostReply(bounded, hostCalls(bounded, "read_updates")[1], { patches: [], state: { quantity: 2 }, status: "complete", revision: 1 });
+    await settle();
+    assert.equal(bounded.api.getState().quantity, 8);
+    assert.equal(hostCalls(bounded, "read_updates").length, 2);
+  } finally {
+    bounded.cleanup();
+  }
+});
+
+test("CCUI #4: save_state does not advance global read cursor so intervening model UI updates are still fetched", async () => {
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "No Skip", ui: [slider], state: { quantity: 2 } });
+  const projection = panels.projection();
+  const harness = await mountDynamic(await panelHtml(), opened);
+  try {
+    // Advance read cursor to revision 1 first (since > 0 is where backend filters ui by uiRevision > since).
+    publish(projection, opened.job, { state: { quantity: 3 } });
+    const read0 = hostCall(harness, "read_updates");
+    hostReply(harness, read0, panels.read(opened.job, read0.params.arguments.since));
+    await settle();
+    assert.equal(harness.api.getRevision(), 1);
+    assert.equal(harness.api.getState().quantity, 3);
+
+    // Model pushes a UI update at revision 2 BEFORE client polls again.
+    publish(projection, opened.job, {
+      ui: [slider, { id: "model-note", type: "heading", text: "Model rev 2 UI" }],
+    });
+    assert.equal(panels.read(opened.job, 1).revision, 2);
+
+    // User saves quantity=9 -> backend bumps panel revision to 3.
+    harness.api.uiSetState("quantity", 9);
+    harness.api.uiSaveState();
+    const saveReq = hostCall(harness, "save_state");
+    hostReply(harness, saveReq, panels.saveState(opened.job, saveReq.params.arguments.state));
+    await settle();
+    assert.equal(harness.api.getRevision(), 1);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), { quantity: 3 });
+
+    // Next poll uses since: 1 (NOT 3), so backend delivers the rev-2 UI update alongside rev-3 state.
+    harness.advanceClock(2500);
+    harness.advanceTimers(300);
+    await settle();
+    const read1 = hostCall(harness, "read_updates");
+    assert.equal(read1.params.arguments.since, 1);
+    hostReply(harness, read1, panels.read(opened.job, read1.params.arguments.since));
+    await settle();
+
+    assert.equal(harness.api.getState().quantity, 9);
+    assert.equal(harness.api.getRevision(), 3);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), {});
+    assert.equal(findAll(harness.elements.get("ui-root"), node => node.textContent === "Model rev 2 UI").length, 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI #4: stale patches are skipped without blocking and newer post-save model updates still apply", async () => {
+  const html = await panelHtml();
+  const harness = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000403",
+    title: "Stale Patch",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), { patches: [], status: "live", revision: 0 });
+    await settle();
+
+    harness.api.uiSetState("quantity", 7);
+    harness.api.uiSaveState();
+    hostReply(harness, hostCall(harness, "save_state"), { status: "live", revision: 2 });
+    await settle();
+    harness.advanceClock(2500);
+
+    // Stale patch at revision 1 arrives >1s after save at revision 2.
+    harness.advanceTimers(300);
+    await settle();
+    hostReply(harness, hostCall(harness, "read_updates"), {
+      patches: [{ revision: 1, key: "quantity", label: "Quantity", value: 3 }],
+      status: "live",
+      revision: 1,
+    });
+    await settle();
+    assert.equal(harness.api.getState().quantity, 7);
+    assert.equal(harness.api.getRevision(), 1);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), { quantity: 2 });
+
+    // Newer model state at revision 3 (>= savedRev 2) clears savedKeyRevision and updates quantity.
+    harness.advanceTimers(300);
+    await settle();
+    hostReply(harness, hostCall(harness, "read_updates"), {
+      patches: [],
+      state: { quantity: 5 },
+      status: "complete",
+      revision: 3,
+    });
+    await settle();
+    assert.equal(harness.api.getState().quantity, 5);
+    assert.deepEqual(plain(harness.api.getSavedKeyRevisions()), {});
+  } finally {
+    harness.cleanup();
+  }
+
+  // uiClearProgram (program: null) and uiTakeover clear savedKeyRevision.
+  const clearHarness = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000404",
+    title: "Clear SavedKeyRevision",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(clearHarness, hostCall(clearHarness, "read_updates"), { patches: [], status: "live", revision: 0 });
+    await settle();
+    clearHarness.api.uiSetState("quantity", 6);
+    clearHarness.api.uiSaveState();
+    hostReply(clearHarness, hostCall(clearHarness, "save_state"), { status: "live", revision: 2 });
+    await settle();
+    assert.deepEqual(plain(clearHarness.api.getSavedKeyRevisions()), { quantity: 2 });
+
+    clearHarness.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { job: "00000000-0000-0000-0000-000000000404", title: "Takeover", revision: 3, ui: [slider], state: { quantity: 4 } } },
+    });
+    await settle();
+    assert.deepEqual(plain(clearHarness.api.getSavedKeyRevisions()), {});
+    assert.equal(clearHarness.api.getState().quantity, 4);
+
+    clearHarness.api.uiSetState("quantity", 8);
+    clearHarness.api.uiSaveState();
+    hostReply(clearHarness, hostCall(clearHarness, "save_state"), { status: "live", revision: 4 });
+    await settle();
+    assert.deepEqual(plain(clearHarness.api.getSavedKeyRevisions()), { quantity: 4 });
+
+    clearHarness.advanceTimers(300);
+    await settle();
+    hostReply(clearHarness, hostCall(clearHarness, "read_updates"), { patches: [], program: null, status: "complete", revision: 5 });
+    await settle();
+    assert.deepEqual(plain(clearHarness.api.getSavedKeyRevisions()), {});
+  } finally {
+    clearHarness.cleanup();
+  }
+});
+
+test("CCUI #5: ui/resource-teardown flushes debounced dirty state, awaits in-flight saves, bounds hang, and ACKs clean teardown immediately", async () => {
+  const html = await panelHtml();
+
+  // (a) Debounced dirty edit (within 250ms) triggers immediate save_state and waits for reply before ACK.
+  const debounced = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000501",
+    title: "Debounced Teardown",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(debounced, hostCall(debounced, "read_updates"), { patches: [], status: "complete", revision: 0 });
+    await settle();
+
+    debounced.api.uiSetState("quantity", 6);
+    assert.equal(hostCall(debounced, "save_state"), undefined);
+    assert.equal(debounced.scheduledMs().includes(250), true);
+
+    debounced.postFromParent({ jsonrpc: "2.0", id: 901, method: "ui/resource-teardown", params: {} });
+    const saveReq = hostCall(debounced, "save_state");
+    assert.ok(saveReq, "teardown should immediately flush debounced dirty state");
+    assert.deepEqual({ ...saveReq.params.arguments.state }, { quantity: 6 });
+    assert.equal(debounced.scheduledMs().includes(250), false);
+    assert.equal(debounced.sent.some(msg => msg.id === 901), false);
+
+    hostReply(debounced, saveReq, { status: "complete", revision: 1 });
+    await settle();
+    const ack = debounced.sent.find(msg => msg.id === 901);
+    assert.deepEqual(plain(ack), { jsonrpc: "2.0", id: 901, result: {} });
+    assert.equal(debounced.scheduledMs().includes(1500), false);
+  } finally {
+    debounced.cleanup();
+  }
+
+  // (b1) Single in-flight save_state is awaited without sending a duplicate save before teardown ACK.
+  const inflightSingle = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000505",
+    title: "In-flight Single Teardown",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(inflightSingle, hostCall(inflightSingle, "read_updates"), { patches: [], status: "complete", revision: 0 });
+    await settle();
+
+    inflightSingle.api.uiSetState("quantity", 5);
+    inflightSingle.api.uiSaveState();
+    const onlySave = hostCall(inflightSingle, "save_state");
+    assert.equal(hostCalls(inflightSingle, "save_state").length, 1);
+
+    inflightSingle.postFromParent({ jsonrpc: "2.0", id: 906, method: "ui/resource-teardown", params: {} });
+    assert.equal(hostCalls(inflightSingle, "save_state").length, 1);
+    assert.equal(inflightSingle.sent.some(msg => msg.id === 906), false);
+
+    hostReply(inflightSingle, onlySave, { status: "complete", revision: 1 });
+    await settle();
+    assert.equal(hostCalls(inflightSingle, "save_state").length, 1);
+    assert.deepEqual(plain(inflightSingle.sent.find(msg => msg.id === 906)), { jsonrpc: "2.0", id: 906, result: {} });
+    assert.equal(inflightSingle.scheduledMs().includes(1500), false);
+  } finally {
+    inflightSingle.cleanup();
+  }
+
+  // (b2) In-flight save_state with a second edit while in-flight flushes the chained save before teardown ACK.
+  const inflight = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000502",
+    title: "In-flight Teardown",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(inflight, hostCall(inflight, "read_updates"), { patches: [], status: "complete", revision: 0 });
+    await settle();
+
+    inflight.api.uiSetState("quantity", 5);
+    inflight.api.uiSaveState();
+    const firstSave = hostCall(inflight, "save_state");
+    assert.deepEqual({ ...firstSave.params.arguments.state }, { quantity: 5 });
+
+    // User makes a second edit while first save is still in flight.
+    inflight.api.uiSetState("quantity", 9);
+    inflight.postFromParent({ jsonrpc: "2.0", id: 902, method: "ui/resource-teardown", params: {} });
+    assert.equal(inflight.sent.some(msg => msg.id === 902), false);
+
+    // First save resolves -> chained save for quantity=9 must fire before ACK.
+    hostReply(inflight, firstSave, { status: "complete", revision: 1 });
+    await settle();
+    const saves = hostCalls(inflight, "save_state");
+    assert.equal(saves.length, 2);
+    assert.deepEqual({ ...saves[1].params.arguments.state }, { quantity: 9 });
+    assert.equal(inflight.sent.some(msg => msg.id === 902), false);
+
+    hostReply(inflight, saves[1], { status: "complete", revision: 2 });
+    await settle();
+    assert.deepEqual(plain(inflight.sent.find(msg => msg.id === 902)), { jsonrpc: "2.0", id: 902, result: {} });
+    assert.equal(inflight.scheduledMs().includes(1500), false);
+  } finally {
+    inflight.cleanup();
+  }
+
+  // (c) Unresponsive host during teardown still ACKs after bounded 1500ms timeout without hanging.
+  const unresponsive = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000503",
+    title: "Timeout Teardown",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(unresponsive, hostCall(unresponsive, "read_updates"), { patches: [], status: "complete", revision: 0 });
+    await settle();
+
+    unresponsive.api.uiSetState("quantity", 4);
+    unresponsive.postFromParent({ jsonrpc: "2.0", id: 903, method: "ui/resource-teardown", params: {} });
+    assert.ok(hostCall(unresponsive, "save_state"));
+    assert.equal(unresponsive.sent.some(msg => msg.id === 903), false);
+    assert.equal(unresponsive.scheduledMs().includes(1500), true);
+
+    unresponsive.advanceTimers(1500);
+    await settle();
+    assert.deepEqual(plain(unresponsive.sent.find(msg => msg.id === 903)), { jsonrpc: "2.0", id: 903, result: {} });
+  } finally {
+    unresponsive.cleanup();
+  }
+
+  // (d) Clean teardown with no dirty edits ACKs synchronously and immediately.
+  const clean = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000504",
+    title: "Clean Teardown",
+    ui: [slider],
+    state: { quantity: 2 },
+  });
+  try {
+    hostReply(clean, hostCall(clean, "read_updates"), { patches: [], status: "complete", revision: 0 });
+    await settle();
+
+    clean.postFromParent({ jsonrpc: "2.0", id: 904, method: "ui/resource-teardown", params: {} });
+    assert.deepEqual(plain(clean.sent.find(msg => msg.id === 904)), { jsonrpc: "2.0", id: 904, result: {} });
+    assert.equal(hostCall(clean, "save_state"), undefined);
+    assert.equal(clean.scheduledMs().includes(1500), false);
+  } finally {
+    clean.cleanup();
+  }
+});
+
+test("CCUI #13: clearing numeric input with valueAsNumber=NaN sets empty string, clears metric, persists, and stays empty after blur/re-render", async () => {
+  const panels = createCcuiPanels();
+  const numberInput = { id: "price", type: "input", key: "price", label: "Price", inputType: "number", value: 25 };
+  const doubled = { id: "double", type: "metric", label: "Double", value: { op: "multiply", args: [{ ref: "price" }, 2] } };
+  const opened = panels.open({ title: "Number Input", ui: [numberInput, doubled] });
+  const harness = await mountDynamic(await panelHtml(), opened);
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), panels.read(opened.job, 0));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const field = findId(root, "ccui-ui-price");
+    const metricValue = () => findAll(root, node => node.className === "ui-metric-value")[0].textContent;
+    assert.equal(field.value, "25");
+    assert.equal(field.valueAsNumber, 25);
+    assert.equal(metricValue(), "50");
+
+    // Focus and clear the numeric input -> browser reports value === "" and valueAsNumber === NaN.
+    field.focus();
+    field.value = "";
+    assert.equal(Number.isNaN(field.valueAsNumber), true);
+    field.dispatch("input");
+
+    assert.equal(harness.api.getState().price, "");
+    assert.equal(metricValue(), "");
+    assert.deepEqual(plain(harness.api.getDirty()), ["price"]);
+
+    // Debounced save persists "" to backend.
+    harness.advanceTimers(250);
+    const saveReq = hostCall(harness, "save_state");
+    assert.ok(saveReq);
+    assert.deepEqual({ ...saveReq.params.arguments.state }, { price: "" });
+    hostReply(harness, saveReq, panels.saveState(opened.job, saveReq.params.arguments.state));
+    await settle();
+    assert.equal(panels.read(opened.job, 0).state.price, "");
+    assert.deepEqual(plain(harness.api.getDirty()), []);
+
+    // Blur and re-render must keep the field empty instead of snapping back to stale 25.
+    field.blur();
+    harness.api.renderDynamic();
+    assert.equal(field.value, "");
+    assert.equal(metricValue(), "");
+
+    // Typing a new valid number restores numeric state and dependent calculation.
+    field.focus();
+    field.value = "12.5";
+    field.dispatch("input");
+    assert.equal(harness.api.getState().price, 12.5);
+    assert.equal(metricValue(), "25");
+
+    field.value = "0";
+    field.dispatch("input");
+    assert.equal(harness.api.getState().price, 0);
+    assert.equal(metricValue(), "0");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("CCUI advances read revision cleanly when a follow-up read confirms saved state even after skipping an older patch (#4)", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const opened = panels.open({
+    title: "Confirm Saved Revision",
+    ui: [{ id: "qty", type: "slider", key: "quantity", label: "Quantity", min: 1, max: 10, step: 1, value: 2 }],
+    state: { quantity: 2 },
+  });
+  const harness = await mountDynamic(html, opened);
+  try {
+    const read0 = hostCall(harness, "read_updates");
+    hostReply(harness, read0, panels.read(opened.job, 0));
+    await settle();
+    assert.equal(harness.api.getRevision(), 0);
+
+    // User edits and saves -> backend revision bumps to 2 (after an earlier rev-1 patch).
+    const slider = findId(harness.elements.get("ui-root"), "ccui-ui-qty");
+    slider.value = "7";
+    slider.dispatch("input");
+    harness.api.uiSaveState();
+    const saveReq = hostCall(harness, "save_state");
+    hostReply(harness, saveReq, { status: "live", revision: 2 });
+    await settle();
+
+    // Advance past 1s grace window; follow-up read carries stale rev-1 patch + confirmed rev-2 state matching local 7.
+    harness.advanceClock(2500);
+    harness.advanceTimers(300);
+    await settle();
+    const read1 = hostCall(harness, "read_updates");
+    hostReply(harness, read1, {
+      status: "live",
+      revision: 2,
+      ui: opened.ui,
+      state: { quantity: 7 },
+      patches: [{ revision: 1, key: "quantity", label: "Quantity", value: 3 }],
+    });
+    await settle();
+
+    assert.equal(harness.api.getState().quantity, 7);
+    assert.equal(harness.api.getRevision(), 2);
+  } finally {
+    harness.cleanup();
+  }
+});

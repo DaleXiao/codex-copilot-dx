@@ -507,7 +507,9 @@
     const nextSeen = new Set(seen);
     nextSeen.add(key);
     const raw = uiValue(target, depth + 1, nextSeen);
-    return uiScalar(raw) ? uiNormalizeStateValue(key, raw) : undefined;
+    if (!uiScalar(raw)) return undefined;
+    const norm = uiTryNormalizeStateValue(key, raw);
+    return norm.ok ? norm.value : undefined;
   }
 
   function uiValue(value, depth = 0, seen = null) {
@@ -551,9 +553,23 @@
   }
 
   const uiInputType = node => node?.inputType ?? node?.input_type ?? node?.kind ?? node?.format;
+  const uiNumericStringPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
   function uiNumericLimit(value) {
     return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value;
+  }
+
+  function uiParseNumericValue(value) {
+    if (uiNumericLimit(value)) return { ok: true, empty: false, value: Object.is(value, -0) ? 0 : value };
+    if (value === "") return { ok: true, empty: true, value: "" };
+    if (typeof value === "string") {
+      const t = value.trim();
+      if (t !== "" && uiNumericStringPattern.test(t)) {
+        const num = Number(t);
+        if (uiNumericLimit(num)) return { ok: true, empty: false, value: Object.is(num, -0) ? 0 : num };
+      }
+    }
+    return { ok: false };
   }
 
   function validateNumberInput(node, value) {
@@ -686,35 +702,50 @@
     }
   }
 
-  function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
-    if (typeof value !== "number" || !Number.isFinite(value)) return value;
+  function uiTryNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
     let normalized = value;
+    let valid = true;
     if (Array.isArray(nodes)) {
       function visit(node) {
+        if (!valid) return;
         if (node?.type === "slider" && (uiKey(node.key) ? node.key : node.id) === key) {
+          const parsed = uiParseNumericValue(normalized);
+          if (!parsed.ok || parsed.empty) { valid = false; return; }
           const grid = createRangeGrid(node);
-          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+          normalized = grid ? normalizeControlValue(Math.min(grid.max, Math.max(grid.min, parsed.value)), grid) : parsed.value;
         } else if (node?.type === "input" && uiInputType(node) === "number" && (uiKey(node.key) ? node.key : node.id) === key) {
-          normalized = normalizeNumberInput(node, normalized);
+          const parsed = uiParseNumericValue(normalized);
+          if (!parsed.ok) { valid = false; return; }
+          normalized = parsed.empty ? "" : normalizeNumberInput(node, parsed.value);
         }
         if (Array.isArray(node?.children)) node.children.forEach(visit);
       }
       nodes.forEach(visit);
     }
+    if (!valid) return { ok: false };
     if (Array.isArray(ranges)) {
       for (const r of ranges) {
         if (r?.key === key) {
+          const parsed = uiParseNumericValue(normalized);
+          if (!parsed.ok || parsed.empty) return { ok: false };
           const grid = createRangeGrid(r);
-          if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+          normalized = grid ? normalizeControlValue(Math.min(grid.max, Math.max(grid.min, parsed.value)), grid) : parsed.value;
         }
       }
     }
     const dynRange = panel?.program ? v2Ranges.get(key) : null;
     if (dynRange) {
+      const parsed = uiParseNumericValue(normalized);
+      if (!parsed.ok || parsed.empty) return { ok: false };
       const grid = createRangeGrid(dynRange);
-      if (grid) normalized = normalizeControlValue(Math.min(grid.max, Math.max(grid.min, normalized)), grid);
+      normalized = grid ? normalizeControlValue(Math.min(grid.max, Math.max(grid.min, parsed.value)), grid) : parsed.value;
     }
-    return normalized;
+    return { ok: true, value: normalized };
+  }
+
+  function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
+    const res = uiTryNormalizeStateValue(key, value, nodes, ranges);
+    return res.ok ? res.value : undefined;
   }
 
   function uiDefaults(nodes) {
@@ -724,7 +755,7 @@
       if (!node || typeof node !== "object") return;
       const key = uiKey(node.key) ? node.key : ["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type) && uiKey(node.id) ? node.id : null;
       if (key) {
-        if (uiKey(node.key) && node.value !== undefined && uiScalar(node.value)) backend.add(key);
+        if (uiKey(node.key) && node.value !== undefined && uiScalar(node.value) && uiTryNormalizeStateValue(key, node.value, nodes, null).ok) backend.add(key);
         if (uiKey(node.key) && node.value === undefined) {
           if (node.type === "slider" && typeof node.min === "number" && uiScalar(node.min)) backend.add(key);
           if (["checkbox", "switch"].includes(node.type)) backend.add(key);
@@ -742,7 +773,11 @@
       if (Array.isArray(node.children)) node.children.forEach(visit);
     }
     nodes.forEach(visit);
-    for (const [key, value] of defaults) if (!uiState.has(key)) uiState.set(key, uiNormalizeStateValue(key, value, nodes));
+    for (const [key, value] of defaults) {
+      if (uiState.has(key)) continue;
+      const norm = uiTryNormalizeStateValue(key, value, nodes, null);
+      if (norm.ok) uiState.set(key, norm.value);
+    }
     return backend;
   }
 
@@ -756,7 +791,7 @@
     if (!state || typeof state !== "object" || Array.isArray(state) || Object.keys(state).length > uiLimits.stateKeys) return false;
     let changed = false;
     if (panel?.job && uiAllowedKeys) {
-      const incoming = Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists));
+      const incoming = Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists) && uiTryNormalizeStateValue(key, state[key]).ok);
       const overflow = new Set([...uiAllowedKeys, ...incoming]).size - uiLimits.stateKeys;
       if (overflow > 0) {
         const incomingSet = new Set(incoming);
@@ -773,7 +808,9 @@
     }
     for (const [key, raw] of Object.entries(state)) {
       if (!uiKey(key) || !uiStateValue(raw, allowLists)) continue;
-      const value = uiCloneStateValue(uiNormalizeStateValue(key, raw));
+      const norm = uiTryNormalizeStateValue(key, raw);
+      if (!norm.ok) continue;
+      const value = uiCloneStateValue(norm.value);
       const hadKey = Boolean(panel?.job && uiAllowedKeys && uiAllowedKeys.has(key));
       if (panel?.job && uiAllowedKeys) { uiAllowedKeys.add(key);uiBackendStateKeys.add(key);uiRetainedDraftKeys.delete(key); }
       if (uiStateBlocked(key, value)) continue;
@@ -860,11 +897,13 @@
   function uiSetState(key, value, save = true, rawValue = value) {
     if (!uiKey(key) || !uiStateValue(value)) return false;
     if (Array.isArray(value) && uiUtf8Bytes(value) > uiLimits.bytes) return false;
+    const norm = uiTryNormalizeStateValue(key, value);
+    if (!norm.ok) return false;
     if (panel?.program && uiAllowedKeys && !uiAllowedKeys.has(key)) {
       if (uiAllowedKeys.size >= uiLimits.stateKeys) return false;
       uiAllowedKeys.add(key);
     }
-    const raw = rawValue;value = uiCloneStateValue(uiNormalizeStateValue(key, value));
+    const raw = rawValue;value = uiCloneStateValue(norm.value);
     if (!save && uiStateBlocked(key, value)) return false;
     const unchanged = uiStateEqual(uiState.get(key), value);
     let clearedDraft = false;
@@ -1217,21 +1256,26 @@
               try { uiSetState(key, ""); } finally { uiActiveInputEntry = null; }
               return;
             }
-            const parsed = badInput || !rawText.trim() ? undefined : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(rawText));
+            const parsedResult = badInput ? { ok: false } : uiParseNumericValue(rawText);
+            const parsed = parsedResult.ok && !parsedResult.empty ? parsedResult.value : undefined;
             if (parsed !== undefined && validateNumberInput(current, parsed)) {
               uiClearInputDraft(entry);
               uiActiveInputEntry = entry;
               try { uiSetState(key, parsed); } finally { uiActiveInputEntry = null; }
             } else {
+              const rawBound = uiBoundValue(current);
+              const boundNorm = rawBound === undefined ? { ok: true, value: undefined } : uiTryNormalizeStateValue(key, rawBound);
               entry.invalidDraft = true;
               entry.draftText = rawText;
               entry.draftBadInput = badInput;
-              entry.draftAnchor = uiBoundValue(current);
+              entry.draftAnchor = boundNorm.ok ? boundNorm.value : undefined;
               uiSetInputDraftInvalid(entry, current);
             }
             return;
           } else if (type === "slider") {
-            value = Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : uiNumber(parts.field.value);
+            const parsedSlider = uiParseNumericValue(parts.field.value);
+            value = parsedSlider.ok && !parsedSlider.empty ? parsedSlider.value
+              : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : undefined);
           }
           if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
           uiActiveInputEntry = type === "input" ? entry : null;
@@ -1293,7 +1337,8 @@
         const min = uiNumber(node.min) ?? 0, max = uiNumber(node.max) ?? 100, step = uiNumber(node.step) ?? 1;
         uiAttr(parts.field, "min", min);uiAttr(parts.field, "max", max);uiAttr(parts.field, "step", step);
         entry.grid = createRangeGrid({ min, max, step });
-        const normalized = normalizeControlValue(uiNumber(value) ?? min, entry.grid);
+        const parsedSlider = uiParseNumericValue(value);
+        const normalized = normalizeControlValue(parsedSlider.ok && !parsedSlider.empty ? parsedSlider.value : min, entry.grid);
         uiControlValue(parts.field, normalized, true);uiSetText(parts.output, formatWithDecimals(normalized, entry.grid?.decimals ?? 0) + (node.unit ? " " + uiText(uiValue(node.unit)) : ""));
       } else if (type === "input") {
         const inputType = uiInputType(node);
@@ -1304,13 +1349,18 @@
           uiAttr(parts.field, attr, attr === "step" ? (num !== undefined && num > 0 ? num : undefined) : num);
         }
         if (inputType === "number") {
+          const stateKey = uiKey(node.key) ? node.key : id;
+          const boundNorm = value === undefined ? { ok: true, value: undefined } : uiTryNormalizeStateValue(stateKey, value);
+          const displayValue = boundNorm.ok ? boundNorm.value : undefined;
           if (entry.invalidDraft) {
-            const parsedDraft = !entry.draftBadInput && entry.draftText !== null && entry.draftText !== "" ? uiNumber(entry.draftText) : undefined;
+            const parsedDraftRes = !entry.draftBadInput && entry.draftText !== null && entry.draftText !== ""
+              ? uiParseNumericValue(entry.draftText) : { ok: false };
+            const parsedDraft = parsedDraftRes.ok && !parsedDraftRes.empty ? parsedDraftRes.value : undefined;
             const draftNowValid = parsedDraft !== undefined && validateNumberInput(node, parsedDraft);
-            if (!uiStateEqual(value, entry.draftAnchor) || draftNowValid) {
+            if (!uiStateEqual(displayValue, entry.draftAnchor) || draftNowValid) {
               uiClearInputDraft(entry);
               entry.forceSync = false;
-              uiControlValue(parts.field, value, true);
+              uiControlValue(parts.field, displayValue, true);
             } else {
               uiSetInputDraftInvalid(entry, node);
             }
@@ -1318,7 +1368,7 @@
             uiClearInputDraft(entry);
             const force = Boolean(entry.forceSync);
             entry.forceSync = false;
-            uiControlValue(parts.field, value, force);
+            uiControlValue(parts.field, displayValue, force);
           }
         } else {
           if (entry.invalidDraft) uiClearInputDraft(entry);
@@ -1447,7 +1497,9 @@
       readValue(key) { return uiState.has(key) ? uiCloneStateValue(uiState.get(key)) : undefined; },
       writeValue(key, value, save, meta) {
         if (!uiKey(key) || !uiStateValue(value, true)) return;
-        const normalized = uiNormalizeStateValue(key, value);
+        const norm = uiTryNormalizeStateValue(key, value);
+        if (!norm.ok) return;
+        const normalized = norm.value;
         if (save) { uiSetState(key, normalized, true, meta?.raw !== undefined ? meta.raw : value); return; }
         if (meta?.force || !uiState.has(key)) {
           if (uiAllowedKeys && !uiAllowedKeys.has(key)) {
@@ -1527,7 +1579,11 @@
     }
     v2ProgramSig = sig;
     panel.program = data.program;
-    for (const [key, value] of uiState) uiState.set(key, uiNormalizeStateValue(key, value, null, data.program.ranges));
+    for (const [key, value] of [...uiState]) {
+      const norm = uiTryNormalizeStateValue(key, value, null, data.program.ranges);
+      if (norm.ok) uiState.set(key, norm.value);
+      else { uiState.delete(key); dirtyUiState.delete(key); }
+    }
     if (uiPreviewObject(data.state)) uiMergeState(data.state, true);
     const legacy = document.getElementById("range-editor");
     if (legacy) legacy.hidden = true;
@@ -1594,9 +1650,13 @@
       uiBackendStateKeys = nextBackendKeys;
     }
     uiSignature = signature;panel.ui = data.ui;
+    for (const [key, value] of [...uiState]) {
+      const norm = uiTryNormalizeStateValue(key, value);
+      if (norm.ok) uiState.set(key, norm.value);
+      else { uiState.delete(key); dirtyUiState.delete(key); }
+    }
     const defaults = uiDefaults(panel.ui);
     if (panel.job) for (const key of defaults) uiBackendStateKeys.add(key);
-    for (const [key, value] of uiState) uiState.set(key, uiNormalizeStateValue(key, value));
     if (uiRoot) { const legacy = document.getElementById("range-editor");if (legacy) legacy.hidden = true;calculation.hidden = true;rows.hidden = true; }
     renderDynamic();return true;
   }
@@ -1709,12 +1769,13 @@
     return keys;
   }
 
-  function uiPreviewStateValid(state, keys = new Set()) {
+  function uiPreviewStateValid(state, keys = new Set(), nodes = null) {
     if (state === undefined) return new Set([...keys, ...uiState.keys()]).size <= uiLimits.stateKeys;
     if (!uiPreviewObject(state) || Object.keys(state).length > uiLimits.stateKeys) return false;
     const union = new Set([...keys, ...uiState.keys()]);
     for (const [key, value] of Object.entries(state)) {
       if (!uiKey(key) || !uiScalar(value)) return false;
+      if (Array.isArray(nodes) && !uiTryNormalizeStateValue(key, value, nodes, null).ok) return false;
       union.add(key);
     }
     return union.size <= uiLimits.stateKeys;
@@ -1751,8 +1812,17 @@
       if (node.align !== undefined && !["start", "center", "end", "stretch"].includes(node.align)) return false;
       if (node.variant !== undefined && !["primary", "secondary", "ghost"].includes(node.variant)) return false;
       for (const key of ["wrap", "open"]) if (node[key] !== undefined && typeof node[key] !== "boolean") return false;
-      if (node.type === "slider" && (node.min === undefined || node.max === undefined || node.step === undefined || !createRangeGrid(node))) return false;
-      if (node.type === "input" && node.inputType !== undefined && !["text", "number", "date", "time"].includes(node.inputType)) return false;
+      if (node.type === "slider") {
+        if (node.min === undefined || node.max === undefined || node.step === undefined || !createRangeGrid(node)) return false;
+        if (node.value !== undefined && !uiPreviewObject(node.value)) {
+          const parsed = uiParseNumericValue(node.value);
+          if (!parsed.ok || parsed.empty) return false;
+        }
+      }
+      if (node.type === "input") {
+        if (node.inputType !== undefined && !["text", "number", "date", "time"].includes(node.inputType)) return false;
+        if (node.inputType === "number" && node.value !== undefined && !uiPreviewObject(node.value) && !uiParseNumericValue(node.value).ok) return false;
+      }
       if (["select", "tabs", "radio"].includes(node.type) && !uiPreviewOptionsValid(node.options)) return false;
       if (node.type === "button" && (!uiPreviewString(node.label, 100) || !node.label)) return false;
       if (node.action !== undefined && !uiPreviewActionValid(node.action)) return false;
@@ -1790,7 +1860,7 @@
   function uiPreview(args) {
     if (!uiRoot || panel?.job || !uiPreviewValid(args?.ui)) return;
     if (args.title !== undefined && (!uiPreviewString(args.title, 100) || !args.title.trim())) return;
-    if (!uiPreviewStateValid(args.state, uiCollectKeys(args.ui))) return;
+    if (!uiPreviewStateValid(args.state, uiCollectKeys(args.ui), args.ui)) return;
     panel = { ...(panel || {}), title: typeof args.title === "string" ? args.title : panel?.title || "CCUI", ui: args.ui };
     uiMergeState(args.state);uiDefaults(panel.ui);uiApplyPanel(panel);
     if (started) { document.getElementById("title").textContent = panel.title;renderControls();renderStatus(); }
@@ -1831,10 +1901,24 @@
     for (const entry of uiEntries.values()) if (entry.invalidDraft) { uiClearInputDraft(entry);entry.forceSync = true; }
     uiState.clear();dirtyUiState.clear();recentUiState.clear();savedKeyRevision.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
-    uiBackendStateKeys = new Set(uiPreviewObject(data.state) ? Object.keys(data.state).filter(key => uiKey(key) && uiStateValue(data.state[key], isProgram)) : []);
-    if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiStateValue(value, isProgram)) uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));
+    uiBackendStateKeys = new Set();
+    if (uiPreviewObject(data.state)) {
+      for (const [key, value] of Object.entries(data.state)) {
+        if (!uiKey(key) || !uiStateValue(value, isProgram)) continue;
+        const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges);
+        if (!norm.ok) continue;
+        uiBackendStateKeys.add(key);
+        uiState.set(key, uiCloneStateValue(norm.value));
+      }
+    }
     if (Array.isArray(data.ui)) for (const key of uiDefaults(data.ui)) uiBackendStateKeys.add(key);
-    for (const [key, value] of edited) { uiState.set(key, uiCloneStateValue(uiNormalizeStateValue(key, value, data.ui, data.program?.ranges)));dirtyUiState.add(key);recentUiState.set(key, Date.now()); }
+    for (const [key, value] of edited) {
+      const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges);
+      if (!norm.ok) continue;
+      uiState.set(key, uiCloneStateValue(norm.value));
+      dirtyUiState.add(key);
+      recentUiState.set(key, Date.now());
+    }
     panel = { ...data };
     if (data.program) uiApplyProgram(panel);
     else if (Array.isArray(data.ui)) uiApplyPanel(panel);
@@ -1966,7 +2050,8 @@
     let applied = true;
     if (uiRoot && Array.isArray(panel?.ui) && uiKey(patch.key) && uiScalar(patch.value)) {
       if (uiInteractiveKeys(panel.ui).has(patch.key)) {
-        if (dirtyUiState.has(patch.key) && !uiStateEqual(uiState.get(patch.key), uiNormalizeStateValue(patch.key, patch.value))) applied = false;
+        const norm = uiTryNormalizeStateValue(patch.key, patch.value);
+        if (dirtyUiState.has(patch.key) && (!norm.ok || !uiStateEqual(uiState.get(patch.key), norm.value))) applied = false;
       } else {
         if (uiAllowedKeys && !uiAllowedKeys.has(patch.key) && uiAllowedKeys.size < uiLimits.stateKeys) uiAllowedKeys.add(patch.key);
         if (!uiAllowedKeys || uiAllowedKeys.has(patch.key)) {
@@ -2041,10 +2126,18 @@
         else if (data.program === null && uiClearProgram()) applied = true;
         else if (Array.isArray(data.ui) && uiApplyPanel(data)) applied = true;
         if (filteredState && Object.keys(filteredState).length) {
-          blocked ||= Object.entries(filteredState).some(([key, value]) => uiKey(key) && uiStateValue(value) && uiStateBlocked(key, uiNormalizeStateValue(key, value)));
+          blocked ||= Object.entries(filteredState).some(([key, value]) => {
+            if (!uiKey(key) || !uiStateValue(value)) return false;
+            const norm = uiTryNormalizeStateValue(key, value);
+            return norm.ok && uiStateBlocked(key, norm.value);
+          });
           if (uiMergeState(filteredState)) { renderDynamic();applied = true; }
           else if (Object.keys(filteredState).length <= uiLimits.stateKeys
-            && confirmedKeys.some(key => Object.hasOwn(filteredState, key) && uiStateEqual(uiState.get(key), uiNormalizeStateValue(key, filteredState[key])))) applied = true;
+            && confirmedKeys.some(key => {
+              if (!Object.hasOwn(filteredState, key)) return false;
+              const norm = uiTryNormalizeStateValue(key, filteredState[key]);
+              return norm.ok && uiStateEqual(uiState.get(key), norm.value);
+            })) applied = true;
         }
       }
       if (applied && !blocked && dataRev !== null && dataRev > revision) revision = dataRev;

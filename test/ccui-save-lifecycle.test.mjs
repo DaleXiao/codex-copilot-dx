@@ -96,7 +96,7 @@ function createPanelHarness(html, { locale = "en-US" } = {}) {
     setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms); timers.add(id); scheduled.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiFlushSave, uiSetState, renderDynamic, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiFlushSave, uiSetState, uiAction, uiNormalizeStateValue, uiParseNumericValue, renderDynamic, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     advanceClock(ms) { now += ms; },
@@ -838,5 +838,157 @@ test("CCUI #8: number input handles decimal steps, partial constraints, negative
     assert.equal(maxOnly.getAttribute("max"), null);
   } finally {
     harness.cleanup();
+  }
+});
+
+test("CCUI #8: panel.html frontend normalizes numeric strings identically across hydration, action.set, read_updates, and preview while rejecting invalid values", async () => {
+  const html = await panelHtml();
+  const countInput = { id: "count", type: "input", key: "count", label: "Count", inputType: "number", min: 0, max: 10, step: 2, value: 4 };
+  const steppedSlider = { id: "sl", type: "slider", key: "sl", label: "Slider", min: 0, max: 10, step: 2, value: 4 };
+  const derived = { id: "scaled", type: "metric", label: "Scaled", value: { op: "multiply", args: [{ ref: "count" }, 10] } };
+  const setStrBtn = { id: "setStr99", type: "button", label: "Set 99 str", action: { set: { count: "99", sl: "11" } } };
+  const setStepBtn = { id: "setStr3", type: "button", label: "Set 3 str", action: { set: { count: "3", sl: " 6 " } } };
+  const clearBtn = { id: "clearCount", type: "button", label: "Clear", action: { set: { count: "" } } };
+  const ui = [countInput, steppedSlider, derived, setStrBtn, setStepBtn, clearBtn];
+
+  // 1. Initial hydration with numeric strings normalizes to constrained numbers; invalid strings do not enter uiState
+  const harness = await mountDynamic(html, {
+    job: "00000000-0000-0000-0000-000000000801",
+    title: "Frontend Numeric Strings",
+    ui,
+    state: { count: "99", sl: "11" },
+  });
+  try {
+    hostReply(harness, hostCall(harness, "read_updates"), { patches: [], status: "live", revision: 0 });
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const field = findId(root, "ccui-ui-count");
+    const sliderField = findId(root, "ccui-ui-sl");
+    const metricValue = () => findAll(root, node => node.className === "ui-metric-value")[0].textContent;
+    const byUiId = id => findAll(root, node => node.getAttribute("data-ui-id") === id)[0];
+
+    assert.strictEqual(harness.api.getState().count, 10);
+    assert.strictEqual(harness.api.getState().sl, 10);
+    assert.equal(field.value, "10");
+    assert.equal(sliderField.value, "10");
+    assert.equal(metricValue(), "100");
+
+    // 2. action.set with numeric strings normalizes to numbers and saves numeric values
+    byUiId("setStr3").dispatch("click");
+    assert.strictEqual(harness.api.getState().count, 4);
+    assert.strictEqual(harness.api.getState().sl, 6);
+    assert.equal(field.value, "4");
+    assert.equal(sliderField.value, "6");
+    assert.equal(metricValue(), "40");
+
+    harness.advanceTimers(250);
+    const save1 = hostCall(harness, "save_state");
+    assert.ok(save1);
+    assert.deepEqual(plain(save1.params.arguments.state), { count: 4, sl: 6 });
+    hostReply(harness, save1, { status: "live", revision: 1 });
+    await settle();
+
+    // 3. action.set with "" clears number input and saves ""
+    byUiId("clearCount").dispatch("click");
+    assert.strictEqual(harness.api.getState().count, "");
+    assert.equal(field.value, "");
+    assert.equal(metricValue(), "");
+    harness.advanceTimers(250);
+    const saveClear = hostCall(harness, "save_state");
+    assert.deepEqual(plain(saveClear.params.arguments.state), { count: "" });
+    hostReply(harness, saveClear, { status: "live", revision: 2 });
+    await settle();
+
+    // 4. action.set with "99" / "11" restores normalized numbers 10
+    byUiId("setStr99").dispatch("click");
+    assert.strictEqual(harness.api.getState().count, 10);
+    assert.strictEqual(harness.api.getState().sl, 10);
+    harness.advanceTimers(250);
+    const saveClamp = hostCall(harness, "save_state");
+    assert.deepEqual(plain(saveClamp.params.arguments.state), { count: 10, sl: 10 });
+    hostReply(harness, saveClamp, { status: "live", revision: 3 });
+    await settle();
+
+    // 5. Invalid values in uiSetState / uiAction are rejected without mutating state, marking dirty, or saving
+    const saveCountBefore = hostCalls(harness, "save_state").length;
+    for (const bad of ["abc", "   ", "1e30", "NaN", "12px", "0x4", true]) {
+      assert.equal(harness.api.uiSetState("count", bad), false);
+      assert.equal(harness.api.uiSetState("sl", bad), false);
+    }
+    assert.equal(harness.api.uiSetState("sl", ""), false);
+    await harness.api.uiAction({ set: { count: "abc", sl: "" } });
+    assert.strictEqual(harness.api.getState().count, 10);
+    assert.strictEqual(harness.api.getState().sl, 10);
+    assert.deepEqual(plain(harness.api.getDirty()), []);
+    harness.advanceTimers(250);
+    assert.equal(hostCalls(harness, "save_state").length, saveCountBefore);
+
+    // 6. read_updates / uiMergeState normalizes numeric strings and ignores invalid values
+    harness.advanceClock(2000);
+    harness.advanceTimers(300);
+    await settle();
+    hostReply(harness, hostCall(harness, "read_updates"), {
+      patches: [],
+      state: { count: "3", sl: "-2" },
+      status: "live",
+      revision: 4,
+    });
+    await settle();
+    assert.strictEqual(harness.api.getState().count, 4);
+    assert.strictEqual(harness.api.getState().sl, 0);
+
+    harness.advanceTimers(300);
+    await settle();
+    hostReply(harness, hostCall(harness, "read_updates"), {
+      patches: [],
+      state: { count: "abc", sl: "" },
+      status: "complete",
+      revision: 5,
+    });
+    await settle();
+    assert.strictEqual(harness.api.getState().count, 4);
+    assert.strictEqual(harness.api.getState().sl, 0);
+
+    // 7. Inline typing with hex/whitespace stays rejected as invalidDraft without mutating state
+    for (const badDraft of ["0x4", "   ", "abc"]) {
+      field.focus();
+      field.value = badDraft;
+      field.dispatch("input");
+      assert.strictEqual(harness.api.getState().count, 4);
+      assert.equal(field.getAttribute("aria-invalid"), "true");
+    }
+    // Clearing inline field to "" still works cleanly after invalid draft
+    field.value = "";
+    field.dispatch("input");
+    assert.strictEqual(harness.api.getState().count, "");
+    assert.equal(field.getAttribute("aria-invalid"), null);
+  } finally {
+    harness.cleanup();
+  }
+
+  // 8. Preview normalizes valid numeric strings and rejects invalid non-numeric state without clobbering prior preview
+  const preview = createPanelHarness(html);
+  const init = preview.sent.find(msg => msg.method === "ui/initialize");
+  preview.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });
+  await settle();
+  try {
+    preview.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-input-partial",
+      params: { arguments: { title: "Preview", ui: [countInput, steppedSlider], state: { count: "99", sl: "3" } } },
+    });
+    assert.strictEqual(preview.api.getState().count, 10);
+    assert.strictEqual(preview.api.getState().sl, 4);
+
+    preview.postFromParent({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-input-partial",
+      params: { arguments: { title: "Bad Preview", ui: [countInput, steppedSlider], state: { count: "abc", sl: "" } } },
+    });
+    assert.strictEqual(preview.api.getState().count, 10);
+    assert.strictEqual(preview.api.getState().sl, 4);
+  } finally {
+    preview.cleanup();
   }
 });

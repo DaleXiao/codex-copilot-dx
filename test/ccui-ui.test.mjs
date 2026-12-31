@@ -6,7 +6,7 @@ import Ajv from "ajv";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels } from "../src/ccui/panels.mjs";
-import { alignCcuiNumberInput, CCUI_UI_BYTES, ccuiUiSchema, normalizeCcuiState, validateCcuiUi } from "../src/ccui/ui.mjs";
+import { alignCcuiNumberInput, CCUI_UI_BYTES, ccuiUiSchema, normalizeCcuiRanges, normalizeCcuiState, parseCcuiNumericValue, validateCcuiUi } from "../src/ccui/ui.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
 
 const slider = { id: "quantity", type: "slider", key: "quantity", label: "Quantity", min: 1, max: 10, step: 1, value: 2 };
@@ -809,4 +809,213 @@ test("CCUI #8: backend alignCcuiNumberInput and normalizeCcuiState clamp and sna
   panels.saveState(opened.job, { n: 8 });
   publish(projection, opened.job, { patch: { id: "n", set: { max: 6 } } });
   assert.equal(panels.read(opened.job, 0).state.n, 6);
+});
+
+test("CCUI #8: parseCcuiNumericValue and all numeric state entry points enforce unified numeric string rules", async () => {
+  // Direct parser coverage
+  assert.deepEqual(parseCcuiNumericValue(0), { ok: true, empty: false, value: 0 });
+  const negZero = parseCcuiNumericValue(-0);
+  assert.equal(negZero.ok, true);
+  assert.equal(negZero.empty, false);
+  assert.equal(Object.is(negZero.value, 0), true);
+  assert.deepEqual(parseCcuiNumericValue(""), { ok: true, empty: true, value: "" });
+  assert.deepEqual(parseCcuiNumericValue("99"), { ok: true, empty: false, value: 99 });
+  assert.deepEqual(parseCcuiNumericValue(" 6 "), { ok: true, empty: false, value: 6 });
+  assert.deepEqual(parseCcuiNumericValue("-2"), { ok: true, empty: false, value: -2 });
+  assert.deepEqual(parseCcuiNumericValue("+3.5"), { ok: true, empty: false, value: 3.5 });
+  assert.deepEqual(parseCcuiNumericValue(".5"), { ok: true, empty: false, value: 0.5 });
+  assert.deepEqual(parseCcuiNumericValue("5."), { ok: true, empty: false, value: 5 });
+  assert.deepEqual(parseCcuiNumericValue("1e2"), { ok: true, empty: false, value: 100 });
+  const negZeroStr = parseCcuiNumericValue("-0");
+  assert.equal(negZeroStr.ok, true);
+  assert.equal(Object.is(negZeroStr.value, 0), true);
+  for (const invalid of ["abc", "   ", "NaN", "Infinity", "-Infinity", "12px", "1e30", "1e500", "0x10", "0b10", "1_000", ".", "+", "-", true, false, null, undefined, {}, [], NaN, Infinity, 1e13]) {
+    assert.deepEqual(parseCcuiNumericValue(invalid), { ok: false }, `expected rejection for ${String(invalid)}`);
+  }
+
+  // Exact reviewer repro: input[inputType="number"], min: 0, max: 10, step: 2
+  const countInput = { id: "count", type: "input", key: "count", label: "Count", inputType: "number", min: 0, max: 10, step: 2 };
+  const freeNumber = { id: "free", type: "input", key: "free", label: "Free", inputType: "number" };
+  const steppedSlider = { id: "sl", type: "slider", key: "sl", label: "Slider", min: 0, max: 10, step: 2 };
+
+  // 1. Initial literal node.value normalization & rejection
+  const litNumber = validateCcuiUi([{ ...countInput, value: "99" }, { ...freeNumber, value: " 42.5 " }, { ...steppedSlider, value: "99" }]);
+  assert.strictEqual(litNumber.nodes[0].value, 10);
+  assert.strictEqual(litNumber.nodes[1].value, 42.5);
+  assert.strictEqual(litNumber.nodes[2].value, 10);
+  assert.strictEqual(validateCcuiUi([{ ...countInput, value: "" }]).nodes[0].value, "");
+  assert.strictEqual(validateCcuiUi([{ ...steppedSlider, value: "3" }]).nodes[0].value, 4);
+  for (const bad of ["abc", "   ", "1e30", "NaN", "12px", true, null]) {
+    assert.throws(() => validateCcuiUi([{ ...countInput, value: bad }]), /finite number/i);
+    assert.throws(() => validateCcuiUi([{ ...freeNumber, value: bad }]), /finite number/i);
+    assert.throws(() => validateCcuiUi([{ ...steppedSlider, value: bad }]), /finite number/i);
+  }
+  // Empty string is rejected on slider literal value (only allowed on number input)
+  assert.throws(() => validateCcuiUi([{ ...steppedSlider, value: "" }]), /finite number/i);
+
+  // Static action.set validation on numeric control keys
+  assert.doesNotThrow(() => validateCcuiUi([
+    countInput,
+    steppedSlider,
+    { id: "b1", type: "button", label: "Set str", action: { set: { count: "99", sl: "11" } } },
+    { id: "b2", type: "button", label: "Clear", action: { set: { count: "" } } },
+    { id: "b3", type: "button", label: "Expr", action: { set: { count: { op: "add", args: [{ ref: "count" }, 2] } } } },
+  ]));
+  assert.throws(() => validateCcuiUi([countInput, { id: "bBad", type: "button", label: "Bad", action: { set: { count: "abc" } } }]), /finite number/i);
+  assert.throws(() => validateCcuiUi([steppedSlider, { id: "bEmpty", type: "button", label: "Bad", action: { set: { sl: "" } } }]), /finite number/i);
+  assert.throws(() => validateCcuiUi([steppedSlider, { id: "bBool", type: "button", label: "Bad", action: { set: { sl: true } } }]), /finite number/i);
+
+  // 2. Initial state on panels.open
+  const panels = createCcuiPanels();
+  const opened = panels.open({
+    title: "Repro",
+    ui: [countInput, freeNumber, steppedSlider],
+    state: { count: "99", free: " 12.5 ", sl: "99" },
+  });
+  assert.strictEqual(opened.state.count, 10);
+  assert.strictEqual(opened.state.free, 12.5);
+  assert.strictEqual(opened.state.sl, 10);
+  assert.deepEqual(panels.read(opened.job, 0).state, { count: 10, free: 12.5, sl: 10 });
+
+  // Initial state "" clears number input, but is rejected on slider
+  const clearedOpen = panels.open({ title: "Empty Initial", ui: [countInput], state: { count: "" } });
+  assert.strictEqual(clearedOpen.state.count, "");
+  assert.throws(() => panels.open({ title: "Bad Slider Empty", ui: [steppedSlider], state: { sl: "" } }), /finite number/i);
+  for (const bad of ["abc", "   ", "1e30", "NaN", true]) {
+    assert.throws(() => panels.open({ title: "Bad Initial", ui: [countInput], state: { count: bad } }), /finite number/i);
+    assert.throws(() => panels.open({ title: "Bad Free", ui: [freeNumber], state: { free: bad } }), /finite number/i);
+    assert.throws(() => panels.open({ title: "Bad Slider", ui: [steppedSlider], state: { sl: bad } }), /finite number/i);
+  }
+
+  // 3. saveState: numeric strings normalize identically to numbers; "" clears number input; non-numeric rejected without mutating state
+  panels.saveState(opened.job, { count: "11", sl: "11" });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 10);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 10);
+
+  panels.saveState(opened.job, { count: "3", sl: "3" });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 4);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 4);
+
+  panels.saveState(opened.job, { count: "-2", sl: "-2" });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 0);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 0);
+
+  panels.saveState(opened.job, { count: " 6 ", sl: " 6 ", free: "-0" });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 6);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 6);
+  assert.strictEqual(Object.is(panels.read(opened.job, 0).state.free, 0), true);
+
+  panels.saveState(opened.job, { sl: "1e-30" });
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 0);
+
+  panels.saveState(opened.job, { count: "", free: "" });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, "");
+  assert.strictEqual(panels.read(opened.job, 0).state.free, "");
+
+  panels.saveState(opened.job, { count: "8", sl: "4" });
+  const beforeInvalidSave = panels.read(opened.job, 0);
+  for (const bad of ["abc", "   ", "1e30", "NaN", true]) {
+    assert.throws(() => panels.saveState(opened.job, { count: bad }), /finite number/i);
+    assert.throws(() => panels.saveState(opened.job, { free: bad }), /finite number/i);
+    assert.throws(() => panels.saveState(opened.job, { sl: bad }), /finite number/i);
+  }
+  assert.throws(() => panels.saveState(opened.job, { sl: "" }), /finite number/i);
+  const afterInvalidSave = panels.read(opened.job, 0);
+  assert.deepEqual(afterInvalidSave.state, beforeInvalidSave.state);
+  assert.equal(afterInvalidSave.revision, beforeInvalidSave.revision);
+
+  // 4. Server streamed updates (state & patch) enforce identical rules and atomically ignore invalid records
+  const projection = panels.projection();
+  publish(projection, opened.job, { state: { count: "11", sl: "11" } });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 10);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 10);
+
+  publish(projection, opened.job, { state: { count: "3", sl: "3" } });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, 4);
+  assert.strictEqual(panels.read(opened.job, 0).state.sl, 4);
+
+  publish(projection, opened.job, { state: { count: "" } });
+  assert.strictEqual(panels.read(opened.job, 0).state.count, "");
+
+  publish(projection, opened.job, { state: { count: "6" } });
+  const beforeBadStream = panels.read(opened.job, 0);
+  let expectedIgnored = beforeBadStream.ignored || 0;
+  for (const badState of [{ count: "abc" }, { count: "   " }, { count: "1e30" }, { count: "NaN" }, { count: true }, { sl: "" }, { sl: "abc" }]) {
+    publish(projection, opened.job, { state: badState });
+    expectedIgnored += 1;
+    const after = panels.read(opened.job, 0);
+    assert.deepEqual(after.state, beforeBadStream.state);
+    assert.equal(after.revision, beforeBadStream.revision);
+    assert.equal(after.ignored, expectedIgnored);
+  }
+
+  publish(projection, opened.job, { patch: { id: "count", set: { value: "99" } } });
+  assert.strictEqual(panels.read(opened.job, 0).ui[0].value, 10);
+  publish(projection, opened.job, { patch: { id: "count", set: { value: "abc" } } });
+  expectedIgnored += 1;
+  assert.equal(panels.read(opened.job, 0).ignored, expectedIgnored);
+  assert.strictEqual(panels.read(opened.job, 0).ui[0].value, 10);
+
+  // 5. MCP open_panel + save_state end-to-end verification
+  const handler = createAdapterHandler({ dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } } });
+  try {
+    const mcpOpened = await mcp(handler, "tools/call", {
+      name: "open_panel",
+      arguments: { title: "MCP Repro", ui: [countInput], state: { count: "99" } },
+    });
+    assert.notEqual(mcpOpened.isError, true);
+    assert.strictEqual(mcpOpened.structuredContent.state.count, 10);
+
+    const mcpSaved = await mcp(handler, "tools/call", {
+      name: "save_state",
+      arguments: { job: mcpOpened.structuredContent.job, state: { count: "11" } },
+    });
+    assert.notEqual(mcpSaved.isError, true);
+    const mcpRead = await mcp(handler, "tools/call", {
+      name: "read_updates",
+      arguments: { job: mcpOpened.structuredContent.job, since: 0 },
+    });
+    assert.strictEqual(mcpRead.structuredContent.state.count, 10);
+
+    const mcpBadSave = await mcp(handler, "tools/call", {
+      name: "save_state",
+      arguments: { job: mcpOpened.structuredContent.job, state: { count: "abc" } },
+    });
+    assert.equal(mcpBadSave.isError, true);
+    const mcpReadAfterBad = await mcp(handler, "tools/call", {
+      name: "read_updates",
+      arguments: { job: mcpOpened.structuredContent.job, since: 0 },
+    });
+    assert.strictEqual(mcpReadAfterBad.structuredContent.state.count, 10);
+
+    const mcpClear = await mcp(handler, "tools/call", {
+      name: "save_state",
+      arguments: { job: mcpOpened.structuredContent.job, state: { count: "" } },
+    });
+    assert.notEqual(mcpClear.isError, true);
+    const mcpReadCleared = await mcp(handler, "tools/call", {
+      name: "read_updates",
+      arguments: { job: mcpOpened.structuredContent.job, since: 0 },
+    });
+    assert.strictEqual(mcpReadCleared.structuredContent.state.count, "");
+  } finally {
+    handler.cleanup?.();
+  }
+
+  // 6. JSX Program normalizeCcuiRanges enforces the same slider numeric string rules
+  const jsx = `
+    const [v, setV] = useValue("v", 4);
+    return <Slider label="V" valueKey="v" min={0} max={10} step={2} />;
+  `;
+  const jsxOpen = panels.open({ title: "JSX Repro", jsx, state: { v: "99" } });
+  assert.strictEqual(jsxOpen.state.v, 10);
+  panels.saveState(jsxOpen.job, { v: "3" });
+  assert.strictEqual(panels.read(jsxOpen.job, 0).state.v, 4);
+  assert.throws(() => panels.saveState(jsxOpen.job, { v: "" }), /finite number/i);
+  assert.throws(() => panels.saveState(jsxOpen.job, { v: "abc" }), /finite number/i);
+  assert.strictEqual(panels.read(jsxOpen.job, 0).state.v, 4);
+  assert.throws(() => panels.open({ title: "JSX Bad", jsx, state: { v: "abc" } }), /finite number/i);
+  assert.deepEqual(normalizeCcuiRanges([{ key: "v", min: 0, max: 10, step: 2 }], { v: "11" }), { v: 10 });
+  assert.throws(() => normalizeCcuiRanges([{ key: "v", min: 0, max: 10, step: 2 }], { v: "" }), /finite number/i);
+  assert.throws(() => normalizeCcuiRanges([{ key: "v", min: 0, max: 10, step: 2 }], { v: "abc" }), /finite number/i);
 });

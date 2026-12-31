@@ -1406,7 +1406,14 @@ test("CCUI v2 readWait acknowledges delivered warnings so unchanged cursors wait
 
   // Second readWait with unchanged cursor and NO new warnings MUST wait instead of spinning
   const t1 = Date.now();
-  const second = await panels.readWait(job, 0, 180);
+  let watchdog;
+  const second = await Promise.race([
+    panels.readWait(job, 0, 180),
+    new Promise((_, reject) => {
+      // Unlike the production poll timer, the watchdog keeps this test process alive.
+      watchdog = setTimeout(() => reject(Error("readWait did not settle after its configured timeout")), 1000);
+    }),
+  ]).finally(() => clearTimeout(watchdog));
   const dt2 = Date.now() - t1;
   assert.equal(second.ignored, 1);
   assert.equal(second.status, "live");

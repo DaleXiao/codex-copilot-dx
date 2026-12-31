@@ -1,7 +1,7 @@
-# CCDX 1.8.6
+# CCDX 1.8.7
 
-- Build CCUI cards from linked inputs, charts, tables, and diagrams. Update the mounted card as results arrive and restore saved choices when it reopens within the current gateway session.
-- Let users explicitly share choices with the conversation. Show a confirmation when a fallback message needs shortening.
-- Recover from additional Responses context overflow errors. Use the source's reported prompt limit when the model catalog lacks it, and keep images in requests that hit a context limit.
+- Stream interactive JSX panels with linked controls, charts, tables, diagrams, and session images through the experimental CCUI setting. When both features are enabled, CCDX routes structured interactions to CCUI and freeform visuals to native Visualize.
+- Keep saved choices when an older update arrives and retain eligible drafts when a layout changes. Keep keyed metrics and derived controls in sync, allow clearing numeric inputs, and accept larger encoded CCUI requests within panel limits.
+- Distinguish upstream request-size errors from context overflows so oversized image requests can use image reduction. Use the reported prompt limit for compaction when available and prevent retries after Responses output or panel updates have been committed.
 
 Unverified: End-to-end CCUI interaction in Codex Desktop, long conversations against live providers, and physical Windows hardware.

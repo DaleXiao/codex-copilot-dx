@@ -1068,6 +1068,7 @@
     const shouldForce = Boolean(entry.forceSync) || boundChanged || extraForce;
     entry.forceSync = false;
     entry.deferredSync = false;
+    if (shouldForce && String(value ?? "") !== entry.lastCompCommitValue) entry.lastCompCommitValue = null;
     uiControlValue(field, value, shouldForce);
     entry.lastBoundValue = value;
     entry.hasLastBound = true;
@@ -1266,8 +1267,10 @@
           parts.hint.setAttribute("role", "alert");
           element.append(parts.hint);
         }
-        parts.field.addEventListener(type === "select" ? "change" : "input", () => {
-          const current = entry.node, key = uiKey(current.key) ? current.key : id;
+        const commitFieldValue = () => {
+          const current = entry.node;
+          if (!current) return;
+          const key = uiKey(current.key) ? current.key : id;
           if (uiValue(current.disabled) === true) {
             if (type === "slider") {
               const bound = uiBoundValue(current);
@@ -1314,30 +1317,64 @@
           if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
           uiActiveInputEntry = type === "input" || type === "textarea" ? entry : null;
           try { uiSetState(key, value); } finally { uiActiveInputEntry = null; }
+        };
+        parts.field.addEventListener(type === "select" ? "change" : "input", event => {
+          if (type === "input" || type === "textarea") {
+            if (entry.composing || event?.isComposing) return;
+            if (entry.lastCompCommitValue !== null) {
+              const skip = parts.field.value === entry.lastCompCommitValue;
+              entry.lastCompCommitValue = null;
+              if (skip) return;
+            }
+          }
+          commitFieldValue();
         });
         if (type === "input" || type === "textarea") {
           parts.field.addEventListener("compositionstart", () => {
             entry.composing = true;
             entry.preCompValue = parts.field.value;
+            entry.lastCompCommitValue = null;
           });
-          parts.field.addEventListener("compositionend", () => {
+          parts.field.addEventListener("compositionend", event => {
+            if (!entry.composing) return;
             entry.composing = false;
-            if (entry.deferredSync) {
-              entry.deferredSync = false;
-              entry.forceSync = false;
-              if (entry.node && !entry.invalidDraft && parts.field.value === entry.preCompValue) {
+            entry.deferredSync = false;
+            entry.forceSync = false;
+            if (!entry.node) {
+              entry.lastCompCommitValue = null;
+              return;
+            }
+            if (uiValue(entry.node.disabled) === true) {
+              entry.lastCompCommitValue = null;
+              commitFieldValue();
+              return;
+            }
+            const cancelled = parts.field.value === entry.preCompValue
+              && !(typeof event?.data === "string" && event.data.length > 0);
+            if (cancelled) {
+              entry.lastCompCommitValue = null;
+              if (!entry.invalidDraft) {
                 const currentBound = uiEntryBoundValue(entry, id);
                 uiControlValue(parts.field, currentBound, true);
                 entry.lastBoundValue = currentBound;
                 entry.hasLastBound = true;
               }
+              return;
             }
+            entry.lastCompCommitValue = parts.field.value;
+            commitFieldValue();
           });
           parts.field.addEventListener("blur", () => {
+            const wasComposing = entry.composing;
             entry.composing = false;
             entry.deferredSync = false;
             entry.forceSync = false;
-            if (!entry.node || entry.invalidDraft) return;
+            entry.lastCompCommitValue = null;
+            if (!entry.node) return;
+            if (entry.invalidDraft) {
+              if (wasComposing && entry.draftText !== null) uiControlValue(parts.field, entry.draftText, true);
+              return;
+            }
             const currentBound = uiEntryBoundValue(entry, id);
             uiControlValue(parts.field, currentBound, true);
             entry.lastBoundValue = currentBound;
@@ -1387,7 +1424,7 @@
         element.addEventListener("toggle", () => { const key = uiKey(entry.node.key) ? entry.node.key : id;if (uiState.get(key) !== element.open) uiSetState(key, element.open); });
       } else if (type === "image") element = uiElement("img", "ui-node ui-image");
       else return null;
-      entry = { element, type, parts, node, signature: null, grid: null, composing: false, deferredSync: false, preCompValue: "", hasLastBound: false, lastBoundValue: undefined, forceSync: false };
+      entry = { element, type, parts, node, signature: null, grid: null, composing: false, deferredSync: false, preCompValue: "", lastCompCommitValue: null, hasLastBound: false, lastBoundValue: undefined, forceSync: false };
       uiEntries.set(id, entry);
     }
     entry.node = node;uiSeen.add(id);
@@ -1429,11 +1466,7 @@
             const draftNowValid = parsedDraft !== undefined && validateNumberInput(node, parsedDraft);
             if (!uiStateEqual(displayValue, entry.draftAnchor) || draftNowValid) {
               uiClearInputDraft(entry);
-              entry.forceSync = false;
-              entry.deferredSync = false;
-              uiControlValue(parts.field, displayValue, true);
-              entry.lastBoundValue = displayValue;
-              entry.hasLastBound = true;
+              uiSyncFieldEntry(entry, parts.field, displayValue, true);
             } else {
               uiSetInputDraftInvalid(entry, node);
               entry.lastBoundValue = displayValue;

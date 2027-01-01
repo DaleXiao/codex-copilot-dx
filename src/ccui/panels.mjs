@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { extractSessionImageClaims, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
@@ -30,10 +30,11 @@ const CLIENT_TOOL_OUTPUT_TYPES = new Set([
 ]);
 const CCUI_JOB_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const CCUI_OUTPUT_FENCE_PATTERN = /(?:^|\n) {0,3}(?:`{3,}|~{3,})ccui(?:-jsx)? ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?=[ \t]*(?:\r?\n|$))/g;
+const CCUI_COMPLETE_TEXT_PATTERN = /(?:^|\n)Panel ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}) is complete and ready from its initial interface\./g;
 const CCUI_MAX_OPENED_PANEL_JOBS = 64;
+const CCUI_MAX_PENDING_OPEN_CALLS = 256;
 const CCUI_OUTPUT_SCAN_MAX_CHARS = 64 * 1024;
 const CCUI_OUTPUT_JSON_MAX_CHARS = 256 * 1024;
-const CCUI_OPEN_PANEL_CALL_TYPES = new Set(["function_call", "custom_tool_call", "mcp_call"]);
 const CCUI_OPEN_PANEL_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output", "mcp_call"]);
 
 const isLabel = value => typeof value === "string" && value.trim().length > 0 && value.length <= CCUI_LABEL_LIMIT;
@@ -207,11 +208,73 @@ function hasInteractiveUiKey(nodes, key) {
   return false;
 }
 
-function isCcuiOpenPanelToolName(name) {
-  return typeof name === "string"
-    && (name === "open_panel"
-      || /(?:^|[_./:-])ccui(?:[_./:-]|$).*open_panel/i.test(name)
-      || (/open_panel$/i.test(name) && /ccui/i.test(name)));
+function normalizeCallId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function normalizeSessionId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 264 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function canonicalJsonValue(value) {
+  if (value === null || typeof value !== "object") {
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => (item === undefined || typeof item === "function" || typeof item === "symbol"
+      ? null : canonicalJsonValue(item)));
+  }
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = value[key];
+    if (entry === undefined || typeof entry === "function" || typeof entry === "symbol") continue;
+    out[key] = canonicalJsonValue(entry);
+  }
+  return out;
+}
+
+function ccuiOpenArgsDigest(args) {
+  const normalized = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  return createHash("sha256").update(JSON.stringify(canonicalJsonValue(normalized))).digest("hex");
+}
+
+function parseOpenPanelArguments(item) {
+  const raw = item.type === "custom_tool_call" && item.arguments === undefined ? item.input : item.arguments;
+  if (raw === undefined || raw === null || raw === "") return {};
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+  return null;
+}
+
+export function isCcuiOpenPanelCall(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.type === "function_call" || item.type === "custom_tool_call") {
+    if ((item.namespace === "ccui" || item.namespace === "mcp__ccui") && item.name === "open_panel") {
+      return true;
+    }
+    return !item.namespace
+      && typeof item.name === "string"
+      && /^(?:mcp__ccui__open_panel|ccui(?:__|[:./])open_panel)$/i.test(item.name);
+  }
+  if (item.type === "mcp_call") {
+    return item.server_label === "ccui" && item.name === "open_panel" && !item.error;
+  }
+  return false;
 }
 
 function isCcuiPanelDescriptor(value) {
@@ -237,6 +300,9 @@ function collectOpenedPanelJobsFromText(text, add) {
   const bounded = text.length > CCUI_OUTPUT_SCAN_MAX_CHARS ? text.slice(0, CCUI_OUTPUT_SCAN_MAX_CHARS) : text;
   if (bounded.includes("ccui")) {
     for (const match of bounded.matchAll(CCUI_OUTPUT_FENCE_PATTERN)) add(match[1]);
+  }
+  if (bounded.includes("is complete and ready from its initial interface.")) {
+    for (const match of bounded.matchAll(CCUI_COMPLETE_TEXT_PATTERN)) add(match[1]);
   }
 }
 
@@ -269,55 +335,71 @@ function collectOpenedPanelJobsFromOutput(output, add) {
   }
 }
 
-function extractOpenedPanelJobs(input, assetInput) {
+function extractOpenedPanelOutputs(input, assetInput) {
   if (!Array.isArray(input) || !input.length) return null;
-  const callNameById = new Map();
+  const callItemsById = new Map();
   const recordCalls = items => {
     if (!Array.isArray(items)) return;
     for (const item of items) {
-      if (!item || typeof item !== "object" || !CCUI_OPEN_PANEL_CALL_TYPES.has(item.type)) continue;
-      if (typeof item.name !== "string" || !item.name) continue;
-      const qualified = item.type !== "mcp_call" && typeof item.namespace === "string" && item.namespace
-        ? `${item.namespace}.${item.name}`
-        : item.name;
-      if (typeof item.call_id === "string" && item.call_id) callNameById.set(item.call_id, qualified);
-      if (typeof item.id === "string" && item.id && item.id !== item.call_id) callNameById.set(item.id, qualified);
+      if (!item || typeof item !== "object") continue;
+      if (!CLIENT_TOOL_CALL_TYPES.has(item.type) && item.type !== "mcp_call") continue;
+      const callId = normalizeCallId(item.call_id);
+      const itemId = normalizeCallId(item.id);
+      const record = id => {
+        if (!id) return;
+        const existing = callItemsById.get(id);
+        if (existing && !isCcuiOpenPanelCall(existing)) return;
+        callItemsById.set(id, item);
+      };
+      if (callId) record(callId);
+      if (itemId && itemId !== callId) record(itemId);
     }
   };
   recordCalls(assetInput);
   if (input !== assetInput) recordCalls(input);
 
-  let openedPanelJobs = null;
-  const add = id => {
-    if (typeof id !== "string" || !CCUI_JOB_ID_PATTERN.test(id)) return;
-    const normalized = id.toLowerCase();
-    if (openedPanelJobs && openedPanelJobs.size >= CCUI_MAX_OPENED_PANEL_JOBS && !openedPanelJobs.has(normalized)) return;
-    (openedPanelJobs ??= new Set()).add(normalized);
-  };
+  let outputs = null;
+  const seenKeys = new Set();
 
   for (let i = input.length - 1; i >= 0; i--) {
     const item = input[i];
     if (!item || typeof item !== "object" || !CCUI_OPEN_PANEL_OUTPUT_TYPES.has(item.type)) continue;
+    let callId = null;
+    let isMcpCall = false;
+    let verifiedInRequestCall = false;
     if (item.type === "mcp_call") {
-      if (item.error || !isCcuiOpenPanelToolName(item.name)) continue;
+      if (!isCcuiOpenPanelCall(item)) continue;
+      callId = normalizeCallId(item.call_id || item.id);
+      if (!callId) continue;
+      isMcpCall = true;
+      verifiedInRequestCall = true;
     } else {
-      const callId = item.call_id || item.id;
-      if (typeof callId === "string" && callId && callNameById.has(callId)
-        && !isCcuiOpenPanelToolName(callNameById.get(callId))) {
-        continue;
+      callId = normalizeCallId(item.call_id);
+      if (!callId) continue;
+      const callItem = callItemsById.get(callId);
+      if (callItem) {
+        if (!isCcuiOpenPanelCall(callItem)) continue;
+        verifiedInRequestCall = true;
       }
     }
+    const add = id => {
+      if (typeof id !== "string" || !CCUI_JOB_ID_PATTERN.test(id)) return;
+      const job = id.toLowerCase();
+      const key = `${callId}\0${job}`;
+      if (seenKeys.has(key)) return;
+      if (outputs && outputs.length >= CCUI_MAX_OPENED_PANEL_JOBS) return;
+      seenKeys.add(key);
+      (outputs ??= []).push({ callId, job, isMcpCall, verifiedInRequestCall });
+    };
     collectOpenedPanelJobsFromOutput(item.output, add);
-    if (openedPanelJobs && openedPanelJobs.size >= CCUI_MAX_OPENED_PANEL_JOBS) break;
+    if (outputs && outputs.length >= CCUI_MAX_OPENED_PANEL_JOBS) break;
   }
-  return openedPanelJobs;
+  return outputs;
 }
 
 export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input, assetInput } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
-  const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
-  const session = trimmedSession && trimmedSession.length <= 264 && !/[\u0000-\u001f\u007f]/.test(trimmedSession)
-    ? trimmedSession : null;
+  const session = normalizeSessionId(sessionId);
   let answeredCallIds = null;
   if (Array.isArray(input)) {
     for (const item of input) {
@@ -341,7 +423,7 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
-    openedPanelJobs: extractOpenedPanelJobs(input, effectiveAssetInput),
+    openedPanelOutputs: extractOpenedPanelOutputs(input, effectiveAssetInput),
     sessionImageClaims,
     sessionImagePaths,
     toolOutputSavedPaths: extractToolOutputSavedPaths(input),
@@ -408,6 +490,7 @@ export function ccuiResponseOutcome(response) {
 
 export function createCcuiPanels(now = Date.now, options = {}) {
   const panels = new Map();
+  const pendingOpenCalls = new Map();
   const assetStore = options.assetStore || null;
   function notifyWaiters(panel) {
     if (!panel?.waiters?.size) return;
@@ -454,8 +537,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     panel.jsxBaseline = null;
   }
   function prune() {
+    const currentTime = now();
     for (const [id, panel] of panels) {
-      if (panel.expires <= now()) { notifyWaiters(panel); panels.delete(id); }
+      if (panel.expires <= currentTime) { notifyWaiters(panel); panels.delete(id); }
+    }
+    for (const [callId, call] of pendingOpenCalls) {
+      if (call.expires <= currentTime) pendingOpenCalls.delete(callId);
     }
   }
   function get(id) {
@@ -465,16 +552,62 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     panels.delete(id);
     return null;
   }
-  function openEntry(args = {}) {
+  function resolveCandidateOpenCall(panel, job, call) {
+    call.claimedPanelJob = job;
+    panel.openedBy = {
+      callId: call.callId,
+      responseId: call.responseId,
+      sourceScope: call.sourceScope,
+      sessionId: call.sessionId,
+    };
+    panel.scope = { sourceScope: call.sourceScope, sessionId: call.sessionId };
+    panel.candidateOpenCallIds = null;
+    for (const [otherJob, otherPanel] of panels) {
+      if (otherJob !== job && otherPanel.candidateOpenCallIds) {
+        otherPanel.candidateOpenCallIds.delete(call.callId);
+      }
+    }
+  }
+  function openEntry(args = {}, meta = undefined) {
     const { definition, adjustments, uiKeys, program, complete } = panelDefinition(args);
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
+    const currentTime = now();
     const job = randomUUID();
+    const argsDigest = ccuiOpenArgsDigest(args);
+    const metaSessionId = normalizeSessionId(meta?.sessionId);
+    const matches = [];
+    for (const call of pendingOpenCalls.values()) {
+      if (call.expires <= currentTime || call.claimedPanelJob !== null || call.argsDigest !== argsDigest) continue;
+      if (metaSessionId !== null && call.sessionId !== metaSessionId) continue;
+      matches.push(call);
+    }
+    let openedBy = null;
+    let scope = null;
+    let candidateOpenCallIds = null;
+    if (matches.length === 1) {
+      const call = matches[0];
+      call.claimedPanelJob = job;
+      openedBy = {
+        callId: call.callId,
+        responseId: call.responseId,
+        sourceScope: call.sourceScope,
+        sessionId: call.sessionId,
+      };
+      scope = { sourceScope: call.sourceScope, sessionId: call.sessionId };
+    } else if (matches.length > 1) {
+      const first = matches[0];
+      const sameOwner = matches.every(call => call.sourceScope === first.sourceScope && call.sessionId === first.sessionId);
+      if (sameOwner) {
+        scope = { sourceScope: first.sourceScope, sessionId: first.sessionId };
+      }
+      candidateOpenCallIds = new Set(matches.map(call => call.callId));
+    }
     panels.set(job, {
       rows: new Map(),
       revision: 0,
       totalUpdates: 0,
-      expires: now() + lifetimeMs,
+      expires: currentTime + lifetimeMs,
       owner: null,
       status: complete ? "complete" : "live",
       ignored: 0,
@@ -485,7 +618,11 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       clearRevision: 0,
       jsxFenceActive: false,
       jsxBaseline: null,
-      scope: null,
+      scope,
+      openedBy,
+      candidateOpenCallIds,
+      argsDigest,
+      hintSessionId: metaSessionId,
       continuation: null,
       waiters: new Set(),
       retiredKeys: new Set(),
@@ -522,11 +659,62 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     };
   }
   return {
-    open(args = {}) {
-      return openEntry(args).data;
+    open(args = {}, meta = undefined) {
+      return openEntry(args, meta).data;
     },
-    openDetailed(args = {}) {
-      return openEntry(args);
+    openDetailed(args = {}, meta = undefined) {
+      return openEntry(args, meta);
+    },
+    observeResponse(requestContext, response) {
+      const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
+      if (!requestContext || reqSource === null || response?.status !== "completed" || !Array.isArray(response.output)) return;
+      const reqSession = normalizeSessionId(requestContext.sessionId);
+      const responseId = typeof response.id === "string" && response.id ? response.id : null;
+      let pruned = false;
+      for (const item of response.output) {
+        if (!isCcuiOpenPanelCall(item)) continue;
+        const callId = normalizeCallId(item.call_id || item.id);
+        if (!callId) continue;
+        const parsedArgs = parseOpenPanelArguments(item);
+        if (!parsedArgs) continue;
+        if (!pruned) { prune(); pruned = true; }
+        const currentTime = now();
+        const existing = pendingOpenCalls.get(callId);
+        if (existing && existing.expires > currentTime && existing.claimedPanelJob !== null
+          && (existing.sourceScope !== reqSource || existing.sessionId !== reqSession)) {
+          continue;
+        }
+        if (existing) pendingOpenCalls.delete(callId);
+        while (pendingOpenCalls.size >= CCUI_MAX_PENDING_OPEN_CALLS) {
+          pendingOpenCalls.delete(pendingOpenCalls.keys().next().value);
+        }
+        const entry = {
+          callId,
+          responseId,
+          sourceScope: reqSource,
+          sessionId: reqSession,
+          argsDigest: ccuiOpenArgsDigest(parsedArgs),
+          expires: currentTime + lifetimeMs,
+          claimedPanelJob: null,
+        };
+        pendingOpenCalls.set(callId, entry);
+        if (item.type === "mcp_call" && item.output !== undefined && item.output !== null) {
+          const outputJobs = new Set();
+          collectOpenedPanelJobsFromOutput(item.output, id => {
+            if (typeof id === "string" && CCUI_JOB_ID_PATTERN.test(id)) outputJobs.add(id.toLowerCase());
+          });
+          for (const job of outputJobs) {
+            const panel = get(job);
+            if (!panel || panel.openedBy || panel.scope || panel.candidateOpenCallIds) continue;
+            if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
+            if (panel.argsDigest !== entry.argsDigest) continue;
+            entry.claimedPanelJob = job;
+            panel.openedBy = { callId, responseId, sourceScope: reqSource, sessionId: reqSession };
+            panel.scope = { sourceScope: reqSource, sessionId: reqSession };
+            break;
+          }
+        }
+      }
     },
     read(job, since) {
       if (typeof job !== "string" || !Number.isSafeInteger(since) || since < 0) throw Error("Invalid CCUI update cursor.");
@@ -604,12 +792,49 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       if (!panels.size) return null;
       prune();
       const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
-      const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
+      const reqSession = normalizeSessionId(requestContext?.sessionId);
       const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
-      if (requestContext && reqSource !== null && requestContext.openedPanelJobs?.size) {
-        for (const job of requestContext.openedPanelJobs) {
+      const callScopeAuthorized = call => {
+        if (!call || !scopeMatches(call)) return false;
+        if (call.sessionId === null) {
+          return Boolean(call.responseId && requestContext?.previousResponseId && call.responseId === requestContext.previousResponseId);
+        }
+        return true;
+      };
+      if (requestContext && reqSource !== null && requestContext.openedPanelOutputs?.length) {
+        const currentTime = now();
+        for (const { callId, job, isMcpCall, verifiedInRequestCall } of requestContext.openedPanelOutputs) {
           const panel = get(job);
-          if (panel && panel.status === "complete" && !panel.scope && !panel.owner) {
+          if (!panel || panel.status !== "complete" || panel.scope || panel.owner) continue;
+          if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
+          const recordedCall = pendingOpenCalls.get(callId);
+          const validRecorded = recordedCall && recordedCall.expires > currentTime ? recordedCall : null;
+          if (panel.candidateOpenCallIds) {
+            if (validRecorded
+              && panel.candidateOpenCallIds.has(callId)
+              && (validRecorded.claimedPanelJob === null || validRecorded.claimedPanelJob === job)
+              && callScopeAuthorized(validRecorded)) {
+              resolveCandidateOpenCall(panel, job, validRecorded);
+            }
+            continue;
+          }
+          if (panel.openedBy) continue;
+          if (validRecorded) {
+            if (callScopeAuthorized(validRecorded)
+              && (validRecorded.claimedPanelJob === null || validRecorded.claimedPanelJob === job)
+              && panel.argsDigest === validRecorded.argsDigest) {
+              validRecorded.claimedPanelJob = job;
+              panel.openedBy = {
+                callId,
+                responseId: validRecorded.responseId,
+                sourceScope: reqSource,
+                sessionId: reqSession,
+              };
+              panel.scope = { sourceScope: reqSource, sessionId: reqSession };
+            }
+            continue;
+          }
+          if (isMcpCall || verifiedInRequestCall) {
             panel.scope = { sourceScope: reqSource, sessionId: reqSession };
           }
         }
@@ -667,11 +892,24 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             registerPanelAssets(panel, panel.continuation.pendingImagegenCallIds);
           }
         }
-        if (requestContext.openedPanelJobs?.size) {
-          for (const job of requestContext.openedPanelJobs) {
+        if (requestContext.openedPanelOutputs?.length) {
+          const currentTime = now();
+          for (const { callId, job } of requestContext.openedPanelOutputs) {
             if (claimed.has(job)) continue;
             const panel = get(job);
             if (!panel || panel.status !== "live" || panel.owner || panel.continuation) continue;
+            if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
+            const recordedCall = pendingOpenCalls.get(callId);
+            if (!recordedCall || recordedCall.expires <= currentTime || !callScopeAuthorized(recordedCall)) continue;
+            if (panel.openedBy) {
+              if (panel.openedBy.callId !== callId || !scopeMatches(panel.openedBy)) continue;
+            } else if (panel.candidateOpenCallIds) {
+              if (!panel.candidateOpenCallIds.has(callId)) continue;
+              if (recordedCall.claimedPanelJob !== null && recordedCall.claimedPanelJob !== job) continue;
+              resolveCandidateOpenCall(panel, job, recordedCall);
+            } else {
+              continue;
+            }
             if (panel.scope && !scopeMatches(panel.scope)) continue;
             panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
             panel.owner = owner;
@@ -689,6 +927,23 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           if (isSuppressibleTerminal(panel)) return true;
           if (panel.status !== "live" || panel.owner) return false;
           if (panel.scope && !scopeMatches(panel.scope)) return false;
+          if (panel.hintSessionId && panel.hintSessionId !== reqSession) return false;
+          if (!panel.scope && panel.candidateOpenCallIds) {
+            if (!requestContext || reqSource === null) return false;
+            const currentTime = now();
+            let matchedCall = null;
+            for (const candidateId of panel.candidateOpenCallIds) {
+              const candidate = pendingOpenCalls.get(candidateId);
+              if (candidate && candidate.expires > currentTime
+                && (candidate.claimedPanelJob === null || candidate.claimedPanelJob === job)
+                && callScopeAuthorized(candidate)) {
+                matchedCall = candidate;
+                break;
+              }
+            }
+            if (!matchedCall) return false;
+            resolveCandidateOpenCall(panel, job, matchedCall);
+          }
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;
           claimed.set(job, panel);

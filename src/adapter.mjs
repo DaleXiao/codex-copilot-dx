@@ -541,6 +541,7 @@ export function createAdapterHandler(options = {}) {
     ...compactionOptions,
     privacy,
     ccuiProjection: (req, continuation) => isNativeLocalRequest(req) ? ccui.projection(continuation) : null,
+    ccuiObserveResponse: (req, continuation, response) => isNativeLocalRequest(req) ? ccui.observeResponse(continuation, response) : undefined,
     codexVisualizeEnabled,
     codexCcuiEnabled,
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),

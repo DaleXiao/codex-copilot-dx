@@ -72,6 +72,20 @@ const tools = [
   },
 ];
 
+function mcpRequestSessionId(req) {
+  const candidates = [
+    req?.headers?.session_id,
+    req?.headers?.["session-id"],
+    req?.headers?.["x-conversation-id"],
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (trimmed && trimmed.length <= 256 && !/[\u0000-\u001f\u007f]/.test(trimmed)) return `session:${trimmed}`;
+  }
+  return null;
+}
+
 export function createCcuiMcpHandler(panels, enabled = () => false) {
   let html;
   function loadPanelHtml() {
@@ -82,7 +96,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
     html = raw.replace("/*__CCUI_V2_BUNDLE__*/", () => `${runtime}\n${primitives}`);
     return html;
   }
-  async function dispatch(method, params, signal) {
+  async function dispatch(method, params, signal, meta) {
     switch (method) {
       case "initialize":
         return {
@@ -118,8 +132,8 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
           if (params?.name !== "open_panel") throw Error("Unknown CCUI tool.");
           if (!enabled()) throw Error("Enable CCUI in the CCDX Codex settings.");
           const { data, adjustments } = typeof panels.openDetailed === "function"
-            ? panels.openDetailed(args)
-            : { data: panels.open(args), adjustments: null };
+            ? (meta ? panels.openDetailed(args, meta) : panels.openDetailed(args))
+            : { data: meta ? panels.open(args, meta) : panels.open(args), adjustments: null };
           const adjustmentLines = [
             ...(adjustments?.snappedValueFrom !== undefined
               ? [`Initial range value was aligned from ${adjustments.snappedValueFrom} to ${data.range.value} to match min ${data.range.min} and step ${data.range.step}. Use ${data.range.value} in your prose.`]
@@ -132,7 +146,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
           ];
           const lines = args.complete === true
             ? [
-              "The panel is complete and ready from its initial interface. No follow-up CCUI update fence is needed — reply directly in prose if helpful. Local user interactions never modify external data.",
+              `Panel ${data.job} is complete and ready from its initial interface. No follow-up CCUI update fence is needed — reply directly in prose if helpful. Local user interactions never modify external data.`,
               ...adjustmentLines,
             ]
             : [
@@ -177,8 +191,9 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
       if (msg.method === "tools/call" && msg.params?.name === "read_updates" && msg.params?.arguments?.waitMs > 0) {
         abort.setTimeout(Math.min(20000, msg.params.arguments.waitMs + 5000));
       }
+      const sessionId = mcpRequestSessionId(req);
       let payload;
-      try { payload = { result: await dispatch(msg.method, msg.params, abort.signal) }; }
+      try { payload = { result: await dispatch(msg.method, msg.params, abort.signal, sessionId ? { sessionId } : undefined) }; }
       catch (error) { payload = { error: { code: error.code ?? -32603, message: error.code ? error.message : "CCUI request failed." } }; }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...payload }));

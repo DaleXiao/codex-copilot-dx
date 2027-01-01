@@ -28,6 +28,13 @@ const CLIENT_TOOL_OUTPUT_TYPES = new Set([
   "computer_call_output",
   "mcp_approval_response",
 ]);
+const CCUI_JOB_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const CCUI_OUTPUT_FENCE_PATTERN = /(?:^|\n) {0,3}(?:`{3,}|~{3,})ccui(?:-jsx)? ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?=[ \t]*(?:\r?\n|$))/g;
+const CCUI_MAX_OPENED_PANEL_JOBS = 64;
+const CCUI_OUTPUT_SCAN_MAX_CHARS = 64 * 1024;
+const CCUI_OUTPUT_JSON_MAX_CHARS = 256 * 1024;
+const CCUI_OPEN_PANEL_CALL_TYPES = new Set(["function_call", "custom_tool_call", "mcp_call"]);
+const CCUI_OPEN_PANEL_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output", "mcp_call"]);
 
 const isLabel = value => typeof value === "string" && value.trim().length > 0 && value.length <= CCUI_LABEL_LIMIT;
 const numeric = value => Number.isFinite(value) && Math.abs(value) <= CCUI_VALUE_LIMIT;
@@ -58,8 +65,10 @@ function rewriteProgramAssets(stmts, resolveRef) {
   for (const s of stmts) visitExpr(s);
 }
 
-function panelDefinition({ title, range, calculation, ui, state, jsx } = {}) {
+function panelDefinition({ title, range, calculation, ui, state, jsx, complete } = {}) {
   if (!isLabel(title)) throw Error("Provide a panel title.");
+  if (complete !== undefined && typeof complete !== "boolean") throw Error("CCUI complete must be a boolean.");
+  if (complete === true && ui === undefined && jsx === undefined) throw Error("CCUI complete requires an initial ui or jsx interface.");
   const definition = { title: title.trim() };
   let adjustments = null, uiKeys = null, program = null;
   if (jsx !== undefined && ui !== undefined) throw Error("Specify either jsx or ui, not both.");
@@ -110,7 +119,7 @@ function panelDefinition({ title, range, calculation, ui, state, jsx } = {}) {
     }
     definition.calculation = { label: name.trim(), metricKey, operation };
   }
-  return { definition, adjustments, uiKeys, program };
+  return { definition, adjustments, uiKeys, program, complete: complete === true };
 }
 
 function dynamicPanel(panel) {
@@ -198,6 +207,112 @@ function hasInteractiveUiKey(nodes, key) {
   return false;
 }
 
+function isCcuiOpenPanelToolName(name) {
+  return typeof name === "string"
+    && (name === "open_panel"
+      || /(?:^|[_./:-])ccui(?:[_./:-]|$).*open_panel/i.test(name)
+      || (/open_panel$/i.test(name) && /ccui/i.test(name)));
+}
+
+function isCcuiPanelDescriptor(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value)
+    && typeof value.job === "string" && CCUI_JOB_ID_PATTERN.test(value.job)
+    && (typeof value.title === "string" || Array.isArray(value.ui) || Boolean(value.program) || Boolean(value.range)));
+}
+
+function collectOpenedPanelJobsFromText(text, add) {
+  if (typeof text !== "string" || !text) return;
+  if (text.length <= CCUI_OUTPUT_JSON_MAX_CHARS && (text.includes("\"job\"") || text.includes("\"content\""))) {
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          collectOpenedPanelJobsFromObject(parsed, add, 1);
+          return;
+        }
+      } catch { /* ignore non-JSON tool text */ }
+    }
+  }
+  const bounded = text.length > CCUI_OUTPUT_SCAN_MAX_CHARS ? text.slice(0, CCUI_OUTPUT_SCAN_MAX_CHARS) : text;
+  if (bounded.includes("ccui")) {
+    for (const match of bounded.matchAll(CCUI_OUTPUT_FENCE_PATTERN)) add(match[1]);
+  }
+}
+
+function collectOpenedPanelJobsFromParts(parts, add, depth = 0) {
+  if (!Array.isArray(parts) || depth > 2) return;
+  for (const part of parts) {
+    if (typeof part === "string") {
+      collectOpenedPanelJobsFromText(part, add);
+    } else if (part && typeof part === "object") {
+      if (typeof part.text === "string") collectOpenedPanelJobsFromText(part.text, add);
+      else collectOpenedPanelJobsFromObject(part, add, depth + 1);
+    }
+  }
+}
+
+function collectOpenedPanelJobsFromObject(obj, add, depth = 0) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || depth > 2 || obj.isError === true) return;
+  if (isCcuiPanelDescriptor(obj)) add(obj.job);
+  if (isCcuiPanelDescriptor(obj.structuredContent)) add(obj.structuredContent.job);
+  if (Array.isArray(obj.content)) collectOpenedPanelJobsFromParts(obj.content, add, depth + 1);
+}
+
+function collectOpenedPanelJobsFromOutput(output, add) {
+  if (typeof output === "string") {
+    collectOpenedPanelJobsFromText(output, add);
+  } else if (Array.isArray(output)) {
+    collectOpenedPanelJobsFromParts(output, add, 0);
+  } else if (output && typeof output === "object") {
+    collectOpenedPanelJobsFromObject(output, add, 0);
+  }
+}
+
+function extractOpenedPanelJobs(input, assetInput) {
+  if (!Array.isArray(input) || !input.length) return null;
+  const callNameById = new Map();
+  const recordCalls = items => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || typeof item !== "object" || !CCUI_OPEN_PANEL_CALL_TYPES.has(item.type)) continue;
+      if (typeof item.name !== "string" || !item.name) continue;
+      const qualified = item.type !== "mcp_call" && typeof item.namespace === "string" && item.namespace
+        ? `${item.namespace}.${item.name}`
+        : item.name;
+      if (typeof item.call_id === "string" && item.call_id) callNameById.set(item.call_id, qualified);
+      if (typeof item.id === "string" && item.id && item.id !== item.call_id) callNameById.set(item.id, qualified);
+    }
+  };
+  recordCalls(assetInput);
+  if (input !== assetInput) recordCalls(input);
+
+  let openedPanelJobs = null;
+  const add = id => {
+    if (typeof id !== "string" || !CCUI_JOB_ID_PATTERN.test(id)) return;
+    const normalized = id.toLowerCase();
+    if (openedPanelJobs && openedPanelJobs.size >= CCUI_MAX_OPENED_PANEL_JOBS && !openedPanelJobs.has(normalized)) return;
+    (openedPanelJobs ??= new Set()).add(normalized);
+  };
+
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i];
+    if (!item || typeof item !== "object" || !CCUI_OPEN_PANEL_OUTPUT_TYPES.has(item.type)) continue;
+    if (item.type === "mcp_call") {
+      if (item.error || !isCcuiOpenPanelToolName(item.name)) continue;
+    } else {
+      const callId = item.call_id || item.id;
+      if (typeof callId === "string" && callId && callNameById.has(callId)
+        && !isCcuiOpenPanelToolName(callNameById.get(callId))) {
+        continue;
+      }
+    }
+    collectOpenedPanelJobsFromOutput(item.output, add);
+    if (openedPanelJobs && openedPanelJobs.size >= CCUI_MAX_OPENED_PANEL_JOBS) break;
+  }
+  return openedPanelJobs;
+}
+
 export function extractCcuiRequestContinuation({ sourceScope, sessionId, previousResponseId, input, assetInput } = {}) {
   const prevId = typeof previousResponseId === "string" && previousResponseId ? previousResponseId : null;
   const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -226,6 +341,7 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionId: session,
     previousResponseId: prevId,
     answeredCallIds,
+    openedPanelJobs: extractOpenedPanelJobs(input, effectiveAssetInput),
     sessionImageClaims,
     sessionImagePaths,
     toolOutputSavedPaths: extractToolOutputSavedPaths(input),
@@ -350,7 +466,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     return null;
   }
   function openEntry(args = {}) {
-    const { definition, adjustments, uiKeys, program } = panelDefinition(args);
+    const { definition, adjustments, uiKeys, program, complete } = panelDefinition(args);
     prune();
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const job = randomUUID();
@@ -360,7 +476,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       totalUpdates: 0,
       expires: now() + lifetimeMs,
       owner: null,
-      status: "live",
+      status: complete ? "complete" : "live",
       ignored: 0,
       dropped: 0,
       unclosed: false,
@@ -490,6 +606,14 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       const reqSource = typeof requestContext?.sourceScope === "string" && requestContext.sourceScope ? requestContext.sourceScope : null;
       const reqSession = typeof requestContext?.sessionId === "string" && requestContext.sessionId ? requestContext.sessionId : null;
       const scopeMatches = scope => scope.sourceScope === reqSource && scope.sessionId === reqSession;
+      if (requestContext && reqSource !== null && requestContext.openedPanelJobs?.size) {
+        for (const job of requestContext.openedPanelJobs) {
+          const panel = get(job);
+          if (panel && panel.status === "complete" && !panel.scope && !panel.owner) {
+            panel.scope = { sourceScope: reqSource, sessionId: reqSession };
+          }
+        }
+      }
       const isSuppressibleTerminal = panel => panel.status !== "live" && panel.scope !== null && scopeMatches(panel.scope);
       if (![...panels.values()].some(panel => (panel.status === "live" && !panel.owner) || isSuppressibleTerminal(panel))) return null;
       const owner = {};
@@ -541,6 +665,18 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             panel.owner = owner;
             claimed.set(job, panel);
             registerPanelAssets(panel, panel.continuation.pendingImagegenCallIds);
+          }
+        }
+        if (requestContext.openedPanelJobs?.size) {
+          for (const job of requestContext.openedPanelJobs) {
+            if (claimed.has(job)) continue;
+            const panel = get(job);
+            if (!panel || panel.status !== "live" || panel.owner || panel.continuation) continue;
+            if (panel.scope && !scopeMatches(panel.scope)) continue;
+            panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
+            panel.owner = owner;
+            claimed.set(job, panel);
+            registerPanelAssets(panel);
           }
         }
       }

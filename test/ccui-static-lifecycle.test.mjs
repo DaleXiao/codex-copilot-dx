@@ -1345,6 +1345,372 @@ test("parallel open_panel calls handle distinct args, same-session identical arg
   }
 });
 
+test("out-of-order MCP open_panel and terminal stream events across sessions (identical args, no MCP session header) confirm ownership at call/result boundary and preserve isolation", async () => {
+  clearResponseHistoryForTests();
+  const turns = [];
+  const handler = createAdapterHandler({
+    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
+    getCachedModelEndpointsFn: () => ["/responses"],
+    responsesFn: async () => turns.shift(),
+  });
+  const call = (name, args, headers) => mcp(handler, "tools/call", { name, arguments: args }, headers);
+
+  const pushOpenTurn = (respId, callId, args) => {
+    const fc = {
+      id: `fc_${callId}`,
+      type: "function_call",
+      call_id: callId,
+      name: "mcp__ccui__open_panel",
+      arguments: JSON.stringify(args),
+      status: "completed",
+    };
+    turns.push(sseResponse([
+      { type: "response.output_item.done", output_index: 0, item: fc },
+      { type: "response.completed", response: { id: respId, status: "completed", output: [fc] } },
+    ]));
+  };
+
+  const pushTextTurn = (respId, text) => {
+    const msg = {
+      id: `msg_${respId}`,
+      type: "message",
+      role: "assistant",
+      status: "completed",
+      content: [{ type: "output_text", text }],
+    };
+    turns.push(sseResponse([
+      { type: "response.output_text.delta", item_id: msg.id, output_index: 0, content_index: 0, delta: text },
+      { type: "response.output_text.done", item_id: msg.id, output_index: 0, content_index: 0, text },
+      { type: "response.completed", response: { id: respId, status: "completed", output: [msg] } },
+    ]));
+  };
+
+  try {
+    // 1. Reviewer's exact interleaving (identical args, NO MCP session header), BOTH completion orders:
+    //    observeResponse(B) -> open(A, no header) -> observeResponse(A) -> open(B, no header)
+    for (const firstCompleter of ["A", "B"]) {
+      const tag = `ooo_live_${firstCompleter}`;
+      const sharedArgs = { title: `Out-of-Order Shared ${firstCompleter}`, ui: staticUi, state: { price: 42 } };
+      const callA = `c_${tag}_a`;
+      const callB = `c_${tag}_b`;
+      const respA1 = `resp_${tag}_a1`;
+      const respB1 = `resp_${tag}_b1`;
+      const sessA = `sess_${tag}_a`;
+      const sessB = `sess_${tag}_b`;
+      const sessC = `sess_${tag}_c`;
+
+      // Step 1: Session B's terminal response.completed is observed first
+      pushOpenTurn(respB1, callB, sharedArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `${tag} B1` }, { originator: "codex_desktop", session_id: sessB });
+
+      // Step 2: Session A's MCP open_panel arrives next (no session header!)
+      const openedA = await call("open_panel", sharedArgs);
+      const jobA = openedA.structuredContent.job;
+
+      // Step 3: Session A's terminal response.completed is observed afterward
+      pushOpenTurn(respA1, callA, sharedArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `${tag} A1` }, { originator: "codex_desktop", session_id: sessA });
+
+      // Step 4: Session B's MCP open_panel arrives last (no session header!)
+      const openedB = await call("open_panel", sharedArgs);
+      const jobB = openedB.structuredContent.job;
+
+      assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "live");
+      assert.equal((await call("read_updates", { job: jobB, since: 0 })).structuredContent.status, "live");
+
+      // Unrelated Session C (never called open_panel) cannot auto-complete OR direct-fence jobA before A/B complete
+      pushTextTurn(`resp_${tag}_c_hijack`, `Hijack.\n\`\`\`ccui ${jobA}\n{"state":{"qty":9}}\n\`\`\`\nDone.`);
+      await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        input: [{ type: "function_call_output", call_id: callA, output: openedA.content[0].text }],
+      }, { originator: "codex_desktop", session_id: sessC });
+      const readAAfterC = (await call("read_updates", { job: jobA, since: 0 })).structuredContent;
+      assert.equal(readAAfterC.status, "live", `${tag}: Session C must not auto-complete or hijack jobA`);
+      assert.deepEqual(readAAfterC.state, { qty: 3, price: 42 });
+
+      // Session B using Session A's callA with jobA must fail closed (callScopeAuthorized(callA) is false for B)
+      pushTextTurn(`resp_${tag}_b_wrong_call`, "Wrong call attempt.");
+      await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: respB1,
+        input: [{ type: "function_call_output", call_id: callA, output: openedA.content[0].text }],
+      }, { originator: "codex_desktop", session_id: sessB });
+      assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "live", `${tag}: Session B must not claim jobA using callA`);
+
+      if (firstCompleter === "A") {
+        // Session A completes jobA with (callA, jobA); jobB stays live
+        pushTextTurn(`resp_${tag}_a2`, "Session A complete.");
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respA1,
+          input: [{ type: "function_call_output", call_id: callA, output: openedA.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessA });
+        assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "complete", `${tag}: jobA must complete`);
+        assert.equal((await call("read_updates", { job: jobB, since: 0 })).structuredContent.status, "live", `${tag}: jobB must stay live`);
+
+        // Session A cannot reuse already-claimed callA (or direct fence) to close or patch Session B's jobB
+        pushTextTurn(`resp_${tag}_a_reuse`, `Reuse attempt.\n\`\`\`ccui ${jobB}\n{"state":{"qty":8}}\n\`\`\`\nEnd.`);
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respA1,
+          input: [{ type: "function_call_output", call_id: callA, output: openedB.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessA });
+        const readBAfterAReuse = (await call("read_updates", { job: jobB, since: 0 })).structuredContent;
+        assert.equal(readBAfterAReuse.status, "live", `${tag}: already-claimed callA must not claim jobB`);
+        assert.deepEqual(readBAfterAReuse.state, { qty: 3, price: 42 });
+
+        // Session B completes jobB with (callB, jobB)
+        pushTextTurn(`resp_${tag}_b2`, "Session B complete.");
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respB1,
+          input: [{ type: "function_call_output", call_id: callB, output: openedB.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessB });
+        assert.equal((await call("read_updates", { job: jobB, since: 0 })).structuredContent.status, "complete", `${tag}: jobB must complete`);
+      } else {
+        // Session B completes jobB first with (callB, jobB); jobA stays live
+        pushTextTurn(`resp_${tag}_b2`, "Session B complete first.");
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respB1,
+          input: [{ type: "function_call_output", call_id: callB, output: openedB.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessB });
+        assert.equal((await call("read_updates", { job: jobB, since: 0 })).structuredContent.status, "complete", `${tag}: jobB must complete`);
+        assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "live", `${tag}: jobA must stay live`);
+
+        // Session B cannot reuse already-claimed callB (or direct fence) to close or patch Session A's jobA
+        pushTextTurn(`resp_${tag}_b_reuse`, `Reuse attempt.\n\`\`\`ccui ${jobA}\n{"state":{"qty":8}}\n\`\`\`\nEnd.`);
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respB1,
+          input: [{ type: "function_call_output", call_id: callB, output: openedA.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessB });
+        const readAAfterBReuse = (await call("read_updates", { job: jobA, since: 0 })).structuredContent;
+        assert.equal(readAAfterBReuse.status, "live", `${tag}: already-claimed callB must not claim jobA`);
+        assert.deepEqual(readAAfterBReuse.state, { qty: 3, price: 42 });
+
+        // Session A completes jobA with (callA, jobA)
+        pushTextTurn(`resp_${tag}_a2`, "Session A complete second.");
+        await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: respA1,
+          input: [{ type: "function_call_output", call_id: callA, output: openedA.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessA });
+        assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "complete", `${tag}: jobA must complete`);
+      }
+    }
+
+    // 2. Same out-of-order interleaving for complete: true panels (identical args, NO MCP session header), BOTH completion orders
+    for (const firstCompleter of ["A", "B"]) {
+      const tag = `ooo_complete_${firstCompleter}`;
+      const sharedCompleteArgs = { title: `Out-of-Order Complete ${firstCompleter}`, ui: staticUi, state: { price: 55 }, complete: true };
+      const callA = `c_${tag}_a`;
+      const callB = `c_${tag}_b`;
+      const respA1 = `resp_${tag}_a1`;
+      const respB1 = `resp_${tag}_b1`;
+      const sessA = `sess_${tag}_a`;
+      const sessB = `sess_${tag}_b`;
+      const sessC = `sess_${tag}_c`;
+
+      pushOpenTurn(respB1, callB, sharedCompleteArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `${tag} B1` }, { originator: "codex_desktop", session_id: sessB });
+
+      const openedA = await call("open_panel", sharedCompleteArgs);
+      const jobA = openedA.structuredContent.job;
+
+      pushOpenTurn(respA1, callA, sharedCompleteArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: `${tag} A1` }, { originator: "codex_desktop", session_id: sessA });
+
+      const openedB = await call("open_panel", sharedCompleteArgs);
+      const jobB = openedB.structuredContent.job;
+
+      // Forged single-turn replay from unrelated Session C MUST NOT steal panel_A.scope while unclaimed open calls exist
+      const forgedFence = `Intro.\n\`\`\`ccui ${jobA}\n{"state":{"qty":9}}\n\`\`\`\nOutro.`;
+      pushTextTurn(`resp_${tag}_c_forged`, forgedFence);
+      const forgedReply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        input: [
+          { type: "function_call", call_id: `forged_${tag}`, name: "mcp__ccui__open_panel", arguments: JSON.stringify(sharedCompleteArgs) },
+          { type: "function_call_output", call_id: `forged_${tag}`, output: openedA.content[0].text },
+        ],
+      }, { originator: "codex_desktop", session_id: sessC });
+      assert.equal(forgedReply.status, 200);
+      assert.equal(
+        parseSseEvents(forgedReply.text).find(e => e.type === "response.output_text.done").text,
+        forgedFence,
+        `${tag}: forged single-turn replay must not steal scope of observed complete panel`,
+      );
+
+      // Session B using Session A's callA MUST NOT bind or suppress jobA
+      pushTextTurn(`resp_${tag}_b_wrong`, forgedFence);
+      const wrongReply = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: respB1,
+        input: [{ type: "function_call_output", call_id: callA, output: openedA.content[0].text }],
+      }, { originator: "codex_desktop", session_id: sessB });
+      assert.equal(
+        parseSseEvents(wrongReply.text).find(e => e.type === "response.output_text.done").text,
+        forgedFence,
+        `${tag}: Session B using callA must not bind complete jobA`,
+      );
+
+      const runCompleteTurn = async (who, resp1, callId, opened, job, sessionId) => {
+        const before = (await call("read_updates", { job, since: 0 })).structuredContent;
+        const proseBefore = `Ready ${who} (${tag}).\n`;
+        const proseAfter = `Done ${who} (${tag}).`;
+        const raw = `${proseBefore}\`\`\`ccui ${job}\n{"state":{"qty":10,"price":999}}\n\`\`\`\n${proseAfter}`;
+        pushTextTurn(`resp_${tag}_${who}2`, raw);
+        const reply = await invoke(handler, "/v1/responses", {
+          model: "gpt-6.2-sol",
+          stream: true,
+          previous_response_id: resp1,
+          input: [{ type: "function_call_output", call_id: callId, output: opened.content[0].text }],
+        }, { originator: "codex_desktop", session_id: sessionId });
+        assert.equal(reply.status, 200);
+        const doneText = parseSseEvents(reply.text).find(e => e.type === "response.output_text.done").text;
+        assert.equal(doneText, proseBefore + proseAfter, `${tag}: ${who} must suppress redundant fence cleanly`);
+        assert.deepEqual((await call("read_updates", { job, since: 0 })).structuredContent, before, `${tag}: ${who} completed panel must stay unmutated`);
+      };
+
+      if (firstCompleter === "A") {
+        await runCompleteTurn("A", respA1, callA, openedA, jobA, sessA);
+        await runCompleteTurn("B", respB1, callB, openedB, jobB, sessB);
+      } else {
+        await runCompleteTurn("B", respB1, callB, openedB, jobB, sessB);
+        await runCompleteTurn("A", respA1, callA, openedA, jobA, sessA);
+      }
+    }
+
+    // 3. Single-session out-of-order: MCP open_panel arrives BEFORE response.completed (both live and complete: true)
+    {
+      const singleArgs = { title: "Single Open Before Observe", ui: staticUi, state: { price: 18 } };
+      const opened = await call("open_panel", singleArgs);
+      const job = opened.structuredContent.job;
+      pushOpenTurn("resp_single_ooo_1", "c_single_ooo", singleArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Single OOO live" }, { originator: "codex_desktop", session_id: "sess_single_ooo" });
+      assert.equal((await call("read_updates", { job, since: 0 })).structuredContent.status, "live");
+
+      pushTextTurn("resp_single_ooo_2", "Single OOO done.");
+      await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: "resp_single_ooo_1",
+        input: [{ type: "function_call_output", call_id: "c_single_ooo", output: opened.content[0].text }],
+      }, { originator: "codex_desktop", session_id: "sess_single_ooo" });
+      assert.equal((await call("read_updates", { job, since: 0 })).structuredContent.status, "complete");
+
+      const singleCompleteArgs = { title: "Single Complete Open Before Observe", ui: staticUi, state: { price: 19 }, complete: true };
+      const openedDone = await call("open_panel", singleCompleteArgs);
+      const jobDone = openedDone.structuredContent.job;
+      const beforeDone = (await call("read_updates", { job: jobDone, since: 0 })).structuredContent;
+      pushOpenTurn("resp_single_ooo_c1", "c_single_ooo_c", singleCompleteArgs);
+      await invoke(handler, "/v1/responses", { model: "gpt-6.2-sol", stream: true, input: "Single OOO complete" }, { originator: "codex_desktop", session_id: "sess_single_ooo_c" });
+
+      const rawDone = `Static ready.\n\`\`\`ccui ${jobDone}\n{"state":{"qty":9}}\n\`\`\`\nAll set.`;
+      pushTextTurn("resp_single_ooo_c2", rawDone);
+      const replyDone = await invoke(handler, "/v1/responses", {
+        model: "gpt-6.2-sol",
+        stream: true,
+        previous_response_id: "resp_single_ooo_c1",
+        input: [{ type: "function_call_output", call_id: "c_single_ooo_c", output: openedDone.content[0].text }],
+      }, { originator: "codex_desktop", session_id: "sess_single_ooo_c" });
+      assert.equal(parseSseEvents(replyDone.text).find(e => e.type === "response.output_text.done").text, "Static ready.\nAll set.");
+      assert.deepEqual((await call("read_updates", { job: jobDone, since: 0 })).structuredContent, beforeDone);
+    }
+
+    // 4. Direct createCcuiPanels() unit replay of out-of-order interleaving + direct-fence same-session claim
+    {
+      for (const order of [["A", "B"], ["B", "A"]]) {
+        const unitPanels = createCcuiPanels();
+        const sharedArgs = { title: "Unit OOO", ui: staticUi };
+        unitPanels.observeResponse(
+          { sourceScope: "github:codex", sessionId: "session:b" },
+          { id: "resp_ub1", status: "completed", output: [{ type: "function_call", call_id: "c_ub", name: "mcp__ccui__open_panel", arguments: JSON.stringify(sharedArgs) }] },
+        );
+        const { job: jobA } = unitPanels.open(sharedArgs);
+        unitPanels.observeResponse(
+          { sourceScope: "github:codex", sessionId: "session:a" },
+          { id: "resp_ua1", status: "completed", output: [{ type: "function_call", call_id: "c_ua", name: "mcp__ccui__open_panel", arguments: JSON.stringify(sharedArgs) }] },
+        );
+        const { job: jobB } = unitPanels.open(sharedArgs);
+
+        const contA = extractCcuiRequestContinuation({
+          sourceScope: "github:codex",
+          sessionId: "session:a",
+          input: [{ type: "function_call_output", call_id: "c_ua", output: JSON.stringify({ job: jobA, title: "Unit OOO" }) }],
+        });
+        const contB = extractCcuiRequestContinuation({
+          sourceScope: "github:codex",
+          sessionId: "session:b",
+          input: [{ type: "function_call_output", call_id: "c_ub", output: JSON.stringify({ job: jobB, title: "Unit OOO" }) }],
+        });
+
+        for (const who of order) {
+          const proj = unitPanels.projection(who === "A" ? contA : contB);
+          proj.finish("complete");
+        }
+        assert.equal(unitPanels.read(jobA, 0).status, "complete", `unit order ${order.join("->")}: jobA`);
+        assert.equal(unitPanels.read(jobB, 0).status, "complete", `unit order ${order.join("->")}: jobB`);
+      }
+
+      // Direct fence without openedPanelOutputs: Session A can claim its own panel while Session B is rejected
+      const directPanels = createCcuiPanels();
+      const directArgs = { title: "Direct Fence Same Session", ui: staticUi };
+      directPanels.observeResponse(
+        { sourceScope: "github:codex", sessionId: "session:a" },
+        { id: "resp_da1", status: "completed", output: [{ type: "function_call", call_id: "c_da", name: "mcp__ccui__open_panel", arguments: JSON.stringify(directArgs) }] },
+      );
+      const { job: directJob } = directPanels.open(directArgs);
+      const directFence = `\`\`\`ccui ${directJob}\n{"state":{"qty":6}}\n\`\`\`\n`;
+
+      const projB = directPanels.projection(extractCcuiRequestContinuation({
+        sourceScope: "github:codex",
+        sessionId: "session:b",
+        input: [{ type: "message", role: "user", content: "No open output" }],
+      }));
+      const outB = projB.response({
+        id: "resp_db",
+        status: "completed",
+        output: [{ id: "msg_db", type: "message", role: "assistant", content: [{ type: "output_text", text: directFence }] }],
+      }, true);
+      assert.equal(outB.output[0].content[0].text, directFence, "Session B direct fence must be rejected");
+      projB.finish("complete");
+      assert.equal(directPanels.read(directJob, 0).status, "live");
+      assert.equal(directPanels.read(directJob, 0).state.qty, 3);
+
+      const projA = directPanels.projection(extractCcuiRequestContinuation({
+        sourceScope: "github:codex",
+        sessionId: "session:a",
+        input: [{ type: "message", role: "user", content: "Same session direct fence" }],
+      }));
+      const outA = projA.response({
+        id: "resp_da2",
+        status: "completed",
+        output: [{ id: "msg_da2", type: "message", role: "assistant", content: [{ type: "output_text", text: directFence }] }],
+      }, true);
+      assert.equal(outA.output[0].content[0].text, "", "Session A direct fence must claim its own panel");
+      projA.finish("complete");
+      assert.equal(directPanels.read(directJob, 0).status, "complete");
+      assert.equal(directPanels.read(directJob, 0).state.qty, 6);
+    }
+
+    assert.equal(turns.length, 0);
+  } finally {
+    handler.cleanup?.();
+    clearResponseHistoryForTests();
+  }
+});
+
 test("strict verified attribution fails closed on unrelated tools (including bare open_panel), absent call attribution, forged Turn 2 calls, mismatched sessions BEFORE first claim, and sessionless previous_response_id mismatches", async () => {
   clearResponseHistoryForTests();
   const turns = [];
@@ -1404,6 +1770,17 @@ test("strict verified attribution fails closed on unrelated tools (including bar
     }, { originator: "codex_desktop", session_id: "sess_b" });
     assert.equal((await call("read_updates", { job: jobA, since: 0 })).structuredContent.status, "live");
 
+    // A2b. Session B (with NO matching open_panel call at all) emits a direct ```ccui <jobA>``` fence BEFORE Session A's Turn 2 -> jobA stays live & unmutated!
+    pushProseTurn("preclaim_b2b", `Direct hijack without own call.\n\`\`\`ccui ${jobA}\n{"state":{"qty":8}}\n\`\`\`\nEnd.`);
+    await invoke(handler, "/v1/responses", {
+      model: "gpt-6.2-sol",
+      stream: true,
+      input: "Session B direct fence hijack without own open_panel",
+    }, { originator: "codex_desktop", session_id: "sess_b" });
+    const afterHijackNoCall = (await call("read_updates", { job: jobA, since: 0 })).structuredContent;
+    assert.equal(afterHijackNoCall.status, "live", "Session B without matching open_panel call must not hijack jobA via direct fence");
+    assert.deepEqual(afterHijackNoCall.state, { qty: 3, price: 7 });
+
     // A3. Session B runs its OWN Turn 1 mcp__ccui__open_panel (callB, jobB) and puts jobA inside callB's output -> jobA stays live!
     const argsB = { title: "Session B Own Panel", ui: staticUi, state: { price: 99 } };
     const fcB = { id: "fc_b_open", type: "function_call", call_id: "call_b_open", name: "mcp__ccui__open_panel", arguments: JSON.stringify(argsB), status: "completed" };
@@ -1437,7 +1814,7 @@ test("strict verified attribution fails closed on unrelated tools (including bar
       input: "Session B fence hijack attempt",
     }, { originator: "codex_desktop", session_id: "sess_b" });
     const afterHijackA = (await call("read_updates", { job: jobA, since: 0 })).structuredContent;
-    assert.equal(afterHijackA.status, "live", "panel.scope bound at open_panel must block cross-session fence hijacking before Turn 2");
+    assert.equal(afterHijackA.status, "live", "unclaimed observed open_panel call must block cross-session fence hijacking before Turn 2");
     assert.deepEqual(afterHijackA.state, { qty: 3, price: 7 });
 
     // A5. Now Session A sends its real Turn 2 -> jobA completes cleanly!

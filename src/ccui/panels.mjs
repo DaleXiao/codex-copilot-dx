@@ -552,7 +552,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     panels.delete(id);
     return null;
   }
-  function resolveCandidateOpenCall(panel, job, call) {
+  function bindObservedOpenCall(panel, job, call) {
     call.claimedPanelJob = job;
     panel.openedBy = {
       callId: call.callId,
@@ -561,12 +561,22 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       sessionId: call.sessionId,
     };
     panel.scope = { sourceScope: call.sourceScope, sessionId: call.sessionId };
-    panel.candidateOpenCallIds = null;
-    for (const [otherJob, otherPanel] of panels) {
-      if (otherJob !== job && otherPanel.candidateOpenCallIds) {
-        otherPanel.candidateOpenCallIds.delete(call.callId);
-      }
+  }
+  function hasUnclaimedMatchingOpenCall(panel, currentTime) {
+    for (const call of pendingOpenCalls.values()) {
+      if (call.expires <= currentTime || call.claimedPanelJob !== null || call.argsDigest !== panel.argsDigest) continue;
+      if (panel.hintSessionId !== null && call.sessionId !== panel.hintSessionId) continue;
+      return true;
     }
+    return false;
+  }
+  function hasAuthorizedUnclaimedOpenCall(panel, currentTime, callScopeAuthorized) {
+    for (const call of pendingOpenCalls.values()) {
+      if (call.expires <= currentTime || call.claimedPanelJob !== null || call.argsDigest !== panel.argsDigest) continue;
+      if (panel.hintSessionId !== null && call.sessionId !== panel.hintSessionId) continue;
+      if (callScopeAuthorized(call)) return true;
+    }
+    return false;
   }
   function openEntry(args = {}, meta = undefined) {
     const { definition, adjustments, uiKeys, program, complete } = panelDefinition(args);
@@ -574,35 +584,6 @@ export function createCcuiPanels(now = Date.now, options = {}) {
     if (panels.size >= maxPanels) throw Error("Too many active CCUI panels. Try again after an existing panel expires.");
     const currentTime = now();
     const job = randomUUID();
-    const argsDigest = ccuiOpenArgsDigest(args);
-    const metaSessionId = normalizeSessionId(meta?.sessionId);
-    const matches = [];
-    for (const call of pendingOpenCalls.values()) {
-      if (call.expires <= currentTime || call.claimedPanelJob !== null || call.argsDigest !== argsDigest) continue;
-      if (metaSessionId !== null && call.sessionId !== metaSessionId) continue;
-      matches.push(call);
-    }
-    let openedBy = null;
-    let scope = null;
-    let candidateOpenCallIds = null;
-    if (matches.length === 1) {
-      const call = matches[0];
-      call.claimedPanelJob = job;
-      openedBy = {
-        callId: call.callId,
-        responseId: call.responseId,
-        sourceScope: call.sourceScope,
-        sessionId: call.sessionId,
-      };
-      scope = { sourceScope: call.sourceScope, sessionId: call.sessionId };
-    } else if (matches.length > 1) {
-      const first = matches[0];
-      const sameOwner = matches.every(call => call.sourceScope === first.sourceScope && call.sessionId === first.sessionId);
-      if (sameOwner) {
-        scope = { sourceScope: first.sourceScope, sessionId: first.sessionId };
-      }
-      candidateOpenCallIds = new Set(matches.map(call => call.callId));
-    }
     panels.set(job, {
       rows: new Map(),
       revision: 0,
@@ -618,11 +599,10 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       clearRevision: 0,
       jsxFenceActive: false,
       jsxBaseline: null,
-      scope,
-      openedBy,
-      candidateOpenCallIds,
-      argsDigest,
-      hintSessionId: metaSessionId,
+      scope: null,
+      openedBy: null,
+      argsDigest: ccuiOpenArgsDigest(args),
+      hintSessionId: normalizeSessionId(meta?.sessionId),
       continuation: null,
       waiters: new Set(),
       retiredKeys: new Set(),
@@ -705,12 +685,10 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           });
           for (const job of outputJobs) {
             const panel = get(job);
-            if (!panel || panel.openedBy || panel.scope || panel.candidateOpenCallIds) continue;
+            if (!panel || panel.openedBy || panel.scope) continue;
             if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
             if (panel.argsDigest !== entry.argsDigest) continue;
-            entry.claimedPanelJob = job;
-            panel.openedBy = { callId, responseId, sourceScope: reqSource, sessionId: reqSession };
-            panel.scope = { sourceScope: reqSource, sessionId: reqSession };
+            bindObservedOpenCall(panel, job, entry);
             break;
           }
         }
@@ -809,32 +787,16 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
           const recordedCall = pendingOpenCalls.get(callId);
           const validRecorded = recordedCall && recordedCall.expires > currentTime ? recordedCall : null;
-          if (panel.candidateOpenCallIds) {
-            if (validRecorded
-              && panel.candidateOpenCallIds.has(callId)
-              && (validRecorded.claimedPanelJob === null || validRecorded.claimedPanelJob === job)
-              && callScopeAuthorized(validRecorded)) {
-              resolveCandidateOpenCall(panel, job, validRecorded);
-            }
-            continue;
-          }
-          if (panel.openedBy) continue;
           if (validRecorded) {
-            if (callScopeAuthorized(validRecorded)
+            if (!panel.openedBy
+              && callScopeAuthorized(validRecorded)
               && (validRecorded.claimedPanelJob === null || validRecorded.claimedPanelJob === job)
               && panel.argsDigest === validRecorded.argsDigest) {
-              validRecorded.claimedPanelJob = job;
-              panel.openedBy = {
-                callId,
-                responseId: validRecorded.responseId,
-                sourceScope: reqSource,
-                sessionId: reqSession,
-              };
-              panel.scope = { sourceScope: reqSource, sessionId: reqSession };
+              bindObservedOpenCall(panel, job, validRecorded);
             }
             continue;
           }
-          if (isMcpCall || verifiedInRequestCall) {
+          if ((isMcpCall || verifiedInRequestCall) && !panel.openedBy && !hasUnclaimedMatchingOpenCall(panel, currentTime)) {
             panel.scope = { sourceScope: reqSource, sessionId: reqSession };
           }
         }
@@ -899,19 +861,16 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             const panel = get(job);
             if (!panel || panel.status !== "live" || panel.owner || panel.continuation) continue;
             if (panel.hintSessionId && panel.hintSessionId !== reqSession) continue;
+            if (panel.scope && !scopeMatches(panel.scope)) continue;
             const recordedCall = pendingOpenCalls.get(callId);
             if (!recordedCall || recordedCall.expires <= currentTime || !callScopeAuthorized(recordedCall)) continue;
             if (panel.openedBy) {
-              if (panel.openedBy.callId !== callId || !scopeMatches(panel.openedBy)) continue;
-            } else if (panel.candidateOpenCallIds) {
-              if (!panel.candidateOpenCallIds.has(callId)) continue;
-              if (recordedCall.claimedPanelJob !== null && recordedCall.claimedPanelJob !== job) continue;
-              resolveCandidateOpenCall(panel, job, recordedCall);
+              if (panel.openedBy.callId !== callId || !scopeMatches(panel.openedBy) || recordedCall.claimedPanelJob !== job) continue;
             } else {
-              continue;
+              if (recordedCall.claimedPanelJob !== null || panel.argsDigest !== recordedCall.argsDigest) continue;
+              bindObservedOpenCall(panel, job, recordedCall);
             }
             if (panel.scope && !scopeMatches(panel.scope)) continue;
-            panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
             panel.owner = owner;
             claimed.set(job, panel);
             registerPanelAssets(panel);
@@ -928,21 +887,13 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           if (panel.status !== "live" || panel.owner) return false;
           if (panel.scope && !scopeMatches(panel.scope)) return false;
           if (panel.hintSessionId && panel.hintSessionId !== reqSession) return false;
-          if (!panel.scope && panel.candidateOpenCallIds) {
-            if (!requestContext || reqSource === null) return false;
+          if (!panel.scope && !panel.openedBy) {
             const currentTime = now();
-            let matchedCall = null;
-            for (const candidateId of panel.candidateOpenCallIds) {
-              const candidate = pendingOpenCalls.get(candidateId);
-              if (candidate && candidate.expires > currentTime
-                && (candidate.claimedPanelJob === null || candidate.claimedPanelJob === job)
-                && callScopeAuthorized(candidate)) {
-                matchedCall = candidate;
-                break;
+            if (hasUnclaimedMatchingOpenCall(panel, currentTime)) {
+              if (!requestContext || reqSource === null || !hasAuthorizedUnclaimedOpenCall(panel, currentTime, callScopeAuthorized)) {
+                return false;
               }
             }
-            if (!matchedCall) return false;
-            resolveCandidateOpenCall(panel, job, matchedCall);
           }
           panel.scope ??= { sourceScope: reqSource, sessionId: reqSession };
           panel.owner = owner;

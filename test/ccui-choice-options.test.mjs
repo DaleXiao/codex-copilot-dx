@@ -1,0 +1,420 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import vm from "node:vm";
+import { createAdapterHandler } from "../src/adapter.mjs";
+import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
+import { createCcuiPanels } from "../src/ccui/panels.mjs";
+import { ccuiUiState, normalizeCcuiState, reconcileCcuiChoiceState } from "../src/ccui/ui.mjs";
+import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+
+const findAll = (root, predicate) => !root ? [] : [...(predicate(root) ? [root] : []), ...(root.children || []).flatMap(child => findAll(child, predicate))];
+const findId = (root, id) => findAll(root, node => node.id === id)[0];
+
+function fence(job, raw) { return `\`\`\`ccui ${job}\n${JSON.stringify(raw)}\n\`\`\`\n`; }
+function publish(projection, job, raw) { return projection.event("response.output_text.delta", { delta: fence(job, raw) }); }
+
+async function mcp(handler, method, params) {
+  const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
+  Object.assign(req, { method: "POST", url: CCUI_MCP_PATH, socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
+  const response = await invokeAdapterRequest({}, req, handler);
+  assert.equal(response.status, 200);
+  return JSON.parse(response.text).result;
+}
+
+async function panelHtml() {
+  const handler = createAdapterHandler({ dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } } });
+  try { return (await mcp(handler, "resources/read", { uri: "ui://ccui/panel.html" })).contents[0].text; }
+  finally { handler.cleanup?.(); }
+}
+
+function createPanelHarness(html, { locale = "en-US", initialNow = 1_000_000 } = {}) {
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "panel.html should include an inline script");
+  let activeElement = null;
+  let nowMs = initialNow;
+  const makeElement = (tag, id = "") => {
+    const attributes = new Map(), classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(), id, className: "", dataset: {}, hidden: false, disabled: false, checked: false,
+      textContent: "", value: "", min: "", max: "", step: "", children: [], parentNode: null,
+      listeners: new Map(), style: { setProperty(name, value) { this[name] = value; } },
+      classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } },
+      append(...nodes) { for (const node of nodes) { node.parentNode = this; this.children.push(node); } },
+      insertBefore(node, reference) {
+        if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(item => item !== node);
+        const index = reference ? this.children.indexOf(reference) : -1;
+        if (index < 0) this.children.push(node); else this.children.splice(index, 0, node);
+        node.parentNode = this;
+      },
+      replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this); this.parentNode = null; },
+      contains(node) { return node === this || this.children.some(child => child.contains?.(node)); },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.get(name) ?? null; },
+      hasAttribute(name) { return attributes.has(name); },
+      removeAttribute(name) { attributes.delete(name); },
+      focus() { activeElement = this; },
+      addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); },
+      dispatch(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event); },
+      getBoundingClientRect() { return { width: 320, height: 120 }; },
+    };
+    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return Number(el.value); } });
+    return el;
+  };
+  const elements = new Map([
+    ["title", makeElement("h2", "title")], ["live-badge", makeElement("span", "live-badge")],
+    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })], ["range-label", makeElement("label", "range-label")],
+    ["range-value", makeElement("output", "range-value")], ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
+    ["range-min", makeElement("span", "range-min")], ["range-max", makeElement("span", "range-max")],
+    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })], ["calc-label", makeElement("span", "calc-label")],
+    ["calc-value", makeElement("strong", "calc-value")], ["rows", makeElement("dl", "rows")], ["status", makeElement("small", "status")],
+    ["ui-root", Object.assign(makeElement("div", "ui-root"), { hidden: true })], ["ui-notice", Object.assign(makeElement("small", "ui-notice"), { hidden: true })],
+    ["ui-share-confirm", Object.assign(makeElement("div", "ui-share-confirm"), { hidden: true })], ["ui-share-label", makeElement("label", "ui-share-label")],
+    ["ui-share-text", makeElement("textarea", "ui-share-text")], ["ui-share-send", makeElement("button", "ui-share-send")], ["ui-share-cancel", makeElement("button", "ui-share-cancel")],
+  ]);
+  const main = makeElement("main"), windowListeners = new Map(), sent = [], timers = new Set(), scheduled = new Map();
+  const parent = { postMessage(msg) { sent.push(msg); } };
+  const FakeDate = Object.assign(function (...args) { return args.length ? new Date(...args) : new Date(nowMs); }, { now: () => nowMs, parse: Date.parse, UTC: Date.UTC });
+  FakeDate.prototype = Date.prototype;
+  const context = vm.createContext({
+    Date: FakeDate,
+    Intl: { ...Intl, NumberFormat: function NumberFormat(locales, options) { return new Intl.NumberFormat(locales ?? locale, options); } },
+    navigator: { language: locale },
+    document: {
+      documentElement: { lang: "en", scrollWidth: 320 },
+      get activeElement() { return activeElement; },
+      getElementById: id => elements.get(id) ?? null,
+      querySelector: selector => selector === "main" ? main : null,
+      createElement: tag => makeElement(tag),
+      createElementNS: (_namespace, tag) => makeElement(tag),
+    },
+    parent, ResizeObserver: class { observe() {} },
+    addEventListener(type, fn) { const list = windowListeners.get(type) ?? []; list.push(fn); windowListeners.set(type, list); },
+    setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms); timers.add(id); scheduled.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
+  });
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiAction, uiShareText, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
+  return {
+    elements, sent, api: context.__ccuiTest,
+    advanceClock(ms) { nowMs += ms; },
+    postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
+    advanceTimers(ms) {
+      for (const [id, timer] of [...scheduled]) {
+        if (timer.ms === ms) { globalThis.clearTimeout(id); timers.delete(id); scheduled.delete(id); timer.fn(); }
+      }
+    },
+    cleanup() { for (const id of timers) globalThis.clearTimeout(id); timers.clear(); scheduled.clear(); },
+  };
+}
+
+async function mountDynamic(html, data) {
+  const harness = createPanelHarness(html), init = harness.sent.find(msg => msg.method === "ui/initialize");
+  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} }); await Promise.resolve();
+  harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: data } }); await Promise.resolve();
+  return harness;
+}
+
+const hostReply = (harness, request, data) => harness.postFromParent({ jsonrpc: "2.0", id: request.id, result: { structuredContent: data } });
+const hostCalls = (harness, name) => harness.sent.filter(msg => msg.method === "tools/call" && msg.params?.name === name);
+const hostCall = (harness, name) => hostCalls(harness, name).at(-1);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("CCUI choice reconciliation and validation helpers handle fallbacks, falsy options, multi-control keys, and rejection", () => {
+  const selectAC = { id: "c", type: "select", key: "choice", label: "Choice", options: ["A", "C"] };
+  assert.deepEqual(reconcileCcuiChoiceState([selectAC], { choice: "B" }), { choice: "A" });
+  assert.deepEqual(reconcileCcuiChoiceState([{ ...selectAC, value: "C" }], { choice: "B" }), { choice: "C" });
+  // Stale literal node.value ("B") is ignored in favor of options[0] ("A")
+  assert.deepEqual(reconcileCcuiChoiceState([{ ...selectAC, value: "B" }], { choice: "B" }), { choice: "A" });
+  // Valid selection is preserved even if node.value points to another valid option
+  assert.deepEqual(reconcileCcuiChoiceState([{ ...selectAC, value: "A" }], { choice: "C" }), { choice: "C" });
+  // Expression-backed control with absent state key does not invent state
+  assert.deepEqual(reconcileCcuiChoiceState([{ ...selectAC, value: { ref: "other" } }], { other: "A" }), { other: "A" });
+  // Falsy valid options (0, false, "") work properly
+  const falsyNodes = [
+    { id: "n", type: "select", key: "num", label: "Num", options: [{ label: "Zero", value: 0 }, { label: "One", value: 1 }], value: 0 },
+    { id: "b", type: "radio", key: "bool", label: "Bool", options: [{ label: "No", value: false }, { label: "Yes", value: true }], value: false },
+    { id: "e", type: "tabs", key: "empty", label: "Empty", options: [{ label: "None", value: "" }, { label: "Some", value: "x" }], value: "" },
+  ];
+  assert.deepEqual(reconcileCcuiChoiceState(falsyNodes, { num: 9, bool: "nope", empty: "gone" }), { num: 0, bool: false, empty: "" });
+  assert.throws(() => normalizeCcuiState([selectAC], { choice: "B" }), /available options/i);
+  assert.throws(() => normalizeCcuiState(falsyNodes, { num: "0" }), /available options/i);
+  assert.deepEqual(normalizeCcuiState(falsyNodes, { num: 0, bool: false, empty: "" }), { num: 0, bool: false, empty: "" });
+
+  // Multiple choice controls sharing one key use common options consistently
+  const shared = [
+    { id: "t", type: "tabs", key: "mode", label: "Tabs", options: ["a", "b"] },
+    { id: "r", type: "radio", key: "mode", label: "Radio", options: ["c", "b"] },
+  ];
+  const reconciledShared = reconcileCcuiChoiceState(shared, { mode: "a" });
+  assert.deepEqual(reconciledShared, { mode: "b" });
+  assert.deepEqual(normalizeCcuiState(shared, reconciledShared), { mode: "b" });
+  assert.throws(() => normalizeCcuiState(shared, { mode: "a" }), /available options/i);
+
+  // ccuiUiState reconciles stale literal node.value on open while still rejecting invalid explicit initial state
+  assert.deepEqual({ ...ccuiUiState([{ ...selectAC, value: "B" }]).state }, { choice: "A" });
+  assert.throws(() => ccuiUiState([selectAC], { choice: "B" }), /available options/i);
+});
+
+test("CCUI reconciles removed option across select, tabs, and radio on patch, ui replace, metrics, Share, and remount", async () => {
+  const html = await panelHtml();
+  for (const type of ["select", "tabs", "radio"]) {
+    const panels = createCcuiPanels();
+    const control = { id: "ctrl", type, key: "choice", label: "Choice", options: ["A", "B"], value: "B" };
+    const ui = [
+      {
+        id: "wrap",
+        type: "stack",
+        children: [
+          control,
+          { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+          { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+        ],
+      },
+    ];
+    const panel = panels.open({ title: `Choice (${type})`, ui });
+    assert.deepEqual(panel.state, { choice: "B" });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      // User confirms/saves "B"
+      panels.saveState(panel.job, { choice: "B" });
+      const revBeforePatch = panels.read(panel.job, 0).revision;
+      assert.equal(mounted.api.getState().choice, "B");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "B");
+
+      // 1. Patch removes "B" (while node STILL carries old literal value: "B") -> reconciles to options[0] ("A")
+      publish(projection, panel.job, { patch: { id: "ctrl", set: { options: ["A", "C"] } } });
+      const inc = panels.read(panel.job, revBeforePatch);
+      assert.equal(inc.revision, revBeforePatch + 1);
+      assert.ok(Array.isArray(inc.ui), `${type}: incremental read should include updated ui`);
+      assert.deepEqual(inc.state, { choice: "A" }, `${type}: incremental read must bump stateRevision and deliver reconciled state`);
+      assert.equal(panels.read(panel.job, 0).ignored, undefined);
+
+      // Mounted frontend applies update -> control, state, linked metric, and Share all emit "A"
+      mounted.advanceTimers(300); await settle();
+      const pollPatch = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollPatch, panels.read(panel.job, pollPatch.params.arguments.since));
+      await settle();
+
+      assert.equal(mounted.api.getState().choice, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+      assert.doesNotMatch(mounted.api.uiShareText(), /choice=B/);
+      if (type === "select") {
+        const selectEl = findId(root, "ccui-ui-ctrl");
+        assert.equal(selectEl.value, "A");
+        assert.deepEqual(selectEl.children.map(o => o.value), ["A", "C"]);
+      } else if (type === "tabs") {
+        const tabBtns = findAll(root, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab");
+        assert.deepEqual(tabBtns.map(b => b.textContent), ["A", "C"]);
+        assert.equal(tabBtns[0].getAttribute("aria-selected"), "true");
+        assert.equal(tabBtns[1].getAttribute("aria-selected"), "false");
+      } else {
+        const radios = findAll(root, n => n.tagName === "INPUT" && n.type === "radio");
+        assert.deepEqual(radios.map(r => r.value), ["A", "C"]);
+        assert.equal(radios[0].checked, true);
+        assert.equal(radios[1].checked, false);
+      }
+
+      // Explicit Share button sends choice: "A" in model context
+      const sharing = mounted.api.uiAction({ share: true });
+      const ctxMsg = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+      assert.deepEqual({ ...ctxMsg.params.structuredContent.ccui.state }, { choice: "A" });
+      mounted.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: {} });
+      await sharing;
+
+      // Remounted client (since: 0) matches mounted client identically
+      const remounted = await mountDynamic(html, panel);
+      try {
+        const rRead = hostCall(remounted, "read_updates");
+        hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+        await settle();
+        const rRoot = remounted.elements.get("ui-root");
+        assert.equal(remounted.api.getState().choice, "A");
+        assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "A");
+        assert.match(remounted.api.uiShareText(), /choice=A/);
+      } finally { remounted.cleanup(); }
+
+      // 2. Replacing ui removing "A" with explicit valid fallback value: "D" -> reconciles to "D"
+      const revBeforeReplace = panels.read(panel.job, 0).revision;
+      publish(projection, panel.job, {
+        ui: [
+          { id: "ctrl", type, key: "choice", label: "Choice", options: ["C", "D"], value: "D" },
+          { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+        ],
+      });
+      const incReplace = panels.read(panel.job, revBeforeReplace);
+      assert.deepEqual(incReplace.state, { choice: "D" });
+
+      mounted.advanceTimers(300); await settle();
+      const pollReplace = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollReplace, panels.read(panel.job, pollReplace.params.arguments.since));
+      await settle();
+
+      assert.equal(mounted.api.getState().choice, "D");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "D");
+      assert.match(mounted.api.uiShareText(), /choice=D/);
+
+      // 3. Patching options while keeping "D" preserves valid selection even if node.value is "C"
+      const revBeforeKeep = panels.read(panel.job, 0).revision;
+      publish(projection, panel.job, { patch: { id: "ctrl", set: { options: ["C", "D", "E"], value: "C" } } });
+      const incKeep = panels.read(panel.job, revBeforeKeep);
+      assert.equal(incKeep.state, undefined);
+      assert.equal(panels.read(panel.job, 0).state.choice, "D");
+    } finally { mounted.cleanup(); }
+  }
+});
+
+test("CCUI rejects stale saveState and invalid raw.state atomically after option removal without leaking quota or retiredKeys", () => {
+  const panels = createCcuiPanels();
+  const makeInputs = keys => keys.map(k => ({ id: `in_${k}`, type: "input", key: k, label: k }));
+  const panel = panels.open({
+    title: "Atomic Choice Guard",
+    ui: [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"], value: "B" },
+      ...makeInputs(["ret1", "ret2"]),
+    ],
+  });
+  const projection = panels.projection();
+
+  // Replace UI so ret1 & ret2 retire while sel + a1..a62 occupy 63 slots (1 spare slot) and "B" is removed
+  const active62 = Array.from({ length: 62 }, (_, i) => `a${i + 1}`);
+  publish(projection, panel.job, {
+    ui: [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "C"] },
+      ...makeInputs(active62),
+    ],
+  });
+  const before = panels.read(panel.job, 0);
+  assert.equal(before.state.choice, "A");
+
+  // Stale in-flight saveState with removed option "B" + retired key ret1 MUST fail atomically
+  assert.throws(() => panels.saveState(panel.job, { choice: "B", ret1: "should-not-promote" }), /available options/i);
+  const afterBadSave = panels.read(panel.job, 0);
+  assert.deepEqual(afterBadSave.state, before.state);
+  assert.equal(afterBadSave.revision, before.revision);
+
+  // Invalid raw.state with removed option "B" MUST be ignored without mutating state
+  publish(projection, panel.job, { state: { choice: "B" } });
+  const afterBadRaw = panels.read(panel.job, 0);
+  assert.equal(afterBadRaw.ignored, 1);
+  assert.deepEqual(afterBadRaw.state, before.state);
+  assert.equal(afterBadRaw.revision, before.revision);
+
+  // Because ret1 was NOT promoted on failed saveState, ret2 still fits in the 64th slot with valid choice "C"
+  const okSave = panels.saveState(panel.job, { choice: "C", ret2: "promoted" });
+  assert.equal(okSave.revision, before.revision + 1);
+  assert.equal(panels.read(panel.job, 0).state.choice, "C");
+  assert.equal(panels.read(panel.job, 0).state.ret2, "promoted");
+  assert.throws(() => panels.saveState(panel.job, { ret1: "overflow" }), /not declared/i);
+});
+
+test("CCUI reconciles unsaved dirty choice on mounted frontend without firing doomed save_state or blocking backend state", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const panel = panels.open({
+    title: "Dirty Choice Reconcile",
+    ui: [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"] },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    ],
+  });
+  const projection = panels.projection();
+  const mounted = await mountDynamic(html, panel);
+  try {
+    const first = hostCall(mounted, "read_updates");
+    hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+
+    // User picks "B" locally; 250ms save debounce has NOT fired yet
+    const selectEl = findId(mounted.elements.get("ui-root"), "ccui-ui-sel");
+    selectEl.value = "B";
+    selectEl.dispatch("change");
+    assert.equal(mounted.api.getState().choice, "B");
+    assert.deepEqual([...mounted.api.getDirty()], ["choice"]);
+    assert.equal(hostCall(mounted, "save_state"), undefined);
+
+    // Before debounce fires, model removes "B" (backend had "A", so backend does NOT even emit state)
+    publish(projection, panel.job, { patch: { id: "sel", set: { options: ["A", "C"] } } });
+    const revAfterPatch = panels.read(panel.job, 0).revision;
+    mounted.advanceTimers(300); await settle();
+    const poll = hostCall(mounted, "read_updates");
+    hostReply(mounted, poll, panels.read(panel.job, poll.params.arguments.since));
+    await settle();
+
+    // Mounted frontend reconciles "B" -> "A", clears dirty state, and updates metric + Share
+    assert.equal(mounted.api.getState().choice, "A");
+    assert.deepEqual([...mounted.api.getDirty()], []);
+    assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "A");
+    assert.match(mounted.api.uiShareText(), /choice=A/);
+
+    // Debounce timer fires -> NO doomed save_state({ choice: "B" }) and NO warning notice
+    mounted.advanceTimers(250); await settle();
+    assert.equal(hostCall(mounted, "save_state"), undefined);
+    assert.equal(mounted.elements.get("ui-notice").hidden, true);
+
+    // Within <1s window, user picks "C" unsaved, then model replaces options to ["A", "D"] WITH explicit state { choice: "D" }
+    mounted.api.uiSetState("choice", "C");
+    assert.deepEqual([...mounted.api.getDirty()], ["choice"]);
+    publish(projection, panel.job, {
+      patch: { id: "sel", set: { options: ["A", "D"] } },
+      state: { choice: "D" },
+    });
+    mounted.advanceTimers(300); await settle();
+    const poll2 = hostCall(mounted, "read_updates");
+    hostReply(mounted, poll2, panels.read(panel.job, poll2.params.arguments.since));
+    await settle();
+
+    assert.equal(mounted.api.getState().choice, "D");
+    assert.deepEqual([...mounted.api.getDirty()], []);
+    assert.equal(mounted.api.getRevision(), revAfterPatch + 1);
+    assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "D");
+  } finally { mounted.cleanup(); }
+});
+
+test("CCUI preserves saved choice state when the choice control is completely removed from ui", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const panel = panels.open({
+    title: "Remove Control Preserve State",
+    ui: [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"] },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    ],
+  });
+  panels.saveState(panel.job, { choice: "B" });
+  const projection = panels.projection();
+
+  const mounted = await mountDynamic(html, panel);
+  try {
+    const first = hostCall(mounted, "read_updates");
+    hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+    assert.equal(mounted.api.getState().choice, "B");
+
+    // Replace UI completely removing the select control while keeping a metric referencing "choice"
+    publish(projection, panel.job, {
+      ui: [
+        { id: "done", type: "heading", text: "Summary" },
+        { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+      ],
+    });
+    assert.equal(panels.read(panel.job, 0).state.choice, "B");
+
+    mounted.advanceTimers(300); await settle();
+    const poll = hostCall(mounted, "read_updates");
+    hostReply(mounted, poll, panels.read(panel.job, poll.params.arguments.since));
+    await settle();
+
+    assert.equal(mounted.api.getState().choice, "B");
+    assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "B");
+    assert.match(mounted.api.uiShareText(), /choice=B/);
+  } finally { mounted.cleanup(); }
+});

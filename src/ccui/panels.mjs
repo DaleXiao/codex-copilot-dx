@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { extractSessionImageClaims, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
-import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
+import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, reconcileCcuiChoiceState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -113,24 +113,63 @@ function panelDefinition({ title, range, calculation, ui, state, jsx } = {}) {
   return { definition, adjustments, uiKeys, program };
 }
 
-function dynamicPanel(panel) {
+function dynamicPanel(panel, referencedKeys = null) {
   if (Array.isArray(panel.ui)) return;
   panel.ui = [];
-  panel.state = Object.fromEntries([...panel.rows].filter(([name]) => isCcuiStateKey(name)).map(([name, row]) => [name, row.value]));
+  const entries = [...panel.rows].filter(([name]) => isCcuiStateKey(name) && (!referencedKeys?.size || referencedKeys.has(name)));
+  panel.state = Object.fromEntries(entries.map(([name, row]) => [name, row.value]));
   panel.stateKeys = new Set(Object.keys(panel.state));
+  if (!referencedKeys?.size && panel.stateKeys.size) panel.legacySeededKeys = new Set(panel.stateKeys);
+  else delete panel.legacySeededKeys;
   panel.uiRevision = 0;
   panel.stateRevision = 0;
 }
 
-function mergeUi(panel, validated, { preserve = true } = {}) {
+function stateChangedFrom(prevState, nextState) {
+  const prevKeys = prevState ? Object.keys(prevState) : [];
+  const nextKeys = nextState ? Object.keys(nextState) : [];
+  if (prevKeys.length !== nextKeys.length) return true;
+  for (const name of nextKeys) {
+    if (!prevState || !Object.hasOwn(prevState, name) || !ccuiStateValueEqual(prevState[name], nextState[name])) return true;
+  }
+  return false;
+}
+
+function mergeUi(panel, validated, { preserve = true, preferredKeys = null } = {}) {
+  const prevState = panel.state;
   const defaults = ccuiUiState(validated.nodes);
   const current = new Set([...validated.keys, ...defaults.keys]);
-  if (preserve) for (const name of panel.stateKeys || []) if (isCcuiStateKey(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
-  if (current.size > 64) throw Error("CCUI interface and state exceed 64 named keys.");
+  if (current.size > CCUI_MAX_KEYS) throw Error("CCUI interface and state exceed 64 named keys.");
+  const wasLegacySeeded = panel.legacySeededKeys ? new Set(panel.legacySeededKeys) : new Set();
+  const nextLegacySeeded = new Set(wasLegacySeeded);
+  for (const name of current) nextLegacySeeded.delete(name);
+  if (preserve) {
+    for (const name of panel.stateKeys || []) {
+      if (isCcuiStateKey(name) && !wasLegacySeeded.has(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
+    }
+    if (current.size > CCUI_MAX_KEYS) throw Error("CCUI interface and state exceed 64 named keys.");
+    if (nextLegacySeeded.size) {
+      const preferred = preferredKeys ? new Set(preferredKeys) : null;
+      if (preferred?.size) {
+        for (const name of nextLegacySeeded) {
+          if (current.size >= CCUI_MAX_KEYS) break;
+          if (preferred.has(name) && isCcuiStateKey(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
+        }
+      }
+      for (const name of nextLegacySeeded) {
+        if (current.size >= CCUI_MAX_KEYS) break;
+        if (!current.has(name) && isCcuiStateKey(name) && panel.state && Object.hasOwn(panel.state, name)) current.add(name);
+      }
+      for (const name of [...nextLegacySeeded]) if (!current.has(name)) nextLegacySeeded.delete(name);
+    }
+  } else {
+    nextLegacySeeded.clear();
+  }
+  if (current.size > CCUI_MAX_KEYS) throw Error("CCUI interface and state exceed 64 named keys.");
   const retired = panel.retiredKeys ? new Set(panel.retiredKeys) : new Set();
   for (const name of current) retired.delete(name);
   for (const name of panel.stateKeys || []) {
-    if (!isCcuiStateKey(name) || current.has(name)) continue;
+    if (!isCcuiStateKey(name) || current.has(name) || wasLegacySeeded.has(name)) continue;
     retired.delete(name);
     retired.add(name);
     while (retired.size > CCUI_MAX_KEYS) retired.delete(retired.values().next().value);
@@ -138,11 +177,15 @@ function mergeUi(panel, validated, { preserve = true } = {}) {
   const next = {};
   for (const name of current) if (panel.state && Object.hasOwn(panel.state, name)) next[name] = panel.state[name];
   for (const [name, value] of Object.entries(defaults.state)) if (!Object.hasOwn(next, name)) next[name] = value;
-  const normalizedState = normalizeCcuiState(validated.nodes, next);
+  const reconciledState = reconcileCcuiChoiceState(validated.nodes, next);
+  const normalizedState = normalizeCcuiState(validated.nodes, reconciledState);
   panel.ui = validated.nodes;
   panel.state = normalizedState;
   panel.stateKeys = current;
   panel.retiredKeys = retired;
+  if (nextLegacySeeded.size) panel.legacySeededKeys = nextLegacySeeded;
+  else delete panel.legacySeededKeys;
+  return stateChangedFrom(prevState, normalizedState);
 }
 
 function normalizePanelState(panel, value) {
@@ -481,6 +524,10 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         panel.stateKeys = allowed;
         for (const name of promoted) panel.retiredKeys.delete(name);
       }
+      if (panel.legacySeededKeys) {
+        for (const name of Object.keys(normalized)) panel.legacySeededKeys.delete(name);
+        if (!panel.legacySeededKeys.size) delete panel.legacySeededKeys;
+      }
       if (applyNormalizedState(panel, normalized)) notifyWaiters(panel);
       return { status: panel.status, revision: panel.revision };
     },
@@ -648,8 +695,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
             try {
               const candidate = { ...panel, state: panel.state ? { ...panel.state } : undefined,
                 stateKeys: panel.stateKeys ? new Set(panel.stateKeys) : undefined,
-                retiredKeys: panel.retiredKeys ? new Set(panel.retiredKeys) : new Set() };
+                retiredKeys: panel.retiredKeys ? new Set(panel.retiredKeys) : new Set(),
+                legacySeededKeys: panel.legacySeededKeys ? new Set(panel.legacySeededKeys) : undefined };
               let uiChanged = false, stateChanged = false, switchedFromProgram = false;
+              const explicitStateKeys = raw.state && typeof raw.state === "object" && !Array.isArray(raw.state)
+                ? Object.keys(raw.state)
+                : [];
               if (raw.ui !== undefined) {
                 const validated = validateCcuiUi(raw.ui);
                 if (candidate.program) {
@@ -657,12 +708,25 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                     Object.entries(candidate.state || {}).filter(([k, v]) => isCcuiStateKey(k)
                       && (typeof v === "boolean" || numeric(v) || (typeof v === "string" && v.length <= 1000))),
                   );
+                  const legacySeeded = new Set();
+                  const seedTarget = validated.nodes.length > 0
+                    ? new Set([...validated.keys, ...explicitStateKeys])
+                    : null;
                   for (const [name, row] of panel.rows) {
-                    if (isCcuiStateKey(name) && !Object.hasOwn(scalarState, name)) scalarState[name] = row.value;
+                    if (!isCcuiStateKey(name) || Object.hasOwn(scalarState, name)) continue;
+                    if (seedTarget?.size) {
+                      if (!seedTarget.has(name)) continue;
+                    } else if (Object.keys(scalarState).length >= CCUI_MAX_KEYS) {
+                      break;
+                    } else {
+                      legacySeeded.add(name);
+                    }
+                    scalarState[name] = row.value;
                   }
                   candidate.ui = [];
                   candidate.state = scalarState;
                   candidate.stateKeys = new Set(Object.keys(scalarState));
+                  candidate.legacySeededKeys = legacySeeded.size ? legacySeeded : undefined;
                   candidate.program = null;
                   candidate.lastJsx = "";
                   candidate.uiRevision = 0;
@@ -670,14 +734,17 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   switchedFromProgram = true;
                 } else {
                   const migratedFromLegacy = !Array.isArray(candidate.ui);
-                  dynamicPanel(candidate);
+                  const seedTarget = migratedFromLegacy && validated.nodes.length > 0
+                    ? new Set([...validated.keys, ...explicitStateKeys])
+                    : null;
+                  dynamicPanel(candidate, seedTarget);
                   if (migratedFromLegacy) {
                     uiChanged = true;
                     if (Object.keys(candidate.state || {}).length > 0) stateChanged = true;
                   }
                 }
                 if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
-                  mergeUi(candidate, validated);
+                  if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys })) stateChanged = true;
                   uiChanged = true;
                 }
               }
@@ -685,7 +752,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 if (!Array.isArray(candidate.ui)) throw Error("CCUI patch requires an interface.");
                 const prevState = candidate.state;
                 const validated = applyCcuiUiPatch(candidate.ui, raw.patch);
-                mergeUi(candidate, validated);
+                if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys })) stateChanged = true;
                 uiChanged = true;
                 if (raw.patch?.set && Object.hasOwn(raw.patch.set, "value")) {
                   const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
@@ -715,10 +782,31 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 } else {
                   if (!Array.isArray(candidate.ui)) throw Error("CCUI state requires a composable interface.");
                   const explicit = validateCcuiState(raw.state);
-                  if (candidate.ui.length === 0) for (const name of Object.keys(explicit || {})) candidate.stateKeys.add(name);
-                  if (candidate.stateKeys.size > 64) throw Error("CCUI state exceeds 64 named keys.");
+                  if (candidate.ui.length === 0 && explicit) {
+                    const incoming = Object.keys(explicit);
+                    const needed = incoming.filter(name => !candidate.stateKeys.has(name)).length;
+                    const overflow = candidate.stateKeys.size + needed - CCUI_MAX_KEYS;
+                    if (overflow > 0 && candidate.legacySeededKeys?.size) {
+                      const incomingSet = new Set(incoming);
+                      let evicted = 0;
+                      for (const name of [...candidate.legacySeededKeys]) {
+                        if (evicted >= overflow) break;
+                        if (incomingSet.has(name)) continue;
+                        candidate.legacySeededKeys.delete(name);
+                        candidate.stateKeys.delete(name);
+                        if (candidate.state) delete candidate.state[name];
+                        evicted += 1;
+                      }
+                      if (evicted > 0) stateChanged = true;
+                    }
+                    for (const name of incoming) candidate.stateKeys.add(name);
+                  }
+                  if (candidate.stateKeys.size > CCUI_MAX_KEYS) throw Error("CCUI state exceeds 64 named keys.");
                   const accepted = validateCcuiState(explicit, candidate.stateKeys);
                   if (changedState(candidate, accepted || {}, false)) stateChanged = true;
+                  if (candidate.legacySeededKeys && accepted) {
+                    for (const name of Object.keys(accepted)) candidate.legacySeededKeys.delete(name);
+                  }
                 }
               }
               if (uiChanged || stateChanged) {
@@ -734,6 +822,8 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 panel.state = candidate.state;
                 panel.stateKeys = candidate.stateKeys;
                 panel.retiredKeys = candidate.retiredKeys;
+                if (candidate.legacySeededKeys?.size) panel.legacySeededKeys = candidate.legacySeededKeys;
+                else delete panel.legacySeededKeys;
                 panel.totalUpdates += 1;
                 panel.revision += 1;
                 if (uiChanged || clearedTransition) panel.uiRevision = panel.revision;

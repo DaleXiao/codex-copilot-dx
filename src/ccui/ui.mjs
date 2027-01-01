@@ -164,6 +164,7 @@ export function alignCcuiRange(min, max, step, value) {
 }
 const layouts = new Set(["stack", "row", "grid", "tabPanel"]);
 const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
+const CHOICE_CONTROLS = new Set(["select", "tabs", "radio"]);
 const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "visible", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "asset", "nodes", "edges", "direction", "searchable", "sortable"]);
 const byType = {
   stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
@@ -516,6 +517,70 @@ export function validateCcuiState(value, allowed, options = {}) {
   return output;
 }
 
+function choiceOptionValue(item) {
+  if (typeof item === "string") return { ok: true, value: item };
+  if (object(item) && (string(item.value, 100) || numeric(item.value) || typeof item.value === "boolean")) return { ok: true, value: item.value };
+  return { ok: false };
+}
+
+function collectCcuiChoiceControls(nodes) {
+  const byKey = new Map();
+  function visit(node) {
+    if (CHOICE_CONTROLS.has(node?.type) && key(node.key) && Array.isArray(node.options) && node.options.length > 0) {
+      const opts = [];
+      for (const item of node.options) {
+        const parsed = choiceOptionValue(item);
+        if (parsed.ok) opts.push(parsed.value);
+      }
+      if (opts.length) {
+        let list = byKey.get(node.key);
+        if (!list) { list = []; byKey.set(node.key, list); }
+        list.push({ node, opts });
+      }
+    }
+    if (Array.isArray(node?.children)) node.children.forEach(visit);
+  }
+  if (Array.isArray(nodes)) nodes.forEach(visit);
+  const result = new Map();
+  for (const [name, list] of byKey) {
+    const common = list[0].opts.filter(val => list.every(item => item.opts.some(o => o === val)));
+    let allowed = common;
+    if (!allowed.length) {
+      const seen = new Set();
+      allowed = [];
+      for (const item of list) {
+        for (const val of item.opts) {
+          if (!seen.has(val)) { seen.add(val); allowed.push(val); }
+        }
+      }
+    }
+    result.set(name, { list, allowed });
+  }
+  return result;
+}
+
+export function reconcileCcuiChoiceState(nodes, state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  const choices = collectCcuiChoiceControls(nodes);
+  if (!choices.size) return { ...state };
+  const next = { ...state };
+  for (const [name, { list, allowed }] of choices) {
+    if (!Object.hasOwn(next, name)) continue;
+    const current = next[name];
+    const matchedIndex = allowed.findIndex(val => val === current);
+    if (matchedIndex >= 0) { next[name] = allowed[matchedIndex]; continue; }
+    let fallback = allowed[0];
+    for (const { node } of list) {
+      if (node.value !== undefined && !object(node.value)) {
+        const idx = allowed.findIndex(val => val === node.value);
+        if (idx >= 0) { fallback = allowed[idx]; break; }
+      }
+    }
+    next[name] = fallback;
+  }
+  return next;
+}
+
 export function normalizeCcuiState(nodes, state) {
   if (!state || typeof state !== "object" || Array.isArray(state)) return state;
   const next = { ...state };
@@ -544,6 +609,12 @@ export function normalizeCcuiState(nodes, state) {
     if (Array.isArray(node?.children)) node.children.forEach(visit);
   }
   if (Array.isArray(nodes)) nodes.forEach(visit);
+  for (const [name, { allowed }] of collectCcuiChoiceControls(nodes)) {
+    if (!Object.hasOwn(next, name)) continue;
+    const matchedIndex = allowed.findIndex(val => val === next[name]);
+    if (matchedIndex < 0) fail(`CCUI state key ${name} must match one of the available options.`);
+    next[name] = allowed[matchedIndex];
+  }
   return next;
 }
 
@@ -576,10 +647,15 @@ export function ccuiUiState(nodes, initial) {
     if (node.key && node.value !== undefined && (typeof node.value === "boolean" || numeric(node.value) || string(node.value))) defaults[node.key] = node.value;
     if (node.key && node.value === undefined && node.type === "slider" && numeric(node.min)) defaults[node.key] = node.min;
     if (node.key && node.value === undefined && ["checkbox", "switch"].includes(node.type)) defaults[node.key] = false;
-    if (node.key && node.value === undefined && ["select", "tabs", "radio"].includes(node.type) && node.options?.length) defaults[node.key] = node.options[0].value;
+    if (node.key && node.value === undefined && CHOICE_CONTROLS.has(node.type) && node.options?.length) {
+      const first = choiceOptionValue(node.options[0]);
+      if (first.ok) defaults[node.key] = first.value;
+    }
     if (node.children) node.children.forEach(visit);
   }
   nodes.forEach(visit);
+  const reconciledDefaults = reconcileCcuiChoiceState(nodes, defaults);
+  for (const [name, value] of Object.entries(reconciledDefaults)) defaults[name] = value;
   if (initial) for (const [name, value] of Object.entries(initial)) { ref(name, keys); defaults[name] = value; }
   const normalized = normalizeCcuiState(nodes, defaults);
   for (const [name, value] of Object.entries(normalized)) defaults[name] = value;

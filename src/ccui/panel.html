@@ -702,6 +702,39 @@
     }
   }
 
+  function uiCollectChoiceControls(nodes) {
+    const byKey = new Map();
+    if (!Array.isArray(nodes)) return byKey;
+    function collect(node) {
+      if (!node || typeof node !== "object") return;
+      if (["select", "tabs", "radio"].includes(node.type)) {
+        const key = uiKey(node.key) ? node.key : uiKey(node.id) ? node.id : null;
+        const opts = uiOptions(node.options);
+        if (key && opts.length) {
+          let list = byKey.get(key);
+          if (!list) { list = [];byKey.set(key, list); }
+          list.push({ node, opts });
+        }
+      }
+      if (Array.isArray(node.children)) node.children.forEach(collect);
+    }
+    nodes.forEach(collect);
+    const result = new Map();
+    for (const [key, list] of byKey) {
+      const common = list[0].opts.filter(opt => list.every(item => item.opts.some(o => o.value === opt.value)));
+      let allowed = common;
+      if (!allowed.length) {
+        const seen = new Set();
+        allowed = [];
+        for (const item of list) for (const opt of item.opts) {
+          if (!seen.has(opt.value)) { seen.add(opt.value);allowed.push(opt); }
+        }
+      }
+      result.set(key, { list, allowed });
+    }
+    return result;
+  }
+
   function uiTryNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
     let normalized = value;
     let valid = true;
@@ -721,6 +754,14 @@
         if (Array.isArray(node?.children)) node.children.forEach(visit);
       }
       nodes.forEach(visit);
+      if (valid) {
+        const choice = uiCollectChoiceControls(nodes).get(key);
+        if (choice) {
+          const matched = choice.allowed.find(opt => opt.value === normalized);
+          if (!matched) valid = false;
+          else normalized = matched.value;
+        }
+      }
     }
     if (!valid) return { ok: false };
     if (Array.isArray(ranges)) {
@@ -767,7 +808,10 @@
         if (node.value === undefined && node.type === "slider") value = uiNumber(node.min) ?? 0;
         if (node.value === undefined && ["checkbox", "switch"].includes(node.type)) value = false;
         if (node.value === undefined && node.type === "accordion" && (!node.key || node.open !== undefined)) value = node.open === true;
-        if (node.value === undefined && ["select", "tabs", "radio"].includes(node.type)) value = uiOptions(node.options)[0]?.value;
+        if (["select", "tabs", "radio"].includes(node.type)) {
+          const opts = uiOptions(node.options);
+          if (opts.length && !isExpr && (node.value === undefined || !opts.some(opt => opt.value === value))) value = opts[0].value;
+        }
         if (uiScalar(value)) defaults.set(key, value);
       }
       if (Array.isArray(node.children)) node.children.forEach(visit);
@@ -1624,24 +1668,62 @@
     return true;
   }
 
+  function uiReconcileChoices(nodes) {
+    for (const [key, { list, allowed }] of uiCollectChoiceControls(nodes)) {
+      if (!uiState.has(key)) continue;
+      const current = uiState.get(key);
+      if (allowed.some(opt => opt.value === current)) continue;
+      let fallback = allowed[0].value;
+      for (const { node } of list) {
+        if (node.value !== undefined && !(node.value !== null && typeof node.value === "object")) {
+          const literal = uiValue(node.value);
+          if (allowed.some(opt => opt.value === literal)) { fallback = literal;break; }
+        }
+      }
+      uiState.set(key, fallback);
+      dirtyUiState.delete(key);
+      recentUiState.delete(key);
+      savedKeyRevision.delete(key);
+    }
+  }
+
   function uiApplyPanel(data) {
     if (!uiRoot || !data || !Array.isArray(data.ui)) return false;
     const signature = JSON.stringify(data.ui);
     const switchingFromProgram = Boolean(panel?.program);
     if (!switchingFromProgram && signature === uiSignature) return false;
-    const nextBackendKeys = switchingFromProgram
+    let nextBackendKeys = switchingFromProgram
       ? new Set([...uiBackendStateKeys].filter(key => uiState.has(key) && uiScalar(uiState.get(key))))
       : uiBackendStateKeys;
+    let evictedBackendKeys = null;
     if (panel.job && uiAllowedKeys) {
-      const keys = uiCollectKeys(data.ui);
-      for (const key of nextBackendKeys) keys.add(key);
-      if (uiPreviewObject(data.state)) for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) keys.add(key);
+      const uiKeys = uiCollectKeys(data.ui);
+      const stateKeys = new Set();
+      if (uiPreviewObject(data.state)) {
+        for (const [key, value] of Object.entries(data.state)) if (uiKey(key) && uiScalar(value)) stateKeys.add(key);
+      }
+      let keys = new Set([...uiKeys, ...nextBackendKeys, ...stateKeys]);
+      if (keys.size > uiLimits.stateKeys && uiPreviewObject(data.state)) {
+        const effectiveBackendKeys = new Set(stateKeys);
+        for (const key of nextBackendKeys) {
+          if (savedKeyRevision.has(key) && !effectiveBackendKeys.has(key)
+            && new Set([...uiKeys, ...effectiveBackendKeys, key]).size <= uiLimits.stateKeys) {
+            effectiveBackendKeys.add(key);
+          }
+        }
+        const reduced = new Set([...uiKeys, ...effectiveBackendKeys]);
+        if (reduced.size <= uiLimits.stateKeys) {
+          evictedBackendKeys = [...nextBackendKeys].filter(key => !reduced.has(key));
+          nextBackendKeys = effectiveBackendKeys;
+          keys = reduced;
+        }
+      }
       if (keys.size > uiLimits.stateKeys) return false;
       uiRetainedDraftKeys.clear();
       for (const key of dirtyUiState) {
         if (uiKey(key) && uiAllowedKeys.has(key) && uiState.has(key) && uiScalar(uiState.get(key)) && !keys.has(key) && keys.size < uiLimits.stateKeys) {
           keys.add(key);
-          if (!uiBackendStateKeys.has(key)) uiRetainedDraftKeys.add(key);
+          if (!nextBackendKeys.has(key)) uiRetainedDraftKeys.add(key);
         }
       }
       uiAllowedKeys = keys;
@@ -1661,13 +1743,21 @@
       }
       uiBackendStateKeys = nextBackendKeys;
     }
+    if (evictedBackendKeys) {
+      uiBackendStateKeys = nextBackendKeys;
+      for (const key of evictedBackendKeys) {
+        if (!dirtyUiState.has(key)) uiState.delete(key);
+      }
+    }
     uiSignature = signature;panel.ui = data.ui;
+    uiReconcileChoices(panel.ui);
     for (const [key, value] of [...uiState]) {
       const norm = uiTryNormalizeStateValue(key, value);
       if (norm.ok) uiState.set(key, norm.value);
       else { uiState.delete(key); dirtyUiState.delete(key); }
     }
     const defaults = uiDefaults(panel.ui);
+    if (defaults.size) uiReconcileChoices(panel.ui);
     if (panel.job) for (const key of defaults) uiBackendStateKeys.add(key);
     if (uiRoot) { const legacy = document.getElementById("range-editor");if (legacy) legacy.hidden = true;calculation.hidden = true;rows.hidden = true; }
     renderDynamic();return true;

@@ -672,3 +672,208 @@ test("CCUI legacy-to-dynamic migration with combined { ui, state } echoing uncha
   assert.deepEqual(incremental2.state, { price: 120 });
   assert.deepEqual(panels.read(panel2.job, 0).state, { price: 120 });
 });
+
+test("CCUI allows 64 legacy metric rows to migrate directly and in two steps to dynamic UI while keeping the 64-key dynamic budget", async () => {
+  const html = await panelHtml();
+
+  // 1. Direct migration: 64 legacy rows k0..k63 -> { ui: [metric ref newTotal], state: { newTotal: 42 } }
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Direct 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 64);
+      assert.equal(mounted.elements.get("rows").children.length, 64);
+
+      const newUi = [{ id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } }];
+      publish(projection, panel.job, { ui: newUi, state: { newTotal: 42 } });
+
+      const delta = panels.read(panel.job, 64);
+      assert.equal(delta.ignored, undefined);
+      assert.equal(delta.revision, 65);
+      assert.deepEqual(delta.ui, newUi);
+      assert.deepEqual(delta.state, { newTotal: 42 });
+      assert.equal(panels.read(panel.job, 0).patches.length, 64);
+
+      mounted.advanceTimers(300); await settle();
+      const second = hostCall(mounted, "read_updates");
+      hostReply(mounted, second, delta);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(mounted.elements.get("rows").hidden, true);
+      assert.equal(mounted.elements.get("ui-root").hidden, false);
+      assert.deepEqual({ ...mounted.api.getState() }, { newTotal: 42 });
+      assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+
+      // Remount matches mounted identically
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.deepEqual({ ...remounted.api.getState() }, { newTotal: 42 });
+        assert.equal(findAll(remounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 2. Mixed direct migration: 64 legacy rows k0..k63 -> reuses k0 AND introduces newTotal: 42
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Mixed 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i + 10 });
+
+    const mixedUi = [
+      { id: "mOld", type: "metric", label: "K0", value: { ref: "k0" } },
+      { id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } },
+    ];
+    publish(projection, panel.job, { ui: mixedUi, state: { newTotal: 42 } });
+
+    const delta = panels.read(panel.job, 64);
+    assert.equal(delta.ignored, undefined);
+    assert.equal(delta.revision, 65);
+    assert.deepEqual(delta.state, { k0: 10, newTotal: 42 });
+    assert.equal(panels.read(panel.job, 0).patches.length, 64);
+  }
+
+  // 3. Two-step migration: 64 legacy rows k0..k63 -> { ui: [] } -> { ui: [metric ref newTotal], state: { newTotal: 42 } }
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Two-Step 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 64);
+
+      // Step 1: { ui: [] } seeds k0..k63 as evictable legacySeededKeys
+      publish(projection, panel.job, { ui: [] });
+      const step1 = panels.read(panel.job, 64);
+      assert.equal(step1.ignored, undefined);
+      assert.equal(step1.revision, 65);
+      assert.deepEqual(step1.ui, []);
+      assert.equal(Object.keys(step1.state).length, 64);
+
+      mounted.advanceTimers(300); await settle();
+      const poll1 = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll1, step1);
+      await settle();
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+
+      // Step 2: { ui: [metric ref newTotal], state: { newTotal: 42 } } evicts 1 unreferenced legacy-seeded key cleanly
+      const newUi = [{ id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } }];
+      publish(projection, panel.job, { ui: newUi, state: { newTotal: 42 } });
+      const step2 = panels.read(panel.job, 65);
+      assert.equal(step2.ignored, undefined);
+      assert.equal(step2.revision, 66);
+      assert.deepEqual(step2.ui, newUi);
+      assert.equal(step2.state.newTotal, 42);
+      assert.equal(Object.keys(step2.state).length, 64);
+      assert.equal(Object.hasOwn(step2.state, "k63"), false);
+      // Evicted legacy-seeded key MUST NOT enter retiredKeys
+      assert.throws(() => panels.saveState(panel.job, { k63: 999 }), /not declared/i);
+
+      mounted.advanceTimers(300); await settle();
+      const poll2 = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll2, step2);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 66);
+      assert.equal(mounted.api.getState().newTotal, 42);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "k63"), false);
+      assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+
+      // Remount matches mounted state exactly
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.deepEqual({ ...remounted.api.getState() }, { ...mounted.api.getState() });
+        assert.equal(findAll(remounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 4. Empty UI { ui: [] } with 64 legacySeededKeys allows raw.state to evict excess legacy-seeded keys
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Empty UI Eviction" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+    publish(projection, panel.job, { state: { newTotal: 42 } });
+    const read = panels.read(panel.job, 0);
+    assert.equal(read.ignored, undefined);
+    assert.equal(read.state.newTotal, 42);
+    assert.equal(Object.keys(read.state).length, 64);
+  }
+
+  // 5. Switching from JSX program back to JSON UI with 64 legacy rows in panel.rows does not overflow 64 keys
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "JSX Back To JSON With 64 Legacy Rows" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    projection.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${panel.job}\nconst [progVal] = useValue("progVal", 1);\nreturn <Metric label="Prog" value={progVal} />;\n\`\`\`\n`,
+    });
+    panels.saveState(panel.job, { progVal: 7 });
+    publish(projection, panel.job, {
+      ui: [
+        { id: "mProg", type: "metric", label: "Prog", value: { ref: "progVal" } },
+        { id: "mNew", type: "metric", label: "New", value: { ref: "newTotal" } },
+      ],
+      state: { newTotal: 42 },
+    });
+    const read = panels.read(panel.job, 0);
+    assert.equal(read.ignored, undefined);
+    assert.deepEqual(read.state, { progVal: 7, newTotal: 42 });
+  }
+
+  // 6. Real 64-key dynamic state budget is STILL strictly enforced (direct dynamic & promoted legacy keys)
+  {
+    const panels = createCcuiPanels();
+    const fullState = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`d${i}`, i]));
+    const dynPanel = panels.open({ title: "Real 64 Dynamic", ui: [], state: fullState });
+    const proj = panels.projection();
+    publish(proj, dynPanel.job, {
+      ui: [{ id: "mExtra", type: "metric", label: "Extra", value: { ref: "extra65" } }],
+      state: { extra65: 1 },
+    });
+    const readDyn = panels.read(dynPanel.job, 0);
+    assert.equal(readDyn.ignored, 1);
+    assert.equal(Object.hasOwn(readDyn.state, "extra65"), false);
+
+    // User-saved legacy key is promoted out of legacySeededKeys and protected from eviction
+    const promoted = panels.open({ title: "Promoted Legacy Key" });
+    const proj2 = panels.projection();
+    for (let i = 0; i < 64; i++) publish(proj2, promoted.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(proj2, promoted.job, { ui: [] });
+    panels.saveState(promoted.job, { k0: 999 });
+    // 63 new UI keys + promoted k0 = 64 -> succeeds and preserves k0: 999
+    const ui63 = Array.from({ length: 63 }, (_, i) => ({ id: `n${i}`, type: "metric", label: `N${i}`, value: { ref: `n${i}` } }));
+    publish(proj2, promoted.job, { ui: ui63 });
+    assert.equal(panels.read(promoted.job, 0).ignored, undefined);
+    assert.equal(panels.read(promoted.job, 0).state.k0, 999);
+    // 64 new UI keys + promoted k0 = 65 -> MUST be rejected
+    const ui64 = Array.from({ length: 64 }, (_, i) => ({ id: `x${i}`, type: "metric", label: `X${i}`, value: { ref: `x${i}` } }));
+    publish(proj2, promoted.job, { ui: ui64 });
+    assert.equal(panels.read(promoted.job, 0).ignored, 1);
+    assert.equal(panels.read(promoted.job, 0).state.k0, 999);
+  }
+});

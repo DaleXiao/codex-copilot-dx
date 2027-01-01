@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels } from "../src/ccui/panels.mjs";
-import { ccuiUiState, normalizeCcuiState, reconcileCcuiChoiceState } from "../src/ccui/ui.mjs";
+import { ccuiUiState, evaluateCcuiExpression, normalizeCcuiState, reconcileCcuiChoiceState, validateCcuiUi } from "../src/ccui/ui.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
 
 const findAll = (root, predicate) => !root ? [] : [...(predicate(root) ? [root] : []), ...(root.children || []).flatMap(child => findAll(child, predicate))];
@@ -94,7 +94,7 @@ function createPanelHarness(html, { locale = "en-US", initialNow = 1_000_000 } =
     setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms); timers.add(id); scheduled.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiAction, uiShareText, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiAction, uiShareText, uiPreviewValid, uiApplyPanel, uiMergeState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     advanceClock(ms) { nowMs += ms; },
@@ -417,4 +417,329 @@ test("CCUI preserves saved choice state when the choice control is completely re
     assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "B");
     assert.match(mounted.api.uiShareText(), /choice=B/);
   } finally { mounted.cleanup(); }
+});
+
+test("CCUI atomically rejects disjoint choice intersections across server and client and reconciles compatible shared replacements", async () => {
+  const html = await panelHtml();
+
+  // Direct UI validation rejects disjoint shared choice controls (pair, triple, and strict-type mismatch)
+  const disjointPair = [
+    { id: "t", type: "tabs", key: "mode", label: "Tabs", options: ["A", "B"] },
+    { id: "r", type: "radio", key: "mode", label: "Radio", options: ["C", "D"] },
+  ];
+  assert.throws(() => validateCcuiUi(disjointPair), /common option/i);
+  assert.throws(() => validateCcuiUi([
+    { id: "c1", type: "select", key: "mode", label: "One", options: ["A", "B"] },
+    { id: "c2", type: "tabs", key: "mode", label: "Two", options: ["B", "C"] },
+    { id: "c3", type: "radio", key: "mode", label: "Three", options: ["C", "A"] },
+  ]), /common option/i);
+  assert.throws(() => validateCcuiUi([
+    { id: "n1", type: "select", key: "num", label: "Num", options: [{ label: "1", value: 1 }] },
+    { id: "n2", type: "radio", key: "num", label: "Str", options: [{ label: "1", value: "1" }] },
+  ]), /common option/i);
+
+  const panels = createCcuiPanels();
+  assert.throws(() => panels.open({ title: "Disjoint Open", ui: disjointPair }), /common option/i);
+
+  // Start with two controls sharing common option "B"
+  const initialUi = [
+    { id: "t", type: "tabs", key: "mode", label: "Tabs", options: ["A", "B"], value: "B" },
+    { id: "r", type: "radio", key: "mode", label: "Radio", options: ["B", "C"] },
+    { id: "m", type: "metric", label: "Mode", value: { ref: "mode" } },
+    { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+  ];
+  const panel = panels.open({ title: "Shared Choices", ui: initialUi });
+  assert.deepEqual(panel.state, { mode: "B" });
+  const projection = panels.projection();
+
+  const mounted = await mountDynamic(html, panel);
+  try {
+    const root = mounted.elements.get("ui-root");
+    const first = hostCall(mounted, "read_updates");
+    hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+
+    const checkSelected = expected => {
+      const tabBtns = findAll(root, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab");
+      const activeTabs = tabBtns.filter(b => b.getAttribute("aria-selected") === "true").map(b => b.textContent);
+      const radios = findAll(root, n => n.tagName === "INPUT" && n.type === "radio");
+      const checkedRadios = radios.filter(r => r.checked).map(r => r.value);
+      assert.deepEqual(activeTabs, [expected]);
+      assert.deepEqual(checkedRadios, [expected]);
+      assert.equal(mounted.api.getState().mode, expected);
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, expected);
+      assert.match(mounted.api.uiShareText(), new RegExp(`mode=${expected}`));
+    };
+    checkSelected("B");
+
+    // 1. Incompatible patch removes the common option "B" from tabs -> rejected atomically on backend
+    publish(projection, panel.job, { patch: { id: "t", set: { options: ["A", "D"] } } });
+    const afterBadPatch = panels.read(panel.job, 0);
+    assert.equal(afterBadPatch.ignored, 1);
+    assert.equal(afterBadPatch.revision, 0);
+    assert.deepEqual(afterBadPatch.state, { mode: "B" });
+
+    // 2. Incompatible ui replacement with disjoint options -> rejected atomically on backend
+    publish(projection, panel.job, { ui: disjointPair, state: { mode: "A" } });
+    const afterBadUi = panels.read(panel.job, 0);
+    assert.equal(afterBadUi.ignored, 2);
+    assert.equal(afterBadUi.revision, 0);
+    assert.deepEqual(afterBadUi.state, { mode: "B" });
+
+    // 3. Client-side defensive parity: uiPreviewValid, uiApplyPanel, and synthetic read_updates all reject disjoint UI
+    assert.equal(mounted.api.uiPreviewValid(disjointPair), false);
+    assert.equal(mounted.api.uiApplyPanel({ ui: disjointPair }), false);
+    mounted.advanceTimers(300); await settle();
+    const badPoll = hostCall(mounted, "read_updates");
+    hostReply(mounted, badPoll, { patches: [], status: "live", revision: 99, ui: disjointPair, state: { mode: "A" } });
+    await settle();
+    assert.equal(mounted.api.getRevision(), 0);
+    checkSelected("B");
+    assert.throws(() => panels.saveState(panel.job, { mode: "A" }), /available options/i);
+    assert.deepEqual(panels.saveState(panel.job, { mode: "B" }), { status: "live", revision: 0 });
+
+    // 4. Compatible update replacing both controls with a new common option "E" reconciles cleanly
+    const compatibleUi = [
+      { id: "t", type: "tabs", key: "mode", label: "Tabs", options: ["D", "E"] },
+      { id: "r", type: "radio", key: "mode", label: "Radio", options: ["E", "F"] },
+      { id: "m", type: "metric", label: "Mode", value: { ref: "mode" } },
+      { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+    ];
+    assert.equal(mounted.api.uiPreviewValid(compatibleUi), true);
+    publish(projection, panel.job, { ui: compatibleUi });
+    const inc = panels.read(panel.job, 0);
+    assert.equal(inc.ignored, 2);
+    assert.equal(inc.revision, 1);
+    assert.deepEqual(inc.state, { mode: "E" });
+
+    mounted.advanceTimers(300); await settle();
+    const okPoll = hostCall(mounted, "read_updates");
+    hostReply(mounted, okPoll, panels.read(panel.job, okPoll.params.arguments.since));
+    await settle();
+
+    assert.equal(mounted.api.getRevision(), 1);
+    checkSelected("E");
+    assert.throws(() => panels.saveState(panel.job, { mode: "B" }), /available options/i);
+    assert.deepEqual(panels.saveState(panel.job, { mode: "E" }), { status: "live", revision: 1 });
+
+    // Explicit Share emits mode: "E"
+    const sharing = mounted.api.uiAction({ share: true });
+    const ctxMsg = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+    assert.deepEqual({ ...ctxMsg.params.structuredContent.ccui.state }, { mode: "E" });
+    mounted.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: {} });
+    await sharing;
+
+    // Remounted client (since: 0) converges identically on "E"
+    const remounted = await mountDynamic(html, panel);
+    try {
+      const rRead = hostCall(remounted, "read_updates");
+      hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+      await settle();
+      const rRoot = remounted.elements.get("ui-root");
+      assert.equal(remounted.api.getState().mode, "E");
+      assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "E");
+      assert.match(remounted.api.uiShareText(), /mode=E/);
+      const rTabs = findAll(rRoot, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab");
+      assert.deepEqual(rTabs.filter(b => b.getAttribute("aria-selected") === "true").map(b => b.textContent), ["E"]);
+      const rRadios = findAll(rRoot, n => n.tagName === "INPUT" && n.type === "radio");
+      assert.deepEqual(rRadios.filter(r => r.checked).map(r => r.value), ["E"]);
+    } finally { remounted.cleanup(); }
+  } finally { mounted.cleanup(); }
+});
+
+test("CCUI reconciles absent expression-backed choice defaults when options or referenced state become invalid without mutating referenced state", async () => {
+  const html = await panelHtml();
+
+  // Pure expression evaluator covers operations, derived references, depth cap, and cycle protection
+  assert.equal(evaluateCcuiExpression({ op: "if", args: [{ op: "and", args: [{ op: "gt", args: [{ ref: "x" }, 2] }, { op: "not", args: [{ op: "eq", args: [{ ref: "y" }, 0] }] }] }, { op: "clamp", args: [{ op: "round", args: [{ op: "divide", args: [{ op: "add", args: [10, 5] }, 4] }, 1] }, 0, 10] }, 0] }, { x: 3, y: 1 }, []), 3.8);
+  assert.equal(evaluateCcuiExpression({ op: "or", args: [{ op: "lt", args: [5, 3] }, { op: "lte", args: [3, 3] }] }, {}, []), true);
+  assert.equal(evaluateCcuiExpression({ op: "gte", args: [{ op: "subtract", args: [10, 4] }, { op: "min", args: [6, 9] }] }, {}, []), true);
+  assert.equal(evaluateCcuiExpression({ op: "max", args: [{ op: "multiply", args: [2, 3] }, 4] }, {}, []), 6);
+  const cyclicNodes = [
+    { id: "c1", type: "select", key: "a", label: "A", options: ["X", "Y"], value: { ref: "b" } },
+    { id: "c2", type: "select", key: "b", label: "B", options: ["X", "Y"], value: { ref: "a" } },
+  ];
+  assert.equal(evaluateCcuiExpression({ ref: "a" }, {}, cyclicNodes), undefined);
+  const reconciledCycle = reconcileCcuiChoiceState(cyclicNodes, {});
+  assert.deepEqual(reconciledCycle, { a: "X" });
+  assert.equal(evaluateCcuiExpression({ ref: "b" }, reconciledCycle, cyclicNodes), "X");
+
+  // Unit checks: valid absent expression stays absent; invalid absent expression reconciles without mutating preset; explicit invalid initial still throws
+  const exprSelectAB = { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"], value: { ref: "preset" } };
+  const exprSelectAC = { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "C"], value: { ref: "preset" } };
+  assert.deepEqual({ ...ccuiUiState([exprSelectAB], { preset: "B" }).state }, { preset: "B" });
+  assert.deepEqual({ ...ccuiUiState([exprSelectAC], { preset: "B" }).state }, { preset: "B", choice: "A" });
+  assert.throws(() => ccuiUiState([exprSelectAC], { choice: "B" }), /available options/i);
+
+  // 1. Options change invalidating absent expression default across select, tabs, and radio
+  for (const type of ["select", "tabs", "radio"]) {
+    const panels = createCcuiPanels();
+    const ui = [
+      { id: "ctrl", type, key: "choice", label: "Choice", options: ["A", "B"], value: { ref: "preset" } },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+      { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+    ];
+    const panel = panels.open({ title: `Expr Choice (${type})`, ui, state: { preset: "B" } });
+    assert.deepEqual(panel.state, { preset: "B" });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      // Initial valid expression default renders "B" across control & linked metric without inventing explicit choice or mutating preset
+      assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+      assert.equal(mounted.api.getState().preset, "B");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "B");
+      if (type === "select") assert.equal(findId(root, "ccui-ui-ctrl").value, "B");
+      else if (type === "tabs") assert.deepEqual(findAll(root, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab").filter(b => b.getAttribute("aria-selected") === "true").map(b => b.textContent), ["B"]);
+      else assert.deepEqual(findAll(root, n => n.tagName === "INPUT" && n.type === "radio").filter(r => r.checked).map(r => r.value), ["B"]);
+
+      // Change options to ["A", "C"] -> backend reconciles absent choice to "A", bumps stateRevision, keeps preset === "B"
+      publish(projection, panel.job, { patch: { id: "ctrl", set: { options: ["A", "C"] } } });
+      const inc = panels.read(panel.job, 0);
+      assert.equal(inc.ignored, undefined);
+      assert.equal(inc.revision, 1);
+      assert.deepEqual(inc.state, { preset: "B", choice: "A" });
+
+      mounted.advanceTimers(300); await settle();
+      const poll = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll, panels.read(panel.job, poll.params.arguments.since));
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 1);
+      assert.equal(mounted.api.getState().choice, "A");
+      assert.equal(mounted.api.getState().preset, "B");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+      assert.match(mounted.api.uiShareText(), /preset=B/);
+      if (type === "select") assert.equal(findId(root, "ccui-ui-ctrl").value, "A");
+      else if (type === "tabs") assert.deepEqual(findAll(root, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab").filter(b => b.getAttribute("aria-selected") === "true").map(b => b.textContent), ["A"]);
+      else assert.deepEqual(findAll(root, n => n.tagName === "INPUT" && n.type === "radio").filter(r => r.checked).map(r => r.value), ["A"]);
+
+      // save_state rejects removed "B" and accepts "C" without mutating preset
+      assert.throws(() => panels.saveState(panel.job, { choice: "B" }), /available options/i);
+
+      // Share button emits choice: "A", preset: "B"
+      const sharing = mounted.api.uiAction({ share: true });
+      const ctxMsg = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+      assert.deepEqual({ ...ctxMsg.params.structuredContent.ccui.state }, { preset: "B", choice: "A" });
+      mounted.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: {} });
+      await sharing;
+
+      // Remount (since: 0) matches identically
+      const remounted = await mountDynamic(html, panel);
+      try {
+        const rRead = hostCall(remounted, "read_updates");
+        hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+        await settle();
+        const rRoot = remounted.elements.get("ui-root");
+        assert.deepEqual({ ...remounted.api.getState() }, { preset: "B", choice: "A" });
+        assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "A");
+        assert.match(remounted.api.uiShareText(), /choice=A/);
+        assert.match(remounted.api.uiShareText(), /preset=B/);
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 2. State-only `preset` update to an invalid option ("Z") while `choice` is absent reconciles choice -> "A" without modifying preset
+  {
+    const panels = createCcuiPanels();
+    const ui = [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"], value: { ref: "preset" } },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    ];
+    const panel = panels.open({ title: "State-Only Preset Invalidation", ui, state: { preset: "B" } });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      // Valid preset update ("A") keeps choice absent and reactive
+      publish(projection, panel.job, { state: { preset: "A" } });
+      assert.deepEqual(panels.read(panel.job, 0).state, { preset: "A" });
+      mounted.advanceTimers(300); await settle();
+      const pollValid = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollValid, panels.read(panel.job, pollValid.params.arguments.since));
+      await settle();
+      assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+      assert.equal(findId(root, "ccui-ui-sel").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+
+      // Invalid preset update ("Z") materializes choice: "A" while preserving preset: "Z"
+      publish(projection, panel.job, { state: { preset: "Z" } });
+      const incInvalid = panels.read(panel.job, 1);
+      assert.equal(incInvalid.revision, 2);
+      assert.deepEqual(incInvalid.state, { preset: "Z", choice: "A" });
+
+      mounted.advanceTimers(300); await settle();
+      const pollInvalid = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollInvalid, incInvalid);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 2);
+      assert.deepEqual({ ...mounted.api.getState() }, { preset: "Z", choice: "A" });
+      assert.equal(findId(root, "ccui-ui-sel").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+      assert.match(mounted.api.uiShareText(), /preset=Z/);
+
+      // Remount matches identically
+      const remounted = await mountDynamic(html, panel);
+      try {
+        const rRead = hostCall(remounted, "read_updates");
+        hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+        await settle();
+        assert.deepEqual({ ...remounted.api.getState() }, { preset: "Z", choice: "A" });
+        assert.equal(findId(remounted.elements.get("ui-root"), "ccui-ui-sel").value, "A");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 3. Frontend uiMergeState reconciles absent expression choice even when a state-only payload omits `choice`, AND combined patch+state updating preset stays reactive
+  {
+    const panels = createCcuiPanels();
+    const ui = [
+      { id: "sel", type: "select", key: "choice", label: "Choice", options: ["A", "B"], value: { ref: "preset" } },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    ];
+    const panel = panels.open({ title: "Combined Patch + Preset", ui, state: { preset: "B" } });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      // Combined patch changing options to ["A", "C"] AND state updating preset to "C" keeps choice absent and reactive at "C"
+      publish(projection, panel.job, {
+        patch: { id: "sel", set: { options: ["A", "C"] } },
+        state: { preset: "C" },
+      });
+      const incCombined = panels.read(panel.job, 0);
+      assert.deepEqual(incCombined.state, { preset: "C" });
+
+      mounted.advanceTimers(300); await settle();
+      const pollCombined = hostCall(mounted, "read_updates");
+      hostReply(mounted, pollCombined, incCombined);
+      await settle();
+      assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+      assert.equal(mounted.api.getState().preset, "C");
+      assert.equal(findId(root, "ccui-ui-sel").value, "C");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "C");
+
+      // Direct client-only uiMergeState({ preset: "Z" }) reconciles absent choice to "A" without touching preset
+      assert.equal(mounted.api.uiMergeState({ preset: "Z" }), true);
+      assert.deepEqual({ ...mounted.api.getState() }, { preset: "Z", choice: "A" });
+    } finally { mounted.cleanup(); }
+  }
 });

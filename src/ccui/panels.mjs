@@ -135,9 +135,9 @@ function stateChangedFrom(prevState, nextState) {
   return false;
 }
 
-function mergeUi(panel, validated, { preserve = true, preferredKeys = null } = {}) {
+function mergeUi(panel, validated, { preserve = true, preferredKeys = null, reconcileAbsent = true } = {}) {
   const prevState = panel.state;
-  const defaults = ccuiUiState(validated.nodes);
+  const defaults = ccuiUiState(validated.nodes, undefined, { reconcileChoices: false });
   const current = new Set([...validated.keys, ...defaults.keys]);
   if (current.size > CCUI_MAX_KEYS) throw Error("CCUI interface and state exceed 64 named keys.");
   const wasLegacySeeded = panel.legacySeededKeys ? new Set(panel.legacySeededKeys) : new Set();
@@ -177,7 +177,7 @@ function mergeUi(panel, validated, { preserve = true, preferredKeys = null } = {
   const next = {};
   for (const name of current) if (panel.state && Object.hasOwn(panel.state, name)) next[name] = panel.state[name];
   for (const [name, value] of Object.entries(defaults.state)) if (!Object.hasOwn(next, name)) next[name] = value;
-  const reconciledState = reconcileCcuiChoiceState(validated.nodes, next);
+  const reconciledState = reconcileCcuiChoiceState(validated.nodes, next, { reconcileAbsent });
   const normalizedState = normalizeCcuiState(validated.nodes, reconciledState);
   panel.ui = validated.nodes;
   panel.state = normalizedState;
@@ -528,7 +528,17 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         for (const name of Object.keys(normalized)) panel.legacySeededKeys.delete(name);
         if (!panel.legacySeededKeys.size) delete panel.legacySeededKeys;
       }
-      if (applyNormalizedState(panel, normalized)) notifyWaiters(panel);
+      const changed = applyNormalizedState(panel, normalized, false);
+      const reconciled = reconcileCcuiChoiceState(panel.ui, panel.state || {});
+      const reconciledChanged = stateChangedFrom(panel.state, reconciled);
+      if (reconciledChanged) {
+        for (const name of Object.keys(reconciled)) panel.stateKeys?.add(name);
+        panel.state = reconciled;
+      }
+      if (changed || reconciledChanged) {
+        panel.stateRevision = ++panel.revision;
+        notifyWaiters(panel);
+      }
       return { status: panel.status, revision: panel.revision };
     },
     projection(requestContext = null) {
@@ -744,7 +754,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   }
                 }
                 if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
-                  if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys })) stateChanged = true;
+                  if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys, reconcileAbsent: raw.state === undefined })) stateChanged = true;
                   uiChanged = true;
                 }
               }
@@ -752,7 +762,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 if (!Array.isArray(candidate.ui)) throw Error("CCUI patch requires an interface.");
                 const prevState = candidate.state;
                 const validated = applyCcuiUiPatch(candidate.ui, raw.patch);
-                if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys })) stateChanged = true;
+                if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys, reconcileAbsent: raw.state === undefined })) stateChanged = true;
                 uiChanged = true;
                 if (raw.patch?.set && Object.hasOwn(raw.patch.set, "value")) {
                   const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
@@ -806,6 +816,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   if (changedState(candidate, accepted || {}, false)) stateChanged = true;
                   if (candidate.legacySeededKeys && accepted) {
                     for (const name of Object.keys(accepted)) candidate.legacySeededKeys.delete(name);
+                  }
+                  const reconciled = reconcileCcuiChoiceState(candidate.ui, candidate.state || {});
+                  if (stateChangedFrom(candidate.state, reconciled)) {
+                    for (const name of Object.keys(reconciled)) candidate.stateKeys.add(name);
+                    candidate.state = reconciled;
+                    stateChanged = true;
                   }
                 }
               }

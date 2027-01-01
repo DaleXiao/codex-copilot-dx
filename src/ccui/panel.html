@@ -1732,16 +1732,24 @@
         continue;
       }
       if (!reconcileAbsent) continue;
-      const firstWithValue = list.find(({ node }) => node.value !== undefined);
-      if (!firstWithValue) continue;
-      const evaluated = uiValue(firstWithValue.node.value, 0, new Set([key]));
-      if (allowed.some(opt => opt.value === evaluated)) continue;
-      let fallback = allowed[0].value;
-      for (const { node } of list) {
-        if (node.value !== undefined && !(node.value !== null && typeof node.value === "object")) {
-          const literal = uiValue(node.value);
-          const matched = allowed.find(opt => opt.value === literal);
-          if (matched) { fallback = matched.value;break; }
+      if (!list.some(({ node }) => node.value !== undefined)) continue;
+      const evaluated = list.map(({ node }) => {
+        if (node.value === undefined) return { hasValue: false, valid: false, value: undefined };
+        const value = uiValue(node.value, 0, new Set([key]));
+        const matched = allowed.find(opt => opt.value === value);
+        return { hasValue: true, valid: Boolean(matched), value: matched ? matched.value : value };
+      });
+      if (evaluated.every(item => item.hasValue && item.valid)
+        && evaluated.every(item => item.value === evaluated[0].value)) continue;
+      const validFirst = evaluated.find(item => item.valid);
+      let fallback = validFirst ? validFirst.value : allowed[0].value;
+      if (!validFirst) {
+        for (const { node } of list) {
+          if (node.value !== undefined && !(node.value !== null && typeof node.value === "object")) {
+            const literal = uiValue(node.value);
+            const matched = allowed.find(opt => opt.value === literal);
+            if (matched) { fallback = matched.value;break; }
+          }
         }
       }
       uiState.set(key, fallback);
@@ -2098,7 +2106,7 @@
     }
     panel = { ...data };
     if (data.program) uiApplyProgram(panel);
-    else if (Array.isArray(data.ui)) uiApplyPanel(panel);
+    else if (Array.isArray(data.ui)) { if (!uiApplyPanel(panel) && JSON.stringify(panel.ui) === uiSignature) { uiReconcileChoices(panel.ui);renderDynamic(); } }
     else uiClearDynamic();
     uiConfigureLegacy();
     if (started) { document.getElementById("title").textContent = panel.title;renderControls();renderStatus(); }
@@ -2234,6 +2242,7 @@
         if (!uiAllowedKeys || uiAllowedKeys.has(patch.key)) {
           if (panel.job) uiBackendStateKeys.add(patch.key);
           applied = uiSetState(patch.key, patch.value, false);
+          if (applied && uiReconcileChoices(panel.ui)) renderDynamic();
         }
       }
     }

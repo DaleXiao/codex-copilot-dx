@@ -867,7 +867,18 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           panel.rows.set(key, { revision: panel.revision, key, label: label.trim(), value });
           if (Array.isArray(panel.ui) && isCcuiStateKey(key) && !interactiveUiKeys(panel.ui).has(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
             panel.stateKeys.add(key);
-            if (changedState(panel, { [key]: value }, false)) panel.stateRevision = panel.revision;
+            let mirrored = changedState(panel, { [key]: value }, false);
+            const reconciled = reconcileCcuiChoiceState(panel.ui, panel.state || {});
+            if (stateChangedFrom(panel.state, reconciled)) {
+              for (const name of Object.keys(reconciled)) panel.stateKeys.add(name);
+              panel.state = reconciled;
+              mirrored = true;
+            }
+            if (mirrored) {
+              panel.legacySeededKeys?.delete(key);
+              if (panel.legacySeededKeys && !panel.legacySeededKeys.size) delete panel.legacySeededKeys;
+              panel.stateRevision = panel.revision;
+            }
           }
           notifyWaiters(panel);
         },

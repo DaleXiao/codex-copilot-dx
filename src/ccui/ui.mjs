@@ -654,17 +654,25 @@ export function reconcileCcuiChoiceState(nodes, state, { skip = null, reconcileA
       continue;
     }
     if (!reconcileAbsent) continue;
-    const firstWithValue = list.find(({ node }) => node.value !== undefined);
-    if (!firstWithValue) continue;
-    const evaluated = object(firstWithValue.node.value)
-      ? evaluateCcuiExpression(firstWithValue.node.value, next, nodes, 0, new Set([name]))
-      : firstWithValue.node.value;
-    if (allowed.some(val => val === evaluated)) continue;
-    let fallback = allowed[0];
-    for (const { node } of list) {
-      if (node.value !== undefined && !object(node.value)) {
-        const idx = allowed.findIndex(val => val === node.value);
-        if (idx >= 0) { fallback = allowed[idx]; break; }
+    if (!list.some(({ node }) => node.value !== undefined)) continue;
+    const evaluated = list.map(({ node }) => {
+      if (node.value === undefined) return { hasValue: false, valid: false, value: undefined };
+      const value = object(node.value)
+        ? evaluateCcuiExpression(node.value, next, nodes, 0, new Set([name]))
+        : node.value;
+      const idx = allowed.findIndex(val => val === value);
+      return { hasValue: true, valid: idx >= 0, value: idx >= 0 ? allowed[idx] : value };
+    });
+    if (evaluated.every(item => item.hasValue && item.valid)
+      && evaluated.every(item => item.value === evaluated[0].value)) continue;
+    const validFirst = evaluated.find(item => item.valid);
+    let fallback = validFirst ? validFirst.value : allowed[0];
+    if (!validFirst) {
+      for (const { node } of list) {
+        if (node.value !== undefined && !object(node.value)) {
+          const idx = allowed.findIndex(val => val === node.value);
+          if (idx >= 0) { fallback = allowed[idx]; break; }
+        }
       }
     }
     next[name] = fallback;

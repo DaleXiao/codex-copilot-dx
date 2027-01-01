@@ -94,7 +94,7 @@ function createPanelHarness(html, { locale = "en-US", initialNow = 1_000_000 } =
     setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms); timers.add(id); scheduled.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { uiSaveState, uiSetState, uiAction, uiShareText, uiPreviewValid, uiApplyPanel, uiMergeState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, uiSaveState, uiSetState, uiAction, uiShareText, uiPreviewValid, uiApplyPanel, uiMergeState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     advanceClock(ms) { nowMs += ms; },
@@ -741,5 +741,382 @@ test("CCUI reconciles absent expression-backed choice defaults when options or r
       assert.equal(mounted.api.uiMergeState({ preset: "Z" }), true);
       assert.deepEqual({ ...mounted.api.getState() }, { preset: "Z", choice: "A" });
     } finally { mounted.cleanup(); }
+  }
+});
+
+test("CCUI resolves one effective value for multiple choice controls sharing a key with distinct or diverging expression defaults", async () => {
+  const html = await panelHtml();
+
+  // Unit checks: diverging valid defaults -> first valid in document order; invalid first + valid second -> second; both invalid -> allowed[0]; falsy valid preserved; identical valid stays absent
+  const dualSelectUi = [
+    { id: "sel1", type: "select", key: "choice", label: "Choice 1", options: ["A", "B"], value: { ref: "p1" } },
+    { id: "sel2", type: "select", key: "choice", label: "Choice 2", options: ["A", "B"], value: { ref: "p2" } },
+    { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+  ];
+  assert.deepEqual(reconcileCcuiChoiceState(dualSelectUi, { p1: "A", p2: "B" }), { p1: "A", p2: "B", choice: "A" });
+  assert.deepEqual(reconcileCcuiChoiceState(dualSelectUi, { p1: "Z", p2: "B" }), { p1: "Z", p2: "B", choice: "B" });
+  assert.deepEqual(reconcileCcuiChoiceState(dualSelectUi, { p1: "Z", p2: "Y" }), { p1: "Z", p2: "Y", choice: "A" });
+  assert.deepEqual(reconcileCcuiChoiceState(dualSelectUi, { p1: "A", p2: "A" }), { p1: "A", p2: "A" });
+  const dualFalsyUi = [
+    { id: "f1", type: "select", key: "num", label: "Num 1", options: [{ label: "One", value: 1 }, { label: "Zero", value: 0 }], value: { ref: "p1" } },
+    { id: "f2", type: "select", key: "num", label: "Num 2", options: [{ label: "One", value: 1 }, { label: "Zero", value: 0 }], value: { ref: "p2" } },
+  ];
+  assert.deepEqual(reconcileCcuiChoiceState(dualFalsyUi, { p1: 0, p2: 1 }), { p1: 0, p2: 1, num: 0 });
+  assert.deepEqual(reconcileCcuiChoiceState(dualFalsyUi, { p1: 9, p2: 0 }), { p1: 9, p2: 0, num: 0 });
+  assert.deepEqual({ ...ccuiUiState(dualSelectUi, { p1: "A", p2: "B" }).state }, { p1: "A", p2: "B", choice: "A" });
+  assert.deepEqual({ ...ccuiUiState(dualSelectUi, { p1: "Z", p2: "B" }).state }, { p1: "Z", p2: "B", choice: "B" });
+
+  // 1. Distinct valid expression defaults (p1="A", p2="B"): server open, uiPreview + first mount (including uiTakeover), user switch -> "B" + save_state, Share, and remount
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Dual Select Distinct", ui: dualSelectUi, state: { p1: "A", p2: "B" } });
+    assert.deepEqual(panel.state, { p1: "A", p2: "B", choice: "A" });
+    assert.deepEqual(panels.read(panel.job, 0).state, { p1: "A", p2: "B", choice: "A" });
+
+    // Start with uiPreview (tool-input omits resolved choice), then takeover with same ui signature
+    const mounted = createPanelHarness(html);
+    try {
+      const init = mounted.sent.find(msg => msg.method === "ui/initialize");
+      mounted.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });
+      await Promise.resolve();
+
+      mounted.postFromParent({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-input",
+        params: { arguments: { title: "Dual Select Distinct", ui: dualSelectUi, state: { p1: "A", p2: "B" } } },
+      });
+      await Promise.resolve();
+
+      const root = mounted.elements.get("ui-root");
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: "A", p2: "B", choice: "A" });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "A");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+
+      // Even if a takeover payload omits choice while uiSignature already matches, uiTakeover still reconciles before first read
+      mounted.postFromParent({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { structuredContent: { ...panel, state: { p1: "A", p2: "B" } } },
+      });
+      await Promise.resolve();
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: "A", p2: "B", choice: "A" });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "A");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: "A", p2: "B", choice: "A" });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "A");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+      assert.match(mounted.api.uiShareText(), /p1=A/);
+      assert.match(mounted.api.uiShareText(), /p2=B/);
+
+      // Explicit Share before user edit sends choice: "A" and preserves p1/p2
+      const shareInitial = mounted.api.uiAction({ share: true });
+      const ctxInitial = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+      assert.deepEqual({ ...ctxInitial.params.structuredContent.ccui.state }, { p1: "A", p2: "B", choice: "A" });
+      mounted.postFromParent({ jsonrpc: "2.0", id: ctxInitial.id, result: {} });
+      await shareInitial;
+
+      // User switches second select to "B" -> both selects, linked metric, save_state, Share, and remount converge on "B" while p1/p2 stay untouched
+      const sel2 = findId(root, "ccui-ui-sel2");
+      sel2.value = "B";
+      sel2.dispatch("change");
+      assert.equal(findId(root, "ccui-ui-sel1").value, "B");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "B");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "B");
+
+      mounted.advanceTimers(250);
+      await settle();
+      const saveReq = hostCall(mounted, "save_state");
+      assert.ok(saveReq, "expected save_state after user switches select to B");
+      assert.deepEqual({ ...saveReq.params.arguments.state }, { choice: "B" });
+      hostReply(mounted, saveReq, panels.saveState(panel.job, saveReq.params.arguments.state));
+      await settle();
+
+      assert.deepEqual(panels.read(panel.job, 0).state, { p1: "A", p2: "B", choice: "B" });
+      assert.match(mounted.api.uiShareText(), /choice=B/);
+      assert.match(mounted.api.uiShareText(), /p1=A/);
+      assert.match(mounted.api.uiShareText(), /p2=B/);
+
+      const shareAfter = mounted.api.uiAction({ share: true });
+      const ctxAfter = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+      assert.deepEqual({ ...ctxAfter.params.structuredContent.ccui.state }, { p1: "A", p2: "B", choice: "B" });
+      mounted.postFromParent({ jsonrpc: "2.0", id: ctxAfter.id, result: {} });
+      await shareAfter;
+
+      const remounted = await mountDynamic(html, panel);
+      try {
+        const rRead = hostCall(remounted, "read_updates");
+        hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+        await settle();
+        const rRoot = remounted.elements.get("ui-root");
+        assert.deepEqual({ ...remounted.api.getState() }, { p1: "A", p2: "B", choice: "B" });
+        assert.equal(findId(rRoot, "ccui-ui-sel1").value, "B");
+        assert.equal(findId(rRoot, "ccui-ui-sel2").value, "B");
+        assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "B");
+        assert.match(remounted.api.uiShareText(), /choice=B/);
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 2. Identical valid defaults (p1="A", p2="A") stay reactive until p2 changes to "B" via state update -> converges to "A"
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Dual Select Diverge State", ui: dualSelectUi, state: { p1: "A", p2: "A" } });
+    assert.deepEqual(panel.state, { p1: "A", p2: "A" });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+      assert.equal(findId(root, "ccui-ui-sel1").value, "A");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+
+      // Diverge p2 -> "B" via state update
+      publish(projection, panel.job, { state: { p2: "B" } });
+      const inc = panels.read(panel.job, 0);
+      assert.equal(inc.revision, 1);
+      assert.deepEqual(inc.state, { p1: "A", p2: "B", choice: "A" });
+
+      mounted.advanceTimers(300); await settle();
+      const poll = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll, inc);
+      await settle();
+
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: "A", p2: "B", choice: "A" });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "A");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "A");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "A");
+      assert.match(mounted.api.uiShareText(), /choice=A/);
+      assert.match(mounted.api.uiShareText(), /p2=B/);
+
+      const remounted = await mountDynamic(html, panel);
+      try {
+        const rRead = hostCall(remounted, "read_updates");
+        hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+        await settle();
+        const rRoot = remounted.elements.get("ui-root");
+        assert.deepEqual({ ...remounted.api.getState() }, { p1: "A", p2: "B", choice: "A" });
+        assert.equal(findId(rRoot, "ccui-ui-sel1").value, "A");
+        assert.equal(findId(rRoot, "ccui-ui-sel2").value, "A");
+        assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "A");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 3. Identical numeric defaults (p1=1, p2=1) diverging via legacy metric update (p2=2) -> converges to 1 across server, mounted, Share, and remount
+  {
+    const numericDualUi = [
+      { id: "sel1", type: "select", key: "choice", label: "Choice 1", options: [{ label: "1", value: 1 }, { label: "2", value: 2 }], value: { ref: "p1" } },
+      { id: "sel2", type: "select", key: "choice", label: "Choice 2", options: [{ label: "1", value: 1 }, { label: "2", value: 2 }], value: { ref: "p2" } },
+      { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    ];
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Dual Select Diverge Legacy", ui: numericDualUi, state: { p1: 1, p2: 1 } });
+    assert.deepEqual(panel.state, { p1: 1, p2: 1 });
+    const projection = panels.projection();
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+
+      publish(projection, panel.job, { key: "p2", label: "P2", value: 2 });
+      const inc = panels.read(panel.job, 0);
+      assert.equal(inc.revision, 1);
+      assert.deepEqual(inc.state, { p1: 1, p2: 2, choice: 1 });
+
+      mounted.advanceTimers(300); await settle();
+      const poll = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll, inc);
+      await settle();
+
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: 1, p2: 2, choice: 1 });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "1");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "1");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "1");
+      assert.match(mounted.api.uiShareText(), /choice=1/);
+      assert.match(mounted.api.uiShareText(), /p2=2/);
+    } finally { mounted.cleanup(); }
+  }
+
+  // 4. Control 1 invalid ("Z") and Control 2 valid ("B") -> resolves to "B" on server, first mount, Share, and remount
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Dual Select Second Valid", ui: dualSelectUi, state: { p1: "Z", p2: "B" } });
+    assert.deepEqual(panel.state, { p1: "Z", p2: "B", choice: "B" });
+
+    const mounted = await mountDynamic(html, panel);
+    try {
+      const root = mounted.elements.get("ui-root");
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+
+      assert.deepEqual({ ...mounted.api.getState() }, { p1: "Z", p2: "B", choice: "B" });
+      assert.equal(findId(root, "ccui-ui-sel1").value, "B");
+      assert.equal(findId(root, "ccui-ui-sel2").value, "B");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "B");
+      assert.match(mounted.api.uiShareText(), /choice=B/);
+      assert.match(mounted.api.uiShareText(), /p1=Z/);
+      assert.match(mounted.api.uiShareText(), /p2=B/);
+    } finally { mounted.cleanup(); }
+  }
+});
+
+test("CCUI legacy metric mirroring reconciles expression-backed choice defaults across server snapshot, mounted/remounted controls, Share, and subsequent edits", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const ui = [
+    {
+      id: "sel",
+      type: "select",
+      key: "choice",
+      label: "Choice",
+      options: [{ label: "1", value: 1 }, { label: "2", value: 2 }],
+      value: { ref: "preset" },
+    },
+    { id: "mChoice", type: "metric", label: "Selected", value: { ref: "choice" } },
+    { id: "shareBtn", type: "button", label: "Share", action: { share: true } },
+  ];
+  const panel = panels.open({ title: "Legacy Metric Expr Choice", ui, state: { preset: 2 } });
+  assert.deepEqual(panel.state, { preset: 2 });
+  const projection = panels.projection();
+
+  const mounted = await mountDynamic(html, panel);
+  try {
+    const root = mounted.elements.get("ui-root");
+    const first = hostCall(mounted, "read_updates");
+    hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+    await settle();
+
+    // Initially reactive at 2 without inventing choice
+    assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+    assert.equal(mounted.api.getState().preset, 2);
+    assert.equal(findId(root, "ccui-ui-sel").value, "2");
+    assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "2");
+
+    // First send a valid legacy metric update keeping preset=1 -> choice stays absent & reactive at 1
+    publish(projection, panel.job, { key: "preset", label: "Preset", value: 1 });
+    const prevRev = panels.read(panel.job, 0).revision;
+    assert.equal(prevRev, 1);
+    assert.deepEqual(panels.read(panel.job, 0).state, { preset: 1 });
+
+    mounted.advanceTimers(300); await settle();
+    const pollValid = hostCall(mounted, "read_updates");
+    hostReply(mounted, pollValid, panels.read(panel.job, pollValid.params.arguments.since));
+    await settle();
+    assert.equal(Object.hasOwn(mounted.api.getState(), "choice"), false);
+    assert.equal(findId(root, "ccui-ui-sel").value, "1");
+
+    // Now send legacy metric update changing preset to 3 (outside [1, 2])
+    publish(projection, panel.job, { key: "preset", label: "Preset", value: 3 });
+    const fullSnapshot = panels.read(panel.job, 0);
+    const incSnapshot = panels.read(panel.job, prevRev);
+    assert.equal(fullSnapshot.revision, prevRev + 1);
+    assert.equal(incSnapshot.revision, prevRev + 1);
+    assert.deepEqual(fullSnapshot.state, { preset: 3, choice: 1 });
+    assert.deepEqual(incSnapshot.state, { preset: 3, choice: 1 });
+
+    mounted.advanceTimers(300); await settle();
+    const pollInvalid = hostCall(mounted, "read_updates");
+    hostReply(mounted, pollInvalid, incSnapshot);
+    await settle();
+
+    assert.equal(mounted.api.getRevision(), prevRev + 1);
+    assert.deepEqual({ ...mounted.api.getState() }, { preset: 3, choice: 1 });
+    assert.equal(findId(root, "ccui-ui-sel").value, "1");
+    assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "1");
+    assert.match(mounted.api.uiShareText(), /choice=1/);
+    assert.match(mounted.api.uiShareText(), /preset=3/);
+
+    // Explicit Share button emits both choice: 1 and preset: 3
+    const sharing = mounted.api.uiAction({ share: true });
+    const ctxMsg = mounted.sent.filter(m => m.method === "ui/update-model-context").at(-1);
+    assert.deepEqual({ ...ctxMsg.params.structuredContent.ccui.state }, { preset: 3, choice: 1 });
+    mounted.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: {} });
+    await sharing;
+
+    // Remounted client agrees identically on choice=1 and preset=3
+    const remounted = await mountDynamic(html, panel);
+    try {
+      const rRead = hostCall(remounted, "read_updates");
+      hostReply(remounted, rRead, panels.read(panel.job, rRead.params.arguments.since));
+      await settle();
+      const rRoot = remounted.elements.get("ui-root");
+      assert.deepEqual({ ...remounted.api.getState() }, { preset: 3, choice: 1 });
+      assert.equal(findId(rRoot, "ccui-ui-sel").value, "1");
+      assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "1");
+      assert.match(remounted.api.uiShareText(), /choice=1/);
+      assert.match(remounted.api.uiShareText(), /preset=3/);
+    } finally { remounted.cleanup(); }
+
+    // User can still change the select to 2, save, and remount while keeping preset=3
+    const selectEl = findId(root, "ccui-ui-sel");
+    selectEl.value = "2";
+    selectEl.dispatch("change");
+    assert.equal(mounted.api.getState().choice, 2);
+    assert.equal(mounted.api.getState().preset, 3);
+    assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "2");
+
+    mounted.advanceTimers(250); await settle();
+    const saveReq = hostCall(mounted, "save_state");
+    assert.ok(saveReq, "expected save_state after selecting 2");
+    assert.deepEqual({ ...saveReq.params.arguments.state }, { choice: 2 });
+    hostReply(mounted, saveReq, panels.saveState(panel.job, saveReq.params.arguments.state));
+    await settle();
+
+    assert.deepEqual(panels.read(panel.job, 0).state, { preset: 3, choice: 2 });
+    assert.match(mounted.api.uiShareText(), /choice=2/);
+    assert.match(mounted.api.uiShareText(), /preset=3/);
+
+    const remountedAfterSave = await mountDynamic(html, panel);
+    try {
+      const rRead = hostCall(remountedAfterSave, "read_updates");
+      hostReply(remountedAfterSave, rRead, panels.read(panel.job, rRead.params.arguments.since));
+      await settle();
+      const rRoot = remountedAfterSave.elements.get("ui-root");
+      assert.deepEqual({ ...remountedAfterSave.api.getState() }, { preset: 3, choice: 2 });
+      assert.equal(findId(rRoot, "ccui-ui-sel").value, "2");
+      assert.equal(findAll(rRoot, n => n.className === "ui-metric-value")[0].textContent, "2");
+      assert.match(remountedAfterSave.api.uiShareText(), /choice=2/);
+      assert.match(remountedAfterSave.api.uiShareText(), /preset=3/);
+    } finally { remountedAfterSave.cleanup(); }
+  } finally { mounted.cleanup(); }
+
+  // Standalone client-side apply(patch) replay (without a state snapshot) also reconciles absent expression choice
+  {
+    const standalonePanel = panels.open({ title: "Standalone Legacy Patch Replay", ui, state: { preset: 2 } });
+    const replay = await mountDynamic(html, standalonePanel);
+    try {
+      const root = replay.elements.get("ui-root");
+      assert.equal(Object.hasOwn(replay.api.getState(), "choice"), false);
+      assert.equal(findId(root, "ccui-ui-sel").value, "2");
+
+      assert.equal(replay.api.apply({ revision: 1, key: "preset", label: "Preset", value: 3 }), true);
+      assert.deepEqual({ ...replay.api.getState() }, { preset: 3, choice: 1 });
+      assert.equal(findId(root, "ccui-ui-sel").value, "1");
+      assert.equal(findAll(root, n => n.className === "ui-metric-value")[0].textContent, "1");
+      assert.match(replay.api.uiShareText(), /choice=1/);
+      assert.match(replay.api.uiShareText(), /preset=3/);
+    } finally { replay.cleanup(); }
   }
 });

@@ -86,7 +86,7 @@ function createPanelHarness(html, { locale = "en-US", initialNow = 1_000_000 } =
     setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id);scheduled.delete(id);fn(); }, ms);timers.add(id);scheduled.set(id, { fn, ms });return id; },
     clearTimeout(id) { timers.delete(id);scheduled.delete(id);globalThis.clearTimeout(id); },
   });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, uiInteractiveKeys, uiSaveState, uiSetState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getPanel() { return panel; } };`, context);
+  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, uiInteractiveKeys, uiSaveState, uiSetState, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getAllowed() { return [...(uiAllowedKeys || [])]; }, getRetained() { return [...uiRetainedDraftKeys]; }, getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); }, getPanel() { return panel; } };`, context);
   return {
     elements, sent, api: context.__ccuiTest,
     advanceClock(ms) { nowMs += ms; },
@@ -671,4 +671,443 @@ test("CCUI legacy-to-dynamic migration with combined { ui, state } echoing uncha
   assert.equal(incremental2.revision, 2);
   assert.deepEqual(incremental2.state, { price: 120 });
   assert.deepEqual(panels.read(panel2.job, 0).state, { price: 120 });
+});
+
+test("CCUI allows 64 legacy metric rows to migrate directly and in two steps to dynamic UI while keeping the 64-key dynamic budget", async () => {
+  const html = await panelHtml();
+
+  // 1. Direct migration: 64 legacy rows k0..k63 -> { ui: [metric ref newTotal], state: { newTotal: 42 } }
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Direct 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 64);
+      assert.equal(mounted.elements.get("rows").children.length, 64);
+
+      const newUi = [{ id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } }];
+      publish(projection, panel.job, { ui: newUi, state: { newTotal: 42 } });
+
+      const delta = panels.read(panel.job, 64);
+      assert.equal(delta.ignored, undefined);
+      assert.equal(delta.revision, 65);
+      assert.deepEqual(delta.ui, newUi);
+      assert.deepEqual(delta.state, { newTotal: 42 });
+      assert.equal(panels.read(panel.job, 0).patches.length, 64);
+
+      mounted.advanceTimers(300); await settle();
+      const second = hostCall(mounted, "read_updates");
+      hostReply(mounted, second, delta);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(mounted.elements.get("rows").hidden, true);
+      assert.equal(mounted.elements.get("ui-root").hidden, false);
+      assert.deepEqual({ ...mounted.api.getState() }, { newTotal: 42 });
+      assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+
+      // Remount matches mounted identically
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.deepEqual({ ...remounted.api.getState() }, { newTotal: 42 });
+        assert.equal(findAll(remounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 2. Mixed direct migration: 64 legacy rows k0..k63 -> reuses k0 AND introduces newTotal: 42
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Mixed 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i + 10 });
+
+    const mixedUi = [
+      { id: "mOld", type: "metric", label: "K0", value: { ref: "k0" } },
+      { id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } },
+    ];
+    publish(projection, panel.job, { ui: mixedUi, state: { newTotal: 42 } });
+
+    const delta = panels.read(panel.job, 64);
+    assert.equal(delta.ignored, undefined);
+    assert.equal(delta.revision, 65);
+    assert.deepEqual(delta.state, { k0: 10, newTotal: 42 });
+    assert.equal(panels.read(panel.job, 0).patches.length, 64);
+  }
+
+  // 3. Two-step migration: 64 legacy rows k0..k63 -> { ui: [] } -> { ui: [metric ref newTotal], state: { newTotal: 42 } }
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Two-Step 64 Legacy Migration" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 64);
+
+      // Step 1: { ui: [] } seeds k0..k63 as evictable legacySeededKeys
+      publish(projection, panel.job, { ui: [] });
+      const step1 = panels.read(panel.job, 64);
+      assert.equal(step1.ignored, undefined);
+      assert.equal(step1.revision, 65);
+      assert.deepEqual(step1.ui, []);
+      assert.equal(Object.keys(step1.state).length, 64);
+
+      mounted.advanceTimers(300); await settle();
+      const poll1 = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll1, step1);
+      await settle();
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+
+      // Step 2: { ui: [metric ref newTotal], state: { newTotal: 42 } } evicts 1 unreferenced legacy-seeded key cleanly
+      const newUi = [{ id: "mNew", type: "metric", label: "New Total", value: { ref: "newTotal" } }];
+      publish(projection, panel.job, { ui: newUi, state: { newTotal: 42 } });
+      const step2 = panels.read(panel.job, 65);
+      assert.equal(step2.ignored, undefined);
+      assert.equal(step2.revision, 66);
+      assert.deepEqual(step2.ui, newUi);
+      assert.equal(step2.state.newTotal, 42);
+      assert.equal(Object.keys(step2.state).length, 64);
+      assert.equal(Object.hasOwn(step2.state, "k63"), false);
+      // Evicted legacy-seeded key MUST NOT enter retiredKeys
+      assert.throws(() => panels.saveState(panel.job, { k63: 999 }), /not declared/i);
+
+      mounted.advanceTimers(300); await settle();
+      const poll2 = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll2, step2);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 66);
+      assert.equal(mounted.api.getState().newTotal, 42);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "k63"), false);
+      assert.equal(findAll(mounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+
+      // Remount matches mounted state exactly
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.deepEqual({ ...remounted.api.getState() }, { ...mounted.api.getState() });
+        assert.equal(findAll(remounted.elements.get("ui-root"), n => n.className === "ui-metric-value")[0].textContent, "42");
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 4. Empty UI { ui: [] } with 64 legacySeededKeys allows raw.state to evict excess legacy-seeded keys
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Empty UI Eviction" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+    publish(projection, panel.job, { state: { newTotal: 42 } });
+    const read = panels.read(panel.job, 0);
+    assert.equal(read.ignored, undefined);
+    assert.equal(read.state.newTotal, 42);
+    assert.equal(Object.keys(read.state).length, 64);
+  }
+
+  // 5. Switching from JSX program back to JSON UI with 64 legacy rows in panel.rows does not overflow 64 keys
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "JSX Back To JSON With 64 Legacy Rows" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    projection.event("response.output_text.delta", {
+      delta: `\`\`\`ccui-jsx ${panel.job}\nconst [progVal] = useValue("progVal", 1);\nreturn <Metric label="Prog" value={progVal} />;\n\`\`\`\n`,
+    });
+    panels.saveState(panel.job, { progVal: 7 });
+    publish(projection, panel.job, {
+      ui: [
+        { id: "mProg", type: "metric", label: "Prog", value: { ref: "progVal" } },
+        { id: "mNew", type: "metric", label: "New", value: { ref: "newTotal" } },
+      ],
+      state: { newTotal: 42 },
+    });
+    const read = panels.read(panel.job, 0);
+    assert.equal(read.ignored, undefined);
+    assert.deepEqual(read.state, { progVal: 7, newTotal: 42 });
+  }
+
+  // 6. Real 64-key dynamic state budget is STILL strictly enforced (direct dynamic & promoted legacy keys)
+  {
+    const panels = createCcuiPanels();
+    const fullState = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`d${i}`, i]));
+    const dynPanel = panels.open({ title: "Real 64 Dynamic", ui: [], state: fullState });
+    const proj = panels.projection();
+    publish(proj, dynPanel.job, {
+      ui: [{ id: "mExtra", type: "metric", label: "Extra", value: { ref: "extra65" } }],
+      state: { extra65: 1 },
+    });
+    const readDyn = panels.read(dynPanel.job, 0);
+    assert.equal(readDyn.ignored, 1);
+    assert.equal(Object.hasOwn(readDyn.state, "extra65"), false);
+
+    // User-saved legacy key is promoted out of legacySeededKeys and protected from eviction
+    const promoted = panels.open({ title: "Promoted Legacy Key" });
+    const proj2 = panels.projection();
+    for (let i = 0; i < 64; i++) publish(proj2, promoted.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(proj2, promoted.job, { ui: [] });
+    panels.saveState(promoted.job, { k0: 999 });
+    // 63 new UI keys + promoted k0 = 64 -> succeeds and preserves k0: 999
+    const ui63 = Array.from({ length: 63 }, (_, i) => ({ id: `n${i}`, type: "metric", label: `N${i}`, value: { ref: `n${i}` } }));
+    publish(proj2, promoted.job, { ui: ui63 });
+    assert.equal(panels.read(promoted.job, 0).ignored, undefined);
+    assert.equal(panels.read(promoted.job, 0).state.k0, 999);
+    // 64 new UI keys + promoted k0 = 65 -> MUST be rejected
+    const ui64 = Array.from({ length: 64 }, (_, i) => ({ id: `x${i}`, type: "metric", label: `X${i}`, value: { ref: `x${i}` } }));
+    publish(proj2, promoted.job, { ui: ui64 });
+    assert.equal(panels.read(promoted.job, 0).ignored, 1);
+    assert.equal(panels.read(promoted.job, 0).state.k0, 999);
+  }
+});
+
+test("CCUI mounted client applies state-only legacy-seeded eviction, preserves pending/saved edits, and atomically rejects over-64 state", async () => {
+  const html = await panelHtml();
+
+  // 1. State-only eviction after { ui: [] } advances mounted client from rev 65 -> rev 66 and converges with remount (since: 0)
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "State-Only Eviction" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      assert.equal(first.params.arguments.since, 0);
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+      assert.equal(mounted.api.getAllowed().length, 64);
+
+      // State-only update evicts one legacy-seeded key (k0) and adds new_key at rev 66; incremental read omits `ui`
+      publish(projection, panel.job, { state: { new_key: 42 } });
+      const inc = panels.read(panel.job, 65);
+      assert.equal(inc.ignored, undefined);
+      assert.equal(inc.revision, 66);
+      assert.equal(inc.ui, undefined);
+      assert.equal(inc.state.new_key, 42);
+      assert.equal(Object.keys(inc.state).length, 64);
+      assert.equal(Object.hasOwn(inc.state, "k0"), false);
+
+      mounted.advanceTimers(300); await settle();
+      const second = hostCall(mounted, "read_updates");
+      assert.equal(second.params.arguments.since, 65);
+      hostReply(mounted, second, inc);
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 66);
+      assert.equal(mounted.api.getState().new_key, 42);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "k0"), false);
+      assert.equal(Object.keys(mounted.api.getState()).length, 64);
+      assert.equal(mounted.api.getAllowed().length, 64);
+      assert.equal(mounted.api.getAllowed().includes("new_key"), true);
+      assert.equal(mounted.api.getAllowed().includes("k0"), false);
+
+      // Next poll uses cursor 66
+      mounted.advanceTimers(300); await settle();
+      assert.equal(hostCall(mounted, "read_updates").params.arguments.since, 66);
+
+      // Remounted client (since: 0) converges identically
+      const remounted = await mountPanel(html, panel);
+      try {
+        const read = hostCall(remounted, "read_updates");
+        assert.equal(read.params.arguments.since, 0);
+        hostReply(remounted, read, panels.read(panel.job, read.params.arguments.since));
+        await settle();
+        assert.equal(remounted.api.getRevision(), 66);
+        assert.deepEqual({ ...remounted.api.getState() }, { ...mounted.api.getState() });
+        assert.deepEqual([...remounted.api.getAllowed()].sort(), [...mounted.api.getAllowed()].sort());
+      } finally { remounted.cleanup(); }
+    } finally { mounted.cleanup(); }
+  }
+
+  // 2. Legitimate pending (dirtyUiState) edit survives state-only eviction of another legacy-seeded key and saves cleanly
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Dirty Survives State-Only Eviction" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 65);
+
+      // User has a pending unsaved edit on k5
+      mounted.api.uiSetState("k5", 999);
+      assert.deepEqual([...mounted.api.getDirty()], ["k5"]);
+
+      // Server evicts k0 and adds new_key: 42 at rev 66 (k5 is still 5 on backend)
+      publish(projection, panel.job, { state: { new_key: 42 } });
+      mounted.advanceTimers(300); await settle();
+      const poll = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll, panels.read(panel.job, poll.params.arguments.since));
+      await settle();
+
+      assert.equal(mounted.api.getState().new_key, 42);
+      assert.equal(mounted.api.getState().k5, 999);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "k0"), false);
+      assert.deepEqual([...mounted.api.getDirty()], ["k5"]);
+
+      // Debounce saves k5: 999 -> rev 67; follow-up poll confirms k5 and advances revision to 67
+      mounted.advanceTimers(250); await settle();
+      const save = hostCall(mounted, "save_state");
+      assert.ok(save);
+      assert.deepEqual({ ...save.params.arguments.state }, { k5: 999 });
+      hostReply(mounted, save, panels.saveState(panel.job, save.params.arguments.state));
+      await settle();
+      assert.deepEqual([...mounted.api.getDirty()], []);
+
+      mounted.advanceTimers(300); await settle();
+      const confirm = hostCall(mounted, "read_updates");
+      hostReply(mounted, confirm, panels.read(panel.job, confirm.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 67);
+      assert.equal(mounted.api.getState().k5, 999);
+      assert.equal(mounted.api.getState().new_key, 42);
+    } finally { mounted.cleanup(); }
+  }
+
+  // 3. Confirmed savedKeyRevision edit survives stale state-only eviction snapshot
+  {
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Saved Survives State-Only Eviction" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 65);
+
+      // Server evicts k0 and adds new_key at rev 66 (snapshot captured before user's save)
+      publish(projection, panel.job, { state: { new_key: 42 } });
+      const staleRev66 = panels.read(panel.job, 65);
+      assert.equal(staleRev66.revision, 66);
+      assert.equal(staleRev66.state.k5, 5);
+
+      // User edits and saves k5: 777 at rev 67 before receiving rev 66
+      mounted.api.uiSetState("k5", 777);
+      mounted.api.uiSaveState();
+      const save = hostCall(mounted, "save_state");
+      hostReply(mounted, save, panels.saveState(panel.job, save.params.arguments.state));
+      await settle();
+      assert.equal(mounted.api.getSavedKeyRevisions().k5, 67);
+
+      // Deliver older rev 66 state-only eviction snapshot -> evicts k0, applies new_key, keeps saved k5: 777
+      mounted.advanceTimers(300); await settle();
+      const poll66 = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll66, staleRev66);
+      await settle();
+      assert.equal(mounted.api.getRevision(), 66);
+      assert.equal(mounted.api.getState().new_key, 42);
+      assert.equal(mounted.api.getState().k5, 777);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "k0"), false);
+      assert.equal(mounted.api.getSavedKeyRevisions().k5, 67);
+
+      // Next poll delivers rev 67 -> confirms k5 and clears savedKeyRevision
+      mounted.advanceTimers(300); await settle();
+      const poll67 = hostCall(mounted, "read_updates");
+      assert.equal(poll67.params.arguments.since, 66);
+      hostReply(mounted, poll67, panels.read(panel.job, 66));
+      await settle();
+      assert.equal(mounted.api.getRevision(), 67);
+      assert.equal(mounted.api.getState().k5, 777);
+      assert.deepEqual({ ...mounted.api.getSavedKeyRevisions() }, {});
+    } finally { mounted.cleanup(); }
+  }
+
+  // 4. Over-64 authoritative state is rejected atomically on state-only path without evicting drafts
+  {
+    // 4a: 65 keys in state-only snapshot on { ui: [] }
+    const panels = createCcuiPanels();
+    const panel = panels.open({ title: "Over 64 Snapshot Reject" });
+    const projection = panels.projection();
+    for (let i = 0; i < 64; i++) publish(projection, panel.job, { key: `k${i}`, label: `K${i}`, value: i });
+    publish(projection, panel.job, { ui: [] });
+
+    const mounted = await mountPanel(html, panel);
+    try {
+      const first = hostCall(mounted, "read_updates");
+      hostReply(mounted, first, panels.read(panel.job, first.params.arguments.since));
+      await settle();
+      mounted.api.uiSetState("k1", 111);
+
+      const over65 = Object.fromEntries([...Array.from({ length: 64 }, (_, i) => [`k${i}`, i]), ["extra65", 65]]);
+      mounted.advanceTimers(300); await settle();
+      const poll = hostCall(mounted, "read_updates");
+      hostReply(mounted, poll, { patches: [], status: "live", revision: 66, state: over65 });
+      await settle();
+
+      assert.equal(mounted.api.getRevision(), 65);
+      assert.equal(mounted.api.getState().k1, 111);
+      assert.equal(Object.hasOwn(mounted.api.getState(), "extra65"), false);
+      assert.deepEqual([...mounted.api.getDirty()], ["k1"]);
+      assert.equal(mounted.api.getAllowed().length, 64);
+    } finally { mounted.cleanup(); }
+
+    // 4b: 63 UI keys + 1 retained dirty draft + 2 new keys in state-only snapshot (63 + 2 = 65 > 64)
+    const panels2 = createCcuiPanels();
+    const panel2 = panels2.open({
+      title: "JSON UI Over-64 Atomic Reject",
+      ui: [{ id: "memo", type: "input", key: "memo", label: "Memo" }],
+    });
+    const proj2 = panels2.projection();
+    const mounted2 = await mountPanel(html, panel2);
+    try {
+      const first = hostCall(mounted2, "read_updates");
+      hostReply(mounted2, first, panels2.read(panel2.job, first.params.arguments.since));
+      await settle();
+
+      mounted2.api.uiSetState("memo", "keep intact");
+      const refs63 = Array.from({ length: 63 }, (_, i) => ({ id: `m${i}`, type: "metric", label: `M${i}`, value: { ref: `k${i}` } }));
+      publish(proj2, panel2.job, { ui: refs63 });
+      mounted2.advanceTimers(300); await settle();
+      const layoutPoll = hostCall(mounted2, "read_updates");
+      hostReply(mounted2, layoutPoll, panels2.read(panel2.job, layoutPoll.params.arguments.since));
+      await settle();
+      assert.equal(mounted2.api.getRevision(), 1);
+      assert.deepEqual([...mounted2.api.getRetained()], ["memo"]);
+
+      mounted2.advanceTimers(300); await settle();
+      const overPoll = hostCall(mounted2, "read_updates");
+      hostReply(mounted2, overPoll, { patches: [], status: "live", revision: 2, state: { fresh1: 1, fresh2: 2 } });
+      await settle();
+
+      assert.equal(mounted2.api.getRevision(), 1);
+      assert.equal(mounted2.api.getState().memo, "keep intact");
+      assert.equal(mounted2.api.getState().fresh1, undefined);
+      assert.equal(mounted2.api.getState().fresh2, undefined);
+      assert.equal(mounted2.api.getAllowed().length, 64);
+      assert.equal(mounted2.api.getAllowed().includes("memo"), true);
+      assert.deepEqual([...mounted2.api.getDirty()], ["memo"]);
+      assert.deepEqual([...mounted2.api.getRetained()], ["memo"]);
+    } finally { mounted2.cleanup(); }
+  }
 });

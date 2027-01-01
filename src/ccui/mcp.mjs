@@ -18,7 +18,7 @@ const tools = [
     description: [
       "Open a live interactive answer early when the user benefits from controls, linked calculations, charts, tables, or streaming data. Declare a composable ui tree for general answers; range and calculation remain available for simple numeric panels.",
       "Use stack/row/grid with children; slider, input, textarea, checkbox, switch, select, tabs and radio use a stable key. Charts take kind, labels and series; tables take columns and rows; diagrams take nodes and edges. Buttons can set or toggle state, explicitly share state, or request a follow-up.",
-      "Use ordinary prose for one-off facts. After this tool returns, stream updates in the visible assistant reply using the exact job-specific Markdown fence from the tool result. Keep node IDs stable across updates; user choices stay local unless an explicit action shares them.",
+      "Use ordinary prose for one-off facts. Pass complete: true when the initial ui or jsx is already final and needs no follow-up updates; otherwise stream updates in the visible assistant reply using the exact job-specific Markdown fence from the tool result. Keep node IDs stable across updates; user choices stay local unless an explicit action shares them.",
     ].join(" "),
     inputSchema: {
       type: "object", properties: {
@@ -36,6 +36,7 @@ const tools = [
         ui: ccuiUiSchema,
         state: ccuiStateSchema,
         jsx: { type: "string", maxLength: CCUI_JSX_MAX_BYTES, description: "Optional initial CCUI JSX program (compiled server-side and executed in a fuel-bounded zero-eval sandbox)." },
+        complete: { type: "boolean", description: "Set true when ui or jsx is already complete and no follow-up update fence will be streamed." },
       }, required: ["title"], additionalProperties: false,
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -71,6 +72,20 @@ const tools = [
   },
 ];
 
+function mcpRequestSessionId(req) {
+  const candidates = [
+    req?.headers?.session_id,
+    req?.headers?.["session-id"],
+    req?.headers?.["x-conversation-id"],
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (trimmed && trimmed.length <= 256 && !/[\u0000-\u001f\u007f]/.test(trimmed)) return `session:${trimmed}`;
+  }
+  return null;
+}
+
 export function createCcuiMcpHandler(panels, enabled = () => false) {
   let html;
   function loadPanelHtml() {
@@ -81,7 +96,7 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
     html = raw.replace("/*__CCUI_V2_BUNDLE__*/", () => `${runtime}\n${primitives}`);
     return html;
   }
-  async function dispatch(method, params, signal) {
+  async function dispatch(method, params, signal, meta) {
     switch (method) {
       case "initialize":
         return {
@@ -117,19 +132,9 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
           if (params?.name !== "open_panel") throw Error("Unknown CCUI tool.");
           if (!enabled()) throw Error("Enable CCUI in the CCDX Codex settings.");
           const { data, adjustments } = typeof panels.openDetailed === "function"
-            ? panels.openDetailed(args)
-            : { data: panels.open(args), adjustments: null };
-          const lines = [
-            "The panel is ready for live updates. Preferred mode — stream interactive JSX inside this exact fence:",
-            "```ccui-jsx " + data.job,
-            ccuiJsxPromptGuide(),
-            "Or stream JSON updates inside this exact fence:",
-            "```ccui " + data.job,
-            `Emit one JSON object per line with fields "key", "label", and "value".`,
-            `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys and ${CCUI_MAX_TOTAL_UPDATES} total updates per panel; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
-            "Close with matching backticks (```) on its own line and keep prose explanations outside the fence. Updates stay live across intermediate tool calls until the final answer. Never claim local slider changes modified external data.",
-            'To stream a composable JSON interface, emit {"ui":[...nodes]} or {"patch":{"id":"node-id","set":{...fields}}}. Keep IDs stable; use {"ref":"key"} and safe {"op":"multiply","args":[...]} expressions for linked values. Emit {"state":{"key":value}} to update named data.',
-            ...(data.calculation ? [`Publish the input for the declared calculation using the exact key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
+            ? (meta ? panels.openDetailed(args, meta) : panels.openDetailed(args))
+            : { data: meta ? panels.open(args, meta) : panels.open(args), adjustments: null };
+          const adjustmentLines = [
             ...(adjustments?.snappedValueFrom !== undefined
               ? [`Initial range value was aligned from ${adjustments.snappedValueFrom} to ${data.range.value} to match min ${data.range.min} and step ${data.range.step}. Use ${data.range.value} in your prose.`]
               : []),
@@ -139,6 +144,24 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
                 : `Maximum selectable slider value is ${adjustments.effectiveMax} for min ${data.range.min} and step ${data.range.step}.`]
               : []),
           ];
+          const lines = args.complete === true
+            ? [
+              `Panel ${data.job} is complete and ready from its initial interface. No follow-up CCUI update fence is needed — reply directly in prose if helpful. Local user interactions never modify external data.`,
+              ...adjustmentLines,
+            ]
+            : [
+              "The panel is ready for live updates. Preferred mode — stream interactive JSX inside this exact fence:",
+              "```ccui-jsx " + data.job,
+              ccuiJsxPromptGuide(),
+              "Or stream JSON updates inside this exact fence:",
+              "```ccui " + data.job,
+              `Emit one JSON object per line with fields "key", "label", and "value".`,
+              `Rules: "key" must match ${CCUI_METRIC_KEY.source} (1-64 chars, up to ${CCUI_MAX_KEYS} unique keys and ${CCUI_MAX_TOTAL_UPDATES} total updates per panel; reusing a key updates its row in place); "label" must be a non-empty string up to ${CCUI_LABEL_LIMIT} chars; "value" must be a finite number between -${CCUI_VALUE_LIMIT} and ${CCUI_VALUE_LIMIT}.`,
+              "Close with matching backticks (```) on its own line and keep prose explanations outside the fence. Updates stay live across intermediate tool calls until the final answer. If the initial ui or jsx is already complete and needs no follow-up updates, either pass complete: true on open_panel or finish directly in prose (or emit an empty fence). Never claim local slider changes modified external data.",
+              'To stream a composable JSON interface, emit {"ui":[...nodes]} or {"patch":{"id":"node-id","set":{...fields}}}. Keep IDs stable; use {"ref":"key"} and safe {"op":"multiply","args":[...]} expressions for linked values. Emit {"state":{"key":value}} to update named data.',
+              ...(data.calculation ? [`Publish the input for the declared calculation using the exact key ${JSON.stringify(data.calculation.metricKey)}.`] : []),
+              ...adjustmentLines,
+            ];
           return { structuredContent: data, content: [{ type: "text", text: lines.join("\n") }] };
         } catch (error) {
           return { isError: true, content: [{ type: "text", text: error.message }] };
@@ -168,8 +191,9 @@ export function createCcuiMcpHandler(panels, enabled = () => false) {
       if (msg.method === "tools/call" && msg.params?.name === "read_updates" && msg.params?.arguments?.waitMs > 0) {
         abort.setTimeout(Math.min(20000, msg.params.arguments.waitMs + 5000));
       }
+      const sessionId = mcpRequestSessionId(req);
       let payload;
-      try { payload = { result: await dispatch(msg.method, msg.params, abort.signal) }; }
+      try { payload = { result: await dispatch(msg.method, msg.params, abort.signal, sessionId ? { sessionId } : undefined) }; }
       catch (error) { payload = { error: { code: error.code ?? -32603, message: error.code ? error.message : "CCUI request failed." } }; }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...payload }));

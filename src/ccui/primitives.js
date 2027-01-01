@@ -1113,7 +1113,33 @@
           const input = el(kind === "textarea" ? "textarea" : "input");
           if (kind !== "textarea") input.type = ["text", "number", "date", "time", "color"].includes(kind) ? kind : "text";
           wrap.append(input);
-          entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null, inInput: false };
+          entry = {
+            kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null,
+            inInput: false, composing: false, deferredSync: false, preCompValue: "",
+            hasLastProp: false, lastPropVal: "", latestPropVal: "",
+          };
+          input.addEventListener("compositionstart", () => {
+            entry.composing = true;
+            entry.preCompValue = input.value;
+          });
+          input.addEventListener("compositionend", () => {
+            entry.composing = false;
+            if (entry.deferredSync) {
+              entry.deferredSync = false;
+              if (input.value === entry.preCompValue) {
+                if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
+                entry.lastPropVal = entry.latestPropVal;
+                entry.hasLastProp = true;
+              }
+            }
+          });
+          input.addEventListener("blur", () => {
+            entry.composing = false;
+            entry.deferredSync = false;
+            if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
+            entry.lastPropVal = entry.latestPropVal;
+            entry.hasLastProp = true;
+          });
           input.addEventListener("input", ev => {
             if (input.disabled) return;
             entry.inInput = true;
@@ -1132,8 +1158,21 @@
         if (p.max !== undefined) setProp(entry.parts.input, "max", String(p.max));
         if (p.step !== undefined) setProp(entry.parts.input, "step", String(p.step));
         const nextVal = p.value === undefined || p.value === null ? "" : String(p.value);
-        if (entry.parts.input.value !== nextVal && (document.activeElement !== entry.parts.input || (nextVal === "" && !entry.inInput))) {
-          entry.parts.input.value = nextVal;
+        entry.latestPropVal = nextVal;
+        const propChanged = entry.hasLastProp && entry.lastPropVal !== nextVal;
+        if (entry.inInput) {
+          entry.deferredSync = false;
+          entry.lastPropVal = nextVal;
+          entry.hasLastProp = true;
+        } else if (entry.composing) {
+          if (propChanged) entry.deferredSync = true;
+        } else {
+          entry.deferredSync = false;
+          if (entry.parts.input.value !== nextVal && (document.activeElement !== entry.parts.input || propChanged)) {
+            entry.parts.input.value = nextVal;
+          }
+          entry.lastPropVal = nextVal;
+          entry.hasLastProp = true;
         }
         setProp(entry.parts.input, "disabled", Boolean(p.disabled));
         return entry.el;

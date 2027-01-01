@@ -908,8 +908,10 @@
     const unchanged = uiStateEqual(uiState.get(key), value);
     let clearedDraft = false;
     for (const [entryId, entry] of uiEntries) {
-      if (entry.type === "input" && entry !== uiActiveInputEntry && (uiKey(entry.node?.key) ? entry.node.key : entryId) === key) {
-        if (entry.invalidDraft) {
+      if ((entry.type === "input" || entry.type === "textarea" || entry.type === "select")
+        && entry !== uiActiveInputEntry
+        && (uiKey(entry.node?.key) ? entry.node.key : entryId) === key) {
+        if (entry.type === "input" && entry.invalidDraft) {
           uiClearInputDraft(entry);
           entry.forceSync = true;
           clearedDraft = true;
@@ -1037,6 +1039,38 @@
   function uiControlValue(element, value, force = false) {
     const next = value === undefined || value === null ? "" : String(value);
     if (element.value !== next && (force || document.activeElement !== element)) element.value = next;
+  }
+
+  function uiEntryBoundValue(entry, id) {
+    const node = entry.node;
+    const value = uiBoundValue(node);
+    if (entry.type === "input" && uiInputType(node) === "number") {
+      const stateKey = uiKey(node.key) ? node.key : id;
+      const boundNorm = value === undefined ? { ok: true, value: undefined } : uiTryNormalizeStateValue(stateKey, value);
+      return boundNorm.ok ? boundNorm.value : undefined;
+    }
+    return value;
+  }
+
+  function uiSyncFieldEntry(entry, field, value, extraForce = false) {
+    const boundChanged = entry.hasLastBound && !uiStateEqual(entry.lastBoundValue, value);
+    if (entry === uiActiveInputEntry) {
+      entry.forceSync = false;
+      entry.deferredSync = false;
+      entry.lastBoundValue = value;
+      entry.hasLastBound = true;
+      return;
+    }
+    if (entry.composing) {
+      if (boundChanged || entry.forceSync || extraForce) entry.deferredSync = true;
+      return;
+    }
+    const shouldForce = Boolean(entry.forceSync) || boundChanged || extraForce;
+    entry.forceSync = false;
+    entry.deferredSync = false;
+    uiControlValue(field, value, shouldForce);
+    entry.lastBoundValue = value;
+    entry.hasLastBound = true;
   }
 
   function uiInteractiveKeys(nodes) {
@@ -1278,9 +1312,47 @@
               : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : undefined);
           }
           if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
-          uiActiveInputEntry = type === "input" ? entry : null;
+          uiActiveInputEntry = type === "input" || type === "textarea" ? entry : null;
           try { uiSetState(key, value); } finally { uiActiveInputEntry = null; }
         });
+        if (type === "input" || type === "textarea") {
+          parts.field.addEventListener("compositionstart", () => {
+            entry.composing = true;
+            entry.preCompValue = parts.field.value;
+          });
+          parts.field.addEventListener("compositionend", () => {
+            entry.composing = false;
+            if (entry.deferredSync) {
+              entry.deferredSync = false;
+              entry.forceSync = false;
+              if (entry.node && !entry.invalidDraft && parts.field.value === entry.preCompValue) {
+                const currentBound = uiEntryBoundValue(entry, id);
+                uiControlValue(parts.field, currentBound, true);
+                entry.lastBoundValue = currentBound;
+                entry.hasLastBound = true;
+              }
+            }
+          });
+          parts.field.addEventListener("blur", () => {
+            entry.composing = false;
+            entry.deferredSync = false;
+            entry.forceSync = false;
+            if (!entry.node || entry.invalidDraft) return;
+            const currentBound = uiEntryBoundValue(entry, id);
+            uiControlValue(parts.field, currentBound, true);
+            entry.lastBoundValue = currentBound;
+            entry.hasLastBound = true;
+          });
+        } else if (type === "select") {
+          parts.field.addEventListener("blur", () => {
+            entry.forceSync = false;
+            if (!entry.node) return;
+            const currentBound = uiBoundValue(entry.node);
+            uiControlValue(parts.field, currentBound, true);
+            entry.lastBoundValue = currentBound;
+            entry.hasLastBound = true;
+          });
+        }
       } else if (["checkbox", "switch"].includes(type)) {
         element = uiElement("div", "ui-node ui-choice");parts.field = uiElement("input");parts.field.type = "checkbox";parts.field.id = "ccui-ui-" + id;parts.label = uiElement("label");parts.label.htmlFor = parts.field.id;element.append(parts.field, parts.label);
         if (type === "switch") parts.field.setAttribute("role", "switch");
@@ -1315,7 +1387,7 @@
         element.addEventListener("toggle", () => { const key = uiKey(entry.node.key) ? entry.node.key : id;if (uiState.get(key) !== element.open) uiSetState(key, element.open); });
       } else if (type === "image") element = uiElement("img", "ui-node ui-image");
       else return null;
-      entry = { element, type, parts, node, signature: null, grid: null };
+      entry = { element, type, parts, node, signature: null, grid: null, composing: false, deferredSync: false, preCompValue: "", hasLastBound: false, lastBoundValue: undefined, forceSync: false };
       uiEntries.set(id, entry);
     }
     entry.node = node;uiSeen.add(id);
@@ -1349,9 +1421,7 @@
           uiAttr(parts.field, attr, attr === "step" ? (num !== undefined && num > 0 ? num : undefined) : num);
         }
         if (inputType === "number") {
-          const stateKey = uiKey(node.key) ? node.key : id;
-          const boundNorm = value === undefined ? { ok: true, value: undefined } : uiTryNormalizeStateValue(stateKey, value);
-          const displayValue = boundNorm.ok ? boundNorm.value : undefined;
+          const displayValue = uiEntryBoundValue(entry, id);
           if (entry.invalidDraft) {
             const parsedDraftRes = !entry.draftBadInput && entry.draftText !== null && entry.draftText !== ""
               ? uiParseNumericValue(entry.draftText) : { ok: false };
@@ -1360,27 +1430,34 @@
             if (!uiStateEqual(displayValue, entry.draftAnchor) || draftNowValid) {
               uiClearInputDraft(entry);
               entry.forceSync = false;
+              entry.deferredSync = false;
               uiControlValue(parts.field, displayValue, true);
+              entry.lastBoundValue = displayValue;
+              entry.hasLastBound = true;
             } else {
               uiSetInputDraftInvalid(entry, node);
+              entry.lastBoundValue = displayValue;
+              entry.hasLastBound = true;
             }
           } else {
             uiClearInputDraft(entry);
-            const force = Boolean(entry.forceSync);
-            entry.forceSync = false;
-            uiControlValue(parts.field, displayValue, force);
+            uiSyncFieldEntry(entry, parts.field, displayValue);
           }
         } else {
-          if (entry.invalidDraft) uiClearInputDraft(entry);
-          const force = Boolean(entry.forceSync);
-          entry.forceSync = false;
-          uiControlValue(parts.field, value, force);
+          const hadInvalidDraft = Boolean(entry.invalidDraft);
+          if (hadInvalidDraft) uiClearInputDraft(entry);
+          uiSyncFieldEntry(entry, parts.field, value, hadInvalidDraft);
         }
-      } else if (type === "textarea") { uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));uiControlValue(parts.field, value); }
-      else {
+      } else if (type === "textarea") {
+        uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));
+        uiSyncFieldEntry(entry, parts.field, value);
+      } else {
         const options = uiOptions(node.options), signature = JSON.stringify(options);
         if (entry.signature !== signature) { entry.signature = signature;parts.field.replaceChildren();for (const option of options) { const choice = uiElement("option", "", uiText(option.label));choice.value = String(option.value ?? "");parts.field.append(choice); } }
-        uiControlValue(parts.field, value);
+        entry.forceSync = false;
+        uiControlValue(parts.field, value, true);
+        entry.lastBoundValue = value;
+        entry.hasLastBound = true;
       }
       parts.field.disabled = uiValue(node.disabled) === true;
     }

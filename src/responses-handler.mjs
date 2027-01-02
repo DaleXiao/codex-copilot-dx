@@ -386,7 +386,7 @@ function chatPayloadCeilingKey({ provider, routePlan, upstreamModel, pressureRoo
 async function handleResponsesChatRoute(res, options, ctx) {
   const {
     lifecycle: { abort, assertPrepareActive }, active: { provider, modelRegistry },
-    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, pressureRootBaseId, ccuiProjection,
+    prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, pressureRootBaseId, ccuiProjection, ccuiObserveResponse,
     startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
   } = ctx;
   const { imagePressure, keepaliveIntervalMs, responsesPayloadOptions, streamIdleTimeoutMs } = options;
@@ -608,6 +608,9 @@ async function handleResponsesChatRoute(res, options, ctx) {
           if (!visible) return true;
           wireData = { ...visible, sequence_number: streamMetadata.sequenceNumber };
         }
+        if (event === "response.completed" && wireData.response?.status === "completed") {
+          ccuiObserveResponse?.(prepared.privacyRestore?.(wireData.response) || wireData.response);
+        }
         if (!await writeOrDrain(res, `event: ${event}\ndata: ${JSON.stringify(wireData)}\n\n`, { signal: abort.signal })) return false;
         if (wireData.response && typeof wireData.response === "object") {
           for (const key of ["id", "created_at", "model"]) if (wireData.response[key] !== undefined) streamMetadata.response[key] = wireData.response[key];
@@ -683,7 +686,9 @@ async function handleResponsesChatRoute(res, options, ctx) {
   }
   markToolActivity(response);
   markResponseTerminal(response.status, { model: response.model || upstreamModel, origin: "chat_completion", reason: response.incomplete_details?.reason });
-  rememberResponseHistory(prepared, prepared.privacyRestore?.(response) || response);
+  const restoredResponse = prepared.privacyRestore?.(response) || response;
+  if (restoredResponse?.status === "completed") ccuiObserveResponse?.(restoredResponse);
+  rememberResponseHistory(prepared, restoredResponse);
   if (response.status === "completed") imagePressure?.markSuccess?.(responseHistoryPressureRootId(prepared));
   recordResponsesUsage({ surface: prepared.surface, mode: "json", model: upstreamModel, response, event: response });
   res.writeHead(200, safeUpstreamResponseHeaders(upstream.headers, { contentType: "application/json" }));
@@ -842,10 +847,13 @@ export function createResponsesHandler(options) {
           : prepared.body?.input,
         assetInput: prepared.body?.input,
       });
-      const ccuiProjection = !inlineCompacting && ccuiContext?.purpose === "conversation"
+      const ccuiConversationEligible = !inlineCompacting && ccuiContext?.purpose === "conversation"
         && requestApplication(req.headers) === "codex_app"
-        && (!prepared.body.text?.format || prepared.body.text.format.type === "text")
+        && (!prepared.body.text?.format || prepared.body.text.format.type === "text");
+      const ccuiProjection = ccuiConversationEligible
         ? () => options.ccuiProjection?.(req, requestContinuation) : undefined;
+      const ccuiObserveResponse = ccuiConversationEligible
+        ? response => options.ccuiObserveResponse?.(req, requestContinuation, response) : undefined;
       if (routePlan.protocol === "openai-responses") {
         const restorePlaintextHistory = async (context, { reserveHistory } = {}) => {
           assertPrepareActive();
@@ -854,7 +862,7 @@ export function createResponsesHandler(options) {
             signal: abort.signal, assertActive: assertPrepareActive, reserveHistory, maxBytes: MAX_DECODED_BODY_BYTES });
         };
         const result = await proxyCopilotResponses(prepared, req, res, responsesFn, {
-          ccuiProjection,
+          ccuiProjection, ccuiObserveResponse,
           compatibility: provider.compatibility, acquireRetryPreparation, assertPrepareActive, signal: abort.signal, abort,
           onUpstreamStart: startUpstreamTimeout, onStreamStart: startStream, releaseRequest: releaseUpstreamPayload,
           responseFailures, restorePlaintextHistory, resolveCompaction: compactionContext?.resolve,
@@ -868,7 +876,7 @@ export function createResponsesHandler(options) {
         else markAdaptiveHttpTimeout(result?.upstreamStatus);
       } else if (routePlan.protocol === "openai-chat-completions") {
         await handleResponsesChatRoute(res, options, {
-          lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, ccuiProjection,
+          lifecycle, active, prepared, routePlan, upstreamModel, streaming, chatCompletionsFn, ccuiProjection, ccuiObserveResponse,
           pressureRootBaseId: pressureRootBaseId(),
           startUpstreamTimeout, releaseUpstreamPayload, applyAdaptiveTimeout, markAdaptiveHttpTimeout,
         });

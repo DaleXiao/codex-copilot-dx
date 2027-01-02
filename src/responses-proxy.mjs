@@ -256,6 +256,13 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       ccui: activeCcui,
     };
     const transformer = createResponseSseTransformer(streamState);
+    let ccuiObserved = false;
+    const observeCompletedResponse = () => {
+      if (ccuiObserved || !streamState.completed?.response) return;
+      ccuiObserved = true;
+      const completed = streamState.completed.response;
+      options.ccuiObserveResponse?.(reqContext.privacyRestore?.(completed) || completed);
+    };
     let retryDisabledReason = holdPrelude ? null : "request_not_eligible";
     if (!holdPrelude) releaseStreamingRequestPayload(reqContext);
     const prelude = [];
@@ -266,6 +273,7 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
       intervalMs: options.keepaliveIntervalMs,
       canWrite: () => !holdPrelude && !streamState.sawTerminal });
     const writeFrames = async (frame, { terminal = streamState.sawTerminal } = {}) => {
+      if (streamState.completed) observeCompletedResponse();
       const written = await writeOrDrain(res, frame, { signal: options.signal });
       if (written) {
         writtenSequence = streamState.forwardedSequence ?? streamState.lastSequence;
@@ -441,6 +449,7 @@ async function proxyStreamingResponses(opened, res, upstream, options, initialCc
           inherited: inheritedReasoning,
         });
       }
+      observeCompletedResponse();
       storeCompletedResponse(reqContext, streamState.completed, requestModel);
       if (!res.writableEnded) res.end();
       return { successful: Boolean(streamState.completed), compacted: false };
@@ -624,7 +633,9 @@ export async function proxyCopilotResponses(reqContext, req, res, upstream = cop
         activeCcui = null;
       }
       markToolActivity(response);
-      rememberResponseHistory(reqContext, reqContext.privacyRestore?.(response) || response);
+      const restoredResponse = reqContext.privacyRestore?.(response) || response;
+      if (restoredResponse?.status === "completed") options.ccuiObserveResponse?.(restoredResponse);
+      rememberResponseHistory(reqContext, restoredResponse);
       if (!reqContext.compactionUsageRecorded) recordResponsesUsage({
         surface: reqContext.surface,
         mode: "json",

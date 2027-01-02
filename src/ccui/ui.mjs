@@ -164,6 +164,7 @@ export function alignCcuiRange(min, max, step, value) {
 }
 const layouts = new Set(["stack", "row", "grid", "tabPanel"]);
 const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
+const CHOICE_CONTROLS = new Set(["select", "tabs", "radio"]);
 const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "visible", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "asset", "nodes", "edges", "direction", "searchable", "sortable"]);
 const byType = {
   stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
@@ -506,6 +507,9 @@ export function validateCcuiUi(value) {
     }
     nodes.forEach(validateActionSets);
   }
+  for (const [name, { allowed }] of collectCcuiChoiceControls(nodes)) {
+    if (!allowed.length) fail(`CCUI choice controls sharing key ${name} must have at least one common option.`);
+  }
   return { nodes, keys };
 }
 
@@ -514,6 +518,166 @@ export function validateCcuiState(value, allowed, options = {}) {
   const output = state(value, keys, options);
   if (output && allowed) for (const name of keys) if (!allowed.has(name)) fail(`CCUI state key ${name} is not declared by this panel.`);
   return output;
+}
+
+function choiceOptionValue(item) {
+  if (typeof item === "string") return { ok: true, value: item };
+  if (object(item) && (string(item.value, 100) || numeric(item.value) || typeof item.value === "boolean")) return { ok: true, value: item.value };
+  return { ok: false };
+}
+
+function collectCcuiChoiceControls(nodes) {
+  const byKey = new Map();
+  function visit(node) {
+    if (CHOICE_CONTROLS.has(node?.type) && key(node.key) && Array.isArray(node.options) && node.options.length > 0) {
+      const opts = [];
+      for (const item of node.options) {
+        const parsed = choiceOptionValue(item);
+        if (parsed.ok) opts.push(parsed.value);
+      }
+      if (opts.length) {
+        let list = byKey.get(node.key);
+        if (!list) { list = []; byKey.set(node.key, list); }
+        list.push({ node, opts });
+      }
+    }
+    if (Array.isArray(node?.children)) node.children.forEach(visit);
+  }
+  if (Array.isArray(nodes)) nodes.forEach(visit);
+  const result = new Map();
+  for (const [name, list] of byKey) {
+    const allowed = list[0].opts.filter(val => list.every(item => item.opts.some(o => o === val)));
+    result.set(name, { list, allowed });
+  }
+  return result;
+}
+
+const EXPR_INTERACTIVE_TYPES = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"]);
+const toExprNumber = value => typeof value === "number" && Number.isFinite(value) ? value
+  : typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : undefined;
+
+function tryNormalizeCcuiValue(nodes, name, raw) {
+  if (!(typeof raw === "boolean" || numeric(raw) || string(raw))) return { ok: false };
+  try {
+    const normalized = normalizeCcuiState(nodes, { [name]: raw });
+    return { ok: true, value: normalized[name] };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function derivedCcuiValue(name, state, nodes, depth, seen) {
+  if (depth > 8 || !Array.isArray(nodes) || (state && Object.hasOwn(state, name)) || seen?.has(name)) return undefined;
+  let expr = null, fallback = null;
+  function visit(node) {
+    if (expr || !node || typeof node !== "object") return;
+    if (object(node.value)) {
+      if (EXPR_INTERACTIVE_TYPES.has(node.type)) {
+        const nodeKey = key(node.key) ? node.key : key(node.id) ? node.id : null;
+        if (nodeKey === name) { expr = node.value; return; }
+      } else if (!fallback && node.type !== "tabPanel" && node.key === name) {
+        fallback = node.value;
+      }
+    }
+    if (Array.isArray(node.children)) node.children.forEach(visit);
+  }
+  nodes.forEach(visit);
+  const target = expr ?? fallback;
+  if (!target) return undefined;
+  const nextSeen = new Set(seen);
+  nextSeen.add(name);
+  const raw = evaluateCcuiExpression(target, state, nodes, depth + 1, nextSeen);
+  const norm = tryNormalizeCcuiValue(nodes, name, raw);
+  return norm.ok ? norm.value : undefined;
+}
+
+export function evaluateCcuiExpression(expr, state, nodes, depth = 0, seen = null) {
+  if (depth > 8 || expr === null || typeof expr !== "object") {
+    return (typeof expr === "string" && expr.length <= 300000) || typeof expr === "boolean" || (typeof expr === "number" && Number.isFinite(expr))
+      ? expr
+      : undefined;
+  }
+  if (Array.isArray(expr)) return undefined;
+  if (typeof expr.ref === "string") {
+    if (!key(expr.ref)) return undefined;
+    if (state && Object.hasOwn(state, expr.ref)) return state[expr.ref];
+    return derivedCcuiValue(expr.ref, state, nodes, depth, seen);
+  }
+  if (!CCUI_UI_OPERATIONS.includes(expr.op) || !Array.isArray(expr.args) || expr.args.length > 12) return undefined;
+  const args = expr.args.map(item => evaluateCcuiExpression(item, state, nodes, depth + 1, seen));
+  if (expr.op === "if") return args[0] ? args[1] : args[2];
+  if (expr.op === "and") return args.every(Boolean);
+  if (expr.op === "or") return args.some(Boolean);
+  if (expr.op === "not") return !args[0];
+  if (expr.op === "eq") return args[0] === args[1];
+  if (["gt", "gte", "lt", "lte"].includes(expr.op)) {
+    const [a, b] = args.map(toExprNumber);
+    if (a === undefined || b === undefined) return false;
+    return expr.op === "gt" ? a > b : expr.op === "gte" ? a >= b : expr.op === "lt" ? a < b : a <= b;
+  }
+  const numbers = args.map(toExprNumber);
+  if (!numbers.length || numbers.some(item => item === undefined)) return undefined;
+  let result;
+  if (expr.op === "add") result = numbers.reduce((sum, item) => sum + item, 0);
+  if (expr.op === "subtract") result = numbers.slice(1).reduce((sum, item) => sum - item, numbers[0]);
+  if (expr.op === "multiply") result = numbers.reduce((product, item) => product * item, 1);
+  if (expr.op === "divide") result = numbers.slice(1).reduce((quotient, item) => quotient / item, numbers[0]);
+  if (expr.op === "min") result = Math.min(...numbers);
+  if (expr.op === "max") result = Math.max(...numbers);
+  if (expr.op === "round") result = Number(numbers[0].toFixed(Math.min(12, Math.max(0, numbers[1] || 0))));
+  if (expr.op === "clamp") result = Math.min(Math.max(numbers[0], numbers[1] ?? -Infinity), numbers[2] ?? Infinity);
+  return Number.isFinite(result) ? result : undefined;
+}
+
+export function reconcileCcuiChoiceState(nodes, state, { skip = null, reconcileAbsent = true } = {}) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  const choices = collectCcuiChoiceControls(nodes);
+  if (!choices.size) return { ...state };
+  const next = { ...state };
+  for (const [name, { list, allowed }] of choices) {
+    if (!allowed.length || skip?.has(name)) continue;
+    if (Object.hasOwn(next, name)) {
+      const current = next[name];
+      const matchedIndex = allowed.findIndex(val => val === current);
+      if (matchedIndex >= 0) { next[name] = allowed[matchedIndex]; continue; }
+      let fallback = allowed[0];
+      for (const { node } of list) {
+        if (node.value !== undefined) {
+          const candidate = object(node.value)
+            ? evaluateCcuiExpression(node.value, next, nodes, 0, new Set([name]))
+            : node.value;
+          const idx = allowed.findIndex(val => val === candidate);
+          if (idx >= 0) { fallback = allowed[idx]; break; }
+        }
+      }
+      next[name] = fallback;
+      continue;
+    }
+    if (!reconcileAbsent) continue;
+    if (!list.some(({ node }) => node.value !== undefined)) continue;
+    const evaluated = list.map(({ node }) => {
+      if (node.value === undefined) return { hasValue: false, valid: false, value: undefined };
+      const value = object(node.value)
+        ? evaluateCcuiExpression(node.value, next, nodes, 0, new Set([name]))
+        : node.value;
+      const idx = allowed.findIndex(val => val === value);
+      return { hasValue: true, valid: idx >= 0, value: idx >= 0 ? allowed[idx] : value };
+    });
+    if (evaluated.every(item => item.hasValue && item.valid)
+      && evaluated.every(item => item.value === evaluated[0].value)) continue;
+    const validFirst = evaluated.find(item => item.valid);
+    let fallback = validFirst ? validFirst.value : allowed[0];
+    if (!validFirst) {
+      for (const { node } of list) {
+        if (node.value !== undefined && !object(node.value)) {
+          const idx = allowed.findIndex(val => val === node.value);
+          if (idx >= 0) { fallback = allowed[idx]; break; }
+        }
+      }
+    }
+    next[name] = fallback;
+  }
+  return next;
 }
 
 export function normalizeCcuiState(nodes, state) {
@@ -544,6 +708,12 @@ export function normalizeCcuiState(nodes, state) {
     if (Array.isArray(node?.children)) node.children.forEach(visit);
   }
   if (Array.isArray(nodes)) nodes.forEach(visit);
+  for (const [name, { allowed }] of collectCcuiChoiceControls(nodes)) {
+    if (!Object.hasOwn(next, name)) continue;
+    const matchedIndex = allowed.findIndex(val => val === next[name]);
+    if (matchedIndex < 0) fail(`CCUI state key ${name} must match one of the available options.`);
+    next[name] = allowed[matchedIndex];
+  }
   return next;
 }
 
@@ -566,7 +736,7 @@ export function normalizeCcuiRanges(ranges, state) {
   return next;
 }
 
-export function ccuiUiState(nodes, initial) {
+export function ccuiUiState(nodes, initial, { reconcileChoices = true } = {}) {
   const keys = new Set();
   const defaults = Object.create(null);
   function visit(node) {
@@ -576,13 +746,21 @@ export function ccuiUiState(nodes, initial) {
     if (node.key && node.value !== undefined && (typeof node.value === "boolean" || numeric(node.value) || string(node.value))) defaults[node.key] = node.value;
     if (node.key && node.value === undefined && node.type === "slider" && numeric(node.min)) defaults[node.key] = node.min;
     if (node.key && node.value === undefined && ["checkbox", "switch"].includes(node.type)) defaults[node.key] = false;
-    if (node.key && node.value === undefined && ["select", "tabs", "radio"].includes(node.type) && node.options?.length) defaults[node.key] = node.options[0].value;
+    if (node.key && node.value === undefined && CHOICE_CONTROLS.has(node.type) && node.options?.length) {
+      const first = choiceOptionValue(node.options[0]);
+      if (first.ok) defaults[node.key] = first.value;
+    }
     if (node.children) node.children.forEach(visit);
   }
   nodes.forEach(visit);
   if (initial) for (const [name, value] of Object.entries(initial)) { ref(name, keys); defaults[name] = value; }
-  const normalized = normalizeCcuiState(nodes, defaults);
-  for (const [name, value] of Object.entries(normalized)) defaults[name] = value;
+  if (reconcileChoices) {
+    const skip = initial ? new Set(Object.keys(initial)) : null;
+    const reconciled = reconcileCcuiChoiceState(nodes, defaults, { skip });
+    for (const [name, value] of Object.entries(reconciled)) defaults[name] = value;
+    const normalized = normalizeCcuiState(nodes, defaults);
+    for (const [name, value] of Object.entries(normalized)) defaults[name] = value;
+  }
   return { state: defaults, keys };
 }
 

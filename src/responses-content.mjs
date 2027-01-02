@@ -5,7 +5,7 @@ export function isResponsesToolOutputItem(item) {
 const INLINE_IMAGE_DATA_HEADER = /^data:(image\/[a-z+.-]+);base64,/i;
 const toolOutputPartsCache = new WeakMap();
 
-function parseInlineImageDataHeader(dataUrl) {
+export function parseInlineImageDataHeader(dataUrl) {
   if (typeof dataUrl !== "string" || dataUrl.length < 15) return null;
   const match = INLINE_IMAGE_DATA_HEADER.exec(dataUrl.slice(0, 128));
   if (!match) return null;

@@ -15,6 +15,7 @@ globalThis.__ccuiTest = {
   formatControlValue,
   normalizeControlValue,
   multiplyDecimal,
+  uiCollectChoiceControls,
   uiInteractiveKeys,
   uiSaveState,
   uiFlushSave,
@@ -25,8 +26,12 @@ globalThis.__ccuiTest = {
   uiApplyPanel,
   uiMergeState,
   uiNormalizeStateValue,
+  uiTryNormalizeStateValue,
   uiParseNumericValue,
   renderDynamic,
+  scheduleRenderDynamic,
+  getRenderSeq() { return uiRenderSeq; },
+  isRenderPending() { return uiRenderPending; },
   getRevision() { return revision; },
   getState() { return Object.fromEntries(uiState); },
   getDirty() { return [...dirtyUiState]; },
@@ -127,12 +132,25 @@ export function createPanelHarness(html, {
   detailsToggleMode = "none",
   fakeClock = false,
   initialNow,
+  withRaf = false,
+  trackStringify = false,
+  longPoll = false,
 } = {}) {
   const script = getCompiledPanelScript(html);
   const useFakeClock = Boolean(fakeClock) || initialNow !== undefined;
   let now = initialNow ?? 1_700_000_000_000;
+  let width = viewportWidth;
+  let height = viewportHeight;
   let activeElement = null;
   let disposed = false;
+  let setTimeoutCount = 0;
+  let rafSeq = 0;
+  const rafQueue = new Map();
+  let rafScheduledCount = 0;
+  let rafCanceledCount = 0;
+  const resizeObservers = [];
+  let stringifyCalls = 0;
+  const originalStringify = JSON.stringify;
   const intervals = [];
   const asyncTasks = [];
   let nextIntervalId = 1;
@@ -160,6 +178,7 @@ export function createPanelHarness(html, {
       selectionStart: 0,
       selectionEnd: 0,
       valueWrites: 0,
+      replaceChildrenCount: 0,
       listeners: new Map(),
       style: { setProperty(name, value) { this[name] = value; } },
       classList: {
@@ -183,6 +202,7 @@ export function createPanelHarness(html, {
         node.parentNode = this;
       },
       replaceChildren(...nodes) {
+        this.replaceChildrenCount++;
         for (const child of this.children) child.parentNode = null;
         this.children = [];
         this.append(...nodes);
@@ -225,7 +245,7 @@ export function createPanelHarness(html, {
       dispatch(type, event = { isTrusted: true }) {
         for (const fn of this.listeners.get(type) ?? []) fn(event);
       },
-      getBoundingClientRect() { return { width: viewportWidth, height: viewportHeight }; },
+      getBoundingClientRect() { return { width, height }; },
     };
     if (isTextLike) {
       // Model browser DOM behavior: assigning `.value` resets caret to the end.
@@ -308,7 +328,11 @@ export function createPanelHarness(html, {
     },
     navigator: { language: locale, clipboard: { writeText: async () => {} } },
     document: {
-      documentElement: { lang: "en", scrollWidth: viewportWidth, style: { setProperty() {} } },
+      documentElement: {
+        lang: "en",
+        get scrollWidth() { return width; },
+        style: { setProperty() {} },
+      },
       get activeElement() { return activeElement; },
       getElementById: id => elements.get(id) ?? null,
       querySelector: selector => (selector === "main" ? main : null),
@@ -317,7 +341,17 @@ export function createPanelHarness(html, {
       createTextNode: text => ({ nodeType: 3, textContent: String(text), parentNode: null }),
     },
     parent,
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class {
+      constructor(cb) {
+        this.cb = cb;
+        this.disconnected = false;
+        this.observed = [];
+        resizeObservers.push(this);
+      }
+      observe(target) { this.observed.push(target); }
+      disconnect() { this.disconnected = true; }
+      trigger() { if (!this.disconnected) this.cb([]); }
+    },
     addEventListener(type, fn) {
       const list = windowListeners.get(type) ?? [];
       list.push(fn);
@@ -325,6 +359,7 @@ export function createPanelHarness(html, {
     },
     setTimeout(fn, ms) {
       if (disposed) return 0;
+      setTimeoutCount++;
       const id = globalThis.setTimeout(() => {
         timers.delete(id);
         scheduled.delete(id);
@@ -351,6 +386,28 @@ export function createPanelHarness(html, {
     },
   };
 
+  if (trackStringify) {
+    sandboxGlobals.JSON = {
+      parse: JSON.parse,
+      stringify(...args) {
+        stringifyCalls++;
+        return originalStringify(...args);
+      },
+    };
+  }
+
+  if (withRaf) {
+    sandboxGlobals.requestAnimationFrame = fn => {
+      rafScheduledCount++;
+      const id = ++rafSeq;
+      rafQueue.set(id, fn);
+      return id;
+    };
+    sandboxGlobals.cancelAnimationFrame = id => {
+      if (rafQueue.delete(id)) rafCanceledCount++;
+    };
+  }
+
   if (useFakeClock) {
     const FakeDate = Object.assign(
       function FakeDate(...args) { return args.length ? new Date(...args) : new Date(now); },
@@ -361,6 +418,7 @@ export function createPanelHarness(html, {
   }
 
   const context = vm.createContext(sandboxGlobals);
+  if (longPoll) context.window = context;
   script.runInContext(context);
 
   const postFromParent = data => {
@@ -379,7 +437,21 @@ export function createPanelHarness(html, {
     context,
     intervals,
     asyncTasks,
+    resizeObservers,
+    rafQueue,
     makeElement,
+    setViewport(w, h) { width = w; height = h; },
+    getStringifyCalls() { return stringifyCalls; },
+    resetStringifyCalls() { stringifyCalls = 0; },
+    getSetTimeoutCount() { return setTimeoutCount; },
+    resetSetTimeoutCount() { setTimeoutCount = 0; },
+    getRafStats() { return { scheduled: rafScheduledCount, canceled: rafCanceledCount, pending: rafQueue.size }; },
+    flushRaf() {
+      const batch = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, fn] of batch) fn(performance.now());
+      return batch.length;
+    },
     flushAsync() { while (asyncTasks.length) asyncTasks.shift()(); },
     advanceClock(ms) { now += ms; },
     scheduledMs() { return [...scheduled.values()].map(item => item.ms); },
@@ -399,6 +471,7 @@ export function createPanelHarness(html, {
       for (const id of timers) globalThis.clearTimeout(id);
       timers.clear();
       scheduled.clear();
+      rafQueue.clear();
     },
   };
 }

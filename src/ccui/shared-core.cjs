@@ -251,15 +251,18 @@
     return normalized === 0 ? 0 : normalized;
   }
 
-  function alignCcuiRange(min, max, step, value) {
-    if (![min, max, step, value].every(isFiniteNumeric)) return null;
-    const grid = createRangeGrid({ min, max, step });
-    if (!grid || value < min || value > max || !isFiniteNumeric(grid.effectiveMax)) return null;
+  function alignWithGrid(grid, value) {
+    if (!grid || !isFiniteNumeric(value) || value < grid.min || value > grid.max || !isFiniteNumeric(grid.effectiveMax)) return null;
     const res = snapGridIndex(grid, value, true);
     if (res === null) return null;
     const snapped = formatDecimal(grid.minS + res.k * grid.stepS, grid.minExp);
     if (!isFiniteNumeric(snapped)) return null;
     return { value: snapped, adjustedFrom: res.exact || snapped === value ? null : value, effectiveMax: grid.effectiveMax, maxReachable: grid.maxReachable };
+  }
+
+  function alignCcuiRange(min, max, step, value) {
+    if (![min, max, step, value].every(isFiniteNumeric)) return null;
+    return alignWithGrid(createRangeGrid({ min, max, step }), value);
   }
 
   function snapToStepGrid(min, max, step, value) {
@@ -345,6 +348,8 @@
   const nodeInputType = node => node?.inputType ?? node?.input_type ?? node?.kind ?? node?.format;
   const controlKey = node => (isCcuiStateKey(node?.key) ? node.key : isCcuiStateKey(node?.id) ? node.id : null);
   const treeIndexCache = new WeakMap();
+  const EMPTY_CHOICE_MAP = new Map();
+  const EMPTY_KEY_SET = new Set();
 
   function choiceOptionValue(item) {
     if (typeof item === "string") return { ok: true, value: item };
@@ -356,17 +361,34 @@
     if (!Array.isArray(nodes)) return null;
     let cached = treeIndexCache.get(nodes);
     if (cached) return cached;
-    const choicesByKey = new Map(), numerics = new Map();
+    const choicesByKey = new Map(), numerics = new Map(), interactiveKeys = new Set(), derivedExpr = new Map(), derivedFallback = new Map();
     const pushMap = (map, k, entry) => { let list = map.get(k); if (!list) { list = []; map.set(k, list); } list.push(entry); };
     function visit(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type === "slider" || (node.type === "input" && nodeInputType(node) === "number")) {
-        const name = controlKey(node);
-        if (name) pushMap(numerics, name, { kind: node.type === "slider" ? "slider" : "number", node });
-      } else if (CCUI_CHOICE_CONTROLS.has(node.type) && Array.isArray(node.options) && node.options.length > 0) {
-        const name = controlKey(node);
+      const type = node.type;
+      const isInteractive = CCUI_INTERACTIVE_CONTROLS.has(type);
+      const name = isInteractive ? controlKey(node) : null;
+      if (name) interactiveKeys.add(name);
+      else if (type === "chart" && isCcuiStateKey(node.key)) interactiveKeys.add(node.key);
+      if (type === "slider" || (type === "input" && nodeInputType(node) === "number")) {
+        if (name) {
+          pushMap(numerics, name, type === "slider"
+            ? { kind: "slider", node, grid: createRangeGrid(node) }
+            : { kind: "number", node });
+        }
+      } else if (CCUI_CHOICE_CONTROLS.has(type) && Array.isArray(node.options) && node.options.length > 0) {
         const opts = name ? node.options.map(choiceOptionValue).filter(p => p.ok).map(p => p.value) : [];
         if (opts.length) pushMap(choicesByKey, name, { node, opts });
+      } else if (type === "button" && isPlainObject(node.action)) {
+        if (isPlainObject(node.action.set)) for (const key of Object.keys(node.action.set)) if (isCcuiStateKey(key)) interactiveKeys.add(key);
+        if (isCcuiStateKey(node.action.toggle)) interactiveKeys.add(node.action.toggle);
+      }
+      if (isPlainObject(node.value)) {
+        if (isInteractive) {
+          if (name && !derivedExpr.has(name)) derivedExpr.set(name, node.value);
+        } else if (type !== "tabPanel" && typeof node.key === "string" && !derivedFallback.has(node.key)) {
+          derivedFallback.set(node.key, node.value);
+        }
       }
       if (Array.isArray(node.children)) node.children.forEach(visit);
     }
@@ -375,12 +397,12 @@
     for (const [name, list] of choicesByKey) {
       choices.set(name, { list, allowed: list[0].opts.filter(val => list.every(item => item.opts.some(o => o === val))) });
     }
-    cached = { choices, numerics };
+    cached = { choices, numerics, interactiveKeys, derivedExpr, derivedFallback };
     treeIndexCache.set(nodes, cached);
     return cached;
   }
 
-  const collectCcuiChoiceControls = nodes => indexCcuiTree(nodes)?.choices ?? new Map();
+  const collectCcuiChoiceControls = nodes => indexCcuiTree(nodes)?.choices ?? EMPTY_CHOICE_MAP;
   const hasInvalidChoiceIntersection = nodes => { for (const { allowed } of collectCcuiChoiceControls(nodes).values()) if (!allowed.length) return true; return false; };
 
   function collectCcuiUiKeys(nodes, state) {
@@ -411,22 +433,7 @@
     return keys;
   }
 
-  function interactiveCcuiUiKeys(nodes) {
-    const keys = new Set();
-    if (!Array.isArray(nodes)) return keys;
-    function visit(node) {
-      if (!node || typeof node !== "object") return;
-      if (CCUI_INTERACTIVE_CONTROLS.has(node.type)) { const name = controlKey(node); if (name) keys.add(name); }
-      else if (node.type === "chart" && isCcuiStateKey(node.key)) keys.add(node.key);
-      if (node.type === "button" && isPlainObject(node.action)) {
-        if (isPlainObject(node.action.set)) for (const name of Object.keys(node.action.set)) if (isCcuiStateKey(name)) keys.add(name);
-        if (isCcuiStateKey(node.action.toggle)) keys.add(node.action.toggle);
-      }
-      if (Array.isArray(node.children)) node.children.forEach(visit);
-    }
-    nodes.forEach(visit);
-    return keys;
-  }
+  const interactiveCcuiUiKeys = nodes => indexCcuiTree(nodes)?.interactiveKeys ?? EMPTY_KEY_SET;
 
   // --- 5. Unified JSON UI Validation & Patching ---
   const fail = message => { throw Error(message); };
@@ -727,17 +734,8 @@
   // --- 6. Unified Expression Evaluation (Map or plain object state) ---
   function derivedCcuiValue(name, state, nodes, depth = 0, seen = null) {
     if (depth > CCUI_LIMITS.depth || !Array.isArray(nodes) || stateHas(state, name) || seen?.has(name)) return undefined;
-    let expr = null, fallback = null;
-    function visit(node) {
-      if (expr || !node || typeof node !== "object") return;
-      if (isPlainObject(node.value)) {
-        if (CCUI_INTERACTIVE_CONTROLS.has(node.type)) { if (controlKey(node) === name) { expr = node.value; return; } }
-        else if (!fallback && node.type !== "tabPanel" && node.key === name) fallback = node.value;
-      }
-      if (Array.isArray(node.children)) node.children.forEach(visit);
-    }
-    nodes.forEach(visit);
-    const target = expr ?? fallback;
+    const idx = indexCcuiTree(nodes);
+    const target = idx?.derivedExpr.get(name) ?? idx?.derivedFallback.get(name);
     if (!target) return undefined;
     const nextSeen = new Set(seen);
     nextSeen.add(name);
@@ -783,12 +781,13 @@
   }
 
   // --- 7. Unified Choice Reconciliation, Normalization & Defaults ---
-  function applyRangeSpec(spec, value) {
+  function applyRangeSpec(spec, value, cachedGrid) {
     const parsed = parseCcuiNumericValue(value);
     if (!parsed.ok || parsed.empty) return { ok: false, reason: "slider" };
     if (isFiniteNumeric(spec.min) && isFiniteNumeric(spec.max) && isFiniteNumeric(spec.step) && spec.min < spec.max && spec.step > 0) {
       const clamped = Math.min(spec.max, Math.max(spec.min, parsed.value));
-      const aligned = alignCcuiRange(spec.min, spec.max, spec.step, clamped);
+      const grid = cachedGrid !== undefined ? cachedGrid : createRangeGrid(spec);
+      const aligned = alignWithGrid(grid, clamped);
       return { ok: true, value: aligned ? aligned.value : (clamped === 0 ? 0 : clamped) };
     }
     return { ok: true, value: parsed.value };
@@ -804,9 +803,9 @@
     let normalized = value;
     const idx = indexCcuiTree(nodes);
     if (idx) {
-      for (const { kind, node } of idx.numerics.get(key) || []) {
+      for (const { kind, node, grid } of idx.numerics.get(key) || []) {
         if (kind === "slider") {
-          const res = applyRangeSpec(node, normalized);
+          const res = applyRangeSpec(node, normalized, grid);
           if (!res.ok) return res;
           normalized = res.value;
         } else {

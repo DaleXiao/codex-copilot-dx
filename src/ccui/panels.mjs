@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { extractSessionImageClaims, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
 import { createCcuiProjection } from "./stream.mjs";
-import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, reconcileCcuiChoiceState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
+import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, interactiveCcuiUiKeys, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, reconcileCcuiChoiceState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -223,11 +223,22 @@ function changedState(panel, value, bump = true) {
   return applyNormalizedState(panel, normalizePanelState(panel, value), bump);
 }
 
+const uiSigCache = new WeakMap();
+function getUiSig(nodes) {
+  if (!Array.isArray(nodes)) return null;
+  let sig = uiSigCache.get(nodes);
+  if (sig === undefined) {
+    sig = JSON.stringify(nodes);
+    uiSigCache.set(nodes, sig);
+  }
+  return sig;
+}
+
 const isScalarMetricValue = value => typeof value === "boolean" || numeric(value) || typeof value === "string";
 
 function syncUiMetricLiterals(nodes, prevNodes, candidate, prevState, explicitStateSet) {
   let changed = false;
-  const interactive = interactiveUiKeys(nodes);
+  const interactive = interactiveCcuiUiKeys(nodes);
   const visit = list => {
     if (!Array.isArray(list)) return;
     for (const node of list) {
@@ -260,23 +271,6 @@ function findCcuiNodeById(nodes, id) {
     }
   }
   return null;
-}
-
-function hasInteractiveUiKey(nodes, key) {
-  if (!Array.isArray(nodes) || !isCcuiStateKey(key)) return false;
-  for (const node of nodes) {
-    if (!node || typeof node !== "object") continue;
-    if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion", "chart"].includes(node.type)) {
-      if (node.key === key) return true;
-      if (!isCcuiStateKey(node.key) && node.type !== "chart" && node.id === key) return true;
-    }
-    if (node.type === "button" && node.action && typeof node.action === "object") {
-      if (node.action.toggle === key) return true;
-      if (node.action.set && typeof node.action.set === "object" && Object.hasOwn(node.action.set, key)) return true;
-    }
-    if (Array.isArray(node.children) && hasInteractiveUiKey(node.children, key)) return true;
-  }
-  return false;
 }
 
 function normalizeCallId(value) {
@@ -499,31 +493,6 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionImagePaths,
     toolOutputSavedPaths: extractToolOutputSavedPaths(input),
   };
-}
-
-const INTERACTIVE_UI_CONTROLS = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"]);
-
-function interactiveUiKeys(nodes) {
-  const keys = new Set();
-  if (!Array.isArray(nodes)) return keys;
-  function visit(node) {
-    if (!node || typeof node !== "object") return;
-    if (INTERACTIVE_UI_CONTROLS.has(node.type)) {
-      if (isCcuiStateKey(node.key)) keys.add(node.key);
-      else if (isCcuiStateKey(node.id)) keys.add(node.id);
-    } else if (node.type === "chart" && isCcuiStateKey(node.key)) {
-      keys.add(node.key);
-    }
-    if (node.type === "button" && node.action && typeof node.action === "object") {
-      if (node.action.set && typeof node.action.set === "object" && !Array.isArray(node.action.set)) {
-        for (const name of Object.keys(node.action.set)) if (isCcuiStateKey(name)) keys.add(name);
-      }
-      if (isCcuiStateKey(node.action.toggle)) keys.add(node.action.toggle);
-    }
-    if (Array.isArray(node.children)) node.children.forEach(visit);
-  }
-  nodes.forEach(visit);
-  return keys;
 }
 
 export function ccuiResponseOutcome(response) {
@@ -1150,7 +1119,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                     if (Object.keys(candidate.state || {}).length > 0) stateChanged = true;
                   }
                 }
-                if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
+                if (switchedFromProgram || getUiSig(candidate.ui) !== getUiSig(validated.nodes)) {
                   if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys, reconcileAbsent: raw.state === undefined })) stateChanged = true;
                   if (syncUiMetricLiterals(validated.nodes, prevUi, candidate, prevState, explicitStateSet)) {
                     stateChanged = true;
@@ -1175,7 +1144,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
                   if (patchedNode?.type === "metric" && isCcuiStateKey(patchedNode.key)
                     && !explicitStateSet.has(patchedNode.key)
-                    && !hasInteractiveUiKey(validated.nodes, patchedNode.key)
+                    && !interactiveCcuiUiKeys(validated.nodes).has(patchedNode.key)
                     && isScalarMetricValue(patchedNode.value)) {
                     const changed = changedState(candidate, { [patchedNode.key]: patchedNode.value }, false);
                     const prevHad = Boolean(prevState && Object.hasOwn(prevState, patchedNode.key));
@@ -1282,7 +1251,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           panel.totalUpdates += 1;
           panel.revision += 1;
           panel.rows.set(key, { revision: panel.revision, key, label: label.trim(), value });
-          if (Array.isArray(panel.ui) && isCcuiStateKey(key) && !interactiveUiKeys(panel.ui).has(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
+          if (Array.isArray(panel.ui) && isCcuiStateKey(key) && !interactiveCcuiUiKeys(panel.ui).has(key) && (panel.stateKeys.has(key) || panel.stateKeys.size < 64)) {
             panel.stateKeys.add(key);
             let mirrored = changedState(panel, { [key]: value }, false);
             const reconciled = reconcileCcuiChoiceState(panel.ui, panel.state || {});

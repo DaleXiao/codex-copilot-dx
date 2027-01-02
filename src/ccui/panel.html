@@ -263,7 +263,8 @@
   const uiShareField = document.getElementById("ui-share-text"), uiShareSend = document.getElementById("ui-share-send"), uiShareCancel = document.getElementById("ui-share-cancel");
   const pending = new Map(), metrics = new Map(), uiEntries = new Map(), uiState = new Map();
   const dirtyUiState = new Set(), recentUiState = new Map(), savedKeyRevision = new Map();
-  let uiSignature = "", uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSavePromise = null, uiSaveNotice = false, uiSharePending = null, uiShareAction = null, uiActiveInputEntry = null;
+  let uiSignature = "", uiAppliedNodes = null, uiLastApplyUnchanged = false, uiRenderPending = false, uiRenderRafId = null, uiRenderRafSeq = 0, uiRenderSeq = 0;
+  let uiSeen = new Set(), uiSaveTimer = null, uiSaving = false, uiSaveAgain = false, uiSavePromise = null, uiSaveNotice = false, uiSharePending = null, uiShareAction = null, uiActiveInputEntry = null;
   let uiAllowedKeys = null, uiBackendStateKeys = new Set();
   const zh = navigator.language.startsWith("zh");
   const SMALL_NUMBER_THRESHOLD = 1e-6;
@@ -275,7 +276,7 @@
     isCcuiStateKey: uiKey, isPlainObject: uiPreviewObject, isFiniteNumeric: uiPreviewNumber, isBoundedString: uiPreviewString,
     toFiniteNumber: uiNumber, isScalar: uiScalar, isCcuiStateValue, cloneCcuiStateValue: uiCloneStateValue,
     ccuiStateValueEqual: uiStateEqual, jsonUtf8ByteLength,
-    hasInvalidChoiceIntersection: uiHasInvalidChoiceIntersection, collectCcuiUiKeys: uiCollectKeys,
+    collectCcuiChoiceControls: uiCollectChoiceControls, hasInvalidChoiceIntersection: uiHasInvalidChoiceIntersection, collectCcuiUiKeys: uiCollectKeys,
     interactiveCcuiUiKeys: uiInteractiveKeys, validateCcuiUi, isValidCcuiUi, isValidCcuiDiagram: uiDiagramValid,
     evaluateCcuiExpression, reconcileCcuiChoiceState, tryNormalizeCcuiStateValue, collectCcuiUiDefaults,
   } = globalThis.__ccuiCore;
@@ -343,6 +344,52 @@
   const uiSetText = (element, value) => { const text = uiText(value); if (element.textContent !== text) element.textContent = text; };
   const uiOptions = value => Array.isArray(value) ? value.slice(0, 32).map(item => typeof item === "string" || typeof item === "number"
     ? { label: String(item), value: item } : item && typeof item === "object" ? { label: item.label ?? String(item.value ?? ""), value: item.value } : null).filter(Boolean) : [];
+
+  function uiStructEqual(a, b) {
+    if (a === b) return true;
+    if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    const aArr = Array.isArray(a);
+    if (aArr !== Array.isArray(b)) return false;
+    if (aArr) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!uiStructEqual(a[i], b[i])) return false;
+      return true;
+    }
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!Object.hasOwn(b, k) || !uiStructEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  const uiStaticNodeCache = new WeakMap();
+  function uiNodeIsStatic(node) {
+    let cached = uiStaticNodeCache.get(node);
+    if (cached !== undefined) return cached;
+    const isExpr = v => v !== null && typeof v === "object";
+    let ok = !isExpr(node.label);
+    if (ok && node.type === "chart") {
+      ok = !(Array.isArray(node.series) && node.series.some(s => Array.isArray(s?.values) && s.values.some(isExpr)))
+        && !(Array.isArray(node.data) && node.data.some(d => isExpr(d?.value)));
+    } else if (ok && node.type === "table") {
+      ok = !(Array.isArray(node.columns) && node.columns.some(c => c && typeof c === "object" && isExpr(c.label)))
+        && !(Array.isArray(node.rows) && node.rows.some(r => (Array.isArray(r) ? r : r && typeof r === "object" ? Object.values(r) : []).some(isExpr)));
+    }
+    uiStaticNodeCache.set(node, ok);
+    return ok;
+  }
+
+  function uiSyncOptions(entry, rawOptions) {
+    if (entry.rawOptions === rawOptions && entry.signature !== null) return null;
+    const options = uiOptions(rawOptions);
+    entry.rawOptions = rawOptions;
+    if (uiStructEqual(entry.signature, options)) return null;
+    entry.signature = options;
+    return options;
+  }
 
   const uiValue = (value, depth = 0, seen = null) => evaluateCcuiExpression(value, uiState, panel?.ui, depth, seen);
 
@@ -552,7 +599,7 @@
     });
   }
 
-  function uiSetState(key, value, save = true, rawValue = value) {
+  function uiSetState(key, value, save = true, rawValue = value, batch = null) {
     if (!uiKey(key) || !uiStateValue(value)) return false;
     const norm = uiTryNormalizeStateValue(key, value);
     if (!norm.ok) return false;
@@ -572,9 +619,13 @@
     let clearedDraft = false;
     for (const [entryId, entry] of uiEntries) {
       if ((entry.type === "input" || entry.type === "textarea" || entry.type === "select")
-        && entry !== uiActiveInputEntry
         && (uiKey(entry.node?.key) ? entry.node.key : entryId) === key) {
-        if (entry.type === "input" && entry.invalidDraft) {
+        if (entry === uiActiveInputEntry) {
+          entry.forceSync = false;
+          entry.deferredSync = false;
+          entry.lastBoundValue = value;
+          entry.hasLastBound = true;
+        } else if (entry.type === "input" && entry.invalidDraft) {
           uiClearInputDraft(entry);
           entry.forceSync = true;
           clearedDraft = true;
@@ -586,10 +637,18 @@
     if (!unchanged) uiState.set(key, value);
     if (save && (!unchanged || !uiStateEqual(raw, value))) {
       dirtyUiState.add(key);recentUiState.set(key, Date.now());
-      clearTimeout(uiSaveTimer);
-      uiSaveTimer = setTimeout(uiSaveState, 250);
+      if (batch?.deferSave) {
+        batch.needsSave = true;
+      } else {
+        clearTimeout(uiSaveTimer);
+        uiSaveTimer = setTimeout(uiSaveState, 250);
+      }
     }
-    if (save || !unchanged || clearedDraft) renderDynamic();return true;
+    if (save || !unchanged || clearedDraft) {
+      if (batch?.deferRender) batch.needsRender = true;
+      else scheduleRenderDynamic();
+    }
+    return true;
   }
 
   function uiFormatShareValue(value) {
@@ -643,8 +702,20 @@
 
   async function uiAction(action) {
     if (!action || typeof action !== "object") return;
-    if (action.set && typeof action.set === "object") for (const [key, value] of Object.entries(action.set)) uiSetState(key, uiValue(value));
-    if (uiKey(action.toggle)) uiSetState(action.toggle, !Boolean(uiState.get(action.toggle)));
+    const batch = { deferRender: true, deferSave: true, needsRender: false, needsSave: false };
+    if (action.set && typeof action.set === "object" && !Array.isArray(action.set)) {
+      const evaluated = Object.entries(action.set).map(([key, expr]) => [key, uiValue(expr)]);
+      for (const [key, value] of evaluated) uiSetState(key, value, true, value, batch);
+    }
+    if (uiKey(action.toggle)) {
+      const toggled = !Boolean(uiState.get(action.toggle));
+      uiSetState(action.toggle, toggled, true, toggled, batch);
+    }
+    if (batch.needsSave) {
+      clearTimeout(uiSaveTimer);
+      uiSaveTimer = setTimeout(uiSaveState, 250);
+    }
+    if (batch.needsRender) scheduleRenderDynamic();
     if (action.share === true) {
       if (!panel?.job) { uiNoticeText(zh ? "等待面板就绪后再共享。" : "Wait for the panel to open before sharing.", true); }
       else {
@@ -753,13 +824,24 @@
   }
 
   function uiChart(entry, node) {
+    if (entry.staticNode === node) {
+      if (uiKey(node.key)) {
+        const active = uiState.get(node.key);
+        for (const point of entry.points || []) uiAttr(point.element, "aria-pressed", active === point.index);
+      }
+      return;
+    }
     const data = Array.isArray(node.data) ? node.data.slice(0, 64) : [];
     const labels = Array.isArray(node.labels) ? node.labels.slice(0, 64) : data.map(item => uiText(item?.label));
     const series = Array.isArray(node.series) ? node.series.slice(0, 8).map(item => ({ label: uiText(item.label), values: Array.isArray(item.values) ? item.values.slice(0, 64).map(value => uiValue(value)) : [] }))
       : data.length ? [{ label: "", values: data.map(item => uiValue(item?.value)) }] : [];
-    const signature = JSON.stringify([node.kind, node.label, labels, series, node.height, node.unit, node.key]);
-    if (entry.signature === signature) { for (const point of entry.points || []) uiAttr(point.element, "aria-pressed", uiKey(node.key) ? uiState.get(node.key) === point.index : undefined);return; }
-    entry.signature = signature;entry.points = [];
+    const snap = ["chart", node.kind, node.label, uiValue(node.label), labels, series, node.height, node.unit, node.key];
+    if (uiStructEqual(entry.signature, snap)) {
+      if (uiNodeIsStatic(node)) entry.staticNode = node;
+      for (const point of entry.points || []) uiAttr(point.element, "aria-pressed", uiKey(node.key) ? uiState.get(node.key) === point.index : undefined);
+      return;
+    }
+    entry.signature = snap;entry.staticNode = uiNodeIsStatic(node) ? node : null;entry.points = [];
     const svg = entry.parts.svg, legend = entry.parts.legend, tooltip = entry.parts.tooltip;
     svg.replaceChildren();legend.replaceChildren();tooltip.hidden = true;
     const height = Math.min(400, Math.max(120, uiNumber(node.height) ?? 200));
@@ -829,11 +911,12 @@
   }
 
   function uiTable(entry, node) {
+    if (entry.staticNode === node) return;
     const columns = Array.isArray(node.columns) ? node.columns.slice(0, 12).map(item => typeof item === "string" ? { key: item, label: item } : item).filter(Boolean).map(item => ({ key: item.key, label: uiValue(item.label) })) : [];
     const rows = Array.isArray(node.rows) ? node.rows.slice(0, 64).map(row => Array.isArray(row) ? row.map(value => uiValue(value)) : row && typeof row === "object" ? Object.fromEntries(Object.entries(row).map(([key, value]) => [key, uiValue(value)])) : {}) : [];
-    const signature = JSON.stringify([columns, rows, node.label]);
-    if (entry.signature === signature) return;
-    entry.signature = signature;
+    const snap = [columns, rows, node.label, uiValue(node.label)];
+    if (uiStructEqual(entry.signature, snap)) { if (uiNodeIsStatic(node)) entry.staticNode = node; return; }
+    entry.signature = snap;entry.staticNode = uiNodeIsStatic(node) ? node : null;
     const head = entry.parts.head, body = entry.parts.body;
     uiAttr(entry.parts.table, "aria-label", node.label || (zh ? "表格" : "Table"));
     if (node.label) {
@@ -856,11 +939,12 @@
   }
 
   function uiDiagram(entry, node) {
+    if (entry.staticNode === node) return;
     if (!uiDiagramValid(node)) return;
     const nodes = node.nodes, edges = node.edges || [];
-    const signature = JSON.stringify([nodes, edges, node.label]);
-    if (entry.signature === signature) return;
-    entry.signature = signature;
+    const snap = ["diagram", nodes, edges, node.label, uiValue(node.label)];
+    if (uiStructEqual(entry.signature, snap)) { if (uiNodeIsStatic(node)) entry.staticNode = node; return; }
+    entry.signature = snap;entry.staticNode = uiNodeIsStatic(node) ? node : null;
     const svg = entry.element;svg.replaceChildren();
     const points = new Map(nodes.map(item => [item.id, item]));
     const maxX = Math.max(1, ...nodes.map(item => uiNumber(item.x) ?? 0)), maxY = Math.max(1, ...nodes.map(item => uiNumber(item.y) ?? 0));
@@ -954,7 +1038,10 @@
             value = parsedSlider.ok && !parsedSlider.empty ? parsedSlider.value
               : (Number.isFinite(parts.field.valueAsNumber) ? parts.field.valueAsNumber : undefined);
           }
-          if (type === "select") value = uiOptions(current.options).find(option => String(option.value) === parts.field.value)?.value ?? value;
+          if (type === "select") {
+            const opts = entry.rawOptions === current.options && Array.isArray(entry.signature) ? entry.signature : uiOptions(current.options);
+            value = opts.find(option => String(option.value) === parts.field.value)?.value ?? value;
+          }
           uiActiveInputEntry = type === "input" || type === "textarea" ? entry : null;
           try { uiSetState(key, value); } finally { uiActiveInputEntry = null; }
         };
@@ -1064,7 +1151,7 @@
         element.addEventListener("toggle", () => { const key = uiKey(entry.node.key) ? entry.node.key : id;if (uiState.get(key) !== element.open) uiSetState(key, element.open); });
       } else if (type === "image") element = uiElement("img", "ui-node ui-image");
       else return null;
-      entry = { element, type, parts, node, signature: null, grid: null, composing: false, deferredSync: false, preCompValue: "", lastCompCommitValue: null, hasLastBound: false, lastBoundValue: undefined, forceSync: false };
+      entry = { element, type, parts, node, signature: null, rawOptions: null, staticNode: null, grid: null, composing: false, deferredSync: false, preCompValue: "", lastCompCommitValue: null, hasLastBound: false, lastBoundValue: undefined, forceSync: false };
       uiEntries.set(id, entry);
     }
     entry.node = node;uiSeen.add(id);
@@ -1125,8 +1212,11 @@
         uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));
         uiSyncFieldEntry(entry, parts.field, value);
       } else {
-        const options = uiOptions(node.options), signature = JSON.stringify(options);
-        if (entry.signature !== signature) { entry.signature = signature;parts.field.replaceChildren();for (const option of options) { const choice = uiElement("option", "", uiText(option.label));choice.value = String(option.value ?? "");parts.field.append(choice); } }
+        const nextOptions = uiSyncOptions(entry, node.options);
+        if (nextOptions) {
+          parts.field.replaceChildren();
+          for (const option of nextOptions) { const choice = uiElement("option", "", uiText(option.label));choice.value = String(option.value ?? "");parts.field.append(choice); }
+        }
         entry.forceSync = false;
         uiControlValue(parts.field, value, true);
         entry.lastBoundValue = value;
@@ -1136,10 +1226,10 @@
     }
     if (["checkbox", "switch"].includes(type)) { uiSetText(parts.label, uiValue(node.label));parts.field.checked = Boolean(uiBoundValue(node));parts.field.disabled = uiValue(node.disabled) === true;if (type === "switch") uiAttr(parts.field, "aria-checked", parts.field.checked); }
     if (["tabs", "radio"].includes(type)) {
-      uiSetText(parts.label, uiValue(node.label));const options = uiOptions(node.options), signature = JSON.stringify(options), value = uiBoundValue(node);
-      if (entry.signature !== signature) {
-        entry.signature = signature;parts.options.replaceChildren();entry.options = [];
-        for (const option of options) {
+      uiSetText(parts.label, uiValue(node.label));const value = uiBoundValue(node), nextOptions = uiSyncOptions(entry, node.options);
+      if (nextOptions) {
+        parts.options.replaceChildren();entry.options = [];
+        for (const option of nextOptions) {
           const key = () => uiKey(entry.node.key) ? entry.node.key : id;
           if (type === "tabs") {
             const button = uiElement("button", "ui-button", uiText(option.label));button.type = "button";button.setAttribute("role", "tab");
@@ -1174,10 +1264,18 @@
     if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", uiVariants.has(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
     if (type === "chart") {
       if (node.kind && node.kind !== "line" && node.kind !== "bar" && globalThis.__ccuiPrimitives?.renderChart) {
-        const evaluatedSeries = Array.isArray(node.series) ? node.series.map(s => ({ label: uiText(s.label), values: (s.values || []).map(v => uiValue(v)) })) : undefined;
-        const evaluatedData = Array.isArray(node.data) ? node.data.map(d => ({ label: uiText(d.label), value: uiValue(d.value) })) : undefined;
-        const rendered = globalThis.__ccuiPrimitives.renderChart({ ...node, label: uiText(uiValue(node.label)), series: evaluatedSeries, data: evaluatedData }, v2Host);
-        element.replaceChildren(...rendered.children);
+        if (entry.staticNode !== node) {
+          const evaluatedLabel = uiText(uiValue(node.label));
+          const evaluatedSeries = Array.isArray(node.series) ? node.series.map(s => ({ label: uiText(s.label), values: (s.values || []).map(v => uiValue(v)) })) : undefined;
+          const evaluatedData = Array.isArray(node.data) ? node.data.map(d => ({ label: uiText(d.label), value: uiValue(d.value) })) : undefined;
+          const snap = ["v2-chart", node.kind, evaluatedLabel, node.labels, evaluatedSeries, evaluatedData, node.height, node.unit, node.max];
+          if (!uiStructEqual(entry.signature, snap)) {
+            entry.signature = snap;
+            const rendered = globalThis.__ccuiPrimitives.renderChart({ ...node, label: evaluatedLabel, series: evaluatedSeries, data: evaluatedData }, v2Host);
+            element.replaceChildren(...rendered.children);
+          }
+          entry.staticNode = uiNodeIsStatic(node) ? node : null;
+        }
       } else uiChart(entry, node);
     }
     if (type === "table") uiTable(entry, node);
@@ -1209,15 +1307,22 @@
     if (type === "diagram") {
       const autoLayout = Array.isArray(node.nodes) && node.nodes.some(n => n.x === undefined || n.y === undefined);
       if (autoLayout && globalThis.__ccuiPrimitives?.renderDiagram) {
-        const rendered = globalThis.__ccuiPrimitives.renderDiagram(node, v2Host);
-        element.replaceChildren(...rendered.children);
-        uiAttr(element, "viewBox", rendered.getAttribute("viewBox"));
+        if (entry.staticNode !== node) {
+          const snap = ["v2-diagram", node.label, uiValue(node.label), node.direction, node.nodes, node.edges];
+          if (!uiStructEqual(entry.signature, snap)) {
+            entry.signature = snap;
+            const rendered = globalThis.__ccuiPrimitives.renderDiagram(node, v2Host);
+            element.replaceChildren(...rendered.children);
+            uiAttr(element, "viewBox", rendered.getAttribute("viewBox"));
+          }
+          entry.staticNode = uiNodeIsStatic(node) ? node : null;
+        }
       } else uiDiagram(entry, node);
     }
     return entry;
   }
 
-  let v2Sandbox = null, v2ProgramSig = "";
+  let v2Sandbox = null, v2ProgramSig = "", v2AppliedProgram = null, v2EventSeq = 0;
   const v2Entries = new Map(), v2Ranges = new Map(), v2AssetCache = new Map(), v2AssetPending = new Map();
   function resolveV2Asset(assetId, onReady) {
     if (typeof assetId !== "string" || !assetId) return null;
@@ -1238,7 +1343,13 @@
     zh,
     formatNumber,
     resolveAsset: resolveV2Asset,
-    runEvent: (fn, ...args) => ensureV2Sandbox()?.runEvent?.(fn, ...args),
+    runEvent(fn, ...args) {
+      v2EventSeq++;
+      return ensureV2Sandbox()?.runEvent?.(fn, ...args);
+    },
+    hasPendingRender: () => uiRenderPending,
+    getEventSeq: () => v2EventSeq,
+    flushRender() { if (uiRenderPending) renderDynamic(); },
   };
   function ensureV2Sandbox() {
     if (v2Sandbox || !globalThis.__ccuiSandbox) return v2Sandbox;
@@ -1265,14 +1376,42 @@
       snapRange: snapToStepGrid,
       registerRange(key, spec) { if (uiKey(key) && spec) v2Ranges.set(key, spec); },
       onAction(act) { void uiAction(act); },
-      onRerender() { renderDynamic(); },
+      onRerender() { scheduleRenderDynamic(); },
     });
     return v2Sandbox;
   }
   function hasDynamicUi() { return Array.isArray(panel?.ui) || Boolean(panel?.program); }
 
+  function cancelScheduledRenderDynamic() {
+    uiRenderRafSeq++;
+    if (uiRenderPending) {
+      if (uiRenderRafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(uiRenderRafId);
+      uiRenderPending = false;
+      uiRenderRafId = null;
+    }
+  }
+
+  function scheduleRenderDynamic() {
+    if (typeof requestAnimationFrame !== "function") {
+      renderDynamic();
+      return;
+    }
+    if (uiRenderPending) return;
+    uiRenderPending = true;
+    const seq = ++uiRenderRafSeq;
+    const id = requestAnimationFrame(() => {
+      if (seq !== uiRenderRafSeq) return;
+      uiRenderPending = false;
+      uiRenderRafId = null;
+      if (!stopped) renderDynamic();
+    });
+    if (seq === uiRenderRafSeq && uiRenderPending) uiRenderRafId = id ?? null;
+  }
+
   function renderDynamic() {
+    cancelScheduledRenderDynamic();
     if (!uiRoot) return;
+    uiRenderSeq++;
     if (panel?.program && globalThis.__ccuiSandbox && globalThis.__ccuiPrimitives) {
       const focused = document.activeElement;
       v2Ranges.clear();
@@ -1303,9 +1442,10 @@
 
   function uiApplyProgram(data) {
     if (!uiRoot || !data?.program || data.program.version !== 2 || !Array.isArray(data.program.body)) return false;
-    const sig = JSON.stringify(data.program);
     const switchingFromUi = Array.isArray(panel?.ui);
-    if (!switchingFromUi && sig === v2ProgramSig) return true;
+    if (!switchingFromUi && v2AppliedProgram !== null && data.program === v2AppliedProgram) return true;
+    const sig = JSON.stringify(data.program);
+    if (!switchingFromUi && sig === v2ProgramSig) { v2AppliedProgram = data.program; return true; }
     if (panel?.job && uiAllowedKeys) {
       const programKeys = new Set();
       for (const k of data.program.keys || []) if (uiKey(k)) programKeys.add(k);
@@ -1331,6 +1471,7 @@
     if (switchingFromUi) {
       panel.ui = null;
       uiSignature = "";
+      uiAppliedNodes = null;
       uiEntries.clear();
       uiSeen = new Set();
       uiRoot.replaceChildren();
@@ -1338,6 +1479,7 @@
       v2Ranges.clear();
     }
     v2ProgramSig = sig;
+    v2AppliedProgram = data.program;
     panel.program = data.program;
     for (const [key, value] of [...uiState]) {
       const norm = uiTryNormalizeStateValue(key, value, null, data.program.ranges);
@@ -1392,12 +1534,21 @@
     return changed;
   }
 
-  function uiApplyPanel(data, deferAbsent = false) {
+  function uiApplyPanel(data, deferAbsent = false, deferRender = false) {
+    uiLastApplyUnchanged = false;
     if (!uiRoot || !data || !Array.isArray(data.ui)) return false;
+    const switchingFromProgram = Boolean(panel?.program);
+    if (!switchingFromProgram && uiAppliedNodes !== null && data.ui === uiAppliedNodes) {
+      uiLastApplyUnchanged = true;
+      return false;
+    }
     if (uiHasInvalidChoiceIntersection(data.ui)) return false;
     const signature = JSON.stringify(data.ui);
-    const switchingFromProgram = Boolean(panel?.program);
-    if (!switchingFromProgram && signature === uiSignature) return false;
+    if (!switchingFromProgram && signature === uiSignature) {
+      uiAppliedNodes = data.ui;
+      uiLastApplyUnchanged = true;
+      return false;
+    }
     let nextBackendKeys = switchingFromProgram
       ? new Set([...uiBackendStateKeys].filter(key => uiState.has(key) && uiScalar(uiState.get(key))))
       : uiBackendStateKeys;
@@ -1438,12 +1589,14 @@
       panel.program = null;
       v2Sandbox?.reset?.();
       v2ProgramSig = "";
+      v2AppliedProgram = null;
       v2Entries.clear();
       v2Ranges.clear();
       uiRoot.replaceChildren();
       uiEntries.clear();
       uiSeen = new Set();
       uiSignature = "";
+      uiAppliedNodes = null;
       for (const [key, value] of [...uiState]) {
         if (!uiScalar(value)) { uiState.delete(key); dirtyUiState.delete(key); }
       }
@@ -1455,7 +1608,7 @@
         if (!dirtyUiState.has(key)) uiState.delete(key);
       }
     }
-    uiSignature = signature;panel.ui = data.ui;
+    uiSignature = signature;uiAppliedNodes = data.ui;panel.ui = data.ui;
     uiReconcileChoices(panel.ui, { reconcileAbsent: !deferAbsent });
     for (const [key, value] of [...uiState]) {
       const norm = uiTryNormalizeStateValue(key, value);
@@ -1466,7 +1619,7 @@
     if (defaults.size) uiReconcileChoices(panel.ui, { reconcileAbsent: !deferAbsent });
     if (panel.job) for (const key of defaults) uiBackendStateKeys.add(key);
     if (uiRoot) { const legacy = document.getElementById("range-editor");if (legacy) legacy.hidden = true;calculation.hidden = true;rows.hidden = true; }
-    renderDynamic();return true;
+    if (!deferRender) renderDynamic();return true;
   }
 
   const uiPreviewValid = nodes => isValidCcuiUi(nodes, { allowEmpty: !panel?.ui?.length });
@@ -1490,7 +1643,7 @@
     try { validated = validateCcuiUi(args.ui); } catch { return; }
     if (!uiPreviewStateValid(args.state, validated.keys, validated.nodes)) return;
     panel = { ...(panel || {}), title: typeof args.title === "string" ? args.title : panel?.title || "CCUI", ui: validated.nodes };
-    uiMergeState(args.state);uiDefaults(panel.ui);uiApplyPanel(panel);
+    uiMergeState(args.state);uiDefaults(panel.ui);uiApplyPanel(panel, false, started);
     if (started) { document.getElementById("title").textContent = panel.title;renderControls();renderStatus(); }
     else start();
   }
@@ -1501,8 +1654,9 @@
 
   function uiClearDynamic() {
     if (!uiRoot) return;
-    v2Sandbox?.reset?.();v2ProgramSig = "";v2Entries.clear();v2Ranges.clear();
-    uiRoot.replaceChildren();uiEntries.clear();uiSeen = new Set();uiSignature = "";uiRoot.hidden = true;
+    cancelScheduledRenderDynamic();
+    v2Sandbox?.reset?.();v2ProgramSig = "";v2AppliedProgram = null;v2Entries.clear();v2Ranges.clear();
+    uiRoot.replaceChildren();uiEntries.clear();uiSeen = new Set();uiSignature = "";uiAppliedNodes = null;uiRoot.hidden = true;
   }
 
   function uiConfigureLegacy() {
@@ -1548,11 +1702,12 @@
       recentUiState.set(key, Date.now());
     }
     panel = { ...data };
+    const seqBefore = uiRenderSeq;
     if (data.program) uiApplyProgram(panel);
-    else if (Array.isArray(data.ui)) { if (!uiApplyPanel(panel) && JSON.stringify(panel.ui) === uiSignature) { uiReconcileChoices(panel.ui);renderDynamic(); } }
+    else if (Array.isArray(data.ui)) { if (!uiApplyPanel(panel, false, started || initialized) && uiLastApplyUnchanged) { uiReconcileChoices(panel.ui);if (!started && !initialized) renderDynamic(); } }
     else uiClearDynamic();
     uiConfigureLegacy();
-    if (started) { document.getElementById("title").textContent = panel.title;renderControls();renderStatus(); }
+    if (started) { document.getElementById("title").textContent = panel.title;renderControls(uiRenderSeq !== seqBefore);renderStatus(); }
     start();
     if (dirtyUiState.size) { clearTimeout(uiSaveTimer);uiSaveTimer = setTimeout(uiSaveState, 0); }
   }
@@ -1646,8 +1801,8 @@
     });
   }
 
-  function renderControls() {
-    if (uiRoot && hasDynamicUi()) renderDynamic();
+  function renderControls(skipDynamic = false) {
+    if (!skipDynamic && uiRoot && hasDynamicUi()) renderDynamic();
     const controlValue = panel?.range ? normalizeControlValue(slider.valueAsNumber) : NaN;
     if (panel?.range) rangeValue.value = formatControlValue(controlValue);
     const rule = panel?.calculation;
@@ -1669,9 +1824,10 @@
   function apply(patch) {
     if (!patch || typeof patch !== "object") return false;
     if (Array.isArray(patch.ui)) {
-      const changed = uiApplyPanel(patch);
-      if (patch.state && uiMergeState(patch.state)) { renderDynamic();return true; }
-      return changed;
+      const uiChanged = uiApplyPanel(patch, Boolean(patch.state), true);
+      const stateChanged = Boolean(patch.state && uiMergeState(patch.state));
+      if (uiChanged || stateChanged) renderDynamic();
+      return uiChanged || stateChanged;
     }
     if (patch.state) { const changed = uiMergeState(patch.state);if (changed) renderDynamic();return changed; }
     if (typeof patch.key !== "string") return false;
@@ -1724,7 +1880,7 @@
       const data = result.structuredContent;
       if (result.isError || !data || !Array.isArray(data.patches)) throw Error("CCUI updates are unavailable.");
       const dataRev = Number.isSafeInteger(data.revision) ? data.revision : null;
-      let applied = false, blocked = false, stateBudgetOk = true;
+      let applied = false, blocked = false, stateBudgetOk = true, dynamicDirty = false;
       for (const patch of data.patches) {
         if (!Number.isSafeInteger(patch?.revision) || patch.revision <= revision) continue;
         if (!Array.isArray(patch.ui) && !patch.state && typeof patch.key === "string"
@@ -1754,19 +1910,24 @@
         const willMergeState = Boolean(filteredState && Object.keys(filteredState).length);
         let caughtUp = false;
         if (data.program) {
-          if (uiApplyProgram(filteredState ? { ...data, state: filteredState } : data)) applied = true;
-          else stateBudgetOk = false;
+          const seqBefore = uiRenderSeq;
+          if (uiApplyProgram(filteredState ? { ...data, state: filteredState } : data)) {
+            applied = true;
+            if (uiRenderSeq !== seqBefore) dynamicDirty = false;
+          } else {
+            stateBudgetOk = false;
+          }
         } else if (data.program === null) {
           if (uiClearProgram()) applied = true;
           else stateBudgetOk = false;
         } else if (Array.isArray(data.ui)) {
-          if (uiApplyPanel(data, willMergeState)) applied = true;
-          else if (!panel?.program && JSON.stringify(data.ui) === uiSignature) {
+          if (uiApplyPanel(data, willMergeState, true)) { applied = true;dynamicDirty = true; }
+          else if (uiLastApplyUnchanged) {
             caughtUp = true;
             if (filteredState) {
               const reconciled = uiReconcileBackendStateKeys(data.state);
               stateBudgetOk = reconciled.ok;
-              if (reconciled.evicted) { renderDynamic();applied = true; }
+              if (reconciled.evicted) { applied = true;dynamicDirty = true; }
             }
           } else {
             stateBudgetOk = false;
@@ -1774,7 +1935,7 @@
         } else if (filteredState) {
           const reconciled = uiReconcileBackendStateKeys(data.state);
           stateBudgetOk = reconciled.ok;
-          if (reconciled.evicted) { renderDynamic();applied = true; }
+          if (reconciled.evicted) { applied = true;dynamicDirty = true; }
         }
         if (stateBudgetOk && willMergeState) {
           blocked ||= Object.entries(filteredState).some(([key, value]) => {
@@ -1782,7 +1943,7 @@
             const norm = uiTryNormalizeStateValue(key, value);
             return norm.ok && uiStateBlocked(key, norm.value);
           });
-          if (uiMergeState(filteredState)) { renderDynamic();applied = true; }
+          if (uiMergeState(filteredState)) { applied = true;dynamicDirty = true; }
           else if (!blocked) {
             if (Object.keys(filteredState).length <= uiLimits.stateKeys) {
               let validCount = 0, allMatched = true;
@@ -1807,7 +1968,7 @@
       if (applied && !blocked && stateBudgetOk && dataRev !== null && dataRev > revision) revision = dataRev;
       syncDiagnostics(data);
       currentStatus = data.status;
-      renderControls();
+      renderControls(!dynamicDirty && !uiRenderPending);
       renderStatus();
       if (data.status !== "live") {
         if (savedKeyRevision.size > 0 && !catchUpUsed && (dataRev === null || dataRev < Math.max(...savedKeyRevision.values()))) {
@@ -1831,10 +1992,11 @@
     if (started) { if (panel.job && !following) { following = true;follow().catch(failed); }return; }
     started = true;
     document.getElementById("title").textContent = panel.title;
+    const seqBefore = uiRenderSeq;
     if (uiRoot && hasDynamicUi()) {
       uiMergeState(panel.state);
       if (panel.program) uiApplyProgram(panel);
-      else if (Array.isArray(panel.ui)) { uiDefaults(panel.ui);uiApplyPanel(panel); }
+      else if (Array.isArray(panel.ui)) { uiDefaults(panel.ui);uiApplyPanel(panel, false, true); }
       document.getElementById("range-editor").hidden = true;
       calculation.hidden = true;rows.hidden = true;
     }
@@ -1854,7 +2016,7 @@
     }
     calculation.hidden = Boolean(uiRoot && hasDynamicUi()) || !panel.calculation;
     currentStatus = "live";
-    renderControls();
+    renderControls(uiRenderSeq !== seqBefore);
     renderStatus();
     if (panel.job && !following) { following = true;follow().catch(failed); }
   }
@@ -1884,6 +2046,11 @@
       send({ id: msg.id, result: {} });
     } else if (msg.method === "ui/resource-teardown" && "id" in msg) {
       stopped = true;
+      cancelScheduledRenderDynamic();
+      if (resizeRafPending && resizeRafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(resizeRafId);
+      resizeRafPending = false;
+      resizeRafId = null;
+      resizeObserver?.disconnect?.();
       if (!dirtyUiState.size && !uiSaving) {
         clearTimeout(uiSaveTimer);
         uiSaveTimer = null;
@@ -1898,11 +2065,33 @@
     }
   });
 
-  slider.addEventListener("input", renderControls);
-  new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: {
-    width: document.documentElement.scrollWidth,
-    height: document.querySelector("main").getBoundingClientRect().height,
-  } })).observe(document.querySelector("main"));
+  slider.addEventListener("input", () => renderControls());
+  const mainEl = document.querySelector("main");
+  let lastReportedWidth = -1, lastReportedHeight = -1, resizeRafPending = false, resizeRafId = null;
+  function flushSizeChanged() {
+    resizeRafPending = false;
+    resizeRafId = null;
+    if (stopped || !mainEl) return;
+    const width = Math.ceil(document.documentElement.scrollWidth);
+    const height = Math.ceil(mainEl.getBoundingClientRect().height);
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+    if (width === lastReportedWidth && height === lastReportedHeight) return;
+    lastReportedWidth = width;
+    lastReportedHeight = height;
+    send({ method: "ui/notifications/size-changed", params: { width, height } });
+  }
+  const resizeObserver = new ResizeObserver(() => {
+    if (stopped) return;
+    if (typeof requestAnimationFrame !== "function") {
+      flushSizeChanged();
+      return;
+    }
+    if (resizeRafPending) return;
+    resizeRafPending = true;
+    const id = requestAnimationFrame(flushSizeChanged);
+    if (resizeRafPending) resizeRafId = id ?? null;
+  });
+  if (mainEl) resizeObserver.observe(mainEl);
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
     appInfo: { name: "CCDX CCUI", version: "2.0.0" },

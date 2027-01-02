@@ -4,7 +4,7 @@ const {
   CCUI_UI_TYPES, CCUI_CHART_KINDS, CCUI_UI_OPERATIONS,
   CCUI_TONES: tones, CCUI_INPUT_TYPES: inputTypes, CCUI_LIMITS, CCUI_KEY_PATTERN: keyPattern,
   isCcuiStateKey, parseCcuiNumericValue, alignCcuiNumberInput, alignCcuiRange,
-  cloneCcuiStateValue, ccuiStateValueEqual,
+  cloneCcuiStateValue, ccuiStateValueEqual, interactiveCcuiUiKeys,
   validateCcuiUi, validateCcuiState, applyCcuiUiPatch,
   evaluateCcuiExpression, reconcileCcuiChoiceState, normalizeCcuiState, normalizeCcuiRanges, ccuiUiState,
 } = createRequire(import.meta.url)("./shared-core.cjs");
@@ -12,7 +12,7 @@ const {
 export {
   CCUI_UI_TYPES, CCUI_UI_OPERATIONS,
   isCcuiStateKey, parseCcuiNumericValue, alignCcuiNumberInput, alignCcuiRange,
-  cloneCcuiStateValue, ccuiStateValueEqual,
+  cloneCcuiStateValue, ccuiStateValueEqual, interactiveCcuiUiKeys,
   validateCcuiUi, validateCcuiState, applyCcuiUiPatch,
   evaluateCcuiExpression, reconcileCcuiChoiceState, normalizeCcuiState, normalizeCcuiRanges, ccuiUiState,
 };

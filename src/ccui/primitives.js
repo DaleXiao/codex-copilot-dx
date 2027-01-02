@@ -1115,7 +1115,8 @@
           wrap.append(input);
           entry = {
             kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null,
-            inInput: false, composing: false, deferredSync: false, preCompValue: "",
+            inInput: false, pendingInput: false, pendingInputEvent: null,
+            composing: false, deferredSync: false, preCompValue: "",
             lastCompCommitValue: null, hasLastProp: false, lastPropVal: "", latestPropVal: "",
           };
           const commitValue = ev => {
@@ -1128,11 +1129,22 @@
               if (!Number.isFinite(next)) return;
             }
             entry.inInput = true;
-            try { dispatchEvent(host, ev, entry.handlers.onChange, next); }
-            finally { entry.inInput = false; }
+            entry.pendingInput = false;
+            entry.pendingInputEvent = null;
+            try {
+              dispatchEvent(host, ev, entry.handlers.onChange, next);
+              if (host?.hasPendingRender?.()) {
+                entry.pendingInput = true;
+                entry.pendingInputEvent = host.getEventSeq?.() ?? null;
+              }
+            } finally {
+              entry.inInput = false;
+            }
           };
           input.addEventListener("compositionstart", () => {
             entry.composing = true;
+            entry.pendingInput = false;
+            entry.pendingInputEvent = null;
             entry.preCompValue = input.value;
             entry.lastCompCommitValue = null;
           });
@@ -1140,6 +1152,8 @@
             if (!entry.composing) return;
             entry.composing = false;
             entry.deferredSync = false;
+            entry.pendingInput = false;
+            entry.pendingInputEvent = null;
             if (input.disabled) {
               entry.lastCompCommitValue = null;
               if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
@@ -1164,7 +1178,10 @@
           input.addEventListener("blur", () => {
             entry.composing = false;
             entry.deferredSync = false;
+            entry.pendingInput = false;
+            entry.pendingInputEvent = null;
             entry.lastCompCommitValue = null;
+            host?.flushRender?.();
             if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
             entry.lastPropVal = entry.latestPropVal;
             entry.hasLastProp = true;
@@ -1193,7 +1210,12 @@
         const nextVal = p.value === undefined || p.value === null ? "" : String(p.value);
         entry.latestPropVal = nextVal;
         const propChanged = entry.hasLastProp && entry.lastPropVal !== nextVal;
-        if (entry.inInput) {
+        const fromOwnInput = entry.inInput || (entry.pendingInput
+          && document.activeElement === entry.parts.input
+          && (entry.pendingInputEvent === null || entry.pendingInputEvent === (host?.getEventSeq?.() ?? null)));
+        entry.pendingInput = false;
+        entry.pendingInputEvent = null;
+        if (fromOwnInput) {
           entry.deferredSync = false;
           entry.lastPropVal = nextVal;
           entry.hasLastProp = true;

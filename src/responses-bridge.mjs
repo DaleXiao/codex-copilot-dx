@@ -15,6 +15,7 @@ import {
   readBoundedErrorBodyText,
 } from "./http-transport.mjs";
 import {
+  createChatToolCallSlotResolver,
   incompleteUpstreamStream,
   invalidUpstreamStream,
   requireUpstreamEventStream,
@@ -587,6 +588,7 @@ function createChatToResponsesStream({
   const respId = `resp_${uid()}`;
   const createdAt = Math.floor(Date.now() / 1000);
   const allowedPrefix = name => !name || [...allowed].some(candidate => candidate.startsWith(name));
+  const resolveToolCallSlot = createChatToolCallSlotResolver();
   const toolCalls = new Map();
   const toolArgumentGuard = new ToolArgumentDeltaGuard();
   let actualModel = requestModel;
@@ -621,7 +623,7 @@ function createChatToResponsesStream({
   };
 
   const ensureToolCall = async (chunk) => {
-    const key = Number.isInteger(chunk.index) ? `index:${chunk.index}` : `id:${chunk.id || toolCalls.size}`;
+    const key = resolveToolCallSlot(chunk);
     if (toolCalls.has(key)) return { tool: toolCalls.get(key), created: false };
     const id = chunk.id || `call_${uid()}`;
     const tool = {

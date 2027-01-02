@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { webSseData } from "./stream.mjs";
 import { MAX_UPSTREAM_CHAT_SUCCESS_BODY_BYTES } from "./http-transport.mjs";
-import { ToolArgumentDeltaGuard, upstreamChatStreamError } from "./stream-contract.mjs";
+import { createChatToolCallSlotResolver, ToolArgumentDeltaGuard, upstreamChatStreamError } from "./stream-contract.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { chatOutputParts } from "./chat-output-parts.mjs";
@@ -504,6 +504,12 @@ export function chatToAntigravity(response, originalNames, usage = mergeChatUsag
 export async function* chatStreamToAntigravity(response, originalNames, { onChunk, onUsage, onError, onOpaque, onContent, onProgress, onFrame, onFinish, toolsAllowed = originalNames.size > 0 } = {}) {
   if (!response?.body) throw invalid("Upstream Chat stream has no body", 502);
   const calls = new Map(), guard = new ToolArgumentDeltaGuard();let done = false, finish = null, usage = null, bytes = 0, visible = false, opaque;
+  const resolveToolCallSlot = createChatToolCallSlotResolver({
+    maxSlots: 256,
+    maxRawIndex: 255,
+    onInvalidIndex: () => invalid("Invalid upstream Chat tool index", 502),
+    onSlotLimit: () => invalid("Too many upstream Chat tool calls", 502),
+  });
   const frame = async function* (raw) {
     if (!raw) return;
     if (raw === "[DONE]") { done = true;return; }
@@ -553,12 +559,12 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
     if (!toolsAllowed && delta.tool_calls?.length) throw invalid("The source streamed a tool call when tools were disabled", 502);
     let toolProgress = false;
     for (const call of delta.tool_calls || []) {
-      if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 255) throw invalid("Invalid upstream Chat tool index", 502);
-      let state = calls.get(call.index);
-      if (!state) { state = { id: "", function: { name: "", arguments: "" } };calls.set(call.index, state); }
+      if (!object(call)) throw invalid("Invalid upstream Chat tool calls", 502);
+      if (call.id != null && typeof call.id !== "string") throw invalid("Invalid upstream Chat tool ID", 502);
+      const slot = resolveToolCallSlot(call);
+      let state = calls.get(slot);
+      if (!state) { state = { id: "", function: { name: "", arguments: "" } };calls.set(slot, state); }
       if (call.id) {
-        if (typeof call.id !== "string") throw invalid("Invalid upstream Chat tool ID", 502);
-        if (state.id && state.id !== call.id) throw invalid("Upstream Chat tool ID changed", 502);
         toolProgress ||= !state.id;
         state.id = call.id;
       }
@@ -574,7 +580,7 @@ export async function* chatStreamToAntigravity(response, originalNames, { onChun
       }
       if (call.function?.arguments) {
         if (typeof call.function.arguments !== "string") throw invalid("Invalid upstream Chat tool arguments", 502);
-        guard.observe(call.index, call.function.arguments);
+        guard.observe(slot, call.function.arguments);
         toolProgress = true;
         state.function.arguments += call.function.arguments;bytes += Buffer.byteLength(call.function.arguments);
         onContent?.();onContent = undefined;

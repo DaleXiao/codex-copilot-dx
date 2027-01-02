@@ -197,3 +197,72 @@ export class ToolArgumentDeltaGuard {
     }
   }
 }
+
+export function createChatToolCallSlotResolver({
+  maxSlots = 256,
+  maxRawIndex = 255,
+  requireIndex = false,
+  onInvalidIndex = () => invalidUpstreamStream("Invalid upstream Chat tool index", "upstream_tool_index_invalid"),
+  onSlotLimit = () => invalidUpstreamStream(`Upstream exceeded ${maxSlots} streamed Chat tool calls`, "upstream_tool_calls_limit"),
+} = {}) {
+  const rawIndexToSlot = new Map();
+  const slots = [];
+  let lastSlot = null;
+
+  const allocate = (upstreamId) => {
+    if (slots.length >= maxSlots) throw onSlotLimit();
+    const slot = slots.length;
+    slots.push({ upstreamId });
+    lastSlot = slot;
+    return slot;
+  };
+
+  return (fragment) => {
+    if (!fragment || typeof fragment !== "object") throw onInvalidIndex();
+    const rawIndex = fragment.index;
+    const id = typeof fragment.id === "string" && fragment.id ? fragment.id : "";
+
+    if (rawIndex === undefined || rawIndex === null) {
+      if (requireIndex) throw onInvalidIndex();
+      if (id) {
+        const existing = slots.findIndex((slot) => slot.upstreamId === id);
+        if (existing >= 0) {
+          lastSlot = existing;
+          return existing;
+        }
+        return allocate(id);
+      }
+      if (lastSlot !== null) return lastSlot;
+      return allocate("");
+    }
+
+    if (!Number.isSafeInteger(rawIndex) || rawIndex < 0 || rawIndex > maxRawIndex) {
+      throw onInvalidIndex();
+    }
+
+    const currentSlot = rawIndexToSlot.get(rawIndex);
+    if (currentSlot === undefined) {
+      const slot = allocate(id);
+      rawIndexToSlot.set(rawIndex, slot);
+      return slot;
+    }
+
+    if (id) {
+      if (slots[currentSlot].upstreamId === "") {
+        slots[currentSlot].upstreamId = id;
+        lastSlot = currentSlot;
+        return currentSlot;
+      }
+      if (slots[currentSlot].upstreamId === id) {
+        lastSlot = currentSlot;
+        return currentSlot;
+      }
+      const nextSlot = allocate(id);
+      rawIndexToSlot.set(rawIndex, nextSlot);
+      return nextSlot;
+    }
+
+    lastSlot = currentSlot;
+    return currentSlot;
+  };
+}
